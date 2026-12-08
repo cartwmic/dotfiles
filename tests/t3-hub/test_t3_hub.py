@@ -474,7 +474,7 @@ class ProfileGateTest(unittest.TestCase):
 
 
 class LinuxSettingsTest(unittest.TestCase):
-    """Personal Linux applies the settings script with the hub n/a: worktreesDirectory in the home directory, the window, no hub instance, and the pi and pi-lead instances.
+    """Personal Linux applies the settings script with the hub n/a: worktreesDirectory in the home directory, the window, no hub instance, and the pi instance.
 
     The chezmoi OS is overridden to linux, so this runs the same on the Mac's CI job.
     """
@@ -530,15 +530,15 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertEqual(run_script(script, text), text)
         self.assertEqual(run_script(script, text + "\n"), text + "\n")
 
-    @pruned
-    def test_pi_lead_is_written_with_the_wrapper_path(self):
-        """pi-lead is a pi-driver instance whose binaryPath is the wrapper under the (rendered) home directory; pi stays as it was."""
-        script, home = self.render()
-        out = json.loads(run_script(script, FIXTURE))["providerInstances"]
-        self.assertEqual(out["pi-lead"], {"driver": "pi", "displayName": "Pi (lead)", "enabled": True,
-                                          "config": {"binaryPath": home + "/.local/user_scripts/pi_lead.sh"}})
+    def test_a_retired_pi_lead_entry_is_deleted_and_pi_stays(self):
+        """pi-lead is retired: an entry left in settings.json by an earlier apply is deleted (it is still owned, no longer wanted); pi is written, every other instance stays."""
+        script, _ = self.render()
+        data = json.loads(FIXTURE)
+        data["providerInstances"]["pi-lead"] = {"driver": "pi", "displayName": "Pi (lead)", "enabled": True, "config": {"binaryPath": "/x/.local/user_scripts/pi_lead.sh"}}
+        out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
+        self.assertNotIn("pi-lead", out)
         self.assertEqual(out["pi"], {"driver": "pi", "enabled": True})
-        self.assertTrue(out["pi-lead"]["config"]["binaryPath"].startswith("/"))
+        self.assertTrue(set(json.loads(FIXTURE)["providerInstances"]) <= set(out), "an instance the apply does not own was lost")
 
     def test_the_work_profile_keeps_the_settings_file_but_not_the_wrapper(self):
         """Work manages the T3 settings file (the restricted work mode, WorkModeTest) on either OS, and still no wrapper."""
@@ -547,16 +547,11 @@ class LinuxSettingsTest(unittest.TestCase):
             self.assertEqual([m for m in managed if m.endswith("pi_lead.sh")], [], os_name)
             self.assertEqual([m for m in managed if m.startswith(".t3")], [".t3", ".t3/userdata", ".t3/userdata/settings.json"], os_name)
 
-    def test_personal_linux_manages_the_wrapper_and_the_mac_does_not(self):
-        for os_name, expect in (("linux", True), ("darwin", False)):
-            managed = cached_managed("personal", os_name)
-            self.assertEqual(".local/user_scripts/pi_lead.sh" in managed, expect, os_name)
-
     def usage_input(self, ids):
-        """FIXTURE with a "usageAccess": "allowed" on each instance named in ids that it holds (T3 writes it per instance), and a seat-lead / pi-lead the apply owns."""
+        """FIXTURE with a "usageAccess": "allowed" on each instance named in ids that it holds (T3 writes it per instance), and a seat-lead the apply owns."""
         data = json.loads(FIXTURE)
         data["providerInstances"].update(seat_instances("/x"))
-        data["providerInstances"].update({"pi-lead": {"driver": "pi", "enabled": True}, "pi": {"driver": "pi", "enabled": True}})
+        data["providerInstances"].update({"pi": {"driver": "pi", "enabled": True}})
         for i in ids:
             data["providerInstances"][i]["usageAccess"] = "allowed"
         return data
@@ -566,15 +561,15 @@ class LinuxSettingsTest(unittest.TestCase):
         for hub_enabled in (False, True):
             script, _ = self.render(chezmoi_os="darwin" if hub_enabled else "linux", hub_enabled=hub_enabled)
             self.assertEqual(("HUB_MODE='on'" in script), hub_enabled, "the render does not reach the codex on-assignment" if hub_enabled else "hub mode leaked")
-            data = self.usage_input(["claudeAgent", "coordinator", "codex", "pi", "pi-lead", *[s for s in seat_instances("/x")]])
+            data = self.usage_input(["claudeAgent", "coordinator", "codex", "pi", *[s for s in seat_instances("/x")]])
             out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
-            for i in ("claudeAgent", "coordinator", "codex", "pi", "pi-lead", *seat_instances("/x")):
+            for i in ("claudeAgent", "coordinator", "codex", "pi", *seat_instances("/x")):
                 self.assertEqual(out[i].get("usageAccess"), "allowed", "%s lost usageAccess (hub %s)" % (i, hub_enabled))
             if hub_enabled:
                 self.assertEqual(out["codex"]["config"]["setupMode"], "existing", "codex was not reassigned, so the test proves nothing")
             # the second apply on that output is stable: the key is still there
             again = json.loads(run_script(script, json.dumps({"providerInstances": out})))["providerInstances"]
-            self.assertTrue(all(again[i].get("usageAccess") == "allowed" for i in ("codex", "pi-lead", "seat-lead")))
+            self.assertTrue(all(again[i].get("usageAccess") == "allowed" for i in ("codex", "seat-lead")))
 
     def test_the_codex_restore_keeps_usage_access(self):
         """Hub switched off after it was on: codex goes back to the managed original, and keeps "usageAccess"."""
@@ -1218,14 +1213,18 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         script = script.replace(".[$id] = ($want[$id] + keep(.[$id]))", ".[$id] = $want[$id]")
         script = script.replace("= ($original + keep(.providerInstances.codex))", "= $original")
         script = script.replace("= ({driver:", "= {driver:").replace("binaryPath: $bin}} + keep(.providerInstances.codex))", "binaryPath: $bin}}")
+        # and the retired pi-lead instance (the merge base still wants it; OWNED keeps its id so an apply deletes a deployed entry)
+        script = re.sub(r'"pi-lead":\{"config":\{"binaryPath":"[^"]*"\},"displayName":"Pi \(lead\)","driver":"pi","enabled":true\},', "", script)
         return script
 
     @staticmethod
     def outcome(done):
-        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds taken out of a JSON answer."""
+        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds and the retired pi-lead instance taken out of a JSON answer."""
         try:
             out = json.loads(done.stdout)
             out.pop("workflowsEnabled", None)
+            if isinstance(out.get("providerInstances"), dict):
+                out["providerInstances"].pop("pi-lead", None)  # the merge base still writes the retired instance
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr

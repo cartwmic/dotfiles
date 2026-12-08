@@ -80,6 +80,12 @@ class DecisionsScan(unittest.TestCase):
         self.assertNotIn("ledger", personal.stdout)
         self.assertIn("Not material, not logged:", personal.stdout)
 
+    def test_help_on_personal_names_no_ledger_and_still_says_how_to_record_a_choice(self):
+        r = self.run_scan("--help", profile="personal")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("ledger", (r.stdout + r.stderr).lower())
+        self.assertIn("Not material, not logged", r.stdout)
+
     def test_the_profile_file_chezmoi_renders_decides_when_the_environment_names_none(self):
         """With no AGENT_HARNESS_PROFILE the hint follows ~/.local/share/agent-harness/hooks/profile, and no file is the work behaviour."""
         self.record()

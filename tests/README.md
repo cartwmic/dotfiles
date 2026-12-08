@@ -127,7 +127,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/op-token/` | `resolve_secret` in `apply_harness_config.sh`. |
 | `tests/pi-agents-render/` | Render dot_pi/private_agent/literal_AGENTS.md.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/pi-idle-rss/` | `pi_idle_rss.py`: idle memory use of disposable interactive Pi sessions. |
-| `tests/pi-lead/` | The T3 pi-lead wrapper (dot_local/user_scripts/executable_pi_lead.sh), run with a stub `pi` on PATH in a scratch HOME. |
 | `tests/pi-mcp-lazy/` | Lazy start of MCP servers in Pi, with a fake idle clock. |
 | `tests/pi-op-shim/` | Black-box tests for .texts/op-shim-connect, the personal-profile op shim Pi's shells see (dot_pi/private_agent/bin/executable_op.tmpl picks it). |
 | `tests/pi-patches/` | The Pi patch scripts: select, apply, refresh and verify, and the version-specific patches. |

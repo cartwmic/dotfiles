@@ -67,10 +67,8 @@ ALLOWLIST = {
     "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl": "work daemon",
     "dot_local/share/token-efficiency/README.md": "documentation",
     "dot_local/user_scripts/executable_instances_reconcile.sh": "coordinator instance reconcile",
-    "dot_local/user_scripts/executable_pi_lead.sh": "OPEN DECISION for the owner: the pi-lead T3 instance runs a coordinator lead with the coordinator's pane-bin; removing it removes that seat",
     "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook and lead turn-end hook for the work profile and the agent host pod; the personal desktop removes them (coordinator_hook_off, HookInstallers below)",
     "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's Cursor T3 hook for the work profile and the agent host pod; the personal desktop removes it (coordinator_hook_off, HookInstallers below)",
-    "dot_t3/private_userdata/modify_settings.json.tmpl": "T3 seat settings name the coordinator's pane-bin",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts": "a coordinator extension",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
@@ -234,7 +232,9 @@ class Tripwire(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             ok, why = module.owner_waiver("12", "cartwmic/dotfiles", "3")
         self.assertFalse(ok)
-        self.assertIn("no ledger on this machine", why)
+        self.assertIn("--owner-approved is not available on this profile", why)
+        self.assertIn("merge-gate", why)
+        self.assertNotIn("ledger", why.lower())
         self.assertEqual(self.tripped(), "")
 
     def test_decisions_scan_personal_hint_names_no_ledger(self):

@@ -371,6 +371,7 @@ class CoordinatorAbsent(Gate):
         self.assertIn("native rules only", result.stderr)
         self.assertIn("rules not run", result.stderr)
         self.assertIn("known-limits-record", result.stderr)
+        self.assertNotIn("ledger", result.stderr)
         self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [])
         self.assertEqual(self.lines("order")[-1], "ci-main-status --threads cartwmic/dotfiles 12", "the thread check still runs last")
         degraded = [r for r in self.rows() if r["mode"] == "degraded"]

@@ -101,7 +101,6 @@ MUTATIONS = [
     ("seats: the hub pair is written with the switch off", '{{- if eq $hub "on" }}\n{{- $want = set (set', "{{- if true }}\n{{- $want = set (set", T),
     ("seats: pi is owned on the Mac", '{{- if and (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) }}\n{{- $want = set $want "pi"',
      '{{- if (not (includeTemplate "container" . | fromJson).enabled) }}\n{{- $want = set $want "pi"', T),
-    ("seats: the pi-lead wrapper path is wrong", '"%s/.local/user_scripts/pi_lead.sh"', '"%s/.local/bin/pi_lead.sh"', T),
     ("seats: the homelab chat seat is written on the Mac", '{{- if eq .chezmoi.os "linux" }}\n{{- /* seat-homelab-chat', "{{- if true }}\n{{- /* seat-homelab-chat", T),
     ("seats: the homelab chat seat keeps the advisor",
      '"environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy)\n      "config" (dict "autoCompactWindow" "200000"',

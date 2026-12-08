@@ -35,7 +35,7 @@ key with no marker fails, with the one-word fix. "None" (or "None.") must be the
 section; next to listed limits it is an error.
 
 A limit accepted as permanent is written in plain words in the description, with no decision id: the
-description may not carry ledger ids (playbook 5a05bfe8, which pr-body-check enforces). The decision that
+description may not carry decision ids (playbook 5a05bfe8, which pr-body-check enforces). The decision that
 accepts it goes in the PR's agent record, on one line "Permanent limits: #ID [#ID ...]", and each id
 must also be on the record's "Decisions:" line. One line covers every permanent item in the body, so
 one decision may accept several limits. The old in-body forms "accepted as permanent (decision #N)" and
@@ -499,7 +499,7 @@ def judge_unit(u, name, failures, marked_keys, counts):
         judge_unit(c, name, failures, marked_keys, counts)
     text = " ".join(u["parts"])
     if DECISION_IN_BODY.search(text):
-        failures.append((u["first"], 'a decision id is written in the description: "%s". The description carries no ledger ids. '
+        failures.append((u["first"], 'a decision id is written in the description: "%s". The description carries no decision ids. '
                          'Write "accepted as permanent" with no id here, and put the id on the PR\'s agent record, on a line '
                          '"Permanent limits: #ID".' % trunc(text)))
         return

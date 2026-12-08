@@ -411,7 +411,7 @@ class T3Test(unittest.TestCase):
             "setupMode": "existing", "binaryPath": "%s/.t3/tools/codex/%s/bin/codex" % (HOME_DIR, CODEX_VERSION)}})
         self.assertEqual(out["usageLimitSources"], {"cliproxy-hub": USAGE})
         self.assertEqual(out["worktreesDirectory"], "%s/t3-worktrees" % HOME_DIR)  # not the Mac's Workshop disk
-        self.assertTrue({"pi", "pi-lead"} <= set(out["providerInstances"]))
+        self.assertTrue({"pi"} <= set(out["providerInstances"]))
         self.assertNotIn("claude-hub", out["providerInstances"])  # the t3Hub pair stays on the Mac
         no_binary = json.loads(run(render(T3, "linux", home=EMPTY_HOME), FIXTURE))
         self.assertEqual(no_binary["providerInstances"]["codex"], {**ORIGINAL_CODEX, "displayName": "Codex"})  # no active.json on Linux T3
@@ -587,8 +587,8 @@ class ApplyPathTest(unittest.TestCase):
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
         # the six seat-* instances are there too (tests/t3-hub covers them); everything else is byte for byte what the hub-off script leaves
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
-        for sid in ("seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "pi-lead", "seat-homelab-chat") if sys.platform == "linux" else ()):
-            self.assertIn(sid, no_seats["providerInstances"])  # pi, pi-lead and seat-homelab-chat are the Linux-only instances
+        for sid in ("seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "seat-homelab-chat") if sys.platform == "linux" else ()):
+            self.assertIn(sid, no_seats["providerInstances"])  # pi and seat-homelab-chat are the Linux-only instances
             del no_seats["providerInstances"][sid]
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))
         self.assertEqual(baseline[".codex/config.toml"], self.CODEX_BASE)
@@ -603,7 +603,7 @@ class ApplyPathTest(unittest.TestCase):
         t3 = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
         self.assertEqual(t3["codex"], {"driver": "codex", "enabled": True, "displayName": "Codex", "config": {
             "setupMode": "existing", "binaryPath": "%s/.t3/tools/codex/%s/bin/codex" % (self.home, CODEX_VERSION)}})
-        t3 = {k: v for k, v in t3.items() if not k.startswith("seat-") and k not in ("pi", "pi-lead")}  # pi and pi-lead: Linux only
+        t3 = {k: v for k, v in t3.items() if not k.startswith("seat-") and k not in ("pi",)}  # pi: Linux only
         self.assertEqual({k: v["displayName"] for k, v in t3.items()}, NAMES)
         self.assertEqual(list(t3), ["codex", "claudeAgent", "coordinator"])
         top = json.loads((self.home / ".t3/userdata/settings.json").read_text())

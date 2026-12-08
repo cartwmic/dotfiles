@@ -11,8 +11,8 @@ description, the issue the PR closes and the record, with the definition of "mat
 
 What it does. Nothing runs unless the record's last `Decisions:` line is `none` or `none material`. The model's answer is data, not a verdict: a choice counts only when its quote is found, word for word
 (white space aside), in the diff, the description or an issue. A choice a record item already declares (`Not material, not logged: ...` under `Decisions in words`) is passed to the model as declared
-and is not reported again. Exit 0: nothing to report, or not run (the reason is printed). Exit 1: at least one choice with a verified quote; each is printed with the fix: log it with `ledger decide`
-and put the id on the `Decisions:` line, or add `Not material, not logged: <the choice and why>` under a `Decisions in words` heading. Exit 2: it could not run (no model, no gh, too large, bad
+and is not reported again. Exit 0: nothing to report, or not run (the reason is printed). Exit 1: at least one choice with a verified quote; each is printed with the fix: record the choice on the `Decisions:` line,
+or add `Not material, not logged: <the choice and why>` under a `Decisions in words` heading. Exit 2: it could not run (no model, no gh, too large, bad
 answer, or an unexpected error, which is logged as `failed` and never exits 1, the flag code); callers go on, as review-intent does for any broken check. Every run appends one JSON line to $XDG_STATE_HOME/decisions-scan/log.jsonl (else ~/.local/state/decisions-scan/log.jsonl): pr, outcome (flagged, clear, skipped, failed), flagged, declared
 (the `Not material, not logged` items in the record). review-intent's own log line says `decisions_scan: warned` for the same run. review-intent warns on a flag and goes on; it does not refuse. A flag is confirmed when a later run of the same PR is `skipped`
 (ids now on the Decisions line: the builder logged the choice) or the PR's review raises a decision-log finding; it is not confirmed when a later run is `clear` with `declared` above 0 (the builder called it not

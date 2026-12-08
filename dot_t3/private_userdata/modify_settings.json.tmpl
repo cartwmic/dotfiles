@@ -1,19 +1,14 @@
 #!/bin/sh
-# Own a set of provider instances in ~/.t3/userdata/settings.json and keep everything else T3 writes there (the hub pair, the seat-* instances, pi and pi-lead below; container mode owns only the five seat-lead, seat-builder, seat-planner, seat-reviewer and seat-scout instances and seat-homelab-chat). On the work profile this file is instead a small restricted work mode (after set -eu): it owns no instance, writes only the three compaction keys, leaves hub leftovers alone and logs the apply.
+# Own a set of provider instances in ~/.t3/userdata/settings.json and keep everything else T3 writes there (the hub pair, the seat-* instances and pi below; container mode owns only the five seat-lead, seat-builder, seat-planner, seat-reviewer and seat-scout instances and seat-homelab-chat). On the work profile this file is instead a small restricted work mode (after set -eu): it owns no instance, writes only the three compaction keys, leaves hub leftovers alone and logs the apply.
 # The hub pair (claude-hub, codex-hub, data switch t3Hub.enabled) is personal Mac only (.chezmoiignore): the hub is reachable from the home LAN or WireGuard, and this is Michael's personal machine.
-# The hub as the default (data switch hub.enabled, below) applies on the personal profile on macOS and Linux. Personal Linux also owns two more instances, pi and pi-lead (see "pi" and "pi-lead" below).
-# Data switch t3Hub.enabled (default true): false takes the two hub ids (claude-hub, codex-hub) out of WANT, so the next apply removes exactly those two; the seat-* instances (and pi and pi-lead on Linux) stay.
+# The hub as the default (data switch hub.enabled, below) applies on the personal profile on macOS and Linux. Personal Linux also owns one more instance, pi (see "pi" below).
+# Data switch t3Hub.enabled (default true): false takes the two hub ids (claude-hub, codex-hub) out of WANT, so the next apply removes exactly those two; the seat-* instances (and pi on Linux) stay.
 #   claude-hub  "Claude (hub)"  driver claudeAgent: ANTHROPIC_BASE_URL at the hub and an empty ANTHROPIC_API_KEY (an ambient key must not win over the helper's), key from ~/.config/t3-hub-claude-settings.json (apiKeyHelper)
 #   codex-hub   "Codex (hub)"   driver codex, not managed: CODEX_HOME stays ~/.codex, `-c model_provider=cliproxy` selects the
 #               [model_providers.cliproxy] block that dot_codex/modify_private_config.toml.tmpl writes
 # pi          Linux only, outside the hub switch: {"driver":"pi","enabled":true}, T3's Pi provider (the default `pi` instance is off, and a thread on
 #               it fails with 'Provider instance "pi" is disabled'). Retro and the steward run as T3 threads on it. Every config key has a default
 #               (binaryPath resolves `pi`). T3 reads a change to this file without a restart. The Mac does not own pi: it is left as it is there.
-# pi-lead     Linux only, beside pi: {"driver":"pi","displayName":"Pi (lead)","enabled":true,"config":{"binaryPath":"<home>/.local/user_scripts/pi_lead.sh"}},
-#               the Pi instance for durable coordinator leads. T3's Pi config has only binaryPath and launchArgs, and an instance-level environment value
-#               replaces a variable (it cannot prepend PATH), so the binary is a wrapper (dot_local/user_scripts/executable_pi_lead.sh) that runs the
-#               real `pi` with the coordinator's pane-bin first on PATH and COORDINATOR_STATE_DIR set to <home>/.local/share/coordinator. A thread on it
-#               can run `ledger` and the other pane-bin commands. The work profile gets no instance: its apply runs the restricted work mode (below), which writes none.
 # seat-homelab-chat  Linux only, in container mode too (the personal Mac and the work Mac get none; the pod's T3 hosts the lead). The durable lead that answers
 #               #homelab, with a fixed tool list held by configuration: launchArgs `--settings <home>/.claude/fleet/seat-homelab-chat.json --strict-mcp-config
 #               --mcp-config <home>/.claude/fleet/mcp-homelab-chat.json`; the settings file registers a PreToolUse hook (hooks/homelab_chat_allowlist.py)
@@ -420,10 +415,10 @@ fi
 {{- if eq $hub "on" }}
 {{- $want = set (set $want "claude-hub" $claude) "codex-hub" $codex }}
 {{- end }}
-{{- /* Container mode: Pi is not in the pod's tool set (docs/container-mode.md), so pi and pi-lead are not owned there. */}}
+{{- /* Container mode: Pi is not in the pod's tool set (docs/container-mode.md), so pi is not owned there. */}}
 {{- if and (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) }}
 {{- $want = set $want "pi" (dict "driver" "pi" "enabled" true) }}
-{{- $want = set $want "pi-lead" (dict "driver" "pi" "displayName" "Pi (lead)" "enabled" true "config" (dict "binaryPath" (printf "%s/.local/user_scripts/pi_lead.sh" $home))) }}
+{{- /* pi-lead was retired 2026-12-08: it stays in OWNED, missing from WANT, so the next apply deletes the deployed entry from settings.json. Remove it from OWNED once every personal machine has applied. */}}
 {{- $owned = append (append $owned "pi") "pi-lead" }}
 {{- end }}
 {{- if eq .chezmoi.os "linux" }}

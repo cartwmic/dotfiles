@@ -318,6 +318,15 @@ class KnownLimitsCheck(unittest.TestCase):
                 self.assertIn("decision id is written in the description", out.stderr)
                 self.assertIn("Permanent limits: #ID", out.stderr)
 
+    def test_the_help_and_the_decision_id_refusal_name_no_ledger(self):
+        out = run("--help")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("ledger", (out.stdout + out.stderr).lower())
+        out = run("--no-lookup", PENDING, "--body-file", self.body("## Known limits\n- A, accepted as permanent (decision #4).\n"))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("decision id is written in the description", out.stderr)
+        self.assertNotIn("ledger", out.stderr.lower())
+
     def test_a_permanent_item_with_no_record_flag_fails_loudly(self):
         out = run("--body-file", self.body(FIXED_PERMANENT))
         self.assertEqual(out.returncode, 1, out.stderr)
