@@ -662,15 +662,15 @@ class RedControls(Harness):
         self.signal_during_mkdtemp()
         self.assertEqual(len(self.folders()), 1)
 
-    def test_without_the_du_error_handling_a_missing_du_leaves_the_folder(self):
+    def test_without_the_du_error_handling_a_missing_du_ends_the_run_in_a_traceback(self):
         self.mutant("except OSError:  # no du to run", "except ZeroDivisionError:  # no du to run")
         tools = self.root / "bin"
         tools.mkdir()
         for name in ("mkdir", "dd", "true"):
             (tools / name).symlink_to(shutil.which(name))
         code, _out, _err = self.run_to_end(["file:///x/one", "--", str(tools / "true")], PATH=str(tools), PRIOR_ART_DU=str(self.root / "no-such-du"), STUB_MIB="0")
-        self.assertNotEqual(code, 0)
-        self.assertEqual(len(self.folders()), 1)
+        self.assertNotEqual(code, 0)  # the run ends in a traceback (the folder is still deleted, by the last step) and writes no log line
+        self.assertEqual(self.records(), [])
 
     def test_without_the_signal_code_mapping_a_killed_command_exits_with_a_negative_code(self):
         self.mutant("code = 128 - code if code < 0 else code", "code = code")

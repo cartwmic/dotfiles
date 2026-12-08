@@ -53,7 +53,7 @@ run "no group kill before the final read" "                kill_group(proc)  # a
 run "no signal mask in the group kill" "    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})" "    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())"
 run "no plain read when nice or ionice fails" "if kib is None and self.prefix:" "if False:"
 run "no overflow check" "except (ValueError, OverflowError):" "except ValueError:"
-run "no refusal of a command that cannot run" "except OSError as exc:  # CMD or git missing" "except FileNotFoundError as exc:  # CMD or git missing"
+run "no refusal of a command that is not executable" "except OSError as exc:  # CMD missing or not executable" "except FileNotFoundError as exc:  # CMD missing or not executable"
 run "no inode check" "and (now.st_dev, now.st_ino) == made" ""
 run "no resolved temp dir" "base = os.path.realpath(tempfile.gettempdir())" "base = tempfile.gettempdir()"
 run "no nice" "if shutil.which(tool[0]) for word in tool" "if False for word in tool"
