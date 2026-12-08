@@ -103,9 +103,9 @@ _started = set()
 
 def run(script, *args, env=None, cwd=None):
     """A skill script as `python -I` runs it. Each script is started for real the first time a run uses it; later runs of it call the same file in this process (tests/support/inproc.py).
-    shoot.py is always started for real: it runs a browser process through pipes and a timeout."""
+    The browser shoot.py starts is a real process in both cases, so its pipes and timeout are still exercised."""
     e = {**os.environ, **(env or {})}
-    if script == "shoot.py" or script not in _started:
+    if script not in _started:
         _started.add(script)
         return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True, env=e, cwd=cwd, timeout=120)
     return inproc.run_script(SCRIPTS / script, *args, env=e, cwd=cwd)
