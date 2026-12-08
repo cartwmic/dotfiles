@@ -23,11 +23,6 @@ name: CI
 # (job `fast` then never runs). The way back from job `reached-lines`: delete the job (the `Reached lines` note then runs nowhere). The way back to the full suite on every pull request: delete the `github.event_name != 'pull_request'` conditions and the `fast` job.
 on:
   workflow_dispatch:
-    inputs:
-      profile:
-        description: "Linux: record per-command CPU and start counts with process accounting (acct/lastcomm) and print the table in the run summary"
-        type: boolean
-        default: false
   push:
     branches: [main]
   pull_request:
@@ -369,15 +364,6 @@ jobs:
         run: |
           flock /tmp/apt.lock true
           if [ "$(cat /tmp/apt.rc 2>/dev/null)" != 0 ]; then echo "apt failed:" >&2; cat /tmp/apt.log >&2; exit 1; fi
-      # Per-command CPU and start counts (BSD process accounting), for choosing what to cut. Only a manual run with `profile` ticked; it is not on a push to main.
-      - name: "Profile: start process accounting (manual run with profile ticked)"
-        if: ${{ steps.reuse.outputs.run == '' && inputs.profile == true }}
-        run: |
-          set -eu
-          sudo apt-get install -y -qq acct >/dev/null
-          sudo mkdir -p /var/log/account
-          sudo touch /var/log/account/pacct
-          sudo accton /var/log/account/pacct
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
         if: ${{ steps.reuse.outputs.run == '' }}
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
@@ -390,11 +376,6 @@ jobs:
       - name: "Test ids: every Linux test ran once, and every skip is expected (scripts/check-test-ids.py)"
         if: ${{ success() && steps.reuse.outputs.run == '' }}
         run: python3 scripts/check-test-ids.py --platform linux "$RUNNER_TEMP/test-ids"
-      - name: "Profile: per-command CPU and start counts (lastcomm)"
-        if: ${{ always() && steps.reuse.outputs.run == '' && inputs.profile == true }}
-        run: |
-          sudo accton off || true
-          lastcomm -f /var/log/account/pacct | python3 scripts/ci-acct-summary.py | tee -a "$GITHUB_STEP_SUMMARY"
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
