@@ -139,7 +139,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open. |
 | `tests/pr-record/` | The release-bump descriptions carry no agent bookkeeping, `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
-| `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
 | `tests/profiles/` | Profile gating: every one-profile path has a row in docs/profiles.md and docs/gate-coverage.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
 | `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
 | `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
