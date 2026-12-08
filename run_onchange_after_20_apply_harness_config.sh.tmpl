@@ -24,8 +24,6 @@
 {{ range (glob (joinPath $skillsRoot "*/SKILL.md") | sortAlpha) -}}
 {{   $skills = append $skills (trimPrefix $skillsRoot .) -}}
 {{ end -}}
-{{/* hill-climb ships SKILL.md.tmpl, so the glob misses it; list it by name so this digest stays as it was. */ -}}
-{{ $skills = append $skills "/hill-climb/SKILL.md" | sortAlpha -}}
 # canonical/skills:        {{ $skills | join "\n" | sha256sum }}
 
 set -eu
