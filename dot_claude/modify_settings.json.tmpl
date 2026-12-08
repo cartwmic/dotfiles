@@ -29,7 +29,8 @@
 #   axon-work-computer  repo instances.coordinator.repo, else $HOME/coordinator-work (docs/work-instance-handoff.md there);
 #                       state $HOME/.local/share/coordinator-work (docs/work-instance.md there)
 # The instances.coordinator.enabled flag is not read, so chezmoi never has to manage the daemon's unit. Each command runs the hook with
-# COORDINATOR_STATE_DIR set (the $HOME in it expands when the hook runs, not here), then the entry's args. failClosed ends the command
+# COORDINATOR_STATE_DIR set (the $HOME in it expands when the hook runs, not here) and starts node with the words of .chezmoitemplates/node_hook_launcher
+# (Node's compile cache under the XDG cache folder, then the node flags; the Cursor install uses the same words), then the entry's args. failClosed ends the command
 # with "|| exit 2" (a failing hook blocks the call). t3Only starts it with the T3CODE_THREAD_ID guard, so it does nothing outside a T3 session.
 # They are found by "src/t3-hook/hook.ts" in their command: each apply drops them from every event and appends the printed ones.
 # Off (no hook file, or termux), they are removed. A checkout that cannot print its entries (an older hook without the flag, output that
@@ -95,13 +96,14 @@ HOOK_MARKER='axon-agents-playbook/bin/playbook-context'
 T3_WANT=false
 {{- else if and $t3repo (stat $t3hook) }}
 {{- /* Run at render time. A checkout that cannot print its entries gives "" here, and the modify script then keeps what is installed. */ -}}
-{{-   $t3printed = output "sh" "-c" `node --experimental-strip-types --disable-warning=ExperimentalWarning "$1" --print-settings-json </dev/null 2>/dev/null || true` "sh" $t3hook }}
+{{-   $t3printed = output "sh" "-c" (printf `%s "$1" --print-settings-json </dev/null 2>/dev/null || true` (includeTemplate "node_hook_launcher" .)) "sh" $t3hook }}
 T3_WANT=true
 {{- else }}
 T3_WANT=false
 {{- end }}
 T3_REPO={{ includeTemplate "shquote" $t3repo }}
 T3_STATE={{ includeTemplate "shquote" $t3state }}
+T3_NODE={{ includeTemplate "shquote" (includeTemplate "node_hook_launcher" .) }}
 T3_PRINTED={{ includeTemplate "shquote" $t3printed }}
 T3_MARKER='src/t3-hook/hook.ts'
 
@@ -184,7 +186,7 @@ fi
 
 exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd "$HOOK_COMMAND" --arg marker "$HOOK_MARKER" \
   --arg t3mode "$T3_MODE" --argjson t3printed "$T3_JSON" \
-  --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3marker "$T3_MARKER" \
+  --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3node "$T3_NODE" --arg t3marker "$T3_MARKER" \
   --argjson hubwant "$HUB_WANT" --arg huburl "$HUB_URL" --arg hubhelper "$HUB_HELPER" \
   --arg guardcmd "$GUARD_COMMAND" --arg guardmarker "$GUARD_MARKER" \
   --arg browsecmd "$BROWSE_COMMAND" --arg browsemarker "$BROWSE_MARKER" \
@@ -237,7 +239,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   # with the state directory, the args of the entry, then "|| exit 2" when failClosed; t3Only puts the T3CODE_THREAD_ID guard in front.
   # A group carries the matcher of the entry only when the entry has one. (No apostrophes in this program: it is one shell single-quoted word.)
   def t3_command($e):
-    ("COORDINATOR_STATE_DIR=\"" + $t3state + "\" node --experimental-strip-types --disable-warning=ExperimentalWarning " + (($t3repo + "/src/t3-hook/hook.ts") | sq)
+    ("COORDINATOR_STATE_DIR=\"" + $t3state + "\" " + $t3node + " " + (($t3repo + "/src/t3-hook/hook.ts") | sq)
      + (if ($e.args | length) > 0 then " " + ($e.args | join(" ")) else "" end)
      + (if $e.failClosed then " || exit 2" else "" end)) as $run
     | if $e.t3Only then "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; " + $run else $run end;

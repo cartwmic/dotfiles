@@ -172,7 +172,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |
 | `tests/sync-harness-skills/` | apply_harness_config.sh links canonical skills first, and a canonical skill wins a name collision with an external one. |
 | `tests/system-one/` | Source-only proofs for the System One extension and its profile gate. |
-| `tests/t3-hook/` | The coordinator's T3 hook on both desktop profiles: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`). |
+| `tests/t3-hook/` | The coordinator's T3 hook on both desktop profiles: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`), the Node compile cache their commands start with, and `scripts/hook-compile-cache-bench.py`. |
 | `tests/t3-hub/` | T3 and Claude Code seats: the hub provider instances, token-saving settings, what the installed Claude Code lists to the model under each seat file, the seat env, the cache and Fizzy Grove binary checks and the homelab chat seat's standing check. |
 | `tests/t3-link-renew/` | `t3-link-renew`: renews the T3 environment links before they expire. |
 | `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
