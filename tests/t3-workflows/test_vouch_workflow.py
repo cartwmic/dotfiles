@@ -644,7 +644,7 @@ class VouchFast(unittest.TestCase):
     def test_round_two_is_one_reader_for_a_small_repair_and_all_three_checks_are_recorded_against_the_final_bytes(self):
         out = run_scenario(scenario("f1", verdicts={"1:recall": "FAIL"}, repair_lines={1: 2}))
         self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 2))
-        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "second-read-r1", "read-r2-all"])  # the second read sits between the repairer and the record
+        self.assertEqual([c["name"] for c in out["agentCalls"]], ["read-r1-recall", "read-r1-precision", "read-r1-facts", "repair-r1", "read-r2-all"])  # the second read is off by default, so nothing sits between the repairer and the record
         self.assertEqual(paths(out), ["full", "diff-one"])
         final = checks_for_final_bytes(out)
         self.assertEqual(sorted((x["check"], x["passed"], x["by"]) for x in final), sorted((c, True, "vouch-reader-f1-r2-all") for c in ("recall", "precision", "facts")))
@@ -665,7 +665,7 @@ class VouchFast(unittest.TestCase):
     def test_a_diff_that_cannot_be_made_or_is_too_big_falls_back_to_a_full_read(self):
         out = run_scenario(scenario("f3-bin", verdicts={"1:recall": "FAIL"}, writeBinaryInRound=1, repair="agent"))  # repair="agent": a repairer that rewrites the whole file as binary is the old free-editing path (scope would put it back)
         self.assertEqual(paths(out), ["full", "full"])
-        out = run_scenario(scenario("f3-err", {"secondRead": False}, verdicts={"1:recall": "FAIL"}, breakBaseInRound=1))  # `diff` exits 2: there is no base to diff against (secondRead false: the second read needs the as-read copy this scenario deletes, and ends the run not passed)
+        out = run_scenario(scenario("f3-err", verdicts={"1:recall": "FAIL"}, breakBaseInRound=1))  # `diff` exits 2: there is no base to diff against (secondRead false: the second read needs the as-read copy this scenario deletes, and ends the run not passed)
         self.assertEqual(paths(out), ["full", "full"])
         out = run_scenario(scenario("f3-big", verdicts={"1:recall": "FAIL"}, repair_lines={1: 61}))  # over 60 changed lines
         self.assertEqual(paths(out), ["full", "full"])
@@ -675,7 +675,7 @@ class VouchFast(unittest.TestCase):
         self.assertEqual(paths(out), ["full", "diff-one"])
 
     def test_a_full_fallback_moves_the_diff_base_to_that_rounds_copy_and_a_diff_base_stays_the_last_full_read(self):
-        out = run_scenario(scenario("f4-move", {"secondRead": False}, verdicts=FAIL_R1_R2, breakBaseInRound=1, repair_lines={1: 2, 2: 2}))
+        out = run_scenario(scenario("f4-move", verdicts=FAIL_R1_R2, breakBaseInRound=1, repair_lines={1: 2, 2: 2}))
         self.assertEqual(paths(out), ["full", "full", "diff-one"])
         self.assertIn("/vouch-out/r2/report.md", brief_of(out, "read-r3-all"))  # the base is round 2's copy
         self.assertEqual(out["diffs"]["read-r3-all"].count("+repair r2 line"), 2)
@@ -1719,7 +1719,7 @@ LIST_2 = "- Line {n}: a reader said something is missing here. The addition did 
 
 def second_run(name, second=None, payload=None, doc=DOC, edits=None, reports=None, check="recall", **kw):
     """The scoped repair with two recall items on lines 3 and 4; the scripted second reader does what `second` says for round 1."""
-    return scoped_run(name, TWO_ITEMS, check=check, edits=TWO_EDITS if edits is None else edits, doc=doc, payload=payload, reports=reports, secondRead={1: second or {}}, **kw)
+    return scoped_run(name, TWO_ITEMS, check=check, edits=TWO_EDITS if edits is None else edits, doc=doc, payload={"secondRead": True, **(payload or {})}, reports=reports, secondRead={1: second or {}}, **kw)
 
 
 class VouchSecondRead(unittest.TestCase):
@@ -1775,7 +1775,7 @@ class VouchSecondRead(unittest.TestCase):
 
     def test_a_code_applied_change_the_second_reader_withdraws_goes_back_and_leaves_none_under_applied_by_code(self):
         report = 'Repairs\n1. [MATERIAL] Line 2: Change "5 rows" to "6 rows" (the table has 6).\n'
-        out = scoped_run("sr-code", report, check="precision", doc=DOC, secondRead={1: {"withdraw": ["Line 2"]}})
+        out = scoped_run("sr-code", report, check="precision", doc=DOC, payload={"secondRead": True}, secondRead={1: {"withdraw": ["Line 2"]}})
         self.assertEqual(out["finalText"], DOC + "\n- Line 2: a reader said part of this line does not stand. The correction did not pass a second read. Not checked.\n")
         brief = out["repairFiles"]["r1/REPAIR-BRIEF.md"]
         self.assertTrue(brief.startswith("## Applied by code (confirm each is in the file)\n- none\n"))
@@ -1817,15 +1817,35 @@ class VouchSecondRead(unittest.TestCase):
         self.assertEqual(next(r for r in on["rows"] if r["stage"] == "end")["withdrawn"], 0)
 
     def test_the_old_paths_never_start_a_second_reader_and_write_no_second_read_field(self):
-        for name, payload in (("sr-agent", {"repair": "agent"}), ("sr-all", {"gate": "all"}), ("sr-slow", {"fast": False, "gate": "all"}), ("sr-slow-sev", {"fast": False})):
-            out = run_scenario(scenario(name, payload, verdicts={"1:recall": "FAIL"}))
-            self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")], name)
-            for r in out["rows"]:
-                self.assertNotIn("second_read", r, name)
-                self.assertNotIn("withdrawn", r, name)
+        # once with no `secondRead` and once with `secondRead: true`: the flag changes nothing on a path that is not scoped or not fast
+        for flag in ({}, {"secondRead": True}):
+            for name, payload in (("sr-agent", {"repair": "agent"}), ("sr-all", {"gate": "all"}), ("sr-slow", {"fast": False, "gate": "all"}), ("sr-slow-sev", {"fast": False})):
+                out = run_scenario(scenario(name, {**payload, **flag}, verdicts={"1:recall": "FAIL"}))
+                self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")], (name, flag))
+                for r in out["rows"]:
+                    self.assertNotIn("second_read", r, (name, flag))
+                    self.assertNotIn("withdrawn", r, (name, flag))
+
+    # ---- P1: off by default
+    def test_a_run_that_does_not_name_the_second_read_runs_none_and_writes_none_of_its_keys(self):
+        out = scoped_run("sr-default", TWO_ITEMS, check="recall", edits=TWO_EDITS, doc=DOC)
+        self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 2))  # a run that failed early could not show the absence
+        self.assertEqual(repair_row(out)["repair_mode"], "scoped")  # the scoped repair ran
+        self.assertIn("repair-r1", [c["name"] for c in out["agentCalls"]])
+        self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")])
+        self.assertFalse([n for n in out["stepNames"] if "second-read" in n])
+        self.assertEqual(out["secondReads"], {})
+        self.assertFalse([k for k in out["repairFiles"] if "SECOND-READ" in k])
+        self.assertFalse([r for r in out["rows"] if r["stage"] == "reader" and r.get("path") == "second-read"])
+        for r in out["rows"]:
+            for key in ("second_read", "withdrawn", "changed_lines_judged", "second_read_no_verdict"):
+                self.assertNotIn(key, r, (r["stage"], key))
+        self.assertNotIn("not checked", out["result"]["summary"])
 
     def test_a_repair_that_changes_nothing_starts_no_second_reader(self):
-        out = scoped_run("sr-none", TWO_ITEMS, check="recall", doc=DOC, edits=[], secondRead={1: {}})
+        out = scoped_run("sr-none", TWO_ITEMS, check="recall", doc=DOC, edits=[], payload={"secondRead": True}, secondRead={1: {}})
+        self.assertIn("scope-r1", out["stepNames"])  # the second read was on: only the empty repair kept it from starting a reader
+        self.assertIs(repair_row(out)["second_read"], True)
         self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")])
         self.assertNotIn("log-r1-second-read", out["stepNames"])
         self.assertEqual((out["result"]["outcome"], repair_row(out)["outcome"]), ("repair-failed", "no-change"))
@@ -1904,7 +1924,7 @@ class VouchSecondRead(unittest.TestCase):
 
     def test_a_second_repair_adds_a_second_block_to_the_list_already_in_the_file(self):
         reports = {"1:recall": TWO_ITEMS, "2:recall": "Repairs\n1. [MATERIAL] Line 1: fix the title\n"}
-        out = run_scenario(scenario("sr-two", {"maxRounds": 3}, verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, reports=reports, fileText=DOC,
+        out = run_scenario(scenario("sr-two", {"maxRounds": 3, "secondRead": True}, verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, reports=reports, fileText=DOC,
                                     repairEdits={1: TWO_EDITS, 2: [{"replace": [1, "# Rows (title fixed)"]}]}, secondRead={1: {"withdraw": ["Line 4"]}, 2: {"withdraw": ["Line 1"]}}))
         want = DOC.replace("name: alpha", "name: alpha (owner: kit)") + "\n" + LIST_2.format(n=4) + "\n\n" + LIST_2.format(n=1) + "\n"
         self.assertEqual(out["finalText"], want)
