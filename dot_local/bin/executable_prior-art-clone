@@ -149,8 +149,10 @@ def unlock(folder):
 
 def remove_folder(folder, base, made):
     """Delete the run's folder. Returns (cleaned, safe): cleaned is read back from the disk, not assumed."""
+    if not os.path.lexists(folder):  # CMD removed it itself: nothing left to delete or to refuse
+        return True, True
     if not safe_to_delete(folder, base, made):
-        return not os.path.lexists(folder), False
+        return False, False
     try:
         unlock(folder)
     except OSError:  # a directory it cannot open may still be removable: try the delete anyway
@@ -256,11 +258,14 @@ def main(argv):
         say(f"refused: the temp directory {base} is under your home folder, and the clones would fill the home volume; unset TMPDIR or point it outside {Path.home()}")
         return finish(2, "tmp-under-home")
 
+    closing = []  # set once the delete is next: from then on a signal changes nothing
+
     def on_signal(signum, _frame):
-        raise Interrupted(128 + signum)
+        if not closing:
+            raise Interrupted(128 + signum)
 
     # Handlers and the try come before the folder exists, and signals wait while it is made, so no moment leaves a folder with nothing to delete it.
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
     folder, watch, made = None, None, None
     code, outcome = 0, "ok"
@@ -302,29 +307,24 @@ def main(argv):
                         outcome = "capped"
                     elif code != 0:
                         outcome = "cmd-failed"
-        except KeyboardInterrupt:
-            code, outcome = 130, "interrupted"
         except Interrupted as exc:
             code, outcome = exc.code, "interrupted"
-        finally:
-            try:
-                # A second Ctrl-C or SIGTERM must not cut the rest short.
-                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                    signal.signal(sig, signal.SIG_IGN)
-                if folder is not None:
-                    record["capped"] = outcome == "capped"
-                    if record["capped"]:
-                        code = 3
-                    watch = watch or SizeWatch(folder, poll)
-                    record["bytes"] = watch.bytes()  # the last read, after everything has stopped
-                    record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
-                    if record["capped"]:
-                        say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
-            except KeyboardInterrupt:  # a signal that landed before the handlers were ignored changes nothing here: the delete below still runs
-                code, outcome = 130, "interrupted"
-            except Interrupted as exc:
-                code, outcome = exc.code, "interrupted"
+        try:
+            # The last size read and the notes for the log. A signal still ends them (a `du` that never returns must not hold the run for good); the run
+            # then simply has less to log, and the delete below still happens.
+            if folder is not None:
+                record["capped"] = outcome == "capped"
+                if record["capped"]:
+                    code = 3
+                watch = watch or SizeWatch(folder, poll)
+                record["bytes"] = watch.bytes()  # the last read, after everything has stopped
+                record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
+                if record["capped"]:
+                    say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
+        except Interrupted as exc:
+            code, outcome = exc.code, "interrupted"
     finally:
+        closing.append(True)  # the first thing the delete does: after this no signal raises, so none can skip it
         signal.pthread_sigmask(signal.SIG_BLOCK, held)
         if folder is not None:
             cleaned, safe = remove_folder(folder, base, made)
