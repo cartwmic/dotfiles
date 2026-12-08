@@ -1,19 +1,45 @@
-# mutate.sh: run the suite against copies of the command with the delete, the cap or the signal handler cut out. Every mutant must be FAILED. Run from the repo root through kgate (it edits the file in place and restores it):
+#!/bin/sh
+# mutate.sh: run the suite against copies of the command with one protection cut out at a time. Every mutant must turn the suite red.
+# Exit 0 when the unmutated suite passes and every mutant was applied and killed; exit 1 otherwise. It edits the command in place and puts it back when it ends
+# or is interrupted, so run it on a throwaway copy of the tree: through kgate, from the repo root:
 #   run-and-wake -- kgate -- sh tests/prior-art-clone/mutate.sh
 set -u
 F=dot_local/bin/executable_prior-art-clone
-cp "$F" /tmp/pac-orig  # the pod's throwaway copy of the tree, not your checkout
+orig=$(mktemp /tmp/pac-orig.XXXXXX)
+out=$(mktemp /tmp/pac-out.XXXXXX)
+cp "$F" "$orig"
+trap 'cp "$orig" "$F"; rm -f "$orig" "$out"' EXIT
+trap 'exit 130' INT TERM
+survived=0
+broken=0
+suite() { python3 -m unittest discover -s tests/prior-art-clone >"$out" 2>&1; }
+summary() { grep -E '^(Ran|OK|FAILED|FAIL:|ERROR:)' "$out" | grep -v 'RedControls'; }
+
+echo "=== UNMUTATED"
+if suite; then summary; else summary; echo "NOT GREEN: the suite fails before any mutation"; broken=$((broken + 1)); fi
+
 run() {
   echo "=== MUTANT: $1"
-  cp /tmp/pac-orig "$F"
-  python3 - "$F" "$2" "$3" <<'PY'
+  cp "$orig" "$F"
+  if ! python3 - "$F" "$2" "$3" <<'PY'
 import sys
-p, old, new = sys.argv[1:]
-s = open(p).read(); assert old in s, old; open(p, "w").write(s.replace(old, new))
+path, old, new = sys.argv[1:]
+text = open(path).read()
+assert old in text, "text to cut not found: " + old
+open(path, "w").write(text.replace(old, new))
 PY
-  python3 -m unittest discover -s tests/prior-art-clone 2>&1 | grep -E '^(FAIL|ERROR):|^Ran|^OK|^FAILED' | grep -v 'RedControls'
+  then
+    echo "NOT APPLIED"
+    broken=$((broken + 1))
+    return
+  fi
+  if suite; then
+    echo "SURVIVED: the suite stayed green"
+    survived=$((survived + 1))
+  fi
+  summary
 }
-echo "=== UNMUTATED"; python3 -m unittest discover -s tests/prior-art-clone 2>&1 | grep -E '^Ran|^OK|^FAILED'
+
 run "no delete" "cleaned, safe = remove_folder(folder, base, made)" "cleaned, safe = False, True"
 run "no cap" "if watch.bytes() > cap_bytes:" "if False:"
 run "no signal handler" "signal.signal(sig, on_signal)" "pass"
@@ -27,4 +53,8 @@ run "no resolved temp dir" "base = os.path.realpath(tempfile.gettempdir())" "bas
 run "no nice" "if shutil.which(tool[0]) for word in tool" "if False for word in tool"
 run "no backoff" "self.interval = max(self.floor, 4 * took)" "self.interval = self.floor"
 run "no home check" 'if home != Path("/") and Path(base).is_relative_to(home):' "if False:"
-cp /tmp/pac-orig "$F"
+run "no du error handling" "except OSError:  # no du to run" "except ZeroDivisionError:  # no du to run"
+run "no signal code mapping" "code = 128 - code if code < 0 else code" "code = code"
+
+echo "=== mutants that stayed green: $survived; not applied or suite not green: $broken"
+[ "$survived" -eq 0 ] && [ "$broken" -eq 0 ]

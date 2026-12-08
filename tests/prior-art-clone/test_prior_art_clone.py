@@ -285,6 +285,37 @@ class PriorArtClone(Harness):
         self.assertGreaterEqual(rec["walks"], 2)
         self.assertGreater(rec["walk_seconds"], 0)
 
+    # --- no du, and a command killed by a signal
+
+    def test_a_missing_du_is_said_once_and_the_folder_is_still_deleted(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.root / "no-such-du"))
+        self.assertEqual(code, 0)
+        self.assertEqual(err.count("cannot read the size of the folder"), 1)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["size_unreadable"], rec["cleaned"]), (True, True))
+
+    def run_without_nice(self, **env):
+        """Runs with a PATH that has the few tools the stub git and CMD need, but no nice or ionice, so a missing du raises instead of being reported by nice."""
+        tools = self.root / "bin"
+        tools.mkdir()
+        for name in ("mkdir", "dd", "true"):
+            (tools / name).symlink_to(shutil.which(name))
+        return self.run_to_end(["file:///x/one", "--", str(tools / "true")], PATH=str(tools), PRIOR_ART_DU=str(self.root / "no-such-du"), **env)
+
+    def test_a_du_that_cannot_be_started_does_not_leave_the_folder_behind(self):
+        code, _out, err = self.run_without_nice(STUB_MIB="0")
+        self.assertEqual(code, 0)
+        self.assertIn("cannot read the size of the folder", err)
+        self.assertEqual(self.folders(), [])
+
+    def test_a_command_killed_by_a_signal_exits_with_128_plus_the_signal(self):
+        for sig in ("TERM", "KILL"):
+            with self.subTest(sig=sig):
+                code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"kill -{sig} $$"])
+                self.assertEqual(code, 128 + getattr(signal, "SIG" + sig))
+                self.assertEqual(self.folders(), [])
+
     # --- the temp directory
 
     def test_a_temp_directory_under_the_home_folder_is_refused(self):
@@ -434,6 +465,21 @@ class RedControls(Harness):
         self.mutant("signal.pthread_sigmask(signal.SIG_BLOCK, held)", "pass")
         self.signal_during_mkdtemp()
         self.assertEqual(len(self.folders()), 1)
+
+    def test_without_the_du_error_handling_a_missing_du_leaves_the_folder(self):
+        self.mutant("except OSError:  # no du to run", "except ZeroDivisionError:  # no du to run")
+        tools = self.root / "bin"
+        tools.mkdir()
+        for name in ("mkdir", "dd", "true"):
+            (tools / name).symlink_to(shutil.which(name))
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", str(tools / "true")], PATH=str(tools), PRIOR_ART_DU=str(self.root / "no-such-du"), STUB_MIB="0")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self.folders()), 1)
+
+    def test_without_the_signal_code_mapping_a_killed_command_exits_with_a_negative_code(self):
+        self.mutant("code = 128 - code if code < 0 else code", "code = code")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "kill -TERM $$"])
+        self.assertNotEqual(code, 128 + signal.SIGTERM)
 
     def test_without_the_home_check_the_run_goes_ahead_in_the_home_folder(self):
         self.mutant('if home != Path("/") and Path(base).is_relative_to(home):', "if False:")
