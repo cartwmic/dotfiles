@@ -32,6 +32,7 @@ EXPECTED_FILES = (
     "stewards.ts",
     "change.ts",
     "vouch.ts",
+    "decision.ts",
 )
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
@@ -587,7 +588,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -603,7 +604,7 @@ const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PAS
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
-const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false,
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined,
   // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
   // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
   // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
@@ -743,12 +744,28 @@ class Suspended extends Error {
 const suspendsAt = (name) => typeof script.suspendAt === 'function' && script.suspendAt(name);
 // While T3 runs a workflow's `onEnd` (the reserved "onEnd" step on a cancel) there is no run context: step, agent and ask are refused, as they are there.
 let inOnEnd = false;
+// The workflow and the run id that are executing now (the stand-in `ask` checks `kind` against the workflow's `asks` and records an open card against the run).
+let curWorkflow = '';
+let curRunId = '';
 const noRunContext = (what) => { if (inOnEnd) throw new Error(`${what} was called inside onEnd, which has no run context`); };
 
 const T3 = {
   workflow: (name, opts, body) => {
     if (typeof body !== 'function') throw new Error(`${name}: workflow body must be Effect.fn`);
+    // the loader's own check: `asks` is { <kind>: "<non-empty label>" }
+    if (opts && opts.asks !== undefined) {
+      for (const [kind, label] of Object.entries(opts.asks)) if (typeof label !== 'string' || label.trim() === '') throw new Error(`${name}: asks.${kind} must be a non-empty string label`);
+    }
     registered.push({ name, opts, body });
+  },
+  // T3's key-value store: a journaled step reads it (`yield* T3.store.entry(key, schema).get` is an Option). Outside a step it throws, as the real one does.
+  store: {
+    entry: (key, _schema) => ({
+      get: mkYieldable(() => {
+        if (!inStep) throw new Error(`T3.store.entry(${key}).get was called outside a step`);
+        return script.store.has(key) ? Option.some(script.store.get(key)) : Option.none();
+      }),
+    }),
   },
   step: (name, _opts, eff) => {
     stepReturns[name] = _opts && _opts.returns; // the schema the code registered for this step, so a test can decode an old journal against it
@@ -787,7 +804,29 @@ const T3 = {
     },
     { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => { noRunContext(`agent.try(${name})`); if (suspendsAt(name)) throw new Suspended(name); return runAgent(name, opts); }); } },
   ),
-  ask: (_name, _opts) => mkYieldable(() => { noRunContext(`ask(${_name})`); if (suspendsAt(_name)) throw new Suspended(_name); asks.push({ name: _name, opts: _opts }); if (script.beforeAsk) script.beforeAsk(_name); if (script.timeoutAsks.has(_name)) return Option.none(); const a = script.answer(_name); return Option.some(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }); }),
+  ask: (_name, _opts) => mkYieldable(() => {
+    noRunContext(`ask(${_name})`);
+    // T3 throws (the run pauses, no card opens) on a link that is not `{ label, url }` with a non-blank label and an http or https url; a stand-in must not see a workflow-only option either
+    if (_opts && _opts.links !== undefined) {
+      const okLink = (l) => { if (!l || typeof l.label !== 'string' || l.label.trim() === '' || typeof l.url !== 'string') return false; try { return ['http:', 'https:'].includes(new URL(l.url).protocol); } catch { return false; } };
+      if (!Array.isArray(_opts.links) || !_opts.links.every(okLink)) throw new Error(`ask(${JSON.stringify(_name)})'s links are \`{ label, url }\`, each with an http or https url.`);
+    }
+    if (_opts && _opts.notify !== undefined) throw new Error(`ask(${_name}): unknown option notify (a workflow-only option: the wrapper must strip it)`);
+    // the loader's own check: `kind` must be a key of the running workflow's `asks`
+    const wf = curWorkflow ? registered.find((w) => w.name === curWorkflow) : null;
+    if (wf && _opts && _opts.kind !== undefined && !(wf.opts.asks && Object.prototype.hasOwnProperty.call(wf.opts.asks, _opts.kind))) throw new Error(`ask(${_name}): kind ${JSON.stringify(_opts.kind)} is not a key of the workflow's asks`);
+    if (suspendsAt(_name)) { script.openCards.push({ name: _name, opts: _opts, run: curRunId, askedAt: new Date().toISOString() }); throw new Suspended(_name); }
+    asks.push({ name: _name, opts: _opts });
+    if (script.beforeAsk) script.beforeAsk(_name);
+    if (script.timeoutAsks.has(_name)) return Option.none();
+    // T3 stamps who answered on the answer value: `answeredBy` is the TITLE of the signalling thread (script.threadTitles[env T3CODE_THREAD_ID], else 'Decision inbox: test') and `answeredAt` is the time.
+    // Neither is caller-controlled: whatever a scripted or signalled answer says for them is dropped, as real T3 does.
+    const stamp = (o) => ({ ...o, answeredBy: script.answeredBy(_name), answeredAt: new Date().toISOString() });
+    // The stand-in delivers whatever a scenario scripts, including a bare string, null or array. Whether real T3 refuses those at signal time is an assumption, not probed; what was probed (T3 0.1.16) is a bad choice, a missing required reason and a non-JSON value.
+    if (script.hasRawAnswer) { const raw = script.rawAnswer; return Option.some(raw && typeof raw === 'object' && !Array.isArray(raw) ? stamp(raw) : raw); }
+    const a = script.answer(_name);
+    return Option.some(stamp(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }));
+  }),
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   pullRequests: {
@@ -1047,6 +1086,7 @@ const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
 loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
+loadTs(path.join(wfDir, 'decision.ts'), globals);
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
@@ -1055,8 +1095,11 @@ function run(name, payload) {
   seenSteps = new Set();
   seenAgents = new Set();
   const from = agentCalls.length;
-  const result = runEffectSync(wf.body(payload));
-  return { result, calls: agentCalls.slice(from) };
+  curWorkflow = name;
+  try {
+    const result = runEffectSync(wf.body(payload));
+    return { result, calls: agentCalls.slice(from) };
+  } finally { curWorkflow = ''; }
 }
 
 // The same, for a workflow that awaits a command: the result is the awaited value.
@@ -1071,8 +1114,12 @@ async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
   seenAgents = new Set();
   const from = agentCalls.length;
   if (payload && payload.projectPath) script.repo = payload.projectPath;
-  const result = await runEffectSync(wf.body(payload, { id: runId }));
-  return { result, calls: agentCalls.slice(from), runId };
+  curWorkflow = name;
+  curRunId = runId;
+  try {
+    const result = await runEffectSync(wf.body(payload, { id: runId }));
+    return { result, calls: agentCalls.slice(from), runId };
+  } finally { curWorkflow = ''; curRunId = ''; }
 }
 // A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
 async function runUntilSuspended(name, payload) {

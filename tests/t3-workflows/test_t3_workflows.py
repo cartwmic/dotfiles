@@ -1793,7 +1793,7 @@ class SuiteReceiptTests(unittest.TestCase):
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_no_workflow_writes_a_model_or_instance_id(self):
-        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts"):
+        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts"):
             hits = re.findall(r"""["'`](?:claude|gemini|seat)-[\w.-]*""", workflow_source(name))
             self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from seats/models.json")
 
@@ -1801,7 +1801,7 @@ class T3WorkflowsTests(unittest.TestCase):
         for name in EXPECTED_FILES:
             self.assertTrue((WF_DIR / name).is_file(), f"missing workflow file: {name}")
         data = run_harness("contract", CONTRACT, extra=(json.dumps((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)), json.dumps(REMOVED_STEWARDS), json.dumps(EXPECTED_USER_TIMERS), json.dumps(EXPECTED_T3_TASKS), json.dumps(list(EXPECTED_T3_REMINDERS))))
-        for name in (*EXPECTED_SCHEDULED, "merge-gate", "change", "vouch"):
+        for name in (*EXPECTED_SCHEDULED, "merge-gate", "change", "vouch", "decision"):
             self.assertIn(name, data["workflows"])
         for name in REMOVED_STEWARDS:
             self.assertNotIn(name, data["workflows"])
