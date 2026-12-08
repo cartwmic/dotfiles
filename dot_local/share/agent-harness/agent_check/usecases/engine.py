@@ -289,7 +289,7 @@ def _evaluate_rule(
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-off", "")
 
     if spec.skip_on_workflow and (session or "").startswith(WORKFLOW_SESSION_PREFIX):
-        record(
+        log.record_action(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -354,13 +354,13 @@ def _evaluate_rule(
         # A second, deterministic stage: the classifier only says "this is a hand-off"; the files and links it names are looked up through the verifier port.
         art = _check_artifact_refs(text=text, cwd=cwd, verifier=verifier, remaining_s=remaining_s)
         if art.kind == "vouched":
-            record(
+            log.record_action(
                 action_id=action_id, utc=utc, action=action_name, rule=spec.name, playbook_id=spec.playbook_id, model=verdict.model, mode=mode.value,
                 outcome="pass-vouched", confidence=verdict.confidence, duration_ms=now_ms() - t0, session=session, **usage_kw,
             )
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass-vouched", "")
         if art.kind == "error":
-            record(
+            log.record_action(
                 action_id=action_id, utc=utc, action=action_name, rule=spec.name, playbook_id=spec.playbook_id, model=verdict.model, mode=mode.value,
                 outcome="verify-error-let-through", confidence=verdict.confidence, duration_ms=now_ms() - t0, session=session, error=scrub_secrets(art.detail)[:240], **usage_kw,
             )
