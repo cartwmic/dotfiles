@@ -50,9 +50,12 @@ REPO = os.path.dirname(HERE)
 
 
 def test_file(path):
-    """The repo-relative path of a junit `file` attribute, so two files named index.test.ts stay two ids; a path outside the repo keeps its basename."""
-    if path and os.path.isabs(path) and os.path.commonpath([REPO, path]) == REPO:
-        return os.path.relpath(path, REPO)
+    """The repo-relative path of a junit `file` attribute, so two files named index.test.ts stay two ids. A relative path (bun writes them) is read from the repo root; a path outside the repo keeps its basename."""
+    if not path:
+        return ""
+    full = os.path.normpath(path if os.path.isabs(path) else os.path.join(REPO, path))
+    if os.path.commonpath([REPO, full]) == REPO:
+        return os.path.relpath(full, REPO)
     return os.path.basename(path)
 
 

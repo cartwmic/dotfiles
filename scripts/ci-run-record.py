@@ -56,8 +56,10 @@ def log_record(text):
         "macos_pool_wall": find(r"--- \d+ commands, \d+ at a time, (\d+) s wall"),
         "macos_pool_cpu": find(r"--- \d+ commands, \d+ at a time, \d+ s wall, (\d+) cpu-s"),
     }
-    rec["units"] = unit_rows(text) or None   # null, not an empty list, when the log holds no table
-    rec["longest_unit"] = max(rec["units"], key=lambda u: u["wall"]) if rec["units"] else None
+    every = unit_rows(text)
+    # null, not an empty list, when the log holds no table. The longest unit is read from every row, not the top 25 by CPU: a wait-bound unit has little CPU.
+    rec["longest_unit"] = max(every, key=lambda u: u["wall"]) if every else None
+    rec["units"] = unit_rows_kept(every) or None
     counts = re.findall(r"^(?:\S+\t.*?\t)?(?:﻿)?(?:\S+Z )?  (\S+): (\d+) ran, (\d+) skipped$", text, re.M)
     rec["ran"] = sum(int(r) for _, r, _ in counts) if counts else None
     rec["skipped"] = sum(int(s) for _, _, s in counts) if counts else None
@@ -68,9 +70,16 @@ UNIT_ROW = re.compile(r"^(?:\S+\t.*?\t)?(?:\ufeff)?(?:\S+Z )? +(\d+\.\d) +(\d+\.
 MAC_ROW = re.compile(r"^(?:\S+\t.*?\t)?(?:\ufeff)?(?:\S+Z )? *(\d+) s  cpu +(\d+|\?)  exit (\d+)  (\S.*?)\s*$")
 
 
-def unit_rows(text, keep=25):
-    """The units of ci-par's `unit-cpu` table (Linux: cpu, wall, cpu/wall, name) and of the macOS pool's table (wall, cpu), by CPU, at most `keep`
-    of them: {"platform", "name", "cpu", "wall", "ratio"}. A row that does not match is left out; none is made up."""
+def unit_rows_kept(rows, keep=25, keep_wall=10):
+    """The log keeps the `keep` units with most CPU and the `keep_wall` with most wall (a long, idle unit is not heavy on CPU), the CPU ones first."""
+    by_cpu = rows[:keep]
+    seen = {(r["platform"], r["name"]) for r in by_cpu}
+    return by_cpu + [r for r in sorted(rows, key=lambda r: r["wall"], reverse=True)[:keep_wall] if (r["platform"], r["name"]) not in seen]
+
+
+def unit_rows(text, keep=None):
+    """Every unit of ci-par's `unit-cpu` table (Linux: cpu, wall, cpu/wall, name) and of the macOS pool's table (wall, cpu), by CPU, at most `keep`
+    of them when given: {"platform", "name", "cpu", "wall", "ratio"}. A row that does not match is left out; none is made up."""
     rows = []
     for line in text.splitlines():
         m = UNIT_ROW.match(line)
