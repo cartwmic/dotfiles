@@ -240,7 +240,7 @@ class Signals:
 
 
 def take_lock(key, sig, wait_s, poll_s):
-    """(fd or None, waited, expired). fd is held until the process ends. Raises Stopped when a signal ends the wait."""
+    """(fd or None, waited, expired). The caller closes fd (that lets the lock go). Raises Stopped when a signal ends the wait."""
     folder = os.path.join(receipts_dir(), "locks")
     os.makedirs(folder, exist_ok=True)
     fd = os.open(os.path.join(folder, key + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
@@ -383,25 +383,29 @@ def cmd_run(args):
         fd, waited, expired = take_lock(key, sig, lock_wait, lock_poll)
     except Stopped:
         return finish(128 + sig.signum, "interrupted", reason="stopped while waiting for the lock")
-    if expired:
-        print("suite-receipt: the lock wait ran out; running anyway", file=sys.stderr)
-    rec = read_receipt(key, tree)
-    if rec:
-        return hit(rec, "hit-after-wait" if waited else "hit")
-    code = run_kgate(argv, sig)
-    flags = {"lock_wait_expired": expired}
-    if code != 0 or sig.signum is not None:
+    try:   # the lock is let go when this run is over and has written its receipt and its log line, so a run that follows in this process does not wait on it
+        if expired:
+            print("suite-receipt: the lock wait ran out; running anyway", file=sys.stderr)
+        rec = read_receipt(key, tree)
+        if rec:
+            return hit(rec, "hit-after-wait" if waited else "hit")
+        code = run_kgate(argv, sig)
+        flags = {"lock_wait_expired": expired}
+        if code != 0 or sig.signum is not None:
+            return ran(code, **flags)
+        try:
+            after = tr.hash()
+        except Exception:
+            after = None
+        if after != tree:
+            print("suite-receipt: the tree changed while kgate ran; no receipt", file=sys.stderr)
+            return ran(code, tree_changed=True, **flags)
+        write_receipt(key, {"key": key, "utc": utc(), "suite": suite, "tree": tree, "rel_cwd": tr.rel_cwd, "argv": argv,
+                            "seconds": round(time.monotonic() - t0, 3)})
         return ran(code, **flags)
-    try:
-        after = tr.hash()
-    except Exception:
-        after = None
-    if after != tree:
-        print("suite-receipt: the tree changed while kgate ran; no receipt", file=sys.stderr)
-        return ran(code, tree_changed=True, **flags)
-    write_receipt(key, {"key": key, "utc": utc(), "suite": suite, "tree": tree, "rel_cwd": tr.rel_cwd, "argv": argv,
-                        "seconds": round(time.monotonic() - t0, 3)})
-    return ran(code, **flags)
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 # ---------------------------------------------------------------- status, report
