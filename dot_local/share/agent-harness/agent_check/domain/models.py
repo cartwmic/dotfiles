@@ -33,6 +33,8 @@ class RuleSpec:
     playbook_id: str
     question: str
     default_mode: CheckMode = CheckMode.COUNT
+    # True: the rule has no job on a workflow thread (session id starts `workflow:`), so the engine skips it there.
+    skip_on_workflow: bool = False
 
 
 # `unvouched-artifact` (Phase 4 slice 1.2): the classifier says whether a reply hands off a newly created sign-off-worthy artifact; if yes, the engine
@@ -79,6 +81,7 @@ STOP_RULES: Dict[str, RuleSpec] = {
             "design for the owner without linking a published shartifacts URL?"
         ),
         default_mode=CheckMode.ONCE,
+        skip_on_workflow=True,
     ),
     UNVOUCHED_ARTIFACT_RULE.name: UNVOUCHED_ARTIFACT_RULE,
 }

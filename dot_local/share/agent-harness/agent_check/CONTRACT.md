@@ -49,7 +49,7 @@ Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python std
 Three of the four stop rules and `intent-preservation` start in `once` mode (`unvouched-artifact` ships in `count`, see below): the first flagged reply or intent check of a turn is refused (exit 2) and the retry of that turn goes through (`let-through`). Each was graduated rule by rule (`default_mode=CheckMode.ONCE` on its `RuleSpec` in `domain/models.py`) after its gold set benched `ELIGIBLE` against the real model (2026-12-03: unverified-assertion, quantitative-show-work and unlinked-report precision 1.000 on 40y/40n; intent-preservation 0.961 precision, 98.0% recall on 50y/50n). The `RuleSpec` dataclass default stays `count`, so a new rule starts in shadow mode (logging, exit 0) until it earns its own line.
 - `unverified-assertion` (playbook `752e92b4`)
 - `quantitative-show-work` (playbook `8c62d5fa`)
-- `unlinked-report` (playbook `bb26e236`)
+- `unlinked-report` (playbook `bb26e236`). It is skipped on workflow threads (session id starts `workflow:`), because nobody reads those as a report: outcome `skipped-workflow`, exit 0, no classifier call. The other rules still run there.
 - `unvouched-artifact` (playbook `7a6b8cfe`; `count` until it benches ELIGIBLE and `dotfiles#1324` passes its exit gate; details below)
 - `intent-preservation` (playbook `cd5df9fd`, invoked via `agent-check intent`)
 - `claim-check` (playbook `5e3b1a97`, invoked via `agent-check claim-check`; default mode `always`, because it only runs when called on purpose). It was `agent-check vouch` until F1.1; the name `vouch` now belongs to the standalone byte-bound 3-reader command (`dot_local/share/vouch/vouch/CONTRACT.md`). `claim-check` is one cheap classifier call and is never sign-off.
@@ -115,7 +115,7 @@ A sign-off document must not reach the owner unvouched, on a publish (the `shart
   - Target: error rate at most 0.1% over 24 h, and no error row in a bench of the five gold sets. Between 0.1% and 2%: read the causes. Mostly timeouts: raise `STOP_TIMEOUT_S` (a constant in `adapters/openrouter.py`; the frozen Claude and Codex commands do not change). Mostly 5xx: provider side, note it. Above 2% in any 24 h: run the rollback in "Built-in Rules & Modes".
 
 ## Stop Hook & Exit Codes
-- `0` — pass, `skipped-off`, `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
+- `0` — pass, `skipped-off`, `skipped-workflow` (`unlinked-report` on a `workflow:` session), `counted`, `let-through`, `pass-retry` (`stop_hook_active: true`), or `error-let-through` (fail-open on missing key, timeout, HTTP error, invalid JSON).
 - `2` — refusal (or `NOT_ELIGIBLE` on `bench` / invalid arguments). Refusal stderr always names the rule, playbook ID, and off-switch (`C48=0`).
 - When Claude Code passes `{"stop_hook_active": true, ...}` on stdin, `agent-check stop` logs `pass-retry` and exits `0` immediately so Stop hooks never loop.
 

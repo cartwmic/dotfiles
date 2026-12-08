@@ -842,6 +842,8 @@ workflow(
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
         appendStageLog(payload.name, "explore-and-plan", "completed", Date.now() - exploreMark.startedAtMs);
+        // Probe: key names of the planner step result only (never its text), to learn whether a plan-file field exists.
+        appendStageLog(payload.name, "explore-and-plan", "result-keys", undefined, { keys: Object.keys((plan as Record<string, unknown> | null | undefined) ?? {}).sort() });
         return { ok: true };
       }),
     );

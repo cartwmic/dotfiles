@@ -24,6 +24,9 @@ from agent_check.domain.models import (
     validate_model,
 )
 
+# A T3 workflow thread logs as `workflow:<hash>`. Nobody reads it as a report, so a rule with `skip_on_workflow` has no job there.
+WORKFLOW_SESSION_PREFIX = "workflow:"
+
 SECRET_RE = re.compile(
     r"(sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|op://[^\s\"']+)"
 )
@@ -212,6 +215,22 @@ def _evaluate_rule(
             session=session,
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-off", "")
+
+    if spec.skip_on_workflow and (session or "").startswith(WORKFLOW_SESSION_PREFIX):
+        log.record_action(
+            action_id=action_id,
+            utc=utc,
+            action=action_name,
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
+            model=model,
+            mode=mode.value,
+            outcome="skipped-workflow",
+            confidence=None,
+            duration_ms=now_ms() - t0,
+            session=session,
+        )
+        return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-workflow", "")
 
     try:
         verdict = classifier.classify(model, spec.question, text)
