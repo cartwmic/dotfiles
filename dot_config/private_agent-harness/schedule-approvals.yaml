@@ -92,6 +92,14 @@ schedules:
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
     notes: "Review-gaps disposition every third day (skipped within 3 days of a completed run), read-only."
+  steward-obligations:
+    kind: t3-workflow
+    schedule: "daily 04:00"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-08"
+    notes: "Daily audit of dropped asks and obligations in Main, Coordinator and lead threads, shartifacts comments, PRs and Plane items. Haiku swarm, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when nothing is new."
   link-renew-daily:
     kind: t3-workflow
     schedule: "daily 05:15"
