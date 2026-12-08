@@ -395,6 +395,7 @@ python3 scripts/ci-par.py \
   tests/triaging-automated-review \
   tests/pnpm-store \
   tests/omarchy-remote-unlock \
+  tests/reading-review \
   tests/reviewing-prs || status=1
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,

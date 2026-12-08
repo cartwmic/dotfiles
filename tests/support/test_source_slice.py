@@ -71,6 +71,10 @@ RENDERED = [
     # tests/axon-playbook
     ".chezmoiexternal.toml",
     "dot_local/share/agent-harness/external-skills/coordinator/symlink_model-fit.tmpl",
+    # tests/shx (test_skill.py)
+    "dot_local/share/agent-harness/canonical/skills/using-shartifacts/SKILL.md.tmpl",
+    # tests/reading-review (test_skill.py)
+    "dot_local/share/agent-harness/canonical/skills/reading-review/SKILL.md.tmpl",
     # tests/computer-use-seat
     "dot_local/share/agent-harness/canonical/skills/using-computer/SKILL.md.tmpl",
     "dot_claude/fleet/seat-computer.json.tmpl",
