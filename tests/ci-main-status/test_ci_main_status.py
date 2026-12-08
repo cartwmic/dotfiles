@@ -3816,7 +3816,12 @@ class CommitWrittenByHand(unittest.TestCase):
         for sha in [*made, *template_repo()[1].values()]:
             for question in (["log", "-1", "--format=%B", sha], ["log", "-1", "--format=%cI", sha], ["rev-list", "--parents", "-n", "1", sha], ["rev-parse", sha + "^{tree}"]):
                 real = subprocess.run(["git", "-C", str(src), *question], capture_output=True, text=True)
-                self.assertEqual(_read_from_objects(["git", "-C", str(src), *question]), (real.returncode, real.stdout), question)
+                answered = _read_from_objects(["git", "-C", str(src), *question])
+                if question[2:3] == ["--format=%cI"]:   # a newer git writes UTC as Z, an older one as +00:00: the same time and offset either way (the fake gh reads both)
+                    when = [datetime.datetime.fromisoformat(out.strip().replace("Z", "+00:00")) for out in (answered[1], real.stdout)]
+                    self.assertEqual((answered[0], when[0], when[0].utcoffset()), (real.returncode, when[1], when[1].utcoffset()), question)
+                else:
+                    self.assertEqual(answered, (real.returncode, real.stdout), question)
                 asked += 1
         for ancestor, tip in ((made[0], made[-1]), (made[-1], made[0]), (made[3], made[3]), (template_repo()[1]["c1"], made[-1]), (template_repo()[1]["s1"], template_repo()[1]["m"]),
                               (template_repo()[1]["s1"], template_repo()[1]["c2"]), (made[0], template_repo()[1]["c3"])):
