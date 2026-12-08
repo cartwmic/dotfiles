@@ -138,8 +138,9 @@ class Harness(unittest.TestCase):
 
 
     def signal_during_kill_group(self):
-        """Runs the real main() on a CMD that passes the cap, with os.killpg wrapped to send SIGTERM to itself right after it has stopped CMD's group, and
-        lists the steps taken ('wait:NAME' is a finished wait for process NAME): the wait for CMD that follows the stop must still happen."""
+        """Runs the real main() on a CMD that stays running while the size read fails in a way nobody planned for (so no signal has set the closing flag), with
+        os.killpg wrapped to send SIGTERM to itself right after it has stopped CMD's group, and lists the steps taken ('wait:NAME' is a finished wait for
+        process NAME): the wait for CMD that follows the stop must still happen."""
         driver = (
             "import importlib.machinery, importlib.util, os, signal, subprocess, sys\n"
             "loader = importlib.machinery.SourceFileLoader('pac', sys.argv[1])\n"
@@ -157,7 +158,16 @@ class Harness(unittest.TestCase):
             "    events.append('wait:' + os.path.basename(self.args[0]))\n"
             "    return r\n"
             "os.killpg, subprocess.Popen.wait = killpg, wait\n"
-            "mod.main(sys.argv[2:])\n"
+            "real_bytes = mod.SizeWatch.bytes\n"
+            "def read(self):\n"
+            "    if os.path.exists(os.environ['STUB_DIR'] + '/arm'):\n"
+            "        raise RuntimeError('a size read nobody planned for')\n"
+            "    return real_bytes(self)\n"
+            "mod.SizeWatch.bytes = read\n"
+            "try:\n"
+            "    mod.main(sys.argv[2:])\n"
+            "except BaseException:\n"
+            "    pass\n"
             "print(' '.join(events))\n"
         )
         done = subprocess.run([sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "sh", "-c",
