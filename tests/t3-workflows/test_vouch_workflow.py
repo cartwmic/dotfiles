@@ -1817,7 +1817,7 @@ class VouchSecondRead(unittest.TestCase):
         self.assertEqual(next(r for r in on["rows"] if r["stage"] == "end")["withdrawn"], 0)
 
     def test_the_old_paths_never_start_a_second_reader_and_write_no_second_read_field(self):
-        for name, payload in (("sr-agent", {"repair": "agent"}), ("sr-all", {"gate": "all"}), ("sr-slow", {"fast": False, "gate": "all"})):
+        for name, payload in (("sr-agent", {"repair": "agent"}), ("sr-all", {"gate": "all"}), ("sr-slow", {"fast": False, "gate": "all"}), ("sr-slow-sev", {"fast": False})):
             out = run_scenario(scenario(name, payload, verdicts={"1:recall": "FAIL"}))
             self.assertFalse([c for c in out["agentCalls"] if c["name"].startswith("second-read")], name)
             for r in out["rows"]:

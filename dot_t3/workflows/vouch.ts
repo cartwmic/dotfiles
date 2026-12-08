@@ -31,8 +31,8 @@
 //    not passed with the file back at the as-read bytes), keeps only the confirmed changes through `rebuild(adjacent=False)`, and appends a "Not checked" list (one fixed sentence per withdrawn line, by the check that raised it) at the end of the file.
 //    It also rebuilds REPAIR-BRIEF.md: every item that cites a withdrawn line moves to "Withdrawn at the second read: not to be applied" (item and final-file line numbers only), so round 2 never reads it as unapplied; round 2 is unchanged.
 //    Every file `confirm` reads is a private copy taken in `scope-rN` (`second-read-snap/`), its sha checked after the reader finished; a reader's edit to the owner's file, the as-read copy, the plan or the brief never reaches the record
-//    (a changed snapshot ends the run `repair-failed`, reason `tampered`). Rows: the `reader` row of the second reader (`path: "second-read"`); on `repair` rows `second_read`, and when a read happened `changed_lines_judged`, `confirmed`, `withdrawn`
-//    (keys), `withdrawn_lines` (final-file numbers), `second_read_no_verdict`, `second_read_ms`; `start` rows carry `second_read`; the `end` row `withdrawn` (lines listed in the passed file). The end notice says "N lines not checked".
+//    (a changed snapshot ends the run `repair-failed`, reason `tampered`). Rows: the `reader` row of the second reader (`path: "second-read"`); on `repair` rows `second_read` (only when `fast` is on; `fast: false` rows get no such key), and when a read happened `changed_lines_judged`, `confirmed`, `withdrawn`
+//    (keys), `withdrawn_lines` (final-file numbers), `second_read_no_verdict`, `second_read_ms`; `start` rows carry `second_read` (same rule); the `end` row `withdrawn` (lines listed in the passed file). The end notice says "N lines not checked".
 //  - lineage (workflow_clients/vouch-lineage.ts): rounds are counted per real file path across launches, in agent-ops/vouch-lineage.jsonl. At 2 x maxRounds with MATERIAL items still open the run ends `non-converging`
 //    and tells the Coordinator; the next launch on that file is refused until the payload's `resetLineage` gives a reason. Every launch takes a lock on the file (and a default folder `vouch-out-<run name>-<UTC stamp>`), so two
 //    launches on one file are refused while the first is live (heartbeat, no pid).
@@ -522,7 +522,7 @@ workflow(
         let startHolder = "";
         const fail = (outcome: string, detail: string) => {
           releaseLocks(claimed, startHolder);
-          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", second_read: secondOn } : {}) });
+          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...(fast ? { second_read: secondOn } : {}) } : {}) });
           appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort, gate, residuals: [], lineage_rounds: lineageSeen });
           return { ok: false, outcome, detail, seatsJson: "", outDir: "", realFile: file, holder: "", lockPathsJson: "[]", lineageBase: 0, lineageLimit: 0 };
         };
@@ -590,7 +590,7 @@ workflow(
           base0 = 0;
           limit = 2 * maxRounds;
         }
-        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", second_read: secondOn } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
+        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...(fast ? { second_read: secondOn } : {}) } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
         return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
       }),
     );
@@ -1017,7 +1017,7 @@ workflow(
       const repairCounts = (plan: RepairPlan | null, res: ScopeOut | null) => ({
         mechanical_applied: plan?.mechanical_applied.length ?? 0, agent_items: plan?.agent_items.length ?? 0, unapplied: res?.unapplied.length ?? 0, out_of_scope_reverted: res?.out_of_scope_reverted ?? 0,
         uncited: plan?.uncited.length ?? 0, conflict_skipped: plan?.conflict_skipped.length ?? 0, not_applied_no_anchor: plan?.not_applied_no_anchor.length ?? 0, already_applied: plan?.already_applied.length ?? 0,
-        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped", second_read: secondOn,
+        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped", ...(fast ? { second_read: secondOn } : {}),
       });
       const built = yield* step(
         `prepare-repair-r${rd}`,
