@@ -9,7 +9,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent, daily, every } = T3;
@@ -898,11 +898,18 @@ interface Candidates {
   threadsInfo: string;
   stewardsInfo: string;
   churnInfo: string;
+  // Quiet threads (see collectQuiet). Never part of the candidate count and never sent to triage: `quietInfo` is the scan row's line, `quietThreads` every selected thread, `quietToJudge` the ones judged this tick,
+  // `quietItems` their ids (what the judge step reads), `quietLeft` the reported threads that left the selection this tick (written as rows after the alerted file is saved).
+  quietInfo: string;
+  quietThreads: number;
+  quietToJudge: number;
+  quietItems: QuietItem[];
+  quietLeft: QuietLeft[];
   details: string[];
 }
 
 function emptyCandidates(): Candidates {
-  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", details: [] };
+  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -921,6 +928,7 @@ function watchdogPaths() {
     tracePath: process.env.WATCHDOG_TRACE_PATH || path.join(os.homedir(), ".t3/userdata/logs/server.trace.ndjson"),
     agentCheckBin,
     triageBin: process.env.WATCHDOG_TRIAGE_BIN || agentCheckBin,
+    quietBin: process.env.WATCHDOG_QUIET_BIN || agentCheckBin,
     planeSyncLog: process.env.PLANE_SYNC_LOG || path.join(path.dirname(LOG_PATH), "plane-sync.jsonl"),
     t3EnvListFile: process.env.WATCHDOG_T3_ENV_LIST_FILE || "",
     alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
@@ -1158,10 +1166,13 @@ interface Alerted {
   stewards: Record<string, string>;
   churn: Record<string, string>;
   failures: Record<string, string>;
+  // Quiet threads: `quiet` (thread id -> the key `<message id>|<step>` it was judged at, that message id and the verdict word) and `quietTries` (thread id -> its failed judge calls, see recordQuietFailure).
+  quiet: Record<string, QuietEntry>;
+  quietTries: Record<string, QuietTries>;
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, orphans: {}, stewards: {}, churn: {}, failures: {} };
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -1170,7 +1181,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures) };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1376,7 +1387,7 @@ function watchdogEnvFile(): Record<string, string> {
 }
 const watchdogSetting = (name: string): string => (process.env[name] ?? "").trim() !== "" ? String(process.env[name]).trim() : (watchdogEnvFile()[name] ?? "");
 // Off only when the process env or the file says exactly 0: the two are read together, so setting either one is enough.
-const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
 // A whole-number setting from the env or watchdog.env, read at every scan. Unset, empty, not a whole number or out of range (`min` is at least 1) falls back to the default.
 function watchdogInt(name: string, dflt: number, min: number, max: number): number {
   const raw = watchdogSetting(name);
@@ -1673,6 +1684,327 @@ function scanChurn(alerted: Alerted, found: Candidates, now: number): void {
   found.churnInfo = current.size === 0 ? "ok" : `${current.size} churning (${fresh.length} new): ${[...current.values()].map((c) => `${c.runName}|${c.file}`).join(", ")}`;
 }
 
+// ---- Quiet threads: a thread that ended its turn and has been quiet a while (the stalled-run check only sees open runs) ----
+// The collector (collectQuiet) is SQL only, no model. The judge step (judgeQuiet) asks `agent-check quiet` about each thread that is new at its (message id, step) and sends one notice to the Coordinator for a `handoff`.
+// On by default; `STEWARD_WATCHDOG_QUIET=0` (env or watchdog.env, read at every scan) turns it off. `WATCHDOG_QUIET_MINUTES` sets the first step (default 60, 30 or more; anything else falls back to 60); the later steps are
+// fixed at 120, 240, 720 and 1440 minutes. (One number read by the same helper as WATCHDOG_STALL_MINUTES is simpler than a list setting.)
+// Message text is read only by judgeQuiet and goes only to `agent-check quiet` on stdin: never to a log row, a step result or the notice.
+interface QuietEntry { key: string; msgId: string; verdict: string }
+interface QuietTries { key: string; msgId: string; n: number; attempts: number; retryAfter: number }
+interface QuietItem { threadId: string; msgId: string; step: number; quietMinutes: number }
+interface QuietLeft { threadId: string; msgId: string; reason: string }
+
+function quietMap(v: unknown): Record<string, QuietEntry> {
+  const out: Record<string, QuietEntry> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, x] of Object.entries(v as Record<string, any>)) if (x && typeof x.key === "string" && typeof x.msgId === "string" && typeof x.verdict === "string") out[k] = { key: x.key, msgId: x.msgId, verdict: x.verdict };
+  }
+  return out;
+}
+function triesMap(v: unknown): Record<string, QuietTries> {
+  const out: Record<string, QuietTries> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, x] of Object.entries(v as Record<string, any>)) {
+      if (x && typeof x.key === "string" && typeof x.msgId === "string" && Number.isFinite(x.n) && Number.isFinite(x.attempts) && Number.isFinite(x.retryAfter)) out[k] = { key: x.key, msgId: x.msgId, n: x.n, attempts: x.attempts, retryAfter: x.retryAfter };
+    }
+  }
+  return out;
+}
+
+const QUIET_FIRST_DEFAULT = 60;
+const QUIET_FIRST_MIN = 30;
+const QUIET_LATER_STEPS = [120, 240, 720, 1440];
+// A thread whose own judge call fails is tried again after 30, then 60, 120 and 240 minutes (then every 240). The delay is per thread and is kept across a step change while its message is unchanged, so a step boundary
+// never causes a quick second try. One lone failing thread therefore writes at most 2 error rows in any 62 minutes. Fixed on purpose: a knob here could break that bound.
+const QUIET_RETRY_MINUTES = [30, 60, 120, 240];
+const QUIET_POISON_TRIES = 3;
+const QUIET_BATCH_MAX = 20;
+const QUIET_MESSAGES_READ = 50;
+const QUIET_JUDGE_TIMEOUT_MS = 330_000;
+const THREAD_ID_RE = /^[A-Za-z0-9:_.-]+$/;
+const sqlQuote = (v: string): string => `'${v.replace(/'/g, "''")}'`;
+
+const quietFirstMinutes = (): number => watchdogInt("WATCHDOG_QUIET_MINUTES", QUIET_FIRST_DEFAULT, QUIET_FIRST_MIN, 10_080);
+const quietSteps = (first: number): number[] => [first, ...QUIET_LATER_STEPS.filter((s) => s > first)];
+// The largest step the thread has reached; 0 when it is quieter than the first step.
+const quietStepOf = (minutes: number, steps: number[]): number => steps.filter((s) => s <= minutes).pop() ?? 0;
+
+const REAL_MESSAGE_SQL = (a: string) => `${a}.streaming = 0 AND json_type(${a}.payload_json,'$.notification') IS NULL AND json_type(${a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract(${a}.payload_json,'$.text'),'') <> ''`;
+const NEWEST_REAL_MESSAGE_SQL = `(SELECT m2.rowid FROM orchestration_v2_projection_messages m2 WHERE m2.thread_id = t.thread_id AND ${REAL_MESSAGE_SQL("m2")} ORDER BY m2.created_at DESC, m2.message_id DESC LIMIT 1)`;
+// The thread's facts as of its newest real message (not a notification, not a child's delegated result, not streaming, with text). An open PR is one whose snapshot says `open`: no snapshot, or a null state, is not open.
+const quietSelect = (where: string) => `SELECT t.thread_id, substr(t.title,1,80) AS title, COALESCE(t.provider_instance_id,'') AS seat, m.message_id, m.role, m.created_at AS msg_at, COALESCE(json_extract(m.payload_json,'$.createdBy'),'') AS created_by,
+  COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1),'') AS last_run,
+  EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q WHERE q.thread_id = t.thread_id AND q.status = 'pending') AS pending_ask,
+  EXISTS(SELECT 1 FROM scheduled_tasks s WHERE s.thread_id = t.thread_id AND s.enabled = 1) AS scheduled,
+  COALESCE((SELECT json_group_array(json_object('repo', json_extract(pr.value,'$.repository'), 'number', json_extract(pr.value,'$.number'), 'watched', json_type(pr.value,'$.watch') = 'object')) FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_extract(pr.value,'$.snapshot.state') = 'open'),'[]') AS open_prs
+FROM orchestration_v2_projection_threads t
+JOIN orchestration_v2_projection_messages m ON m.rowid = ${NEWEST_REAL_MESSAGE_SQL}
+WHERE ${where}`;
+// `nowIso` and `cutoffIso` are passed in, never read from SQLite's own clock, so a test drives every tick from one virtual clock.
+const QUIET_THREADS_SQL = (nowIso: string, cutoffIso: string) => `${quietSelect(`t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
+  AND json_extract(t.payload_json,'$.settledAt') IS NULL
+  AND json_extract(t.payload_json,'$.pinnedAt') IS NULL
+  AND (json_extract(t.payload_json,'$.snoozedUntil') IS NULL OR json_extract(t.payload_json,'$.snoozedUntil') <= ${sqlQuote(nowIso)})
+  AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
+  AND json_type(t.payload_json,'$.delegatedFrom') IS NULL
+  AND json_extract(t.payload_json,'$.lineage.sideChat') IS NOT 1
+  AND json_extract(t.payload_json,'$.lineage.workflowStep') IS NOT 1
+  AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
+  AND m.created_at <= ${sqlQuote(cutoffIso)}`)}
+ORDER BY m.created_at ASC;`;
+
+function quietAuthor(role: unknown, createdBy: unknown): "agent" | "owner" | "other-agent" | "unknown" {
+  if (role === "assistant") return "agent";
+  if (role === "user") return createdBy === "agent" ? "other-agent" : createdBy === "user" ? "owner" : "unknown";
+  return "unknown";
+}
+
+// Why a reported (`handoff`) thread is no longer on the list, for the false-notice measure. First match wins: a new message, then a run that started, then settled, then archived or deleted.
+async function quietLeftReasons(bin: string, db: string, gone: { threadId: string; msgId: string }[]): Promise<QuietLeft[]> {
+  const valid = gone.filter((g) => THREAD_ID_RE.test(g.threadId));
+  let facts = new Map<string, Record<string, unknown>>();
+  if (valid.length > 0) {
+    try {
+      const rows = await sqliteRows(bin, db, `SELECT t.thread_id, t.archived_at, t.deleted_at, json_extract(t.payload_json,'$.settledAt') AS settled,
+  (SELECT m2.message_id FROM orchestration_v2_projection_messages m2 WHERE m2.thread_id = t.thread_id AND ${REAL_MESSAGE_SQL("m2")} ORDER BY m2.created_at DESC, m2.message_id DESC LIMIT 1) AS newest,
+  EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL}) AS open_run
+FROM orchestration_v2_projection_threads t WHERE t.thread_id IN (${valid.map((g) => sqlQuote(g.threadId)).join(",")});`);
+      facts = new Map(rows.map((r) => [String(r.thread_id), r]));
+    } catch {
+      // the reason falls back to "other"
+    }
+  }
+  return gone.map((g) => {
+    const f = facts.get(g.threadId);
+    let reason = "other";
+    if (f) {
+      if (f.newest !== null && f.newest !== undefined && String(f.newest) !== g.msgId) reason = "new-message";
+      else if (Number(f.open_run) === 1) reason = "run-started";
+      else if (f.settled !== null && f.settled !== undefined) reason = "settled";
+      else if (f.archived_at || f.deleted_at) reason = "archived";
+    }
+    return { threadId: g.threadId, msgId: g.msgId, reason };
+  });
+}
+
+// The collector. Read-only against the database; it changes only the in-memory `alerted` it is given (the caller saves it). Off, or a failed query, changes nothing.
+// Order, fixed: select, compute each thread's step, drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
+async function collectQuiet(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates): Promise<void> {
+  if (watchdogCheckOff("STEWARD_WATCHDOG_QUIET")) {
+    found.quietInfo = "off";
+    return;
+  }
+  const first = quietFirstMinutes();
+  const steps = quietSteps(first);
+  const bin = findOnPath(sqliteBin);
+  if (!bin || !fs.existsSync(dbPath)) {
+    found.quietInfo = "failed: no sqlite3 or no database";
+    return;
+  }
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await sqliteRows(bin, dbPath, QUIET_THREADS_SQL(new Date(now).toISOString(), new Date(now - first * 60_000).toISOString()));
+  } catch (err) {
+    found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
+    return;
+  }
+  const selected = new Map<string, QuietItem>();
+  for (const r of rows) {
+    const threadId = String(r.thread_id ?? "");
+    const at = Date.parse(String(r.msg_at ?? ""));
+    if (!THREAD_ID_RE.test(threadId) || !Number.isFinite(at)) continue;
+    const minutes = Math.floor((now - at) / 60_000);
+    const step = quietStepOf(minutes, steps);
+    if (step > 0) selected.set(threadId, { threadId, msgId: String(r.message_id ?? ""), step, quietMinutes: minutes });
+  }
+  // Entries whose thread left the list or has a new message are dropped; a dropped `handoff` is a `left` row (the others are dropped silently).
+  const gone: { threadId: string; msgId: string }[] = [];
+  const newMessage: QuietLeft[] = [];
+  for (const [tid, entry] of Object.entries(alerted.quiet)) {
+    const sel = selected.get(tid);
+    if (sel && sel.msgId === entry.msgId) continue;
+    delete alerted.quiet[tid];
+    if (entry.verdict !== "handoff") continue;
+    if (sel) newMessage.push({ threadId: tid, msgId: entry.msgId, reason: "new-message" });
+    else gone.push({ threadId: tid, msgId: entry.msgId });
+  }
+  for (const [tid, tr] of Object.entries(alerted.quietTries)) {
+    const sel = selected.get(tid);
+    if (!sel || sel.msgId !== tr.msgId) delete alerted.quietTries[tid];
+  }
+  found.quietLeft = [...newMessage, ...(gone.length > 0 ? await quietLeftReasons(bin, dbPath, gone) : [])];
+  const fresh = [...selected.values()].filter((i) => alerted.quiet[i.threadId]?.key !== `${i.msgId}|${i.step}`);
+  const ready = fresh.filter((i) => (alerted.quietTries[i.threadId]?.retryAfter ?? 0) <= now);
+  ready.sort((a, b) => b.quietMinutes - a.quietMinutes);
+  found.quietItems = ready.slice(0, QUIET_BATCH_MAX);
+  found.quietThreads = selected.size;
+  found.quietToJudge = found.quietItems.length;
+  const waiting = fresh.length - ready.length;
+  found.quietInfo = `ok: ${selected.size} quiet, ${ready.length} new to judge (first step ${first} min)${ready.length > QUIET_BATCH_MAX ? `, judging ${QUIET_BATCH_MAX} of ${ready.length}` : ""}${waiting > 0 ? `, ${waiting} waiting to retry` : ""}`;
+}
+
+// A thread whose own call failed. `counted` is false in a systemic failure (3 or more threads sent and none got a verdict: key, rate limit, outage), which is no thread's fault: no try is counted and the
+// delay does not grow, so after an outage every thread is tried again within 30 minutes. Otherwise it counts one try; the third try on one key parks the key as `error` (logged, never sent).
+function recordQuietFailure(alerted: Alerted, item: QuietItem, now: number, counted: boolean): void {
+  const key = `${item.msgId}|${item.step}`;
+  const prev = alerted.quietTries[item.threadId];
+  const sameMessage = prev !== undefined && prev.msgId === item.msgId;
+  let attempts = sameMessage ? prev.attempts : 0;
+  let n = sameMessage && prev.key === key ? prev.n : 0;
+  if (counted) {
+    attempts += 1;
+    n += 1;
+  }
+  const delay = QUIET_RETRY_MINUTES[Math.min(Math.max(attempts, 1) - 1, QUIET_RETRY_MINUTES.length - 1)];
+  alerted.quietTries[item.threadId] = { key, msgId: item.msgId, n, attempts, retryAfter: now + delay * 60_000 };
+  if (n >= QUIET_POISON_TRIES) alerted.quiet[item.threadId] = { key, msgId: item.msgId, verdict: "error" };
+}
+
+interface QuietJudgeResult { judged: number; handoffs: number; errors: number; notice: string }
+
+// The judge step. Fail-soft: nothing in here rejects; a failure is a `watchdog-quiet` row (`judge-error`, a fixed phrase and an exit code, never raw output) and the threads are tried again next tick.
+// Message text is read here and goes only to `agent-check quiet` on stdin. A proof run reads and writes only its own database and alerted file, sends nothing and writes `watchdog-quiet-proof` rows.
+async function judgeQuiet(now: number, items: QuietItem[], opts: { t3Db: string; alertedPath: string; proof: boolean }): Promise<QuietJudgeResult> {
+  const result: QuietJudgeResult = { judged: 0, handoffs: 0, errors: 0, notice: "none" };
+  const action = opts.proof ? "watchdog-quiet-proof" : "watchdog-quiet";
+  const log = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => appendWorkflowLog("watchdog-hourly", outcome, detail, { action, ...extra });
+  try {
+    const p = watchdogPaths();
+    const bin = findOnPath(p.sqliteBin);
+    if (!bin) throw new Error("no sqlite3");
+    const wanted = items.filter((i) => THREAD_ID_RE.test(i.threadId));
+    if (wanted.length === 0) return result;
+    const facts = new Map<string, Record<string, unknown>>();
+    for (const r of await sqliteRows(bin, opts.t3Db, quietSelect(`t.thread_id IN (${wanted.map((i) => sqlQuote(i.threadId)).join(",")})`) + ";")) facts.set(String(r.thread_id), r);
+    const sent: QuietItem[] = [];
+    const payload: Record<string, unknown>[] = [];
+    const skipped: string[] = [];
+    for (const item of wanted) {
+      const f = facts.get(item.threadId);
+      if (!f) {
+        skipped.push(item.threadId);
+        continue;
+      }
+      // The thread's newest messages, newest first; the item's own message is found in code (message ids hold `%` and `:`, so they are never put in SQL).
+      const msgs = await sqliteRows(bin, opts.t3Db, `SELECT m.rowid AS rid, m.message_id, m.role, COALESCE(json_extract(m.payload_json,'$.createdBy'),'') AS created_by
+FROM orchestration_v2_projection_messages m WHERE m.thread_id = ${sqlQuote(item.threadId)} AND ${REAL_MESSAGE_SQL("m")} ORDER BY m.created_at DESC, m.message_id DESC LIMIT ${QUIET_MESSAGES_READ};`);
+      const at = msgs.findIndex((m) => String(m.message_id) === item.msgId);
+      if (at < 0) {
+        skipped.push(item.threadId);
+        continue;
+      }
+      const asOf = msgs.slice(at); // judged as of the item's message: a newer one is the next tick's key
+      const agent = asOf.find((m) => m.role === "assistant");
+      const inbound = asOf.find((m) => m.role === "user");
+      const rids = [...new Set([agent, inbound].filter((m): m is Record<string, unknown> => m !== undefined).map((m) => Number(m.rid)))].filter((n) => Number.isInteger(n));
+      const texts = new Map<number, string>();
+      if (rids.length > 0) for (const t of await sqliteRows(bin, opts.t3Db, `SELECT rowid AS rid, json_extract(payload_json,'$.text') AS text FROM orchestration_v2_projection_messages WHERE rowid IN (${rids.join(",")});`)) texts.set(Number(t.rid), String(t.text ?? ""));
+      sent.push(item);
+      payload.push({
+        threadId: item.threadId, messageId: item.msgId, step: item.step, title: String(f.title ?? ""), seat: String(f.seat ?? ""), quietMinutes: item.quietMinutes, lastRun: String(f.last_run ?? ""),
+        openPrs: quietPrs(f.open_prs), pendingAsk: Number(f.pending_ask) === 1, scheduledTask: Number(f.scheduled) === 1,
+        lastMessageFrom: quietAuthor(asOf[0]?.role, asOf[0]?.created_by), agentText: agent ? texts.get(Number(agent.rid)) ?? "" : "",
+        inboundFrom: inbound ? quietAuthor("user", inbound.created_by) : "none", inboundText: inbound ? texts.get(Number(inbound.rid)) ?? "" : "",
+      });
+    }
+    if (sent.length === 0) {
+      if (skipped.length > 0) log("skipped", `${skipped.length} thread(s) not found as of their message`, { threads: skipped.map((threadId) => ({ threadId, outcome: "skipped" })) });
+      return result;
+    }
+    let verdicts: { threadId: string; messageId: string; step: number; verdict: string }[] = [];
+    let errored: { threadId: string; messageId: string; step: number }[] = [];
+    try {
+      const out = JSON.parse(await runText(p.quietBin, ["quiet"], { input: JSON.stringify({ threads: payload }), timeout: QUIET_JUDGE_TIMEOUT_MS }));
+      if (!Array.isArray(out?.verdicts) || !Array.isArray(out?.errors)) throw new Error("bad shape");
+      const known = new Set(sent.map((i) => `${i.threadId}|${i.msgId}|${i.step}`));
+      const valid = ["done", "waiting", "handoff", "unclear"];
+      verdicts = out.verdicts.filter((v: any) => v && valid.includes(v.verdict) && known.has(`${v.threadId}|${v.messageId}|${v.step}`));
+      errored = out.errors.filter((e: any) => e && known.has(`${e.threadId}|${e.messageId}|${e.step}`));
+    } catch (err) {
+      const code = (err as { code?: unknown })?.code;
+      log("judge-error", `the quiet judge failed${typeof code === "number" ? ` (exit ${code})` : ""}; the threads are tried again next tick`, { threads: sent.map((i) => ({ threadId: i.threadId, msgId: i.msgId, step: i.step })) });
+      result.errors = sent.length;
+      return result;
+    }
+    const verdictOf = new Map<string, string>();
+    for (const v of verdicts) verdictOf.set(v.threadId, v.verdict);
+    const handoffs = sent.filter((i) => verdictOf.get(i.threadId) === "handoff");
+    // The notice: one message to the Coordinator thread for every handoff in the batch. No message text; the Coordinator can open the thread.
+    let sendFailed = false;
+    let noticeText = "";
+    let sendWhy = "";
+    let sendDetail = ""; // sendToThread's own bounded reason and route: they hold no message text, and without them a failed send cannot be diagnosed from the log
+    let sendRoute = "none";
+    if (handoffs.length > 0) {
+      const lines = handoffs.map((i) => {
+        const f = facts.get(i.threadId) ?? {};
+        const prs = quietPrs(f.open_prs).map((x) => `${x.repo}#${x.number}`).join(", ");
+        return `- "${String(f.title ?? "")}" (${i.threadId}): quiet ${i.quietMinutes} min, seat ${String(f.seat ?? "") || "unknown"}${prs ? `, open PRs ${prs}` : ""}`;
+      });
+      noticeText = `Watchdog: ${handoffs.length} quiet thread${handoffs.length === 1 ? "" : "s"} look${handoffs.length === 1 ? "s" : ""} stuck waiting on another agent.\n${lines.join("\n")}\nCheck whether the thread each one waits for has answered, and nudge it if not.`;
+      if (opts.proof) result.notice = "proof";
+      else {
+        const coordinator = readThreadId().threadId;
+        if (!coordinator) {
+          sendFailed = true;
+          sendWhy = "no Coordinator thread id; the notice was not sent";
+        } else {
+          const sent = await sendToThread(runIntentCommand, coordinator, noticeText);
+          sendFailed = !sent.ok;
+          sendDetail = sent.ok ? "" : sent.detail;
+          sendRoute = sent.route;
+          sendWhy = "the notice to the Coordinator could not be sent; the next tick tries again";
+        }
+        result.notice = sendFailed ? "send-error" : "sent";
+      }
+    }
+    // Save into a fresh read of the file (the scan step writes it too), and only the quiet keys.
+    const alerted = readAlerted(opts.alertedPath);
+    const counted = verdicts.length > 0 || sent.length <= 2;
+    for (const i of sent) {
+      const verdict = verdictOf.get(i.threadId);
+      if (verdict !== undefined) {
+        if (verdict === "handoff" && sendFailed) continue; // not saved: the next tick judges and sends it again
+        alerted.quiet[i.threadId] = { key: `${i.msgId}|${i.step}`, msgId: i.msgId, verdict };
+        delete alerted.quietTries[i.threadId];
+      } else if (errored.some((e) => e.threadId === i.threadId && e.messageId === i.msgId && e.step === i.step)) {
+        recordQuietFailure(alerted, i, now, counted);
+      }
+    }
+    const problem = writeAlerted(opts.alertedPath, alerted);
+    result.judged = verdicts.length;
+    result.handoffs = handoffs.length;
+    result.errors = errored.length;
+    const threads = [
+      ...verdicts.map((v) => ({ threadId: v.threadId, msgId: v.messageId, step: v.step, verdict: v.verdict })),
+      ...errored.map((e) => ({ threadId: e.threadId, msgId: e.messageId, step: e.step, outcome: "error" })),
+      ...skipped.map((threadId) => ({ threadId, outcome: "skipped" })),
+    ];
+    log("judged", `${verdicts.length} judged, ${handoffs.length} handoff, ${errored.length} failed${problem ? `; could not save the alerted file: ${problem}` : ""}`, { threads, notice: opts.proof ? noticeText || "none" : result.notice });
+    if (sendFailed) log("send-error", sendWhy, { threads: handoffs.map((i) => i.threadId), route: sendRoute, sendDetail });
+    return result;
+  } catch (err) {
+    result.errors = items.length;
+    try {
+      log("judge-error", `the quiet judge could not run${(err as Error)?.message === "no sqlite3" ? " (no sqlite3)" : ""}; the threads are tried again next tick`);
+    } catch {
+      // a log that cannot be written changes nothing
+    }
+    return result;
+  }
+}
+
+// The open PRs as sqlite built them (`json_group_array` text): repo, number and whether T3 watches it. Anything that is not that shape gives none.
+function quietPrs(raw: unknown): { repo: string; number: number; watched: boolean }[] {
+  try {
+    const list = JSON.parse(String(raw ?? "[]"));
+    return (Array.isArray(list) ? list : []).map((x: any) => ({ repo: String(x?.repo ?? ""), number: Number(x?.number) || 0, watched: x?.watched === true || x?.watched === 1 }));
+  } catch {
+    return [];
+  }
+}
+
 // Scans the sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
 async function scanCandidates(now: number): Promise<Candidates> {
   const p = watchdogPaths();
@@ -1800,11 +2132,22 @@ async function scanCandidates(now: number): Promise<Candidates> {
   if (watchdogCheckOff("STEWARD_WATCHDOG_K8S")) found.stewardsInfo = "off";
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
+  // 10. quiet threads (model-free: the judge step asks the model about the new ones)
+  await collectQuiet(now, p.t3Db, p.sqliteBin, alerted, found).catch((err) => {
+    found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
+  });
+
   pruneRows(alerted, cutoff);
+  let saved = true;
   if (JSON.stringify(alerted) !== alertedBefore) {
     const problem = writeAlerted(p.alertedPath, alerted);
-    if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
+    if (problem) {
+      saved = false;
+      found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
+    }
   }
+  // A reported thread that left the list: one row, after the drop is saved, so a thread leaves once (and the row is never written twice if the save fails and the drop repeats).
+  if (saved) for (const l of found.quietLeft) appendWorkflowLog("watchdog-hourly", "left", `${l.reason}`, { action: "watchdog-quiet", threadId: l.threadId, msgId: l.msgId, reason: l.reason });
   return found;
 }
 
@@ -1814,7 +2157,7 @@ const underTmp = (file: string): boolean => {
   const root = path.resolve(os.tmpdir()) + path.sep;
   return path.resolve(file).startsWith(root);
 };
-async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }): Promise<Candidates> {
+async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now: number = Date.now()): Promise<Candidates> {
   const found = emptyCandidates();
   if (!underTmp(proof.t3Db) || !underTmp(proof.alertedPath)) {
     found.threadsInfo = `refused: proof paths must be under ${os.tmpdir()}`;
@@ -1823,6 +2166,10 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }): P
   const p = watchdogPaths();
   const alerted = readAlerted(proof.alertedPath);
   found.threadsInfo = await scanThreads(proof.t3Db, p.sqliteBin, alerted, found).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
+  // The quiet collector runs on the scratch database too; its drops stay in the proof alerted file and write no `left` rows.
+  await collectQuiet(now, proof.t3Db, p.sqliteBin, alerted, found).catch((err) => {
+    found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
+  });
   const problem = writeAlerted(proof.alertedPath, alerted);
   if (problem) found.details.push(`could not save the proof alerted file: ${problem}`);
   return found;
@@ -1852,7 +2199,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const { notifyFailures: _notifyFailures, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
+    const { notifyFailures: _notifyFailures, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
@@ -1866,7 +2213,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
-export { runText as runCommand, scanCandidates };
+export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf };
 workflow(
   "watchdog-hourly",
   {
@@ -1898,6 +2245,8 @@ workflow(
           orphanSubagents: Schema.optionalKey(Schema.Number),
           stewardFaults: Schema.optionalKey(Schema.Number),
           churnAlerts: Schema.optionalKey(Schema.Number),
+          // Added with the quiet-thread check: ids only (never message text), optional so a run journaled before it still replays.
+          quietItems: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, msgId: Schema.String, step: Schema.Number, quietMinutes: Schema.Number }))),
           proof: Schema.optionalKey(Schema.Boolean),
         }),
       },
@@ -1915,8 +2264,8 @@ workflow(
         if (payload?.proof) {
           const proofFound = yield* Effect.promise(() => scanThreadsProof(payload.proof!));
           const proofCount = candidateCountOf(proofFound);
-          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, candidateCount: proofCount });
-          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, proof: true };
+          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount });
+          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
@@ -1941,6 +2290,9 @@ workflow(
           threads: found.threadsInfo,
           stewards: found.stewardsInfo,
           churn: found.churnInfo || "ok",
+          quiet: found.quietInfo || "ok",
+          quietThreads: found.quietThreads,
+          quietToJudge: found.quietToJudge,
           candidateCount,
         });
         return {
@@ -1961,12 +2313,33 @@ workflow(
           churnAlerts: found.churnAlerts,
           candidateCount,
           details: found.details.join("\n"),
+          quietItems: found.quietItems,
         };
       }),
     );
 
     if (!check.enabled) {
       return { outcome: "skipped-disabled", errorsLastHour: 0, candidateCount: 0, triage: "skipped" };
+    }
+
+    // The quiet-thread judge: after the scan and before every early return, so it runs on ticks with no hard fault and is not held up by an owner card. It runs only when the scan found threads new to judge,
+    // so a healthy tick makes no model call. judgeQuiet never rejects: a failure is a row and the threads are tried again next tick.
+    const quietItems = check.quietItems ?? [];
+    if (quietItems.length > 0) {
+      const watchdogPathsNow = watchdogPaths();
+      yield* step(
+        "judge-quiet-threads",
+        { returns: Schema.Struct({ judged: Schema.Number, handoffs: Schema.Number, errors: Schema.Number, notice: Schema.String }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(() =>
+            judgeQuiet(Date.now(), quietItems.map((i) => ({ threadId: i.threadId, msgId: i.msgId, step: i.step, quietMinutes: i.quietMinutes })), {
+              t3Db: payload?.proof ? payload.proof.t3Db : watchdogPathsNow.t3Db,
+              alertedPath: payload?.proof ? payload.proof.alertedPath : watchdogPathsNow.alertedPath,
+              proof: payload?.proof !== undefined,
+            }),
+          );
+        }),
+      );
     }
 
     // A proof run (see scanThreadsProof) ends here: no triage, no question, and no change to the real alerted file.
@@ -2003,6 +2376,11 @@ workflow(
       threadsInfo: "",
       stewardsInfo: "",
       churnInfo: "",
+      quietInfo: "",
+      quietThreads: 0,
+      quietToJudge: 0,
+      quietItems: [],
+      quietLeft: [],
       details: check.details ? check.details.split("\n") : [],
     };
     const triage = yield* step(
