@@ -170,13 +170,16 @@ class CheckUntestedHunks(unittest.TestCase):
         return dict(env, XDG_STATE_HOME=str(self.state), **extra)
 
     def run_check(self, base, head="HEAD", timeout="600", budget="1500"):
-        run_env = self.env(UNTESTED_HUNKS_TIMEOUT=timeout, UNTESTED_HUNKS_BUDGET=budget)
+        return self.run_script([base, head], self.env(UNTESTED_HUNKS_TIMEOUT=timeout, UNTESTED_HUNKS_BUDGET=budget))
+
+    def run_script(self, args, run_env):
+        """(exit code, output) of the check run with `args` in the scratch repo: the first run of the script in a process is a real start, later ones are in this process (tests/support/inproc.py)."""
         if old_suite.OLD:
-            done = subprocess.run([sys.executable, str(SCRIPT), base, head], cwd=self.repo, capture_output=True, text=True, env=run_env)
+            done = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True, env=run_env)
             return done.returncode, done.stdout + done.stderr
         prev_term = signal.getsignal(signal.SIGTERM)
         try:
-            done = inproc.run(SCRIPT, base, head, cwd=self.repo, env=run_env, isolated=False)
+            done = inproc.run(SCRIPT, *args, cwd=self.repo, env=run_env, isolated=False)
         finally:
             signal.signal(signal.SIGTERM, prev_term)
         return done.returncode, done.stdout + done.stderr
@@ -718,8 +721,7 @@ class CheckUntestedHunks(unittest.TestCase):
 
     def run_reached(self, base, strict=True, **env):
         flags = ["--reached", "--strict"] if strict else ["--reached"]
-        done = subprocess.run([sys.executable, str(SCRIPT), *flags, base, "HEAD"], cwd=self.repo, capture_output=True, text=True, env=self.env(**env))
-        return done.returncode, done.stdout + done.stderr
+        return self.run_script([*flags, base, "HEAD"], self.env(**env))
 
     def lookup_pr(self, tests, message="fix the finding"):
         return self.pr({LOOKUP: LOOKUP_FIXED, LOOKUP_TEST: tests}, message, first={LOOKUP: LOOKUP_BASE, LOOKUP_TEST: LOOKUP_FIRST_TESTS})
@@ -752,9 +754,9 @@ class CheckUntestedHunks(unittest.TestCase):
         self.assertEqual(self.run_reached(base)[0], 1)
 
     def test_strict_without_reached_is_a_usage_error(self):
-        done = subprocess.run([sys.executable, str(SCRIPT), "--strict", "HEAD", "HEAD"], cwd=self.repo, capture_output=True, text=True, env=self.env())
-        self.assertEqual(done.returncode, 2, done.stderr)
-        self.assertIn("usage: check-untested-hunks.py [--reached [--strict]] BASE HEAD", done.stderr)
+        code, out = self.run_script(["--strict", "HEAD", "HEAD"], self.env())
+        self.assertEqual(code, 2, out)
+        self.assertIn("usage: check-untested-hunks.py [--reached [--strict]] BASE HEAD", out)
 
     def test_reached_the_same_step_with_a_test_that_runs_it_passes(self):
         base = self.lookup_pr(LOOKUP_TESTS_STATE)
