@@ -7,6 +7,8 @@ so it does not depend on how fast the machine is; the file runs in about half a 
     python3 -m unittest discover -s tests/untested-hunks-check
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -101,6 +103,21 @@ GIZMO_HEADER = (
 GIZMO_TESTS = GIZMO_HEADER
 GIZMO_PERSONAL_TESTS = GIZMO_HEADER + "    def test_personal_mode(self):\n        self.assertEqual(mode('personal'), 'b')\n\n"
 
+# The --reached pass. The #1405 shape in small: a lookup tries BIN, then STATE, then a default; the fix adds the STATE step, and its test sets BIN
+# (the earlier answer), so the STATE step never runs and a test that passes with it deleted proves nothing.
+LOOKUP = "scripts/lookup.py"
+LOOKUP_TEST = "tests/lookup/test_lookup.py"
+LOOKUP_BASE = "def find(env):\n    return 'ledger'\n"
+LOOKUP_FIXED = ("def find(env):\n    if env.get('BIN'):\n        return env['BIN']\n    if env.get('STATE'):\n"
+                "        return env['STATE'] + '/ledger'\n    return 'ledger'\n")
+LOOKUP_HEADER = HEADER.replace("import tool", "import lookup").replace("ToolTest", "LookupTest")
+LOOKUP_BIN = "    def test_bin_wins(self):\n        self.assertEqual(lookup.find({'BIN': '/x/ledger', 'STATE': '/s'}), '/x/ledger')\n\n"
+LOOKUP_DEFAULT = "    def test_default(self):\n        self.assertEqual(lookup.find({}), 'ledger')\n\n"
+LOOKUP_STATE = "    def test_state(self):\n        self.assertEqual(lookup.find({'STATE': '/s'}), '/s/ledger')\n\n"
+LOOKUP_TESTS = LOOKUP_HEADER + LOOKUP_BIN + LOOKUP_DEFAULT
+LOOKUP_TESTS_STATE = LOOKUP_TESTS + LOOKUP_STATE
+LOOKUP_FIRST_TESTS = LOOKUP_HEADER + LOOKUP_DEFAULT  # before the fix only the default existed
+
 
 class CheckUntestedHunks(unittest.TestCase):
     _seed_tmp = None
@@ -148,8 +165,8 @@ class CheckUntestedHunks(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def env(self, **extra):
-        """The environment of a run of the check: its record goes to this test's own state folder, never the real one or the CI run's summary."""
-        env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+        """The environment of a run of the check: its record goes to this test's own state folder, never the real one or the CI run's summary. GITHUB_ACTIONS is dropped so a run on GitHub reads the same as one elsewhere."""
+        env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
         return dict(env, XDG_STATE_HOME=str(self.state), **extra)
 
     def run_check(self, base, head="HEAD", timeout="600", budget="1500"):
@@ -698,6 +715,204 @@ class CheckUntestedHunks(unittest.TestCase):
         base = self.pr({CODE: TOOL_FIXED, TEST: TESTS_FOR_LABEL})
         self.run_check(base)
         self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+
+    def run_reached(self, base, strict=True, **env):
+        flags = ["--reached", "--strict"] if strict else ["--reached"]
+        done = subprocess.run([sys.executable, str(SCRIPT), *flags, base, "HEAD"], cwd=self.repo, capture_output=True, text=True, env=self.env(**env))
+        return done.returncode, done.stdout + done.stderr
+
+    def lookup_pr(self, tests, message="fix the finding"):
+        return self.pr({LOOKUP: LOOKUP_FIXED, LOOKUP_TEST: tests}, message, first={LOOKUP: LOOKUP_BASE, LOOKUP_TEST: LOOKUP_FIRST_TESTS})
+
+    def test_reached_a_step_the_tests_never_run_fails_and_names_its_line(self):
+        base = self.lookup_pr(LOOKUP_TESTS)
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL unreached change: scripts/lookup.py line 5", out)  # `return env['STATE'] + ...`, not the lines the tests do run
+        self.assertNotIn("line 3", out)
+        self.assertNotIn("line 6", out)
+        self.assertIn("check-untested-hunks --reached: 2 added statements judged, 1 never run by a test of their script (0 scripts not checked)", out)
+        self.assertIn("Untested-change: scripts/lookup.py: <why no test can reach it", out)
+
+    def test_reached_without_strict_it_only_reports_and_exits_zero(self):
+        base = self.lookup_pr(LOOKUP_TESTS)
+        code, out = self.run_reached(base, strict=False)
+        self.assertEqual(code, 0, out)
+        self.assertIn("UNREACHED change: scripts/lookup.py line 5", out)
+        self.assertNotIn("FAIL", out)
+        self.assertNotIn("::warning", out)  # an annotation only where GitHub reads it
+        code, out = self.run_reached(base, strict=False, GITHUB_ACTIONS="true")
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning file=scripts/lookup.py,line=5,endLine=5::", out)
+
+    def test_reached_a_new_script_no_test_names_is_not_checked_unless_strict(self):
+        base = self.pr({"scripts/other.py": "x = 1\n"})
+        code, out = self.run_reached(base, strict=False)
+        self.assertEqual((code, "NOT CHECKED scripts/other.py: no test file names it" in out), (0, True), out)
+        self.assertEqual(self.run_reached(base)[0], 1)
+
+    def test_strict_without_reached_is_a_usage_error(self):
+        done = subprocess.run([sys.executable, str(SCRIPT), "--strict", "HEAD", "HEAD"], cwd=self.repo, capture_output=True, text=True, env=self.env())
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("usage: check-untested-hunks.py [--reached [--strict]] BASE HEAD", done.stderr)
+
+    def test_reached_the_same_step_with_a_test_that_runs_it_passes(self):
+        base = self.lookup_pr(LOOKUP_TESTS_STATE)
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("FAIL", out)
+
+    def test_reached_a_declaration_excuses_the_unreached_step_and_prints_the_reason(self):
+        base = self.lookup_pr(LOOKUP_TESTS, "fix\n\nUntested-change: scripts/lookup.py: the state folder is only set by the daemon")
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("DECLARED unreached change: scripts/lookup.py line 5: the state folder is only set by the daemon", out)
+
+    def test_reached_the_full_pass_is_satisfied_by_the_same_change(self):
+        # Why the new pass exists: undoing the whole hunk (back to `return 'ledger'`) breaks `test_bin_wins`, so every test that names the script
+        # "depends on" the hunk, while the STATE step inside it is still never run.
+        base = self.lookup_pr(LOOKUP_TESTS)
+        self.assertEqual(self.run_check(base)[0], 0)
+
+    def test_reached_a_script_a_test_runs_in_a_child_process_counts(self):
+        # pr-body-check runs its helper as `python3 helper.py` from a shell, never by import; the lines must be seen across the process.
+        runner = LOOKUP_HEADER.replace("import lookup", "import subprocess") + (
+            "    def test_default(self):\n        out = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[2] / 'scripts/lookup.py')],"
+            " capture_output=True, text=True).stdout\n        self.assertEqual(out.strip(), 'ledger')\n\n    def test_names_lookup(self):\n        self.assertTrue('lookup.py')\n\n")
+        script = LOOKUP_BASE + "\n\nif __name__ == '__main__':\n    print(find({}))\n"
+        fixed = LOOKUP_FIXED + "\n\nif __name__ == '__main__':\n    print(find({}))\n"
+        base = self.pr({LOOKUP: fixed, LOOKUP_TEST: runner}, first={LOOKUP: script, LOOKUP_TEST: runner})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 1, out)  # the child ran `find({})`: the default, not the BIN and STATE steps
+        self.assertIn("scripts/lookup.py line 3, line 5 are added", out)
+        self.assertNotIn("line 6", out)  # `return 'ledger'` ran in the child, so the lines of the child count
+
+    def test_reached_a_future_import_and_a_docstring_stay_first(self):
+        head = '"""A lookup."""\nfrom __future__ import annotations\n\n'
+        base = self.pr({LOOKUP: head + LOOKUP_FIXED, LOOKUP_TEST: LOOKUP_TESTS_STATE}, first={LOOKUP: head + LOOKUP_BASE, LOOKUP_TEST: LOOKUP_TESTS})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("NOT CHECKED", out)
+
+    def test_reached_a_script_whose_tests_run_none_of_it_is_not_checked_not_failed(self):
+        base = self.pr({LOOKUP: LOOKUP_FIXED, LOOKUP_TEST: LOOKUP_HEADER.replace("import lookup", "") + "    def test_names_lookup(self):\n        self.assertTrue('lookup.py')\n\n"},
+                       first={LOOKUP: LOOKUP_BASE, LOOKUP_TEST: LOOKUP_FIRST_TESTS})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("NOT CHECKED scripts/lookup.py: no test ran a line of it", out)
+
+    def test_reached_a_script_whose_tests_fail_first_is_not_checked(self):
+        failing = LOOKUP_TESTS + "    def test_fails(self):\n        self.assertTrue(False)\n\n"
+        base = self.pr({LOOKUP: LOOKUP_FIXED, LOOKUP_TEST: failing}, first={LOOKUP: LOOKUP_BASE, LOOKUP_TEST: failing})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("NOT CHECKED scripts/lookup.py", out)
+
+    def test_reached_a_new_script_is_judged_whole(self):
+        base = self.commit({CODE: TOOL, TEST: TESTS}, "base")
+        self.commit({LOOKUP: LOOKUP_FIXED, LOOKUP_TEST: LOOKUP_TESTS}, "add lookup")
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 1, out)
+        self.assertIn("scripts/lookup.py line 5", out)
+
+    def test_reached_a_comment_or_layout_change_is_not_judged(self):
+        base = self.pr({LOOKUP: LOOKUP_FIXED.replace("    return 'ledger'", "    # the default\n    return  'ledger'")}, first={LOOKUP: LOOKUP_FIXED, LOOKUP_TEST: LOOKUP_TESTS})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+
+    def test_reached_an_error_path_no_test_makes_is_not_judged(self):
+        errors = ("def find(env):\n    try:\n        return int(env['N'])\n    except ValueError:\n        return -1\n    except KeyError:\n        print('no N')\n        return 0\n"
+                  "    if env.get('BAD'):\n        raise RuntimeError('bad')\n")
+        tests = LOOKUP_HEADER.replace("import lookup", "import lookup") + "    def test_n(self):\n        self.assertEqual(lookup.find({'N': '5'}), 5)\n\n"
+        base = self.pr({LOOKUP: errors, LOOKUP_TEST: tests}, first={LOOKUP: "def find(env):\n    return 5\n", LOOKUP_TEST: tests})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)  # the except handlers and the raise never ran, and are an error path
+        self.assertNotIn("FAIL", out)
+
+    def test_reached_a_docstring_a_continue_and_no_final_newline(self):
+        text = "def find(env):\n    \"\"\"Look up.\"\"\"\n    for key in env:\n        if not key:\n            continue\n        return key\n    return 'ledger'"  # no newline at the end
+        tests = LOOKUP_HEADER + "    def test_first(self):\n        self.assertEqual(lookup.find({'': 0, 'a': 1}), 'a')\n\n    def test_empty(self):\n        self.assertEqual(lookup.find({}), 'ledger')\n\n"
+        base = self.pr({LOOKUP: text, LOOKUP_TEST: tests}, first={LOOKUP: "def find(env):\n    return 'ledger'\n", LOOKUP_TEST: LOOKUP_FIRST_TESTS})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)  # the docstring is never 'run' and is not judged; the `continue` runs and counts
+        self.assertNotIn("FAIL", out)
+
+    def test_reached_a_script_that_does_not_parse_is_not_checked(self):
+        base = self.pr({LOOKUP: "def find(env:\n    return 1\n", LOOKUP_TEST: LOOKUP_TESTS}, first={LOOKUP: LOOKUP_BASE, LOOKUP_TEST: LOOKUP_FIRST_TESTS})
+        code, out = self.run_reached(base)
+        self.assertEqual((code, "NOT CHECKED scripts/lookup.py: " in out), (0, True), out)
+
+    def test_reached_a_template_is_not_checked(self):
+        base = self.pr({GIZMO: GIZMO_PERSONAL_CHANGED}, first={GIZMO: GIZMO_TEXT, GIZMO_TEST: GIZMO_TESTS})
+        code, out = self.run_reached(base)
+        self.assertEqual((code, "NOT CHECKED %s: a template" % GIZMO in out), (0, True), out)
+
+    def test_reached_an_added_future_import_is_not_judged(self):
+        text = "from __future__ import annotations\n\n\ndef find(env):\n    return 'ledger'\n"
+        tests = LOOKUP_HEADER + "    def test_default(self):\n        self.assertEqual(lookup.find({}), 'ledger')\n\n"
+        base = self.pr({LOOKUP: text, LOOKUP_TEST: tests}, first={LOOKUP: "def find(env):\n    return 'ledger'\n", LOOKUP_TEST: tests})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)  # the import runs above the recorder, so no line of it is ever seen
+        self.assertNotIn("FAIL", out)
+
+    def test_reached_a_type_checking_body_is_not_judged(self):
+        text = "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import os\n\n\ndef find(env):\n    return 'ledger'\n"
+        tests = LOOKUP_HEADER + "    def test_default(self):\n        self.assertEqual(lookup.find({}), 'ledger')\n\n"
+        base = self.pr({LOOKUP: text, LOOKUP_TEST: tests}, first={LOOKUP: "def find(env):\n    return 'ledger'\n", LOOKUP_TEST: tests})
+        code, out = self.run_reached(base)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("FAIL", out)
+
+    def load_check(self):
+        """The check as a module, to change one function in this process: the test runs it with the repo as the working folder."""
+        import importlib.util
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        spec = importlib.util.spec_from_file_location("chk_in_process", str(SCRIPT))
+        chk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chk)
+        return chk
+
+    def test_reached_a_script_that_cannot_be_run_under_the_recorder_is_not_checked_not_failed(self):
+        base = self.lookup_pr(LOOKUP_TESTS)
+        chk = self.load_check()
+
+        def broken(*args):
+            raise OSError("no room for a copy")
+        chk.reach = broken
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        self.addCleanup(os.environ.__setitem__, "XDG_STATE_HOME", os.environ.get("XDG_STATE_HOME", ""))
+        os.environ["XDG_STATE_HOME"] = str(self.state)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = chk.main(["check-untested-hunks.py", "--reached", base, "HEAD"])
+        self.assertEqual((code, "NOT CHECKED scripts/lookup.py: it could not be run under the recorder (OSError: no room for a copy)" in out.getvalue()), (0, True), out.getvalue())
+
+    def test_the_recorder_goes_below_a_last_line_with_no_newline(self):
+        chk = self.load_check()
+        for text in ('"""only a docstring"""', "from __future__ import annotations"):
+            made = chk.instrument(text, "/dev/null")[0]
+            compile(made, "made.py", "exec")  # one statement per line: the recorder's last line must end with a newline
+
+    def test_reached_the_record_says_which_pass_wrote_it(self):
+        base = self.lookup_pr(LOOKUP_TESTS)
+        self.run_reached(base)
+        (line,) = self.log_lines()
+        self.assertEqual((line["mode"], line["outcome"], line["fail"], line["fail_paths"], line["strict"]), ("reached", "failed", 1, [LOOKUP], True))
+        self.run_reached(base, strict=False)
+        note = self.log_lines()[1]
+        self.assertEqual((note["mode"], note["outcome"], note["fail"], note["strict"], note["unreached"], note["unreached_paths"]), ("reached", "ok", 0, False, 1, [LOOKUP]))
+        self.assertEqual((note["judged"], note["unreached_statements"]), (2, 1))
+        self.run_check(base)
+        self.assertNotIn("mode", self.log_lines()[2])  # the full pass writes the record it always wrote
+
+    def test_reached_the_ci_runs_it_on_a_pull_request_in_job_fast(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        fast = ci.split("\n  fast:\n")[1].split("\n  guard:\n")[0]
+        self.assertIn("scripts/check-untested-hunks.py --reached", fast)
+        self.assertIn("pull_request", ci.split("\njobs:\n")[0])  # the job is the PR job: nothing above makes `fast` skip a pull request
+        self.assertRegex(ci.split("\n  fast:\n")[1].split("steps:")[0], r"if: \$\{\{ github\.event_name == 'pull_request' \}\}")
 
 
 if __name__ == "__main__":
