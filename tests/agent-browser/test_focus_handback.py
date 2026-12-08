@@ -51,38 +51,40 @@ subprocess.Popen([os.path.join(bundle, "Contents/MacOS/fake-chrome")] + args[arg
 CHROME_ASN, PREV_ASN, PREV_PID = "ASN:0xdeadbeef:chrome", "ASN:0x0000face:prev", "424242"
 
 
+# lsappinfo as a shell script: the launcher's focus loop calls it several times a launch, and a Python start costs about 40 ms of CPU where sh costs
+# about 1.5 ms. It logs each call as one JSON list, as the Python fake did; fake_lsappinfo() fills the @...@ marks.
+FAKE_LSAPPINFO = """#!/bin/sh
+line="["; sep=""
+for a in "$@"; do line="$line$sep\\"$a\\""; sep=", "; done
+echo "$line]" >> "$FAKE_ARGV.lsappinfo"
+chrome_asn="@CHROME_ASN@"; prev_asn="@PREV_ASN@"
+case "$1" in
+  front)
+    if [ -e "$FAKE_FRONT_MARKER" ]; then echo "$chrome_asn"; else echo "$prev_asn"; fi ;;
+  setfront)
+    @SETFRONT@ ;;
+  info)
+    if [ "$2" = -only ] && [ "$3" = pid ]; then
+      if [ "$4" = "$chrome_asn" ]; then cat "$FAKE_CHROME_PID"; echo
+      elif [ "$4" = "$prev_asn" ] && @PREV_GUARD@; then echo "@PREV_PID@"; fi
+    elif [ "$2" = -only ] && [ "$3" = bundleid ]; then
+      if [ "$4" = "$chrome_asn" ]; then echo '"CFBundleIdentifier"="local.fake-chrome"'
+      elif [ "$4" = "$prev_asn" ]; then echo '"CFBundleIdentifier"="@PREV_BUNDLE@"'; fi
+    fi ;;
+esac
+"""
+
+
 def fake_lsappinfo(same_bundle=False, prev_quits=False, setfront_works=True):
     """front is the agent Chrome once the marker exists (it "self-activated"), or always the previous app.
     same_bundle: the previous app answers with the agent Chrome's own bundle id (the user's own Chrome).
     prev_quits: the recorded app's ASN resolves to no pid once the agent Chrome is up (it quit).
     setfront_works: setfront to the previous app gives the front back (the marker goes). When False it behaves as on a
     GitHub macOS runner: it prints "ERROR #-54 permErr", exits 0 and changes nothing."""
-    prev_bundle = "local.fake-chrome" if same_bundle else "com.prev.app"
-    return """#!%s
-import json, os, sys
-args = sys.argv[1:]
-open(os.environ["FAKE_ARGV"] + ".lsappinfo", "a").write(json.dumps(args) + "\\n")
-chrome_asn, prev_asn, prev_pid = "%s", "%s", "%s"
-steal = os.path.exists(os.environ["FAKE_FRONT_MARKER"])
-if args == ["front"]:
-    print(chrome_asn if steal else prev_asn)
-elif args[:1] == ["setfront"]:
-    if %r:
-        if os.path.exists(os.environ["FAKE_FRONT_MARKER"]):
-            os.remove(os.environ["FAKE_FRONT_MARKER"])
-    else:
-        print("ERROR #-54 permErr")
-elif args[:3] == ["info", "-only", "pid"]:
-    if args[3] == chrome_asn:
-        print(open(os.environ["FAKE_CHROME_PID"]).read().strip())
-    elif args[3] == prev_asn and (not %r or not steal):
-        print(prev_pid)
-elif args[:3] == ["info", "-only", "bundleid"]:
-    if args[3] == chrome_asn:
-        print('"CFBundleIdentifier"="local.fake-chrome"')
-    elif args[3] == prev_asn:
-        print('"CFBundleIdentifier"="%s"')
-""" % (sys.executable, CHROME_ASN, PREV_ASN, PREV_PID, setfront_works, prev_quits, prev_bundle)
+    return (FAKE_LSAPPINFO.replace("@CHROME_ASN@", CHROME_ASN).replace("@PREV_ASN@", PREV_ASN).replace("@PREV_PID@", PREV_PID)
+            .replace("@PREV_BUNDLE@", "local.fake-chrome" if same_bundle else "com.prev.app")
+            .replace("@SETFRONT@", 'rm -f "$FAKE_FRONT_MARKER"' if setfront_works else "echo 'ERROR #-54 permErr'")
+            .replace("@PREV_GUARD@", '[ ! -e "$FAKE_FRONT_MARKER" ]' if prev_quits else "true"))
 
 FAKE_OSASCRIPT = """#!%s
 import json, os, sys
