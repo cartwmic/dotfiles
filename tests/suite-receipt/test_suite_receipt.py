@@ -54,6 +54,9 @@ def template_repo():
         repo = root / "repo"
         repo.mkdir()
         F.git(repo, "init", "-q", "-b", "main")
+        # Git's own background maintenance (auto gc) can write objects/maintenance.lock mid-test and change the object listing (as the shared fixture's make_repo says).
+        F.git(repo, "config", "gc.auto", "0")
+        F.git(repo, "config", "maintenance.auto", "false")
         (repo / ".gitignore").write_text("ignored.txt\n")
         (repo / "a.txt").write_text("a\n")
         (repo / "b.txt").write_text("b\n")
