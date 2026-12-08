@@ -192,7 +192,7 @@ def write_log(entry):
     try:
         path = os.environ.get("HOOK_CACHE_BENCH_LOG") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
                                                                        "agent-ops", "hook-compile-cache-bench.jsonl")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)  # a bare file name has no folder part
         entry = dict(entry, duration_ms=round((time.monotonic() - STARTED) * 1000), utc=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
         with open(path, "a") as handle:
             handle.write(json.dumps(entry) + "\n")
@@ -255,6 +255,10 @@ def main(argv):
         print("bench stopped: %s" % error, file=sys.stderr)
         done({"outcome": "failed", "reason": str(error)})
         return 1
+    except KeyboardInterrupt:  # Ctrl-C: the same record as every other way out, then the shell's usual code for it
+        print("bench interrupted", file=sys.stderr)
+        done({"outcome": "interrupted", "reason": "KeyboardInterrupt"})
+        return 130
     except Exception as error:  # anything else is a fault in the bench or the machine: say what, in the log, and let it show
         done({"outcome": "error", "reason": "%s: %s" % (type(error).__name__, error)})
         raise

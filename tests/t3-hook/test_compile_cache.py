@@ -56,6 +56,13 @@ def checkout():
 REPO = checkout()
 
 
+def clean_env(**extra):
+    """The test runner's environment without the two variables that move the cache folder: a render must write only under its own HOME, whatever the runner sets."""
+    env = {k: v for k, v in os.environ.items() if k not in ("XDG_CACHE_HOME", "NODE_COMPILE_CACHE")}
+    env.update(extra)
+    return env
+
+
 RENDER_HOMES = {}  # (template, profile) -> whether rendering that template made a ~/.cache folder in its home
 
 
@@ -64,7 +71,7 @@ def render(template, profile):
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": {"profile": profile, "instances": {"coordinator": {"repo": REPO}}, "hub": {"enabled": False}}}))
         r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(template.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                           input=template.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
+                           input=template.read_text(), capture_output=True, text=True, timeout=120, env=clean_env(HOME=tmp))
         RENDER_HOMES[(template.name, profile)] = (Path(tmp) / ".cache").exists()
     assert r.returncode == 0, r.stderr
     return r.stdout
