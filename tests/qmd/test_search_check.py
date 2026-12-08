@@ -249,14 +249,15 @@ class SearchCheckTest(unittest.TestCase):
         self.assertIn("hit@5 2 of 3", r.stdout)
 
     def test_log_probe_sees_a_record(self):
-        probe = Path.home() / ".local/share/agent-harness/bin/log-probe"
-        if not probe.is_file():
-            self.skipTest("log-probe is not installed")
+        probe = REPO / "dot_local/share/agent-harness/bin/executable_log-probe"
         stub = self.stub(self.tmp / "bin")
-        env = dict(os.environ, PATH=str(stub) + os.pathsep + os.environ["PATH"])
-        r = subprocess.run([str(probe), "--expect", '"action": *"qmd-search-check"', "--", sys.executable, str(SCRIPT), "--queries", str(self.qfile)],
+        # a clean environment: no QMD_BIN, no real PATH, and log-probe's own log lands in a scratch state folder
+        env = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.tmp / "probe-state"), "PATH": str(stub)}
+        r = subprocess.run([sys.executable, str(probe), "--expect", '"action": *"qmd-search-check"', "--", sys.executable, str(SCRIPT), "--queries", str(self.qfile)],
                            env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.searches(stub)), 6)   # the stub was the qmd that ran, not a real one
+        self.assertFalse((self.state / "log-probe").exists())   # nothing landed in the caller's state
 
     # --- which qmd ------------------------------------------------------------------------------------------------------------------
 
