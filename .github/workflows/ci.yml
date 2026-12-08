@@ -468,6 +468,9 @@ jobs:
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
+      # The pool is CPU-bound if the runner has few cores; this prints how many (hw.ncpu) so the plan reads cores from the log, not from a guess.
+      - name: macOS cores (printed for the CI-time measures)
+        run: echo "macos hw.ncpu=$(sysctl -n hw.ncpu) mem=$(sysctl -n hw.memsize)"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once

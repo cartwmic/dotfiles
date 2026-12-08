@@ -12,8 +12,8 @@ the interpreter, unittest and test-module imports once per id. A test module may
 imports and before the first fork, so every child inherits what it made (a compiled helper, an install to copy) instead of making its own.
 If it raises, the children start without it and make what they need themselves, as they would have.
 
-Prints one JSON object on stdout: {"listed": every id found, "results": [{"name", "rc", "out", "secs"}, ...]}
-in the order of the groups, where name is the id (PARTS 0) or "NAME [part K of N]", and out is what the child wrote to stdout and stderr. A listing that fails
+Prints one JSON object on stdout: {"listed": every id found, "results": [{"name", "rc", "out", "secs", "cpu"}, ...]}
+in the order of the groups, where name is the id (PARTS 0) or "NAME [part K of N]", and out is what the child wrote to stdout and stderr, and cpu is its user+system CPU seconds (with its own children's). A listing that fails
 or finds nothing prints {"error": TEXT} and exits 1.
 """
 import json
@@ -100,14 +100,15 @@ def main():
             if pid == 0:
                 run_child(group, os.path.join(outdir, str(i)))
             running[pid] = (i, time.monotonic())
-        pid, status = os.waitpid(-1, 0)
+        pid, status, ru = os.wait4(-1, 0)
         if pid in running:
             i, started = running.pop(pid)
             rc = os.waitstatus_to_exitcode(status)
             with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))
-            done[i] = {"name": groups[i][0], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started}
+            done[i] = {"name": groups[i][0], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started,
+                       "cpu": ru.ru_utime + ru.ru_stime}
     os.rmdir(outdir)
     json.dump({"listed": len(listed), "results": [done[i] for i in range(len(groups))]}, sys.stdout)
     return 0
