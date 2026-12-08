@@ -33,7 +33,10 @@ def read_sidecars(ids_dir):
     for path in sorted(glob.glob(os.path.join(ids_dir, "*.json"))):
         try:
             with open(path) as f:
-                out.append(json.load(f))
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("not a sidecar object")
+            out.append(data)
         except (OSError, ValueError) as e:
             problems.append(f"unreadable sidecar {os.path.basename(path)}: {e}")
     return out, problems
