@@ -130,7 +130,9 @@ TMP_MUTATIONS = [
     ("the refusal does not say what is big", "biggest: $(tmp_top);", "biggest: none;"),
     ("the /tmp refusal is not a disk refusal", 'refuse_disk "$TMP_DIR holds', 'refuse "$TMP_DIR holds'),
     ("the log has no /tmp reading", 'tmp_gb=$(gb_tenths "${TMP_USED_KB:-}")', "tmp_gb=null"),
-    ("the end line keeps the old /tmp reading", "  STARTED=0; snapshot; TMP_USED_KB=", "  STARTED=0; snapshot;"),
+    ("the end line keeps the old /tmp reading", "  STARTED=0; snapshot; TMP_USED_KB=;", "  STARTED=0; snapshot;"),
+    ("a du that could not read all of /tmp is not flagged", 'if [ "$t_rc" = 1 ]; then TMP_PARTIAL=1;', 'if false; then TMP_PARTIAL=1;'),
+    ("a limit file that cannot be read means no limit", 'if [ -e "$TMP_LIMIT_FILE" ] && [ ! -r "$TMP_LIMIT_FILE" ]; then', 'if false; then'),
 ]
 
 GATE_MUTATIONS = [
