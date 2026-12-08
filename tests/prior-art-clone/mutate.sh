@@ -46,7 +46,7 @@ run "no cap" "if watch.bytes() > cap_bytes:" "if False:"
 run "no signal handler" "signal.signal(sig, on_signal)" "pass"
 run "no read at process end" "return code, watch.bytes() > cap_bytes" "return code, False"
 run "no signal mask" "signal.pthread_sigmask(signal.SIG_BLOCK, held)" "pass"
-run "no group kill" "os.killpg(proc.pid, signal.SIGKILL)" "pass"
+run "no group kill" "os.killpg(proc.pid, signal.SIGKILL)" "proc.kill()"
 run "no group kill before the final read" "                kill_group(proc)  # anything CMD left running in the background stops before the size is read, so it cannot write during the read or after
                 proc = None
 " ""
