@@ -147,13 +147,21 @@ const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
 function makeT3Db(file, rows = {}) {
   fs.rmSync(file, { force: true });
   const sql = [T3_SCHEMA];
+  const threadIds = new Set((rows.threads || []).map((t) => t.id));
   for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, archived_at, deleted_at, payload_json, provider_instance_id) VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)}, ${sqlq(JSON.stringify(t.payload || {}))}, ${sqlq(t.seat ?? null)});`);
   for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL);`);
   // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
   for (const [i, q] of (rows.requests || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rq${i}', ${sqlq(q.thread)}, ${sqlq(q.status)});`);
-  for (const a of rows.subagents || []) sql.push(`INSERT INTO orchestration_v2_projection_subagents VALUES (${sqlq(a.id)}, ${sqlq(a.thread)}, ${sqlq(a.child ?? null)}, ${sqlq(a.origin || 'app_owned')}, ${sqlq(a.status)}, ${sqlq(minsAgo(a.ago ?? 1))});`);
+  // subagents may carry childAgo: the child thread's own update time (minutes ago), written as a thread row unless one with that id is already there.
+  for (const a of rows.subagents || []) {
+    sql.push(`INSERT INTO orchestration_v2_projection_subagents VALUES (${sqlq(a.id)}, ${sqlq(a.thread)}, ${sqlq(a.child ?? null)}, ${sqlq(a.origin || 'app_owned')}, ${sqlq(a.status)}, ${sqlq(minsAgo(a.ago ?? 1))});`);
+    if (a.childAgo !== undefined && a.child && !threadIds.has(a.child)) {
+      threadIds.add(a.child);
+      sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, payload_json) VALUES (${sqlq(a.child)}, ${sqlq(a.child)}, ${sqlq(minsAgo(a.childAgo))}, '{}');`);
+    }
+  }
   for (const [i, it] of (rows.items || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti${i}', ${sqlq(it.thread)}, ${sqlq(it.type)}, ${sqlq(it.status)}, ${sqlq(minsAgo(it.ago ?? 1))});`);
   execFileSync('sqlite3', [file], { input: sql.join('\n') });
 }
@@ -2031,14 +2039,16 @@ fresh12();
 fresh12();
 {
   const rows = healthyDbRows();
-  rows.threads.push({ id: 'chat-stuck', title: 'Stuck thread', ago: 45 });
-  rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck', status: 'waiting' });
+  const stuckId = `chat-stuck-${'a1b2c3d4-'.repeat(13)}`; // a real thread id is ~130 characters: the scan line carries all of it
+  rows.threads.push({ id: stuckId, title: 'Stuck thread', ago: 45 });
+  rows.runs.push({ id: 'r-stuck', thread: stuckId, status: 'waiting' });
   makeT3Db(t3DbFile, rows);
-  oneAlert('a stalled thread', await runAsync(WD, {}), 'stalled thread chat-stuck "Stuck thread": run waiting with no update for 4');
+  oneAlert('a stalled thread', await runAsync(WD, {}), `stalled thread ${stuckId} "Stuck thread": run waiting with no update for 4`);
+  if (newestScan().detail.length <= 240) fail(`the scan detail is not longer than the old 240-character cut: ${newestScan().detail.length}`);
   const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
   same([sent.stalledThreads, sent.orphanSubagents, sent.stewardFaults], [1, 0, 0], 'the thread count reaches triage');
   if ('threadsInfo' in sent || 'stewardsInfo' in sent || JSON.stringify(sent).includes('homelab-steward=')) fail(`triage got the readiness bulk: ${JSON.stringify(sent)}`);
-  same(Object.keys(alertedNow().threads), ['chat-stuck|r-stuck'], 'the stalled thread is remembered');
+  same(Object.keys(alertedNow().threads), [`${stuckId}|r-stuck`], 'the stalled thread is remembered');
   await stillQuiet('the same stalled thread does not alert twice');
   same(newestScan().stalledThreads, 0, 'the repeat scan counts no new fault');
   if (!/1 stalled, 0 orphaned/.test(newestScan().threads)) fail(`the repeat scan still reports the stall: ${newestScan().threads}`);
@@ -2088,24 +2098,44 @@ fresh12();
 }
 
 // 12c. An orphaned subagent: still "running", quiet, and its parent has no open run. Idle debris and a parent that is still running are not.
+// Its age runs from the later of the subagent row's update and its child thread's update (a child that is still working is not an orphan).
 fresh12();
 {
   const rows = healthyDbRows();
-  rows.threads.push({ id: 'chat-parent', ago: 90 });
-  rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
-  rows.subagents.push({ id: 'sa-orphan', thread: 'chat-parent', child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
-  rows.subagents.push({ id: 'sa-recent', thread: 'chat-parent', child: 'gone2', status: 'running', ago: 5 });
+  const parentId = `chat-parent-${'p9q8r7s6-'.repeat(13)}`; // real ids are ~130 characters: the scan line carries all of each
+  const orphanId = `node:delegated-task:${'f0e1d2c3-'.repeat(12)}`;
+  rows.threads.push({ id: parentId, ago: 90 });
+  rows.runs.push({ id: 'r-parent', thread: parentId, status: 'completed', done: true });
+  rows.subagents.push({ id: orphanId, thread: parentId, child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
+  rows.subagents.push({ id: 'sa-recent', thread: parentId, child: 'gone2', status: 'running', ago: 5 });
   rows.subagents.push({ id: 'sa-live-parent', thread: 'chat-live', child: 'x', status: 'running', ago: 45 });
   rows.subagents.push({ id: 'sa-workflow', thread: 'workflow:done', child: 'gone3', status: 'running', ago: 45 });
+  // a child thread that updated 2 minutes ago is still working: not an orphan, however old the subagent row is
+  rows.subagents.push({ id: 'sa-busy-child', thread: parentId, child: 'child-busy', status: 'running', ago: 300, childAgo: 2 });
   makeT3Db(t3DbFile, rows);
-  oneAlert('an orphaned subagent', await runAsync(WD, {}), 'orphaned subagent sa-orphan (provider_native) still running 4');
-  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one, the one with a running parent and the one under a workflow thread do not)');
-  same(Object.keys(alertedNow().orphans), ['sa-orphan'], 'the orphan is remembered');
+  oneAlert('an orphaned subagent', await runAsync(WD, {}), `orphaned subagent ${orphanId} (provider_native) still running 4`);
+  if (!newestScan().detail.includes(`parent thread ${parentId} has no open run`)) fail(`the orphan line cuts the parent thread id: ${newestScan().detail}`);
+  if (newestScan().detail.length <= 240) fail(`the scan detail is not longer than the old 240-character cut: ${newestScan().detail.length}`);
+  same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one, the busy-child one, the one with a running parent and the one under a workflow thread do not)');
+  same(Object.keys(alertedNow().orphans), [orphanId], 'the orphan is remembered');
   await stillQuiet('the same orphan does not alert twice');
-  rows.subagents.find((a) => a.id === 'sa-orphan').status = 'completed';
+  rows.subagents.find((a) => a.id === orphanId).status = 'completed';
   makeT3Db(t3DbFile, rows);
   await stillQuiet('an orphan that finished');
   same(alertedNow().orphans, {}, 'the cleared orphan is forgotten');
+}
+// the age comes from the child thread, and from the later of the two times
+for (const [what, ago, childAgo, expectAge] of [['aged from the child thread, not the subagent row', 90, 45, '4'], ['the later of the two times wins (subagent row newer)', 45, 60, '4'], ['no child thread row: aged from the subagent row', 90, undefined, '9']]) {
+  fresh12();
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-parent', ago: 120 });
+  rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
+  rows.subagents.push({ id: 'sa-aged', thread: 'chat-parent', child: 'child-aged', status: 'running', ago, childAgo });
+  makeT3Db(t3DbFile, rows);
+  oneAlert(`orphan ${what}`, await runAsync(WD, {}), `orphaned subagent sa-aged (app_owned) still running ${expectAge}`);
+  const m = /still running (\d+) min/.exec(newestScan().detail);
+  const want = Math.min(ago, childAgo ?? ago);
+  if (!m || Math.abs(Number(m[1]) - want) > 1) fail(`orphan ${what}: expected about ${want} min, got ${m && m[1]}`);
 }
 
 // 12d. State that cannot be read is one alert, not a quiet skip, and it clears after a good read.
