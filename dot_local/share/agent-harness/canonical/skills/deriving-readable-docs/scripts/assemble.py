@@ -2,6 +2,7 @@
 """Join the parts of a guide into one GUIDE.md, print its header and evidence block, and list the appendix sentences for the front writer.
 
 usage: assemble.py <work> <repo> [-o GUIDE.md] [--clean] [--index] [--date YYYY-MM-DD]
+       assemble.py <work> <repo> --uncited
 
 <work> holds the parts, by name:
   part1.md          the front writer's text: `## ` sections only; assemble adds the `# Part 1: In plain English` heading
@@ -19,23 +20,44 @@ read it as claims or count it as words.
             points.json; the ones never named are listed
 --clean also writes the guide without tags and printed markers, next to -o as GUIDE.clean.md.
 --index prints every appendix line as `A4.3f9a | sentences` (the id the line carries, citations taken out with the space before a stop or comma) and writes nothing: it is what the front writer tags from.
+--uncited writes no guide and needs no part1.md (alone: with -o, --clean or --index it is a usage error). It reads the section drafts A3.md, A4.md and on (not GUIDE.md, not the printed
+          A1, A2 and A-last), surfaces.json, and scout.resolved and not-read.txt when present, and prints, for the gap writer's brief, two blocks and nothing else:
+            1. the files no draft cites a line in, repo-relative, one a line, docs (.md .mdx .rst .txt) first and then code, each sorted: paste it under `Files:`. Candidates are the
+               repo's tracked files. Left out: binary, over 800 KB, empty, lockfiles, generated files (*.min.js, *.map, *_pb2.py, *.pb.go, *.generated.*, or @generated, `Code generated`
+               or DO NOT EDIT in the first 5 lines), snapshot docs (a line in the first 10 that starts `Snapshot of ... Not maintained`), docs/snapshots/, and what not-read.txt names (a
+               folder name matches by whole path part). A test or fixture file (surfaces.py's TEST) is counted but not printed; a doc by extension counts as one only under a
+               fixtures, testdata or __snapshots__ folder.
+            2. the surfaces no draft covers: kinds command, flag, route, event, env and found scout names, as `kind | name | path:line` (`scout | name | path:line`), from a file that passes
+               every rule above. A surface is covered when its name (first word, at least 3 characters) is a whole token of the draft text with citations taken out, or its line sits in a
+               cited range. Paste it under `Candidates:`.
+          Block 2 follows block 1 after one blank line; with block 1 empty the output starts with that blank line; with both empty it is empty. A file counts as cited when any draft
+          cites any line of it. Log: action `assemble-uncited` with candidate_files, cited_files, uncited_files, uncited_doc_files, uncited_code_files, uncited_test_files, surfaces,
+          uncited_surfaces and draft_sections.
 Exit 1 when a part is missing or misnumbered, a prose line has no id or an id is on two lines, or a not-read path does not exist; 2 on bad usage.
 Log: each run appends one JSON line (runlog.py: script, action `assemble` or `assemble-index`, outcome ok or refused, and the guide's line count or the reason it refused). Stdlib only.
 """
 import datetime
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
 sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
-from claims import PRINTED_BEGIN, PRINTED_END, TAG, appendix_index, appendix_lines, appendix_problems, multi_sentence_lines  # noqa: E402
+from claims import PRINTED_BEGIN, PRINTED_END, TAG, appendix_index, appendix_lines, appendix_problems, doc_lines, line_items, multi_sentence_lines  # noqa: E402
 from runlog import log_run  # noqa: E402
+from surfaces import TEST, list_files, read_text  # noqa: E402
 
 SECTION_FILE = re.compile(r"^A(\d+)\.md$")
 NAMED_KINDS = ("command", "flag", "route", "event", "env")
+DOC_FILE = re.compile(r"\.(md|mdx|rst|txt)$", re.I)
+SAMPLE_DIR = re.compile(r"(^|/)(fixtures?|testdata|__snapshots__)/")  # a doc in one of these is a sample, not a doc
+LOCKFILE = re.compile(r"\.lock$|(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum)$")
+GENERATED_NAME = re.compile(r"\.min\.js$|\.map$|_pb2\.py$|\.pb\.go$|\.generated\.")
+GENERATED_HEAD = re.compile(r"@generated|Code generated|DO NOT EDIT")
+SNAPSHOT_DOC = re.compile(r"^Snapshot of .+ Not maintained")
 KINDS = ("entry", "command", "flag", "route", "event", "env", "config", "manifest", "export", "doc", "ci")
 
 
@@ -81,6 +103,15 @@ def named_in_tests(repo, rows, test_files):
     return named, never
 
 
+def read_not_read(work, repo):
+    """The paths of not-read.txt (none when the file is absent); one the repo lacks is an error."""
+    not_read = [l.strip() for l in read(os.path.join(work, "not-read.txt")).splitlines() if l.strip() and not l.startswith("#")] if os.path.isfile(os.path.join(work, "not-read.txt")) else []
+    for p in not_read:
+        if not os.path.exists(os.path.join(repo, p)):
+            raise AssembleError("not-read.txt: %s is not in the repo" % p)
+    return not_read
+
+
 def sections(work):
     found = {}
     for name in os.listdir(work):
@@ -117,10 +148,7 @@ def build(work, repo, date, need_part1=True):
         if not os.path.isfile(os.path.join(work, "part1.md")):
             raise AssembleError("%s has no part1.md" % work)
         part1 = read(os.path.join(work, "part1.md")).strip()
-    not_read = [l.strip() for l in read(os.path.join(work, "not-read.txt")).splitlines() if l.strip() and not l.startswith("#")] if os.path.isfile(os.path.join(work, "not-read.txt")) else []
-    for p in not_read:
-        if not os.path.exists(os.path.join(repo, p)):
-            raise AssembleError("not-read.txt: %s is not in the repo" % p)
+    not_read = read_not_read(work, repo)
     commit = commit_of(repo)
     sentence, key = snapshot_lines(repo, commit, date)
     header = printed(
@@ -157,6 +185,75 @@ def build(work, repo, date, need_part1=True):
     return text
 
 
+def candidate_files(repo, not_read):
+    """{path: is_test} for the tracked files a guide could cite: not binary, not over 800 KB, not empty, not a lockfile, not generated, not a snapshot doc, not under a not-read path."""
+    skip = [posixpath.normpath(p) for p in not_read]
+    out = {}
+    for f in list_files(repo):
+        text = read_text(repo, f)
+        if not text or not text.strip() or LOCKFILE.search(f) or GENERATED_NAME.search(f) or any(f == p or f.startswith(p + "/") for p in skip):
+            continue
+        head = text.split("\n", 10)[:10]
+        if any(GENERATED_HEAD.search(l) for l in head[:5]) or any(SNAPSHOT_DOC.match(l) for l in head):
+            continue
+        out[f] = bool(TEST.search(f)) and (not DOC_FILE.search(f) or bool(SAMPLE_DIR.search(f)))
+    return out
+
+
+def cited_text(secs, repo):
+    """({file: [(first, last)]} cited by the drafts, their prose with the citation spans taken out)."""
+    ranges, prose = {}, []
+    for text in secs:
+        for _, line, _, _ in doc_lines(text):
+            for start, end, cites, _ in reversed(line_items(line, repo)):
+                for path, lo, hi in cites:
+                    ranges.setdefault(posixpath.normpath(path), []).append((lo, hi))
+                if cites:
+                    line = line[:start] + " " + line[end:]
+            prose.append(TAG.sub("", line))
+    return ranges, "\n".join(prose)
+
+
+def surface_rows(work, rows):
+    """[(kind, name, file, line)] of the user-visible surfaces: the named kinds of surfaces.json, then the found scout names; a repeated name at the same line is listed once."""
+    found = [(r["kind"], r["name"], r["file"], r["line"]) for r in rows if r["kind"] in NAMED_KINDS]
+    scout_path = os.path.join(work, "scout.resolved")
+    for l in read(scout_path).splitlines() if os.path.isfile(scout_path) else []:
+        m = re.fullmatch(r"(.+?) \| (\S+):(\d+)", l.strip())
+        if m:  # a NOT FOUND or WEAK MATCH row does not fit
+            found.append(("scout", m.group(1), m.group(2), int(m.group(3))))
+    seen, out = set(), []
+    for r in found:
+        if r[1:] not in seen:
+            seen.add(r[1:])
+            out.append(r)
+    return out
+
+
+def uncited(work, repo):
+    """(files, surfaces, counts): the files no draft cites a line in and the surfaces no draft covers, as the --uncited text of assemble.py describes."""
+    secs = sections(work)
+    path = os.path.join(work, "surfaces.json")
+    if not os.path.isfile(path):
+        raise AssembleError("%s has no surfaces.json (surfaces.py <repo> --json)" % work)
+    rows = json.loads(read(path))
+    cands = candidate_files(repo, read_not_read(work, repo))
+    ranges, prose = cited_text(secs, repo)
+    cited = {f for f in cands if f in ranges}
+    docs = sorted(f for f, is_test in cands.items() if f not in cited and not is_test and DOC_FILE.search(f))
+    code = sorted(f for f, is_test in cands.items() if f not in cited and not is_test and not DOC_FILE.search(f))
+    surfaces = [r for r in surface_rows(work, rows) if r[2] in cands and not cands[r[2]]]
+    left = []
+    for kind, name, f, line in surfaces:
+        word = name.split()[0] if name.split() else ""
+        named = len(word) >= 3 and re.search(r"(?<![\w-])" + re.escape(word) + r"(?![\w-])", prose)
+        if not named and not any(lo <= line <= hi for lo, hi in ranges.get(f, [])):
+            left.append("%s | %s | %s:%d" % (kind, name, f, line))
+    counts = {"candidate_files": len(cands), "cited_files": len(cited), "uncited_files": len(docs) + len(code), "uncited_doc_files": len(docs), "uncited_code_files": len(code),
+              "uncited_test_files": sum(1 for f, is_test in cands.items() if f not in cited and is_test), "surfaces": len(surfaces), "uncited_surfaces": len(left), "draft_sections": len(secs)}
+    return docs + code, left, counts
+
+
 def clean(text):
     text = "\n".join(l for l in text.splitlines() if l.strip() not in (PRINTED_BEGIN, PRINTED_END))
     return re.sub(r"[ \t]*" + TAG.pattern, "", text) + "\n"
@@ -174,14 +271,29 @@ def main(argv):
             out = next(it, None)
         elif a == "--date":
             date = next(it, None)
-        elif a in ("--clean", "--index"):
+        elif a in ("--clean", "--index", "--uncited"):
             flags.add(a)
         else:
             args.append(a)
     if len(args) != 2 or not os.path.isdir(args[0]) or not os.path.isdir(args[1]) or (out is not None and not out) or not date or not re.match(r"^\d{4}-\d\d-\d\d$", date):
         print(__doc__.split("\n\n")[0], file=sys.stderr)
         return 2
+    if "--uncited" in flags and (len(flags) > 1 or out is not None):
+        print("--uncited writes no guide: it takes no -o, --clean or --index", file=sys.stderr)
+        return 2
     work, repo = args[0], os.path.realpath(args[1])
+    if "--uncited" in flags:
+        try:
+            files, left, counts = uncited(work, repo)
+        except AssembleError as e:
+            print(e, file=sys.stderr)
+            log_run("assemble.py", "assemble-uncited", "refused", reason=str(e))
+            return 1
+        lines = files + ([""] + left if left else [])
+        if lines:
+            print("\n".join(lines))
+        log_run("assemble.py", "assemble-uncited", "ok", **counts)
+        return 0
     action = "assemble-index" if "--index" in flags else "assemble"
     try:
         text = build(work, repo, date, need_part1="--index" not in flags)

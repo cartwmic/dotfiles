@@ -230,6 +230,45 @@ class RoundTwoTest(unittest.TestCase):
         self.assertRegex(CHECK_BRIEF, r"(?i)by default[^.\n]*(default|shows)")
 
 
+class GapSectionTest(unittest.TestCase):
+    """The "More surfaces" step: SKILL.md points at it in two lines; the method sits in drafting.md."""
+
+    def step(self, n):
+        m = re.search(r"^%s\. (.*)$" % n, SKILL, re.M)
+        self.assertIsNotNone(m, "step %s" % n)
+        return m.group(1)
+
+    def test_step_5b_runs_uncited_and_points_at_the_gap_writer_block(self):
+        text = self.step("5b")
+        self.assertIn("--uncited", text)
+        self.assertIn("references/drafting.md", text)
+        self.assertRegex(text, r"(?i)empty output skips")
+        self.assertLess(SKILL.index("5b. "), SKILL.index("\n6. "))
+        self.assertGreater(SKILL.index("5b. "), SKILL.index("\n5. "))
+
+    def test_step_4_holds_the_gap_budget_for_a_full_and_a_small_repo(self):
+        step = self.step("4")
+        self.assertIn("more surfaces 400", step)
+        self.assertRegex(step, r"Under 30k lines, halve each")
+        self.assertIn("200", DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0])
+
+    def test_the_gap_writer_block_comes_before_the_front_writer_block_and_names_its_heading_and_checks(self):
+        self.assertLess(DRAFTING.index("**Gap writer**"), DRAFTING.index("**Front writer**"))
+        gap = DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0]
+        for text in ("## A<n> More surfaces", "stamp.py", "--uncited", "--index", "lint_brief.py", "Candidates:", "could not cover or cut",
+                     "uncited_files", "uncited_surfaces", "check-brief.md", "cuts from this section first", "part1", "--max-words"):
+            self.assertIn(text, gap, text)
+
+    def test_the_gap_writer_cannot_take_a_path_the_uncited_list_leaves_out_into_files(self):
+        gap = DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0]
+        self.assertRegex(gap, r"(?s)same exclusions as `--uncited`.*not-read\.txt.*test or fixture.*snapshot, generated or lock")
+
+    def test_every_writer_states_exact_values_with_the_line_and_chooses_from_candidates(self):
+        self.assertRegex(DRAFTING, r"(?i)State each limit, default, timeout, retry count and size exactly as the cited line sets it, and cite that line")
+        self.assertRegex(DRAFTING, r"A brief with a `Candidates:` list: choose from that list")
+        self.assertIn("Common to every writer", DRAFTING)
+
+
 class PartOneBudgetGateTest(unittest.TestCase):
     """Part 1's budget is halved on a small repo, and only `lint_main.py --max-words` holds it: a gate command that drops the flag gates a small repo at 1,000 words."""
 
