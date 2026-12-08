@@ -1213,14 +1213,18 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         script = script.replace(".[$id] = ($want[$id] + keep(.[$id]))", ".[$id] = $want[$id]")
         script = script.replace("= ($original + keep(.providerInstances.codex))", "= $original")
         script = script.replace("= ({driver:", "= {driver:").replace("binaryPath: $bin}} + keep(.providerInstances.codex))", "binaryPath: $bin}}")
+        # and the retired pi-lead instance (the merge base still wants it; OWNED keeps its id so an apply deletes a deployed entry)
+        script = re.sub(r'"pi-lead":\{"config":\{"binaryPath":"[^"]*"\},"displayName":"Pi \(lead\)","driver":"pi","enabled":true\},', "", script)
         return script
 
     @staticmethod
     def outcome(done):
-        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds taken out of a JSON answer."""
+        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds and the retired pi-lead instance taken out of a JSON answer."""
         try:
             out = json.loads(done.stdout)
             out.pop("workflowsEnabled", None)
+            if isinstance(out.get("providerInstances"), dict):
+                out["providerInstances"].pop("pi-lead", None)  # the merge base still writes the retired instance
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr
