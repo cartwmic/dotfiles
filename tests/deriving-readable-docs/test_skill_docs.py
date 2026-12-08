@@ -242,7 +242,7 @@ class GapSectionTest(unittest.TestCase):
         text = self.step("5b")
         self.assertIn("--uncited", text)
         self.assertIn("references/drafting.md", text)
-        self.assertRegex(text, r"(?i)empty output skips")
+        self.assertRegex(text, r"(?i)no file listed: skip")
         self.assertLess(SKILL.index("5b. "), SKILL.index("\n6. "))
         self.assertGreater(SKILL.index("5b. "), SKILL.index("\n5. "))
 
@@ -256,12 +256,23 @@ class GapSectionTest(unittest.TestCase):
         self.assertLess(DRAFTING.index("**Gap writer**"), DRAFTING.index("**Front writer**"))
         gap = DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0]
         for text in ("## A<n> More surfaces", "stamp.py", "--uncited", "--index", "lint_brief.py", "Candidates:", "could not cover or cut",
-                     "uncited_files", "uncited_surfaces", "check-brief.md", "cuts from this section first", "part1", "--max-words"):
+                     "uncited_files", "check-brief.md", "cuts from this section first", "part1", "--max-words"):
             self.assertIn(text, gap, text)
 
     def test_the_gap_writer_cannot_take_a_path_the_uncited_list_leaves_out_into_files(self):
         gap = DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0]
         self.assertRegex(gap, r"(?s)same exclusions as `--uncited`.*not-read\.txt.*test or fixture.*snapshot, generated or lock")
+
+    def test_the_gap_brief_takes_files_not_surface_rows(self):
+        gap = DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0]
+        brief = gap.split("4. The brief:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("`Files:` is block 1, plus a path", brief)
+        self.assertNotIn("block 2", brief)
+        self.assertRegex(gap, r"the brief does not use it")
+        self.assertRegex(gap, r"No block 1 \(the log row has `uncited_files` 0\) means skip")
+
+    def test_the_register_rule_stays_in_the_skill(self):
+        self.assertIn("The guide may link to a register, never copies it.", SKILL)
 
     def test_every_writer_states_exact_values_with_the_line_and_chooses_from_candidates(self):
         self.assertRegex(DRAFTING, r"(?i)State each limit, default, timeout, retry count and size exactly as the cited line sets it, and cite that line")
