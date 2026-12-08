@@ -206,12 +206,40 @@ class PriorArtClone(Harness):
         self.assertIn("must be numbers above zero", err)
         self.assertEqual(self.folders(), [])
 
-    def test_a_burst_that_ends_between_two_size_reads_is_still_reported(self):
-        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="3")
+    def test_a_clone_that_finishes_inside_one_wait_is_still_held_to_the_cap(self):
+        # No sleeping anywhere: the stub writes 3 MiB and exits at once, long before the 60 s wait for the next size read ends.
+        code, _out, err = self.run_to_end(["file:///x/one", "file:///x/two", "--", "true"], PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="3")
         self.assertEqual(code, 3)
         self.assertIn("stopped: the folder passed the 1 MiB limit", err)
         self.assertEqual(self.folders(), [])
-        self.assertEqual(self.records()[0]["walks"], 1)  # only the read after the run: the 60 s wait never ended
+        self.assertEqual(len((self.stub / "calls").read_text().splitlines()), 1)  # the second clone never started
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["capped"]), ("capped", True))
+
+    def test_a_command_that_writes_too_much_and_ends_at_once_is_held_to_the_cap(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null"],
+                                          PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="0")
+        self.assertEqual(code, 3)
+        self.assertIn("stopped: the folder passed the 1 MiB limit", err)
+        self.assertEqual(self.folders(), [])
+
+    def test_a_command_left_running_in_the_background_is_stopped_before_the_delete(self):
+        pidfile = self.stub / "bgpid"
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"sleep 600 >/dev/null 2>&1 & echo $! > {pidfile}"])
+        self.assertEqual(code, 0)
+        pid = int(pidfile.read_text())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertFalse(alive(pid))
+        self.assertEqual(self.folders(), [])
+
+    def test_a_cap_that_is_not_a_finite_number_is_refused_in_one_line(self):
+        for name in ("PRIOR_ART_CAP_MIB", "PRIOR_ART_POLL_SECONDS"):
+            for value in ("nan", "inf", "-inf"):
+                with self.subTest(name=name, value=value):
+                    code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], **{name: value})
+                    self.assertEqual(code, 2)
+                    self.assertEqual(err.strip(), "prior-art-clone: PRIOR_ART_CAP_MIB and PRIOR_ART_POLL_SECONDS must be finite numbers above zero")
+        self.assertEqual(self.folders(), [])
 
     # --- the size reads are cheap
 
@@ -274,6 +302,40 @@ class PriorArtClone(Harness):
         (rec,) = self.records()
         self.assertEqual(rec["outcome"], "unsafe-folder")
 
+    def test_it_refuses_to_delete_a_folder_that_was_swapped_for_another_at_the_same_path(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c",
+                                           'mv "$PRIOR_ART_DIR" "$PRIOR_ART_DIR.moved" && mkdir "$PRIOR_ART_DIR" && echo keep > "$PRIOR_ART_DIR/precious"'])
+        self.assertEqual(code, 2)
+        self.assertIn("refused to delete", err)
+        swapped = [p for p in self.tmp.iterdir() if not p.name.endswith(".moved")]
+        self.assertEqual([(p / "precious").read_text() for p in swapped], ["keep\n"])
+
+    def test_a_temp_directory_link_that_is_retargeted_during_the_run_sends_the_delete_nowhere_else(self):
+        real, other = self.root / "real", self.root / "other"
+        (other / "prior-art-bystander").mkdir(parents=True)
+        real.mkdir()
+        link = self.root / "link"
+        link.symlink_to(real)
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", f"ln -sfn {other} {link}"], TMPDIR=str(link))
+        self.assertEqual(code, 0)
+        self.assertEqual(list(real.iterdir()), [])
+        self.assertEqual([p.name for p in other.iterdir()], ["prior-art-bystander"])
+
+    def test_a_relative_temp_directory_gives_the_command_an_absolute_folder(self):
+        (self.root / "rel-tmp").mkdir()
+        done = subprocess.run([sys.executable, str(self.script), "file:///x/one", "--", "sh", "-c", 'echo "$PRIOR_ART_DIR"'], cwd=self.root,
+                              env=dict(self.env, TMPDIR="rel-tmp"), text=True, capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        self.assertTrue(done.stdout.startswith(str(self.root / "rel-tmp" / "prior-art-")))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
+    def test_a_folder_the_command_made_unreadable_is_still_deleted(self):
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "mkdir -p d/e && echo x > d/e/f && chmod 000 d/e && chmod 500 d"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertTrue(rec["cleaned"])
+
     def test_it_leaves_other_prior_art_folders_alone(self):
         other = self.tmp / "prior-art-other"
         other.mkdir()
@@ -313,10 +375,34 @@ class RedControls(Harness):
         proc.wait(timeout=60)  # not communicate(): the orphaned command still holds the pipes open
         self.assertTrue(folder.exists())
 
-    def test_without_the_final_read_a_burst_between_two_reads_goes_unreported(self):
-        self.mutant('if outcome in ("ok", "cmd-failed") and record["bytes"] > cap_bytes:', "if False:")
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="3")
+    def test_without_the_read_when_a_process_ends_a_fast_burst_gets_through(self):
+        self.mutant("return code, watch.bytes() > cap_bytes", "return code, False")
+        code, _out, _err = self.run_to_end(["file:///x/one", "file:///x/two", "--", "true"], PRIOR_ART_CAP_MIB="1", PRIOR_ART_POLL_SECONDS="60", STUB_MIB="3")
         self.assertEqual(code, 0)
+        self.assertEqual(len((self.stub / "calls").read_text().splitlines()), 2)  # the second clone ran as well
+
+    def test_without_the_group_kill_a_background_command_outlives_the_run(self):
+        self.mutant("        if proc is not None:\n            kill_group(proc)", "        if proc is not None and proc.poll() is None:\n            kill_group(proc)")
+        pidfile = self.stub / "bgpid"
+        self.run_to_end(["file:///x/one", "--", "sh", "-c", f"sleep 600 >/dev/null 2>&1 & echo $! > {pidfile}"])
+        pid = int(pidfile.read_text())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertTrue(alive(pid))
+
+    def test_without_the_inode_check_a_swapped_folder_is_deleted(self):
+        self.mutant("and (now.st_dev, now.st_ino) == made", "")
+        self.run_to_end(["file:///x/one", "--", "sh", "-c", 'mv "$PRIOR_ART_DIR" "$PRIOR_ART_DIR.moved" && mkdir "$PRIOR_ART_DIR" && echo keep > "$PRIOR_ART_DIR/precious"'])
+        self.assertEqual([p.name for p in self.tmp.iterdir() if not p.name.endswith(".moved")], [])
+
+    def test_without_the_resolved_temp_directory_a_retargeted_link_leaves_the_folder_behind(self):
+        self.mutant("base = os.path.realpath(tempfile.gettempdir())", "base = tempfile.gettempdir()")
+        real, other = self.root / "real", self.root / "other"
+        real.mkdir()
+        other.mkdir()
+        link = self.root / "link"
+        link.symlink_to(real)
+        self.run_to_end(["file:///x/one", "--", "sh", "-c", f"ln -sfn {other} {link}"], TMPDIR=str(link))
+        self.assertEqual(len(list(real.iterdir())), 1)
 
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "reads /proc")
     def test_without_nice_the_size_read_runs_at_normal_priority(self):

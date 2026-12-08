@@ -17,7 +17,12 @@ echo "=== UNMUTATED"; python3 -m unittest discover -s tests/prior-art-clone 2>&1
 run "no delete" "cleaned, safe = remove_folder(folder, base)" "cleaned, safe = False, True"
 run "no cap" "if watch.bytes() > cap_bytes:" "if False:"
 run "no signal handler" "signal.signal(sig, on_signal)" "pass"
-run "no final read" 'if outcome in ("ok", "cmd-failed") and record["bytes"] > cap_bytes:' "if False:"
+run "no read at process end" "return code, watch.bytes() > cap_bytes" "return code, False"
+run "no group kill" "        if proc is not None:
+            kill_group(proc)" "        if proc is not None and proc.poll() is None:
+            kill_group(proc)"
+run "no inode check" "and (now.st_dev, now.st_ino) == made" ""
+run "no resolved temp dir" "base = os.path.realpath(tempfile.gettempdir())" "base = tempfile.gettempdir()"
 run "no nice" "if shutil.which(tool[0]) for word in tool" "if False for word in tool"
 run "no backoff" "self.interval = max(self.floor, 4 * took)" "self.interval = self.floor"
 run "no home check" 'if home != Path("/") and Path(base).resolve().is_relative_to(home):' "if False:"
