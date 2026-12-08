@@ -21,14 +21,14 @@ of one core however large the folder, and a run can pass the cap by what one wai
 so a burst that finished between two reads is still caught: it is reported as capped (exit 3) and no later clone or CMD starts.
 
 Log: one JSON line per run is appended to $PRIOR_ART_LOG (default ~/.local/state/agent-ops/prior-art.jsonl): id, start, seconds, repos, bytes, cap_bytes,
-capped, cleaned, walks and walk_seconds (how many size reads, and the time they took in all), exit and outcome (ok, cmd-failed, clone-failed, capped, interrupted,
+capped, cleaned, walks and walk_seconds (how many size reads, and the time they took in all), size_unreadable (du could not be run, so the cap was blind), exit and outcome (ok, cmd-failed, clone-failed, capped, interrupted,
 usage, tmp-under-home, unsafe-folder). A log that cannot be written never changes the exit status.
 
 Known limits: SIGKILL cannot be caught and leaves the folder, which the coordinator's tmp reaper then collects; runs started in parallel each get their own cap,
 so several can together pass the disk.
 
 Environment (also for tests): PRIOR_ART_GIT and PRIOR_ART_DU name the git and du commands (default git and du).
-Exit status: CMD's own; 1 a clone failed; 2 usage, a $TMPDIR under the home folder, or a folder it refused to delete; 3 the cap stopped the run; 130 Ctrl-C; 143 SIGTERM; 129 SIGHUP.
+Exit status: CMD's own (128 + N when a signal N killed it); 1 a clone failed; 2 usage, a $TMPDIR under the home folder, or a folder it refused to delete; 3 the cap stopped the run; 130 Ctrl-C; 143 SIGTERM; 129 SIGHUP.
 """
 import json
 import math
@@ -66,14 +66,17 @@ class SizeWatch:
 
     def __init__(self, folder, floor):
         self.folder, self.floor, self.interval = folder, floor, floor
-        self.walks, self.seconds = 0, 0.0
+        self.walks, self.seconds, self.unreadable = 0, 0.0, False
         self.du = os.environ.get("PRIOR_ART_DU") or "du"
         self.prefix = [word for tool in (["nice", "-n", "19"], ["ionice", "-c3"]) if shutil.which(tool[0]) for word in tool]
 
     def bytes(self):
         started = time.monotonic()
         # du exits 1 with a partial total when a file vanished while it read; the total is still printed.
-        out = subprocess.run([*self.prefix, self.du, "-sk", self.folder], capture_output=True, text=True).stdout
+        try:
+            out = subprocess.run([*self.prefix, self.du, "-sk", self.folder], capture_output=True, text=True).stdout
+        except OSError:  # no du to run
+            out = ""
         took = time.monotonic() - started
         self.walks += 1
         self.seconds += took
@@ -81,6 +84,9 @@ class SizeWatch:
         try:
             return int(out.split()[0]) * 1024
         except (IndexError, ValueError):
+            if not self.unreadable:
+                self.unreadable = True
+                say("cannot read the size of the folder (is du installed?), so the cap cannot stop this run")
             return 0
 
 
@@ -167,6 +173,7 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
         while True:
             try:
                 code = proc.wait(timeout=watch.interval)
+                code = 128 - code if code < 0 else code  # killed by signal N: the shell's 128 + N
                 return code, watch.bytes() > cap_bytes  # it may have written the lot between two reads
             except subprocess.TimeoutExpired:
                 if watch.bytes() > cap_bytes:
@@ -271,7 +278,7 @@ def main(argv):
         if folder is not None:
             watch = watch or SizeWatch(folder, poll)
             record["bytes"] = watch.bytes()  # the last read, after everything has stopped
-            record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3))
+            record.update(walks=watch.walks, walk_seconds=round(watch.seconds, 3), size_unreadable=watch.unreadable)
             record["capped"] = outcome == "capped"
             if record["capped"]:
                 say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
