@@ -298,6 +298,12 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .config/agent-harness/work-env.zsh
 {{- end }}
 
+{{- if ne .profile "axon-work-computer" }}
+# The search log's off switch (docs/qmd.md, "Search log"): the work Mac starts with the log off. Nothing else in the repo is managed under .local/state.
+.local/state
+.local/state/**
+{{- end }}
+
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
 # Agent desktop helper, Linux back end (~/.local/bin/agent-desktop: screenshots, windows, focus, pointer, typing on the Omarchy desktop) and session.sh, the lookup of the live Wayland and Hyprland session that it, agent-chrome and ~/.zshenv share: personal Linux only. It drives Hyprland, and the work profile has no Linux desktop. A Mac gets its own script from the 66 step below, and the G14 from windows/ (docs/agent-desktop.md).
 .local/bin/agent-desktop
@@ -442,6 +448,7 @@ Library/**
 .local/bin/qmd-export
 .local/bin/qmd-refresh-scheduled
 .local/bin/qmd
+.local/bin/qmd-search-stats
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -737,6 +744,7 @@ Library/Preferences/pnpm/**
 .local/bin/qmd-export
 .local/bin/qmd-refresh
 .local/bin/qmd-refresh-scheduled
+.local/bin/qmd-search-stats
 .local/share/agentsview
 .local/share/agentsview/**
 {{- if not (dig "sshHosts" "kgate" "" .) }}
