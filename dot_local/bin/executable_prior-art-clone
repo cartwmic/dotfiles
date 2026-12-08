@@ -180,10 +180,13 @@ def write_log(record):
         pass
 
 
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
 def kill_group(proc):
     """Stop the child and everything it started, and wait until it is gone. Signals wait meanwhile, so none can cut this short and let the delete race a
     process that is still writing."""
-    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -198,7 +201,15 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
     """Run argv in its own process group, reading the folder size now and then and once more when it ends. Returns (exit code, capped)."""
     proc = None
     try:
-        proc = subprocess.Popen(argv, start_new_session=True, **popen_args)
+        # A signal that lands between fork and the assignment would leave proc unset and CMD running: hold the three signals back across the start,
+        # let the child clear its inherited mask, and let a pending one arrive only once proc is set (the finally below then stops the group).
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            proc = subprocess.Popen(argv, start_new_session=True, preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, before), **popen_args)
+        except BaseException:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+            raise
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
         while True:
             try:
                 code = proc.wait(timeout=watch.interval)
