@@ -990,6 +990,62 @@ same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate acce
 reset();
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'exit 3' }));
 same(r.result.outcome, 'verify-failed', 'verify still gates');
+const verifyRows = (name) => logRows().filter((x) => x.workflow === 'change' && x.run === name && x.stage === 'verify');
+const checkinBrief = (res) => res.calls.find((c) => c.name.startsWith('checkin-c1-')).opts.brief;
+same(verifyRows(r.result.name).map((x) => x.outcome), ['failed'], 'exit 3: one failed verify row');
+if (!String(verifyRows(r.result.name)[0].detail).includes('exit 3') || 'timed_out' in verifyRows(r.result.name)[0]) fail('exit 3 row: the detail must say the exit and the row must not say timed_out');
+
+// verifyTimeoutMs: a command past the timeout fails with the timeout reason, in the proof capture and in the gate; raised above its runtime it passes
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'sleep 2; echo PROOF-DONE', verifyTimeoutMs: 1000 });
+r = await done(p);
+same(r.result.outcome, 'verify-failed', 'a verify command past verifyTimeoutMs fails');
+if (!r.result.summary.includes('timed out after 1000 ms')) fail(`the failure reason lacks the timeout: ${r.result.summary}`);
+if (!checkinBrief(r).includes('verify command exit -1') || checkinBrief(r).includes('PROOF-DONE')) fail('the proof capture did not stop at verifyTimeoutMs');
+let vr = verifyRows(p.name);
+same(vr.map((x) => x.outcome), ['failed'], 'timeout: one failed verify row');
+same([vr[0].timeout_ms, vr[0].timed_out, vr[0].command], [1000, true, 'sleep 2; echo PROOF-DONE'], 'timeout: the verify row shows the timeout used, the command and timed_out');
+if (!String(vr[0].detail).includes('timed out after 1000 ms') || 'clamped' in vr[0]) fail('timeout: the row detail must name the timeout and the row must not say clamped');
+if (!endRows(p.name).includes('verify-failed')) fail('timeout: no verify-failed end row');
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: 'sleep 2; echo PROOF-DONE', verifyTimeoutMs: 5000 });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the same command passes when verifyTimeoutMs is raised');
+if (!checkinBrief(r).includes('verify command exit 0') || !checkinBrief(r).includes('PROOF-DONE')) fail('the proof capture did not use the raised verifyTimeoutMs');
+vr = verifyRows(p.name);
+same(vr.map((x) => [x.outcome, x.timeout_ms]), [['passed', 5000]], 'raised: the passed row shows the timeout used');
+
+// a value above the cap is clamped to 900000 and the row says so
+reset();
+p = changePayload(repo, { verifyCommand: 'true', verifyTimeoutMs: 99999999 });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a value above the cap still runs');
+vr = verifyRows(p.name);
+same([vr[0].timeout_ms, vr[0].clamped], [900000, true], 'above the cap: clamped to 900000 and the row says so');
+
+// a value that is not a positive integer is a bad payload before any agent starts
+for (const bad of [0, -5, 1.5]) {
+  reset();
+  p = changePayload(repo, { verifyCommand: 'true', verifyTimeoutMs: bad });
+  r = await runAsync('change', p);
+  same(r.result.outcome, 'bad-payload', `verifyTimeoutMs ${bad} is refused`);
+  same(r.calls.length, 0, `verifyTimeoutMs ${bad}: no agent started`);
+  if (!r.result.summary.includes('verifyTimeoutMs')) fail(`verifyTimeoutMs ${bad}: the summary does not name the field`);
+  if (!endRows(p.name).includes('bad-payload')) fail(`verifyTimeoutMs ${bad}: no bad-payload end row`);
+}
+
+// field absent: the default 120000 shows in the row, nothing says clamped; no verifyCommand at all leaves the command out of the row
+reset();
+p = changePayload(repo, { verifyCommand: 'true' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'absent: the run completes');
+vr = verifyRows(p.name);
+same([vr[0].outcome, vr[0].timeout_ms, 'clamped' in vr[0]], ['passed', 120000, false], 'absent: the row shows the default');
+reset();
+p = changePayload(repo, {});
+r = await done(p);
+vr = verifyRows(p.name);
+same([vr[0].outcome, vr[0].timeout_ms, 'command' in vr[0]], ['passed', 120000, false], 'no verifyCommand: the passed row has no command');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1447,6 +1503,13 @@ class T3WorkflowsTests(unittest.TestCase):
             step = step[: step.index("\n      );")]
             self.assertIn("Effect.promise", step, f"{name}: check-plan must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: check-plan must not block the event loop")
+        # verify-change is named with a template; a plain "verify-change" would match the comment above capture-proof instead
+        source = workflow_source("change.ts")
+        verify = source[source.index("`verify-change${sfx}`"):]
+        verify = verify[: verify.index("\n      );")]
+        self.assertIn("verifyTimeoutMs", verify, "the slice must be the verify-change step")
+        self.assertIn("Effect.promise", verify, "change.ts: verify-change must await the command through Effect.promise")
+        self.assertNotIn("execFileSync", verify, "change.ts: verify-change must not block the event loop")
 
     @pruned
     def test_change_tells_the_notify_thread_how_every_run_ended_and_a_lost_notice_never_changes_the_outcome(self):

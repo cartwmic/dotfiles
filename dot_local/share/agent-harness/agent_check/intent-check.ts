@@ -24,6 +24,8 @@ export interface CommandResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  /** True when the command was killed for running past its timeout (even if it trapped the signal and exited with a number). Absent on a result a test builds by hand. */
+  timedOut?: boolean;
 }
 
 /** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. `cwd` runs it in that folder; `input` is written to its stdin (none by default). */
@@ -31,7 +33,9 @@ export function runCommand(bin: string, args: string[], opts: { timeout: number;
   return new Promise((resolve) => {
     const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, ...(opts.cwd ? { cwd: opts.cwd } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : null) : 0;
-      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      // Node sets `killed` only when it sent the timeout kill; a failed start or a buffer overrun carries a string `code`, so neither reads as a timeout.
+      const timedOut = !!err && (err as { killed?: boolean }).killed === true && typeof (err as { code?: unknown }).code !== "string";
+      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), timedOut });
     });
     child.stdin?.on("error", () => {});
     child.stdin?.end(opts.input ?? "");
