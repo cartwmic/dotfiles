@@ -302,7 +302,7 @@ script.answer = () => 'ack';
 clearAll();
 setStanding({ wake: false, text: 'nothing new' });
 let r = await runAsync(NAME, {});
-same([r.result.outcome, r.calls.length, sends().length, asks.length], ['precheck-quiet', 0, 0, 0], 'a quiet check starts no model and sends nothing ');
+same([r.result.outcome, r.calls.length, sends().length, asks.length], ['precheck-quiet', 0, 0, 0], 'a quiet check starts no model and sends nothing');
 const inputsCall = standingCalls()[0];
 if (!/^inputs --run-id \d+$/.test(inputsCall)) fail(`the check is run as "standing.py inputs --run-id <id>": ${JSON.stringify(standingCalls())}`);
 const runId = Number(inputsCall.split(' ').pop());
