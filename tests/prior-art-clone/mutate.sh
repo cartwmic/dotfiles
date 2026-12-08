@@ -26,7 +26,7 @@ run() {
 import sys
 path, old, new = sys.argv[1:]
 text = open(path).read()
-assert old in text, "text to cut not found: " + old
+assert text.count(old) == 1, "text to cut not found exactly once: " + old
 open(path, "w").write(text.replace(old, new))
 PY
   then
@@ -64,9 +64,12 @@ run "no guard on a stderr nobody reads" "    except OSError:
         sys.stderr = open(os.devnull" "    except ZeroDivisionError:
         sys.stderr = open(os.devnull"
 run "no closing flag" "        if not closing:
+            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing
             raise Interrupted(128 + signum)" "        if True:
             raise Interrupted(128 + signum)"
-run "no guard around the last read" '        except Interrupted as exc:
+run "the first signal does not set the closing flag" "            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing
+" ""
+run "no guard around the log notes" '        except Interrupted as exc:
             code, outcome = exc.code, "interrupted"
     finally:' '        except ZeroDivisionError:
             pass
@@ -78,8 +81,11 @@ run "no handler for Ctrl-C" "    for sig in (signal.SIGINT, signal.SIGTERM, sign
 run "a folder the command deleted is called a refusal" "    if not os.path.lexists(folder):  # CMD removed it itself" "    if False:  # CMD removed it itself"
 run "du output read as text" "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout" "capture_output=True, text=True).stdout"
 run "no per-folder catch when unlocking" "        except OSError:  # this one stays locked; its siblings must still be unlocked
-            continue" "        except OSError:  # this one stays locked; its siblings must still be unlocked
+            pass" "        except OSError:  # this one stays locked; its siblings must still be unlocked
             return"
+run "a failed reset hides the children of a directory" "        except OSError:  # it may still be traversable, so go on to its children
+            pass" "        except OSError:  # it may still be traversable, so go on to its children
+            continue"
 run "a missing git logged as a failed command" 'code, outcome = start_failure(exc, git), "clone-failed"' 'code, outcome = start_failure(exc, git), "cmd-failed"'
 run "a folder the command deleted is called a du problem" "        if kib is None and not os.path.lexists(self.folder):" "        if False:"
 run "no signal code mapping" "code = 128 - code if code < 0 else code" "code = code"
