@@ -590,6 +590,169 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+# #1578: a run whose builder already made its branch and worktree is resumed (T3 re-runs the failed builder step, and replays the body with a finished builder's options re-read).
+RESUME = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const slicePair = [{ name: 'API', goal: 'build the api' }, { name: 'UI', goal: 'build the ui' }];
+const listed = (dir, branch) => {
+  let cur = '';
+  let found = '';
+  for (const line of gitIn(dir, 'worktree', 'list', '--porcelain').split('\n')) {
+    if (line.startsWith('worktree ')) cur = line.slice('worktree '.length);
+    else if (line === `branch refs/heads/${branch}`) found = cur;
+  }
+  return found;
+};
+const wsOf = (calls, name) => calls.find((c) => c.name === name).opts.workspace;
+const real = (p) => fs.realpathSync(p);
+const brief = (calls, name) => calls.find((c) => c.name === name).opts.brief;
+// A crash: the builder commits in its worktree and then the server goes away (the stand-in's reply throws, so the run rejects with no result).
+const crashes = (when, file) => (name, opts, ctx) => {
+  if (when(name)) { writes(file, `${file}\n`)(name, opts, ctx); throw new Error(`T3 restarted in ${name}`); }
+  return passReply(name);
+};
+// One pass of the run: the calls it made are read from agentCalls, because a pass that crashes returns no { calls }.
+async function pass(payload, runId, journal, hooks = {}) {
+  const before = agentCalls.length;
+  script.replayJournal = journal;
+  Object.assign(script, hooks);
+  let error = null;
+  let res = null;
+  try { res = await runAsync('change', payload, runId); } catch (e) { error = e; }
+  finally { script.replayJournal = null; script.agentReplay = null; script.suspendAt = null; }
+  return { res, error, calls: agentCalls.slice(before), journal: JSON.parse(JSON.stringify(script.journal)) };
+}
+const historyOf = (dir, branch) => gitIn(dir, 'log', '--format=%s', branch).trim().split('\n');
+
+// 1. a first run (and the slices run) passes `type: worktree`, as before
+let p = changePayload(repo, {});
+script.reply = passReply;
+let first = await pass(p, 'resume-first-1', null);
+same(first.error, null, 'a first run');
+same(first.res.result.outcome, 'completed', 'a first run completes');
+same(wsOf(first.calls, 'implement'), { type: 'worktree', baseRef: 'HEAD', branch: first.res.result.branch }, 'a first run: the builder makes the worktree');
+dropWorktree(repo, first.res.result);
+p = changePayload(repo, { slices: slicePair });
+first = await pass(p, 'resume-first-2', null);
+same(first.res.result.outcome, 'completed', 'a first slices run completes');
+for (const n of ['prepare-run-branch', 'implement-slice-1-api', 'implement-slice-2-ui']) same(wsOf(first.calls, n).type, 'worktree', `a first slices run: ${n} makes its worktree`);
+dropWorktree(repo, first.res.result);
+
+// 2. one builder: the first pass commits a.txt and the server restarts; the resumed pass gets that worktree, keeps the commit and finishes
+p = changePayload(repo, {});
+script.reply = crashes((n) => n === 'implement', 'a.txt');
+const crashed = await pass(p, 'resume-one', null);
+if (!crashed.error || !String(crashed.error.message).includes('T3 restarted in implement')) fail(`run 1 should crash in the builder: ${crashed.error && crashed.error.message}`);
+const branch = `change/${p.name.toLowerCase()}`;
+const wtPath = listed(repo, branch);
+if (!wtPath) fail(`the crashed run left no worktree for ${branch}: ${gitIn(repo, 'worktree', 'list')}`);
+same(Object.keys(crashed.journal).includes('check-worktree-preconditions'), true, 'the precondition check is journaled, so a resume does not run it again');
+script.reply = (name, opts, ctx) => (name === 'implement' ? writes('b.txt', 'b\n')(name, opts, ctx) : passReply(name));
+const resumed = await pass(p, 'resume-one', crashed.journal);
+same(resumed.error, null, `the resumed run: ${resumed.error && resumed.error.message}`);
+same(resumed.res.result.outcome, 'completed', 'the resumed run completes');
+same(wsOf(resumed.calls, 'implement'), { type: 'existing_worktree', worktreePath: wtPath }, 'the resumed builder gets the worktree git lists');
+same(real(resumed.res.result.worktreePath), real(wtPath), 'the run goes on in the same folder');
+const hist = historyOf(repo, branch);
+for (const want of ['write a.txt', 'write b.txt']) if (!hist.includes(want)) fail(`the earlier commit was lost: ${hist.join(' | ')}`);
+same(gitIn(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l === `branch refs/heads/${branch}`).length, 1, 'still one worktree for the branch');
+if (!brief(resumed.calls, 'implement').includes(wtPath)) fail('the resumed builder brief should name its folder');
+dropWorktree(repo, resumed.res.result);
+
+// 3. slices, parallel (the default) and parallel false: slice 1 finished, slice 2 committed and crashed; every builder call gets its own existing worktree
+for (const extra of [{}, { parallel: false }]) {
+  const tag = JSON.stringify(extra);
+  p = changePayload(repo, { slices: slicePair, ...extra });
+  script.reply = (name, opts, ctx) => {
+    if (name === 'implement-slice-1-api') return writes('api.txt', 'api\n')(name, opts, ctx);
+    if (name === 'implement-slice-2-ui') { writes('ui.txt', 'ui\n')(name, opts, ctx); throw new Error('T3 restarted in the second slice'); }
+    return passReply(name);
+  };
+  const c3 = await pass(p, `resume-slices-${tag}`, null);
+  if (!c3.error) fail(`${tag}: the run should crash in a slice`);
+  const runBranch = `change/${p.name.toLowerCase()}`;
+  const want = { 'prepare-run-branch': listed(repo, runBranch), 'implement-slice-1-api': listed(repo, `${runBranch}-slice-1-api`), 'implement-slice-2-ui': listed(repo, `${runBranch}-slice-2-ui`) };
+  for (const [n, d] of Object.entries(want)) if (!d) fail(`${tag}: no worktree left for ${n}`);
+  script.reply = passReply;
+  const r3 = await pass(p, `resume-slices-${tag}`, c3.journal);
+  same(r3.error, null, `${tag}: the resumed slices run: ${r3.error && r3.error.message}`);
+  same(r3.res.result.outcome, 'completed', `${tag}: the resumed slices run completes`);
+  for (const [n, d] of Object.entries(want)) same(wsOf(r3.calls, n), { type: 'existing_worktree', worktreePath: d }, `${tag}: ${n} gets its own worktree`);
+  const h3 = historyOf(repo, `${runBranch}-slice-2-ui`);
+  if (!h3.includes('write ui.txt')) fail(`${tag}: the slice's earlier commit was lost: ${h3.join(' | ')}`);
+  if (!historyOf(repo, runBranch).some((m) => m.startsWith('Merge'))) fail(`${tag}: the slices were not merged: ${historyOf(repo, runBranch).join(' | ')}`);
+  dropWorktree(repo, r3.res.result);
+}
+
+// 4. a name taken by another run is still refused: a new run (its own journal) with a branch that exists ends worktree-failed / branch-exists, and no builder is called
+p = changePayload(repo, {});
+script.reply = crashes((n) => n === 'implement', 'a.txt');
+const owner = await pass(p, 'resume-owner', null);
+if (!owner.error) fail('the first run should crash');
+script.reply = passReply;
+const taken = await pass(changePayload(repo, { name: p.name }), 'resume-taken', null);
+same(taken.error, null, 'a taken name ends the run, it does not throw');
+same(taken.res.result.outcome, 'worktree-failed', 'a name another run holds is refused');
+if (taken.calls.some((c) => c.name === 'implement' || c.name === 'prepare-run-branch')) fail('a refused name must not reach a builder');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'prepare-worktree' && x.outcome === 'branch-exists')) fail('the refusal is not logged as prepare-worktree:branch-exists');
+dropWorktree(repo, { worktreePath: listed(repo, `change/${p.name.toLowerCase()}`) });
+
+// 5. edge cases: a branch with no usable worktree of its own gets `type: worktree` (and fails as it does today); the repo's own folder is never handed out
+const edge = newRepo();
+for (const how of ['checked out in the repo itself', 'folder deleted']) {
+  p = changePayload(edge, {});
+  script.reply = crashes((n) => n === 'implement', 'a.txt');
+  const c5 = await pass(p, `resume-edge-${how}`, null);
+  if (!c5.error) fail(`${how}: the first run should crash`);
+  const eb = `change/${p.name.toLowerCase()}`;
+  const dir = listed(edge, eb);
+  if (how === 'folder deleted') fs.rmSync(dir, { recursive: true, force: true });
+  else { gitIn(edge, 'worktree', 'remove', '--force', dir); gitIn(edge, 'checkout', eb); }
+  script.reply = passReply;
+  const r5 = await pass(p, `resume-edge-${how}`, c5.journal);
+  same(wsOf(r5.calls, 'implement').type, 'worktree', `${how}: no worktree of its own, so T3 is asked for one as before`);
+  if (r5.calls.some((c) => c.opts.workspace && (c.opts.workspace.worktreePath === edge || c.opts.workspace.worktreePath === real(edge)))) fail(`${how}: the repo's own folder was handed to an agent`);
+  if (how !== 'folder deleted') gitIn(edge, 'checkout', 'main');
+}
+
+// 6. a builder that already finished, on a plain replay: T3 evaluates its options again (the worktree exists by then) and does not run it. It is not run again, no worktree is added, the run goes on
+p = changePayload(repo, {});
+script.reply = passReply;
+let seenImplement = false;
+const s6 = await pass(p, 'resume-replay', null, { suspendAt: (n) => { if (n === 'implement') { seenImplement = true; return false; } return seenImplement; } });
+if (s6.res) fail('run 1 should suspend after the builder');
+const recorded = JSON.parse(JSON.stringify(script.agentOutcomes));
+if (!recorded.implement) fail('the stand-in did not record the builder outcome');
+const wtBefore = gitIn(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+const r6 = await pass(p, 'resume-replay', s6.journal, { agentReplay: recorded });
+same(r6.error, null, `the replayed run: ${r6.error && r6.error.message}`);
+same(r6.res.result.outcome, 'completed', 'the replayed run completes');
+const c6 = r6.calls.find((c) => c.name === 'implement');
+same(c6.replayed, true, 'a finished builder is not run again');
+same(c6.opts.workspace.type, 'existing_worktree', 'its options are read again and now name the worktree');
+same(gitIn(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, wtBefore, 'the replay added no worktree');
+dropWorktree(repo, r6.res.result);
+
+// 7. a stale slice worktree with no run branch: a first slices run must be refused (branch-exists), never handed that worktree as `existing_worktree`
+const stale = newRepo();
+p = changePayload(stale, { slices: slicePair });
+const staleBranch = `change/${p.name.toLowerCase()}-slice-old`;
+const staleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stale-slice-'));
+fs.rmSync(staleDir, { recursive: true, force: true });
+gitIn(stale, 'worktree', 'add', '-b', staleBranch, staleDir, 'HEAD');
+script.reply = passReply;
+const r7 = await pass(p, 'resume-stale-slice', null);
+same(r7.error, null, 'a stale slice branch ends the run, it does not throw');
+same(r7.res.result.outcome, 'worktree-failed', 'a leftover slice branch is refused on a first run');
+if (r7.calls.some((c) => c.name === 'implement' || c.name === 'prepare-run-branch' || c.name.startsWith('implement-slice-'))) fail('a refused run must not reach a builder');
+if (r7.calls.some((c) => c.opts.workspace && c.opts.workspace.type === 'existing_worktree')) fail('a stale slice worktree was handed to a builder');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'prepare-worktree' && x.outcome === 'branch-exists')) fail('the refusal is not logged as prepare-worktree:branch-exists');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 CHANGE_GATE = r"""
 runScenario(async () => {
 """ + CHANGE_COMMON + r"""
@@ -1648,6 +1811,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
         run_harness("slices", SLICES)
+
+    def test_change_resumes_a_run_whose_builder_already_made_its_branch_and_worktree(self):
+        run_harness("resume", RESUME)
 
     def test_change_reads_the_owner_intent_once_and_leaves_worktrees_to_t3(self):
         source = workflow_source("change.ts")

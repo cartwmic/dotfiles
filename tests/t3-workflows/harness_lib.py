@@ -595,7 +595,11 @@ const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PAS
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
-const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false };
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false,
+  // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
+  // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
+  // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
+  agentOutcomes: {}, agentReplay: null };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -683,6 +687,10 @@ function textToStruct(returns, text) {
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
 function runAgent(name, opts) {
   agentCalls.push({ name, opts });
+  if (script.agentReplay && Object.prototype.hasOwnProperty.call(script.agentReplay, name)) {
+    agentCalls[agentCalls.length - 1].replayed = true;
+    return JSON.parse(JSON.stringify(script.agentReplay[name]));
+  }
   const gone = opts.thread && script.deadThreads.has(opts.thread.threadId);
   const why = gone ? `thread ${opts.thread.threadId} was not found` : script.fails(name, opts);
   // A turn that fails on a NEW thread still has a thread when `script.failsWithThread(name, opts)` is true: T3 made the thread, then the turn failed (a timeout is such a turn; R1 on real T3 returned `thread: { threadId }` with the reason text below).
@@ -714,7 +722,9 @@ function runAgent(name, opts) {
       return { outcome: 'failed', reason: `the reply did not match \`returns\` after 2 re-asks: ${err.message}` };
     }
   }
-  return { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
+  const finished = { outcome: 'done', value, thread: { threadId: opts.thread ? opts.thread.threadId : `thr-${++threadSeq}` } };
+  script.agentOutcomes[name] = JSON.parse(JSON.stringify(finished));
+  return finished;
 }
 
 // T3 suspends a run on `agent` and `ask` by interrupting its fiber (`instance.suspended = true; fiber.interruptUnsafe(...)`), so a scenario sets `script.suspendAt(name)` true and the run stops there with this
@@ -1048,6 +1058,7 @@ async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
   const wf = registered.find((w) => w.name === name);
   if (!wf) throw new Error(`${name} workflow not registered`);
   script.journal = {};
+  script.agentOutcomes = {};
   seenSteps = new Set();
   seenAgents = new Set();
   const from = agentCalls.length;

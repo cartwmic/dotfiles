@@ -8,7 +8,8 @@
 // Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). Every reviewer and scout is read-only (`interactionMode: "plan"`) and answers through a
 // structured `returns` schema (a verdict plus findings; a check-in is rows of `requirement`/`status`), so no prose is parsed for a verdict; a reply that misfits twice is a failed reviewer (stage `reviewer-failed`), never a pass.
 // The Owner Intent is read once into one `const` and is never rewritten; every review prompt (plan, check-in, diff, closeout) opens with the bar, the design principles path and that intent, apart from the plan.
-// Worktrees are T3's: the builder's `agent()` carries `workspace: { type: "worktree", baseRef, branch }` and this file runs no `git worktree add|remove|prune`. With `slices` of two or more, each slice builder gets its own T3 worktree
+// Worktrees are T3's: the builder's `agent()` carries `workspace: { type: "worktree", baseRef, branch }` and this file runs no `git worktree add|remove|prune`. When the run's own branch and worktree already exist (a resume after
+// a restart or a cut-off turn, or T3's own retry of a failed builder), the builder gets `{ type: "existing_worktree", worktreePath }` for the path `git worktree list` gives and its earlier commits stay (issue #1578). With `slices` of two or more, each slice builder gets its own T3 worktree
 // branched from the run branch, and a journaled step merges them back into it, failing closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
 // The closeout is reviewed by every reviewer after it is vouched and before it is published; a fail asks the owner (continue with a reason, or abort `closeout-failed`).
 // Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `plan-mismatch`);
@@ -140,6 +141,18 @@ function planeRunEnded(runId: string): boolean {
   return false;
 }
 
+/** The entries of `git worktree list --porcelain`: each worktree's folder and its branch (empty for a detached one). */
+function parseWorktreeList(stdout: string): { path: string; branch: string }[] {
+  const entries: { path: string; branch: string }[] = [];
+  let cur: { path: string; branch: string } | null = null;
+  for (const line of stdout.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      cur = { path: line.slice("worktree ".length).trim(), branch: "" };
+      entries.push(cur);
+    } else if (cur && line.startsWith("branch refs/heads/")) cur.branch = line.slice("branch refs/heads/".length).trim();
+  }
+  return entries;
+}
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
 }
@@ -1319,6 +1332,7 @@ workflow(
     // Worktrees are T3's: the builder's `agent()` call carries `workspace: { type: "worktree", baseRef, branch }` and T3 makes, owns and cleans the worktree. This workflow runs no `git worktree add`, `remove` or `prune`.
     // Before any agent starts, one read-only journaled step checks the repo (`no-git-repo`), picks the base (`origin/main` when it exists, else `HEAD`, never fetched: no `startFromOrigin`, so the branch starts at exactly the commit pinned here)
     // and refuses a branch that already exists (`branch-exists`). Every outcome of the three is `worktree-failed`; the builder is never called.
+    // The check is journaled: a resume replays its first answer and does not run it again, so a run whose builder already made the branch can be resumed, while a new run that takes the name of an existing branch is still refused.
     const wtCheck = yield* step(
       "check-worktree-preconditions",
       { returns: Schema.Struct({ ok: Schema.Boolean, branch: Schema.String, baseRef: Schema.String, baseSha: Schema.String, detail: Schema.String }) },
@@ -1338,6 +1352,11 @@ workflow(
           const base = await g(["rev-parse", "--verify", baseRef]);
           if (base.code !== 0) return no("failed", `cannot read ${baseRef} in ${repoPath}`);
           if ((await g(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0) return no("branch-exists", `branch ${branch} already exists in ${repoPath}`);
+          // A slices run also owns `<branch>-slice-*`. A leftover slice branch from another run must refuse here, on the first run: the builder lookup below hands any existing slice worktree to its builder, so a stale one would be merged into this run. A resume replays this answer and does not run it again.
+          if ((payload.slices ?? []).length >= 2) {
+            const stale = await g(["for-each-ref", "--format=%(refname:short)", `refs/heads/${branch}-slice-*`]);
+            if (stale.code === 0 && stale.stdout.trim()) return no("branch-exists", `slice branch ${stale.stdout.trim().split("\n")[0]} already exists in ${repoPath}`);
+          }
           appendStageLog(payload.name, "prepare-worktree", "checked", Date.now() - t0);
           return { ok: true, branch, baseRef, baseSha: base.stdout.trim(), detail: `from ${baseRef}` };
         });
@@ -1358,17 +1377,36 @@ workflow(
             const res = await runCommand("git", ["-C", repoPath, "worktree", "list", "--porcelain"], { timeout: 15_000 });
             if (res.code !== 0) return { ok: false, detail: `git worktree list failed: ${res.stderr.slice(0, 160)}`, json: "{}" };
             const found: Record<string, string> = {};
-            let cur = "";
-            for (const line of res.stdout.split("\n")) {
-              if (line.startsWith("worktree ")) cur = line.slice("worktree ".length).trim();
-              else if (line.startsWith("branch refs/heads/")) found[line.slice("branch refs/heads/".length).trim()] = cur;
-            }
+            for (const e of parseWorktreeList(res.stdout)) if (e.branch) found[e.branch] = e.path;
             const missing = branches.filter((b) => !found[b]);
             appendStageLog(payload.name, "worktree-resolve", missing.length ? "missing" : "resolved", Date.now() - t0, missing.length ? { branches: missing } : undefined);
             return { ok: missing.length === 0, detail: missing.length ? `no worktree for branch ${missing.join(", ")}` : "resolved", json: JSON.stringify(Object.fromEntries(branches.filter((b) => found[b]).map((b) => [b, found[b]]))) };
           });
         }),
       );
+    // The worktrees of this run's own branches that exist now, by branch: a builder step that is run again (a resume, or T3's retry) finds its branch and worktree from the first try and must not ask T3 for them a second time (`branch already exists`).
+    // Not a journaled step: a journaled answer would replay the first run's "none". T3 replays the body at every wake and reads a finished agent's options again without refusing them (probed on real T3 for #1578), so this is read live, async.
+    // The repo's own folder (the branch checked out in the main checkout) and a folder that is gone are not the run's worktree: they give no path, and the builder asks T3 for a worktree as before.
+    const ownWorktrees = (branches: string[]) =>
+      Effect.promise(async () => {
+        const own: Record<string, string> = {};
+        const res = await runCommand("git", ["-C", repoPath, "worktree", "list", "--porcelain"], { timeout: 15_000 });
+        if (res.code !== 0) return own;
+        let repoReal = "";
+        try { repoReal = fs.realpathSync(repoPath); } catch { return own; }
+        for (const e of parseWorktreeList(res.stdout)) {
+          if (!e.branch || !branches.includes(e.branch)) continue;
+          try { if (fs.realpathSync(e.path) === repoReal) continue; } catch { continue; }
+          own[e.branch] = e.path;
+        }
+        return own;
+      });
+    // A builder's workspace: its own existing worktree when `own` has one (its earlier commits stay), else T3 makes it. `where` is the folder for the brief.
+    const builderWorkspace = (own: Record<string, string>, branch: string, baseRef: string) => {
+      const worktreePath = own[branch];
+      if (worktreePath) return { workspace: { type: "existing_worktree", worktreePath }, where: worktreePath };
+      return { workspace: { type: "worktree", baseRef, branch }, where: "" };
+    };
     // The branch must still start at the commit pinned above (a worktree made from anything else would put other commits into every diff).
     const checkBase = (stepName: string, dir: string) =>
       step(
@@ -1415,12 +1453,13 @@ workflow(
     const baseMoved = () => endWith("worktree-failed", `branch ${wt.branch} does not start at the pinned base ${wt.baseSha}: its worktree was made from another commit`, workDir, wt.branch);
     let implSummary = "";
     if (!useSlices) {
+      const implWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
       const impl = yield* agent("implement", {
         project: payload.project,
         model: modelOf(seats.builder),
         title: `Implement: ${payload.name}`,
-        workspace: { type: "worktree", baseRef: wtCheck.baseRef, branch: wt.branch },
-        brief: builderBrief("", wt.branch, payload.goal, ""),
+        workspace: implWs.workspace,
+        brief: builderBrief(implWs.where, wt.branch, payload.goal, ""),
         timeout: "30 minutes",
       });
       implSummary = String(impl?.value ?? "");
@@ -1436,11 +1475,12 @@ workflow(
       if (!(yield* checkBase("check-worktree-base", workDir)).ok) return yield* baseMoved();
     } else {
       // The run's branch comes first, from a builder call that changes nothing: T3 makes the worktree and the branch, and every slice branches from it. Each slice then has a worktree of its own, made by T3, in parallel.
+      const prepWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
       yield* agent("prepare-run-branch", {
         project: payload.project,
         model: modelOf(seats.builder_small),
         title: `Prepare worktree: ${payload.name}`,
-        workspace: { type: "worktree", baseRef: wtCheck.baseRef, branch: wt.branch },
+        workspace: prepWs.workspace,
         brief: `Seat: Builder — ${seats.builder_small.label}\n${barLine}\nMake no changes. Reply OK.`,
         timeout: "5 minutes",
       });
@@ -1458,19 +1498,21 @@ workflow(
         const key = sliceKey(i, spec.name);
         return { key, name: spec.name, goal: spec.goal, branch: `${wt.branch}-slice-${key}`, worktreePath: "" };
       });
+      const ownSlices = yield* ownWorktrees(sliceRuns.map((sl) => sl.branch));
       const others = (self: SliceRun) =>
         sliceRuns.filter((o) => o.key !== self.key).map((o) => `- ${o.name}: ${o.goal}`).join("\n");
       const replies = yield* runAll<string>(
         payload,
         sliceRuns.map((sl) =>
           Effect.gen(function* () {
+            const sliceWs = builderWorkspace(ownSlices, sl.branch, wt.branch);
             const res = yield* agent(`implement-slice-${sl.key}`, {
               project: payload.project,
               model: modelOf(seats.builder),
               title: `Implement slice ${sl.name}: ${payload.name}`,
-              workspace: { type: "worktree", baseRef: wt.branch, branch: sl.branch },
+              workspace: sliceWs.workspace,
               brief: builderBrief(
-                "",
+                sliceWs.where,
                 sl.branch,
                 `${payload.goal}\n\nYour slice: ${sl.name}\n${sl.goal}`,
                 `You build ONE slice of this change; other slices are built at the same time in their own worktrees, so stay inside your slice and do not edit what they own:\n${others(sl)}\n` +
