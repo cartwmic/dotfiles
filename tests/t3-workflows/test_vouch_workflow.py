@@ -239,12 +239,12 @@ const cp = require('node:child_process');
 const realExecFileSync = cp.execFileSync;
 const realSpawnSync = cp.spawnSync;
 let reqFd = null, respFd = null;
-function callVouchHelper(args) {
+function callVouchHelper(args, script) {
   if (reqFd === null) {
     reqFd = fs.openSync(sc.vouchReqFifo, fs.constants.O_RDWR);
     respFd = fs.openSync(sc.vouchRespFifo, fs.constants.O_RDWR);
   }
-  fs.writeSync(reqFd, JSON.stringify({ argv: args, env: { ...process.env } }) + '\n');
+  fs.writeSync(reqFd, JSON.stringify(script ? { script, argv: args, env: { ...process.env }, cwd: process.cwd() } : { argv: args, env: { ...process.env } }) + '\n');
   const chunks = [];
   const buf = Buffer.alloc(65536);
   while (true) {
@@ -257,7 +257,19 @@ function callVouchHelper(args) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8').trim());
 }
 if (sc.vouchReqFifo && sc.vouchRespFifo) {
+  // `python3 -I SCRIPT ...` for one of the skill's own scripts (check_verdict.py, repair_scope.py) runs in the helper too: the interpreter start-up and imports are the cost, not the script.
+  const inprocScript = (cmd, args) => cmd === 'python3' && args && args[0] === '-I' && args.length > 1 && (sc.inprocScripts || []).includes(args[1]) ? args[1] : null;
   cp.execFileSync = function (cmd, args, opts) {
+    const script = inprocScript(cmd, args);
+    if (script) {
+      const ans = callVouchHelper(args.slice(2), script);
+      if (ans.status !== 0) {
+        const err = new Error(`Command failed: ${cmd}`);
+        err.status = ans.status; err.stdout = ans.stdout; err.stderr = ans.stderr;
+        throw err;
+      }
+      return ans.stdout;
+    }
     if (cmd === sc.vouchBin) {
       const ans = callVouchHelper(args || []);
       if (ans.status !== 0) {
@@ -365,7 +377,8 @@ def run_scenario(sc, wf=None):
     _HELPER_STATE["contract_ran"] = True
     if use_helper:
         req, resp = _ensure_helper()
-        sc = {**sc, "vouchReqFifo": req, "vouchRespFifo": resp}
+        scripts = [str(VERDICT), str(VERDICT.parent / "repair_scope.py")]   # exactly these paths: a scenario that wraps or copies a script runs it as a process
+        sc = {**sc, "vouchReqFifo": req, "vouchRespFifo": resp, "inprocScripts": scripts}
     r = node_worker.run_node(HARNESS, [str(wf or WF), json.dumps(sc), str(TS_LOADER)], 240)
     if r.returncode != 0:
         raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
