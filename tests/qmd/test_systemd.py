@@ -159,7 +159,8 @@ esac
 
 
 class LoaderTest(unittest.TestCase):
-    def run_loader(self, data="", installed=True, **env):
+    def run_loader(self, data="", installed=True, row="true", check=True, **env):
+        """row is the `enabled:` value of the approval row (None: the file has no qmd-refresh row); check False leaves qmd_refresh_check.py uninstalled."""
         script = render(LOADER, data=data)[0].stdout
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -175,10 +176,16 @@ class LoaderTest(unittest.TestCase):
         if installed:
             (units / "qmd-refresh.service").write_text("")
             (units / "qmd-refresh.timer").write_text("")
-        if data:
-            (fake / "active").write_text("")   # disabled: the timer is running when the loader starts
+        (fake / "active").write_text("")   # the timer is running when the loader starts (a paused one must be stopped; a loaded one is restarted)
+        if check:
+            (home / ".local/user_scripts").mkdir(parents=True)
+            (home / ".local/user_scripts/qmd_refresh_check.py").write_text(CHECK.read_text())
+        approvals = root / "approvals.yaml"
+        approvals.write_text("schedules:\n" + ("" if row is None else
+                             "  qmd-refresh:\n    kind: systemd-user-timer\n    enabled: %s\n    hosts: [testhost]\n    approved_by: michael\n    approved_at: \"2026-12-03\"\n" % row))
         p = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30,
-                           env=dict(env, HOME=str(home), FAKE=str(fake), PATH="%s:%s" % (bin_, SYS)))
+                           env=dict(env, HOME=str(home), FAKE=str(fake), PATH="%s:%s" % (bin_, SYS), SCHEDULE_APPROVALS_FILE=str(approvals),
+                                    STEWARD_HOSTNAME="testhost", QMD_REFRESH_LOG_DIR=str(root / "logs")))
         calls = (fake / "calls").read_text().splitlines() if (fake / "calls").exists() else []
         return p, [c.replace("--user ", "") for c in calls], units
 
@@ -187,6 +194,28 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual([c for c in calls if c != "show-environment"],
                          ["daemon-reload", "enable qmd-refresh.timer", "restart qmd-refresh.timer", "is-active --quiet qmd-refresh.timer"])
+
+    def test_a_paused_row_leaves_the_timer_stopped_and_never_restarts_it(self):
+        # 2026-12-07: an apply re-ran this loader, it restarted a timer that had been stopped on purpose, and an embed ran for 2.5 h.
+        for row in ("false", None):
+            with self.subTest(row=row):
+                p, calls, units = self.run_loader(row=row)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual([c for c in calls if c != "show-environment"],
+                                 ["daemon-reload", "disable --now qmd-refresh.timer", "is-active --quiet qmd-refresh.timer"])
+                self.assertIn("left stopped", p.stdout)
+                self.assertEqual(len(list(units.iterdir())), 2)   # the units stay installed; only the timer is off
+
+    def test_a_paused_row_with_a_timer_that_will_not_stop_fails_the_apply(self):
+        p, calls, _ = self.run_loader(row="false", STUCK="1")
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("restart qmd-refresh.timer", calls)
+
+    def test_a_missing_check_script_fails_the_apply_without_starting_the_timer(self):
+        p, calls, _ = self.run_loader(check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("restart qmd-refresh.timer", calls)
+        self.assertNotIn("enable qmd-refresh.timer", calls)
 
     def test_enabled_without_the_units_fails_the_apply(self):
         p, calls, _ = self.run_loader(installed=False)
