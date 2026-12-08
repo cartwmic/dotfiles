@@ -54,7 +54,7 @@ SURFACES = [
 ]
 A3 = "## A3 The product as a whole\n\nNotes saves notes `src/cli.py:2`. [A3.1]\n"
 A4 = "## A4 Syncing\n\nThe sync command pushes notes, and the address helper formats them `README.md:1`. [A4.1]\n"
-SCOUT = "teleport | NOT FOUND\nimport | WEAK MATCH tests/test_util.py:1\nexport notes | src/util.py:1\n"
+SCOUT = "add | src/cli.py:5\nteleport | NOT FOUND\nimport | WEAK MATCH tests/test_util.py:1\nexport notes | src/util.py:1\n"
 
 
 def write_all(root, files):
@@ -146,6 +146,11 @@ class UncitedTest(unittest.TestCase):
         surfaces = blocks(self.uncited()[1])[1]
         self.assertFalse([s for s in surfaces if "--tag" in s], "line 2 is inside the cited range src/cli.py:2")
         self.assertFalse([s for s in surfaces if "sync" in s], "sync is named in a sentence")
+
+    def test_a_scout_row_that_repeats_a_surface_row_at_the_same_line_is_listed_once(self):
+        surfaces = blocks(self.uncited()[1])[1]
+        self.assertEqual(surfaces.count("command | add | src/cli.py:5"), 1)
+        self.assertFalse([s for s in surfaces if s.startswith("scout | add")])
 
     def test_a_name_is_matched_as_a_whole_token_so_add_is_not_named_by_address(self):
         self.assertIn("command | add | src/cli.py:5", blocks(self.uncited()[1])[1])
