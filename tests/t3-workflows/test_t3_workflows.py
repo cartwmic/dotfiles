@@ -731,6 +731,21 @@ same(c6.replayed, true, 'a finished builder is not run again');
 same(c6.opts.workspace.type, 'existing_worktree', 'its options are read again and now name the worktree');
 same(gitIn(repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, wtBefore, 'the replay added no worktree');
 dropWorktree(repo, r6.res.result);
+
+// 7. a stale slice worktree with no run branch: a first slices run must be refused (branch-exists), never handed that worktree as `existing_worktree`
+const stale = newRepo();
+p = changePayload(stale, { slices: slicePair });
+const staleBranch = `change/${p.name.toLowerCase()}-slice-old`;
+const staleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stale-slice-'));
+fs.rmSync(staleDir, { recursive: true, force: true });
+gitIn(stale, 'worktree', 'add', '-b', staleBranch, staleDir, 'HEAD');
+script.reply = passReply;
+const r7 = await pass(p, 'resume-stale-slice', null);
+same(r7.error, null, 'a stale slice branch ends the run, it does not throw');
+same(r7.res.result.outcome, 'worktree-failed', 'a leftover slice branch is refused on a first run');
+if (r7.calls.some((c) => c.name === 'implement' || c.name === 'prepare-run-branch' || c.name.startsWith('implement-slice-'))) fail('a refused run must not reach a builder');
+if (r7.calls.some((c) => c.opts.workspace && c.opts.workspace.type === 'existing_worktree')) fail('a stale slice worktree was handed to a builder');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'prepare-worktree' && x.outcome === 'branch-exists')) fail('the refusal is not logged as prepare-worktree:branch-exists');
 console.log(JSON.stringify({ ok: true }));
 });
 """

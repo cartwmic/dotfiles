@@ -1352,6 +1352,11 @@ workflow(
           const base = await g(["rev-parse", "--verify", baseRef]);
           if (base.code !== 0) return no("failed", `cannot read ${baseRef} in ${repoPath}`);
           if ((await g(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0) return no("branch-exists", `branch ${branch} already exists in ${repoPath}`);
+          // A slices run also owns `<branch>-slice-*`. A leftover slice branch from another run must refuse here, on the first run: the builder lookup below hands any existing slice worktree to its builder, so a stale one would be merged into this run. A resume replays this answer and does not run it again.
+          if ((payload.slices ?? []).length >= 2) {
+            const stale = await g(["for-each-ref", "--format=%(refname:short)", `refs/heads/${branch}-slice-*`]);
+            if (stale.code === 0 && stale.stdout.trim()) return no("branch-exists", `slice branch ${stale.stdout.trim().split("\n")[0]} already exists in ${repoPath}`);
+          }
           appendStageLog(payload.name, "prepare-worktree", "checked", Date.now() - t0);
           return { ok: true, branch, baseRef, baseSha: base.stdout.trim(), detail: `from ${baseRef}` };
         });
