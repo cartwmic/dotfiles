@@ -314,10 +314,10 @@ export function startsWithAllClear(reply: string): boolean {
 }
 
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
-// Most tasks are read-only scouts; the two Monday retro jobs run on the Lead seat and publish one shartifacts page each. None of them tells a model to run the retired `coordinator` or `ledger` commands (the legacy leads' prompts did; they stop working once coordinatord is parked).
-const SCOUT_RULE = "Read-only: change nothing and run no `coordinator` or `ledger` command.";
+// Most tasks are read-only scouts; the two Monday retro jobs run on the Lead seat and publish one shartifacts page each. None of them tells a model to run a retired command.
+const SCOUT_RULE = "Read-only: change nothing.";
 // The Monday retro tasks publish exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
-const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR, and run no `coordinator` or `ledger` command; the one page on shartifacts is the only thing you publish.";
+const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR; the one page on shartifacts is the only thing you publish.";
 
 const STEWARDS: StewardSpec[] = [
   {

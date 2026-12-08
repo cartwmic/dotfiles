@@ -105,5 +105,21 @@ class DeletedChecksPlanReviewTests(unittest.TestCase):
         self.assertIn('Check any "nothing weakened" or similar claim against the removed test text itself, not the author\'s summary.', self.SKILL)
 
 
+class PersonalDecisionTextTests(unittest.TestCase):
+    """The personal profile has no ledger, so the brief says what a decision record is there and scopes the ledger lookup to the work profile."""
+
+    def test_personal_decision_record_is_the_words_in_the_pr_record(self):
+        text = (HARNESS / "reviewer-brief.md").read_text(encoding="utf-8")
+        self.assertIn("On the personal profile there is no ledger", text)
+        self.assertIn("Decisions in words", text)
+        self.assertIn("On the personal profile there is no id to look up: read the words against the diff.", text)
+        self.assertNotIn("on the personal machine", text)
+
+    def test_the_ledger_lookup_is_scoped_to_the_work_profile(self):
+        text = (HARNESS / "reviewer-brief.md").read_text(encoding="utf-8")
+        lookup = text.index("pane-bin/ledger show decision")
+        self.assertIn("On the work profile, look each id up with", text[lookup - 120:lookup])
+
+
 if __name__ == "__main__":
     unittest.main()

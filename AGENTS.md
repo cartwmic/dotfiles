@@ -220,7 +220,7 @@ the same `DEST` for any approved apply.
 On the `personal` profile, do approved work without asking again. The brief is
 the ask for the commits and pushes it names (playbook a1ffc2e3). A restart that
 the work needs is agent work (playbook c04b6a19). After a dotfiles PR merges
-under ledger grant 32 (reviewer PASS and green `tests` check first, and run
+under the standing personal approval (reviewer PASS and green `tests` check first, and run
 `ci-main-status dotfiles` before the merge), apply only that PR's own targets,
 and only through `dotfiles-apply --contains <merge commit> <paths>`: it asks
 `ci-main-status --tip dotfiles --contains` for a tested main commit that holds
@@ -305,7 +305,7 @@ Done means all of the following that apply:
   `Untested-change: <script path>: <why no test can see it>`; it excuses the hunks that commit already holds, so a later change to the script needs its own line. A new script that no test file names fails the same way (add a test that depends on it, or declare it). Each run's record (outcome, counts and the failing, unchecked and declared script paths) is a CI workflow artifact, `check-untested-hunks-log`, and on the run's summary page. Add the test for the rule you rewrote, not only for the case the finding named.
 - An agent session's Bash hook refuses a bare `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`, `dotfiles-update`, a by-hand `run_*` script of the chezmoi source and git `pull`, `merge`, `checkout`, `reset` in that checkout; on `personal` use `dotfiles-apply [--contains SHA] [PATH...]`, which applies only a commit a main run has tested. The logged way past for one command is `DOTFILES_APPLY_OVERRIDE='<why>' <command>`.
 - A real `chezmoi apply` ran only with explicit user approval (on `personal`,
-  ledger grant 32 is that approval for a merged PR's own targets). If verification
+  the standing personal approval for merged work covers a merged PR's own targets). If verification
   requires materializing and approval is absent, name that check as pending.
 - Commit and push only what your brief or owner asked for (playbook a1ffc2e3;
   the profile rule above applies on `axon-work-computer`).
