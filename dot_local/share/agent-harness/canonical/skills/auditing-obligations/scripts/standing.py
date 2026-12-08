@@ -390,11 +390,12 @@ def make_resolver(out):
     return resolve
 
 
-def noticed_since(thread, since):
-    """A `watchdog-quiet` judged row that sent a notice and called this thread `handoff`, at or after `since` (a datetime)."""
+def watchdog_handoffs():
+    """The `watchdog-quiet` judged rows that sent a notice, as (utc datetime, set of threads called `handoff`). Read once per settle."""
     path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
+    found = []
     if not os.path.exists(path):
-        return False
+        return found
     with open(path, encoding="utf-8") as f:
         for line in f:
             if "watchdog-quiet" not in line:
@@ -403,13 +404,17 @@ def noticed_since(thread, since):
                 row = json.loads(line)
                 if row.get("action") != "watchdog-quiet" or row.get("outcome") != "judged" or row.get("notice") != "sent":
                     continue
-                if parse(row["utc"]) < since:
-                    continue
-                if any(t.get("threadId") == thread and t.get("verdict") == "handoff" for t in row.get("threads") or []):
-                    return True
+                threads = {t.get("threadId") for t in row.get("threads") or [] if t.get("verdict") == "handoff"}
+                if threads:
+                    found.append((parse(row["utc"]), threads))
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
-    return False
+    return found
+
+
+def noticed_since(handoffs, thread, since):
+    """Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?"""
+    return any(utc >= since and thread in threads for utc, threads in handoffs)
 
 
 def obligation_time(value, fallback):
@@ -443,6 +448,7 @@ def cmd_settle(a, stats):
         with open(os.path.join(a.out, "standing-window.json"), encoding="utf-8") as f:
             win = json.load(f)
         start, end, run_id = check_fmt(win["start"]), check_fmt(win["end"]), str(win["run_id"])
+        stats["run_id"] = run_id
     except (OSError, ValueError, KeyError, Refused) as e:
         return refuse(stats, f"{a.out}/standing-window.json is missing or damaged ({type(e).__name__}); run `inputs` first")
     register = a.register or os.path.join(a.out, "OBLIGATIONS.tsv")
@@ -475,6 +481,7 @@ def cmd_settle(a, stats):
                 return refuse(stats, "the register leaves out carried findings (merge OUT/carry.tsv too): " + ", ".join(missing))
         verdict_of = {v["id"]: v for v in ver}
         resolve = make_resolver(a.out)
+        handoffs = watchdog_handoffs()
         stamp = re.sub(r"-", "", today)
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         win_start = parse(start)
@@ -537,7 +544,7 @@ def cmd_settle(a, stats):
             if thread == "-":
                 c["unmapped"] += 1
             when = obligation_time(r["time"], win_start)
-            noticed = thread != "-" and noticed_since(thread, when)
+            noticed = thread != "-" and noticed_since(handoffs, thread, when)
             row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
                    "pending": "", "noticed": "1" if noticed else "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
             targets.add(r["target"])
@@ -585,7 +592,7 @@ def cmd_ack(a, stats):
 
 
 def cmd_close(a, stats):
-    stats.update(why=a.why[:300], false=a.false, miss=a.miss)
+    stats.update(id=a.id, why=a.why[:300], false=a.false, miss=a.miss)
     with locked():
         header, rows = read_ledger()
         hit = [r for r in rows if r["id"] == a.id]
@@ -595,6 +602,7 @@ def cmd_close(a, stats):
             return 2
         for r in hit:
             r.update(state="false" if a.false else "declined", pending="", why=a.why)
+        stats["state"] = ("false" if a.false else "declined") if hit else "miss"
         if hit:
             write_ledger(header, rows)
     print(f"closed {a.id} as {'false' if a.false else 'declined'}" if hit else f"logged a miss: {a.id}")

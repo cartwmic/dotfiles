@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import weakref
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,7 @@ class World:
         self.t3 = tempfile.mkdtemp(dir=support.SCRATCH)
         (Path(self.t3) / "userdata").mkdir()
         self.db = sqlite3.connect(Path(self.t3) / "userdata" / "statev2.sqlite")
+        weakref.finalize(self, self.db.close)
         self.db.executescript("""
             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, streaming INTEGER, payload_json TEXT);
@@ -112,7 +114,6 @@ class World:
         self.assertion_ok(r)
         extract = Path(out) / "extract.tsv"
         rows = [["", src or f"{out}/threads/t-lead.md", "L1", "2030-01-01T05:00:00Z", "ask", "explicit", f"Do: {t}", t, "read the live state"] for t, src in new]
-        support.__dict__  # the helpers below only write files
         extract.write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r_) + "\n" for r_ in rows))
         files = ([str(Path(out) / "carry.tsv")] if merge_carry else []) + [str(extract)]
         m = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), *files, "--out", str(Path(out) / "OBLIGATIONS.tsv")], capture_output=True, text=True)
@@ -161,6 +162,8 @@ class T(unittest.TestCase):
         self.assertEqual((STATE / "standing" / "open.tsv").read_bytes(), led)
         self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).stdout.strip(), "already settled")
         self.assertEqual([len(log_rows("standing-settle")) - settled0, len(log_rows("standing-settle-repeat")) - repeat0], [1, 2])
+        run_id = json.loads((Path(out) / "standing-window.json").read_text())["run_id"]
+        self.assertEqual([log_rows("standing-settle")[-1]["run_id"], log_rows("standing-settle-repeat")[-1]["run_id"]], [run_id, run_id])
         out2, s2, new2 = w.cycle(1, verdicts={})
         self.assertEqual((s2.returncode, new2), (0, []))
         self.assertEqual((Path(out2) / "NEW.tsv").read_text().strip(), "\t".join(standing.NEW_COLUMNS))
@@ -233,13 +236,15 @@ class T(unittest.TestCase):
         self.assertEqual(stand("close", "F20300103-1", "--why", "never real", "--false").returncode, 0)
         self.assertEqual(w.ledger()[0]["state"], "false")
         row = log_rows("standing-close")[-1]
-        self.assertEqual((row["false"], row["miss"], row["why"]), (True, False, "never real"))
+        self.assertEqual((row["id"], row["state"], row["false"], row["miss"], row["why"]), ("F20300103-1", "false", True, False, "never real"))
         out, s, new = w.cycle(1, new=[("the nightly export job", None)])
         self.assertEqual((s.returncode, new), (0, []))
         self.assertEqual(tsv_rows(Path(out) / "carry.tsv"), [])
         self.assertEqual(stand("close", "NOPE", "--why", "x").returncode, 2)
-        self.assertEqual(stand("close", "NOPE", "--why", "found by hand", "--miss").returncode, 0)
-        self.assertTrue(log_rows("standing-close")[-1]["miss"])
+        self.assertEqual((log_rows("standing-close")[-1]["id"], log_rows("standing-close")[-1]["reason"]), ("NOPE", "unknown id"))
+        self.assertEqual(stand("close", "NOPE2", "--why", "found by hand", "--miss").returncode, 0)
+        last = log_rows("standing-close")[-1]
+        self.assertEqual((last["id"], last["state"], last["miss"]), ("NOPE2", "miss", True))
 
     def test_an_open_finding_is_sent_again_at_day_3_and_day_7_and_not_between(self):
         w = self.w
@@ -344,6 +349,8 @@ class T(unittest.TestCase):
         late = stand("settle", "--out", a, "--now", w.day(1))
         self.assertEqual(late.returncode, 1)
         self.assertIn("stale", late.stderr)
+        stale = log_rows("standing-settle")[-1]
+        self.assertEqual((stale["outcome"], stale["run_id"]), ("refused", json.loads((Path(a) / "standing-window.json").read_text())["run_id"]))
         self.assertEqual((STATE / "standing" / "open.tsv").read_bytes(), before)
 
     def test_a_finding_closed_between_carry_and_settle_stays_closed_and_is_not_sent(self):
@@ -394,7 +401,6 @@ class T(unittest.TestCase):
         w = World()
         w.watchdog_row("2029-12-31T00:00:00.000Z", "t-lead")   # before the window: an ask with no time is not covered
         row = ["", f"x", "L1", "no time", "ask", "explicit", "w", "t", "c"]
-        out = w.inputs(0) if False else None
         w.chat(0)
         out = w.inputs(0)["out"]
         row[1] = f"{out}/threads/t-lead.md"
@@ -433,13 +439,11 @@ class T(unittest.TestCase):
         w.chat(0)
         info = w.inputs(0)
         out = info["out"]
-        args = (Path(out) / "ADAPT-ARGS.txt").read_text().split()
         import shlex
         a = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "adapt_inputs.py"), out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text())], capture_output=True, text=True)
         self.assertEqual(a.returncode, 0, a.stderr)
         src = tsv_rows(Path(out) / "SOURCES.tsv")
         threads = {r["thread_id"]: r for r in tsv_rows(Path(out) / "THREADS.tsv")}
-        by_origin = {r["origin"]: r for r in src}
         cut_file = next(r for r in src if r["origin"] == threads["t-claude"]["adapted"])
         lead_file = next(r for r in src if r["origin"] == threads["t-lead"]["adapted"])
         resolve = standing.make_resolver(out)
@@ -454,13 +458,12 @@ class T(unittest.TestCase):
         # two files with one bare name: ambiguous, so no thread
         rows = tsv_rows(Path(out) / "SOURCES.tsv")
         dup = dict(rows[0], file="elsewhere/" + os.path.basename(rows[0]["file"]), origin=rows[1]["origin"])
-        support.__dict__
         text = "file\tkind\torigin\tunits\tchars\n" + "".join("\t".join([r["file"], r["kind"], r["origin"], r["units"], r["chars"]]) + "\n" for r in rows + [dup])
         Path(out, "SOURCES.tsv").write_text(text)
         self.assertEqual(standing.make_resolver(out)(os.path.basename(rows[0]["file"])), "-")
         # an origin written by a worker (not the sources/ file) is reported-thread aware: held as already noticed
         w.watchdog_row("2030-01-02T00:00:00.000Z", "t-claude")
-        row = ["", lead_file["origin"].replace("t-lead", "t-claude") if False else cut_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
+        row = ["", cut_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n" + "\t".join(["", "https://shartifacts.internal.cartwmic.com/view/abc", "c1", "no time", "ask", "explicit", "w2", "t2", "c"]) + "\n")
         subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
         w.verdicts(out, {})
