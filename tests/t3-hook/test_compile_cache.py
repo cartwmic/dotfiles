@@ -5,7 +5,7 @@ install with the real chezmoi against a stand-in coordinator checkout, take the 
 They check what a person sees: the cache folder fills under the XDG cache location (never the temp folder), a second call prints the same output, and a cache
 folder that cannot be written changes nothing (same exit code, same output, no stderr). The cache folder's own layout is Node's and is not read here.
 
-    python3 -m unittest discover -s tests/t3-hook -p 'test_compile_cache.py' -v
+    python3 tests/t3-hook/test_compile_cache.py
 """
 import json
 import os
