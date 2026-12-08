@@ -5,7 +5,8 @@ usage: scripts/ci-run-record.py RUN_ID [--repo OWNER/NAME] [--append]     prints
 
 Reads the jobs API (per-job and per-step seconds, queue seconds) and the run log (`gh run view RUN_ID --log`): the `full-suite wall time:` line,
 ci-par's `unit-cpu total:` line (Sigma unit CPU, machine busy CPU, coverage, utilisation), its `ci-par:` line, the macOS pool line, hw.ncpu and the
-per-suite ran/skipped counts. A number the log does not hold is null, never zero.
+per-suite ran/skipped counts,
+and each unit's CPU, wall and CPU-to-wall ratio (the 25 heaviest of both tables) with the longest unit by wall. A number the log does not hold is null, never zero.
 """
 import json
 import os
@@ -52,10 +53,32 @@ def log_record(text):
         "macos_pool_wall": find(r"--- \d+ commands, \d+ at a time, (\d+) s wall"),
         "macos_pool_cpu": find(r"--- \d+ commands, \d+ at a time, \d+ s wall, (\d+) cpu-s"),
     }
+    rec["units"] = unit_rows(text) or None   # null, not an empty list, when the log holds no table
+    rec["longest_unit"] = max(rec["units"], key=lambda u: u["wall"]) if rec["units"] else None
     counts = re.findall(r"^(?:\S+\t.*?\t)?(?:﻿)?(?:\S+Z )?  (\S+): (\d+) ran, (\d+) skipped$", text, re.M)
     rec["ran"] = sum(int(r) for _, r, _ in counts) if counts else None
     rec["skipped"] = sum(int(s) for _, _, s in counts) if counts else None
     return rec
+
+
+UNIT_ROW = re.compile(r"^(?:\S+\t.*?\t)?(?:\ufeff)?(?:\S+Z )? +(\d+\.\d) +(\d+\.\d) +(\d+\.\d\d)  (\S.*?)\s*$")
+MAC_ROW = re.compile(r"^(?:\S+\t.*?\t)?(?:\ufeff)?(?:\S+Z )? *(\d+) s  cpu +(\d+|\?)  exit (\d+)  (\S.*?)\s*$")
+
+
+def unit_rows(text, keep=25):
+    """The units of ci-par's `unit-cpu` table (Linux: cpu, wall, cpu/wall, name) and of the macOS pool's table (wall, cpu), by CPU, at most `keep`
+    of them: {"platform", "name", "cpu", "wall", "ratio"}. A row that does not match is left out; none is made up."""
+    rows = []
+    for line in text.splitlines():
+        m = UNIT_ROW.match(line)
+        if m:
+            rows.append({"platform": "linux", "name": m.group(4), "cpu": float(m.group(1)), "wall": float(m.group(2)), "ratio": float(m.group(3))})
+            continue
+        m = MAC_ROW.match(line)
+        if m:
+            cpu, wall = (None if m.group(2) == "?" else float(m.group(2))), float(m.group(1))
+            rows.append({"platform": "macos", "name": m.group(4), "cpu": cpu, "wall": wall, "ratio": round(cpu / wall, 2) if cpu is not None and wall else None})
+    return sorted(rows, key=lambda r: r["cpu"] or 0, reverse=True)[:keep]
 
 
 def build(run_id, api_run, api_jobs, log):

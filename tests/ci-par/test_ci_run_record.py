@@ -14,6 +14,10 @@ tests\tLog\t2026-12-08T14:06:48.8Z full-suite wall time: 428 s
 full-suite-time\tLog\t2026-12-08T14:12:00.0Z last suite job ended: 421 s after the run started
 mise-tests\tcores\t2026-12-08T14:09:36.8Z macos hw.ncpu=3 mem=7516192768
 mise-tests\tpool\t2026-12-08T14:11:40.1Z --- 42 commands, 10 at a time, 120 s wall, 238 cpu-s
+mise-tests\tpool\t2026-12-08T14:11:40.2Z     95 s  cpu    22  exit 0  python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_fill.py -v
+tests\tLinux checks\t2026-12-08T14:06:48.6Z unit-cpu (cpu s, wall s, cpu/wall, unit): by CPU, from each unit's own wait4
+tests\tLinux checks\t2026-12-08T14:06:48.6Z     152.0   130.0  1.17  tests/t3-workflows
+tests\tLinux checks\t2026-12-08T14:06:48.6Z      30.5   109.0  0.28  tests/agent-browser
 """
 
 
@@ -31,6 +35,13 @@ class RunRecordTest(unittest.TestCase):
         self.assertEqual((rec["coverage_pct"], rec["utilisation_pct"], rec["macos_ncpu"], rec["macos_pool_wall"], rec["macos_pool_cpu"]), (86.0, 87.0, 3, 120.0, 238.0))
         self.assertEqual((rec["ran"], rec["skipped"]), (7, 1))
         self.assertEqual(rec["last_job_end"], 421)
+
+    def test_each_unit_keeps_its_cpu_wall_and_ratio_and_the_longest_is_named(self):
+        rec = load().log_record(LOG)
+        self.assertEqual(rec["units"][0], {"platform": "linux", "name": "tests/t3-workflows", "cpu": 152.0, "wall": 130.0, "ratio": 1.17})
+        self.assertEqual([u["platform"] for u in rec["units"]], ["linux", "linux", "macos"])
+        self.assertEqual(rec["units"][2]["cpu"], 22.0)
+        self.assertEqual(rec["longest_unit"]["name"], "tests/t3-workflows")
 
     def test_a_missing_line_is_null_not_zero(self):
         rec = load().log_record("nothing here\n")
