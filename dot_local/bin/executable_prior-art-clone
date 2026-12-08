@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""prior-art-clone URL [URL...] -- CMD [ARG...]: shallow-clone research repos into a private temp folder, run CMD there, delete the folder.
+
+Agents read other people's repos while they research prior art. Done by hand, the clones land in /tmp (a 16 GiB emptyDir on the agent host) and stay: on
+2026-11-23 and 2026-11-24 the pod was evicted for it. This command is the one way to do it: the folder lives only as long as CMD.
+
+  prior-art-clone https://github.com/x/y -- grep -rn 'def main' .
+
+Each URL is cloned with `git clone --depth 1` into FOLDER/NAME (NAME is the last part of the URL). CMD then runs with FOLDER as its working directory and
+FOLDER in $PRIOR_ART_DIR. When CMD ends, however it ends (success, failure, Ctrl-C, SIGTERM, SIGHUP), the folder is deleted, and the exit status is CMD's. To keep
+something, have CMD copy just the files you cite out of the folder.
+
+FOLDER is made with mkdtemp under $TMPDIR (default /tmp), named prior-art-XXXXXXXX. The command deletes only that exact folder, and only after checking it is
+a direct child of the temp directory with that prefix; it never deletes any other path.
+
+Size cap: when FOLDER passes PRIOR_ART_CAP_MIB MiB (default 4096, which is 4 GiB) the clone or CMD running at that moment is killed, nothing more is added,
+one line on stderr says so, and the exit status is 3. The size is read every PRIOR_ART_POLL_SECONDS (default 0.25), so a run can pass the cap by what one poll
+interval writes.
+
+Log: one JSON line per run is appended to $PRIOR_ART_LOG (default ~/.local/state/agent-ops/prior-art.jsonl): id, start, seconds, repos, bytes, cap_bytes,
+capped, cleaned, exit and outcome (ok, cmd-failed, clone-failed, capped, interrupted, usage, unsafe-folder). A log that cannot be written never changes the exit status.
+
+Known limits: SIGKILL cannot be caught and leaves the folder, which the coordinator's tmp reaper then collects; runs started in parallel each get their own cap,
+so several can together pass the disk.
+
+Environment (also for tests): PRIOR_ART_GIT names the git command (default git).
+Exit status: CMD's own; 1 a clone failed; 2 usage, or a folder it refused to delete; 3 the cap stopped the run; 130 Ctrl-C; 143 SIGTERM; 129 SIGHUP.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+PREFIX = "prior-art-"
+DEFAULT_CAP_MIB = 4096
+
+
+class Interrupted(BaseException):
+    """A termination signal arrived; the code is the exit status the shell shows for it."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def say(text):
+    print(f"prior-art-clone: {text}", file=sys.stderr, flush=True)
+
+
+def folder_bytes(folder):
+    """Bytes on disk under folder, links not followed."""
+    total = 0
+    for root, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except OSError:
+                pass  # a file the tool removed between listing and reading
+    return total
+
+
+def strip_userinfo(url):
+    parts = urlsplit(url)
+    if parts.username or parts.password:
+        host = parts.hostname or ""
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return url
+
+
+def clone_name(url, taken):
+    base = url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if base.endswith(".git"):
+        base = base[:-4]
+    base = "".join(c if c.isalnum() or c in "-_." else "-" for c in base).strip(".-") or "repo"
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}-{n}", n + 1
+    taken.add(name)
+    return name
+
+
+def safe_to_delete(folder, base):
+    """True only for the folder this run made: a prior-art- child of the temp directory, never empty, /, $HOME or the temp directory itself."""
+    if not folder or not base:
+        return False
+    path, root = Path(folder).resolve(), Path(base).resolve()
+    if str(path) in ("", "/", str(Path.home().resolve()), str(root)):
+        return False
+    return path.parent == root and path.name.startswith(PREFIX) and not Path(folder).is_symlink() and path.is_dir()
+
+
+def remove_folder(folder, base):
+    """Delete the run's folder. Returns (cleaned, safe): cleaned is read back from the disk, not assumed."""
+    if not safe_to_delete(folder, base):
+        return not os.path.exists(folder or "/nonexistent"), False
+
+    try:
+        for root, _dirs, _files in os.walk(folder):  # a read-only directory would stop the delete
+            os.chmod(root, 0o700)
+        shutil.rmtree(folder)
+    except OSError as exc:
+        say(f"could not delete {folder}: {exc}")
+    return not os.path.exists(folder), True
+
+
+def write_log(record):
+    path = Path(os.environ.get("PRIOR_ART_LOG") or Path.home() / ".local/state/agent-ops/prior-art.jsonl")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
+
+def kill_group(proc):
+    """Stop the child and everything it started, and wait until it is gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+
+
+def run_capped(argv, folder, cap_bytes, poll, **popen_args):
+    """Run argv in its own process group, polling the folder size. Returns (exit code, capped)."""
+    proc = subprocess.Popen(argv, start_new_session=True, **popen_args)
+    try:
+        while True:
+            try:
+                return proc.wait(timeout=poll), False
+            except subprocess.TimeoutExpired:
+                if folder_bytes(folder) > cap_bytes:
+                    return None, True
+    finally:
+        if proc.poll() is None:
+            kill_group(proc)
+
+
+def split_args(argv):
+    if "--" not in argv:
+        return None
+    i = argv.index("--")
+    urls, cmd = argv[:i], argv[i + 1:]
+    if not urls or not cmd or any(u.startswith("-") for u in urls):
+        return None
+    return urls, cmd
+
+
+def main(argv):
+    started = time.time()
+    record = {"id": uuid.uuid4().hex[:12], "start": datetime.fromtimestamp(started, timezone.utc).isoformat(timespec="seconds"),
+              "action": "prior-art-clone", "repos": [], "bytes": 0, "cap_bytes": 0, "capped": False, "cleaned": True, "exit": 0, "outcome": "ok"}
+
+    def finish(code, outcome):
+        record.update(exit=code, outcome=outcome, seconds=round(time.time() - started, 2))
+        write_log(record)
+        return code
+
+    parsed = split_args(argv)
+    if parsed is None:
+        say("usage: prior-art-clone URL [URL...] -- CMD [ARG...]")
+        return finish(2, "usage")
+    urls, cmd = parsed
+    record["repos"] = [strip_userinfo(u) for u in urls]
+    try:
+        cap_mib = float(os.environ.get("PRIOR_ART_CAP_MIB") or DEFAULT_CAP_MIB)
+        poll = float(os.environ.get("PRIOR_ART_POLL_SECONDS") or 0.25)
+        if cap_mib <= 0 or poll <= 0:
+            raise ValueError
+    except ValueError:
+        say("PRIOR_ART_CAP_MIB and PRIOR_ART_POLL_SECONDS must be numbers above zero")
+        return finish(2, "usage")
+    cap_bytes = int(cap_mib * 1024 * 1024)
+    record["cap_bytes"] = cap_bytes
+    git = os.environ.get("PRIOR_ART_GIT") or "git"
+
+    base = tempfile.gettempdir()
+    folder = tempfile.mkdtemp(prefix=PREFIX, dir=base)
+    say(f"folder {folder} (deleted when this ends; cap {cap_mib:g} MiB)")
+
+    def on_signal(signum, _frame):
+        raise Interrupted(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+
+    code, outcome = 0, "ok"
+    try:
+        taken = set()
+        for url in urls:
+            dest = os.path.join(folder, clone_name(url, taken))
+            code, capped = run_capped([git, "clone", "--quiet", "--depth", "1", "--single-branch", "--no-tags", "--", url, dest], folder, cap_bytes, poll)
+            if capped:
+                outcome = "capped"
+                break
+            if code != 0:
+                say(f"could not clone {strip_userinfo(url)} (git exit {code})")
+                code, outcome = 1, "clone-failed"
+                break
+        if outcome == "ok":
+            env = dict(os.environ, PRIOR_ART_DIR=folder)
+            code, capped = run_capped(cmd, folder, cap_bytes, poll, cwd=folder, env=env)
+            if capped:
+                outcome = "capped"
+            elif code != 0:
+                outcome = "cmd-failed"
+    except FileNotFoundError as exc:
+        say(f"cannot run {exc.filename}: not found")
+        code, outcome = 127, "cmd-failed"
+    except KeyboardInterrupt:
+        code, outcome = 130, "interrupted"
+    except Interrupted as exc:
+        code, outcome = exc.code, "interrupted"
+    finally:
+        # A second Ctrl-C or SIGTERM must not leave the delete half done.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        record["bytes"] = folder_bytes(folder)
+        record["capped"] = outcome == "capped"
+        if record["capped"]:
+            say(f"stopped: the folder passed the {cap_mib:g} MiB limit, so nothing more was added (raise it with PRIOR_ART_CAP_MIB)")
+            code = 3
+        cleaned, safe = remove_folder(folder, base)
+        record["cleaned"] = cleaned
+        if not safe:
+            say(f"refused to delete {folder}: it is not a prior-art folder made by this run")
+            code, outcome = 2, "unsafe-folder"
+    return finish(code, outcome)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
