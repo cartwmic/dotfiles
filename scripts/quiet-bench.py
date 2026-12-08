@@ -95,15 +95,16 @@ def author(role, created_by):
 
 
 def messages_as_of(con, thread_id, message_id):
-    """The thread's newest real messages from `message_id` down (the id is found in code: it holds % and :, so it is never put in SQL). None when it is not among the newest 50."""
+    """The thread's newest real messages at or before `message_id` (up to MESSAGES_READ, newest first), however far back it is. The ids are bound parameters, never part of the SQL text. None when the message is not one of the thread's real messages."""
     if not THREAD_ID_RE.match(thread_id):
         return None
-    rows = con.execute(f"SELECT rowid, message_id, role, json_extract(payload_json,'$.createdBy') FROM orchestration_v2_projection_messages WHERE thread_id = ? AND {REAL_MESSAGE} "
-                       "ORDER BY created_at DESC, message_id DESC LIMIT ?", (thread_id, MESSAGES_READ)).fetchall()
-    ids = [r[1] for r in rows]
-    if message_id not in ids:
+    anchor = con.execute(f"SELECT created_at FROM orchestration_v2_projection_messages WHERE thread_id = ? AND message_id = ? AND {REAL_MESSAGE}", (thread_id, message_id)).fetchone()
+    if not anchor:
         return None
-    return rows[ids.index(message_id):]
+    rows = con.execute(f"SELECT rowid, message_id, role, json_extract(payload_json,'$.createdBy') FROM orchestration_v2_projection_messages WHERE thread_id = ? AND {REAL_MESSAGE} "
+                       "AND (created_at < ? OR (created_at = ? AND message_id <= ?)) ORDER BY created_at DESC, message_id DESC LIMIT ?",
+                       (thread_id, anchor[0], anchor[0], message_id, MESSAGES_READ)).fetchall()
+    return rows or None
 
 
 def text_of(con, rowid):
@@ -134,15 +135,19 @@ def cmd_gold(args):
     if not rows:
         print(f"quiet-bench: no gold rows in {path}", file=sys.stderr)
         return 2, "failed"
-    digest = hashlib.sha256(open(path, "rb").read()).hexdigest()[:12]
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()[:12]
     con = open_ro(args.db)
     got = {}
     batches = 0
     payloads = []
-    for r in rows:
-        p = thread_payload(con, r)
-        if p is not None:
-            payloads.append((r, p))
+    try:
+        for r in rows:
+            p = thread_payload(con, r)
+            if p is not None:
+                payloads.append((r, p))
+    finally:
+        con.close()
     for i in range(0, len(payloads), BATCH):
         chunk = payloads[i:i + BATCH]
         batches += 1
@@ -173,7 +178,7 @@ def cmd_gold(args):
         expected_v = sum(matrix[v].values())
         print(f"{v:>9}: precision {tp}/{judged_v} recall {tp}/{expected_v}")
     print(f"held-out accuracy: {ok}/{n}" + (f" = {ok / n:.1%}" if n else ""))
-    LOG_EXTRA.update({"rows": len(rows), "held_out": n, "correct": ok, "batches": batches, "no_verdict": sum(m["no-verdict"] for m in matrix.values()), "gold_sha": digest})
+    LOG_EXTRA.update({"rows": len(rows), "unreadable": len(rows) - len(payloads), "held_out": n, "correct": ok, "batches": batches, "no_verdict": sum(m["no-verdict"] for m in matrix.values()), "gold_sha": digest})
     return 0, "ok"
 
 
@@ -181,8 +186,7 @@ def cmd_gold(args):
 
 def shift_iso(text, delta):
     def one(m):
-        s = m.group(0)
-        t = datetime.datetime.strptime(s.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S.%f%z" if "." in s else "%Y-%m-%dT%H:%M:%S%z") + delta
+        t = parse_utc(m.group(0)) + delta
         return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
     return ISO_RE.sub(one, text)
 
@@ -196,6 +200,25 @@ def cmd_replay_db(args):
     if os.path.exists(args.out):
         os.remove(args.out)
     dst = sqlite3.connect(args.out)
+    try:
+        return replay_into(args, src, dst, cutoff)
+    finally:
+        src.close()
+        dst.close()
+
+
+def is_real_message(r):
+    """The collector's clock: not streaming, not a notification or a delegated completion, and with text."""
+    if r.get("streaming"):
+        return False
+    try:
+        p = json.loads(r.get("payload_json") or "{}")
+    except ValueError:
+        return False
+    return bool(p.get("text")) and p.get("notification") is None and p.get("delegatedCompletion") is None
+
+
+def replay_into(args, src, dst, cutoff):
     copied = {}
     for table in TABLES:
         ddl = src.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
@@ -214,6 +237,8 @@ def cmd_replay_db(args):
                 if (r.get("completed_at") or "") > cutoff:  # still open at the cut-off
                     r["completed_at"], r["status"] = None, "running"
             if table.endswith("_threads"):
+                if (r.get("updated_at") or "") > cutoff:
+                    r["updated_at"] = cutoff
                 for col in ("archived_at", "deleted_at"):
                     if (r.get(col) or "") > cutoff:
                         r[col] = None
@@ -221,9 +246,11 @@ def cmd_replay_db(args):
                 for key in ("settledAt", "pinnedAt", "snoozedUntil"):
                     if isinstance(p.get(key), str) and p[key] > cutoff:
                         p[key] = None
+                if isinstance(p.get("pullRequests"), list):
+                    p["pullRequests"] = [pr for pr in p["pullRequests"] if (pr.get("linkedAt") or "") <= cutoff]  # a PR linked after the cut-off was not there yet
                 for pr in p.get("pullRequests") or []:
                     snap = pr.get("snapshot")
-                    if isinstance(snap, dict) and (pr.get("linkedAt") or "") <= cutoff:
+                    if isinstance(snap, dict):
                         merged, closed = snap.get("mergedAt"), snap.get("closedAt")
                         if (merged is None or merged > cutoff) and (closed is None or closed > cutoff):
                             snap["state"] = "open"
@@ -232,26 +259,37 @@ def cmd_replay_db(args):
                 r["payload_json"] = json.dumps(p)
             keep.append(r)
         copied[table] = keep
-    real = [r for r in copied.get("orchestration_v2_projection_messages", []) if r["role"] in ("assistant", "user")]
+    real = [r for r in copied.get("orchestration_v2_projection_messages", []) if r["role"] in ("assistant", "user") and is_real_message(r)]
     if not real:
         print("quiet-bench: the thread has no message at or before the cut-off", file=sys.stderr)
         return 2, "failed"
-    last = max(r["created_at"] for r in real)
+    last = max((r["created_at"] for r in real), key=parse_utc)
     now = datetime.datetime.now(datetime.timezone.utc)
-    last_t = datetime.datetime.strptime(last.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S.%f%z" if "." in last else "%Y-%m-%dT%H:%M:%S%z")
+    last_t = parse_utc(last)
     delta = (now - datetime.timedelta(minutes=REPLAY_AGE_MIN)) - last_t
     for table, keep in copied.items():
         for r in keep:
             vals = [shift_iso(v, delta) if isinstance(v, str) and ISO_RE.search(v) else v for v in r.values()]
             dst.execute(f"INSERT INTO {table} ({','.join(r)}) VALUES ({','.join('?' * len(r))})", vals)
     dst.commit()
-    dst.close()
     LOG_EXTRA.update({"tables": len(copied), "rows": sum(len(v) for v in copied.values())})
     print(f"scratch database {args.out}: {LOG_EXTRA['rows']} rows in {LOG_EXTRA['tables']} tables; the last message is about {REPLAY_AGE_MIN} minutes old")
     return 0, "ok"
 
 
 # ---- report ----
+
+def parse_utc(text):
+    """An ISO UTC time with any number of fraction digits (T3 writes 3 to 7), or None when it is not one."""
+    try:
+        m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z?$", text)
+        if not m:
+            return None
+        frac = (m.group(2) or "0")[:6].ljust(6, "0")
+        return datetime.datetime.strptime(f"{m.group(1)}.{frac}", "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=datetime.timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
 
 def cmd_report(args):
     wf = read_jsonl(os.environ.get("WORKFLOWS_LOG") or os.path.join(state_dir(), "workflows.jsonl"))
@@ -264,13 +302,25 @@ def cmd_report(args):
     notices = sum(1 for r in quiet if r.get("outcome") == "judged" and r.get("notice") == "sent")
     false_n = sum(1 for r in left if r.get("reason") in ("settled", "archived"))
     useful = sum(1 for r in left if r.get("reason") == "new-message")
-    first = [t for t in judged if t["verdict"] == "handoff" and t.get("step") == FIRST_STEP_MIN]
+    # first-step handoffs: the earliest handoff for each (thread, message); answered = a `left` row for the same thread and message, reason new-message, within the hour after it
+    firsts = {}
+    for r in quiet:
+        if r.get("outcome") != "judged":
+            continue
+        for t in r.get("threads", []):
+            if t.get("verdict") == "handoff":
+                k = (t.get("threadId"), t.get("msgId"))
+                at = parse_utc(r.get("utc"))
+                if k not in firsts or (at is not None and (firsts[k] is None or at < firsts[k])):
+                    firsts[k] = at
     early = 0
-    for t in first:
+    for (tid, mid), at in firsts.items():
         for r in left:
-            if r.get("threadId") == t["threadId"] and r.get("reason") == "new-message":
+            lt = parse_utc(r.get("utc"))
+            if r.get("threadId") == tid and r.get("msgId") == mid and r.get("reason") == "new-message" and at is not None and lt is not None and at <= lt <= at + datetime.timedelta(hours=1):
                 early += 1
                 break
+    first = list(firsts)
     qrows = [r for r in ac if r.get("action") == "quiet"]
     errors = [r for r in qrows if r.get("outcome") == "error"]
     per_thread = {}
@@ -281,7 +331,7 @@ def cmd_report(args):
     print(f"1 ticks with the quiet fields: {len(scans)}; with something new to judge: {over_judge}")
     print(f"2 verdicts: {verdicts}; notices sent: {notices}")
     print(f"3 left rows: {len(left)}; useful (new-message): {useful}; false (settled or archived with no new message): {false_n}")
-    print(f"5 first-step handoffs: {len(first)}; of them answered by a new message: {early}")
+    print(f"5 first-step handoffs: {len(first)}; of them answered by a new message within the hour: {early}")
     print(f"6 judge calls: {len(qrows)}; errors: {len(errors)}; cost ${cost:.5f}; worst thread error rows: {max(per_thread.values(), default=0)}")
     if args.thread:
         seen = [r for r in quiet if any(t.get('threadId') == args.thread for t in r.get('threads', [])) or r.get('threadId') == args.thread]

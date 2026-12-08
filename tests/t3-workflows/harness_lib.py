@@ -2814,6 +2814,31 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   const second = await runAsync(WD, { proof: { t3Db: proofDb, alertedPath: proofAlerted } });
   same([logRows().filter((r) => r.action === 'watchdog-scan-proof').pop().quietToJudge, qCallList().length], [0, 1], 'quiet: the second proof run has 0 new to judge and makes no call');
 }
+// The #923 shape through the real replay-db: a thread whose PR merged after the cut-off replays as quiet, with that PR open; the scan runs on the scratch database with no missing table.
+{
+  const srcDb = path.join(tmpRoot, 'qreplay-src.sqlite'), replayDb = path.join(tmpRoot, 'qreplay.sqlite'), replayAlerted = path.join(tmpRoot, 'qreplay-alerted.json');
+  fs.rmSync(replayAlerted, { force: true });
+  const iso = (m) => new Date(T0 - m * MIN).toISOString();
+  const prs = [{ repository: 'o/r', number: 923, linkedAt: iso(100), snapshot: { state: 'merged', mergedAt: iso(5), closedAt: iso(5) } }];
+  qfresh([{ id: 'q-923', quiet: 400, msgId: 'message:mcp:q-923:native-item:msg_01%3Atext%3A0', payload: { pullRequests: prs, settledAt: iso(20) } }], { verdicts: { 'q-923': 'handoff' } });
+  fs.copyFileSync(t3DbFile, srcDb);
+  execFileSync('sqlite3', [srcDb], { input: `UPDATE orchestration_v2_projection_runs SET completed_at = '${iso(399)}' WHERE thread_id = 'q-923';` }); // the run ended a minute after the last message, well before the cut-off
+  const sourceBefore = fs.readFileSync(srcDb);
+  const bench = path.resolve(wfDir, '..', '..', 'scripts', 'quiet-bench.py');
+  const out = execFileSync('python3', ['-I', bench, 'replay-db', 'q-923', '--before', iso(30), '--out', replayDb, '--db', srcDb], { env: { ...process.env, QUIET_BENCH_LOG: path.join(tmpRoot, 'qbench.jsonl') }, encoding: 'utf8' });
+  same(out.includes('about 65 minutes old'), true, 'replay: the last message is aged to about 65 minutes');
+  same(Buffer.compare(sourceBefore, fs.readFileSync(srcDb)), 0, 'replay: the source database is untouched');
+  const sentBefore = qSent();
+  const first = await runAsync(WD, { proof: { t3Db: replayDb, alertedPath: replayAlerted } });
+  const row = logRows().filter((r) => r.action === 'watchdog-scan-proof').pop();
+  same([first.result.outcome, row.quietThreads, row.quietToJudge, qSent() - sentBefore], ['proof', 1, 1, 0], 'replay: the scan on the replay database finds the one quiet thread and sends nothing');
+  const call = qCallList().pop();
+  same([call.ids, JSON.parse(call.blob).threads[0].openPrs], [['q-923'], [{ repo: 'o/r', number: 923, watched: false }]], 'replay: the judge is asked once, with the PR that merged after the cut-off shown open');
+  const pr = logRows().filter((r) => r.action === 'watchdog-quiet-proof').pop();
+  same(pr.notice.includes('q-923'), true, 'replay: the proof notice names the thread');
+  await runAsync(WD, { proof: { t3Db: replayDb, alertedPath: replayAlerted } });
+  same([logRows().filter((r) => r.action === 'watchdog-scan-proof').pop().quietToJudge, qCallList().length], [0, 1], 'replay: the second run has 0 new to judge and makes no call');
+}
 // An old journal: a `scan-recent-logs` result saved before the change decodes against the schema the code registered; the harness guard proves the decode can fail.
 {
   const schema = stepReturns['scan-recent-logs'];
@@ -2827,6 +2852,24 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   threw = false;
   try { decodeReply(schema, { ...old, quietItems: [{ threadId: 'a' }] }, 'bad2'); } catch { threw = true; }
   same(threw, true, 'harness guard: a present optional key is still checked');
+}
+
+// 10b. Proof on a replay of a real thread (manual: REAL_REPLAY_DB=<a scratch database from `quiet-bench.py replay-db`>). The stand-in judge answers handoff; only ids, counts, open PRs and the notice are printed.
+if (process.env.REAL_REPLAY_DB) {
+  const rdb = path.join(tmpRoot, 'qreal.sqlite'), ralerted = path.join(tmpRoot, 'qreal-alerted.json');
+  fs.copyFileSync(process.env.REAL_REPLAY_DB, rdb); // proof paths must sit under the private temp folder
+  qfresh([], { default: 'handoff' });
+  fs.rmSync(ralerted, { force: true });
+  const realRowsBefore = quietRows().length;
+  await runAsync(WD, { proof: { t3Db: rdb, alertedPath: ralerted } });
+  const r1 = logRows().filter((r) => r.action === 'watchdog-scan-proof').pop();
+  const c1 = qCallList().pop();
+  if (!c1) console.log('REPLAY-PROOF no judge call; scan row ' + JSON.stringify({ quiet: r1.quiet, row: JSON.stringify(r1).slice(0, 700), quietThreads: r1.quietThreads, quietToJudge: r1.quietToJudge }));
+  const prsSeen = !c1 ? [] : JSON.parse(c1.blob).threads.map((t) => ({ id: t.threadId, quietMinutes: t.quietMinutes, openPrs: t.openPrs, lastMessageFrom: t.lastMessageFrom, step: t.step }));
+  const notice = logRows().filter((r) => r.action === 'watchdog-quiet-proof').pop();
+  await runAsync(WD, { proof: { t3Db: rdb, alertedPath: ralerted } });
+  const r2 = logRows().filter((r) => r.action === 'watchdog-scan-proof').pop();
+  console.log('REPLAY-PROOF ' + JSON.stringify({ first: { quiet: r1.quiet, quietThreads: r1.quietThreads, quietToJudge: r1.quietToJudge }, judged: prsSeen, notice: notice && notice.notice, second: { quiet: r2.quiet, quietThreads: r2.quietThreads, quietToJudge: r2.quietToJudge }, callsAfterSecond: qCallList().length, realQuietRowsAdded: quietRows().length - realRowsBefore }));
 }
 
 // 10. Proof on the real log (manual: REAL_WORKFLOWS_LOG=<the real workflows.jsonl>). The real file is only read; its rows up to 06:10Z on 2026-12-07 are shifted so that moment is now.
