@@ -24,14 +24,14 @@
 //  - scoped repair (payload `repair`, default scoped with the severity gate; `repair: "agent"` or `gate: "all"` is the per-run way back to the repairer applying every item): repair_scope.py `plan` applies each clean
 //    `Change "old" to "new"` of a precision or facts item itself, on its cited line, before any agent runs; the repairer gets only a recall item and what code cannot apply, and no agent starts when there is none.
 //    After it, `scope` puts back every change on a line no repairer item cites. The `repair` row counts mechanical_applied, agent_items, unapplied and out_of_scope_reverted.
-//  - second read (payload `secondRead`, default true with the scoped repair and fast; `secondRead: false` is the per-run way back to the loop above, byte for byte): after `scope` and before the repaired bytes are recorded, ONE fresh
+//  - second read (payload `secondRead`, default off; `secondRead: true` turns it on, and it takes effect only with the scoped repair and fast; with it off the run is the loop above, byte for byte): after `scope` and before the repaired bytes are recorded, ONE fresh
 //    reader-seat agent (neither the writer, the repairer nor a round-1 reader) is handed the diff from the as-read copy to the repaired file and the keys of the changed lines (`repair_scope.py confirm --list`: `Line N` by as-read number,
 //    `After line N` for an inserted block). It checks each against its evidence with the diff-round wording and writes SECOND-READ.md, one row per key: `Line N: CONFIRMED` or `Line N: WITHDRAW <reason>`. It writes no repair list and no
 //    replacement text, and records nothing in vouch, so it is not a round. `repair_scope.py confirm` reads that one word per key (fail closed: no row, or any word but CONFIRMED, withdraws the change; no verdict file ends the run
 //    not passed with the file back at the as-read bytes), keeps only the confirmed changes through `rebuild(adjacent=False)`, and appends a "Not checked" list (one fixed sentence per withdrawn line, by the check that raised it) at the end of the file.
 //    It also rebuilds REPAIR-BRIEF.md: every item that cites a withdrawn line moves to "Withdrawn at the second read: not to be applied" (item and final-file line numbers only), so round 2 never reads it as unapplied; round 2 is unchanged.
 //    Every file `confirm` reads is a private copy taken in `scope-rN` (`second-read-snap/`), its sha checked after the reader finished; a reader's edit to the owner's file, the as-read copy, the plan or the brief never reaches the record
-//    (a changed snapshot ends the run `repair-failed`, reason `tampered`). Rows: the `reader` row of the second reader (`path: "second-read"`); on `repair` rows `second_read` (only when `fast` is on; `fast: false` rows get no such key), and when a read happened `changed_lines_judged`, `confirmed`, `withdrawn`
+//    (a changed snapshot ends the run `repair-failed`, reason `tampered`). Rows: the `reader` row of the second reader (`path: "second-read"`); on `repair` rows `second_read` (only when the run is scoped, `fast` is on and the payload names `secondRead`; a run that does not name it, and `fast: false` rows, get no such key), and when a read happened `changed_lines_judged`, `confirmed`, `withdrawn`
 //    (keys), `withdrawn_lines` (final-file numbers), `second_read_no_verdict`, `second_read_ms`; `start` rows carry `second_read` (same rule); the `end` row `withdrawn` (lines listed in the passed file). The end notice says "N lines not checked".
 //  - lineage (workflow_clients/vouch-lineage.ts): rounds are counted per real file path across launches, in agent-ops/vouch-lineage.jsonl. At 2 x maxRounds with MATERIAL items still open the run ends `non-converging`
 //    and tells the Coordinator; the next launch on that file is refused until the payload's `resetLineage` gives a reason. Every launch takes a lock on the file (and a default folder `vouch-out-<run name>-<UTC stamp>`), so two
@@ -481,7 +481,8 @@ workflow(
     const gate = payload.gate ?? "severity"; // `gate: "all"` is the per-run way back to the old rule
     const severityOn = gate !== "all";
     const scoped = severityOn && payload.repair !== "agent"; // `repair: "agent"` and `gate: "all"` are the way back: every item goes to the repairer, nothing is applied or put back by code
-    const secondOn = scoped && fast && payload.secondRead !== false; // `secondRead: false` is the per-run way back to recording the repaired bytes with no second read
+    const secondOn = scoped && fast && payload.secondRead === true; // the second read is off by default; `secondRead: true` turns it on (bench: 12 runs each way, no gain in passes within 2 rounds)
+    const secondLog = scoped && fast && payload.secondRead !== undefined ? { second_read: secondOn } : {}; // a run that does not name `secondRead` logs no `second_read` key
     const bench = payload.writer.trim().toLowerCase().startsWith("bench-"); // rows of the bench's runs carry bench: true, and the measures leave them out
     const appendLog = (runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>) => writeLog(bench, runName, stage, outcome, durationMs, extra);
     const stateDir = path.dirname(workflowLogPath());
@@ -522,7 +523,7 @@ workflow(
         let startHolder = "";
         const fail = (outcome: string, detail: string) => {
           releaseLocks(claimed, startHolder);
-          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...(fast ? { second_read: secondOn } : {}) } : {}) });
+          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...secondLog } : {}) });
           appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort, gate, residuals: [], lineage_rounds: lineageSeen });
           return { ok: false, outcome, detail, seatsJson: "", outDir: "", realFile: file, holder: "", lockPathsJson: "[]", lineageBase: 0, lineageLimit: 0 };
         };
@@ -590,7 +591,7 @@ workflow(
           base0 = 0;
           limit = 2 * maxRounds;
         }
-        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...(fast ? { second_read: secondOn } : {}) } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
+        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...secondLog } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
         return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
       }),
     );
@@ -1017,7 +1018,7 @@ workflow(
       const repairCounts = (plan: RepairPlan | null, res: ScopeOut | null) => ({
         mechanical_applied: plan?.mechanical_applied.length ?? 0, agent_items: plan?.agent_items.length ?? 0, unapplied: res?.unapplied.length ?? 0, out_of_scope_reverted: res?.out_of_scope_reverted ?? 0,
         uncited: plan?.uncited.length ?? 0, conflict_skipped: plan?.conflict_skipped.length ?? 0, not_applied_no_anchor: plan?.not_applied_no_anchor.length ?? 0, already_applied: plan?.already_applied.length ?? 0,
-        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped", ...(fast ? { second_read: secondOn } : {}),
+        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped", ...secondLog,
       });
       const built = yield* step(
         `prepare-repair-r${rd}`,
