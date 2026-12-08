@@ -243,6 +243,40 @@ class CiParSuitesTest(unittest.TestCase):
         self.assertEqual(res["broken"]["rc"], 1)
         self.assertIn("no_such_module_here", res["broken"]["out"])
 
+    def held_run(self, code):
+        """`held` is listed first and held until DONE exists; `other` makes DONE with `code` in it, then ends. Returns ({suite: result}, ran marker path)."""
+        done, log, ran = self.root / "warm.rc", self.root / "warm.log", self.root / "held-ran"
+        log.write_text("warm-up log line\n")
+        self.suite("held", f"import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        open({str(ran)!r}, 'w').close()\n")
+        self.suite("other", f"import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        open({str(done)!r}, 'w').write('{code}\\n')\n")
+        env = dict(os.environ, CI_PAR_HOLD_UNTIL=f"held={done}:{log}")
+        return self.run_suites("held", "other", jobs=1, env=env), ran
+
+    def test_a_held_suite_waits_for_its_done_file_while_the_others_start_at_once(self):
+        res, ran = self.held_run(0)
+        self.assertEqual(res["other"]["rc"], 0)
+        self.assertEqual(res["held"]["rc"], 0)
+        self.assertTrue(ran.exists(), "with code 0 the held suite runs, after the others made the done-file")
+
+    def test_a_held_suite_fails_with_the_log_when_the_step_it_waits_for_failed(self):
+        res, ran = self.held_run(3)
+        self.assertEqual(res["held"]["rc"], 1)
+        self.assertIn("warm-up log line", res["held"]["out"])
+        self.assertIn("code 3", res["held"]["out"])
+        self.assertFalse(ran.exists(), "the held suite must not run after a failed step")
+
+    def test_a_done_file_that_is_not_a_number_fails_the_held_suite(self):
+        res, ran = self.held_run("oops")
+        self.assertEqual(res["held"]["rc"], 1)
+        self.assertFalse(ran.exists())
+
+    def test_a_hold_that_names_no_suite_is_an_error_not_a_dropped_test(self):
+        self.suite("good", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n")
+        env = dict(os.environ, CI_PAR_HOLD_UNTIL="gone=/nope:/nope.log")
+        r = subprocess.run([sys.executable, str(SUITES), "1", "good"], cwd=self.root, capture_output=True, text=True, timeout=60, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not among the suites", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

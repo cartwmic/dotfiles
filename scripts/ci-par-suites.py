@@ -17,6 +17,10 @@ with the working directory, as `-m` puts it. A child that finds the state change
 JOBS children run at once, in the order given. A suite that mostly waits uses a fraction of its CPU, so a pool of JOBS of them leaves CPUs idle:
 when this pod's own CPU use (its cgroup's cpu.stat) over the last tick is half a CPU or more below JOBS, one more child starts, at most
 one a tick and at most 2 x JOBS at once (class Admission). Where the counter cannot be read there are never more than JOBS.
+CI_PAR_HOLD_UNTIL=SPEC=DONEFILE:LOGFILE (an environment variable, so no flag of ci-par.py changes) holds one suite back: SPEC does not start until DONEFILE exists
+(the pool looks at it on every tick, no timer waits on it). DONEFILE holds the exit code of the step it stands for (scripts/ci-linux.sh's Chromium warm-up).
+Code 0: SPEC starts as any other. Any other code, or content that is not a number: SPEC fails without running, with LOGFILE's text as its output, so a warm-up that
+failed shows as the suite's failure, not a hang and not a skip. Every other suite starts at once.
 Prints one JSON list on stdout, in the order of the suites:
 {"suite", "rc", "out", "secs", "cpu"}, where out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
 child's user+system CPU seconds with its own children's. The parent's own start and imports are paid once for all the suites.
@@ -112,6 +116,28 @@ class Admission:
         return True
 
 
+HOLD_ENV = "CI_PAR_HOLD_UNTIL"
+
+
+def parse_hold(value):
+    """`SPEC=DONEFILE:LOGFILE` -> (SPEC, DONEFILE, LOGFILE); ValueError on any other form."""
+    spec, sep, rest = value.partition("=")
+    done, sep2, log = rest.partition(":")
+    if not (sep and sep2 and spec and done and log):
+        raise ValueError(f"{HOLD_ENV} wants SPEC=DONEFILE:LOGFILE, got {value!r}")
+    return spec, done, log
+
+
+def hold_state(done_path):
+    """None while DONEFILE does not exist; else the exit code in it (an int), or -1 when the content is not a number."""
+    try:
+        with open(done_path) as f:
+            text = f.read().strip()
+    except FileNotFoundError:
+        return None
+    return int(text) if text.lstrip("-").isdigit() else -1
+
+
 def leaks():
     """What differs, in this child, from the state a new `python3 -m unittest` started in START_CWD would have."""
     found = []
@@ -152,6 +178,7 @@ def run_suite(spec, out_path, resultclass=None, ids_dir=None):
             records = None
             if ids_dir and resultclass is None:
                 resultclass, records = ci_ids.make_recorder()
+            os.environ.pop(HOLD_ENV, None)
             os.environ.pop(ci_ids.ENV, None)   # after leaks(): no test code, and no process it starts, may write into the real ids folder
             runner = type("Runner", (unittest.TextTestRunner,), {"resultclass": resultclass}) if resultclass else None   # a class: unittest.main passes it -v
             prog = (ci_ids.Program if records is not None else unittest.TestProgram)(module=None, argv=sys.argv, testRunner=runner, exit=False)
@@ -178,6 +205,9 @@ def main():
     if len(specs) >= 8:
         _preimport_stdlib()
     pending = list(enumerate(specs))
+    hold = parse_hold(os.environ[HOLD_ENV]) if os.environ.get(HOLD_ENV) else None
+    if hold and hold[0] not in specs:
+        raise SystemExit(f"{HOLD_ENV} names {hold[0]!r}, which is not among the suites: a stale name must not leave a suite out")
     running = {}   # pid -> (index, started)
     pidfds = {}   # pid -> a descriptor that becomes readable when the child exits: the wait sleeps on them, and wakes every TICK to look at the CPU use
     done = {}
@@ -186,8 +216,23 @@ def main():
     can_watch = hasattr(os, "pidfd_open")
     while pending or running:
         admission.read()
-        while pending and (admission.may_start(len(running)) if can_watch else len(running) < jobs):
-            i, spec = pending.pop(0)
+        while pending:
+            k = 0   # the first suite that may start now: a held one is passed over until its done-file exists
+            if hold:
+                while k < len(pending) and specs[pending[k][0]] == hold[0] and hold_state(hold[1]) is None:
+                    k += 1
+            if k == len(pending) or not (admission.may_start(len(running)) if can_watch else len(running) < jobs):
+                break
+            i, spec = pending.pop(k)
+            if hold and spec == hold[0] and hold_state(hold[1]) != 0:
+                try:
+                    with open(hold[2], encoding="utf-8", errors="replace") as f:
+                        log = f.read()
+                except OSError as e:
+                    log = f"(no log: {e})"
+                done[i] = {"suite": spec, "rc": 1, "secs": 0.0, "cpu": 0.0,
+                           "out": f"{spec} did not run: the step it waits for ended with code {hold_state(hold[1])} (see {hold[2]}):\n{log}"}
+                continue
             pid = os.fork()
             if pid == 0:
                 for fd in pidfds.values():   # the other children's descriptors are not this suite's
@@ -197,7 +242,7 @@ def main():
             if can_watch:
                 pidfds[pid] = os.pidfd_open(pid)
         if can_watch:
-            select.select(list(pidfds.values()), [], [], TICK if pending else None)
+            select.select(list(pidfds.values()), [], [], TICK if pending or not running else None)
             reaped = []
             while True:
                 try:
@@ -207,8 +252,11 @@ def main():
                 if not pid:
                     break
                 reaped.append((pid, status, ru))
-        else:
+        elif running:
             reaped = [os.wait4(-1, 0)]
+        else:   # only a held suite is left: look again next tick
+            time.sleep(TICK)
+            reaped = []
         for pid, status, ru in reaped:
             if pid in running:
                 if pid in pidfds:

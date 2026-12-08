@@ -137,6 +137,19 @@ class CiParTest(unittest.TestCase):
         rc, out = self.run_runner("--split", "2", "prep")
         self.assertEqual(rc, 0, "a prepare that fails leaves each part to make its own: " + out)
 
+    def test_hold_until_holds_one_suite_for_its_done_file_and_fails_it_with_the_log(self):
+        log = self.root / "warm.log"
+        log.write_text("warm-up said: no disk\n")
+        for code, want_rc in (("0", 0), ("2", 1)):
+            done = self.root / f"warm-{code}.rc"
+            done.write_text(code + "\n")   # already finished: the suite starts at once (or fails at once)
+            env = dict(os.environ, CI_PAR_HOLD_UNTIL=f"good={done}:{log}")
+            r = subprocess.run([sys.executable, str(RUNNER), "good", "many"], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+            self.assertIn("FAIL many", r.stdout)   # an ordinary failing suite is not hidden by the hold
+            self.assertEqual("FAIL good" in r.stdout, bool(want_rc), r.stdout)
+            if want_rc:
+                self.assertIn("warm-up said: no disk", r.stdout)
+
     def test_failing_suite_exits_one_and_prints_its_output(self):
         rc, out = self.run_runner("many")
         self.assertEqual(rc, 1, out)

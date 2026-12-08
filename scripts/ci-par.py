@@ -21,6 +21,8 @@ SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one pe
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
 
+Environment CI_PAR_HOLD_UNTIL=SPEC=DONEFILE:LOGFILE holds the suite SPEC out of the suite pool until DONEFILE exists (scripts/ci-par-suites.py says how).
+
 Both pools run at once. Prints the wall time and, for each failure, its name and its full output.
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
 """
@@ -109,13 +111,13 @@ def pipe_holders(inode):
     return sorted(set(found))
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, env=None):
     """Run cmd and return (rc, output, secs, cpu). cpu is the job's user+system CPU seconds with the children it waited for, read from the
     rusage of its own wait4 (not getrusage(RUSAGE_CHILDREN), which is process-wide and run() runs on many threads). A job's output ends only when every process holding its pipe exits, so a test that
     leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
     holders in HELD, so the stall is visible instead of silent."""
     start = time.monotonic()
-    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     inode = os.fstat(p.stdout.fileno()).st_ino
     chunks = []
     reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
@@ -203,6 +205,10 @@ def main():
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
 
+    # CI_PAR_HOLD_UNTIL=SPEC=DONEFILE:LOGFILE (see scripts/ci-par-suites.py) is for the suite pool only: it is taken out of this process's environment, so no other job
+    # (a forked part, a kgate shard) and no test it starts inherits it, and given to the pool's process alone.
+    hold_until = os.environ.pop("CI_PAR_HOLD_UNTIL", "")
+    suites_env = dict(os.environ, CI_PAR_HOLD_UNTIL=hold_until) if hold_until else None
     failures = []   # (name, secs, output) for work that never started
     test_count = 0
     start = time.monotonic()
@@ -211,16 +217,16 @@ def main():
     with cf.ThreadPoolExecutor(TEST_PROCESSES) as tests_pool, cf.ThreadPoolExecutor(SUITE_PROCESSES) as suite_pool, cf.ThreadPoolExecutor(1) as suites_pool:
         pending = {}
 
-        def submit(name, cmd, cwd, kind, group):
+        def submit(name, cmd, cwd, kind, group, env=None):
             pool = tests_pool if kind == "fork" else suites_pool if kind == "suites" else suite_pool
-            fut = pool.submit(run, cmd, cwd or os.getcwd())
+            fut = pool.submit(run, cmd, cwd or os.getcwd(), env)
             pending[fut] = (name, group, kind)
             return fut
 
         if args.suites:   # one process forks each suite from an interpreter that has imported unittest (scripts/ci-par-suites.py), SUITE_PROCESSES at a time
             # started first: it needs no listing, so it runs while the directories below are listed
             submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *args.suites],
-                   None, "suites", None)
+                   None, "suites", None, env=suites_env)
         # Each directory's jobs are forked from one process that finds the ids itself (scripts/ci-par-fork.py), so a directory's test modules are imported
         # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
         fork_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-fork.py")

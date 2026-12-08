@@ -43,11 +43,12 @@ export CI_OFFLINE_REAL_CHEZMOI PATH
 bun_dir=
 sdk_dir=
 pwsh_dir=
+warm_dir=
 # One copy of the source tree, and one of each slice, for the whole run: every suite that renders with chezmoi builds them in the shared folder (built once,
 # under a lock, by the first that needs it; tests/support/source_tree.py) instead of once per suite process. Off switch: delete these two lines.
 DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 export DOTFILES_TEST_SOURCE_DIR
-trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
 # download, the checksum and the unzip (about 2 CPU seconds). bun_cache is empty when there is no cache folder or bun is already on PATH.
 bun_cache=
@@ -102,8 +103,14 @@ node_compile_cache=
 [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 
 # A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-scripts/warm-chromium.sh &
-warm_pid=$!
+# The pool does not wait for it: only tests/shx needs it, and ci-par-suites.py holds that one suite back until the done-file exists (CI_PAR_HOLD_UNTIL, below),
+# then fails it with this log when the warm-up failed. The done-file is written whole (a rename), so the pool never reads half a code.
+warm_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-warm.XXXXXX")
+warm_rc=$warm_dir/rc
+warm_log=$warm_dir/log
+( rc=0; scripts/warm-chromium.sh >"$warm_log" 2>&1 || rc=$?; echo "$rc" >"$warm_rc.part"; mv "$warm_rc.part" "$warm_rc" ) &
+CI_PAR_HOLD_UNTIL="tests/shx=$warm_rc:$warm_log"
+export CI_PAR_HOLD_UNTIL
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
 # about one of the runner's cores busy for half a minute, so the pool no longer waits for them. Their output goes to a log printed once they
@@ -231,14 +238,13 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   python3 -c 'import sys; sys.path.insert(0, "tests/kgate"); import test_kgate; print(test_kgate.SCRIPT)' >"$kgate_render" &
   kgate_render_pid=$!
 fi
-wait "$warm_pid"
 if [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
