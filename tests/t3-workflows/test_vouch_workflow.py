@@ -288,7 +288,28 @@ if (sc.vouchReqFifo && sc.vouchRespFifo) {
     }
     return realSpawnSync.apply(this, arguments);
   };
+  // The run-end notice calls the `t3` recorder written above through the async execFile (runCommand): answered here, as the recorder would (it appends { args, stdin } and exits 0, or 1 when sc.sendFails).
+  const realExecFile = cp.execFile;
+  const t3Stub = path.join(root, 't3-bin', 't3');
+  cp.execFile = function (cmd, args, opts, cb) {
+    if (typeof opts === 'function') { cb = opts; opts = {}; }
+    if (cmd === t3Stub && !sc.liveNotice && typeof cb === 'function') {
+      let inp = '';
+      let ended = false;
+      const finish = () => {
+        if (ended) return;
+        ended = true;
+        setImmediate(() => {
+          fs.appendFileSync(t3SendLog, JSON.stringify({ args: Array.isArray(args) ? args : [], stdin: inp }) + '\n');
+          cb(sc.sendFails ? Object.assign(new Error('Command failed (exit 1)'), { code: 1 }) : null, '', '');
+        });
+      };
+      return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+    }
+    return realExecFile.apply(this, arguments);
+  };
   process.on('exit', () => {
+    cp.execFile = realExecFile;
     cp.execFileSync = realExecFileSync;
     cp.spawnSync = realSpawnSync;
     if (reqFd !== null) { try { fs.closeSync(reqFd); } catch {} reqFd = null; }

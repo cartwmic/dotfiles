@@ -4,7 +4,6 @@ import importlib.util
 import io
 import json
 import os
-import runpy
 import sys
 import traceback
 from pathlib import Path
@@ -44,6 +43,29 @@ def _patched_run(self, argv):
     return _REAL_RUN(self, argv)
 
 
+_CODE = {}   # (path, mtime, size) -> the compiled script: a start of the interpreter would compile it every time; here once
+_ENV = dict(os.environ)   # what os.environ holds now, to change only the difference on the next request (clearing and refilling it for every request costs more than the work)
+
+
+def _set_env(want):
+    for k in [k for k in _ENV if k not in want]:
+        del os.environ[k]
+    for k, v in want.items():
+        if _ENV.get(k) != v:
+            os.environ[k] = v
+    _ENV.clear()
+    _ENV.update(os.environ)   # code that ran may have set variables of its own: the mirror follows what is really there
+
+
+def _code_of(script):
+    st = os.stat(script)
+    key = (script, st.st_mtime_ns, st.st_size)
+    if key not in _CODE:
+        with open(script, "rb") as f:
+            _CODE[key] = compile(f.read(), script, "exec")
+    return _CODE[key]
+
+
 def _run_script(req):
     """Run `python3 -I SCRIPT ARGS` in this process: runpy runs the file as __main__ (a fresh namespace each time, the way a new interpreter would),
     with its argv, environment and working folder; what the script printed and its exit code come back as a process would have given them."""
@@ -53,14 +75,13 @@ def _run_script(req):
     out_buf, err_buf = io.StringIO(), io.StringIO()
     rc = 0
     try:
-        os.environ.clear()
-        os.environ.update(req.get("env") or {})
+        _set_env(req.get("env") or {})
         if req.get("cwd"):
             os.chdir(req["cwd"])
         sys.argv = [script, *argv]
         sys.stdout, sys.stderr = out_buf, err_buf
         try:
-            runpy.run_path(script, run_name="__main__")
+            exec(_code_of(script), {"__name__": "__main__", "__file__": script, "__doc__": None, "__package__": None, "__spec__": None})
         except SystemExit as exc:
             rc = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
             if isinstance(exc.code, str):
@@ -71,8 +92,7 @@ def _run_script(req):
     finally:
         sys.stdout, sys.stderr, sys.argv, sys.path[:] = old_out, old_err, old_argv, old_path
         os.chdir(old_cwd)
-        os.environ.clear()
-        os.environ.update(old_env)
+        _set_env(old_env)
     return {"status": int(rc), "stdout": out_buf.getvalue(), "stderr": err_buf.getvalue()}
 
 
@@ -85,8 +105,7 @@ def _handle(req):
     old_out, old_err = sys.stdout, sys.stderr
     out_buf, err_buf = io.StringIO(), io.StringIO()
     try:
-        os.environ.clear()
-        os.environ.update(env)
+        _set_env(env)
         sys.stdout, sys.stderr = out_buf, err_buf
         with mock.patch.object(vouch_disk.SubprocessRunner, "run", _patched_run):
             try:
@@ -96,8 +115,7 @@ def _handle(req):
         return {"status": int(rc or 0), "stdout": out_buf.getvalue(), "stderr": err_buf.getvalue()}
     finally:
         sys.stdout, sys.stderr = old_out, old_err
-        os.environ.clear()
-        os.environ.update(old_env)
+        _set_env(old_env)
 
 
 def main():
