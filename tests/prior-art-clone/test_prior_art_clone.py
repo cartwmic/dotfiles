@@ -158,7 +158,9 @@ class Harness(unittest.TestCase):
                  "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
                  "        self._waitpid_lock = Lock()\n"
                  "        threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()\n"
-                 "subprocess.Popen._execute_child = start\n")
+                 "subprocess.Popen._execute_child = start\n"
+                 "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
+                 "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n")
         try:
             return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
         finally:
