@@ -21,6 +21,7 @@ describe embedding, hybrid queries and costs still describe how that code works 
 | Exporter | `dot_local/bin/executable_qmd-export` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,recaps}` |
 | `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a wrapper around the mise shim that also appends one line per call to the search log ([qmd on PATH](#qmd-on-path), [Search log](#search-log)) |
 | Search log stats | `dot_local/bin/executable_qmd-search-stats` | `~/.local/bin/qmd-search-stats` (manual; [Search log](#search-log)) |
+| Search check | `dot_local/bin/executable_qmd-search-check`, `tests/qmd/search-check/queries.json` | `~/.local/bin/qmd-search-check` (manual; [Search check](#search-check)); the 25 questions stay in the checkout |
 | Work-Mac off switch | `dot_local/private_state/private_agent-ops/create_search-log.off` | `~/.local/state/agent-ops/search-log.off` on `axon-work-computer` only ([Search log](#search-log)) |
 | Scheduled refresh (macOS) | `Library/LaunchAgents/local.qmd-refresh.plist.tmpl`, `dot_local/bin/executable_qmd-refresh-scheduled`, `run_onchange_after_71_qmd_refresh_launchd.sh.tmpl`, `.chezmoitemplates/qmd_refresh_minutes` | `~/Library/LaunchAgents/local.qmd-refresh.plist`, `~/.local/bin/qmd-refresh-scheduled` ([Scheduled refresh](#scheduled-refresh)) |
 | Claude transcript retention | `dot_claude/modify_settings.json.tmpl` | `cleanupPeriodDays: 365` in `~/.claude/settings.json`, other keys kept ([The session corpus](#the-session-corpus-qmd-export)) |
@@ -393,6 +394,8 @@ Nestings that mislabel (each pinned in `LabelTest.test_the_fixed_order_mislabels
 
 These lines go into the per-harness counts and zero-hit numbers of the wrong harness. They are rare here; read the `cwd` of a suspect line.
 
+`unknown` rows in `qmd-search-stats` mean Codex or Cursor until they are logged in for real use; neither has run a real session yet, so both are covered only at the skill-link level (`tests/qmd/test_search_reach.py`, `tests/sync-harness-skills`).
+
 ### `qmd-search-stats`
 
 `qmd-search-stats [--log PATH]` (manual; nothing runs it; `QMD_BIN` names the qmd to use) prints, per harness, the `search` calls, how many were
@@ -401,6 +404,29 @@ or a plain shell calls qmd; read the `cwd` and `args` of those lines); and searc
 `--format json` put first in argv (any `--format` the caller gave is dropped) and a scratch `XDG_STATE_HOME`, so it adds nothing to the log.
 Zero hits are measured against the index as it is now, not as it was when each search ran. A line with `args_cut`, a `null` argument, invalid
 UTF-8 or a missing cwd is counted but not replayed. A replay that exits non-zero or prints something that is not a JSON list is an error, not a hit.
+
+### Search check
+
+`qmd-search-check [--queries PATH]` (manual; nothing runs it; `QMD_BIN` names the qmd to use) scores keyword search on 25 questions with a known gold document each
+(`tests/qmd/search-check/queries.json`, read from the checkout the script is in, then from `~/.local/share/chezmoi`). Per question it runs
+`qmd search "<the terms joined by a space>" -n 5 --format json`, one search at a time, in two arms:
+
+- **default:** the default scope, which leaves the transcripts out.
+- **all:** `-c <name>` for every collection `qmd collection list` shows, the three `[excluded]` transcript collections included. `-c` replaces the scope, it does not add to it, so the arm must name them all.
+
+It prints, per arm, the hit-at-5 count (the gold document is among the first 5 files returned) as `N of 25`, the mean and max seconds per search, and the ids of the misses.
+It counts the gold path only; the original scoring also counted content copies, `also` versions and recap/session pairs, so a gold-only rescore of that run gives 12 of 25.
+It is a measure, not a gate: it exits 0 always. It is read-only, and it runs every qmd call with a scratch `XDG_STATE_HOME`, so none of them enters the search log.
+
+**Baseline:** keyword search scored 11 to 13 of 25 at 0.05 to 0.5 s per search on 2026-12-07, before the default scope left the transcripts out. Expect arm `default` at or below that
+on questions whose gold is a session, and arm `all` near it. First run on 2026-12-08: default 7 of 25 (0.27 s mean), all 12 of 25 (0.48 s mean).
+
+**Course-change numbers**, read from `qmd-search-stats` (the search log):
+
+- over 40% zero-hit across at least 100 searches reopens the GPU option;
+- fewer than 10 searches in 30 days retires QMD.
+
+The way back is to delete the script and its two lines in `.chezmoiignore`; there is no state to undo.
 
 ## Long chunks: `QMD_EMBED_CONTEXT_SIZE=506` (stop-gap for tobi/qmd#897)
 

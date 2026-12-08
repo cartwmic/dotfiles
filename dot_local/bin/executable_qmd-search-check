@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""qmd-search-check: score QMD keyword search on 25 questions (docs/qmd.md, "Search check"). Manual only; nothing runs it. A measure, not a gate: exits 0 always.
+
+For each question it runs `qmd search "<terms joined by a space>" -n 5 --format json`, once with the default scope (arm "default") and once with
+`-c <name>` for every collection `qmd collection list` shows, the three transcript collections included (arm "all"; `-c` replaces the scope, it
+does not add to it). A hit is the question's gold document (field `gold`) among the first 5 files returned. Searches run one at a time.
+Every qmd call runs with a scratch XDG_STATE_HOME, so none of them reaches the search log.
+
+  qmd-search-check [--queries PATH]    QMD_BIN names the qmd to use (default: ~/.local/bin/qmd, then qmd on PATH)
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TIMEOUT = 120
+TOP = 5
+COLLECTION = re.compile(r"^(\S+) \(qmd://")  # no end anchor: the transcript collections end in " [excluded]"
+QUERIES_REL = Path("tests/qmd/search-check/queries.json")
+
+
+def note(msg):
+    print("qmd-search-check: " + msg, file=sys.stderr)
+
+
+def nonempty_str(v):
+    return isinstance(v, str) and v != ""
+
+
+def validate(data):
+    """The list of questions in a parsed queries.json, or raise ValueError saying what is wrong."""
+    if not isinstance(data, dict):
+        raise ValueError("the top level must be an object with a `queries` list")
+    qs = data.get("queries")
+    if not isinstance(qs, list) or not qs:
+        raise ValueError("`queries` must be a non-empty list")
+    for i, q in enumerate(qs):
+        if not isinstance(q, dict):
+            raise ValueError("queries[%d] is not an object" % i)
+        if not nonempty_str(q.get("id")):
+            raise ValueError("queries[%d] has no string `id`" % i)
+        if not nonempty_str(q.get("gold")):
+            raise ValueError("queries[%d] has no string `gold`" % i)
+        terms = q.get("terms")
+        if not isinstance(terms, list) or not terms or not all(nonempty_str(t) for t in terms):
+            raise ValueError("queries[%d] needs a non-empty `terms` list of strings" % i)
+    return qs
+
+
+def load_queries(explicit):
+    """(questions, None) or (None, why)."""
+    if explicit:
+        paths = [Path(explicit)]
+    else:
+        paths = [Path(__file__).resolve().parents[2] / QUERIES_REL, Path.home() / ".local/share/chezmoi" / QUERIES_REL]
+        paths = [p for p in paths if p.is_file()] or None
+        if paths is None:
+            return None, "no queries file: looked for %s and %s" % (
+                Path(__file__).resolve().parents[2] / QUERIES_REL, Path.home() / ".local/share/chezmoi" / QUERIES_REL)
+    path = paths[0]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return validate(data), None
+    except (OSError, ValueError) as e:  # json.JSONDecodeError and UnicodeDecodeError are ValueErrors
+        return None, "%s: %s" % (path, e)
+
+
+def find_qmd():
+    """(path, None) or (None, why)."""
+    env = os.environ.get("QMD_BIN")
+    if env:
+        if os.path.isfile(env) and os.access(env, os.X_OK):
+            return env, None
+        return None, "QMD_BIN %s is not an executable file" % env
+    home = os.path.join(os.path.expanduser("~"), ".local", "bin", "qmd")
+    if os.path.isfile(home) and os.access(home, os.X_OK):
+        return home, None
+    found = shutil.which("qmd")
+    if found:
+        return found, None
+    return None, "no qmd found (QMD_BIN, ~/.local/bin/qmd, PATH)"
+
+
+def run_qmd(qmd, args, scratch):
+    """(stdout, None) or (None, why). Never raises."""
+    env = dict(os.environ, XDG_STATE_HOME=scratch)
+    try:
+        r = subprocess.run([qmd] + args, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None, "timed out after %d s" % TIMEOUT
+    except OSError as e:
+        return None, str(e)
+    if r.returncode != 0:
+        return None, "exit %d" % r.returncode
+    return r.stdout.decode("utf-8", errors="replace"), None
+
+
+def collections(qmd, scratch):
+    out, why = run_qmd(qmd, ["collection", "list"], scratch)
+    if out is None:
+        note("collection list failed (%s)" % why)
+        return []
+    return [m.group(1) for m in map(COLLECTION.match, out.splitlines()) if m]
+
+
+def files_of(out):
+    """The `file` of each item of a search reply, or None when the reply is not a list of objects with a string `file`."""
+    try:
+        items = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(items, list) or not all(isinstance(i, dict) and isinstance(i.get("file"), str) for i in items):
+        return None
+    return [i["file"] for i in items]
+
+
+def norm(path):
+    return (path[len("qmd://"):] if path.startswith("qmd://") else path).lower()
+
+
+def score(qmd, questions, extra, scratch):
+    """(hits, missed ids, seconds per search). A failed search is a miss with a note."""
+    hits, missed, secs = 0, [], []
+    for q in questions:
+        args = ["search", " ".join(q["terms"]), "-n", str(TOP), "--format", "json"] + extra
+        t0 = time.perf_counter()
+        out, why = run_qmd(qmd, args, scratch)
+        secs.append(time.perf_counter() - t0)
+        files = None
+        if out is None:
+            note("%s: search failed (%s)" % (q["id"], why))
+        else:
+            files = files_of(out)
+            if files is None:
+                note("%s: search did not print a JSON list of files" % q["id"])
+        if files is not None and norm(q["gold"]) in [norm(f) for f in files[:TOP]]:
+            hits += 1
+        else:
+            missed.append(q["id"])
+    return hits, missed, secs
+
+
+def report(name, questions, hits, missed, secs):
+    print("arm %s: hit@5 %d of %d, %.2f s per search (mean), max %.2f s" % (name, hits, len(questions), sum(secs) / len(secs), max(secs)))
+    print("missed: " + (" ".join(missed) if missed else "none"))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="qmd-search-check", description="Score qmd keyword search on the 25 questions.")
+    ap.add_argument("--queries", help="the questions file (default: tests/qmd/search-check/queries.json of the checkout this script is in, then of ~/.local/share/chezmoi)")
+    opts = ap.parse_args(argv)
+    questions, why = load_queries(opts.queries)
+    if questions is None:
+        note(why)
+        return 0
+    qmd, why = find_qmd()
+    if qmd is None:
+        note(why)
+        return 0
+    with tempfile.TemporaryDirectory(prefix="qmd-search-check-") as scratch:
+        report("default", questions, *score(qmd, questions, [], scratch))
+        names = collections(qmd, scratch)
+        if not names:
+            print("arm all: skipped (no collection list)")
+            return 0
+        extra = [x for n in names for x in ("-c", n)]
+        report("all", questions, *score(qmd, questions, extra, scratch))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
