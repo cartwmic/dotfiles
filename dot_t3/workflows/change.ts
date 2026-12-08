@@ -28,6 +28,7 @@
 // agent-ops/change-runs/<run id>.json: `{claim: null}` once the Coordinator thread resolves, the claim once `plane-start` holds it, `claim: null` after `plane-close`, removed by `finish`. `onEnd` (a fresh call with the run id, no run context, no steps) does nothing for a run with no file (a historical run, a repeat call), and otherwise rolls the item back (unless Plane shows the run was reclaimed or already ended), posts `ended` and tells the Coordinator once.
 // CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
 // CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
+// `verifyTimeoutMs` (optional, positive integer ms, default 120000, clamped to 900000, anything else ends the run `bad-payload`) is the timeout of `verifyCommand` in the proof capture and the verify step; the verify row of workflows.jsonl shows it as `timeout_ms`.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -104,6 +105,18 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   }
   if (extra) Object.assign(row, extra);
   appendWorkflowRow(row);
+}
+
+const VERIFY_TIMEOUT_DEFAULT_MS = 120_000;
+const VERIFY_TIMEOUT_MAX_MS = 900_000;
+
+/** The timeout of `verifyCommand`: the default when absent, the value clamped to the maximum when a positive integer, otherwise not ok. */
+function resolveVerifyTimeout(v: unknown): { ok: true; ms: number; clamped: boolean } | { ok: false } {
+  if (v === undefined) return { ok: true, ms: VERIFY_TIMEOUT_DEFAULT_MS, clamped: false };
+  if (typeof v === "number" && Number.isInteger(v) && v > 0) {
+    return v > VERIFY_TIMEOUT_MAX_MS ? { ok: true, ms: VERIFY_TIMEOUT_MAX_MS, clamped: true } : { ok: true, ms: v, clamped: false };
+  }
+  return { ok: false };
 }
 
 /** The Plane client for this run: `plane-item` through the async runner (CHANGE_PLANE_ITEM_BIN overrides the binary). */
@@ -479,6 +492,7 @@ workflow(
       planeReclaim: Schema.optionalKey(Schema.Boolean), // true takes the item from a run that still holds it but is dead (see plane-lifecycle.ts, "Reclaim limits")
       branch: Schema.optionalKey(Schema.String),
       verifyCommand: Schema.optionalKey(Schema.String),
+      verifyTimeoutMs: Schema.optionalKey(Schema.Number), // see resolveVerifyTimeout: default 120000, clamped to 900000, a non-positive or fractional value is `bad-payload`
       notifyThreadId: Schema.optionalKey(Schema.String),
       bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       parallel: Schema.optionalKey(Schema.Boolean),
@@ -511,6 +525,7 @@ workflow(
     planeReclaim?: boolean;
     branch?: string;
     verifyCommand?: string;
+    verifyTimeoutMs?: number;
     notifyThreadId?: string;
     parallel?: boolean;
     slices?: SliceSpec[];
@@ -605,6 +620,28 @@ workflow(
         summary: "commentSync.planePage is retired: Plane Pages are gone and shartifacts is the only artifact surface. Name the artifact in commentSync.shartifact instead.",
       });
     }
+
+    // The verify timeout is checked before any agent starts. An invalid value fails closed: guessing a default would hide the caller's mistake.
+    const verifyTimeout = resolveVerifyTimeout(payload.verifyTimeoutMs);
+    if (!verifyTimeout.ok) {
+      yield* step(
+        "log-bad-verify-timeout",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "bad-payload", undefined, { detail: "verifyTimeoutMs is not a positive integer" });
+          return { ok: true };
+        }),
+      );
+      return yield* finish({
+        name: payload.name,
+        outcome: "bad-payload",
+        worktreePath: "",
+        branch: "",
+        summary: `verifyTimeoutMs must be a positive integer number of milliseconds (values above ${VERIFY_TIMEOUT_MAX_MS} are clamped to ${VERIFY_TIMEOUT_MAX_MS}).`,
+      });
+    }
+    const verifyTimeoutMs = verifyTimeout.ms;
+    const verifyClamped = verifyTimeout.clamped;
 
     // Seat models come from seats/models.json, read once in a journaled step. A missing or invalid file ends the run before any agent starts.
     const cfg = yield* step(
@@ -1559,7 +1596,7 @@ workflow(
             const stat = await runCommand("git", ["-C", workDir, "diff", "--stat", `${baseSha}..HEAD`], { timeout: 30_000 });
             const diffStat = stat.code === 0 && stat.stdout.trim() ? stat.stdout.trim() : "(diff stat unavailable)";
             if (!payload.verifyCommand) return { diffStat, code: -1, tail: "(no verifyCommand was given: nothing ran)" };
-            const out = await runCommand("sh", ["-c", payload.verifyCommand], { timeout: 120_000, cwd: workDir });
+            const out = await runCommand("sh", ["-c", payload.verifyCommand], { timeout: verifyTimeoutMs, cwd: workDir });
             return { diffStat, code: out.code === null ? -1 : out.code, tail: (out.stdout + out.stderr).slice(-4000) };
           });
         }),
@@ -1698,40 +1735,33 @@ workflow(
         },
         Effect.gen(function* () {
           const t0 = Date.now();
-          let diffStat = "";
-          try {
-            diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", `${baseSha}...HEAD`], {
-              encoding: "utf8",
-              timeout: 10_000,
-            }).trim();
-          } catch {
-            diffStat = "";
-          }
-          if (!diffStat) {
-            try {
-              diffStat = execFileSync("git", ["-C", workDir, "diff", "--stat", "HEAD"], {
-                encoding: "utf8",
-                timeout: 10_000,
-              }).trim();
-            } catch {
-              diffStat = "(diff stat unavailable)";
+          // Async, like capture-proof: a verify command can now run for 15 minutes, and a blocking call would freeze T3's one Node event loop for that long.
+          return yield* Effect.promise(async () => {
+            const gitStat = async (...range: string[]): Promise<string> => {
+              const r = await runCommand("git", ["-C", workDir, "diff", "--stat", ...range], { timeout: 10_000 });
+              return r.code === 0 ? r.stdout.trim() : "";
+            };
+            let diffStat = await gitStat(`${baseSha}...HEAD`);
+            if (!diffStat) diffStat = (await gitStat("HEAD")) || "(diff stat unavailable)";
+            const rowExtra: Record<string, unknown> = { timeout_ms: verifyTimeoutMs };
+            if (payload.verifyCommand) rowExtra.command = payload.verifyCommand.slice(0, 200);
+            if (verifyClamped) rowExtra.clamped = true;
+            if (payload.verifyCommand) {
+              const out = await runCommand("sh", ["-c", payload.verifyCommand], { timeout: verifyTimeoutMs, cwd: workDir });
+              if (out.code !== 0) {
+                const detail = out.timedOut
+                  ? `verify command timed out after ${verifyTimeoutMs} ms`
+                  : out.code === null
+                    ? "verify command could not run"
+                    : `verify command exit ${out.code}: ${(out.stderr.trim() || out.stdout.trim()).slice(0, 240)}`;
+                appendStageLog(payload.name, "verify", "failed", Date.now() - t0, { ...rowExtra, detail, ...(out.timedOut ? { timed_out: true } : {}) });
+                appendStageLog(payload.name, "end", "verify-failed", undefined, { detail });
+                return { ok: false, diffStat, detail };
+              }
             }
-          }
-          if (payload.verifyCommand) {
-            try {
-              execFileSync("sh", ["-c", payload.verifyCommand], {
-                cwd: workDir,
-                encoding: "utf8",
-                timeout: 120_000,
-              });
-            } catch (err) {
-              appendStageLog(payload.name, "verify", "failed", Date.now() - t0);
-              appendStageLog(payload.name, "end", "verify-failed");
-              return { ok: false, diffStat, detail: String(err).slice(0, 240) };
-            }
-          }
-          appendStageLog(payload.name, "verify", "passed", Date.now() - t0);
-          return { ok: true, diffStat, detail: "passed" };
+            appendStageLog(payload.name, "verify", "passed", Date.now() - t0, rowExtra);
+            return { ok: true, diffStat, detail: "passed" };
+          });
         }),
       );
 
