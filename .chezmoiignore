@@ -402,24 +402,11 @@ Library/LaunchAgents/local.coordinator-pull-main.plist
 {{- if ne .chezmoi.os "darwin" }}
 # launchd only.
 .local/user_scripts/instances_reconcile.sh
+# The wrapper that runs the reconcile script on apply: macOS only (personal Linux's systemd unit is retired).
+75_instances_reconcile.sh
 # The shared wait-then-bootstrap helper those scripts and the LaunchAgent loaders (71, 72, 73) source.
 .local/share/launchd-reload
 .local/share/launchd-reload/**
-{{- end }}
-
-{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") }}
-# The coordinator's systemd user unit and the script that installs them: personal Linux. Inert copy, like the plists above.
-.local/share/instances/systemd
-.local/share/instances/systemd/**
-.local/user_scripts/instances_reconcile_systemd.sh
-# The unit's PATH drop-in (the gh wrapper's bin directory first): personal Linux, with the unit.
-.config/systemd/user/coordinatord.service.d
-.config/systemd/user/coordinatord.service.d/**
-{{- end }}
-
-{{- if and (ne .chezmoi.os "darwin") (not (and (eq .chezmoi.os "linux") (eq .profile "personal"))) }}
-# The wrapper that runs the reconcile script on apply: macOS (launchd, both profiles) and personal Linux (systemd).
-75_instances_reconcile.sh
 {{- end }}
 
 {{- if ne .chezmoi.os "linux" }}
@@ -704,7 +691,6 @@ Library/Preferences/pnpm/**
 .config/zellij/**
 .local/share/instances
 .local/share/instances/**
-.local/user_scripts/instances_reconcile_systemd.sh
 .local/user_scripts/configure_rustdesk.sh
 .local/user_scripts/ssh_unlock_check_image.sh
 .local/bin/agent-chrome

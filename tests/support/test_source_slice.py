@@ -100,8 +100,6 @@ RENDERED = [
     # tests/instances
     "dot_local/share/instances/launchd/local.coordinatord.plist.tmpl",
     "run_after_75_instances_reconcile.sh.tmpl",
-    "dot_local/share/instances/systemd/coordinatord.service.tmpl",
-    "dot_config/systemd/user/coordinatord.service.d/10-path.conf.tmpl",
     # tests/mistakes-report
     ".chezmoitemplates/mistakes_report_config",
     # tests/agent-desktop

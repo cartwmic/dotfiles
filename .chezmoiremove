@@ -31,6 +31,16 @@
 # personal machine has applied.
 .vibe/hooks.toml
 
+
+# Retired 2026-12-07: the legacy coordinator daemon's systemd unit on personal Linux. The unit copy and its directory, the PATH drop-in and
+# the script that installed the unit are gone from the source; chezmoi does not delete a deployed copy by itself. The installed unit in
+# .config/systemd/user is hand-written, not from this source, so it is left in place (it is the way back: `systemctl --user enable` it).
+# Personal Linux only: the profile gate above and the OS gate here, so a personal Mac is never touched. Prune once the personal machines have applied.
+{{ if eq .chezmoi.os "linux" -}}
+.local/share/instances/systemd
+.config/systemd/user/coordinatord.service.d
+.local/user_scripts/instances_reconcile_systemd.sh
+{{ end -}}
 {{ end -}}
 
 # Retired 2026-11-27: the Pi notify-owner extension (the `notify_owner` tool). It rang the owner only for a Herdr pane, and nothing
