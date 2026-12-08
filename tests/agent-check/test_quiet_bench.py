@@ -279,6 +279,33 @@ class QuietBenchTests(unittest.TestCase):
         self.assertEqual(qb.shift_iso("2026-12-08T03:42:27.6486962Z", d), "2026-12-08T04:42:27.648Z")
         self.assertEqual(qb.shift_iso("a 2026-12-08T03:42:27Z b", d), "a 2026-12-08T04:42:27.000Z b")
 
+    def test_replay_db_overwrites_an_existing_scratch_file(self):
+        out, _ = self.replay()
+        out2, _ = self.replay()
+        self.assertEqual(out, out2)
+        with closing(sqlite3.connect(out)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM orchestration_v2_projection_threads").fetchone()[0], 1)
+
+    def test_small_helpers_reject_what_is_not_theirs(self):
+        self.assertEqual(qb.author("system", None), "unknown")
+        self.assertEqual(qb.author("user", "weird"), "unknown")
+        self.assertIsNone(qb.parse_utc("not a time"))
+        self.assertIsNone(qb.parse_utc(None))
+        self.assertFalse(qb.is_real_message({"streaming": 1, "payload_json": json.dumps({"text": "x"})}))
+        self.assertFalse(qb.is_real_message({"streaming": 0, "payload_json": "not json"}))
+        self.assertFalse(qb.is_real_message({"streaming": 0, "payload_json": json.dumps({"text": ""})}))
+        self.assertTrue(qb.is_real_message({"streaming": 0, "payload_json": json.dumps({"text": "x"})}))
+
+    def test_the_script_runs_as_a_program_and_exits_with_the_code(self):
+        import subprocess
+        import sys
+        env = dict(os.environ, QUIET_BENCH_LOG=self.log, WORKFLOWS_LOG=os.path.join(self.tmp, "none-wf.jsonl"), AGENT_CHECK_LOG=os.path.join(self.tmp, "none-ac.jsonl"))
+        ok = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "quiet-bench.py"), "report"], env=env, capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0)
+        bad = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "quiet-bench.py"), "nonsense"], env=env, capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual([r["outcome"] for r in self.rows()], ["ok", "usage"])
+
     # ---- errors and the log ----
 
     def test_usage_error_and_runtime_error_each_write_a_row(self):

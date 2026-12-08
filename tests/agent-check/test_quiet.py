@@ -97,6 +97,15 @@ class QuietCliTests(unittest.TestCase):
 
     # --- the ladder -------------------------------------------------------------------------------------------------------------------------------
 
+    def test_no_threads_is_no_work_and_never_asks_for_the_classifier(self):
+        from agent_check.usecases.quiet import run_quiet
+
+        def boom():
+            raise AssertionError("the classifier must not be built for an empty batch")
+
+        out = run_quiet(threads=(), model="liquid/d1.3-ultra", session=None, get_classifier=boom, log=mock.Mock(), now_utc=lambda: "t", now_ms=lambda: 0, new_id=lambda: "i")
+        self.assertEqual(out, ([], []))
+
     def test_truth_table_every_row(self):
         table = [
             # done, wait, handoff -> verdict, questions asked
