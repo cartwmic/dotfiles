@@ -505,7 +505,7 @@ class RedControls(Harness):
         self.assertEqual(len((self.stub / "calls").read_text().splitlines()), 2)  # the second clone ran as well
 
     def test_without_the_group_kill_a_background_command_outlives_the_run(self):
-        self.mutant("os.killpg(proc.pid, signal.SIGKILL)", "pass")
+        self.mutant("os.killpg(proc.pid, signal.SIGKILL)", "proc.kill()")
         pidfile = self.stub / "bgpid"
         self.run_to_end(["file:///x/one", "--", "sh", "-c", f"tail -f /dev/null >/dev/null 2>&1 & echo $! > {pidfile}"])
         pid = int(pidfile.read_text())
