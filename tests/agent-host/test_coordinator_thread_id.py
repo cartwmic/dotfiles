@@ -6,7 +6,7 @@ STEWARD_HOSTNAME is `agent-host`. The id is the data key `agentHostCoordinator.t
 also write `coordinator-relay-thread-id` (two lines), which sends a notice through a pod-local relay thread; `relayThreadId = ""` removes that file.
 
 Real chezmoi against this source, a throwaway HOME, config and persistent state; nothing real is read or written. The tests use a dummy id, never the real
-one. Run: python3 -m unittest discover -s tests/agent-host
+one, except one round-trip test that reads the real relay id from the data file at run time. Run: python3 -m unittest discover -s tests/agent-host
 """
 import json
 import os
@@ -296,12 +296,13 @@ class Relay(unittest.TestCase):
         r = box.run("execute-template", stdin=TEMPLATE.read_text(), steward="agent-host")
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_a_config_that_sets_only_the_thread_id_still_renders_with_no_relay(self):   # a config's data replaces the whole map; `dig` keeps it working
+    def test_a_config_that_sets_only_the_thread_id_still_renders_and_the_relay_file_follows_the_repo_data(self):   # a config that leaves keys out still renders; `dig` keeps it working
         box = Box(self)
         box.config.write_text(json.dumps({"data": {"profile": "personal", "container": {"enabled": True}, **PERSONAL, "agentHostCoordinator": {"threadId": DUMMY}}}))
         self.assertEqual(box.apply_script().returncode, 0)
         self.assertEqual(box.file.read_text(), DUMMY + "\n")
-        self.assertFalse(box.relay_file.exists())
+        # The keys the config leaves out come from .chezmoidata.toml (deep merge), so the relay file follows the repo's own relay id.
+        self.assertEqual(box.relay_file.exists(), real_data()["relayThreadId"] != "")
 
     def test_the_empty_relay_path_exits_zero_under_set_u_with_no_leftovers(self):
         box = Box(self)
@@ -353,6 +354,22 @@ class ReaderRoundTrip(unittest.TestCase):
         self.assertEqual(box.apply_script().returncode, 0)
         r = subprocess.run(["node", "-e", script], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(json.loads(r.stdout), None)
+
+
+    def test_the_real_relay_id_in_the_data_file_is_written_and_read_back(self):
+        relay, env_id, coordinator = real_data()["relayThreadId"], real_env(), real_id()
+        if relay == "" or not env_id or not coordinator:
+            self.skipTest("no relay thread id is set in the repo data")
+        box = Box(self)
+        # No agentHostCoordinator key in the config, so chezmoi reads .chezmoidata.toml itself, as on the pod.
+        box.config.write_text(json.dumps({"data": {"profile": "personal", "container": {"enabled": True}, **PERSONAL}}))
+        self.assertEqual(box.apply_script().returncode, 0)
+        self.assertEqual(box.relay_file.read_text(), f"{relay}\n{env_id}\n")
+        script = ("const { loadTs } = require(%s); console.log(JSON.stringify(loadTs(%s).readRelay()));" % (json.dumps(str(TS_LOADER)), json.dumps(str(ASK_OWNER))))
+        env = {"PATH": os.environ["PATH"], "HOME": str(box.home)}
+        r = subprocess.run(["node", "-e", script], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"relayThreadId": relay, "environmentId": env_id, "coordinatorThreadId": coordinator})
 
 
 if __name__ == "__main__":
