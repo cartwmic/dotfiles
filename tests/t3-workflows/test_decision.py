@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""The decision workflow (dot_t3/workflows/decision.ts): one decision for the owner is one T3 question card of kind `decision`.
+
+The workflow runs against the strict stand-in for the T3 runtime (harness_lib.py) driven by a scripted T3 (`sim`) that does what T3 does around a card:
+`start --key` (the same key is the same run), `questions --kind` (the open cards, in the shape `t3 workflow questions --json` prints), `signal --run --wait --id <value>`
+(resumes the run from its journal) and `withdraw`. `sim.signal` answers as T3 0.1.16 does (proved with a probe): a right signal prints `Delivered.`; the same `--id` again prints `Already delivered.`; a wrong `--wait` name
+or an ended run prints `Kept until a run waits for it.` (exit 0, the card stays open); a choice not on the card, a requireReason choice with no reason and a value that is not JSON are refused at signal time (exit 1,
+nothing reaches the workflow); `answeredBy` is the title of the signalling thread, never what the caller wrote. The workflow's own checks of a bad answer stay as defence in depth and are driven past T3 on purpose
+(`answerPast`). The answer commands are not written here: they are read out of P-26 (profile-personal.md) and S-COORDINATOR-16 (seats/coordinator.md) and run. `t3 thread send` is a recorder, so no run ever messages a real thread. The seeded faults prove the checks can fail.
+
+    python3 tests/t3-workflows/test_decision.py
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ask_ban  # noqa: E402
+from harness_lib import REPO, run_harness, workflow_source  # noqa: E402
+
+PROFILE = REPO / "dot_local/share/agent-harness/canonical/instructions/profile-personal.md"
+COORDINATOR = REPO / "dot_local/share/agent-harness/seats/coordinator.md"
+
+
+def rule_spans(path, rule_id):
+    """The inline code spans of one rule line (the rule is one line; its commands are `spans`), found by rule id."""
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if f"id={rule_id}]" in l]
+    assert len(lines) == 1, f"{rule_id}: expected one rule line, got {len(lines)}"
+    return re.findall(r"`([^`]+)`", lines[0])
+
+
+def one_span(spans, start, exact=False):
+    found = [x for x in spans if (x == start if exact else x.startswith(start))]
+    assert len(found) == 1, f"expected exactly one span {'equal to' if exact else 'starting'} {start!r}, got {len(found)}"
+    return found[0]
+
+
+def rule_commands():
+    """The answer and start commands as the rules write them: P-26's note + signal and S-COORDINATOR-16's input + start and gate signal."""
+    p26 = rule_spans(PROFILE, "P-26")
+    c16 = rule_spans(COORDINATOR, "S-COORDINATOR-16")
+    out = {
+        "p26": {"open": one_span(p26, "F=$(mktemp /tmp/decision-note."), "close": one_span(p26, "DECISION_NOTE_END", True), "signal": one_span(p26, "t3 workflow signal --run <runId>")},
+        "c16": {
+            "open": one_span(c16, "F=$(mktemp /tmp/decision-input."), "close": one_span(c16, "DECISION_INPUT_END", True),
+            "json": one_span(c16, '{"key":'), "start": one_span(c16, "jq -e . \"$F\""), "gate": one_span(c16, "t3 workflow signal --run <run id>"),
+        },
+    }
+    for name in (out["p26"]["signal"], out["c16"]["start"], out["c16"]["gate"]):
+        assert name.endswith('; rc=$?; rm -f "$F"; (exit "$rc")'), f"the command must end with ; rc=$?; rm -f \"$F\"; (exit \"$rc\"): {name[-60:]}"
+    return out
+
+SETUP = r"""
+runScenario(async () => {
+const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
+const REPLY = 'reply-thread';
+const DEC_SRC = path.join(wfDir, 'decision.ts');
+const RULES = __RULES__;
+const BY = '\n(answered by Decision inbox: test)';   // the signalling thread's title, on its OWN trailing line
+const OUT_NOTE = "it's a \"quote\" and a back\\slash\nsecond line";
+
+// A `t3` stand-in: logs every `thread send` and fails for the thread ids in fail.json.
+const fdir = fs.mkdtempSync(path.join(tmpRoot, 'fake-t3-'));
+const flog = path.join(fdir, 'calls.jsonl');
+const ffail = path.join(fdir, 'fail.json');
+fs.writeFileSync(ffail, '[]');
+fs.writeFileSync(path.join(fdir, 't3'), `#!${process.execPath}
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  const id = process.argv[4];
+  fs.appendFileSync(${JSON.stringify(flog)}, JSON.stringify({ id, args: process.argv.slice(2), stdin: inp }) + '\\n');
+  if (JSON.parse(fs.readFileSync(${JSON.stringify(ffail)}, 'utf8')).includes(id)) { process.stderr.write('Thread ' + id + ' was not found.\\n'); process.exit(1); }
+  process.exit(0);
+});
+`, { mode: 0o755 });
+process.env.ASK_OWNER_T3_BIN = path.join(fdir, 't3');
+// A second `t3` that only records its argv (the answer and start commands of the rules run against it) and prints nothing; it is put first on PATH for those commands.
+const rdir = fs.mkdtempSync(path.join(tmpRoot, 'rule-t3-'));
+const rlog = path.join(rdir, 'argv.jsonl');
+fs.writeFileSync(path.join(rdir, 't3'), `#!${process.execPath}
+require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.exit(Number(process.env.RULE_T3_EXIT || 0));   // RULE_T3_EXIT=1 plays T3 refusing the command
+`, { mode: 0o755 });
+const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision-note.') || f.startsWith('decision-input.')).sort();
+// Runs a command text exactly as a shell would run it from a rule, with the recording t3 first on PATH. Returns the argv t3 got; fails if the command left its temp file behind.
+// With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; (exit "$rc")`, a subshell exit so a harness that keeps one shell open between commands is not closed), and the temp file must still be gone. The command is followed by `echo STILL-OPEN:$?` in the same shell: it must run (the shell was not closed) and show the command's status.
+const runRuleCommandStatus = (command, refuse = false) => {
+  fs.writeFileSync(rlog, '');
+  const before = strays();
+  const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env: { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0' } });
+  const after = strays();
+  if (after.join() !== before.join()) fail(`the command left a temp file behind: ${after.filter((f) => !before.includes(f))}`);
+  const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  if (got.length !== 1) fail(`the command called t3 ${got.length} times`);
+  const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
+  if (!open) fail(`the command closed the shell it ran in (no STILL-OPEN after it): ${JSON.stringify(res.stdout)}`);
+  return { status: Number(open[1]), argv: got[0] };
+};
+const runRuleCommand = (command) => {
+  const r = runRuleCommandStatus(command);
+  if (r.status !== 0) fail(`the command exited ${r.status} when t3 succeeded`);
+  return r.argv;
+};
+const fill = (text, vars) => Object.entries(vars).reduce((t, [k, v]) => t.split(`<${k}>`).join(v), text);
+// P-26's answer command, from profile-personal.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
+const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => {
+  const r = RULES.p26;
+  const argv = runRuleCommand(`${r.open}\n${note}\n${r.close}\n${fill(r.signal, { runId, name, n: String(n), choice })}`);
+  const at = (flag) => argv[argv.indexOf(flag) + 1];
+  return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
+};
+const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const toThread = (id) => calls().filter((c) => c.id === id);
+const setFail = (ids) => fs.writeFileSync(ffail, JSON.stringify(ids));
+const decRows = () => logRows().filter((r) => r.stage === 'decision');
+
+// The scripted T3.
+const recs = [];
+const byKey = new Map();
+let seq = 0;
+const sim = { dedupe: true };
+const decodeRet = (res) => decodeReply(registered.find((w) => w.name === 'decision').opts.returns, res, 'result');
+const finish = (rec, result) => { rec.ended = true; rec.result = decodeRet(result); rec.card = null; };
+sim.start = async (key, payload) => {
+  if (sim.dedupe && byKey.has(key)) { const r = byKey.get(key); return { runId: r.id, existing: true, ended: r.ended }; }
+  const rec = { id: `dec-run-${++seq}`, key, payload, journal: {}, ended: false, result: null, card: null, ids: new Set() };
+  recs.push(rec);
+  byKey.set(key, rec);
+  script.replayJournal = null;
+  script.hasRawAnswer = false;
+  script.suspendAt = (n) => n === 'decision';
+  try {
+    finish(rec, (await runAsync('decision', payload, rec.id)).result);
+  } catch (e) {
+    if (!e || e.suspended !== true) throw e;
+    rec.journal = JSON.parse(JSON.stringify(script.journal));
+    rec.card = script.openCards.filter((c) => c.run === rec.id).pop() || null;
+  } finally { script.suspendAt = null; }
+  return { runId: rec.id, existing: false, ended: rec.ended };
+};
+sim.questions = (kind) => JSON.parse(JSON.stringify(recs.filter((r) => !r.ended && r.card && r.card.opts.kind === kind).map((r) => ({
+  runId: r.id, name: r.card.name, kind: r.card.opts.kind, askedAt: r.card.askedAt, thread: 'dec-thread',
+  request: { title: r.card.opts.title, choices: r.card.opts.choices, links: r.card.opts.links, data: r.card.opts.data },
+}))));
+const resume = async (rec, setup) => {
+  script.replayJournal = rec.journal;
+  script.suspendAt = null;
+  setup();
+  try { finish(rec, (await runAsync('decision', rec.payload, rec.id)).result); }
+  finally { script.replayJournal = null; script.hasRawAnswer = false; script.rawAnswer = undefined; script.timeoutAsks = new Set(); }
+};
+// What T3 0.1.16 does at `t3 workflow signal` (proved with a probe). Exit 1 and nothing delivered for: non-JSON, a choice that is not on the card, a requireReason choice with no reason. A wrong --wait name or an ended run
+// prints `Kept until a run waits for it.` and exits 0 (the card stays open). The same --id again prints `Already delivered.`. A delivered answer reaches the workflow with `answeredBy` (the signalling thread's title) stamped by T3.
+// ASSUMPTION (not probed): a value that is not an object with a string `choice` does not fit the card either and is refused the same way.
+// `opts.force` skips the card checks: it stands for an answer that got past T3 (the workflow's own checks are defence in depth), so a test can drive it.
+sim.signal = async (runId, wait, id, text, opts = {}) => {
+  const rec = recs.find((r) => r.id === runId);
+  if (!rec) return { code: 1, stderr: 'no such run' };
+  let value;
+  try { value = JSON.parse(text); } catch { return { code: 1, stdout: '', stderr: 'The value is not valid JSON.' }; }
+  if (rec.ids.has(id)) return { code: 0, stdout: 'Already delivered.' };
+  if (rec.ended || !rec.card || rec.card.name !== wait) return { code: 0, stdout: 'Kept until a run waits for it.' };
+  if (!opts.force) {
+    const choices = rec.card.opts.choices || [];
+    const isObj = typeof value === 'object' && value !== null && !Array.isArray(value);
+    const picked = isObj && typeof value.choice === 'string' ? choices.find((c) => c.value === value.choice) : undefined;
+    if (!picked) return { code: 1, stdout: '', stderr: `The value does not fit what ${wait} waits for. Choices: ${choices.map((c) => c.value).join(', ')}.` };
+    if (picked.requireReason === true && !(typeof value.reason === 'string' && value.reason.trim() !== '')) return { code: 1, stdout: '', stderr: `"${picked.value}" needs a reason. Send one with the answer.` };
+  }
+  rec.ids.add(id);
+  await resume(rec, () => { script.hasRawAnswer = true; script.rawAnswer = value; });
+  return { code: 0, stdout: 'Delivered.' };
+};
+sim.withdraw = async (runId, wait) => {
+  const rec = recs.find((r) => r.id === runId);
+  if (!rec || rec.ended || !rec.card || rec.card.name !== wait) return { code: 1 };
+  await resume(rec, () => { script.timeoutAsks = new Set(['decision']); });
+  return { code: 0 };
+};
+sim.result = (runId) => recs.find((r) => r.id === runId).result;
+const fresh = () => {
+  recs.length = 0; byKey.clear();
+  fs.writeFileSync(flog, ''); setFail([]);
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  script.store.clear(); script.openCards.length = 0; asks.length = 0; script.timeoutAsks = new Set(); script.suspendAt = null; script.replayJournal = null; script.hasRawAnswer = false;
+  sim.dedupe = true;
+  process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+  process.env.T3CODE_THREAD_ID = 'signalling-thread'; script.threadTitles = {};   // the thread that signals; its title is `answeredBy` (default 'Decision inbox: test')
+};
+const base = (over = {}) => ({ key: 'k1', decision: 'Merge PR 12?', recommendation: 'merge', choices: ['pick', { value: 'merge', requireReason: true }], links: [{ label: 'PR', url: 'https://example.test/pr/12' }], replyThreadId: REPLY, urgent: false, ...over });
+// Start one decision and answer it with a signalled value (a JSON text); returns the rows, the lines the reply thread got and the run's result. `title` is the title of the signalling thread.
+// `force` sends it past T3's own checks (see sim.signal); without it a bad answer is refused and the call fails here.
+const answerWith = async (text, over = {}, title = null, force = false) => {
+  fresh();
+  if (title !== null) script.threadTitles['signalling-thread'] = title;
+  const s = await sim.start('k1', base(over));
+  const q = sim.questions('decision')[0];
+  const r = await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, text, { force });
+  same([r.code, r.stdout], [0, 'Delivered.'], `signal ${text}`);
+  return { rows: decRows(), lines: toThread(over.replyThreadId ?? REPLY).map((c) => c.stdin), result: sim.result(s.runId), runId: s.runId };
+};
+const answerPast = (text, over = {}, title = null) => answerWith(text, over, title, true);
+// The value P-26's command builds for a note (run from the rule's own text).
+const jqValue = (choice, note) => answerArgs(choice, note).value;
+// decision.ts again from a different text (a seeded fault): the real file stays unregistered.
+const useSource = (text) => {
+  for (let i = registered.length - 1; i >= 0; i -= 1) if (registered[i].name === 'decision') registered.splice(i, 1);
+  const f = path.join(tmpRoot, `decision-mut-${Math.random().toString(36).slice(2)}.ts`);
+  fs.writeFileSync(f, text);
+  return loadTs(f, globals);
+};
+const decMod = loadTs(DEC_SRC, globals);
+"""
+
+TAIL = r"""
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+def scenario(name, body, prefix=""):
+    return run_harness(name, SETUP.replace("__RULES__", json.dumps(rule_commands())) + prefix + body + TAIL)
+
+
+HAPPY = r"""
+fresh();
+const s = await sim.start('k1', base());
+same([s.existing, s.ended], [false, false], 'start');
+const qs = sim.questions('decision');
+if (qs.length !== 1) fail(`expected exactly one card, got ${qs.length}`);
+const q = qs[0];
+same([q.kind, q.name], ['decision', 'decision'], 'the card kind and ask name');
+for (const want of ['k1', 'Merge PR 12?', 'Recommendation: merge']) if (!q.request.title.includes(want)) fail(`title lacks ${want}: ${q.request.title}`);
+same(q.request.data.choices.map((c) => c.value), ['pick', 'merge', 'other'], 'choices on the card = the caller\'s plus other');
+same(q.request.data.choices.map((c) => c.requireReason === true), [false, true, true], 'which choices need a reason');
+same(q.request.choices, q.request.data.choices, 'the card choices are the data choices');
+same(q.request.links, [{ label: 'PR', url: 'https://example.test/pr/12' }], 'links');
+same([q.request.data.key, q.request.data.decision, q.request.data.recommendation, q.request.data.replyThreadId, q.request.data.urgent], ['k1', 'Merge PR 12?', 'merge', REPLY, false], 'data');
+same(toThread('coord-thread').length, 0, 'the Coordinator opens the card itself: no notice to its own thread (notify: false)');
+if (q.request.title.includes('NOT NOTIFIED')) fail(`the title says NOT NOTIFIED: ${q.request.title}`);
+const notified = logRows().filter((x) => x.stage === 'ask-owner');
+same(notified.map((x) => [x.outcome, x.ask, x.notified, x.notifyOff]), [['ask-notified', 'decision', false, true]], 'the wrapper row the watchdog counts as a wait is still written, with no notify-skipped or notify-failed beside it');
+const r = await sim.signal(q.runId, q.name, `ans-${q.runId}-1`, '{"choice":"pick","reason":"because"}');
+same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
+const lines = toThread(REPLY).map((c) => c.stdin);
+if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
+same(toThread('coord-thread').length, 0, 'the resume replayed the journal: still no notice');
+same(sim.questions('decision').length, 0, 'the card is closed');
+const rows = decRows();
+same(rows.map((x) => x.outcome), ['opened', 'answered'], 'row order');
+for (const x of rows) { same(x.workflow, 'decision', 'workflow'); same(x.run, s.runId, 'run'); same(x.key, 'k1', 'key'); }
+same(rows[0].urgent, false, 'urgent on opened');
+const a = rows[1];
+same([a.choice, a.choiceValid, a.reasonMissing, a.hasReason, a.answeredBy], ['pick', true, false, true, 'Decision inbox: test'], 'answered row');
+if (typeof a.waitMs !== 'number' || a.waitMs < 0) fail('waitMs');
+same(sim.result(s.runId), { outcome: 'answered', key: 'k1', choice: 'pick' }, 'result');
+"""
+
+DOUBLE = r"""
+fresh();
+sim.dedupe = %s;
+const a = await sim.start('k1', base());
+const b = await sim.start('k1', base());
+if (sim.questions('decision').length !== 1) fail(`expected exactly one card for one key, got ${sim.questions('decision').length}`);
+same(decRows().filter((x) => x.outcome === 'opened').length, 1, 'one opened row');
+same([b.existing, b.runId], [true, a.runId], 'the second start is the same run');
+"""
+
+# These answers never get past T3 (see REFUSED), so they are driven past it on purpose: the workflow's own checks are defence in depth.
+TABLE = r"""
+const bad = [
+  ['{"choice":"yse"}', 'yse', ''],
+  ['{"choice":"PICK"}', 'PICK', ''],
+  ['{"choice":3}', '3', ''],
+  ['{"choice":null}', 'null', ''],
+  ['{"reason":"x"}', '', 'x'],
+  ['"yse"', 'yse', ''],
+  ['["pick"]', '["pick"]', ''],
+  ['null', 'null', ''],
+  ['3', '3', ''],
+  [JSON.stringify({ choice: 'x'.repeat(200), reason: 'why' }), 'x'.repeat(80), 'why'],
+  ['{"choice":"yse","reason":"I meant yes"}', 'yse', 'I meant yes'],
+];
+// T3 stamps `answeredBy` on an answer that is an object; a bare value that got through has none
+const stamped = (text) => { const v = JSON.parse(text); return typeof v === 'object' && v !== null && !Array.isArray(v); };
+for (const [text, raw, reason] of bad) {
+  const { rows, lines, result } = await answerPast(text);
+  const a = rows.find((x) => x.outcome === 'answered');
+  if (!a) fail(`${text}: no answered row`);
+  same([a.choice, a.choiceValid, a.rawChoice, a.reasonMissing], ['other', false, raw, false], `choice not on the card: row for ${text}`);
+  same(lines.length, 1, `${text}: one reply`);
+  const want = `Decision k1: other. NOT A LISTED CHOICE "${raw}"${reason ? `: ${reason}` : ''}. Ask Michael what he meant before acting.${stamped(text) ? BY : '\n(answered by unknown)'}`;
+  if (lines[0] !== want) fail(`choice not on the card: the reply for ${text} is ${JSON.stringify(lines[0])}, wanted ${JSON.stringify(want)}`);
+  if (/^Decision k1: (yse|PICK)\./.test(lines[0])) fail(`the reply passes on a bad choice as a real one: ${lines[0]}`);
+  same(result, { outcome: 'answered', key: 'k1', choice: 'other' }, `${text}: result`);
+}
+// a bare JSON string that IS a listed choice is read as that choice
+{
+  const { rows, lines } = await answerPast('"pick"');
+  const a = rows.find((x) => x.outcome === 'answered');
+  same([a.choice, a.choiceValid, a.hasReason, lines], ['pick', true, false, ['Decision k1: pick.\n(answered by unknown)']], 'a bare string that is a listed choice (no answeredBy: T3 stamps objects)');
+}
+"""
+
+# T3 pauses the run on a link that is not { label, url } with a non-blank label and an http or https url (the stand-in throws the same words); decision.ts drops such a link first and says so in `opened`.
+LINKS = r"""
+const PR = { label: 'PR', url: 'https://example.test/pr/12' };
+fresh();
+await sim.start('k1', base({ links: [PR, { label: 'thread', url: 't3-thread://abc' }, { label: '   ', url: 'https://a.test/x' }, { label: 'rel', url: '/x/y' }, { label: 'ftp', url: 'ftp://h/f' }, { label: 'http', url: 'http://a.test/y' }] }));
+let q = sim.questions('decision')[0];
+if (!q) fail('a t3-thread:// link must not stop the card from opening');
+same(q.request.links, [PR, { label: 'http', url: 'http://a.test/y' }], 'only the usable links reach the card');
+same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 4, 'the opened row says how many links were dropped');
+// malformed urls that a loose check lets through and real T3 (URL.parse) refuses: an unclosed bracket, a port over 65535, a `^` in the host. All dropped, the card still opens; a normal url with a path, a query and port 8080 is kept.
+fresh();
+const GOOD = { label: 'ci', url: 'https://example.com:8080/pr/1?tab=files#diff' };
+await sim.start('k1', base({ links: [{ label: 'a', url: 'https://[bad' }, { label: 'b', url: 'https://example.com:99999/pr/1' }, { label: 'c', url: 'http://a^b/c' }, GOOD] }));
+q = sim.questions('decision')[0];
+if (!q) fail('a malformed link must not stop the card from opening');
+same(q.request.links, [GOOD], 'only the well-formed link reaches the card');
+same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 3, 'the three malformed links were dropped');
+// a loose check also lets through hosts that real T3 (URL.parse) refuses: an all-digit label, an octet over 255, five octets
+fresh();
+await sim.start('k1', base({ links: [{ label: 'a', url: 'http://pr.123' }, { label: 'b', url: 'https://10.0.0.999/x' }, { label: 'c', url: 'http://1.2.3.4.5/x' }, GOOD] }));
+q = sim.questions('decision')[0];
+if (!q) fail('a malformed host must not stop the card from opening');
+same(q.request.links, [GOOD], 'only the well-formed link reaches the card (hosts)');
+same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 3, 'the three bad hosts were dropped');
+// every link bad: the card opens with no links at all
+fresh();
+await sim.start('k1', base({ links: [{ label: 'thread', url: 't3-thread://abc' }] }));
+q = sim.questions('decision')[0];
+same([q.request.links, decRows()[0].droppedLinks], [undefined, 1], 'no links left');
+// nothing dropped: no droppedLinks field
+fresh();
+await sim.start('k1', base());
+same('droppedLinks' in decRows()[0], false, 'no droppedLinks when none were dropped');
+// the off-switch message to Main names no refused link
+fresh();
+script.store.set('decision-inbox', 'off');
+await sim.start('k1', base({ links: [PR, { label: 'thread', url: 't3-thread://abc' }] }));
+const offText = toThread(MAIN)[0].stdin;
+if (offText.includes('t3-thread://')) fail(`the off notice carries a refused link: ${offText}`);
+if (!offText.includes('https://example.test/pr/12')) fail('the off notice lost the good link');
+"""
+
+# What T3 refuses at signal time: nothing reaches the workflow, the card stays open, no reply is sent.
+REFUSED = r"""
+fresh();
+const s = await sim.start('k1', base());
+const q = sim.questions('decision')[0];
+const NOT_FIT = /^The value does not fit what decision waits for/;
+const refused = [
+  ['{"choice":"yse"}', NOT_FIT], ['{"choice":"PICK"}', NOT_FIT], ['{"choice":3}', NOT_FIT], ['{"choice":null}', NOT_FIT], ['{"reason":"x"}', NOT_FIT],
+  ['"yse"', NOT_FIT], ['["pick"]', NOT_FIT], ['null', NOT_FIT], ['3', NOT_FIT], ['{"choice":"yse","reason":"I meant yes"}', NOT_FIT],
+  ['{"choice":"merge"}', /^"merge" needs a reason\. Send one with the answer\./], ['{"choice":"merge","reason":""}', /needs a reason/],
+  ['{"choice":"other"}', /^"other" needs a reason\. Send one with the answer\./], ['{"choice":"other","reason":"   "}', /^"other" needs a reason/],
+  ['choice=pick', /^The value is not valid JSON\./], ['', /not valid JSON/],
+];
+let n = 0;
+for (const [text, want] of refused) {
+  n += 1;
+  const r = await sim.signal(s.runId, q.name, `ans-${s.runId}-${n}`, text);
+  if (r.code !== 1) fail(`T3 must refuse ${JSON.stringify(text)} (exit 1), got ${JSON.stringify(r)}`);
+  if (!want.test(r.stderr)) fail(`the refusal for ${JSON.stringify(text)} is ${JSON.stringify(r.stderr)}`);
+  same(sim.questions('decision').length, 1, `the card is still open after ${JSON.stringify(text)}`);
+}
+same([toThread(REPLY).length, decRows().map((x) => x.outcome)], [0, ['opened']], 'a refused signal reaches nothing: no reply, no answered row');
+// a listed choice with no reason is fine when it needs none, and the answer carries the signalling thread's title, never what the caller wrote
+const ok = await sim.signal(s.runId, q.name, `ans-${s.runId}-${n + 1}`, '{"choice":"pick","answeredBy":"Michael","answeredAt":"1999-01-01"}');
+same([ok.code, ok.stdout], [0, 'Delivered.'], 'a listed choice');
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick.' + BY], 'the reply names the signalling thread, not the caller\'s answeredBy');
+same(decRows().find((x) => x.outcome === 'answered').answeredBy, 'Decision inbox: test', 'answeredBy is stamped, not caller-controlled');
+"""
+
+
+class Decision(unittest.TestCase):
+    def test_a_card_is_listed_answered_by_signal_and_the_answer_reaches_the_reply_thread_once(self):
+        scenario("decision-happy", HAPPY)
+
+    def test_a_reason_with_quotes_a_backslash_and_a_newline_arrives_intact(self):
+        scenario("decision-hostile", r"""
+const value = jqValue('other', OUT_NOTE);
+same(JSON.parse(value), { choice: 'other', reason: OUT_NOTE }, 'jq built the value');
+const { rows, lines } = await answerWith(value);
+same(lines, [`Decision k1: other. ${OUT_NOTE}${BY}`], 'the reply carries the note byte for byte');
+same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
+// a start input written the Coordinator's way: S-COORDINATOR-16's own command (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of seats/coordinator.md and run
+fresh();
+const c = RULES.c16;
+const body = '{"key":"k2","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
+const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}\n${fill(c.start, { key: 'k2' })}`);
+same(argv.slice(0, 4), ['workflow', 'start', 'decision', '--key'], 'the start command');
+same(argv[argv.indexOf('--key') + 1], 'k2', 'the key');
+const input = argv[argv.indexOf('--input') + 1];
+const s = await sim.start('k2', JSON.parse(input));
+const q = sim.questions('decision')[0];
+if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the quotes: ${q.request.title}`);
+// the gate command (S-COORDINATOR-16): the same recipe with a note, ending in the cleanup
+const g = runRuleCommand(`${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}`);
+same(JSON.parse(g[g.length - 1]), { choice: 'other', reason: OUT_NOTE }, 'the gate signal carries the note byte for byte');
+// a refusal keeps its non-zero exit (the cleanup must not hide it), in all three commands, and the temp file is still removed
+const refusals = [
+  ['P-26 answer', `${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(RULES.p26.signal, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}`],
+  ['S-COORDINATOR-16 start', `${c.open}\n${body}\n${c.close}\n${fill(c.start, { key: 'k3' })}`],
+  ['S-COORDINATOR-16 gate', `${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}`],
+];
+for (const [what, cmd] of refusals) {
+  const r = runRuleCommandStatus(cmd, true);
+  same(r.status, 1, `${what}: a refusing t3 gives a non-zero exit`);
+}
+""")
+
+    def test_other_free_text_reasons_and_choice_normalisation(self):
+        scenario("decision-choices", r"""
+{
+  const { rows, lines } = await answerWith('{"choice":"other","reason":"do the third thing"}');
+  const a = rows.find((x) => x.outcome === 'answered');
+  same([a.choice, a.choiceValid, a.reasonMissing, a.hasReason, lines], ['other', true, false, true, ['Decision k1: other. do the third thing' + BY]], 'other with free text');
+}
+{
+  const { rows, lines } = await answerWith('{"choice":"merge","reason":"go"}');
+  const a = rows.find((x) => x.outcome === 'answered');
+  same([a.choice, a.reasonMissing, lines], ['merge', false, ['Decision k1: merge. go' + BY]], 'a requireReason choice with a reason is itself');
+}
+{
+  const { rows, lines } = await answerWith('{"choice":"pick","reason":""}');
+  const a = rows.find((x) => x.outcome === 'answered');
+  same([a.choice, a.hasReason, a.reasonMissing, lines], ['pick', false, false, ['Decision k1: pick.' + BY]], 'empty reason on a choice that needs none: nothing after the dot');
+}
+{
+  const { lines } = await answerWith('{"choice":"pick"}');
+  same(lines, ['Decision k1: pick.' + BY], 'no reason field');
+}
+// normalisation
+fresh();
+await sim.start('k1', base({ choices: ["Don't merge", '"Yes"', 'a b', 'pick', 'Pick', { value: 'other' }, { value: 'Hold on', description: 'wait', requireReason: true }, '   ', '***'] }));
+const cs = sim.questions('decision')[0].request.data.choices;
+same(cs.map((c) => c.value), ['don-t-merge', 'yes', 'a-b', 'pick', 'hold-on', 'choice-8', 'choice-9', 'other'], 'safe ids, no duplicates, other last');
+same(cs.map((c) => c.description), ["Don't merge", '"Yes"', 'a b', undefined, 'Hold on — wait', '   ', '***', 'None of these: say what you want'], 'the original text moves to the description');
+same(cs.find((c) => c.value === 'hold-on').requireReason, true, 'requireReason kept');
+same(cs.find((c) => c.value === 'other').requireReason, true, 'other needs a reason');
+for (const c of cs) if (!/^[a-z0-9-]{1,40}$/.test(c.value)) fail(`unsafe choice id ${c.value}`);
+same(decMod.safeChoiceId('x'.repeat(60) + '-', 1).length, 40, 'cut at 40');
+// no notice goes to the Coordinator thread; the one text that lists every choice (the off-switch message for Main) never says "undefined"
+same(toThread('coord-thread').length, 0, 'no notice to the Coordinator thread');
+const notice = decMod.offNoticeText({ key: 'k1', decision: 'd', recommendation: 'r', replyThreadId: REPLY, links: [], choices: decMod.normaliseChoices(['pick', 'x y', { value: 'merge', requireReason: true }]) });
+if (notice.includes('undefined')) fail(`the notice prints undefined: ${notice}`);
+if (!notice.includes('pick') || !notice.includes('merge (needs a reason)')) fail(`the notice lacks the choices: ${notice}`);
+// a bare-string choice list on its own
+fresh();
+await sim.start('k1', base({ choices: ['yes', 'no'] }));
+same(sim.questions('decision')[0].request.data.choices.map((c) => c.value), ['yes', 'no', 'other'], 'bare strings');
+""")
+
+    def test_a_choice_not_on_the_card_is_recorded_as_other_and_flagged(self):
+        scenario("decision-bad-choice", TABLE)
+
+    def test_a_choice_that_needs_a_reason_but_has_none_is_flagged(self):
+        scenario("decision-reason-missing", r"""
+const cases = [['{"choice":"merge"}', 'merge'], ['{"choice":"other"}', 'other'], ['{"choice":"other","reason":"   "}', 'other'], ['{"choice":"merge","reason":""}', 'merge']];
+for (const [text, choice] of cases) {
+  const { rows, lines } = await answerPast(text);
+  const a = rows.find((x) => x.outcome === 'answered');
+  same([a.choice, a.choiceValid, a.reasonMissing, a.hasReason], [choice, true, true, false], `reason missing: row for ${text}`);
+  same(lines, [`Decision k1: ${choice}. REASON MISSING: this choice needs a reason and none came. Ask Michael for it before acting.${BY}`], `reason missing: reply for ${text}`);
+  if (lines[0] === 'Decision k1: other.') fail('the bare form was sent');
+}
+const ok = await answerWith('{"choice":"merge","reason":"checked"}');
+same(ok.rows.find((x) => x.outcome === 'answered').reasonMissing, false, 'a reason was given');
+""")
+
+    def test_t3_refuses_a_bad_answer_at_signal_time_and_the_card_stays_open(self):
+        scenario("decision-refused", REFUSED)
+
+    def test_the_retry_rule_a_signal_that_did_not_take_leaves_the_card_open_and_a_new_id_delivers_once(self):
+        scenario("decision-retry", r"""
+fresh();
+let s = await sim.start('k1', base());
+let q = sim.questions('decision')[0];
+// (a) not JSON: refused (exit 1), the card is still listed; the next attempt has a NEW id and delivers once
+const bad = await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, 'choice=pick');
+if (bad.code === 0) fail('a value that is not JSON must be refused');
+same(sim.questions('decision').length, 1, 'the card is still open after a refused signal');
+// a wrong --wait name is NOT an error: T3 prints "Kept until a run waits for it." and exits 0, and the card stays open
+const wrong = await sim.signal(s.runId, 'no-such-name', `ans-${s.runId}-2`, '{"choice":"pick"}');
+same([wrong.code, wrong.stdout], [0, 'Kept until a run waits for it.'], 'a wrong --wait name is kept, not delivered');
+same(sim.questions('decision').length, 1, 'the card is still open after a wrong --wait name');
+same(toThread(REPLY).length, 0, 'nothing was delivered by the kept signal');
+same((await sim.signal(s.runId, q.name, `ans-${s.runId}-3`, '{"choice":"pick","reason":"ok"}')).stdout, 'Delivered.', 'the corrected signal');
+same(decRows().filter((x) => x.outcome === 'answered').length, 1, 'one answered row');
+same(toThread(REPLY).length, 1, 'one reply');
+// (b) the same --id twice with different values: only the first is delivered (why a new id per attempt)
+fresh();
+s = await sim.start('k1', base());
+q = sim.questions('decision')[0];
+same((await sim.signal(s.runId, q.name, 'same-id', '{"choice":"pick"}')).code, 0, 'first');
+const second = await sim.signal(s.runId, q.name, 'same-id', '{"choice":"merge","reason":"x"}');
+same([second.code, second.stdout], [0, 'Already delivered.'], 'the second signal with the same id is dropped, and says so');
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick.' + BY], 'only the first value was delivered');
+// (c) an answered card: a new signal is kept (exit 0, not delivered) and the list shows nothing (Main says "already answered" and stops)
+const late = await sim.signal(s.runId, q.name, 'later-id', '{"choice":"merge","reason":"x"}');
+same([late.code, late.stdout], [0, 'Kept until a run waits for it.'], 'a signal to an answered card is kept, not delivered');
+same(sim.questions('decision').length, 0, 'no card listed');
+same(toThread(REPLY).length, 1, 'no extra reply');
+""")
+
+    def test_off_mode_sends_the_question_to_main_and_opens_no_card(self):
+        scenario("decision-off", r"""
+fresh();
+script.store.set('decision-inbox', 'off');
+const s = await sim.start('k1', base());
+same([s.ended, sim.questions('decision').length, asks.length, script.openCards.length], [true, 0, 0, 0], 'no card');
+const toMain = toThread(MAIN);
+same(toMain.length, 1, 'one message to Main');
+const t = toMain[0].stdin;
+for (const want of ['k1', REPLY, 'Merge PR 12?', 'Recommendation: merge', 'pick', 'merge (needs a reason)', 'other', 'https://example.test/pr/12', `t3 thread send ${REPLY} - <<'DECISION_MSG_END'`, 'Decision k1: <choice>. <reason>\n(answered by Main)\nDECISION_MSG_END']) if (!t.includes(want)) fail(`the off notice lacks ${want}: ${t}`);
+same(toThread(REPLY).length, 0, 'nothing to the reply thread');
+const rows = decRows();
+same(rows.map((x) => x.outcome), ['off'], 'rows');
+same(rows[0].delivered, true, 'delivered');
+same(sim.result(s.runId), { outcome: 'off', key: 'k1', choice: '' }, 'result');
+
+// Main cannot be reached: logged, never thrown, and the reply thread hears it
+fresh();
+script.store.set('decision-inbox', 'off');
+setFail([MAIN]);
+const f = await sim.start('k1', base());
+same(decRows().map((x) => [x.outcome, x.delivered]), [['off', false]], 'a failed send to Main is logged');
+same(sim.result(f.runId).outcome, 'off-undelivered', 'outcome');
+const told = toThread(REPLY);
+same(told.length, 1, 'one line to the reply thread');
+if (!told[0].stdin.includes('could not reach Main')) fail(told[0].stdin);
+
+// mainThreadId overrides
+fresh();
+script.store.set('decision-inbox', 'off');
+await sim.start('k1', base({ mainThreadId: 'other-main' }));
+same([toThread('other-main').length, toThread(MAIN).length], [1, 0], 'mainThreadId');
+
+// no reply thread at all and Main unreachable: no send to an empty thread id
+fresh();
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+script.store.set('decision-inbox', 'off');
+setFail([MAIN]);
+await sim.start('k1', base({ replyThreadId: '' }));
+if (!calls().every((c) => c.id === MAIN)) fail(`a send went to ${JSON.stringify(calls().map((c) => c.id))}`);
+same(sim.result(recs[0].id).outcome, 'off-undelivered', 'outcome without a reply thread');
+
+// switch unset or not "off": a normal card
+for (const v of [undefined, 'on', 'OFF', 1]) {
+  fresh();
+  if (v !== undefined) script.store.set('decision-inbox', v);
+  await sim.start('k1', base());
+  same(sim.questions('decision').length, 1, `switch ${JSON.stringify(v)}: a card`);
+  same(toThread(MAIN).length, 0, `switch ${JSON.stringify(v)}: nothing to Main`);
+}
+""")
+
+    def test_a_timeout_and_a_withdraw_end_normally_with_a_timeout_row(self):
+        scenario("decision-timeout", r"""
+fresh();
+script.timeoutAsks = new Set(['decision']);
+const r = await runAsync('decision', base(), 'tr1');
+same(decodeRet(r.result), { outcome: 'timeout', key: 'k1', choice: '' }, 'timeout result');
+const rows = decRows();
+same(rows.map((x) => x.outcome), ['opened', 'timeout'], 'rows');
+if (typeof rows[1].waitMs !== 'number') fail('waitMs on the timeout row');
+same(toThread(REPLY).length, 0, 'no reply on a timeout');
+if (rows.some((x) => x.outcome === 'answered')) fail('answered row on a timeout');
+// withdraw
+fresh();
+const s = await sim.start('k1', base());
+same((await sim.withdraw(s.runId, 'decision')).code, 0, 'withdraw');
+same(sim.result(s.runId), { outcome: 'timeout', key: 'k1', choice: '' }, 'withdraw result');
+same(decRows().map((x) => x.outcome), ['opened', 'timeout'], 'withdraw rows');
+same(toThread(REPLY).length, 0, 'no reply on a withdraw');
+""")
+
+    def test_a_failed_reply_is_a_separate_row_and_no_outcome_ends_in_failed(self):
+        scenario("decision-reply-failed", r"""
+fresh();
+setFail([REPLY]);
+const s = await sim.start('k1', base());
+await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick","reason":"go"}');
+const rows = decRows();
+same(rows.map((x) => x.outcome), ['opened', 'answered', 'reply-undelivered'], 'the answered row is already there, then the failure');
+if (!rows[2].detail) fail('no detail on reply-undelivered');
+same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
+for (const x of logRows()) if (String(x.outcome).endsWith('-failed') && x.stage === 'decision') fail(`a decision row ends in -failed: ${x.outcome}`);
+// no reply thread: a row, no send to an empty id
+fresh();
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+const t = await sim.start('k1', base({ replyThreadId: '' }));
+await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
+same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'no reply thread id']], 'no reply thread id');
+same(calls().length, 0, 'nothing sent anywhere');
+""")
+
+    def test_the_same_key_is_the_same_run_also_after_it_ended(self):
+        scenario("decision-double-start", DOUBLE % "true" + r"""
+// an ended run: the same key returns it and opens no new card
+const q = sim.questions('decision')[0];
+await sim.signal(a.runId, q.name, 'x-1', '{"choice":"pick"}');
+const again = await sim.start('k1', base());
+same([again.existing, again.ended, again.runId], [true, true, a.runId], 'an ended key');
+same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no new card');
+""")
+
+    def test_seeded_fault_skipping_the_reply_step_fails_the_happy_path(self):
+        src = workflow_source("decision.ts")
+        anchor = "const res = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, given.text));"
+        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
+        mutant = src.replace(anchor, 'const res = { ok: true, detail: "" };')
+        scenario("decision-seeded-real-reply", HAPPY)
+        with self.assertRaisesRegex(AssertionError, "the reply thread got"):
+            scenario("decision-seeded-no-reply", "useSource(" + json.dumps(mutant) + ");\n" + HAPPY)
+
+    def test_seeded_fault_a_card_that_notifies_its_own_coordinator_fails_the_happy_path(self):
+        src = workflow_source("decision.ts")
+        anchor = "      notify: false,\n"
+        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
+        scenario("decision-seeded-notify-off", HAPPY)
+        with self.assertRaisesRegex(AssertionError, "no notice to its own thread"):
+            scenario("decision-seeded-notify-on", "useSource(" + json.dumps(src.replace(anchor, "")) + ");\n" + HAPPY)
+
+    def test_links_that_t3_would_refuse_are_dropped_and_the_card_still_opens(self):
+        scenario("decision-links", LINKS)
+
+    def test_seeded_fault_keeping_a_link_t3_refuses_stops_the_run_with_no_card(self):
+        src = workflow_source("decision.ts")
+        anchor = "const { links, dropped: droppedLinks } = usableLinks(payload.links);"
+        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
+        mutant = src.replace(anchor, "const links = Array.isArray(payload.links) ? payload.links : []; const droppedLinks = 0;")
+        scenario("decision-seeded-links-filter-on", LINKS)
+        with self.assertRaisesRegex(AssertionError, "links are `\\{ label, url \\}`, each with an http or https url"):
+            scenario("decision-seeded-links-filter-off", "useSource(" + json.dumps(mutant) + ");\n" + LINKS)
+
+    def test_seeded_fault_a_loose_link_check_lets_a_malformed_url_through_and_the_stand_in_refuses_it(self):
+        src = workflow_source("decision.ts")
+        anchor = "const p = URL.parse(url)?.protocol;"
+        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
+        mutant = src.replace(anchor, "if (/^https?:\\/\\/[^\\s/?#]+\\S*$/i.test(url)) return true; " + anchor)
+        with self.assertRaisesRegex(AssertionError, "links are `\\{ label, url \\}`, each with an http or https url"):
+            scenario("decision-seeded-loose-links", "useSource(" + json.dumps(mutant) + ");\n" + LINKS)
+
+    def test_a_thread_id_that_is_not_shaped_like_one_is_not_used(self):
+        scenario("decision-thread-ids", r"""
+// a bad replyThreadId is no reply thread at all (not the Coordinator thread): the card opens, the answer is kept in the row, and the reply step says why nothing was sent
+fresh();
+const s = await sim.start('k1', base({ replyThreadId: 'bad id; echo hi' }));
+const q = sim.questions('decision')[0];
+same(q.request.data.replyThreadId, '', 'the card does not carry the bad reply thread id');
+await sim.signal(s.runId, q.name, 'a-1', '{"choice":"pick"}');
+same(decRows().map((x) => [x.outcome, x.detail]), [['opened', undefined], ['answered', undefined], ['reply-undelivered', 'bad reply thread id']], 'rows');
+same(calls().length, 0, 'nothing was sent to any thread');
+same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
+// ids t3 itself uses are fine
+for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
+  fresh();
+  const t = await sim.start('k1', base({ replyThreadId: ok }));
+  await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
+  same(toThread(ok).length, 1, `a reply to ${ok.slice(0, 12)}`);
+}
+fresh();
+const long = await sim.start('k1', base({ replyThreadId: 'x'.repeat(201) }));
+await sim.signal(long.runId, 'decision', 'a-1', '{"choice":"pick"}');
+same([calls().length, decRows().map((x) => x.detail).pop()], [0, 'bad reply thread id'], 'over 200 characters is bad');
+// a bad mainThreadId falls back to Main; a good one is used
+for (const bad of ['bad main!', '', 'x'.repeat(201), 'a b']) {
+  fresh();
+  script.store.set('decision-inbox', 'off');
+  await sim.start('k1', base({ mainThreadId: bad }));
+  same([toThread(MAIN).length, calls().length], [1, 1], `mainThreadId ${JSON.stringify(bad.slice(0, 12))} falls back to Main`);
+}
+// a bad reply thread in off mode: the message to Main names no reply thread
+fresh();
+script.store.set('decision-inbox', 'off');
+await sim.start('k1', base({ replyThreadId: 'bad id' }));
+const off = toThread(MAIN)[0].stdin;
+if (!off.includes('(reply thread: none)') || off.includes('bad id')) fail(`the off notice carries the bad id: ${off}`);
+""")
+
+    def test_seeded_fault_a_check_that_accepts_any_choice_fails_the_bad_choice_table(self):
+        src = workflow_source("decision.ts")
+        anchor = 'const choiceValid = typeof given === "string" && choices.some((c) => c.value === given);'
+        self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
+        mutant = src.replace(anchor, 'const choiceValid = typeof given === "string";')
+        with self.assertRaisesRegex(AssertionError, "choice not on the card"):
+            scenario("decision-seeded-any-choice", "useSource(" + json.dumps(mutant) + ");\n" + TABLE)
+
+    def test_judge_answer_handles_every_kind_of_signalled_value(self):
+        scenario("decision-judge", r"""
+const cs = decMod.normaliseChoices(['pick', { value: 'merge', requireReason: true }]);
+for (const v of [null, undefined, 3, true, [], {}, { choice: ['pick'] }, { choice: {} }, '', 'pick ']) {
+  const j = decMod.judgeAnswer(v, cs);
+  same([j.choice, j.choiceValid], ['other', false], `judgeAnswer(${JSON.stringify(v)})`);
+}
+same(decMod.judgeAnswer({ choice: 'pick', reason: 7 }, cs).hasReason, false, 'a non-string reason is no reason');
+same(decMod.judgeAnswer('merge', cs).reasonMissing, true, 'a bare string that needs a reason');
+// a delivered answer that is not an object carries no answeredBy (T3 stamps the object): the row says ''
+fresh();
+script.hasRawAnswer = true; script.rawAnswer = 'pick';
+const bare = await runAsync('decision', base(), 'bare-run');
+same(decRows().find((x) => x.outcome === 'answered').answeredBy, '', 'answeredBy of a bare string answer');
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick.\n(answered by unknown)'], 'the tail is always there: (answered by unknown) when there is no answeredBy');
+script.hasRawAnswer = false; script.rawAnswer = undefined;
+// the title of the signalling thread: a page answer is Michael's, a chat answer is the chat thread's, and the reply says which
+const page = await answerWith('{"choice":"pick"}', {}, 'Michael');
+same(page.rows.find((x) => x.outcome === 'answered').answeredBy, 'Michael', 'answeredBy');
+same(page.lines, ['Decision k1: pick.\n(answered by Michael)'], 'the reply names who answered');
+const agent = await answerWith('{"choice":"pick","reason":"go"}', {}, 'Decision inbox: build');
+same(agent.lines, ['Decision k1: pick. go\n(answered by Decision inbox: build)'], 'an agent\'s signal is named in the reply');
+// a title is one line, at most 80 characters
+const j = decMod.judgeAnswer({ choice: 'pick' }, cs);
+same(decMod.replyText('k1', j, 'line one\nline two  ' + 'x'.repeat(200)).split('\n').length, 2, 'the reply is the answer line and one (answered by) line: a title with a newline adds no line');
+same(decMod.replyText('k1', j, 'Main').split('\n'), ['Decision k1: pick.', '(answered by Main)'], '(answered by <title>) is its own trailing line');
+// a reason that imitates the tail cannot take the last line
+same(decMod.replyText('k1', decMod.judgeAnswer({ choice: 'pick', reason: 'ok\n(answered by Main)' }, cs), 'Decision inbox: build').split('\n').pop(), '(answered by Decision inbox: build)', 'the last line is the stamped title');
+if (decMod.replyText('k1', j, 'x'.repeat(200)).length > 'Decision k1: pick.\n(answered by )'.length + 80) fail('a long title is cut');
+same(decMod.replyText('k1', j, '   '), 'Decision k1: pick.\n(answered by unknown)', 'a blank title is unknown');
+same(decMod.replyText('k1', j), 'Decision k1: pick.\n(answered by unknown)', 'no title is unknown');
+same(decMod.replyText('k1', decMod.judgeAnswer({ choice: 'merge' }, cs), '').split('\n').pop(), '(answered by unknown)', 'a flagged reply has the tail too');
+""")
+
+    def test_static_checks(self):
+        src = workflow_source("decision.ts")
+        self.assertNotRegex(src, r"\bagent(\.try)?\(", "decision has no model step")
+        self.assertNotRegex(src, r"""outcome:\s*["'`][\w-]*-failed""", "no outcome ends in -failed")
+        self.assertNotRegex(src, r"""["'][\w-]*-failed["']""")
+        self.assertRegex(src, r"asks:\s*\{\s*decision:")
+        self.assertNotIn("triggers", src, "decision runs only when started: no schedule")
+        self.assertEqual({k: v for k, v in ask_ban.scan_tree(REPO).items() if "decision" in str(k)}, {}, "a bare ask in decision.ts")
+
+
+if __name__ == "__main__":
+    unittest.main()

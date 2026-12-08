@@ -114,6 +114,15 @@ same([rows[0].notified, rows[0].threadId, rows[0].threadIdSource, rows[0].ask], 
 same([rows[1].choice, typeof rows[1].waitMs], ['merge', 'number'], 'ask-answered fields');
 """)
 
+    def test_a_bare_string_choice_prints_as_itself_not_undefined(self):
+        scenario("ask-bare-string-choices", r"""
+const text = aoMod.askNoticeText('probe', 'r1', 'x', { title: 'T', choices: ['a', 'b'] });
+if (!text.includes('Choices: a; b')) fail(`bare string choices: ${text}`);
+if (text.includes('undefined')) fail(`the notice prints undefined: ${text}`);
+const mixed = aoMod.askNoticeText('probe', 'r1', 'x', { title: 'T', choices: ['a', { value: 'b', description: 'bee' }] });
+if (!mixed.includes('Choices: a; b — bee')) fail(`mixed choices: ${mixed}`);
+""")
+
     def test_a_failed_notice_still_opens_the_ask_and_says_so(self):
         scenario("ask-notify-failed", r"""
 resetAll();
@@ -135,6 +144,35 @@ await probe(function* () { return yield* ao.askOwner('steward-flag', { title: 'F
 same(sends().length, 0, 'nothing sent without a thread id');
 same(asks[0].opts.title, 'NOT NOTIFIED: no Coordinator thread id\nFlag', 'card');
 same(wrapperRows().map((r) => r.outcome), ['notify-skipped', 'ask-notified', 'ask-answered'], 'rows');
+""")
+
+    def test_notify_false_sends_no_notice_and_leaves_the_title_alone_and_the_default_still_sends(self):
+        scenario("ask-notify-false", r"""
+// notify: false: nothing is sent, the title has no prefix, T3.ask never sees `notify`, and the row the watchdog counts as a wait is still written
+for (const mode of ['ok', 'fail']) {
+  resetAll();
+  setSendMode(mode);
+  await probe(function* () { return yield* ao.askOwner('decision', { title: 'D?', choices: [], notify: false }, ctx); });
+  same(sends().length, 0, `notify:false sends nothing (sends ${mode})`);
+  same(asks.map((a) => a.opts.title), ['D?'], 'the title carries no NOT NOTIFIED prefix');
+  same('notify' in asks[0].opts, false, 'T3.ask is not given the wrapper-only option');
+  const rows = wrapperRows();
+  same(rows.map((r) => r.outcome), ['ask-notified', 'ask-answered'], 'no notify-skipped or notify-failed row');
+  same([rows[0].ask, rows[0].notified, rows[0].notifyOff], ['decision', false, true], 'ask-notified is written for the watchdog');
+}
+// no Coordinator thread id and notify:false: still no skip row and no prefix
+resetAll();
+await probe(function* () { return yield* ao.askOwner('decision', { title: 'D?', choices: [], notify: false }, { run: 'r2', threadId: '', threadSource: 'none' }); });
+same([asks[0].opts.title, wrapperRows().map((r) => r.outcome)], ['D?', ['ask-notified', 'ask-answered']], 'no thread id, notify:false');
+// the default (omitted, or true) still sends one notice
+for (const opts of [{}, { notify: true }]) {
+  resetAll();
+  await probe(function* () { return yield* ao.askOwner('decision', { title: 'D?', choices: [], ...opts }, ctx); });
+  same(sends().length, 1, `a notice is sent by default ${JSON.stringify(opts)}`);
+  same('notify' in asks[0].opts, false, 'T3.ask is not given notify');
+  same(wrapperRows().map((r) => r.outcome), ['ask-notified', 'ask-answered'], 'rows');
+  same(wrapperRows()[0].notified, true, 'notified');
+}
 """)
 
     def test_an_unanswered_ask_logs_a_timeout(self):
