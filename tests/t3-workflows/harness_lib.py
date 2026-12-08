@@ -2864,7 +2864,7 @@ if (process.env.REAL_REPLAY_DB) {
   await runAsync(WD, { proof: { t3Db: rdb, alertedPath: ralerted } });
   const r1 = logRows().filter((r) => r.action === 'watchdog-scan-proof').pop();
   const c1 = qCallList().pop();
-  if (!c1) console.log('REPLAY-PROOF no judge call; scan row ' + JSON.stringify({ quiet: r1.quiet, row: JSON.stringify(r1).slice(0, 700), quietThreads: r1.quietThreads, quietToJudge: r1.quietToJudge }));
+  if (!c1) console.log('REPLAY-PROOF no judge call; scan row ' + JSON.stringify({ quiet: r1.quiet, quietThreads: r1.quietThreads, quietToJudge: r1.quietToJudge }));
   const prsSeen = !c1 ? [] : JSON.parse(c1.blob).threads.map((t) => ({ id: t.threadId, quietMinutes: t.quietMinutes, openPrs: t.openPrs, lastMessageFrom: t.lastMessageFrom, step: t.step }));
   const notice = logRows().filter((r) => r.action === 'watchdog-quiet-proof').pop();
   await runAsync(WD, { proof: { t3Db: rdb, alertedPath: ralerted } });

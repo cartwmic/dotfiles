@@ -123,17 +123,19 @@ class QuietBenchTests(unittest.TestCase):
         ids = [r["thread_id"] for r in rows]
         self.assertEqual(len(ids), len(set(ids)), "a thread appears twice")
         for r in rows:
-            self.assertEqual(set(r) - {"thread_id", "message_id", "title", "verdict", "held_out", "note", "facts"}, set(), "a gold row holds ids, a label and facts, never message text")
+            self.assertEqual(set(r) - {"thread_id", "message_id", "title", "day", "verdict", "held_out", "note", "facts"}, set(), "a gold row holds ids, a label and facts, never message text")
             self.assertIn(r["verdict"], qb.VERDICTS)
             self.assertIsInstance(r["held_out"], bool)
             self.assertLessEqual(len(r.get("note", "")), 200)
             self.assertNotIn(r["title"], TUNING_TITLES)
             self.assertTrue(qb.THREAD_ID_RE.match(r["thread_id"]), r["thread_id"])
         for r in rows:
+            self.assertRegex(r["day"], r"^\d{4}-\d\d-\d\d$")
             if r["thread_id"] != T923:
                 self.assertTrue(r["held_out"], r["title"])
+                self.assertLess(r["day"], "2026-12-07", "a held-out row is from a day before the tuning days")
         row923 = [r for r in rows if r["thread_id"] == T923]
-        self.assertEqual([(r["held_out"], r["verdict"]) for r in row923], [(False, "handoff")])
+        self.assertEqual([(r["held_out"], r["verdict"], r["day"]) for r in row923], [(False, "handoff", "2026-12-08")])
 
     def test_gold_rows_carry_the_wire_facts_and_a_valid_step(self):
         for r in qb.read_jsonl(GOLD):
