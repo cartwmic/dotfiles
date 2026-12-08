@@ -4,11 +4,11 @@
     python3 scripts/decision-measures.py [--log workflows.jsonl] [--db statev2.sqlite] [--main-thread ID] [--first 20]
 
 M1  wait per decision: stage `decision` rows `answered` (waitMs, per key).
-M2  share of answers that are `other` (a listed `other`, not a bad choice). Above 8 of any 20: the cards are the wrong shape.
+M2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.
 M3  answers by `answeredBy` (the page user's name versus the signalling chat thread's title). 0 page answers of the first 20: drop the page from the instructions.
 M6  bad chat signals: `answered` rows with choiceValid:false or reasonMissing:true. Above 2 of the first 20: P-26 is not being followed; tighten it first.
-M4  Coordinator messages in Main per day: text starts `Coordinator:` and not `Coordinator: URGENT:`.
-M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:`. Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
+M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
+M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
 """
 from __future__ import annotations
@@ -54,7 +54,9 @@ def answer_measures(rows: list[dict], first: int) -> dict:
     by: dict[str, int] = {}
     for r in window:
         by[str(r.get("answeredBy") or "(none)")] = by.get(str(r.get("answeredBy") or "(none)"), 0) + 1
-    other = sum(1 for r in window if r.get("choice") == "other" and r.get("choiceValid") is not False)
+    is_other = [1 if (r.get("choice") == "other" and r.get("choiceValid") is not False) else 0 for r in answered]
+    size = max(1, first)
+    other = max((sum(is_other[i : i + size]) for i in range(max(1, len(is_other) - size + 1))), default=0)
     bad = sum(1 for r in window if r.get("choiceValid") is False or r.get("reasonMissing") is True)
     return {
         "opened": sum(1 for r in rows if r.get("outcome") == "opened"),
@@ -80,8 +82,8 @@ def day_counts(db: Path, thread: str) -> list[dict]:
             cur = con.execute(
                 "with t as (select substr(created_at,1,10) d, coalesce(json_extract(payload_json,'$.text'),'') x "
                 "from orchestration_v2_projection_messages where thread_id=? and role='user') "
-                "select d, sum(x like 'Coordinator:%' and x not like 'Coordinator: URGENT:%') m4, "
-                "sum(x like 'URGENT:%' or x like 'Coordinator: URGENT:%') m5 from t group by d order by d desc limit 14",
+                "select d, sum((x glob 'Coordinator:*' or x glob 'Coordinator,*') and not (x glob 'Coordinator: URGENT:*')) m4, "
+                "sum(x glob 'URGENT:*' or x glob 'Coordinator: URGENT:*') m5 from t group by d order by d desc limit 14",
                 (thread,),
             )
             return [{"day": d, "m4": int(a or 0), "m5": int(b or 0)} for d, a, b in cur.fetchall()]

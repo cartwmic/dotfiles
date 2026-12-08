@@ -67,6 +67,15 @@ class Measures(unittest.TestCase):
         first2 = json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"), "--first", "2").stdout)
         self.assertEqual((first2["window"], first2["m3_answered_by"]), (2, {"Main": 1, "Michael": 1}))
 
+    def test_m2_checks_any_20_answers_not_just_the_first_20(self):
+        rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered", choice="pick", choiceValid=True, answeredBy="Main") for i in range(20)]
+        rows += [d(run=f"o{i}", key=f"o{i}", outcome="answered", choice="other", choiceValid=True, answeredBy="Main") for i in range(15)]
+        self.write_log(rows)
+        out = json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite")).stdout)
+        self.assertEqual(out["answered"], 35)
+        self.assertEqual(out["m2_other_of_window"], 15)
+        self.assertEqual(out["window"], 20)
+
     def test_per_day_counts_count_each_message_once(self):
         self.write_db([
             (MAIN, "user", "2026-12-07T10:00:00Z", "Coordinator: fyi one"),
@@ -74,13 +83,16 @@ class Measures(unittest.TestCase):
             (MAIN, "user", "2026-12-07T12:00:00Z", "Coordinator: URGENT: the thing"),
             (MAIN, "user", "2026-12-07T13:00:00Z", "URGENT: plain"),
             (MAIN, "user", "2026-12-08T09:00:00Z", "Coordinator: today"),
+            (MAIN, "user", "2026-12-08T09:05:00Z", "Coordinator, on #1456 the thing"),
+            (MAIN, "user", "2026-12-08T09:06:00Z", "urgent: Michael's own lowercase chat"),
+            (MAIN, "user", "2026-12-08T09:07:00Z", "coordinator: Michael's own lowercase chat"),
             (MAIN, "assistant", "2026-12-08T09:01:00Z", "Coordinator: not a user message"),
             ("other-thread", "user", "2026-12-08T09:02:00Z", "Coordinator: another thread"),
         ])
         r = run("--log", str(self.log), "--db", str(self.db))
         self.assertEqual(r.returncode, 0, r.stderr)
         days = {x["day"]: (x["m4"], x["m5"]) for x in json.loads(r.stdout)["m4_m5_per_day"]}
-        self.assertEqual(days, {"2026-12-07": (2, 2), "2026-12-08": (1, 0)})
+        self.assertEqual(days, {"2026-12-07": (2, 2), "2026-12-08": (2, 0)})
 
     def test_a_changed_schema_says_so_and_exits_non_zero(self):
         self.write_db([(MAIN, "user", "2026-12-08T09:00:00Z", "x")], table="some_other_table")
