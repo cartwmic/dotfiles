@@ -7,7 +7,7 @@ re-granted by the existing step and no second trust entry is needed. When the co
 .chezmoitemplates/codex_guard_command_previous and the installer replaces a group holding one of them in place with the new one (same
 position, owner groups untouched, never a second group); CodexAdapterUpgrade proves that upgrade. The rendered command is run against the shared cases file
 with a scratch HOME and XDG_STATE_HOME: refuse exits 2 with the reason on stderr, allow exits 0. Real chezmoi and jq, no real
-HOME, no browser, and no real Codex session: Codex has no usable session here (no OpenAI models for now), so the hook is proven
+HOME, no browser, and no live Codex session: the hook is proven
 with the rendered command and real Codex-shaped payloads only, the same way tests/agent-kill-guard/test_codex_hook.py does it.
 
 tests/browse-only/cases.json (owned by the core step) is a JSON list of cases
