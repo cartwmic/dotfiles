@@ -137,6 +137,37 @@ class Harness(unittest.TestCase):
         return folder, int(proc.stdout.readline())
 
 
+    def signal_inside_the_wait(self):
+        """Popen.wait(timeout) takes an internal lock, and a stop signal that raises inside it leaves the lock held, so the later wait for the group hung for
+        good (about 1 run in 100 under load). The patch makes that certain: the lock sleeps while held, and a timer sends SIGTERM into the sleep. Returns the
+        finished process (the run is cut off after 20 seconds if it hangs)."""
+        patch = ("import subprocess, threading, time\n"
+                 "class Lock:\n"
+                 "    def __init__(self): self.inner = threading.Lock()\n"
+                 "    def acquire(self, *a, **k):\n"
+                 "        got = self.inner.acquire(*a, **k)\n"
+                 "        if got: time.sleep(5)  # held; the signal lands here and raises out of acquire, as it can in Popen._wait\n"
+                 "        return got\n"
+                 "    def release(self): self.inner.release()\n"
+                 "    def __enter__(self): self.acquire(); return self\n"
+                 "    def __exit__(self, *exc): self.release()\n"
+                 "real = subprocess.Popen._execute_child\n"
+                 "def start(self, args, *a, **k):\n"
+                 "    real(self, args, *a, **k)\n"
+                 "    if args[0] == 'sh':\n"
+                 "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
+                 "        self._waitpid_lock = Lock()\n"
+                 "        threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()\n"
+                 "subprocess.Popen._execute_child = start\n")
+        try:
+            return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
+        finally:
+            cmdpid = self.stub / "cmdpid"
+            if cmdpid.exists():
+                pid = int(cmdpid.read_text())
+                if alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+
     def signal_during_kill_group(self):
         """Runs the real main() on a CMD that stays running while the size read fails in a way nobody planned for (so no signal has set the closing flag), with
         os.killpg wrapped to send SIGTERM to itself right after it has stopped CMD's group, and lists the steps taken ('wait:NAME' is a finished wait for
@@ -255,7 +286,7 @@ class Harness(unittest.TestCase):
         self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "mkdir -p zz/inner; touch zz/inner/f; chmod 000 zz/inner"], STUB_MIB="0")
         return len(self.folders())
 
-    def run_patched(self, patch, args, **env):
+    def run_patched(self, patch, args, timeout=60, **env):
         """Runs the real main() after `patch` (Python source; `mod` is the loaded command, `os`, `signal` and `sys` are imported) has changed something it uses.
         Returns the finished process, with its output as bytes."""
         driver = (
@@ -264,7 +295,7 @@ class Harness(unittest.TestCase):
             "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('pac', loader))\n"
             "loader.exec_module(mod)\n" + patch + "\nsys.exit(mod.main(sys.argv[2:]))\n"
         )
-        return subprocess.run([sys.executable, "-c", driver, str(self.script), *args], env=dict(self.env, **env), capture_output=True, timeout=60)
+        return subprocess.run([sys.executable, "-c", driver, str(self.script), *args], env=dict(self.env, **env), capture_output=True, timeout=timeout)
 
     def signal_during_mkdtemp(self):
         """Runs the real main() with tempfile.mkdtemp wrapped to send SIGTERM to itself right after it has made the folder, the gap the handlers must cover."""
@@ -371,6 +402,12 @@ class PriorArtClone(Harness):
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
         self.assertEqual(done.returncode, 143)
         self.assertFalse(alive(pid))
+        self.assertEqual(self.folders(), [])
+
+    def test_a_signal_that_raises_inside_the_wait_for_the_command_cannot_hang_the_run(self):
+        """The run must still stop the command, delete the folder and exit 143."""
+        done = self.signal_inside_the_wait()
+        self.assertEqual(done.returncode, 143)
         self.assertEqual(self.folders(), [])
 
     def test_sighup_deletes_the_folder(self):
@@ -790,10 +827,16 @@ class RedControls(Harness):
         self.assertTrue(alive(pid))
 
     def test_without_the_stop_on_the_capped_path_a_signal_as_it_begins_leaves_the_command_running(self):
-        self.mutant("                    kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group\n                    proc = None\n                    return None, True\n",
-                    "                    return None, True\n")
+        self.mutant("                kill_group(proc)  # stopped here, not in the finally: a signal landing as the stop begins then raises inside the try, and the finally still stops the group\n                proc = None\n                return None, True\n",
+                    "                return None, True\n")
         pid = self.run_with_a_signal_as_a_capped_run_is_stopped()
         self.assertTrue(alive(pid))
+
+    def test_with_the_wait_that_holds_a_lock_a_signal_inside_it_hangs_the_run(self):
+        self.mutant("        done, status = os.waitpid(proc.pid, os.WNOHANG)\n        if done:\n            proc.returncode = os.waitstatus_to_exitcode(status)\n            return proc.returncode\n",
+                    "        try:\n            return proc.wait(timeout=seconds)\n        except subprocess.TimeoutExpired:\n            return None\n")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.signal_inside_the_wait()
 
     def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):
         self.mutant("        if not closing:\n            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n            raise Interrupted(128 + signum)",
