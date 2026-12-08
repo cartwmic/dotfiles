@@ -24,6 +24,15 @@
 //  - scoped repair (payload `repair`, default scoped with the severity gate; `repair: "agent"` or `gate: "all"` is the per-run way back to the repairer applying every item): repair_scope.py `plan` applies each clean
 //    `Change "old" to "new"` of a precision or facts item itself, on its cited line, before any agent runs; the repairer gets only a recall item and what code cannot apply, and no agent starts when there is none.
 //    After it, `scope` puts back every change on a line no repairer item cites. The `repair` row counts mechanical_applied, agent_items, unapplied and out_of_scope_reverted.
+//  - second read (payload `secondRead`, default true with the scoped repair and fast; `secondRead: false` is the per-run way back to the loop above, byte for byte): after `scope` and before the repaired bytes are recorded, ONE fresh
+//    reader-seat agent (neither the writer, the repairer nor a round-1 reader) is handed the diff from the as-read copy to the repaired file and the keys of the changed lines (`repair_scope.py confirm --list`: `Line N` by as-read number,
+//    `After line N` for an inserted block). It checks each against its evidence with the diff-round wording and writes SECOND-READ.md, one row per key: `Line N: CONFIRMED` or `Line N: WITHDRAW <reason>`. It writes no repair list and no
+//    replacement text, and records nothing in vouch, so it is not a round. `repair_scope.py confirm` reads that one word per key (fail closed: no row, or any word but CONFIRMED, withdraws the change; no verdict file ends the run
+//    not passed with the file back at the as-read bytes), keeps only the confirmed changes through `rebuild(adjacent=False)`, and appends a "Not checked" list (one fixed sentence per withdrawn line, by the check that raised it) at the end of the file.
+//    It also rebuilds REPAIR-BRIEF.md: every item that cites a withdrawn line moves to "Withdrawn at the second read: not to be applied" (item and final-file line numbers only), so round 2 never reads it as unapplied; round 2 is unchanged.
+//    Every file `confirm` reads is a private copy taken in `scope-rN` (`second-read-snap/`), its sha checked after the reader finished; a reader's edit to the owner's file, the as-read copy, the plan or the brief never reaches the record
+//    (a changed snapshot ends the run `repair-failed`, reason `tampered`). Rows: the `reader` row of the second reader (`path: "second-read"`); on `repair` rows `second_read`, and when a read happened `changed_lines_judged`, `confirmed`, `withdrawn`
+//    (keys), `withdrawn_lines` (final-file numbers), `second_read_no_verdict`, `second_read_ms`; `start` rows carry `second_read`; the `end` row `withdrawn` (lines listed in the passed file). The end notice says "N lines not checked".
 //  - lineage (workflow_clients/vouch-lineage.ts): rounds are counted per real file path across launches, in agent-ops/vouch-lineage.jsonl. At 2 x maxRounds with MATERIAL items still open the run ends `non-converging`
 //    and tells the Coordinator; the next launch on that file is refused until the payload's `resetLineage` gives a reason. Every launch takes a lock on the file (and a default folder `vouch-out-<run name>-<UTC stamp>`), so two
 //    launches on one file are refused while the first is live (heartbeat, no pid).
@@ -60,19 +69,27 @@ const CHECK_MEANING: Record<string, string> = {
 };
 
 // Used instead of CHECK_MEANING in a diff round (fast only). Keeps the same fail rules, scoped to what changed.
-const DIFF_CHECK_MEANING: Record<string, string> = {
-  recall:
-    "does the change drop, add or move something the owner acts on? Was every item of the previous round's repair list for this check applied? An item left unapplied is a FAIL. Do not re-sample the rest of the file: it was read whole.",
+// Three parts per check, so the second reader (below) takes the evidence part and not the repair-list part; DIFF_CHECK_MEANING is their concatenation, byte for byte what round 2 always got.
+const DIFF_EVIDENCE: Record<string, string> = {
+  recall: "does the change drop, add or move something the owner acts on? ",
   precision:
-    "open the evidence for every statement the diff adds or changes, and for every statement that rests on a number the diff changed. A claim fails if it was done, tracked, decided, not yet due, a description and not a promise, or overstated. FAIL if one does not stand. Confirm each item of the previous round's repair list for this check was applied; an item left unapplied is a FAIL.",
+    "open the evidence for every statement the diff adds or changes, and for every statement that rests on a number the diff changed. A claim fails if it was done, tracked, decided, not yet due, a description and not a promise, or overstated. FAIL if one does not stand.",
   facts:
-    "check every particular in the changed lines against its source (number, name, time, line citation, count, quoted word). Recount over the whole file any total, count or numbered list the change touches. Recheck line citations into this same file below a changed line: an insert or a delete shifts them. FAIL if any particular is wrong. Confirm each item of the previous round's repair list for this check was applied; an item left unapplied is a FAIL.",
+    "check every particular in the changed lines against its source (number, name, time, line citation, count, quoted word). Recount over the whole file any total, count or numbered list the change touches. Recheck line citations into this same file below a changed line: an insert or a delete shifts them. FAIL if any particular is wrong.",
 };
+const DIFF_REPAIR_LIST: Record<string, string> = {
+  recall: "Was every item of the previous round's repair list for this check applied? An item left unapplied is a FAIL. ",
+  precision: " Confirm each item of the previous round's repair list for this check was applied; an item left unapplied is a FAIL.",
+  facts: " Confirm each item of the previous round's repair list for this check was applied; an item left unapplied is a FAIL.",
+};
+const DIFF_TAIL: Record<string, string> = { recall: "Do not re-sample the rest of the file: it was read whole.", precision: "", facts: "" };
+const DIFF_CHECK_MEANING: Record<string, string> = Object.fromEntries(Object.keys(DIFF_EVIDENCE).map((c) => [c, DIFF_EVIDENCE[c] + DIFF_REPAIR_LIST[c] + DIFF_TAIL[c]]));
 
 // Added to every reader brief when fast is on.
+const BATCH_RULE = "Batch your commands (several greps or `gh` calls in one shell call)";
 const EXHAUSTIVE_RULES =
   "List every repair in one pass, most serious first. Do not stop at the first few: a finding you leave out here is not looked for again. " +
-  "Batch your commands (several greps or `gh` calls in one shell call) and write the report tersely.";
+  `${BATCH_RULE} and write the report tersely.`;
 const FULL_READ_RULE = "This is the only full read of this file. ";
 const SNAPSHOT_POLICY =
   "Snapshot rule. If the file has a `Live state read at:` line, judge every live-state claim (branches, PRs, heads, counts of open things) as of that time. " +
@@ -401,6 +418,7 @@ workflow(
       verdictScript: Schema.optionalKey(Schema.String),
       gate: Schema.optionalKey(Schema.Literals(["severity", "all"])),
       repair: Schema.optionalKey(Schema.Literals(["scoped", "agent"])),
+      secondRead: Schema.optionalKey(Schema.Boolean),
       resetLineage: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({
@@ -448,6 +466,7 @@ workflow(
     verdictScript?: string;
     gate?: "severity" | "all";
     repair?: "scoped" | "agent";
+    secondRead?: boolean;
     resetLineage?: string;
   }, run?: { id: string }) {
     const level = payload.level || "sign-off";
@@ -462,6 +481,7 @@ workflow(
     const gate = payload.gate ?? "severity"; // `gate: "all"` is the per-run way back to the old rule
     const severityOn = gate !== "all";
     const scoped = severityOn && payload.repair !== "agent"; // `repair: "agent"` and `gate: "all"` are the way back: every item goes to the repairer, nothing is applied or put back by code
+    const secondOn = scoped && fast && payload.secondRead !== false; // `secondRead: false` is the per-run way back to recording the repaired bytes with no second read
     const bench = payload.writer.trim().toLowerCase().startsWith("bench-"); // rows of the bench's runs carry bench: true, and the measures leave them out
     const appendLog = (runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>) => writeLog(bench, runName, stage, outcome, durationMs, extra);
     const stateDir = path.dirname(workflowLogPath());
@@ -502,7 +522,7 @@ workflow(
         let startHolder = "";
         const fail = (outcome: string, detail: string) => {
           releaseLocks(claimed, startHolder);
-          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped" } : {}) });
+          appendLog(payload.name, "start", outcome, Date.now() - t0, { level, file: base, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", second_read: secondOn } : {}) });
           appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, { rounds: 0, verify_exit: -1, passed: false, level, file: base, fast, reader_effort: loggedEffort, gate, residuals: [], lineage_rounds: lineageSeen });
           return { ok: false, outcome, detail, seatsJson: "", outDir: "", realFile: file, holder: "", lockPathsJson: "[]", lineageBase: 0, lineageLimit: 0 };
         };
@@ -570,7 +590,7 @@ workflow(
           base0 = 0;
           limit = 2 * maxRounds;
         }
-        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped" } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
+        appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", second_read: secondOn } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
         return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
       }),
     );
@@ -653,6 +673,7 @@ workflow(
     let finalVerify = -1;
     let outcome = "max-rounds";
     let lastNote = "";
+    let withdrawnTotal = 0; // lines left "not checked" in the file, summed over the repairs; set from step returns, so a replay keeps it
     let carried: { check: string; round: number; lines: string; text: string }[] = []; // TRIVIAL items no repair applied, as last reported, per check; rebuilt from step returns only
     let lineageRounds = lineageBase;
     let roundNotRun = false;
@@ -996,7 +1017,7 @@ workflow(
       const repairCounts = (plan: RepairPlan | null, res: ScopeOut | null) => ({
         mechanical_applied: plan?.mechanical_applied.length ?? 0, agent_items: plan?.agent_items.length ?? 0, unapplied: res?.unapplied.length ?? 0, out_of_scope_reverted: res?.out_of_scope_reverted ?? 0,
         uncited: plan?.uncited.length ?? 0, conflict_skipped: plan?.conflict_skipped.length ?? 0, not_applied_no_anchor: plan?.not_applied_no_anchor.length ?? 0, already_applied: plan?.already_applied.length ?? 0,
-        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped",
+        unscoped_checks: plan?.unscoped_checks.length ?? 0, repair_mode: "scoped", second_read: secondOn,
       });
       const built = yield* step(
         `prepare-repair-r${rd}`,
@@ -1079,7 +1100,15 @@ workflow(
           contextBlock,
         timeout: "20 minutes",
       });
-      const repaired = yield* step(
+      type Repaired = { changed: boolean; detail: string; held: boolean; unappliedJson: string; resultPath: string };
+      const scopeCall = (): { res: ScopeOut | null; err: string } => {
+        const scopedRun = sh("python3", ["-I", scopeScript, "scope", "--file", file, "--pre", preCopy, "--plan", planPath, "--result", resultPath]);
+        if (scopedRun.code !== 0) return { res: null, err: `repair_scope.py scope exited ${scopedRun.code}: ${scopedRun.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}` };
+        try { return { res: JSON.parse(scopedRun.out.trim().split("\n").pop() || "") as ScopeOut, err: "" }; } catch { return { res: null, err: "repair_scope.py scope printed no readable result" }; }
+      };
+      let repaired: Repaired;
+      if (!secondOn) {
+      repaired = yield* step(
         `after-repair-r${rd}`,
         { returns: Schema.Struct({ changed: Schema.Boolean, detail: Schema.String, held: Schema.Boolean, unappliedJson: Schema.String, resultPath: Schema.String }) },
         Effect.gen(function* () {
@@ -1095,9 +1124,9 @@ workflow(
               appendLog(payload.name, "repair", "lock-lost", Date.now() - repairMark.startedAtMs, { round: rd, ...repairCounts(plan, null) });
               return { changed: false, detail: "", held: false, unappliedJson: "[]", resultPath: "" };
             }
-            const scopedRun = sh("python3", ["-I", scopeScript, "scope", "--file", file, "--pre", preCopy, "--plan", planPath, "--result", resultPath]);
-            if (scopedRun.code !== 0) return scopeFailed(`repair_scope.py scope exited ${scopedRun.code}: ${scopedRun.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}`);
-            try { res = JSON.parse(scopedRun.out.trim().split("\n").pop() || "") as ScopeOut; } catch { return scopeFailed("repair_scope.py scope printed no readable result"); }
+            const called = scopeCall();
+            if (!called.res) return scopeFailed(called.err);
+            res = called.res;
           }
           const extra = scoped && plan ? repairCounts(plan, res) : {};
           if (sha256(file) === lastSha) {
@@ -1116,6 +1145,165 @@ workflow(
           return { changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(res?.unapplied ?? []), resultPath: scoped && plan ? resultPath : "" };
         }),
       );
+      } else if (plan) {
+        // The second read (scoped, fast): the repaired bytes are recorded only after a fresh reader has confirmed each changed line, and only the confirmed lines are recorded.
+        const snapDir = path.join(prep.roundDir, "second-read-snap");
+        const snapOf = (n: string) => path.join(snapDir, n);
+        const snapNames = [`asread-${base}`, `candidate-${base}`, "REPAIR-PLAN.json", "REPAIR-BRIEF.md", "REPAIR-RESULT.md"];
+        const verdictPath = path.join(prep.roundDir, "SECOND-READ.md");
+        const diffFile = path.join(prep.roundDir, "SECOND-READ.diff");
+        const linesFile = path.join(prep.roundDir, "SECOND-READ-LINES.md");
+        const secondName = readerName(slug, rd, "second");
+        const scopedStep = yield* step(
+          `scope-r${rd}`,
+          {
+            returns: Schema.Struct({
+              stop: Schema.String, detail: Schema.String, resJson: Schema.String, needsRead: Schema.Boolean, by: Schema.String, judged: Schema.Number, shasJson: Schema.String, asReadB64: Schema.String,
+            }),
+          },
+          Effect.gen(function* () {
+            const blank = { stop: "", detail: "", resJson: "null", needsRead: false, by: repairName, judged: 0, shasJson: "{}", asReadB64: "" };
+            if (!touch()) { // the lock is checked before `scope` can rewrite the file
+              appendLog(payload.name, "repair", "lock-lost", Date.now() - repairMark.startedAtMs, { round: rd, ...repairCounts(plan, null) });
+              return { ...blank, stop: "lock-lost" };
+            }
+            const called = scopeCall();
+            if (!called.res) {
+              if (fs.existsSync(readCopy)) fs.copyFileSync(readCopy, file); // the code's own edits are not recorded either, so the file goes back to what the readers read
+              appendLog(payload.name, "repair", "scope-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason: called.err, ...repairCounts(plan, null) });
+              return { ...blank, stop: "failed", detail: `not recorded: ${called.err}; the file is as the readers read it (${planNames})` };
+            }
+            const res = called.res;
+            const resJson = JSON.stringify(res);
+            if (sha256(file) === lastSha) return { ...blank, resJson }; // nothing changed: nothing to read
+            const by = plan.agent_items.length === 0 || sha256(file) === sha256(preCopy) ? `vouch-apply-${slug}-r${rd}` : repairName;
+            const failClosed = (reason: string, restore: boolean) => {
+              if (restore && fs.existsSync(readCopy) && sha256(readCopy) === lastSha) fs.copyFileSync(readCopy, file);
+              appendLog(payload.name, "repair", "second-read-failed", Date.now() - repairMark.startedAtMs, { round: rd, reason, ...repairCounts(plan, res) });
+              return { ...blank, stop: "failed", resJson, detail: `not recorded: ${reason}; the file is as the readers read it (${planNames})` };
+            };
+            if (!fs.existsSync(readCopy) || sha256(readCopy) !== lastSha) return failClosed("as-read copy changed", false);
+            fs.rmSync(snapDir, { recursive: true, force: true });
+            fs.rmSync(verdictPath, { force: true }); // a stale verdict file is never read
+            fs.mkdirSync(snapDir, { recursive: true });
+            fs.copyFileSync(readCopy, snapOf(snapNames[0]));
+            fs.copyFileSync(file, snapOf(snapNames[1]));
+            for (const [n, src] of [[snapNames[2], planPath], [snapNames[3], built.path], [snapNames[4], resultPath]] as const) if (fs.existsSync(src)) fs.copyFileSync(src, snapOf(n));
+            const d = sh("diff", ["-u", snapOf(snapNames[0]), snapOf(snapNames[1])]); // exit 0 = identical, 1 = differ, >=2 = error
+            if (d.code !== 0 && d.code !== 1) return failClosed(`diff exited ${d.code}`, true);
+            fs.writeFileSync(diffFile, d.out, "utf8");
+            const listed = sh("python3", ["-I", scopeScript, "confirm", "--pre", snapOf(snapNames[0]), "--post", snapOf(snapNames[1]), "--list", linesFile]);
+            if (listed.code !== 0) return failClosed(`repair_scope.py confirm --list exited ${listed.code}`, true);
+            let judged = 0;
+            try { judged = (JSON.parse(listed.out.trim().split("\n").pop() || "") as { keys: string[] }).keys.length; } catch { return failClosed("repair_scope.py confirm --list printed no readable keys", true); }
+            const shas: Record<string, string> = {};
+            for (const n of snapNames) if (fs.existsSync(snapOf(n))) shas[n] = sha256(snapOf(n));
+            return { ...blank, resJson, needsRead: true, by, judged, shasJson: JSON.stringify(shas), asReadB64: fs.readFileSync(snapOf(snapNames[0])).toString("base64") };
+          }),
+        );
+        let secondMs = 0;
+        if (scopedStep.needsRead) {
+          const secondStart = yield* markStageStart(`mark-r${rd}-second-read-start`);
+          const perCheck = checksForLevel.map((c) => `- ${c}: ${DIFF_EVIDENCE[c]}${DIFF_TAIL[c]}`).join("\n");
+          yield* agent(`second-read-r${rd}`, {
+            project: payload.project,
+            model: modelOf(readerSeat),
+            title: `Vouch r${rd} second read: ${payload.name}`,
+            brief:
+              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
+              `You are a fresh vouch reader, the second read of a repair. You wrote none of the file, you did not repair it and you read none of the round's checks.\n` +
+              `Your reader name is: ${secondName}\n` +
+              `Repaired file (the candidate; read it, do not edit it): ${file}\n` +
+              `The file as the round's readers read it: ${readCopy}\n` +
+              `The diff from that copy to the repaired file: ${diffFile}\n` +
+              `A line-numbered copy of the file as read (use it for the numbers of the keys; do not run \`nl\` or \`sed\` on the report): ${prep.numberedPath}\n` +
+              `The keys of the changed lines, one per line (\`Line N\` is line N of the file as read; \`After line N\` is a block inserted after line N, 0 being the top): ${linesFile}\n\n` +
+              `Your job: for each key, say whether the change stands. The change was written by a reader and applied or edited by a repairer, and nobody who did not write it has checked it. Check it, with the check wording of a diff round:\n${perCheck}\n` +
+              `Where the wording above says FAIL, the row is WITHDRAW. Open the evidence for every statement the diff adds or changes and check every particular of it yourself; a line you cannot check against evidence you opened is WITHDRAW. ` +
+              `If a change makes another line of the file stale (a count, a cite or a statement that the new text no longer matches), say so in the reason of that row; still judge each line on its own evidence, and a change that stands is CONFIRMED.\n` +
+              contextBlock +
+              instructionBlock +
+              `\nShared context, already copied for you: ${manifestPath} (read the manifest first; do not re-open what it already holds). ${BATCH_RULE}.\n${SNAPSHOT_POLICY}\n` +
+              `\nWrite exactly one file: ${verdictPath}. It holds one row per key of ${linesFile}, each row on its own line, in this form and no other: \`Line N: CONFIRMED\` or \`Line N: WITHDRAW <one short reason>\` (\`After line N: ...\` for an inserted block). ` +
+              `A key with no row counts as WITHDRAW. Write no Repairs list and no replacement text. Change nothing except that file: not the repaired file, not the copy as read, not any other file. You do not record anything: the workflow does.`,
+            timeout: "20 minutes",
+          });
+          const logged2 = yield* step(
+            `log-r${rd}-second-read`,
+            { returns: Schema.Struct({ ms: Schema.Number }) },
+            Effect.gen(function* () {
+              const ms = Date.now() - secondStart.startedAtMs;
+              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: secondName, checks: checksForLevel, path: "second-read" });
+              touch();
+              return { ms };
+            }),
+          );
+          secondMs = logged2.ms;
+        }
+        repaired = yield* step(
+          `after-repair-r${rd}`,
+          {
+            returns: Schema.Struct({
+              changed: Schema.Boolean, detail: Schema.String, held: Schema.Boolean, unappliedJson: Schema.String, resultPath: Schema.String, withdrawn: Schema.Number, withdrawnLines: Schema.Number,
+            }),
+          },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = (r: Repaired, withdrawn = 0, withdrawnLines = 0) => ({ ...r, withdrawn, withdrawnLines });
+            if (scopedStep.stop === "lock-lost") return out({ changed: false, detail: "", held: false, unappliedJson: "[]", resultPath: "" });
+            if (scopedStep.stop) return out({ changed: false, detail: scopedStep.detail, held: true, unappliedJson: "[]", resultPath: "" });
+            if (!touch()) { // the lock is checked again before the confirmed bytes are written
+              appendLog(payload.name, "repair", "lock-lost", Date.now() - repairMark.startedAtMs, { round: rd, ...repairCounts(plan, null) });
+              return out({ changed: false, detail: "", held: false, unappliedJson: "[]", resultPath: "" });
+            }
+            const res = JSON.parse(scopedStep.resJson) as ScopeOut;
+            const tail = (unapplied: PlanKey[], sec: Record<string, unknown>, withdrawn: number, withdrawnLines: number) => {
+              const extra = repairCounts(plan, { ...res, unapplied });
+              if (sha256(file) === lastSha) {
+                appendLog(payload.name, "repair", "no-change", Date.now() - repairMark.startedAtMs, { round: rd, ...extra });
+                const why = `the repair left the bytes as they were (applied by code ${plan.mechanical_applied.length}, sent ${plan.agent_items.length}, put back ${res.out_of_scope_reverted}; no cite ${plan.uncited.length}, no anchor ${plan.not_applied_no_anchor.length}, skipped conflict ${plan.conflict_skipped.length}${plan.unscoped_checks.length ? `; no scope for ${plan.unscoped_checks.join(", ")}` : ""})`;
+                return out({ changed: false, detail: why, held: true, unappliedJson: "[]", resultPath });
+              }
+              const added = sh(vouchBin(), ["add", file, "--by", scopedStep.by, "--level", level]);
+              const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
+              appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, ...sec });
+              touch();
+              return out({ changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(unapplied), resultPath }, withdrawn, withdrawnLines);
+            };
+            if (!scopedStep.needsRead) return tail(res.unapplied, {}, 0, 0);
+            const asRead = Buffer.from(scopedStep.asReadB64, "base64");
+            const failed = (reason: string, more: Record<string, unknown> = {}) => {
+              fs.writeFileSync(file, asRead); // the as-read bytes, from the journaled copy: nothing the second reader touched is recorded
+              appendLog(payload.name, "repair", "second-read-failed", Date.now() - repairMark.startedAtMs, {
+                round: rd, reason, ...repairCounts(plan, res), changed_lines_judged: scopedStep.judged, confirmed: 0, withdrawn: 0, withdrawn_lines: [], second_read_no_verdict: reason === "no verdict file" ? scopedStep.judged : 0, second_read_ms: secondMs, ...more,
+              });
+              return out({ changed: false, detail: `not recorded: ${reason}; the file is as the readers read it (${planNames})`, held: true, unappliedJson: "[]", resultPath });
+            };
+            // The second reader could write: every file `confirm` trusts is its private copy, and each copy must still hold the bytes the step took.
+            const shas = JSON.parse(scopedStep.shasJson) as Record<string, string>;
+            const changedSnap = Object.keys(shas).filter((n) => !fs.existsSync(snapOf(n)) || sha256(snapOf(n)) !== shas[n]);
+            const restoredAsRead = !fs.existsSync(readCopy) || sha256(readCopy) !== lastSha;
+            if (restoredAsRead) fs.writeFileSync(readCopy, asRead); // the archive is put back from the journaled bytes; this alone is not a failure
+            if (changedSnap.length) return failed("tampered", { tampered: changedSnap, ...(restoredAsRead ? { as_read_restored: true } : {}) });
+            if (!fs.existsSync(verdictPath)) return failed("no verdict file", restoredAsRead ? { as_read_restored: true } : {});
+            for (const [n, dest] of [[snapNames[2], planPath], [snapNames[3], built.path], [snapNames[4], resultPath]] as const) if (fs.existsSync(snapOf(n))) fs.copyFileSync(snapOf(n), dest); // the live copies a reader may have edited are set back
+            const c = sh("python3", ["-I", scopeScript, "confirm", "--pre", snapOf(snapNames[0]), "--post", snapOf(snapNames[1]), "--file", file, "--plan", snapOf(snapNames[2]), "--verdicts", verdictPath,
+              "--brief-in", snapOf(snapNames[3]), "--brief", built.path, "--result-in", snapOf(snapNames[4]), "--result", resultPath]);
+            let conf: { judged: number; confirmed: number; withdrawn: number; withdrawn_lines: number[]; no_verdict: number; withdrawn_items: PlanKey[] } | null = null;
+            if (c.code === 0) { try { conf = JSON.parse(c.out.trim().split("\n").pop() || ""); } catch { conf = null; } }
+            if (!conf) return failed(c.code === 0 ? "repair_scope.py confirm printed no readable result" : `repair_scope.py confirm exited ${c.code}: ${c.out.trim().split("\n").pop()?.slice(0, 200) ?? ""}`, restoredAsRead ? { as_read_restored: true } : {});
+            const gone = new Set(conf.withdrawn_items.map(keyLabel));
+            const unapplied = res.unapplied.filter((u) => !gone.has(keyLabel(u))); // an item whose change was taken out is not "unapplied": it is listed as withdrawn
+            return tail(unapplied, {
+              changed_lines_judged: conf.judged, confirmed: conf.confirmed, withdrawn: conf.withdrawn, withdrawn_lines: conf.withdrawn_lines, second_read_no_verdict: conf.no_verdict, second_read_ms: secondMs,
+              ...(restoredAsRead ? { as_read_restored: true } : {}),
+            }, conf.withdrawn, conf.withdrawn_lines.length);
+          }),
+        );
+        withdrawnTotal += (repaired as Repaired & { withdrawn?: number; withdrawnLines?: number }).withdrawnLines ?? 0;
+      } else {
+        repaired = { changed: false, detail: "no repair plan", held: true, unappliedJson: "[]", resultPath: "" };
+      }
       if (!repaired.held) {
         outcome = "lock-lost";
         lastNote = `another run took the lock on ${base}: this run stopped before it changed the file again`;
@@ -1143,13 +1331,14 @@ workflow(
         const fp = fs.existsSync(file) ? sha256(file).slice(0, 12) : undefined;
         appendLog(payload.name, "end", outcome, Date.now() - runStart.startedAtMs, {
           rounds, verify_exit: finalVerify, passed, level, file: base, fast, reader_effort: readerEffort, gate, out_dir: outDir,
-          residuals: carried.map((x) => `r${x.round} ${x.check} ${x.lines}: ${x.text}`), lineage_rounds: lineageRounds, ...(fp ? { fp } : {}),
+          residuals: carried.map((x) => `r${x.round} ${x.check} ${x.lines}: ${x.text}`), lineage_rounds: lineageRounds, ...(secondOn ? { withdrawn: withdrawnTotal } : {}), ...(fp ? { fp } : {}),
         });
         appendLineage(stateDir, { t: "end", file: realFile, run: payload.name, holder, outcome, lineage_rounds: lineageRounds, ...(bench ? { bench: true } : {}) });
         releaseLocks(lockPaths, holder);
         return { ok: true };
       }),
     );
+    const withdrawnNote = withdrawnTotal > 0 ? `; ${withdrawnTotal} line${withdrawnTotal === 1 ? "" : "s"} not checked` : "";
     const residualNote = carried.length ? `; ${carried.length} trivial finding(s) left unfixed, as reported, listed on the sign-off record` : "";
     const result = {
       name: payload.name,
@@ -1159,7 +1348,7 @@ workflow(
       passed,
       rounds,
       verifyExit: finalVerify,
-      summary: passed ? `vouch verify passed at level ${level} in ${rounds} round(s)${residualNote}` : lastNote.slice(0, 300),
+      summary: passed ? `vouch verify passed at level ${level} in ${rounds} round(s)${withdrawnNote}${residualNote}` : lastNote.slice(0, 300),
     };
     yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${base}: ${result.summary}` });
     return result;
