@@ -60,6 +60,10 @@ def validate(policy, seats_dir=SEATS_DIR):
         if pair in seen:
             problems.append("%s repeats %s (same harness, model and effort): seats must share one entry" % (where, seen[pair]))
         seen[pair] = key
+        if m.get("harness") == "antigravity" and not _text(m.get("instance")):
+            problems.append("%s runs on antigravity, so it needs the Antigravity instance it runs under" % where)
+        if m.get("harness") != "antigravity" and "instance" in m:
+            problems.append("%s.instance is only for an antigravity model" % where)
         providers = (m.get("pi") or {}).get("providers", {})
         if "pi" in m and not (providers and set(providers) <= set(SIDES) and all(_text(v) for v in providers.values())):
             problems.append("%s.pi.providers must name a provider for personal and/or work" % where)
@@ -101,6 +105,10 @@ def validate(policy, seats_dir=SEATS_DIR):
             problems.append("%s needs an instance" % where)
         for extra in s.get("extra_reviewers", []):
             ref(where + ".extra_reviewers", extra.get("model"))
+            if "instance" in extra:
+                problems.append("%s.extra_reviewers %r must not carry an instance: it comes from the model's catalog entry" % (where, extra.get("name")))
+            if extra.get("model") in models and models[extra["model"]].get("harness") != "antigravity":
+                problems.append("%s.extra_reviewers %r must be a model on the antigravity harness" % (where, extra.get("name")))
         claude = s.get("claude")
         if claude is not None:
             if not isinstance(claude.get("skills_keep"), list) or not isinstance(claude.get("deny_extra"), list):
@@ -129,7 +137,7 @@ def project(harness, seat, profile="personal", policy=None):
     """What `harness` runs for `seat`: a dict, or the string "unsupported: <reason>".
 
     claude: {label, instanceId, model, options} for the model the seat's Claude Code instance runs
-    antigravity: the same shape, for a model Antigravity runs (a cross-reviewer)
+    antigravity: the same shape, for a model Antigravity runs (the seat's own model, or a cross-reviewer)
     pi: {model} as <provider>/<id> for the profile ("personal" or "work")
     """
     policy = check() if policy is None else policy
@@ -154,26 +162,42 @@ def project(harness, seat, profile="personal", policy=None):
             return "unsupported: no Claude Code seat file"
         return _entry(policy, key, base["instance"])
     if harness == "antigravity":
+        if model["harness"] == "antigravity":
+            return _entry(policy, key, model["instance"])
         for extra in base.get("extra_reviewers", []):
             if policy["models"][extra["model"]]["harness"] == "antigravity":
-                return _entry(policy, extra["model"], extra["instance"])
-        return "unsupported: Antigravity runs only the cross-review model"
+                return _entry(policy, extra["model"], policy["models"][extra["model"]]["instance"])
+        return "unsupported: the seat runs %s" % model["harness"]
     provider = (model.get("pi") or {}).get("providers", {}).get(side)
     if not provider:
         return "unsupported: %s has no Pi provider on the %s profile" % (key, side)
     return {"model": "%s/%s" % (provider, model["model"])}
 
 
+def _run_harness(policy, seat):
+    """The harness (claude or antigravity) a seat's own model runs on; a PolicyError if it is unset or runs elsewhere, so models.json never holds a stray string."""
+    s = policy["seats"][seat]
+    key = s["model"]
+    if _unset(key):
+        raise PolicyError("seat %s has no model to put in models.json: %s" % (seat, key))
+    harness = policy["models"][key]["harness"]
+    if harness not in ("claude", "antigravity"):
+        raise PolicyError("seat %s runs %s, which models.json cannot launch (only claude or antigravity)" % (seat, harness))
+    return harness
+
+
 def seat_models(policy=None):
-    """The seats/models.json document (the shape load-seat-models.ts reads): coordinator, lead, planner, builder, builder_small, scout, reviewers."""
+    """The seats/models.json document (the shape load-seat-models.ts reads): coordinator, lead, planner, builder, builder_small, scout, reviewers.
+
+    Each seat is projected through the harness its own model runs on (Claude Code or Antigravity)."""
     policy = check() if policy is None else policy
     out = {"version": 1}
     for seat in ("coordinator", "lead", "planner", "builder", "builder_small", "scout"):
-        out[seat] = project("claude", seat, policy=policy)
+        out[seat] = project(_run_harness(policy, seat), seat, policy=policy)
     reviewer = policy["seats"]["reviewer"]
     out["reviewers"] = [{"name": reviewer["reviewer_name"], **project("claude", "reviewer", policy=policy)}]
     for extra in reviewer.get("extra_reviewers", []):
-        out["reviewers"].append({"name": extra["name"], **_entry(policy, extra["model"], extra["instance"])})
+        out["reviewers"].append({"name": extra["name"], **_entry(policy, extra["model"], policy["models"][extra["model"]]["instance"])})
     return out
 
 

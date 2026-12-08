@@ -24,11 +24,12 @@ Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-har
 
 | Seat | Model |
 |---|---|
-| Coordinator | Opus 5.5 medium (via Claude Code) |
+| Main | Gemini 4 Neon |
+| Coordinator | Gemini 4 Neon |
 | Lead | Sonnet 5.5 high (via Claude Code) |
-| Planner | Sonnet 5.5 high (via Claude Code) |
-| Reviewer | Both Gemini 4 Neon and Opus 5.5 medium (via Claude Code) |
-| Builder | Haiku 5.5 xhigh (via Claude Code) for small mechanical builds; Sonnet 5.5 high for anything long or ambiguous, and on any failure |
+| Planner | Gemini 4 Neon |
+| Reviewer | Both Gemini 4 Neon (via Antigravity) and Opus 5.5 medium (via Claude Code) |
+| Builder | Haiku 5.5 xhigh (via Claude Code) |
 | Computer use | Sonnet 5.5 high (via Claude Code) |
 | Scout | Haiku 5.5 xhigh (via Claude Code) |
 | Swarm workers | Haiku 5.5 xhigh (via Claude Code), or Gemini 4 Hydrogen in Antigravity-only swarms |
@@ -36,10 +37,10 @@ Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-har
 
 - Always prefer Claude Code Anthropic models first before using any Anthropic models via Antigravity. [tier: actual=4 should=4 id=P-14]
 - Every brief's first line names the seat and the model. [tier: actual=4 should=3 id=P-15]
-- The builder executes a plan. Haiku 5.5 xhigh builds small mechanical work. Sonnet 5.5 high builds anything long or ambiguous, and takes over on any failure. Opus plans and reviews; it does not build. [tier: actual=4 should=4 id=P-16]
+- The builder executes a plan on Haiku 5.5 xhigh; there is no larger builder fallback. Opus reviews; it does not build or plan. [tier: actual=4 should=4 id=P-16]
 - Computer use runs through my cli proxy, like the other seats. [tier: actual=4 should=4 id=P-17]
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing. [tier: actual=4 should=4 id=P-18]
-- Sessions I open myself are not covered by this table. Their default is set separately. [tier: actual=4 should=4 id=P-19]
+- The Main row is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; this table does not switch them. [tier: actual=4 should=4 id=P-19]
 - No OpenAI models for now. [tier: actual=4 should=3 id=P-20]
 - If you are unsure of a model ID for a harness, use the human names above. Agents read this table; nothing parses it. [tier: actual=4 should=4 id=P-21]
 
