@@ -393,7 +393,6 @@ class Policy(WrapperBase):
         self.assertEqual((log[-1]["rule"], log[-1]["kind"], log[-1]["pr"]), ("close-rule", "cited-merged-pr", "someone/other#9"))
         self.assertEqual(done.stdout, "real gh out\n")
 
-    @pruned
     def test_a_close_whose_cited_pull_request_does_not_qualify_is_refused_with_the_new_way_in_the_sentence(self):
         nine = lambda **kw: {"9": self.merged(**kw)}      # noqa: E731
         cases = [("#9", nine(state="OPEN")), ("#9", nine(state="CLOSED")), ("#9", nine(body="no mention")), ("#9", nine(body="#50 and #55 and #5c6370")),
