@@ -41,6 +41,7 @@ def log_record(text):
         return cast(m.group(1)) if m else None
     rec = {
         "full_suite_wall": find(r"^(?:\S+\t.*?\t)?(?:﻿)?(?:\S+Z )?full-suite wall time: (\d+) s", int),
+        "last_job_end": find(r"last suite job ended: (\d+) s after the run started", int),
         "ci_par_wall": find(r"ci-par: \d+ suites .*?wall ([\d.]+)s"),
         "sigma_unit_cpu": find(r"unit-cpu total: (\d+) cpu-s"),
         "busy_cpu": find(r"unit-cpu total: .*?machine busy (\d+) cpu-s"),
