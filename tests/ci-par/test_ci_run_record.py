@@ -76,5 +76,18 @@ class RunRecordTest(unittest.TestCase):
         self.assertEqual(mod.run_log("9", "o/r", api), "log of 1")
 
 
+    def test_the_lever_and_its_effect_are_recorded_and_null_when_not_given(self):
+        mod = load()
+        mod.gh = lambda *a: "{}" if a[0] == "api" else ""
+        mod.LOG = "/dev/null"
+        import contextlib, io
+        for argv, want in ((["9"], (None, None)), (["9", "--lever", "abc fix", "--effect", "cpu -20%"], ("abc fix", "cpu -20%"))):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                mod.main(argv)
+            rec = json.loads(out.getvalue())
+            self.assertEqual((rec["lever"], rec["effect"]), want)
+
+
 if __name__ == "__main__":
     unittest.main()

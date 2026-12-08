@@ -9,7 +9,7 @@ The mistake it catches: a runner or a filter that leaves tests out, or a test th
   - a test skipped that scripts/ci-expected-skips.txt does not list for this platform, or a listed skip did not skip (remove the line).
 A test that passed under one name and is gone is NOT seen here: its id leaves the discovered and the ran list together. That is what --baseline is for.
 
-scripts/ci-expected-skips.txt: one skip a line, `PLATFORM ID REASON` (PLATFORM linux or macos; ID `suite::test id`, or `node::<junit file stem>::<test file>::<classname>::<name>` for a node or bun skip;
+scripts/ci-expected-skips.txt: one skip a line, `PLATFORM ID REASON` (PLATFORM linux or macos; ID `suite::test id`, or `node::<junit file stem>::<repo-relative test file>::<classname>::<name>` for a node or bun skip;
 the reason is for people; a node test name has its white space made `_`, so an id is one word). A skip not listed is printed as a line ready to paste.
 
 --dump FILE      write every id the job ran, one a line, sorted (the migration baseline).
@@ -46,13 +46,23 @@ def read_sidecars(ids_dir):
     return out, problems
 
 
+REPO = os.path.dirname(HERE)
+
+
+def test_file(path):
+    """The repo-relative path of a junit `file` attribute, so two files named index.test.ts stay two ids; a path outside the repo keeps its basename."""
+    if path and os.path.isabs(path) and os.path.commonpath([REPO, path]) == REPO:
+        return os.path.relpath(path, REPO)
+    return os.path.basename(path)
+
+
 def read_junit(ids_dir, platform):
     """({junit file: [(name, skipped)]}, [problems]): node's and bun's testcases."""
     found, problems = {}, []
     for name in JUNIT_NEEDED[platform]:
         path = os.path.join(ids_dir, name)
         try:
-            cases = [("_".join(f'{os.path.basename(c.get("file", ""))}::{c.get("classname", "")}::{c.get("name", "")}'.split()), c.find("skipped") is not None)
+            cases = [("_".join(f'{test_file(c.get("file", ""))}::{c.get("classname", "")}::{c.get("name", "")}'.split()), c.find("skipped") is not None)
                      for c in ET.parse(path).getroot().iter("testcase")]
         except (OSError, ET.ParseError) as e:
             problems.append(f"junit file {name} is missing or unreadable: {e}")
@@ -138,6 +148,8 @@ def check(sidecars, junit, listed):
     for fname, cases in junit.items():
         stem = fname[:-4]
         for name, skip in cases:
+            if f"node::{stem}::{name}" in ran_ids:
+                problems.append(f"run twice (same junit id): node::{stem}::{name}")
             ran_ids[f"node::{stem}::{name}"] = True
             if skip:
                 skipped[f"node::{stem}::{name}"] = "skipped"

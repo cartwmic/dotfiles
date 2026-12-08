@@ -10,7 +10,7 @@ linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.
 linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_passage_review_command_starts_new_review_without_asking_when_nothing_is_pending nvim is not installed
 linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_passage_review_delete_picks_current_review_and_confirms nvim is not installed
 linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_real_nvim_visual_selection_saves_and_renders_notes nvim is not installed
-linux node::node-shared::guard.test.mjs::test::validated_full_prompt_differs_by_exactly_the_two_documented_characters skipped
+linux node::node-shared::dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs::test::validated_full_prompt_differs_by_exactly_the_two_documented_characters skipped
 linux tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
 linux tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
 linux tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI

@@ -91,6 +91,25 @@ class CheckTest(unittest.TestCase):
         (self.dir / "bun.xml").write_text("<testsuites/>")
         self.assertIn("holds no testcase", check(self.dir, platform="linux")[1])
 
+    def test_same_named_test_in_two_extension_files_is_two_ids_and_a_repeat_is_flagged(self):
+        sidecar(self.dir, "tests/a", [["m.T.test_x", "ok", ""]])
+        (self.dir / "node-isolated.xml").write_text(JUNIT % "")
+        (self.dir / "bun.xml").write_text(JUNIT % "")
+        one = REPO / "dot_pi/private_agent/extensions/one/index.test.ts"
+        two = REPO / "dot_pi/private_agent/extensions/two/index.test.ts"
+        case = '<testcase name="registers" classname="test" file="%s"/>'
+        dump = self.dir / "dump.txt"
+        (self.dir / "node-shared.xml").write_text(JUNIT % (case % one + case % two))
+        rc, out = check(self.dir, platform="linux", extra=["--dump", str(dump)])
+        self.assertEqual(rc, 0, out)
+        ids = dump.read_text().split("\n")
+        self.assertIn("node::node-shared::dot_pi/private_agent/extensions/one/index.test.ts::test::registers", ids)
+        self.assertIn("node::node-shared::dot_pi/private_agent/extensions/two/index.test.ts::test::registers", ids)
+        (self.dir / "node-shared.xml").write_text(JUNIT % (case % one + case % one))
+        rc, out = check(self.dir, platform="linux")
+        self.assertEqual(rc, 1)
+        self.assertIn("run twice (same junit id)", out)
+
     def test_a_node_test_name_with_spaces_is_one_word_so_it_can_be_listed(self):
         sidecar(self.dir, "tests/a", [["m.T.test_x", "ok", ""]])
         for name in ("node-isolated.xml", "node-shared.xml"):

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Turn one finished CI run into one JSON line for scripts/ci-runs.jsonl, the log the CI-time climb reads.
 
-usage: scripts/ci-run-record.py RUN_ID [--repo OWNER/NAME] [--append]     prints the line; --append adds it to scripts/ci-runs.jsonl
+usage: scripts/ci-run-record.py RUN_ID [--repo OWNER/NAME] [--lever TEXT] [--effect TEXT] [--append]     prints the line; --append adds it to scripts/ci-runs.jsonl
+--lever names the climb lever (commit and target) the run measures; --effect states the measured change in full_suite_wall, unit CPU and the target stage. Both are null when not given.
 
 Reads the jobs API (per-job and per-step seconds, queue seconds) and the run log (`gh run view RUN_ID --log`): the `full-suite wall time:` line,
 ci-par's `unit-cpu total:` line (Sigma unit CPU, machine busy CPU, coverage, utilisation), its `ci-par:` line, the macOS pool line, hw.ncpu and the
@@ -108,12 +109,14 @@ def run_log(run_id, repo, api_jobs):
 
 def main(argv):
     if not argv or not argv[0].isdigit():
-        print(__doc__.split("\n")[0] + "\n" + "usage: ci-run-record.py RUN_ID [--repo OWNER/NAME] [--append]", file=sys.stderr)
+        print(__doc__.split("\n")[0] + "\n" + "usage: ci-run-record.py RUN_ID [--repo OWNER/NAME] [--lever TEXT] [--effect TEXT] [--append]", file=sys.stderr)
         return 2
     run_id = argv[0]
     repo = argv[argv.index("--repo") + 1] if "--repo" in argv else "cartwmic/dotfiles"
     api_jobs = json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"))
     rec = build(run_id, json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}")), api_jobs, run_log(run_id, repo, api_jobs))
+    rec["lever"] = argv[argv.index("--lever") + 1] if "--lever" in argv else None
+    rec["effect"] = argv[argv.index("--effect") + 1] if "--effect" in argv else None
     line = json.dumps(rec, sort_keys=True)
     print(line)
     if "--append" in argv:
