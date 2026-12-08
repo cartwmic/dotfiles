@@ -1,4 +1,5 @@
-"""The coordinator's Node hook starts with Node's compile cache, so each call reads compiled code from disk instead of compiling hook.ts again.
+"""On the personal profile the coordinator's Node hook starts with Node's compile cache, so each call reads compiled code from disk instead of compiling hook.ts again.
+The work profile (axon-work-computer) keeps the commands it had: no cache variable, no cache folder, even while a template renders.
 
 The Claude and Cursor installs (dot_claude/modify_settings.json.tmpl, dot_cursor/modify_hooks.json.tmpl) write the hook commands. These tests render each
 install with the real chezmoi against a stand-in coordinator checkout, take the command it wrote, and run that command with `sh -c`, the way the harness does.
@@ -55,12 +56,16 @@ def checkout():
 REPO = checkout()
 
 
+RENDER_HOMES = {}  # (template, profile) -> whether rendering that template made a ~/.cache folder in its home
+
+
 def render(template, profile):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": {"profile": profile, "instances": {"coordinator": {"repo": REPO}}, "hub": {"enabled": False}}}))
         r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(template.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                            input=template.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
+        RENDER_HOMES[(template.name, profile)] = (Path(tmp) / ".cache").exists()
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -98,12 +103,8 @@ def files_under(folder):
 class CompileCacheTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.commands = {
-            "claude personal": claude_command("personal"),
-            "claude work": claude_command("axon-work-computer"),
-            "cursor personal": cursor_command("personal"),
-            "cursor work": cursor_command("axon-work-computer"),
-        }
+        cls.commands = {"claude personal": claude_command("personal"), "cursor personal": cursor_command("personal")}
+        cls.work_commands = {"claude work": claude_command("axon-work-computer"), "cursor work": cursor_command("axon-work-computer")}
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(dir=SCRATCH))
@@ -150,6 +151,38 @@ class CompileCacheTest(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (0, EXPECTED, ""))
                 self.assertEqual(blocker.read_text(), "x")
                 self.assertEqual(files_under(self.temp), [])
+
+    def test_the_work_profile_keeps_its_old_commands_and_makes_no_cache_folder_when_rendered_or_run(self):
+        old = "node --experimental-strip-types --disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts'" % REPO
+        for name, command in self.work_commands.items():
+            with self.subTest(name):
+                self.assertTrue(command.startswith('COORDINATOR_STATE_DIR="$HOME/.local/share/coordinator-work" ' + old), command)  # a Cursor entry goes on with --cursor
+                r = self.call(command)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, EXPECTED, ""))
+                self.assertEqual(files_under(self.home), [], "running the work command wrote under HOME")
+                self.assertFalse((self.home / ".cache").exists())
+        self.assertEqual({k: v for k, v in RENDER_HOMES.items() if k[1] == "axon-work-computer"},
+                         {("modify_settings.json.tmpl", "axon-work-computer"): False, ("modify_hooks.json.tmpl", "axon-work-computer"): False},
+                         "rendering a template for the work profile made a cache folder")
+        self.assertTrue(all(v for k, v in RENDER_HOMES.items() if k[1] == "personal"), "the personal probe was expected to go through the cache")
+
+    def test_a_home_with_a_space_and_an_empty_xdg_cache_home_still_use_the_home_cache_folder(self):
+        for name, command in self.commands.items():
+            with self.subTest(name):
+                self.home = home = Path(tempfile.mkdtemp(dir=self.tmp)) / "my home"
+                home.mkdir()
+                r = self.call(command, XDG_CACHE_HOME="")  # an empty value counts as unset
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, EXPECTED, ""))
+                self.assertTrue(files_under(home / ".cache"))
+                self.assertEqual(files_under(self.temp), [])
+
+    def test_calls_that_start_together_on_an_empty_cache_folder_all_print_the_same(self):
+        command = self.commands["claude personal"]
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "TMPDIR": str(self.temp)}
+        running = [subprocess.Popen(["sh", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True) for _ in range(8)]
+        results = [p.communicate(CALL, timeout=60) + (p.returncode,) for p in running]
+        self.assertEqual(results, [(EXPECTED, "", 0)] * 8)
+        self.assertTrue(files_under(self.home / ".cache"))
 
     def test_a_missing_home_cache_folder_is_made_and_a_home_cache_that_is_a_file_changes_nothing(self):
         command = self.commands["claude personal"]
