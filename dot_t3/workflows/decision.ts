@@ -3,13 +3,18 @@
 // Started with `t3 workflow start decision --key <short-name> --json --input '{...}'`; the same key is the same run, so a double start opens no second card.
 //
 // Payload: `key` (the same string as `--key`), `decision` (one sentence), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
-// default the Coordinator thread), `urgent`, `mainThreadId` (default Main; used only when the switch is off), `notifyThreadId` (the Coordinator thread for the card notice), `timeout` (none by default).
+// default the Coordinator thread), `urgent`, `mainThreadId` (default Main; used only when the switch is off), `notifyThreadId` (the Coordinator thread; where the run-level thread is looked up, since the card itself sends no notice), `timeout` (none by default).
 // The card title is `<key>: <decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent and the choices, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
 //
 // Choices: every caller choice becomes a safe id ([a-z0-9-], at most 40 characters; the original text moves to `description`), duplicates and a caller `other` are dropped, and `other` (requireReason) is always last.
-// The signalled answer is checked here, not trusted to T3: a choice that is not on the card, is not a string or is missing is recorded as `other` with `choiceValid:false` and the raw text kept, and the reply to
+// T3 itself refuses a signal at signal time (exit 1, nothing reaches this workflow) when the choice is not on the card or a choice marked requireReason has no reason (proved on T3 0.1.16). The checks here are
+// defence in depth for an answer that gets past that: a choice that is not on the card, is not a string or is missing is recorded as `other` with `choiceValid:false` and the raw text kept, and the reply to
 // the Coordinator says so; a choice that needs a reason (and `other`) with no reason is `reasonMissing:true` and the reply says so. Neither is a failed run: they are flags.
+// A delivered answer is `{choice, answeredBy, answeredAt}` (+ `reason`); `answeredBy` is the TITLE of the signalling thread (not caller-controlled), and the reply ends with `(answered by <title>)`.
+//
+// Links: T3 pauses the run, with no card, on any link that is not `{label, url}` with a non-blank label and an http or https url. So a link that fails that test is dropped before the card opens, and the `opened` row says
+// `droppedLinks: n`. Thread ids (`replyThreadId`, `mainThreadId`) must match /^[A-Za-z0-9._:-]{1,200}$/: a bad `replyThreadId` is treated as no reply thread (row `reply-undelivered`, "bad reply thread id"), a bad `mainThreadId` falls back to Main.
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
 // Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
@@ -21,12 +26,27 @@ import { appendWorkflowRow, makeAskOwner, sendToThread } from "../../.local/shar
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
-// The one way this workflow asks the owner (workflow_clients/ask-owner.ts): one notice to the Coordinator thread per card, then the card. A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
+// The one way this workflow asks the owner (workflow_clients/ask-owner.ts). This workflow passes `notify: false`: the Coordinator starts it and opens the card itself, so a notice to its own thread would only wake it for nothing.
+// A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
 const { askOwner, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "decision" });
 
 const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
 const SWITCH_KEY = "decision-inbox";
 const RAW_MAX = 80;
+const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
+const BY_MAX = 80;
+const HTTP_URL = /^https?:\/\/[^\s/?#]+\S*$/i;
+
+/** The links T3 accepts on a card: `{ label, url }`, a non-blank label and an http or https url. Anything else is dropped (T3 would pause the run with no card). */
+export function usableLinks(raw: unknown): { links: Array<{ label: string; url: string }>; dropped: number } {
+  const list = Array.isArray(raw) ? raw : [];
+  const links: Array<{ label: string; url: string }> = [];
+  for (const l of list as any[]) {
+    const ok = l && typeof l.label === "string" && l.label.trim() !== "" && typeof l.url === "string" && HTTP_URL.test(l.url.trim());
+    if (ok) links.push({ label: l.label, url: l.url.trim() });
+  }
+  return { links, dropped: list.length - links.length };
+}
 
 export interface DecisionChoice {
   value: string;
@@ -96,13 +116,15 @@ export function judgeAnswer(value: unknown, choices: DecisionChoice[]): JudgedAn
   return { choice: given as string, reason: ownReason, ownReason, choiceValid: true, reasonMissing: needsReason && !hasReason, hasReason, rawChoice };
 }
 
-/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. */
-export function replyText(key: string, j: JudgedAnswer): string {
+/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. A non-empty `answeredBy` (the signalling thread's title) ends the line, so the Coordinator can tell an answer from Michael from one an agent sent. */
+export function replyText(key: string, j: JudgedAnswer, answeredBy = ""): string {
+  const by = String(answeredBy).replace(/\s+/g, " ").trim().slice(0, BY_MAX);
+  const tail = by !== "" ? ` (answered by ${by})` : "";
   if (!j.choiceValid) {
-    return `Decision ${key}: other. NOT A LISTED CHOICE "${j.rawChoice}"${j.ownReason !== "" ? `: ${j.ownReason}` : ""}. Ask Michael what he meant before acting.`;
+    return `Decision ${key}: other. NOT A LISTED CHOICE "${j.rawChoice}"${j.ownReason !== "" ? `: ${j.ownReason}` : ""}. Ask Michael what he meant before acting.${tail}`;
   }
-  if (j.reasonMissing) return `Decision ${key}: ${j.choice}. REASON MISSING: this choice needs a reason and none came. Ask Michael for it before acting.`;
-  return j.reason !== "" ? `Decision ${key}: ${j.choice}. ${j.reason}` : `Decision ${key}: ${j.choice}.`;
+  if (j.reasonMissing) return `Decision ${key}: ${j.choice}. REASON MISSING: this choice needs a reason and none came. Ask Michael for it before acting.${tail}`;
+  return (j.reason !== "" ? `Decision ${key}: ${j.choice}. ${j.reason}` : `Decision ${key}: ${j.choice}.`) + tail;
 }
 
 function choicesLine(choices: DecisionChoice[]): string {
@@ -165,9 +187,10 @@ workflow(
     const key = String(payload.key);
     const runId = String(run?.id ?? key);
     const urgent = payload.urgent === true;
-    const links = Array.isArray(payload.links) ? payload.links : [];
+    const { links, dropped: droppedLinks } = usableLinks(payload.links);
     const normChoices = normaliseChoices(payload.choices);
-    const mainThreadId = String(payload.mainThreadId ?? "").trim() || MAIN_THREAD_ID;
+    const wantMain = String(payload.mainThreadId ?? "").trim();
+    const mainThreadId = wantMain !== "" && THREAD_ID_SHAPE.test(wantMain) ? wantMain : MAIN_THREAD_ID;
     const row = (extra: Record<string, unknown>) => appendWorkflowRow({ workflow: "decision", run: runId, stage: "decision", key, ...extra });
     const done = (outcome: string, choice: string) => ({ outcome, key, choice });
 
@@ -182,7 +205,10 @@ workflow(
 
     const thread = yield* resolveThread(payload.notifyThreadId);
     const owner: OwnerCtx = { run: runId, threadId: thread.threadId, threadSource: thread.source };
-    const replyThreadId = String(payload.replyThreadId ?? "").trim() || thread.threadId;
+    // An empty reply thread falls back to the Coordinator thread. A non-empty one that is not shaped like a thread id is no reply thread at all (no fallback): the `reply` step records "bad reply thread id".
+    const wantReply = String(payload.replyThreadId ?? "").trim();
+    const replyBad = wantReply !== "" && !THREAD_ID_SHAPE.test(wantReply);
+    const replyThreadId = replyBad ? "" : wantReply || thread.threadId;
 
     if (sw.off) {
       const sent = yield* step(
@@ -207,16 +233,17 @@ workflow(
       "log-opened",
       { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
       Effect.gen(function* () {
-        row({ outcome: "opened", urgent });
+        row({ outcome: "opened", urgent, ...(droppedLinks > 0 ? { droppedLinks } : {}) });
         return { startedAtMs: Date.now() };
       }),
     );
 
-    const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string } = {
+    const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
       title: `${key}: ${payload.decision} Recommendation: ${payload.recommendation}`,
       kind: "decision",
       data: { key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, urgent, choices: normChoices },
       choices: normChoices,
+      notify: false,
     };
     if (links.length > 0) askOpts.links = links;
     if (payload.timeout) askOpts.timeout = payload.timeout;
@@ -244,7 +271,7 @@ workflow(
           answeredBy,
           ...(j.choiceValid ? {} : { rawChoice: j.rawChoice }),
         });
-        return { answered: true, choice: j.choice, text: replyText(key, j) };
+        return { answered: true, choice: j.choice, text: replyText(key, j, answeredBy) };
       }),
     );
     if (!given.answered) return done("timeout", "");
@@ -254,7 +281,7 @@ workflow(
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
         if (replyThreadId === "") {
-          row({ outcome: "reply-undelivered", detail: "no reply thread id" });
+          row({ outcome: "reply-undelivered", detail: replyBad ? "bad reply thread id" : "no reply thread id" });
           return { ok: false };
         }
         const res = yield* Effect.promise(() => sendToThread(runCommand, replyThreadId, given.text));

@@ -323,8 +323,13 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       }),
     );
 
-  const askOwner = (name: string, opts: { title: string; links?: Array<{ label: string; url: string }>; choices?: unknown; timeout?: string; kind?: string; data?: unknown }, ctx: OwnerCtx) =>
+  // `notify: false` (default true) skips the notice to the Coordinator thread: a workflow the Coordinator itself started and whose card it opens itself has nobody to wake. The notice step, its name and
+  // its journal stay, and the `ask-notified` row is still written (`notified: false`, `notifyOff: true`) because the watchdog counts a paused run as a wait only when that row exists. No notify-skipped or
+  // notify-failed row is written and the title gets no `NOT NOTIFIED:` prefix. `notify` is never passed on to `T3.ask`.
+  const askOwner = (name: string, opts: { title: string; links?: Array<{ label: string; url: string }>; choices?: unknown; timeout?: string; kind?: string; data?: unknown; notify?: boolean }, ctx: OwnerCtx) =>
     Effect.gen(function* () {
+      const { notify, ...askBase } = opts;
+      const notifyOn = notify !== false;
       const notice = yield* step(
         `notify-${name}`,
         { returns: Schema.Struct({ notified: Schema.Boolean, startedAtMs: Schema.Number, reason: Schema.String }) },
@@ -333,11 +338,13 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
           let notified = false;
           let reason = "";
           let retried: Record<string, unknown> = {};
-          if (!ctx.threadId) {
+          if (!notifyOn) {
+            // no notice by request: nothing is sent and nothing is reported as skipped or failed
+          } else if (!ctx.threadId) {
             reason = "no Coordinator thread id";
             row(ctx, "notify-skipped", { ask: name, detail: reason });
           } else {
-            const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, opts)));
+            const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, askBase)));
             notified = res.ok;
             retried = retryFields(res);
             if (!res.ok) {
@@ -345,11 +352,11 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
               row(ctx, "notify-failed", { ask: name, detail: res.detail, ...retried });
             }
           }
-          row(ctx, "ask-notified", { ask: name, notified, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retried });
+          row(ctx, "ask-notified", { ask: name, notified, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...(notifyOn ? {} : { notifyOff: true }), ...retried });
           return { notified, startedAtMs, reason };
         }),
       );
-      const asked = notice.notified ? opts : { ...opts, title: `NOT NOTIFIED: ${notice.reason}\n${opts.title}` };
+      const asked = notice.notified || !notifyOn ? askBase : { ...askBase, title: `NOT NOTIFIED: ${notice.reason}\n${askBase.title}` };
       const answer = yield* T3.ask(name, asked);
       yield* step(
         `log-ask-${name}`,

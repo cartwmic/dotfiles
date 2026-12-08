@@ -590,7 +590,7 @@ const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PAS
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
-const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], answeredBy: () => 'test-thread', hasRawAnswer: false, rawAnswer: undefined };
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined };
 let threadSeq = 0;
 
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
@@ -780,6 +780,12 @@ const T3 = {
   ),
   ask: (_name, _opts) => mkYieldable(() => {
     noRunContext(`ask(${_name})`);
+    // T3 throws (the run pauses, no card opens) on a link that is not `{ label, url }` with a non-blank label and an http or https url; a stand-in must not see a workflow-only option either
+    if (_opts && _opts.links !== undefined) {
+      const okLink = (l) => { if (!l || typeof l.label !== 'string' || l.label.trim() === '' || typeof l.url !== 'string') return false; try { return ['http:', 'https:'].includes(new URL(l.url).protocol); } catch { return false; } };
+      if (!Array.isArray(_opts.links) || !_opts.links.every(okLink)) throw new Error(`ask(${JSON.stringify(_name)})'s links are \`{ label, url }\`, each with an http or https url.`);
+    }
+    if (_opts && _opts.notify !== undefined) throw new Error(`ask(${_name}): unknown option notify (a workflow-only option: the wrapper must strip it)`);
     // the loader's own check: `kind` must be a key of the running workflow's `asks`
     const wf = curWorkflow ? registered.find((w) => w.name === curWorkflow) : null;
     if (wf && _opts && _opts.kind !== undefined && !(wf.opts.asks && Object.prototype.hasOwnProperty.call(wf.opts.asks, _opts.kind))) throw new Error(`ask(${_name}): kind ${JSON.stringify(_opts.kind)} is not a key of the workflow's asks`);
@@ -787,8 +793,9 @@ const T3 = {
     asks.push({ name: _name, opts: _opts });
     if (script.beforeAsk) script.beforeAsk(_name);
     if (script.timeoutAsks.has(_name)) return Option.none();
-    // T3 stamps who answered on the answer value; a scripted answer carries it too
-    const stamp = (o) => ({ ...o, answeredBy: o.answeredBy ?? script.answeredBy(_name), answeredAt: o.answeredAt ?? new Date().toISOString() });
+    // T3 stamps who answered on the answer value: `answeredBy` is the TITLE of the signalling thread (script.threadTitles[env T3CODE_THREAD_ID], else 'Decision inbox: test') and `answeredAt` is the time.
+    // Neither is caller-controlled: whatever a scripted or signalled answer says for them is dropped, as real T3 does.
+    const stamp = (o) => ({ ...o, answeredBy: script.answeredBy(_name), answeredAt: new Date().toISOString() });
     if (script.hasRawAnswer) { const raw = script.rawAnswer; return Option.some(raw && typeof raw === 'object' && !Array.isArray(raw) ? stamp(raw) : raw); }
     const a = script.answer(_name);
     return Option.some(stamp(a && typeof a === 'object' ? a : { choice: a, reason: script.reason(_name) }));

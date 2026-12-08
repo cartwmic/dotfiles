@@ -108,7 +108,7 @@ class AntigravityGuard(unittest.TestCase):
     def test_the_decision_inbox_commands_main_runs_from_a_chat_turn_are_allowed(self):
         # profile-personal.md P-26 to P-28: a refused command would break the phone flow ("what's open?", answering a card, "what happened?").
         note = ("F=$(mktemp /tmp/decision-note.XXXXXX); cat > \"$F\" <<'DECISION_NOTE_END'\nit's a \"quote\"\nDECISION_NOTE_END\n"
-                "t3 workflow signal --run run-1 --wait decision --id ans-run-1-2 \"$(jq -nc --arg c 'other' --rawfile r \"$F\" '{choice:$c,reason:($r|rtrimstr(\"\\n\"))}')\"")
+                "t3 workflow signal --run run-1 --wait decision --id ans-run-1-2 \"$(jq -nc --arg c 'other' --rawfile r \"$F\" '{choice:$c,reason:($r|rtrimstr(\"\\n\"))}')\"; rm -f \"$F\"")
         for command in (
             "t3 workflow questions --kind decision --json",
             note,
@@ -118,7 +118,7 @@ class AntigravityGuard(unittest.TestCase):
             "timeout 300 t3 thread send --wait --json coord-thread - <<'DECISION_MSG_END'\nDigest please.\nDECISION_MSG_END",
             "t3 workflow store list --json",
             "F=$(mktemp /tmp/decision-input.XXXXXX); cat > \"$F\" <<'DECISION_INPUT_END'\n{\"key\":\"k1\"}\nDECISION_INPUT_END\n"
-            "jq -e . \"$F\" >/dev/null && t3 workflow start decision --key k1 --json --input \"$(jq -c . \"$F\")\"",
+            "jq -e . \"$F\" >/dev/null && t3 workflow start decision --key k1 --json --input \"$(jq -c . \"$F\")\"; rm -f \"$F\"",
         ):
             with self.subTest(command=command[:60]):
                 self.assertEqual(self.guard(payload(command)), {"decision": "allow"})

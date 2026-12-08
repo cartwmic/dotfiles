@@ -5,8 +5,10 @@
 
 M1  wait per decision: stage `decision` rows `answered` (waitMs, per key).
 M2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.
-M3  answers by `answeredBy` (the page user's name versus the signalling chat thread's title). 0 page answers of the first 20: drop the page from the instructions.
-M6  bad chat signals: `answered` rows with choiceValid:false or reasonMissing:true. Above 2 of the first 20: P-26 is not being followed; tighten it first.
+M3  answers by `answeredBy` (the TITLE of the signalling thread, stamped by T3: the page user's name versus the chat thread's title; the first real card must show that the two doors read differently, DESIGN.md section 8). 0 page answers of the first 20: drop the page from the instructions.
+M6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true. 0 is expected by design: T3 refuses a choice that is not on the card and a choice that needs a reason with none
+    at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that. A quiet M6 is therefore not a sign that P-26 is followed
+    (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
@@ -67,6 +69,7 @@ def answer_measures(rows: list[dict], first: int) -> dict:
         "m2_other_of_window": other,
         "m3_answered_by": by,
         "m6_bad_signals_of_window": bad,
+        "m6_note": "0 expected: T3 refuses bad answers at signal time; this only counts a bad answer that got past it",
         "window": len(window),
     }
 
