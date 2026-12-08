@@ -22,8 +22,8 @@ helper's) and takes six runs for each: a computed count, and an upper bound, sin
 `--save-prompt` (CPU seconds saved per run, from `bench`) it multiplies each rate by its saving: that is a computed number, not a measured one.
 
 Log: one JSON line per invocation to ${XDG_STATE_HOME:-~/.local/state}/agent-ops/hook-compile-cache-bench.jsonl (HOOK_CACHE_BENCH_LOG moves it): utc, cmd, outcome (ok, failed,
-error or usage), duration_ms, the numbers printed, and a reason for each outcome that is not ok. An unwritable log never changes the result. Exit 0 ok, 1 a bench that could not be
-trusted or run, 2 usage (`--calls` below 1, `--hours` of 0 or less, an unknown option).
+error, usage or interrupted), duration_ms, the numbers printed, and a reason for each outcome that is not ok. An unwritable log never changes the result. Exit 0 ok, 1 a bench that could not be
+trusted or run, 2 usage (`--calls` below 1, `--hours` of 0 or less, an unknown option), 130 Ctrl-C (logged as interrupted).
 """
 import argparse
 import datetime
