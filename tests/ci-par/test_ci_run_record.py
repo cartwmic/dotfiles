@@ -44,6 +44,11 @@ class RunRecordTest(unittest.TestCase):
         self.assertEqual(jobs["tests"], {"conclusion": "success", "queued": 4, "secs": 447, "steps": {"s": 5}})
         json.dumps(jobs)
 
+    def test_a_skipped_job_with_out_of_order_times_has_no_duration(self):
+        api = {"jobs": [{"name": "guard", "conclusion": "skipped", "created_at": "2026-12-08T14:21:03Z", "started_at": "2026-12-08T14:21:03Z",
+                         "completed_at": "2026-12-08T14:20:55Z", "steps": []}]}
+        self.assertIsNone(load().jobs_record(api)["guard"]["secs"])
+
 
 if __name__ == "__main__":
     unittest.main()

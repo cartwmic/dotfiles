@@ -21,7 +21,8 @@ def secs(a, b):
     if not a or not b:
         return None
     f = "%Y-%m-%dT%H:%M:%SZ"
-    return int((datetime.strptime(b, f) - datetime.strptime(a, f)).total_seconds())
+    d = int((datetime.strptime(b, f) - datetime.strptime(a, f)).total_seconds())
+    return d if d >= 0 else None   # a skipped job's timestamps can be out of order by a second: not a duration
 
 
 def jobs_record(api):

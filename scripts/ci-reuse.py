@@ -10,7 +10,7 @@ On a push to main this script looks for that name with the tree of the pushed co
 when a run of this workflow qualifies, and prints `run the suite` and writes `run=` when none does. Only an answer of `run=<id>` lets the workflow skip the
 heavy jobs, so every doubt (no artifact, a gh failure, an unreadable answer, a re-run attempt) runs the suite: the check can cost a run, never skip one it should have made.
 Every answer is also appended as one JSON line to $XDG_STATE_HOME/ci-reuse/log.jsonl (default ~/.local/state): the UTC time, decision (`reuse` or `run`), the reused run id, the
-reasons a run was chosen, the tree, the repository, and the attempt, run and event of this workflow run. CI keeps that file as the artifact `ci-reuse-log`.
+reasons a run was chosen, the tree, the repository, and the attempt, run and event of this workflow run. CI keeps that file as the artifact `ci-reuse-log-<job>` (`ci-reuse-log-tests`, `ci-reuse-log-mise-tests`: each suite job asks for itself).
 
 A run qualifies when all of these hold, each read from GitHub here:
   1. the artifact is not expired and belongs to a run of this repository itself, not a fork's;

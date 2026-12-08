@@ -197,18 +197,26 @@ class Workflow(unittest.TestCase):
     """The wiring in ci.yml that the script cannot check for itself."""
     TEXT = WORKFLOW.read_text()
 
-    def plan_step(self):
-        i = self.TEXT.index("      - id: reuse")
-        return self.TEXT[i:self.TEXT.index("\n      - name:", i + 1)]
+    def reuse_steps(self):
+        """The `reuse` step of each suite job (`tests`, then `mise-tests`), so a check holds for both and not only the first."""
+        out, i = [], 0
+        while (i := self.TEXT.find("      - id: reuse", i)) != -1:
+            out.append(self.TEXT[i:self.TEXT.index("\n      - name:", i + 1)])
+            i += 1
+        self.assertEqual(len(out), 2, "one reuse step in `tests` and one in `mise-tests`")
+        return out
 
     def test_the_step_passes_the_attempt_so_a_re_run_cannot_reuse(self):
-        self.assertIn('--attempt "$GITHUB_RUN_ATTEMPT"', self.plan_step())
+        for step in self.reuse_steps():
+            self.assertIn('--attempt "$GITHUB_RUN_ATTEMPT"', step)
 
     def test_a_crash_of_the_step_runs_the_suite_instead_of_failing_the_run(self):
-        self.assertIn("continue-on-error: true", self.plan_step())
+        for step in self.reuse_steps():
+            self.assertIn("continue-on-error: true", step)
 
     def test_the_answer_log_is_kept_as_an_artifact_per_job(self):
-        self.assertIn("XDG_STATE_HOME", self.plan_step())
+        for step in self.reuse_steps():
+            self.assertIn("XDG_STATE_HOME", step)
         self.assertIn("name: ci-reuse-log-tests", self.TEXT)
         self.assertIn("name: ci-reuse-log-mise-tests", self.TEXT)
         self.assertIn("state/ci-reuse/log.jsonl", self.TEXT)

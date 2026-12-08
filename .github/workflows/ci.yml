@@ -281,6 +281,16 @@ jobs:
           name: ci-reuse-log-tests
           path: ${{ runner.temp }}/state/ci-reuse/log.jsonl
           if-no-files-found: warn
+      # apt runs in the background beside setup-python, setup-node, the Pi SDK cache restore and the chezmoi install (about 10 s). This step takes /tmp/apt.lock in the foreground and starts apt with the
+      # lock's descriptor inherited, so the lock is held until apt ends and nothing can pass the wait step below before then. Its output goes to /tmp/apt.log, off this step's pipes.
+      - name: apt packages for the Linux suites, started in the background (zsh, lsof, rsync, openssh-server, bubblewrap)
+        if: ${{ steps.reuse.outputs.run == '' }}
+        run: |
+          set -eu
+          exec 9>/tmp/apt.lock
+          flock -x 9
+          rm -f /tmp/apt.rc
+          ( rc=0; sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/tmp/apt.log 2>&1 || rc=$?; echo "$rc" >/tmp/apt.rc ) </dev/null >/dev/null 2>&1 &
       - uses: actions/setup-python@v7
         if: ${{ steps.reuse.outputs.run == '' }}
         with:
@@ -310,16 +320,6 @@ jobs:
           scripts/ci-install-tool.sh chezmoi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
-      # apt runs in the background beside the chezmoi install and the Pi SDK cache restore (about 10 s). This step takes /tmp/apt.lock in the foreground and starts apt with the
-      # lock's descriptor inherited, so the lock is held until apt ends and nothing can pass the wait step below before then. Its output goes to /tmp/apt.log, off this step's pipes.
-      - name: apt packages for the Linux suites, started in the background (zsh, lsof, rsync, openssh-server, bubblewrap)
-        if: ${{ steps.reuse.outputs.run == '' }}
-        run: |
-          set -eu
-          exec 9>/tmp/apt.lock
-          flock -x 9
-          rm -f /tmp/apt.rc
-          ( rc=0; sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/tmp/apt.log 2>&1 || rc=$?; echo "$rc" >/tmp/apt.rc ) </dev/null >/dev/null 2>&1 &
       # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
       # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
       - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
