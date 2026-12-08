@@ -83,6 +83,8 @@
 1 tests/pi-patches/support/btw-ticket-probe-bundle.mjs
 1 tests/pi-patches/support/btw-ticket-probe.mjs
 3 tests/plane-sync/test_plane_sync_runs.py
+# prior-art-clone: deliberate waits that reproduce a hang (a held lock plus a SIGTERM timer, and a mutant check where TimeoutExpired is the pass condition)
+3 tests/prior-art-clone/test_prior_art_clone.py
 3 tests/qmd/test_export.py
 6 tests/qmd/test_refresh.py
 4 tests/qmd/test_schedule.py

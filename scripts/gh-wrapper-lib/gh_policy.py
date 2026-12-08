@@ -6,15 +6,18 @@ missing and what to run instead.
   pr create     refused unless the first line of the body is `Closes #N` or `Refs #N` and N is an open issue (not a pull request) of the repository.
   pr merge      refused with --merge or --rebase: every pull request lands as one squash commit.
   issue create  refused unless the body has the three parts Problem, Wanted and Done when, and the labels hold exactly one kind label.
-  issue close   refused unless a merged pull request is linked to the issue, or the close says --reason "not planned" and gives a --comment.
+  issue close   refused unless a merged pull request is linked to the issue, or the close says --reason "not planned" and gives a --comment, or it says
+                --reason completed with a --comment that cites a merged pull request in the repository that mentions the issue.
 
 It runs only where ~/.config/gh-wrapper/policy says `on` (the installer writes it from the profile: on for personal, off for the work Mac, whose repositories keep
-their own tracker rules). Every refusal, and every use of an exemption, is one line in <state>/gh-wrapper/policy.jsonl: {utc, rule, outcome (refused|exempt),
-class, kind (the exemption used, else null), who ($GH_CALLER, else null)}. Never a title, a body, an issue number or a repository.
+their own tracker rules). Every refusal, every use of an exemption, and every allowed `issue close` is one line in <state>/gh-wrapper/policy.jsonl: {utc, rule,
+outcome (refused|exempt|allowed), class, kind (the exemption or way used, else null; `check-error` for a close that crashed), pr (the cited pull request of a close
+allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null)}. Never a title, a body or an issue number; `pr` is the one place a repository is logged.
 
 The flags come from the wrapper's own parse (call.parsed): this layer has no flag table. A call whose flags the wrapper could not read is refused for these four
 commands, since nothing says whether it is a merge commit or an issue without a label. Issue and pull request state is read through the real gh (call.real).
-A layer's own failure never changes a call (gh_layers): only the Stop here does.
+A layer's own failure never changes a call (gh_layers): only the Stop here does. The one exception is `issue close`, which fails closed: a read that fails or a
+crash inside the close decision refuses the call (kind `check-error`); the other three rules keep the seam's fail-open behaviour on a bug.
 """
 import datetime
 import json
@@ -105,11 +108,72 @@ def exempt_pr(title, head):
             return kind
     return None
 
+CLOSE_REFUSAL = ("an issue closes only with a merged pull request linked to it (`Closes #N` in its body), or as `--reason \"not planned\"` with a `--comment` "
+                 "that says why, or `--reason completed` with a `--comment` that cites a merged pull request in this repository that mentions the issue.")
 
-def refusal(klass, flags, issue_state, linked_merged):
-    """The sentence to refuse with, or None to let the call go. `klass` is `pr create`, `pr merge`, `issue create` or `issue close`; `flags` the wrapper's parse.
-    `issue_state` and `linked_merged` are reads the caller makes only when the rule needs them: issue_state(n) is the (state, url) of issue n or an error string;
-    linked_merged() is True when a merged pull request is linked to the issue being closed."""
+# One scan, left to right, so a foreign reference is consumed whole and never leaves a bare `#N` behind. A number ends at a letter or digit (`#99` is not 9, a hex
+# colour `#5c6370` is not 5); `(#9)`, `#9.`, `#9,` and `**#9**` still match.
+_END = r"(?![A-Za-z0-9])"
+REFERENCE = re.compile(
+    r"(?P<url>https?://(?P<uhost>[^/\s]+)/(?P<urepo>[^/\s]+/[^/\s]+)/(?P<ukind>pull|issues)/(?P<unum>\d+))" + _END
+    + r"|(?<![\w./-])(?P<rrepo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<rnum>\d+)" + _END
+    + r"|(?<![\w/.#?&=-])#(?P<bnum>\d+)" + _END)
+
+
+def references(text):
+    """(kind, host, repo, number) for each reference in the text, in order: kind is `pull`, `issue`, `repo` (OWNER/REPO#N) or `bare` (#N); host and repo are None when
+    the text does not say (compared case-insensitively)."""
+    found = []
+    for m in REFERENCE.finditer(text):
+        if m.group("url"):
+            found.append(("pull" if m.group("ukind") == "pull" else "issue", m.group("uhost").casefold(), m.group("urepo").casefold(), int(m.group("unum"))))
+        elif m.group("rrepo"):
+            found.append(("repo", None, m.group("rrepo").casefold(), int(m.group("rnum"))))
+        else:
+            found.append(("bare", None, None, int(m.group("bnum"))))
+    return found
+
+
+def cited_prs(comment, host, repo, issue_n):
+    """The pull request numbers the comment cites in the issue's own repository, in order, once each. The issue itself and every other repository or host are dropped;
+    an `/issues/N` URL is never a pull request."""
+    host, repo = host.casefold(), repo.casefold()
+    numbers = []
+    for kind, h, r, n in references(comment):
+        if kind == "issue" or n == issue_n or n in numbers:
+            continue
+        if kind == "pull" and (h, r) != (host, repo):
+            continue
+        if kind == "repo" and r != repo:
+            continue
+        numbers.append(n)
+    return numbers
+
+
+def mentions_issue(text, host, repo, n):
+    """True when the text has a bare `#n` or an issue URL of this host and repository for n. `OWNER/REPO#n` is not a mention."""
+    host, repo = host.casefold(), repo.casefold()
+    return any((kind == "bare" and num == n) or (kind == "issue" and (h, r, num) == (host, repo, n)) for kind, h, r, num in references(text))
+
+
+def close_way(flags, linked_merged, cited_merged):
+    """(kind, pr) of the way this `issue close` is allowed, or (None, None). linked_merged() and cited_merged(comment) are reads, made only when the cheaper ways fail:
+    cited_merged returns the OWNER/REPO#N of a cited merged pull request that mentions the issue, or None."""
+    reason, comment = (values(flags, n) for n in ("reason", "comment"))
+    if reason and reason[-1] == "not planned" and any(c.strip() for c in comment):
+        return "not-planned", None
+    if linked_merged():
+        return "linked-pr", None
+    if reason and reason[-1] == "completed" and comment and comment[-1].strip():
+        pr = cited_merged(comment[-1])
+        if pr:
+            return "cited-merged-pr", pr
+    return None, None
+
+
+def refusal(klass, flags, issue_state):
+    """The sentence to refuse with, or None to let the call go. `klass` is `pr create`, `pr merge` or `issue create` (`issue close` is judged by judge_close); `flags` the wrapper's parse.
+    `issue_state` is a read the caller makes only when the rule needs it: issue_state(n) is the (state, url) of issue n or an error string."""
     if klass in ("pr create", "pr new"):
         body, problem = body_of(flags)
         if body is None:
@@ -140,13 +204,6 @@ def refusal(klass, flags, issue_state, linked_merged):
         if len(kinds) != 1:
             return ("the issue needs exactly one kind label from %s, and has %d: add `--label <one of them>`. A label the repository lacks is created with "
                     "`gh label create <name> -R OWNER/REPO`." % (", ".join(KIND_LABELS), len(kinds)))
-    elif klass == "issue close":
-        reason, comment = (values(flags, n) for n in ("reason", "comment"))
-        if reason and reason[-1] == "not planned" and any(c.strip() for c in comment):
-            return None
-        if not linked_merged():
-            return ("an issue closes only with a merged pull request linked to it (`Closes #N` in its body), or as `--reason \"not planned\"` with a `--comment` "
-                    "that says why.")
     return None
 
 
@@ -197,21 +254,58 @@ def read_issue(call, flags):
 
 
 def read_linked_merged(call, flags, positionals):
-    """True when a pull request that closes the issue is merged: the issue's own `closedByPullRequestsReferences`, then each one's state."""
+    """True when a pull request that closes the issue is merged: the issue's own `closedByPullRequestsReferences`, then each one's state. Anything unreadable is not linked."""
     def read():
         if not positionals:
             return False
         doc, _ = read_json(call, "issue", "view", positionals[0], *repo_args(flags), "--json", "closedByPullRequestsReferences")
-        for ref in (doc or {}).get("closedByPullRequestsReferences", []):
-            pr, _ = read_json(call, "pr", "view", ref.get("url", ""), "--json", "state")
-            if (pr or {}).get("state") == "MERGED":
+        refs = doc.get("closedByPullRequestsReferences") if isinstance(doc, dict) else None
+        for ref in refs if isinstance(refs, list) else []:
+            url = ref.get("url") if isinstance(ref, dict) else None
+            if not isinstance(url, str) or not url:
+                continue
+            pr, _ = read_json(call, "pr", "view", url, "--json", "state")
+            if isinstance(pr, dict) and pr.get("state") == "MERGED":
                 return True
         return False
     return read
 
 
-def log(rule, outcome, klass, kind=None, environ=os.environ):
-    entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind,
+ISSUE_URL = re.compile(r"^https?://([^/]+)/([^/]+/[^/]+)/issues/(\d+)$")
+
+
+def read_cited_merged(call, flags, positionals):
+    """cited_merged(comment): the OWNER/REPO#N of the first pull request the comment cites that is merged, in the issue's repository, and mentions the issue; else None.
+    Every read that fails or comes back in an unexpected shape counts as no."""
+    def read(comment):
+        if not positionals:
+            return None
+        doc, _ = read_json(call, "issue", "view", positionals[0], *repo_args(flags), "--json", "number,url")
+        if not isinstance(doc, dict) or not isinstance(doc.get("number"), int) or isinstance(doc.get("number"), bool) or not isinstance(doc.get("url"), str):
+            return None
+        m = ISSUE_URL.match(doc["url"])
+        if not m or int(m.group(3)) != doc["number"]:
+            return None
+        host, repo, number = m.group(1), m.group(2), doc["number"]
+        for n in cited_prs(comment, host, repo, number):
+            pr, _ = read_json(call, "pr", "view", str(n), "-R", "%s/%s" % (host, repo), "--json", "state,title,body")
+            if not isinstance(pr, dict) or pr.get("state") != "MERGED":
+                continue
+            text = "\n".join(v if isinstance(v, str) else "" for v in (pr.get("title"), pr.get("body")))
+            if mentions_issue(text, host, repo, number):
+                return "%s#%d" % (repo, n)
+        return None
+    return read
+
+
+def judge_close(call, flags, positionals):
+    """(sentence or None, kind, pr) for an `issue close`: the refusal, or None to let it go; kind and pr are what the log says."""
+    kind, pr = close_way(flags, read_linked_merged(call, flags, positionals), read_cited_merged(call, flags, positionals))
+    return (None, kind, pr) if kind else (CLOSE_REFUSAL, None, None)
+
+
+def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ):
+    entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind, "pr": pr,
              "who": environ.get("GH_CALLER")}
     state = os.path.join(environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "gh-wrapper")
     try:
@@ -243,7 +337,24 @@ def before(call):
         if kind:
             log(rule, "exempt", call.klass, kind)
             return
-    sentence = refusal(call.klass, flags, read_issue(call, flags), read_linked_merged(call, flags, positionals))
+    if call.klass == "issue close":
+        judge_issue_close(call, rule, flags, positionals)
+        return
+    sentence = refusal(call.klass, flags, read_issue(call, flags))
     if sentence:
         log(rule, "refused", call.klass)
+        raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s" % (call.klass, sentence))
+
+
+def judge_issue_close(call, rule, flags, positionals):
+    """`issue close` fails closed: the seam lets a call go when a layer crashes, so a crash here is turned into the refusal."""
+    try:
+        sentence, kind, pr = judge_close(call, flags, positionals)
+    except Exception:
+        sentence, kind, pr = CLOSE_REFUSAL, "check-error", None
+    try:
+        log(rule, "refused" if sentence else "allowed", call.klass, kind=kind, pr=pr)
+    except Exception:
+        pass      # a log that cannot be written never changes the call
+    if sentence:
         raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s" % (call.klass, sentence))
