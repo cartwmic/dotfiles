@@ -294,7 +294,6 @@ const HEADER = 'steward-obligations: unvouched leads, check live state before ac
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner');
 const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
 const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setSettle('ok'); };
-const settleRows = () => (fs.existsSync(settleLog) ? fs.readFileSync(settleLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [a, b)\nprev_cost_usd: 1.5', counts: {} };
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
 script.answer = () => 'ack';

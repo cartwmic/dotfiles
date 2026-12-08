@@ -2247,8 +2247,7 @@ for (const [what, childRuns, alerts] of [['a child with only completed runs', [{
   childRuns.forEach((cr, i) => rows.runs.push({ id: `r-child-${i}`, thread: 'child-x', ...cr }));
   rows.subagents.push({ id: 'sa-reused', thread: 'chat-parent', child: 'child-x', status: 'running', ago: 90 });
   makeT3Db(t3DbFile, rows);
-  const r = await runAsync(WD, {});
-  if (alerts) oneAlert(`orphan: ${what}`, r, 'orphaned subagent sa-reused (app_owned) still running');
+  if (alerts) oneAlert(`orphan: ${what}`, await runAsync(WD, {}), 'orphaned subagent sa-reused (app_owned) still running');
   else await stillQuiet(`stale subagent: ${what}`);
   same([newestScan().orphanSubagents, / 1 orphaned, 0 stale \(child idle\)/.test(newestScan().threads), / 0 orphaned, 1 stale \(child idle\)/.test(newestScan().threads)], [alerts ? 1 : 0, alerts, !alerts], `${what}: the orphan count and the scan line (${newestScan().threads})`);
 }
