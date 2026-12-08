@@ -2039,7 +2039,7 @@ fresh12();
 fresh12();
 {
   const rows = healthyDbRows();
-  const stuckId = `chat-stuck-${'a1b2c3d4-'.repeat(13)}`; // a real thread id is ~130 characters: the scan line carries all of it
+  const stuckId = `chat-stuck-${'a1b2c3d4-'.repeat(20)}`; // a real thread id is ~130 characters: the scan line carries all of it
   rows.threads.push({ id: stuckId, title: 'Stuck thread', ago: 45 });
   rows.runs.push({ id: 'r-stuck', thread: stuckId, status: 'waiting' });
   makeT3Db(t3DbFile, rows);
