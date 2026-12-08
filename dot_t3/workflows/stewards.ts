@@ -326,10 +326,15 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("06:00"),
     period: DAILY,
     project: SCRATCH_PROJECT,
+    // The scan takes about 12 minutes (about 4,000 posts), so the turn needs more than the 10-minute default.
+    timeout: "30 minutes",
     task:
-      "Daily scan of Michael's X list for blocklist and bot-phrase candidates: accounts and posts of the last 24 hours that look like bots, spam or engagement bait (repeated stock phrases, reply-guy templates, crypto or giveaway pitches), each with its link and one line on why. " +
-      "Read-only: never post, like, follow, block, mute or message; Michael decides what goes on the blocklist. If you cannot reach the list, say so in one line. " +
-      "Reply NONE if there are no candidates.",
+      "Daily scan of Michael's X list for bot-phrase candidates: accounts whose recent posts or replies hold the stock bot phrases (repeated phrases, reply-guy templates, crypto or giveaway pitches). " +
+      "You have no X tool. Use the x-list tool on this pod, which reads X through a saved login in a headless Chrome. Run it from ~/git/coordinator: `mkdir -p $HOME/tmp/x-scan/$(date +%F) && tools/x-list/x-chrome ensure && XDG_STATE_HOME=$HOME/tmp/x-scan/$(date +%F) node --experimental-strip-types tools/x-list/main.ts scan`. Use a new folder for each day (the date), because the scan never lists an account that is already in an undecided batch in its state folder. " +
+      "Start it as a background command and wait for it to end (it takes about 12 minutes). It prints `scan: <pass id>`, `result:`, `read:` and `candidates: N`. " +
+      "When N is above 0, read the `scan-candidate` rows for that pass id in $HOME/tmp/x-scan/<today's date>/x-list/log.jsonl, and for each account give the link https://x.com/<handle>, the matched phrases and one line on why. Reply NONE when N is 0. " +
+      "Run only `x-chrome ensure` and `scan`: never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`. Read-only: never post, like, follow, block, mute or message; Michael decides what goes on the blocklist. " +
+      "If the scan does not finish with `result: done` (Chrome does not start, the login has expired, X stopped it), say so in one line with the reason it printed.",
   },
   {
     name: "steward-x-list-audit",
@@ -338,9 +343,14 @@ const STEWARDS: StewardSpec[] = [
     period: DAILY,
     weekday: 0,
     project: SCRATCH_PROJECT,
+    // 40 profile reads at about 8 seconds each, plus the verdicts.
+    timeout: "30 minutes",
     task:
-      "Weekly audit of the X blocklist (it runs on Sundays): check that the accounts on it really are AI slop or automated. Take up to 30 names added since the last audit and 10 older ones at random, read each account's bio and recent posts, and give a verdict per name (correct, doubtful, or wrong) with one line on why. " +
-      `${SCOUT_RULE} Never block, unblock, follow, like or post; Michael decides what changes. If you cannot reach X, say so in one line. Reply HEALTHY if every name looks right, otherwise list only the doubtful and wrong ones.`,
+      "Weekly audit of the X blocklist (it runs on Sundays): check that the accounts on it really are AI slop or automated. " +
+      "You have no X tool. The blocklist is the `settled` entries with `how` = `blocked` in ~/.local/state/x-list/state.json (each has `handle` and `at`). Pick up to 30 handles with the latest `at` that the last audit did not read (the `audit-read` rows of the last run in ~/.local/state/x-chrome/audit-read.jsonl list what it read), plus 10 older ones at random, and write them one per line to $HOME/tmp/x-audit/names.txt (run `mkdir -p $HOME/tmp/x-audit` first). " +
+      "Then run from ~/git/coordinator: `tools/x-list/x-chrome ensure && node --experimental-strip-types tools/x-list/main.ts audit-read --handles-file $HOME/tmp/x-audit/names.txt --out $HOME/tmp/x-audit/reads.json`. Start it as a background command and wait for it to end (40 profiles take 5 to 12 minutes). " +
+      "Read $HOME/tmp/x-audit/reads.json (bio and up to 5 recent posts per handle; read any `note` and `stop`) and give a verdict per name (correct, doubtful, or wrong) with one line on why. " +
+      `${SCOUT_RULE} The one exception is the files under $HOME/tmp/x-audit. Run only \`x-chrome ensure\` and \`audit-read\`: never run \`pass\`, \`phrase-block\`, \`phrase-decline\`, \`enable-blocking\` or \`import-session\`, and never block, unblock, follow, like or post; Michael decides what changes. If audit-read stops or cannot reach X, say so in one line with the reason. Reply HEALTHY if every name looks right, otherwise list only the doubtful and wrong ones.`,
   },
   {
     name: "steward-token-efficiency",

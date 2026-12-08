@@ -34,7 +34,7 @@ const scoutModel = modelOf(seatModels.scout);
 const first = await runAsync('steward-x-list', {});
 same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
-same(c1.timeout, '10 minutes', 'the default turn timeout is unchanged');
+same(c1.timeout, '30 minutes', 'the x-list scan turn gets 30 minutes (the scan takes about 12)');
 same(c1.model, scoutModel, 'steward runs on the scout seat model from seats/models.json');
 if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-x-list') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
 if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
@@ -99,6 +99,7 @@ same(leftovers, [], 'temp files left beside steward-threads.json');
 fs.writeFileSync(threadsFile, '{not json');
 const healed = (await runAsync('steward-board-grooming', {}));
 if (healed.calls[0].opts.thread !== undefined || !saved()['steward-board-grooming']) fail('a damaged steward-threads.json must lead to a new thread and a rewritten file');
+same(healed.calls[0].opts.timeout, '10 minutes', 'a steward with no timeout of its own keeps the 10-minute default');
 
 // a damaged thread file is set aside, not dropped: one copy named by the hash of its bytes, the new thread saved to a clean file
 const threadsDir = path.dirname(threadsFile);
@@ -203,6 +204,10 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
       if (/publish nothing/i.test(brief)) fail(`${st} must not say "Publish nothing": ${brief}`);
       if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
+    // The scout loads no X tool or browser: the brief must name the x-list tool and keep the blocking commands out of reach.
+    if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block: ${brief}`);
+    if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read: ${brief}`);
+    if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
     if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
     if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
