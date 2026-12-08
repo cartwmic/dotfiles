@@ -213,7 +213,7 @@ def run_capped(argv, watch, cap_bytes, **popen_args):
                     return None, True
     finally:
         if proc is not None:
-            kill_group(proc)  # a run that did not end by itself (capped, interrupted): stop it and anything it started before the delete
+            kill_group(proc)  # a run that was cut short (interrupted, or left by an unplanned error): stop it and anything it started before the delete; a capped run was stopped above
 
 
 def start_failure(exc, name):
