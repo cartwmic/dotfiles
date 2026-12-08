@@ -178,7 +178,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
 | `tests/t3-service/` | The Linux T3 service unit script. |
-| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, change, stewards. |
+| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, change, stewards, decision (and the `scripts/decision-measures.py` numbers). |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
 | `tests/test-edit-check/` | `scripts/check-test-edits.py`: the check for a test edited so that it passes. |
 | `tests/tmp-on-disk/` | The Linux step that masks `tmp.mount` once, and not again. |

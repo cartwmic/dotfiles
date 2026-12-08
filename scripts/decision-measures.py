@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""decision-measures: the numbers that say whether the decision inbox (dot_t3/workflows/decision.ts, AGENT-146) works. Read-only.
+
+    python3 scripts/decision-measures.py [--log workflows.jsonl] [--db statev2.sqlite] [--main-thread ID] [--first 20]
+
+M1  wait per decision: stage `decision` rows `answered` (waitMs, per key).
+M2  share of answers that are `other` (a listed `other`, not a bad choice). Above 8 of any 20: the cards are the wrong shape.
+M3  answers by `answeredBy` (the page user's name versus the signalling chat thread's title). 0 page answers of the first 20: drop the page from the instructions.
+M6  bad chat signals: `answered` rows with choiceValid:false or reasonMissing:true. Above 2 of the first 20: P-26 is not being followed; tighten it first.
+M4  Coordinator messages in Main per day: text starts `Coordinator:` and not `Coordinator: URGENT:`.
+M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:`. Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
+M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import statistics
+import sys
+from pathlib import Path
+
+MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+
+
+def default_log() -> Path:
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(state) / "agent-ops" / "workflows.jsonl"
+
+
+def default_db() -> Path:
+    return Path.home() / ".t3/userdata/statev2.sqlite"
+
+
+def decision_rows(log: Path) -> list[dict]:
+    rows: list[dict] = []
+    if not log.is_file():
+        return rows
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("workflow") == "decision" and row.get("stage") == "decision":
+            rows.append(row)
+    return rows
+
+
+def answer_measures(rows: list[dict], first: int) -> dict:
+    answered = [r for r in rows if r.get("outcome") == "answered"]
+    window = answered[:first]
+    waits = [r["waitMs"] for r in answered if isinstance(r.get("waitMs"), (int, float))]
+    by: dict[str, int] = {}
+    for r in window:
+        by[str(r.get("answeredBy") or "(none)")] = by.get(str(r.get("answeredBy") or "(none)"), 0) + 1
+    other = sum(1 for r in window if r.get("choice") == "other" and r.get("choiceValid") is not False)
+    bad = sum(1 for r in window if r.get("choiceValid") is False or r.get("reasonMissing") is True)
+    return {
+        "opened": sum(1 for r in rows if r.get("outcome") == "opened"),
+        "answered": len(answered),
+        "timeouts": sum(1 for r in rows if r.get("outcome") == "timeout"),
+        "m1_wait_ms_median": int(statistics.median(waits)) if waits else None,
+        "m1_wait_ms_per_key": {str(r.get("key")): r.get("waitMs") for r in answered},
+        "m2_other_of_window": other,
+        "m3_answered_by": by,
+        "m6_bad_signals_of_window": bad,
+        "window": len(window),
+    }
+
+
+def day_counts(db: Path, thread: str) -> list[dict]:
+    uri = f"file:{db}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as err:
+        raise SystemExit(f"cannot open {db}: {err}")
+    try:
+        try:
+            cur = con.execute(
+                "with t as (select substr(created_at,1,10) d, coalesce(json_extract(payload_json,'$.text'),'') x "
+                "from orchestration_v2_projection_messages where thread_id=? and role='user') "
+                "select d, sum(x like 'Coordinator:%' and x not like 'Coordinator: URGENT:%') m4, "
+                "sum(x like 'URGENT:%' or x like 'Coordinator: URGENT:%') m5 from t group by d order by d desc limit 14",
+                (thread,),
+            )
+            return [{"day": d, "m4": int(a or 0), "m5": int(b or 0)} for d, a, b in cur.fetchall()]
+        except sqlite3.Error as err:
+            print(f"schema changed: {err}", file=sys.stderr)
+            raise SystemExit(1)
+    finally:
+        con.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--log", type=Path, default=default_log())
+    ap.add_argument("--db", type=Path, default=default_db())
+    ap.add_argument("--main-thread", default=MAIN_THREAD)
+    ap.add_argument("--first", type=int, default=20)
+    args = ap.parse_args(argv)
+    out = answer_measures(decision_rows(args.log), args.first)
+    out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if args.db.is_file() else "no T3 database at " + str(args.db)
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
