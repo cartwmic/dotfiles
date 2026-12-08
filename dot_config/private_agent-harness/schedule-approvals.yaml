@@ -111,11 +111,11 @@ schedules:
   qmd-refresh:
     kind: systemd-user-timer
     schedule: "every 60 min"
-    enabled: false
+    enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-03"
-    notes: "Hourly qmd-refresh (index update and embed under heavy-gate), then a check that no collection is empty. Unit: qmd-refresh.timer. Not a model call. PAUSED on Michael's word (2026-12-07): 'Keep the QMD refresh timer paused in the meantime', while the notes-search design runs. To turn it back on, set enabled: true on this row and run dotfiles-apply."
+    notes: "Hourly qmd-refresh (session export and qmd update only: embed and cleanup are off, keyword search), then a check that no collection is empty. Unit: qmd-refresh.timer. Not a model call. Paused on Michael's word 2026-12-07 while the notes-search design ran; turned back on as keyword-only on his choice at ask #1452 (QMD Slim part A, AGENT-141). To pause again, set enabled: false on this row and run dotfiles-apply. Embed back on: chezmoi data qmd.refresh.embed: true."
   plane-sync:
     kind: systemd-user-timer
     schedule: "every 15 minutes"

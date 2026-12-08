@@ -1,3 +1,11 @@
-# Managed by chezmoi (dot_config/qmd/refresh.conf.tmpl). Read by ~/.local/bin/qmd-refresh; see docs/qmd.md "Daily cleanup".
-# cleanup=on: the refresh job ends with `qmd cleanup` at most once per 24 h. Set chezmoi data qmd.refresh.cleanup: false and apply to turn it off.
+# Managed by chezmoi (dot_config/qmd/refresh.conf.tmpl). Read by ~/.local/bin/qmd-refresh; see docs/qmd.md "Daily cleanup" and "Embedding switch".
+# cleanup=on: the refresh job ends with `qmd cleanup` at most once per 24 h, but only while embed=on. Set chezmoi data qmd.refresh.cleanup: false and apply to turn it off.
 cleanup={{ includeTemplate "qmd_refresh_cleanup" . }}
+# embed=off: the refresh job runs `qmd-export` and `qmd update` only (keyword search, ask #1452): no `qmd embed`, no model check, no `qmd cleanup`.
+# Set chezmoi data qmd.refresh.embed: true and apply to turn it on. Any other value fails the render.
+{{- /* embed: "on" or "off". Local chezmoi data: qmd.refresh.embed (default false). Inline here, not a .chezmoitemplates/ file: tests/golden-effects/work-mac.jsonl pins every file there. */ -}}
+{{- $embed := dig "qmd" "refresh" "embed" false . | printf "%v" -}}
+{{- if not (has $embed (list "true" "false")) }}
+{{-   fail (printf "qmd.refresh.embed must be true or false, got %q" $embed) }}
+{{- end }}
+embed={{ if eq $embed "true" }}on{{ else }}off{{ end }}

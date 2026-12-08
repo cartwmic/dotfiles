@@ -52,16 +52,19 @@ collections:
     pattern: "**/*.md"
     context:
       /: Pi session transcripts (user and assistant text only, tool output omitted), frontmatter has the session id and cwd
+    includeByDefault: false
   claude-sessions:
     path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/claude-sessions
     pattern: "**/*.md"
     context:
       /: Claude Code session transcripts (user and assistant text only, tool output omitted), frontmatter has the session id and cwd
+    includeByDefault: false
   codex-sessions:
     path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/codex-sessions
     pattern: "**/*.md"
     context:
       /: Codex session transcripts (user and assistant text only, tool output omitted), frontmatter has the session id and cwd
+    includeByDefault: false
   recaps:
     path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/recaps
     pattern: "**/*.md"
