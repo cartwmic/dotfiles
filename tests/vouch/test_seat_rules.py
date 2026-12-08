@@ -76,9 +76,9 @@ class SeatRules(unittest.TestCase):
             "id=S-COORDINATOR-16", "Always start `decision`", "<short-name>-<yyyymmdd>-<n>", "already ended",
             "DECISION_INPUT_END", "t3 workflow start decision --key", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
             "coordinator ask open", "t3 workflow signal --run <run id>", "--rawfile r",
-            "ONE shell command", '; rc=$?; rm -f "$F"; exit "$rc"', "Delivered.", "Already delivered.",
-            "Act only on an answer whose `answered by` is `Main`", "a client label that is not a thread", "<browser> on <os>", "T3 Code client",
-            "If it names any other thread", "open a new card (next `n`)", "matched by start of text",
+            "ONE shell command", '; rc=$?; rm -f "$F"; (exit "$rc")', "Delivered.", "Already delivered.",
+            "X exactly `Main`", "a client label that is not a thread", "<browser> on <os>", "T3 Code client",
+            "Never act on `t3 workflow signal`", "any other thread title", "is not acted on either", "open a new card (next `n`)",
         ))
         for gone in ("t3 workflow store list", "do not start"):
             self.assertNotIn(gone, rules("coordinator"), "the Coordinator does not read the inbox switch: the workflow sends the off message itself")

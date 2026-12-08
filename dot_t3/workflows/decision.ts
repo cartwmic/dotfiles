@@ -21,6 +21,7 @@
 // `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail}. No outcome ends in `-failed`: off, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
+import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -35,14 +36,11 @@ const SWITCH_KEY = "decision-inbox";
 const RAW_MAX = 80;
 const THREAD_ID_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
 const BY_MAX = 80;
-// Deliberately narrow: the loader sandbox has no `URL`, but real T3 checks a link with URL.parse, so only a plain `http(s)://host[:port][/path]` is let through (no brackets, no `^`, no spaces; the port is checked in code).
-// Anything else is dropped: it costs a link on the card, never the card.
-const HTTP_URL = /^https?:\/\/[A-Za-z0-9._~-]+(?::(\d{1,5}))?(?:[/?#]\S*)?$/i;
-
+// A link is checked the way real T3 checks it: `URL.parse` (null on a bad url) and an http or https protocol. `node:url` loads in the workflow sandbox, as in change.ts.
+// Anything that fails is dropped: it costs a link on the card, never the card.
 function linkOk(url: string): boolean {
-  const m = HTTP_URL.exec(url);
-  if (!m) return false;
-  return m[1] === undefined || Number(m[1]) <= 65535;
+  const p = URL.parse(url)?.protocol;
+  return p === "http:" || p === "https:";
 }
 
 /** The links T3 accepts on a card: `{ label, url }`, a non-blank label and an http or https url. Anything else is dropped (T3 would pause the run with no card). */
@@ -124,10 +122,10 @@ export function judgeAnswer(value: unknown, choices: DecisionChoice[]): JudgedAn
   return { choice: given as string, reason: ownReason, ownReason, choiceValid: true, reasonMissing: needsReason && !hasReason, hasReason, rawChoice };
 }
 
-/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. A non-empty `answeredBy` (the signalling thread's title) goes on its OWN trailing line `(answered by <title>)`, never inline after the reason, so a reason cannot imitate it. The title is cut at 80 characters, so the Coordinator's allow-list matches by START of text. */
+/** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. The signalling thread's title goes on its OWN trailing line `(answered by <title>)` (`unknown` when T3 gave none), never inline after the reason, so a reason cannot imitate it. The line is always there. The title is cut at 80 characters. */
 export function replyText(key: string, j: JudgedAnswer, answeredBy = ""): string {
   const by = String(answeredBy).replace(/\s+/g, " ").trim().slice(0, BY_MAX);
-  const tail = by !== "" ? `\n(answered by ${by})` : "";
+  const tail = `\n(answered by ${by !== "" ? by : "unknown"})`;
   if (!j.choiceValid) {
     return `Decision ${key}: other. NOT A LISTED CHOICE "${j.rawChoice}"${j.ownReason !== "" ? `: ${j.ownReason}` : ""}. Ask Michael what he meant before acting.${tail}`;
   }
@@ -150,6 +148,7 @@ export function offNoticeText(p: { key: string; decision: string; recommendation
     lines.push(
       `Answer here in chat. Then forward your answer to the reply thread with: t3 thread send ${p.replyThreadId} - <<'DECISION_MSG_END'`,
       `Decision ${p.key}: <choice>. <reason>`,
+      "(answered by Main)",
       "DECISION_MSG_END",
     );
   } else {

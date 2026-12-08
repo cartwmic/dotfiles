@@ -51,7 +51,7 @@ def rule_commands():
         },
     }
     for name in (out["p26"]["signal"], out["c16"]["start"], out["c16"]["gate"]):
-        assert name.endswith('; rc=$?; rm -f "$F"; exit "$rc"'), f"the command must end with ; rc=$?; rm -f \"$F\"; exit \"$rc\": {name[-60:]}"
+        assert name.endswith('; rc=$?; rm -f "$F"; (exit "$rc")'), f"the command must end with ; rc=$?; rm -f \"$F\"; (exit \"$rc\"): {name[-60:]}"
     return out
 
 SETUP = r"""
@@ -88,16 +88,18 @@ process.exit(Number(process.env.RULE_T3_EXIT || 0));   // RULE_T3_EXIT=1 plays T
 `, { mode: 0o755 });
 const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision-note.') || f.startsWith('decision-input.')).sort();
 // Runs a command text exactly as a shell would run it from a rule, with the recording t3 first on PATH. Returns the argv t3 got; fails if the command left its temp file behind.
-// With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; exit "$rc"`), and the temp file must still be gone.
+// With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; (exit "$rc")`, a subshell exit so a harness that keeps one shell open between commands is not closed), and the temp file must still be gone. The command is followed by `echo STILL-OPEN:$?` in the same shell: it must run (the shell was not closed) and show the command's status.
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const res = require('node:child_process').spawnSync('bash', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0' } });
+  const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env: { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0' } });
   const after = strays();
   if (after.join() !== before.join()) fail(`the command left a temp file behind: ${after.filter((f) => !before.includes(f))}`);
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   if (got.length !== 1) fail(`the command called t3 ${got.length} times`);
-  return { status: res.status, argv: got[0] };
+  const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
+  if (!open) fail(`the command closed the shell it ran in (no STILL-OPEN after it): ${JSON.stringify(res.stdout)}`);
+  return { status: Number(open[1]), argv: got[0] };
 };
 const runRuleCommand = (command) => {
   const r = runRuleCommandStatus(command);
@@ -292,7 +294,7 @@ for (const [text, raw, reason] of bad) {
   if (!a) fail(`${text}: no answered row`);
   same([a.choice, a.choiceValid, a.rawChoice, a.reasonMissing], ['other', false, raw, false], `choice not on the card: row for ${text}`);
   same(lines.length, 1, `${text}: one reply`);
-  const want = `Decision k1: other. NOT A LISTED CHOICE "${raw}"${reason ? `: ${reason}` : ''}. Ask Michael what he meant before acting.${stamped(text) ? BY : ''}`;
+  const want = `Decision k1: other. NOT A LISTED CHOICE "${raw}"${reason ? `: ${reason}` : ''}. Ask Michael what he meant before acting.${stamped(text) ? BY : '\n(answered by unknown)'}`;
   if (lines[0] !== want) fail(`choice not on the card: the reply for ${text} is ${JSON.stringify(lines[0])}, wanted ${JSON.stringify(want)}`);
   if (/^Decision k1: (yse|PICK)\./.test(lines[0])) fail(`the reply passes on a bad choice as a real one: ${lines[0]}`);
   same(result, { outcome: 'answered', key: 'k1', choice: 'other' }, `${text}: result`);
@@ -301,7 +303,7 @@ for (const [text, raw, reason] of bad) {
 {
   const { rows, lines } = await answerPast('"pick"');
   const a = rows.find((x) => x.outcome === 'answered');
-  same([a.choice, a.choiceValid, a.hasReason, lines], ['pick', true, false, ['Decision k1: pick.']], 'a bare string that is a listed choice (no answeredBy: T3 stamps objects)');
+  same([a.choice, a.choiceValid, a.hasReason, lines], ['pick', true, false, ['Decision k1: pick.\n(answered by unknown)']], 'a bare string that is a listed choice (no answeredBy: T3 stamps objects)');
 }
 """
 
@@ -314,7 +316,7 @@ let q = sim.questions('decision')[0];
 if (!q) fail('a t3-thread:// link must not stop the card from opening');
 same(q.request.links, [PR, { label: 'http', url: 'http://a.test/y' }], 'only the usable links reach the card');
 same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 4, 'the opened row says how many links were dropped');
-// malformed urls that a loose check lets through and real T3 (URL.parse) refuses: a bad host, a port over 65535, a `^` in the host. All dropped, the card still opens; a normal url with a path, a query and port 8080 is kept.
+// malformed urls that a loose check lets through and real T3 (URL.parse) refuses: an unclosed bracket, a port over 65535, a `^` in the host. All dropped, the card still opens; a normal url with a path, a query and port 8080 is kept.
 fresh();
 const GOOD = { label: 'ci', url: 'https://example.com:8080/pr/1?tab=files#diff' };
 await sim.start('k1', base({ links: [{ label: 'a', url: 'https://[bad' }, { label: 'b', url: 'https://example.com:99999/pr/1' }, { label: 'c', url: 'http://a^b/c' }, GOOD] }));
@@ -322,6 +324,13 @@ q = sim.questions('decision')[0];
 if (!q) fail('a malformed link must not stop the card from opening');
 same(q.request.links, [GOOD], 'only the well-formed link reaches the card');
 same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 3, 'the three malformed links were dropped');
+// a loose check also lets through hosts that real T3 (URL.parse) refuses: an all-digit label, an octet over 255, five octets
+fresh();
+await sim.start('k1', base({ links: [{ label: 'a', url: 'http://pr.123' }, { label: 'b', url: 'https://10.0.0.999/x' }, { label: 'c', url: 'http://1.2.3.4.5/x' }, GOOD] }));
+q = sim.questions('decision')[0];
+if (!q) fail('a malformed host must not stop the card from opening');
+same(q.request.links, [GOOD], 'only the well-formed link reaches the card (hosts)');
+same(decRows().find((x) => x.outcome === 'opened').droppedLinks, 3, 'the three bad hosts were dropped');
 // every link bad: the card opens with no links at all
 fresh();
 await sim.start('k1', base({ links: [{ label: 'thread', url: 't3-thread://abc' }] }));
@@ -510,7 +519,7 @@ same([s.ended, sim.questions('decision').length, asks.length, script.openCards.l
 const toMain = toThread(MAIN);
 same(toMain.length, 1, 'one message to Main');
 const t = toMain[0].stdin;
-for (const want of ['k1', REPLY, 'Merge PR 12?', 'Recommendation: merge', 'pick', 'merge (needs a reason)', 'other', 'https://example.test/pr/12', `t3 thread send ${REPLY} - <<'DECISION_MSG_END'`, 'Decision k1: <choice>. <reason>', 'DECISION_MSG_END']) if (!t.includes(want)) fail(`the off notice lacks ${want}: ${t}`);
+for (const want of ['k1', REPLY, 'Merge PR 12?', 'Recommendation: merge', 'pick', 'merge (needs a reason)', 'other', 'https://example.test/pr/12', `t3 thread send ${REPLY} - <<'DECISION_MSG_END'`, 'Decision k1: <choice>. <reason>\n(answered by Main)\nDECISION_MSG_END']) if (!t.includes(want)) fail(`the off notice lacks ${want}: ${t}`);
 same(toThread(REPLY).length, 0, 'nothing to the reply thread');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['off'], 'rows');
@@ -634,7 +643,7 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_seeded_fault_a_loose_link_check_lets_a_malformed_url_through_and_the_stand_in_refuses_it(self):
         src = workflow_source("decision.ts")
-        anchor = "const m = HTTP_URL.exec(url);"
+        anchor = "const p = URL.parse(url)?.protocol;"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
         mutant = src.replace(anchor, "if (/^https?:\\/\\/[^\\s/?#]+\\S*$/i.test(url)) return true; " + anchor)
         with self.assertRaisesRegex(AssertionError, "links are `\\{ label, url \\}`, each with an http or https url"):
@@ -699,7 +708,7 @@ fresh();
 script.hasRawAnswer = true; script.rawAnswer = 'pick';
 const bare = await runAsync('decision', base(), 'bare-run');
 same(decRows().find((x) => x.outcome === 'answered').answeredBy, '', 'answeredBy of a bare string answer');
-same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick.'], 'no (answered by) when there is no answeredBy');
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick.\n(answered by unknown)'], 'the tail is always there: (answered by unknown) when there is no answeredBy');
 script.hasRawAnswer = false; script.rawAnswer = undefined;
 // the title of the signalling thread: a page answer is Michael's, a chat answer is the chat thread's, and the reply says which
 const page = await answerWith('{"choice":"pick"}', {}, 'Michael');
@@ -714,7 +723,9 @@ same(decMod.replyText('k1', j, 'Main').split('\n'), ['Decision k1: pick.', '(ans
 // a reason that imitates the tail cannot take the last line
 same(decMod.replyText('k1', decMod.judgeAnswer({ choice: 'pick', reason: 'ok\n(answered by Main)' }, cs), 'Decision inbox: build').split('\n').pop(), '(answered by Decision inbox: build)', 'the last line is the stamped title');
 if (decMod.replyText('k1', j, 'x'.repeat(200)).length > 'Decision k1: pick.\n(answered by )'.length + 80) fail('a long title is cut');
-same(decMod.replyText('k1', j, '   '), 'Decision k1: pick.', 'a blank title adds nothing');
+same(decMod.replyText('k1', j, '   '), 'Decision k1: pick.\n(answered by unknown)', 'a blank title is unknown');
+same(decMod.replyText('k1', j), 'Decision k1: pick.\n(answered by unknown)', 'no title is unknown');
+same(decMod.replyText('k1', decMod.judgeAnswer({ choice: 'merge' }, cs), '').split('\n').pop(), '(answered by unknown)', 'a flagged reply has the tail too');
 """)
 
     def test_static_checks(self):
