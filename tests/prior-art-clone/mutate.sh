@@ -60,6 +60,21 @@ run "no nice" "if shutil.which(tool[0]) for word in tool" "if False for word in 
 run "no backoff" "self.interval = max(self.floor, 4 * took)" "self.interval = self.floor"
 run "no home check" 'if home != Path("/") and Path(base).is_relative_to(home):' "if False:"
 run "no du error handling" "except OSError:  # no du to run" "except ZeroDivisionError:  # no du to run"
+run "no guard on a stderr nobody reads" "    except OSError:
+        sys.stderr = open(os.devnull" "    except ZeroDivisionError:
+        sys.stderr = open(os.devnull"
+run "no guard around the cleanup before the delete" '            except Interrupted as exc:
+                code, outcome = exc.code, "interrupted"
+    finally:' '            except ZeroDivisionError:
+                pass
+    finally:'
+run "du output read as text" "stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout" "capture_output=True, text=True).stdout"
+run "no delete after a failed permission reset" "        pass
+    try:
+        shutil.rmtree(folder)" "        return not os.path.lexists(folder), True
+    try:
+        shutil.rmtree(folder)"
+run "a missing git logged as a failed command" 'code, outcome = start_failure(exc, git), "clone-failed"' 'code, outcome = start_failure(exc, git), "cmd-failed"'
 run "no signal code mapping" "code = 128 - code if code < 0 else code" "code = code"
 
 echo "=== mutants that stayed green: $survived; not applied or suite not green: $broken"
