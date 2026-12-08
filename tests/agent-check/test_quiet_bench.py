@@ -3,10 +3,12 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import closing, redirect_stderr, redirect_stdout
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -285,6 +287,40 @@ class QuietBenchTests(unittest.TestCase):
         self.assertEqual(out, out2)
         with closing(sqlite3.connect(out)) as con:
             self.assertEqual(con.execute("SELECT count(*) FROM orchestration_v2_projection_threads").fetchone()[0], 1)
+
+    def test_replay_db_never_replaces_the_source_database(self):
+        with open(self.db, "rb") as fh:
+            before = fh.read()
+        for out in (self.db, os.path.join(self.tmp, ".", os.path.basename(self.db))):
+            code, _, err = self.run_main(["replay-db", "t1", "--before", CUT, "--out", out, "--db", self.db])
+            self.assertEqual(code, 2)
+            self.assertIn("refusing", err)
+            self.assertEqual(self.rows()[-1]["outcome"], "usage")
+        link = os.path.join(self.tmp, "link.sqlite")
+        os.symlink(self.db, link)
+        code, _, _ = self.run_main(["replay-db", "t1", "--before", CUT, "--out", link, "--db", self.db])
+        self.assertEqual(code, 2)
+        with open(self.db, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertTrue(os.path.exists(link))
+
+    def test_replay_db_will_not_delete_an_existing_file_outside_the_temp_dir(self):
+        elsewhere = tempfile.mkdtemp()  # stands in for the temp dir; self.tmp is then "outside" it
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        keep = os.path.join(self.tmp, "precious.sqlite")
+        with open(keep, "w") as fh:
+            fh.write("not yours")
+        with mock.patch.object(qb.tempfile, "gettempdir", return_value=elsewhere):
+            code, _, err = self.run_main(["replay-db", "t1", "--before", CUT, "--out", keep, "--db", self.db])
+        self.assertEqual(code, 2)
+        self.assertIn("outside the temp dir", err)
+        with open(keep) as fh:
+            self.assertEqual(fh.read(), "not yours")
+
+    def test_one_call_does_not_leak_its_counts_into_the_next_row(self):
+        self.run_main(["replay-db", "t1", "--before", CUT, "--out", os.path.join(self.tmp, "a.sqlite"), "--db", self.db])
+        self.run_main(["report"])
+        self.assertNotIn("tables", self.rows()[-1])
 
     def test_small_helpers_reject_what_is_not_theirs(self):
         self.assertEqual(qb.author("system", None), "unknown")

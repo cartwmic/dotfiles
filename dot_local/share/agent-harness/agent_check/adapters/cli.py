@@ -108,7 +108,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, churn, mode, bench).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, churn, quiet, mode, bench).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 

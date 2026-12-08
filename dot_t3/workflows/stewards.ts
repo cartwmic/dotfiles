@@ -1922,6 +1922,8 @@ FROM orchestration_v2_projection_messages m WHERE m.thread_id = ${sqlQuote(item.
     let sendFailed = false;
     let noticeText = "";
     let sendWhy = "";
+    let sendDetail = ""; // sendToThread's own bounded reason and route: they hold no message text, and without them a failed send cannot be diagnosed from the log
+    let sendRoute = "none";
     if (handoffs.length > 0) {
       const lines = handoffs.map((i) => {
         const f = facts.get(i.threadId) ?? {};
@@ -1936,7 +1938,10 @@ FROM orchestration_v2_projection_messages m WHERE m.thread_id = ${sqlQuote(item.
           sendFailed = true;
           sendWhy = "no Coordinator thread id; the notice was not sent";
         } else {
-          sendFailed = !(await sendToThread(runIntentCommand, coordinator, noticeText)).ok;
+          const sent = await sendToThread(runIntentCommand, coordinator, noticeText);
+          sendFailed = !sent.ok;
+          sendDetail = sent.ok ? "" : sent.detail;
+          sendRoute = sent.route;
           sendWhy = "the notice to the Coordinator could not be sent; the next tick tries again";
         }
         result.notice = sendFailed ? "send-error" : "sent";
@@ -1965,7 +1970,7 @@ FROM orchestration_v2_projection_messages m WHERE m.thread_id = ${sqlQuote(item.
       ...skipped.map((threadId) => ({ threadId, outcome: "skipped" })),
     ];
     log("judged", `${verdicts.length} judged, ${handoffs.length} handoff, ${errored.length} failed${problem ? `; could not save the alerted file: ${problem}` : ""}`, { threads, notice: opts.proof ? noticeText || "none" : result.notice });
-    if (sendFailed) log("send-error", sendWhy, { threads: handoffs.map((i) => i.threadId) });
+    if (sendFailed) log("send-error", sendWhy, { threads: handoffs.map((i) => i.threadId), route: sendRoute, sendDetail });
     return result;
   } catch (err) {
     result.errors = items.length;
@@ -2316,9 +2321,9 @@ workflow(
         Effect.gen(function* () {
           return yield* Effect.promise(() =>
             judgeQuiet(Date.now(), quietItems.map((i) => ({ threadId: i.threadId, msgId: i.msgId, step: i.step, quietMinutes: i.quietMinutes })), {
-              t3Db: payload.proof ? payload.proof.t3Db : watchdogPathsNow.t3Db,
-              alertedPath: payload.proof ? payload.proof.alertedPath : watchdogPathsNow.alertedPath,
-              proof: payload.proof !== undefined,
+              t3Db: payload?.proof ? payload.proof.t3Db : watchdogPathsNow.t3Db,
+              alertedPath: payload?.proof ? payload.proof.alertedPath : watchdogPathsNow.alertedPath,
+              proof: payload?.proof !== undefined,
             }),
           );
         }),

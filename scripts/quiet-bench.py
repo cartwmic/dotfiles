@@ -23,6 +23,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -191,11 +192,29 @@ def shift_iso(text, delta):
     return ISO_RE.sub(one, text)
 
 
+def unsafe_out(out, db):
+    """Why --out may not be written, or None. The script removes an existing --out before it builds the scratch database, and --db defaults to the live T3 database,
+    so --out is never the --db file (same path or same file), and an existing --out is only replaced when it sits under the temp dir (where scratch files live)."""
+    if os.path.realpath(out) == os.path.realpath(db):
+        return "--out is the --db file; refusing to replace the source database"
+    if os.path.exists(out):
+        if os.path.exists(db) and os.path.samefile(out, db):
+            return "--out is the same file as --db; refusing to replace the source database"
+        tmp = os.path.realpath(tempfile.gettempdir())
+        if os.path.commonpath([tmp, os.path.realpath(out)]) != tmp:
+            return "--out exists outside the temp dir; refusing to delete a file this script did not make"
+    return None
+
+
 def cmd_replay_db(args):
     if not THREAD_ID_RE.match(args.thread):
         print("quiet-bench: the thread id has characters a thread id never has", file=sys.stderr)
         return 2, "usage"
     cutoff = args.before
+    refusal = unsafe_out(args.out, args.db)
+    if refusal:
+        print(f"quiet-bench: {refusal}", file=sys.stderr)
+        return 2, "usage"
     src = open_ro(args.db)
     if os.path.exists(args.out):
         os.remove(args.out)
@@ -360,6 +379,7 @@ def build_parser():
 
 def main(argv=None):
     started = time.time()
+    LOG_EXTRA.clear()  # a second in-process call must not carry the first call's counts
     cmd = (argv if argv is not None else sys.argv[1:])[:1]
     cmd = cmd[0] if cmd else ""
     try:

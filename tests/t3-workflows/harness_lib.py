@@ -2627,6 +2627,8 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   setSendMode('fail');
   const t = await tick(0);
   same([Object.keys(savedQuiet()), quietRows().some((r) => r.outcome === 'send-error')], [['q-sb'], true], 'quiet: a failed send keeps the done key and drops the handoff key');
+  const sendErr = quietRows().find((r) => r.outcome === 'send-error');
+  same([sendErr && sendErr.route, typeof (sendErr && sendErr.sendDetail), sendErr && sendErr.sendDetail !== ''], ['direct', 'string', true], 'quiet: a send-error row says which route failed and why (the bounded reason sendToThread gave)');
   const scan = await stewardsMod.scanCandidates(T0 + 10 * MIN);
   same([scan.workflowFailures, scan.notifyFailures, scan.agentCheckErrors, scan.crashedRuns], [0, 0, 0, 0], 'quiet: a send-error is no workflow failure and no fault');
   setSendMode('ok');
@@ -2651,9 +2653,10 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   // A lone poison thread: backoff 30, 60, 120, 240; never more than 2 error rows in any 62 minutes; never reaches the shared threshold of 5.
   qfresh([{ id: 'q-p', quiet: 70 }], { fail: ['q-p'] });
   const maxErr = [];
-  for (let k = 0; k <= 36; k++) { const t = await tick(k * 10); maxErr.push(t.found.agentCheckErrors); }
+  for (let k = 0; k <= 80; k++) { const t = await tick(k * 10); maxErr.push(t.found.agentCheckErrors); }
   const rows = acQuiet().filter((r) => r.outcome === 'error');
-  same([maxIn(rows, W62) <= 2, Math.max(...maxErr) < 5, rows.length <= 5], [true, true, true], `quiet: a lone poison thread writes at most 2 error rows in any 62 minutes (rows ${rows.map((r) => (Date.parse(r.utc) - T0) / MIN)})`);
+  same([maxIn(rows, W62) <= 2, Math.max(...maxErr) < 5, rows.length <= 6], [true, true, true], `quiet: a lone poison thread writes at most 2 error rows in any 62 minutes (rows ${rows.map((r) => (Date.parse(r.utc) - T0) / MIN)})`);
+  same(maxIn(rows.slice(3), W62) <= 1, true, `quiet: after the first few tries a failing thread writes at most 1 error row an hour (rows ${rows.map((r) => (Date.parse(r.utc) - T0) / MIN)})`);
   same(quietRows().some((r) => r.outcome === 'judged' && (r.threads || []).some((t) => t.verdict)), false, 'quiet: a poison thread never gets a verdict');
   // the same across a step boundary with a first step of 90 (the case a per-key delay broke)
   qfresh([{ id: 'q-p', quiet: 95 }], { fail: ['q-p'] }); process.env.WATCHDOG_QUIET_MINUTES = '90';
