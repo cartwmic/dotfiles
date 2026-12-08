@@ -18,6 +18,7 @@ run "no delete" "cleaned, safe = remove_folder(folder, base, made)" "cleaned, sa
 run "no cap" "if watch.bytes() > cap_bytes:" "if False:"
 run "no signal handler" "signal.signal(sig, on_signal)" "pass"
 run "no read at process end" "return code, watch.bytes() > cap_bytes" "return code, False"
+run "no signal mask" "signal.pthread_sigmask(signal.SIG_BLOCK, held)" "pass"
 run "no group kill" "        if proc is not None:
             kill_group(proc)" "        if proc is not None and proc.poll() is None:
             kill_group(proc)"
