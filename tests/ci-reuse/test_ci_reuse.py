@@ -207,16 +207,39 @@ class Workflow(unittest.TestCase):
     def test_a_crash_of_the_step_runs_the_suite_instead_of_failing_the_run(self):
         self.assertIn("continue-on-error: true", self.plan_step())
 
-    def test_the_answer_log_is_kept_as_an_artifact(self):
+    def test_the_answer_log_is_kept_as_an_artifact_per_job(self):
         self.assertIn("XDG_STATE_HOME", self.plan_step())
-        self.assertIn("name: ci-reuse-log", self.TEXT)
+        self.assertIn("name: ci-reuse-log-tests", self.TEXT)
+        self.assertIn("name: ci-reuse-log-mise-tests", self.TEXT)
         self.assertIn("state/ci-reuse/log.jsonl", self.TEXT)
 
-    def test_the_heavy_jobs_wait_for_plan_and_run_only_without_a_found_run(self):
-        self.assertEqual(self.TEXT.count("needs: plan"), 2)
-        # and never on a pull request, which gets only the fast job
-        self.assertEqual(self.TEXT.count("if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}"), 2)
+    def test_there_is_no_plan_job_and_each_suite_job_asks_for_itself(self):
+        self.assertNotIn("needs: plan", self.TEXT)
+        self.assertNotIn("needs.plan", self.TEXT)
+        self.assertEqual(self.TEXT.count("      - id: reuse"), 2)
+        # never on a pull request, which gets only the fast job
+        self.assertEqual(self.TEXT.count("    if: ${{ github.event_name != 'pull_request' }}\n    permissions:"), 2)
 
+    def test_both_suite_jobs_may_read_actions_or_a_403_would_turn_reuse_off(self):
+        # ci-reuse.py swallows a 403 (it answers "run"), so the permission is a wiring fact, not something the script can check.
+        self.assertEqual(self.TEXT.count("      actions: read # the reuse step's artifact and run lookups"), 2)
+
+    def job_steps_after_reuse(self, name):
+        start = self.TEXT.index(f"\n  {name}:\n")
+        end = self.TEXT.find("\n  # ", start + 1)
+        job = self.TEXT[start:end if end != -1 else None]
+        steps = job.split("\n      - ")[1:]
+        at = [i for i, s in enumerate(steps) if s.startswith("id: reuse")][0]
+        return steps[at + 1:]
+
+    def test_every_step_after_the_reuse_answer_runs_only_while_it_is_empty(self):
+        for name in ("tests", "mise-tests"):
+            steps = self.job_steps_after_reuse(name)
+            self.assertGreater(len(steps), 4, name)
+            for s in steps:
+                if "github.event_name == 'pull_request'" in s or "github.event_name == 'push'" in s:
+                    continue   # pull-request-only steps are dead here, and the upload of the answer log must run after any answer
+                self.assertIn("steps.reuse.outputs.run == ''", s, f"{name}: {s.splitlines()[0]}")
 
 if __name__ == "__main__":
     unittest.main()
