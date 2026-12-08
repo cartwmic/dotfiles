@@ -203,7 +203,7 @@ class PriorArtClone(Harness):
     def test_a_bad_cap_is_refused(self):
         code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="lots")
         self.assertEqual(code, 2)
-        self.assertIn("must be numbers above zero", err)
+        self.assertIn("must be finite numbers above zero", err)
         self.assertEqual(self.folders(), [])
 
     def test_a_clone_that_finishes_inside_one_wait_is_still_held_to_the_cap(self):
@@ -362,7 +362,7 @@ class RedControls(Harness):
         self.script = copy
 
     def test_without_the_delete_the_folder_is_left_behind(self):
-        self.mutant("cleaned, safe = remove_folder(folder, base)", "cleaned, safe = False, True")
+        self.mutant("cleaned, safe = remove_folder(folder, base, made)", "cleaned, safe = False, True")
         self.run_to_end(["file:///x/one", "--", "true"])
         self.assertEqual(len(self.folders()), 1)
 
@@ -424,7 +424,7 @@ class RedControls(Harness):
         self.assertGreaterEqual(time.monotonic() - started, 0.9)  # the run was not stopped: it went on for the whole second (the final read still reports it)
 
     def test_without_the_home_check_the_run_goes_ahead_in_the_home_folder(self):
-        self.mutant('if home != Path("/") and Path(base).resolve().is_relative_to(home):', "if False:")
+        self.mutant('if home != Path("/") and Path(base).is_relative_to(home):', "if False:")
         home = self.root / "home"
         (home / "tmp").mkdir(parents=True)
         code, _out, _err = self.run_to_end(["file:///x/one", "--", "true"], HOME=str(home), TMPDIR=str(home / "tmp"))
@@ -432,7 +432,7 @@ class RedControls(Harness):
 
     def test_without_the_folder_check_the_refusal_is_gone(self):
         # shutil.rmtree itself refuses a symlink, so the victim survives either way; the check is what says so and logs it.
-        self.mutant(" and not Path(folder).is_symlink()", "")
+        self.mutant("return (stat.S_ISDIR(now.st_mode) and (now.st_dev, now.st_ino) == made and", "return (True or")
         victim = self.tmp / "prior-art-victim"
         victim.mkdir()
         (victim / "precious").write_text("keep\n")
