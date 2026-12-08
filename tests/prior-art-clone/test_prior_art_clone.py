@@ -1,0 +1,267 @@
+"""Black-box tests for dot_local/bin/executable_prior-art-clone.
+
+The real command runs with a stub `git` (PRIOR_ART_GIT) that writes a known number of MiB, so no network is needed. Each test drives the command the way an
+agent does (`prior-art-clone URL -- CMD`) and reads what is left on disk and in the log afterwards.
+
+The RED controls run a copy of the command with one protection cut out (the delete, the cap, the signal handler) and assert the failure the protection
+prevents, so each test is shown to bite.
+
+    python3 -m unittest discover -s tests/prior-art-clone -v
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_prior-art-clone"
+
+STUB_GIT = """#!/bin/sh
+# git clone --quiet --depth 1 --single-branch --no-tags -- URL DEST
+[ "$1" = clone ] || exit 64
+for dest; do :; done
+echo "$dest" >> "$STUB_DIR/calls"
+echo $$ > "$STUB_DIR/pid"
+if [ "$STUB_MODE" = fail ]; then echo "fatal: repository not found" >&2; exit 128; fi
+mkdir -p "$dest"
+dd if=/dev/zero of="$dest/blob" bs=1048576 count="${STUB_MIB:-1}" 2>/dev/null
+if [ "$STUB_MODE" = hang ]; then exec sleep 600; fi
+"""
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class Harness(unittest.TestCase):
+    """A scratch temp directory, a stub git and helpers to run the command."""
+
+    script = SCRIPT
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="pac-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tmp = self.root / "tmp"
+        self.tmp.mkdir()
+        self.stub = self.root / "stub"
+        self.stub.mkdir()
+        self.log = self.root / "state" / "prior-art.jsonl"
+        git = self.root / "git"
+        git.write_text(STUB_GIT)
+        git.chmod(0o755)
+        self.env = dict(os.environ, TMPDIR=str(self.tmp), PRIOR_ART_GIT=str(git), PRIOR_ART_LOG=str(self.log), PRIOR_ART_POLL_SECONDS="0.05",
+                        STUB_DIR=str(self.stub))
+        for name in ("PRIOR_ART_CAP_MIB", "STUB_MODE", "STUB_MIB"):
+            self.env.pop(name, None)
+
+    def start(self, args, **env):
+        return subprocess.Popen([sys.executable, str(self.script), *args], env=dict(self.env, **env), text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def run_to_end(self, args, **env):
+        proc = self.start(args, **env)
+        out, err = proc.communicate(timeout=60)
+        return proc.returncode, out, err
+
+    def folders(self):
+        return sorted(p.name for p in self.tmp.iterdir())
+
+    def records(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def folder_from(self, err):
+        line = next(l for l in err.splitlines() if l.startswith("prior-art-clone: folder "))
+        return Path(line.split()[2])
+
+    def wait_until_running(self, proc):
+        """Block until CMD has started: it prints its pid on stdout. Returns (folder, cmd pid)."""
+        first = proc.stderr.readline()
+        folder = self.folder_from(first)
+        return folder, int(proc.stdout.readline())
+
+
+class PriorArtClone(Harness):
+    # --- a run that ends by itself
+
+    def test_folder_exists_during_the_run_and_is_gone_after(self):
+        code, out, err = self.run_to_end(["file:///x/one.git", "--", "sh", "-c", 'test -f one/blob && pwd && echo "$PRIOR_ART_DIR"'])
+        folder = self.folder_from(err)
+        self.assertEqual((code, out.split()), (0, [str(folder), str(folder)]))
+        self.assertEqual(self.folders(), [])
+        self.assertFalse(folder.exists())
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["exit"], rec["capped"], rec["cleaned"]), ("ok", 0, False, True))
+        self.assertGreaterEqual(rec["bytes"], 1024 * 1024)
+
+    def test_command_failure_passes_its_exit_status_and_still_cleans_up(self):
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "exit 7"])
+        self.assertEqual(code, 7)
+        self.assertEqual(self.folders(), [])
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["exit"], rec["cleaned"]), ("cmd-failed", 7, True))
+
+    def test_clone_failure_stops_the_run_and_cleans_up(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "file:///x/two", "--", "true"], STUB_MODE="fail")
+        self.assertEqual(code, 1)
+        self.assertIn("could not clone file:///x/one", err)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(len((self.stub / "calls").read_text().splitlines()), 1)  # the second clone was never tried
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("clone-failed", True))
+
+    def test_two_clones_with_the_same_name_do_not_collide_and_credentials_stay_out_of_the_log(self):
+        code, out, _err = self.run_to_end(["https://user:secret@example.com/a/repo.git", "https://example.com/b/repo", "--", "ls"])
+        self.assertEqual((code, out.split()), (0, ["repo", "repo-2"]))
+        (rec,) = self.records()
+        self.assertEqual(rec["repos"], ["https://example.com/a/repo.git", "https://example.com/b/repo"])
+        self.assertNotIn("secret", self.log.read_text())
+
+    def test_usage_error_is_refused_and_logged(self):
+        for args in ([], ["file:///x/one"], ["--", "true"], ["file:///x/one", "--"], ["--upload-pack=evil", "--", "true"]):
+            with self.subTest(args=args):
+                code, _out, err = self.run_to_end(args)
+                self.assertEqual(code, 2)
+                self.assertIn("usage: prior-art-clone", err)
+        self.assertEqual([r["outcome"] for r in self.records()], ["usage"] * 5)
+        self.assertEqual(self.folders(), [])
+
+    # --- a run that is interrupted
+
+    def interrupted(self, sig):
+        proc = self.start(["file:///x/one", "--", "sh", "-c", "echo $$; exec sleep 600"])
+        folder, cmd_pid = self.wait_until_running(proc)
+        self.assertTrue(folder.exists())
+        proc.send_signal(sig)
+        proc.communicate(timeout=60)
+        return proc.returncode, folder, cmd_pid
+
+    def test_ctrl_c_deletes_the_folder_and_kills_the_command(self):
+        code, folder, cmd_pid = self.interrupted(signal.SIGINT)
+        self.assertEqual(code, 130)
+        self.assertFalse(folder.exists())
+        self.assertFalse(alive(cmd_pid))
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["cleaned"]), ("interrupted", True))
+
+    def test_sigterm_deletes_the_folder_and_kills_the_command(self):
+        code, folder, cmd_pid = self.interrupted(signal.SIGTERM)
+        self.assertEqual(code, 143)
+        self.assertFalse(folder.exists())
+        self.assertFalse(alive(cmd_pid))
+
+    def test_sighup_deletes_the_folder(self):
+        code, folder, _pid = self.interrupted(signal.SIGHUP)
+        self.assertEqual(code, 129)
+        self.assertFalse(folder.exists())
+
+    # --- the size cap
+
+    def test_cap_stops_a_clone_that_grows_past_it(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "file:///x/two", "--", "true"], PRIOR_ART_CAP_MIB="1", STUB_MIB="3", STUB_MODE="hang")
+        self.assertEqual(code, 3)
+        self.assertIn("stopped: the folder passed the 1 MiB limit", err)
+        self.assertEqual(len(err.strip().splitlines()), 2)  # the folder line and the one plain stop line
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(len((self.stub / "calls").read_text().splitlines()), 1)  # nothing more was added
+        self.assertFalse(alive(int((self.stub / "pid").read_text())))
+        (rec,) = self.records()
+        self.assertEqual((rec["outcome"], rec["capped"], rec["cleaned"], rec["cap_bytes"]), ("capped", True, True, 1024 * 1024))
+        self.assertGreater(rec["bytes"], 1024 * 1024)
+
+    def test_cap_stops_the_command_when_it_writes_too_much(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 3"],
+                                          PRIOR_ART_CAP_MIB="2", STUB_MIB="0")
+        self.assertEqual(code, 3)
+        self.assertIn("stopped: the folder passed the 2 MiB limit", err)
+        self.assertEqual(self.folders(), [])
+
+    def test_a_run_under_the_cap_is_not_stopped(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="8", STUB_MIB="1")
+        self.assertEqual(code, 0)
+        self.assertNotIn("stopped", err)
+
+    def test_a_bad_cap_is_refused(self):
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_CAP_MIB="lots")
+        self.assertEqual(code, 2)
+        self.assertIn("must be numbers above zero", err)
+        self.assertEqual(self.folders(), [])
+
+    # --- it deletes only what it made
+
+    def test_it_refuses_to_delete_a_path_that_is_not_its_own_folder(self):
+        victim = self.tmp / "prior-art-victim"  # looks like one of ours, and sits in the same temp directory
+        victim.mkdir()
+        (victim / "precious").write_text("keep\n")
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'rm -rf "$PRIOR_ART_DIR" && ln -s ' + str(victim) + ' "$PRIOR_ART_DIR"'])
+        self.assertEqual(code, 2)
+        self.assertIn("refused to delete", err)
+        self.assertEqual((victim / "precious").read_text(), "keep\n")
+        (rec,) = self.records()
+        self.assertEqual(rec["outcome"], "unsafe-folder")
+
+    def test_it_leaves_other_prior_art_folders_alone(self):
+        other = self.tmp / "prior-art-other"
+        other.mkdir()
+        (other / "x").write_text("x")
+        self.run_to_end(["file:///x/one", "--", "true"])
+        self.assertEqual(self.folders(), ["prior-art-other"])
+
+    def test_a_log_that_cannot_be_written_changes_nothing(self):
+        (self.root / "state").write_text("a file where the log folder should be")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "exit 5"])
+        self.assertEqual(code, 5)
+        self.assertEqual(self.folders(), [])
+
+
+class RedControls(Harness):
+    """Each protection cut out of a copy of the command makes the matching scenario fail the way the protection prevents."""
+
+    def mutant(self, old, new):
+        text = SCRIPT.read_text()
+        self.assertIn(old, text)
+        copy = self.root / "mutant"
+        copy.write_text(text.replace(old, new))
+        copy.chmod(0o755)
+        self.script = copy
+
+    def test_without_the_delete_the_folder_is_left_behind(self):
+        self.mutant("cleaned, safe = remove_folder(folder, base)", "cleaned, safe = False, True")
+        self.run_to_end(["file:///x/one", "--", "true"])
+        self.assertEqual(len(self.folders()), 1)
+
+    def test_without_the_signal_handler_a_sigterm_leaves_the_folder(self):
+        self.mutant("signal.signal(sig, on_signal)", "pass")
+        proc = self.start(["file:///x/one", "--", "sh", "-c", "echo $$; exec sleep 600"])
+        folder, cmd_pid = self.wait_until_running(proc)
+        self.addCleanup(os.kill, cmd_pid, signal.SIGKILL)
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=60)  # not communicate(): the orphaned command still holds the pipes open
+        self.assertTrue(folder.exists())
+
+    def test_without_the_cap_a_run_is_not_stopped(self):
+        self.mutant("if folder_bytes(folder) > cap_bytes:", "if False:")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sh", "-c", "dd if=/dev/zero of=big bs=1048576 count=3 2>/dev/null; sleep 1"],
+                                           PRIOR_ART_CAP_MIB="1", STUB_MIB="0")
+        self.assertEqual(code, 0)
+
+    def test_without_the_folder_check_the_refusal_is_gone(self):
+        # shutil.rmtree itself refuses a symlink, so the victim survives either way; the check is what says so and logs it.
+        self.mutant(" and not Path(folder).is_symlink()", "")
+        victim = self.tmp / "prior-art-victim"
+        victim.mkdir()
+        (victim / "precious").write_text("keep\n")
+        code, _out, err = self.run_to_end(["file:///x/one", "--", "sh", "-c", 'rm -rf "$PRIOR_ART_DIR" && ln -s ' + str(victim) + ' "$PRIOR_ART_DIR"'])
+        self.assertNotIn("refused to delete", err)
+        self.assertNotEqual(self.records()[0]["outcome"], "unsafe-folder")
+
+
+if __name__ == "__main__":
+    unittest.main()
