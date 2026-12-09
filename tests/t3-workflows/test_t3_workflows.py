@@ -1366,7 +1366,7 @@ for (const n of ['explore-and-plan', 'revise-plan-r1']) {
 // 6. replay: the journaled read is not repeated, and a replay does not write the plan file again
 reset();
 let seenFile = '';
-scripted({ 'explore-and-plan': (n, o, ctx) => { seenFile = ctx.planFile; return 'REPLAY-PLAN-SENTINEL ' + 'q'.repeat(300); } });
+scripted({ 'explore-and-plan': (n, o, ctx) => { seenFile = ctx.planFile; return validPlan('REPLAY-PLAN-SENTINEL ' + 'q'.repeat(300)); } });
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 script.suspendAt = (n) => n === 'plan-check-opus';
 let first;
