@@ -92,6 +92,10 @@ process.env.STEWARD_HOSTNAME = 'agent-host'; // the shipped approvals pin the st
 process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
 process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
+// Every scenario gets a scratch HOME (#1581): the planner's plan file is under os.homedir()/.claude/plans, so no run writes the real ~/.claude/plans.
+const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
+fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
+process.env.HOME = scratchHome;
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
@@ -1320,10 +1324,6 @@ const changePayload = (repo, extra = {}) => {
 """
 
 CHANGE_COMMON = r"""
-// The planner's plan file is under os.homedir()/.claude/plans (#1581): every change scenario gets a scratch HOME, so no run writes the real ~/.claude/plans.
-const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
-fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
-process.env.HOME = scratchHome;
 const repo = newRepo();
 const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
 const names = (calls) => calls.map((c) => c.name);

@@ -1208,6 +1208,8 @@ const plans = path.join(process.env.HOME, '.claude', 'plans');
 const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
 const briefOf = (r, n) => { const c = r.calls.find((x) => x.name === n); return c ? c.opts.brief : ''; };
 const fresh = () => { reset(); script.manualPlanFile = true; };
+// A journaled step decodes against the schema the code registered for it (stepReturns), as a replayed journal would be read. No schema registered is a failure, not a pass.
+const decodes = (step) => { if (!stepReturns[step]) return false; try { decodeReply(stepReturns[step], script.journal[step], step); return true; } catch { return false; } };
 const putPlan = (ctx, text) => fs.writeFileSync(ctx.planFile, text, 'utf8');
 const PLAN_V1 = 'PLAN-V1 the first full plan. ' + 'a'.repeat(400);
 const FILE_PLAN = 'FILE-PLAN-SENTINEL a full revised plan. ' + 'f'.repeat(400);
@@ -1231,6 +1233,20 @@ same(plannerRows(p.name)[2].retry_reason, 'failed:unchanged', 'the retry names w
 same(endRows(p.name), ['plan-file-failed'], 'an end row');
 if (!r.result.summary.includes('could not be used as the plan') || r.result.summary.includes('undefined')) fail(`the end summary: ${r.result.summary}`);
 if (fs.existsSync(artifactOf(p.name))) fail('an artifact was written from an unrevised plan');
+
+// 1b. the journaled plan-file steps decode against their schemas: the writes, the reads, the unchanged read and its retry. A 5-field read from #1654 decodes too, and a read without replyChars is refused.
+for (const step of ['write-plan-file-x', 'read-plan-file-x', 'write-plan-file-r1', 'read-plan-file-r1', 'write-plan-file-r1-file', 'read-plan-file-r1-file']) same(decodes(step), true, `${step}: the journaled return decodes against its schema`);
+same(script.journal['read-plan-file-r1'].outcome, 'failed:unchanged', 'the unchanged revise read is journaled as failed:unchanged');
+same(script.journal['read-plan-file-r1-file'].outcome, 'failed:unchanged', 'the unchanged retry read is journaled as failed:unchanged');
+const oldRead = { outcome: 'plan-file', text: 'PLAN', path: '/x/change-a.md', replyChars: 4, fileChars: 4 };
+let oldThrew = false;
+try { decodeReply(stepReturns['read-plan-file-x'], oldRead, 'old read'); } catch { oldThrew = true; }
+same(oldThrew, false, 'a 5-field read as #1654 wrote it decodes');
+const noReplyChars = { ...oldRead };
+delete noReplyChars.replyChars;
+let guardThrew = false;
+try { decodeReply(stepReturns['read-plan-file-x'], noReplyChars, 'bad read'); } catch { guardThrew = true; }
+same(guardThrew, true, 'the guard: a read without replyChars is refused');
 
 // 2. the revise turn leaves the file unchanged, empty or missing: the retry puts the plan back and its revised file is the plan
 for (const how of ['unchanged', 'empty', 'missing']) {
@@ -1279,6 +1295,50 @@ for (const [what, want, spoil] of EXPLORE_FAILS) {
   same(plannerRows(p.name).map((x) => [x.call, x.outcome]), [['explore', want]], `${what}: the planner-reply row`);
   same(endRows(p.name), ['plan-file-failed'], `${what}: an end row`);
   if (fs.existsSync(artifactOf(p.name))) fail(`${what}: an artifact was written`);
+  same(decodes('read-plan-file-x'), true, `${what}: the journaled read decodes against its schema`);
+}
+
+// 3b. the plan file cannot be prepared before the explore turn (a file is where the plans folder is): the write names its outcome, no planner runs, and there is no planner-reply row because no turn ran
+fresh();
+fs.rmSync(plans, { recursive: true, force: true });
+fs.writeFileSync(plans, 'a file where the plans folder is', 'utf8');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+fs.rmSync(plans, { force: true });
+fs.mkdirSync(plans, { recursive: true });
+same(r.result.outcome, 'plan-file-failed', 'before explore: the run ends loudly');
+same(names(r.calls), [], 'before explore: no planner call');
+same(plannerRows(p.name), [], 'before explore: no planner-reply row, as no turn ran');
+same(endRows(p.name), ['plan-file-failed'], 'before explore: an end row');
+if (!r.result.summary.includes('could not be prepared before the planner turn') || r.result.summary.includes('undefined')) fail(`before explore: the summary: ${r.result.summary}`);
+same(decodes('write-plan-file-x'), true, 'before explore: the write return decodes against its schema');
+same(script.journal['write-plan-file-x'].outcome, 'failed:unreadable', 'before explore: a file where the folder is cannot be written');
+
+// 3c. the plan file is swapped after the reviewers and before the revise turn: the write refuses a symlink or a folder in its place, so no revise turn runs
+const SWAPS = [
+  ['a symlink to a sibling file', 'failed:outside', (file) => {
+    const o = path.join(process.env.HOME, '.claude', 'plans-other'); fs.mkdirSync(o, { recursive: true }); fs.writeFileSync(path.join(o, 'x.md'), FILE_PLAN);
+    fs.rmSync(file, { force: true }); fs.symlinkSync(path.join(o, 'x.md'), file);
+  }],
+  ['a folder where the plan file is', 'failed:unreadable', (file) => { fs.rmSync(file, { force: true }); fs.mkdirSync(file); }],
+];
+for (const [what, want, swap] of SWAPS) {
+  fresh();
+  let planPath = '';
+  scripted({
+    'explore-and-plan': (n, o, ctx) => { planPath = ctx.planFile; putPlan(ctx, PLAN_V1); return 'Plan written.'; },
+    'plan-check-neon': () => { swap(planPath); return 'VERDICT: FAIL\nneeds more'; },
+  });
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'plan-file-failed', `before revise, ${what}: the run ends loudly`);
+  same(names(r.calls).filter((n) => n.startsWith('revise-plan')), [], `before revise, ${what}: the planner is not called to revise`);
+  same(plannerRows(p.name).map((x) => [x.call, x.outcome]), [['explore', 'plan-file']], `before revise, ${what}: no planner-reply row for the revise`);
+  same(endRows(p.name), ['plan-file-failed'], `before revise, ${what}: an end row`);
+  if (!r.result.summary.includes('could not be prepared before the planner turn') || !r.result.summary.includes(want) || r.result.summary.includes('undefined')) fail(`before revise, ${what}: the summary: ${r.result.summary}`);
+  same(decodes('write-plan-file-r1'), true, `before revise, ${what}: the write return decodes against its schema`);
+  same(script.journal['write-plan-file-r1'].outcome, want, `before revise, ${what}: the write is refused as ${want}`);
+  if (what.startsWith('a symlink') && fs.readFileSync(path.join(process.env.HOME, '.claude', 'plans-other', 'x.md'), 'utf8') !== FILE_PLAN) fail('the write followed the symlink out of the plans folder');
 }
 
 // 4. a long chat reply does not replace the file's plan, at explore or at revise; the reply is logged by its length
@@ -1483,6 +1543,30 @@ same(names(r.calls).filter((n) => n.startsWith('revise-plan')), [], 'nothing was
 reset();
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
 same([r.result.outcome, asks.length], ['completed', 0], 'personal bar');
+
+// 13. the owner's revise (#1581): the planner does not edit the plan file, so the retry under revise-plan-r1-file carries the owner's reason before the current plan, and its file is the plan
+reset();
+script.manualPlanFile = true;
+const OWNER_PLAN_V1 = 'OWNER-PLAN-V1 the first full plan. ' + 'o'.repeat(400);
+const OWNER_FILE_PLAN = 'OWNER-FILE-PLAN-SENTINEL the revised plan the owner asked for. ' + 'w'.repeat(400);
+scripted({
+  'explore-and-plan': (n, o, ctx) => { fs.writeFileSync(ctx.planFile, OWNER_PLAN_V1, 'utf8'); return 'Plan written.'; },
+  'revise-plan-r1': 'Revised in chat only.',
+  'revise-plan-r1-file': (n, o, ctx) => { fs.writeFileSync(ctx.planFile, OWNER_FILE_PLAN, 'utf8'); return 'Revised.'; },
+});
+script.answer = (n) => (n === 'approve-plan' ? FIRST : 'approve');
+const p13 = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p13);
+same(r.result.outcome, 'completed', 'owner revise, file unchanged: the retry writes the plan and the run completes');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r1-file'], 'owner revise: exactly one retry');
+{
+  const b = brief(r, 'revise-plan-r1-file');
+  const at = b.indexOf('## Owner asked for changes');
+  if (!b.includes('The owner read your plan and asked for changes.') || !b.includes('## Owner asked for changes\n' + REASON) || at < 0 || at > b.indexOf('## Current plan')) fail(`the owner section is missing or misplaced in the retry: ${b}`);
+  if (!b.includes('does not hold the revised plan')) fail('the owner retry brief lacks the notice that the file was not revised');
+}
+if (!brief(r, 'implement').includes('OWNER-FILE-PLAN-SENTINEL') || brief(r, 'implement').includes('Revised in chat only')) fail('the builder must get the revised file plan');
+same(logRows().filter((x) => x.run === p13.name && x.stage === 'planner-reply').map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', 'failed:unchanged', false], ['revise-r1-file', 'plan-file', true]], 'owner revise: the planner-reply rows');
 console.log(JSON.stringify({ ok: true }));
 });
 """
