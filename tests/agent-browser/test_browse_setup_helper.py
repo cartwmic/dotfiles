@@ -183,7 +183,7 @@ class SetupHelperTest(unittest.TestCase):
 
     def run_helper(self, chrome, *args, **extra):
         env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.home), "AGENT_CHROME_PORT": str(chrome.port),
-               "FAKE_DIR": str(self.fake), "FAKE_CODE": CODE, "XDG_STATE_HOME": str(self.home / ".local/state"), "AGENT_BROWSE_SETUP_SETTLE": "1"}
+               "FAKE_DIR": str(self.fake), "FAKE_CODE": CODE, "XDG_STATE_HOME": str(self.home / ".local/state"), "AGENT_BROWSE_SETUP_SETTLE": "0"}
         env.update(extra)
         proc = subprocess.Popen(["sh", str(SCRIPT), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:

@@ -24,29 +24,40 @@ SCRIPT = Path(os.environ.get("AGENT_CHROME_SCRIPT")
               or (Path(__file__).resolve().parents[2] / "dot_local/bin/executable_agent-chrome"))
 
 FAKE_CHROME = """#!%s
-import http.server, json, os, socketserver, sys
+import json, os, socketserver, sys
 open(os.environ["FAKE_ARGV"], "a").write(json.dumps(sys.argv[1:]) + "\\n")
 open(os.environ["FAKE_CHROME_PID"], "w").write(str(os.getpid()))   # the fake lsappinfo maps the agent Chrome's ASN to this pid
 if os.environ.get("FAKE_SELF_ACTIVATE"):
     open(os.environ["FAKE_FRONT_MARKER"], "w").write("front\\n")   # self-activation: the fake lsappinfo reports Chrome as front from now on
 port = int([a for a in sys.argv if a.startswith("--remote-debugging-port=")][0].split("=")[1])
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
-    def log_message(self, *a): pass
+# socketserver alone, not http.server: its import is most of this fake's start-up CPU, and the launcher only needs a 200 with a body from any path.
+class H(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in iter(self.rfile.readline, b""):
+            if line in (b"\\r\\n", b"\\n"):
+                break
+        self.wfile.write(b"HTTP/1.0 200 OK\\r\\n\\r\\n{}")
 socketserver.TCPServer(("127.0.0.1", port), H).serve_forever()
 """ % sys.executable
 
-FAKE_OPEN = """#!%s
-import json, os, subprocess, sys
-args = sys.argv[1:]
-open(os.environ["FAKE_ARGV"] + ".open", "a").write(json.dumps(args) + "\\n")
-if "-b" in args:
-    sys.exit(0)   # a bundle-id hand-back: recorded, nothing real to activate (the launcher must never do this)
-bundle = args[args.index("-a") + 1]
-subprocess.Popen([os.path.join(bundle, "Contents/MacOS/fake-chrome")] + args[args.index("--args") + 1:],
-                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # like open: spawn and return at once
-""" % sys.executable
+# open and osascript are shell scripts, as the lsappinfo fake is: each is called once or twice a launch, and a Python start costs about 40 ms of CPU where sh
+# costs about 1.5 ms. Each logs its call as one JSON list, as the Python fakes did.
+FAKE_OPEN = """#!/bin/sh
+line="["; sep=""
+for a in "$@"; do line="$line$sep\\"$a\\""; sep=", "; done
+echo "$line]" >> "$FAKE_ARGV.open"
+for a in "$@"; do [ "$a" = -b ] && exit 0; done   # a bundle-id hand-back: recorded, nothing real to activate (the launcher must never do this)
+bundle=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) bundle=$2; shift 2 ;;
+    --args) shift; break ;;
+    *) shift ;;
+  esac
+done
+[ -n "$bundle" ] || exit 1   # like the Python fake, which died on a call with no -a
+"$bundle/Contents/MacOS/fake-chrome" "$@" >/dev/null 2>&1 &   # like open: spawn and return at once
+"""
 
 CHROME_ASN, PREV_ASN, PREV_PID = "ASN:0xdeadbeef:chrome", "ASN:0x0000face:prev", "424242"
 
@@ -86,12 +97,12 @@ def fake_lsappinfo(same_bundle=False, prev_quits=False, setfront_works=True):
             .replace("@SETFRONT@", 'rm -f "$FAKE_FRONT_MARKER"' if setfront_works else "echo 'ERROR #-54 permErr'")
             .replace("@PREV_GUARD@", '[ ! -e "$FAKE_FRONT_MARKER" ]' if prev_quits else "true"))
 
-FAKE_OSASCRIPT = """#!%s
-import json, os, sys
-open(os.environ["FAKE_ARGV"] + ".osascript", "a").write(json.dumps(sys.argv[1:]) + "\\n")
-if os.environ.get("FAKE_OSASCRIPT_WORKS") and os.path.exists(os.environ["FAKE_FRONT_MARKER"]):
-    os.remove(os.environ["FAKE_FRONT_MARKER"])   # NSRunningApplication activate: the previous app is front again
-""" % sys.executable
+FAKE_OSASCRIPT = """#!/bin/sh
+line="["; sep=""
+for a in "$@"; do line="$line$sep\\"$a\\""; sep=", "; done
+echo "$line]" >> "$FAKE_ARGV.osascript"
+if [ -n "${FAKE_OSASCRIPT_WORKS:-}" ] && [ -e "$FAKE_FRONT_MARKER" ]; then rm -f "$FAKE_FRONT_MARKER"; fi   # NSRunningApplication activate: the previous app is front again
+"""
 
 BROKEN_LSAPPINFO = "#!/bin/sh\nexit 127\n"   # stands in for a missing or failing lsappinfo
 
