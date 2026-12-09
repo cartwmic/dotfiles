@@ -23,7 +23,7 @@ a duplicate or malformed id; a tier outside 1-5; `should_be` worse than `actual`
 for an id nobody has; a required audit id (R16, L22, L23) missing from the unit that holds its phrase; and a lag above `max_lag`.
 
     python3 tests/vouch/rule_tiers.py check                  exit 1 and the problems when the check fails
-    python3 tests/vouch/rule_tiers.py report [--log]         the matrix of actual by should_be, the lag and each lagging rule; --log appends one JSON line
+    python3 tests/vouch/rule_tiers.py report [--log]         the matrix of actual by should_be, the lag and each lagging rule; every run appends one JSON line (--log is accepted and changes nothing)
     python3 tests/vouch/rule_tiers.py rekey                  preview: shows each proposed pair and writes nothing (exit 1 when pairs are pending)
     python3 tests/vouch/rule_tiers.py rekey --yes            confirm and write every proposed pair
     python3 tests/vouch/rule_tiers.py rekey --pair ID ...    confirm and write only the pairs for those ids
@@ -32,8 +32,9 @@ for an id nobody has; a required audit id (R16, L22, L23) missing from the unit 
 
 Exit codes: check and rekey: 0 when clean or written, 1 when a problem or a pending pair remains, 2 for bad arguments or an I/O error.
 check-trailer: 0 when every re-key says why, 1 when one does not (refused), 2 for bad arguments or a git error.
+report: 0 when it prints, 2 for bad arguments or a sidecar or playbook that cannot be read.
 Log: log_path() (RULE_TIERS_LOG, else $XDG_STATE_HOME/agent-harness/rule-tiers.jsonl, else ~/.local/state/agent-harness/rule-tiers.jsonl), one JSON line per
-`check`, `report --log`, `rekey` and `check-trailer` run, and one per bad command line (an unknown or missing subcommand is event `usage`). Each line has ts,
+`check`, `report`, `rekey` and `check-trailer` run, and one per bad command line (an unknown or missing subcommand is event `usage`). Each line has ts,
 outcome and the ids; a check line also counts the problems of each rule that fired (tier-tag, sidecar, row, citation) and keeps their first strings. A log write
 that fails never changes the exit code. In CI, check-trailer also appends the record to $GITHUB_STEP_SUMMARY.
 """
@@ -315,20 +316,39 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def report(repo=REPO, log=False):
-    rows, problems, sidecar = records(repo)
+REPORT_FIELDS = ("total", "lag", "matrix", "tags_in_files", "playbook_bytes")
+
+
+def report_text(rows, sidecar):
     lag = lagging(rows)
     lines = ["rules: %d   lag (actual worse than should_be): %d   max_lag: %s" % (len(rows), len(lag), sidecar.get("max_lag"))]
     lines.append("actual>should_be: " + ", ".join("%s x%d" % kv for kv in matrix(rows).items()))
     lines += ["  lag  %s  actual=%d should=%d  %s" % (r["id"], r["actual"], r["should"], r["label"]) for r in lag]
     if lag and len(lag) < sidecar.get("max_lag", 0):
         lines.append("lag is below max_lag: lower max_lag in %s to %d" % (SIDECAR, len(lag)))
-    if log:
+    return "\n".join(lines)
+
+
+def report(repo=REPO):
+    """The report as text. Writes nothing: the command is run_report(), which logs every run."""
+    rows, _, sidecar = records(repo)
+    return report_text(rows, sidecar)
+
+
+def run_report(repo=REPO):
+    """`report` as the command runs it: the text and one log line on every run, with the same fields whether it succeeds or not. A sidecar or
+    playbook that cannot be read is exit 2 and a logged error, not a traceback."""
+    started = time.monotonic()
+    record = new_record("report", **dict.fromkeys(REPORT_FIELDS))
+    try:
+        rows, _, sidecar = records(repo)
         base = Path(repo) / BASE
         tags = sum((base / name).read_text(encoding="utf-8").count("[tier:") for name in NO_TAG_FILES)
         playbook = sum(len((base / name).read_bytes()) for name in PLAYBOOK_FILES)
-        append_log({"ts": now(), "event": "report", "total": len(rows), "lag": len(lag), "matrix": matrix(rows), "tags_in_files": tags, "playbook_bytes": playbook})
-    return "\n".join(lines)
+    except (OSError, ValueError) as error:
+        return finish(record, started, "error", 2, error=str(error))
+    record.update(total=len(rows), lag=len(lagging(rows)), matrix=matrix(rows), tags_in_files=tags, playbook_bytes=playbook)
+    return finish(record, started, "ok", 0, text=report_text(rows, sidecar))
 
 
 def rekey_candidates(repo):
@@ -579,8 +599,14 @@ def main(argv):
         print(text, file=sys.stderr if code == 2 else sys.stdout)
         return code
     if args[:1] == ["report"]:
-        print(report(log="--log" in args))
-        return 0
+        if args[1:] not in ([], ["--log"]):
+            code, text = usage_error("report", "usage: rule_tiers.py report [--log]   (it takes no other arguments; got: %s)" % " ".join(args[1:]),
+                                     **dict.fromkeys(REPORT_FIELDS), arguments=args[1:])
+            print(text, file=sys.stderr)
+            return code
+        code, text = run_report(REPO)
+        print(text, file=sys.stderr if code == 2 else sys.stdout)
+        return code
     if args[:1] == ["rekey"]:
         yes, pair_ids, i, bad = False, [], 1, None
         while i < len(args):

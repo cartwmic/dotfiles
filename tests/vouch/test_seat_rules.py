@@ -514,6 +514,47 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertIn("unknown or missing subcommand: bogus", err.getvalue())
         self.assertIn("GITHUB_STEP_SUMMARY", err.getvalue())
 
+    def test_a_bare_report_logs_one_full_record_and_prints_the_matrix(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch.object(rule_tiers, "REPO", self.repo):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "report"]), 0)
+        self.assertIn("actual>should_be:", out.getvalue())
+        lines = Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        line = json.loads(lines[0])
+        rows = rule_tiers.records(self.repo)[0]
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"], line["error"]), ("report", "ok", 0, None), line)
+        self.assertEqual((line["total"], line["lag"], line["tags_in_files"]), (len(rows), len(rule_tiers.lagging(rows)), 0), line)
+        self.assertEqual(line["matrix"], rule_tiers.matrix(rows))
+        self.assertEqual(line["playbook_bytes"], sum(len((self.base / f).read_bytes()) for f in rule_tiers.PLAYBOOK_FILES), line)
+        self.assertTrue(line["action_id"].startswith("report-") and line["ts"].endswith("Z") and isinstance(line["duration_ms"], int), line)
+
+    def test_a_report_with_a_bad_argument_exits_2_and_is_logged(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "report", "--bogus"]), 2)
+        self.assertIn("usage: rule_tiers.py report [--log]", err.getvalue())
+        line = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"]), ("report", "error", 2), line)
+        self.assertEqual(line["arguments"], ["--bogus"], line)
+        self.assertTrue(line["error"], line)
+
+    def test_a_report_that_cannot_read_the_sidecar_exits_2_and_is_logged(self):
+        (self.base / rule_tiers.SIDECAR).write_text("{ not json", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err, patch.object(rule_tiers, "REPO", self.repo):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "report"]), 2)
+        self.assertTrue(err.getvalue().startswith("report error:"), err.getvalue())
+        line = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"]), ("report", "error", 2), line)
+        self.assertTrue(line["error"], line)
+        self.assertEqual((line["total"], line["playbook_bytes"]), (None, None), line)
+
+    def test_a_report_that_cannot_read_a_playbook_exits_2_and_is_logged(self):
+        (self.base / "canonical/instructions/profile-work.md").unlink()  # the tag count reads every rule file, this one included
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), patch.object(rule_tiers, "REPO", self.repo):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "report"]), 2)
+        line = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"]), ("report", "error", 2), line)
+        self.assertIn("profile-work.md", line["error"])
+
 
 class TrailerCheck(unittest.TestCase):
     """`check-trailer` on throwaway git repos (the only file is the sidecar): a re-key says why, a delete-then-re-add cannot hide one, and the
