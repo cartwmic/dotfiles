@@ -410,9 +410,12 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertNotEqual(self.unit_of("S-SCOUT-04")[0]["text_sha256"], entry["text_sha256"])
 
     def test_the_command_line_runs_rekey_and_check_trailer_and_refuses_an_unknown_pair(self):
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        # main() reads the module's REPO, so the rekey calls are pointed at the temp copy: --yes must never reach the real sidecar.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), patch.object(rule_tiers, "REPO", self.repo):
             self.assertEqual(rule_tiers.main(["rule_tiers.py", "rekey", "--yes"]), 0)
             self.assertEqual(rule_tiers.main(["rule_tiers.py", "rekey", "--pair", "S-GONE-01"]), 2)
+        # check-trailer only reads git (on the real worktree); no step summary is written from here.
+        with contextlib.redirect_stdout(io.StringIO()), patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}):
             self.assertEqual(rule_tiers.main(["rule_tiers.py", "check-trailer", "HEAD", "HEAD"]), 0)
 
     def test_a_max_lag_above_the_real_lag_is_reported_for_lowering(self):
