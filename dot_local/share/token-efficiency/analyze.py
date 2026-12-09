@@ -36,10 +36,21 @@ RATES = {
 }
 
 
-def rate(model, ctx):
+def rate_key(model, ctx):
+    """The RATES key `rate` prices a request with."""
     if model.startswith('claude-haiku'):
-        return RATES['haiku-long' if ctx > 100_000 else 'haiku-short']
-    return RATES.get(model, RATES['claude-sonnet-5-5'])
+        return 'haiku-long' if ctx > 100_000 else 'haiku-short'
+    return model if model in RATES else 'claude-sonnet-5-5'
+
+
+def rate(model, ctx):
+    return RATES[rate_key(model, ctx)]
+
+
+def advisor_cost(r):
+    """List-price dollars of one request's advisor calls: all advisor input at the model's input rate, the output at its output rate. An unknown advisor model is priced as Opus."""
+    ar = RATES.get(r['advisor_model'] or '', RATES['claude-opus-5-5'])
+    return r['adv_in'] * ar[0] / 1e6 + r['adv_out'] * ar[1] / 1e6
 
 
 def seat_of(f):
@@ -542,8 +553,7 @@ def main():
         x['calls'] += r['adv_n']
         x['inp'] += r['adv_in']
         x['out'] += r['adv_out']
-        ar = RATES.get(r['advisor_model'] or '', RATES['claude-opus-5-5'])
-        x['usd'] += r['adv_in'] * ar[0] / 1e6 + r['adv_out'] * ar[1] / 1e6
+        x['usd'] += advisor_cost(r)
     au = sum(x['usd'] for x in am.values())
     table('Advisor tool calls (a second, stronger model is sent the whole transcript; billed outside the totals above)',
           ['seat', 'advisor model', 'calls', 'input (all uncached)', 'avg input per call', 'output', 'list $'],

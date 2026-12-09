@@ -39,6 +39,7 @@ runScenario(async () => {
 // the pure rules, one at a time
 const v = (over, head = HEAD) => mergeGateMod.validateChangeRecord({ outcome: 'completed', head: HEAD, reviews: [{ name: 'opus', verdict: 'pass' }], checkin: { state: 'passed', head: HEAD }, ...over }, head);
 same(v({}).ok, true, 'a good record');
+same(v({ usage: { stages: 3, stages_null: 1, null_reasons: { 'provider-not-claude': 1 }, cost_total_usd: 1.5 } }).ok, true, 'a record that carries the run usage total');
 same(v({ outcome: 'review-failed' }).ok, false, 'outcome not completed');
 same(v({ head: 'abc' }).ok, false, 'head not 40-hex');
 same(v({}, 'c'.repeat(40)).ok, false, 'head is not the PR head');

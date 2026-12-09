@@ -8,6 +8,8 @@
   session-cost --snapshot [DIR]     write today's snapshot (JSON) to DIR and say where; the daily timer does this
   session-cost workstreams --since DATE [--until DATE]
                                     list-price spend per coordinator workstream (collects first; see workstreams.py)
+  session-cost thread THREAD [--json]
+                                    tokens and list-price cost of one T3 thread and its child threads (see README, "Per-thread usage")
 
 Seats, list prices and request counting are analyze.py's (one source). List price is what the tokens would cost
 at public per-token rates; it is not subscription billing.
@@ -237,11 +239,153 @@ def workstreams_main(argv):
                           list_usd=round(rep['total']['usd'], 2), unmapped_share=round(workstreams.unmapped_share(rep), 4))
         collect.log_action(state_dir, record)
 
+THREAD_NULL_REASONS = ('provider-not-claude', 'no-thread', 'no-session-file', 'db-unreadable')
+
+
+def thread_usage(thread, t3_db, projects_root, now=None):
+    """Tokens and list-price cost of one T3 thread and its descendants, read from T3's own database (read-only) and the Claude transcripts.
+    Returns a dict with `schema: 1`. When nothing can be read: `usage: None` and a `reason` from THREAD_NULL_REASONS (never zero tokens)."""
+    import glob
+    from collections import Counter
+    import analyze
+    sys.path.insert(0, os.path.join(HERE, '..', 'workstream-rank'))
+    from t3_lineage import parent_from_payload, readonly
+    now = now or time.time()
+    null = lambda reason, skipped=None: dict(schema=1, thread=thread, usage=None, reason=reason, **(dict(skipped=skipped) if skipped else {}))  # noqa: E731
+    try:
+        db = readonly(t3_db)
+        children, known = defaultdict(list), set()
+        for tid, payload in db.execute('select thread_id, payload_json from orchestration_v2_projection_threads'):
+            known.add(tid)
+            parent = parent_from_payload(payload)
+            if parent:
+                children[parent].append(tid)
+        if thread not in known:
+            db.close()
+            return null('no-thread')
+        tree, queue = [], [thread]
+        while queue:                       # the seen-set stops a loop
+            t = queue.pop(0)
+            if t in tree:
+                continue
+            tree.append(t)
+            queue.extend(sorted(children.get(t, [])))
+        natives, skipped = [], []
+        for t in tree:
+            for driver, payload in db.execute('select driver, payload_json from orchestration_v2_projection_provider_threads where thread_id = ? order by provider_thread_id', (t,)):
+                d = json.loads(payload)
+                if (driver or d.get('driver')) != 'claudeAgent':
+                    if dict(thread=t, reason='provider-not-claude') not in skipped:
+                        skipped.append(dict(thread=t, reason='provider-not-claude'))
+                    continue
+                nid = (d.get('nativeThreadRef') or {}).get('nativeId') or ''
+                if not nid or nid.startswith('pending:') or nid in [n for n, _ in natives]:
+                    continue
+                natives.append((nid, t))
+        db.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return null('db-unreadable')
+    files = []
+    for nid, t in natives:
+        found = sorted(glob.glob(os.path.join(projects_root, '*', nid + '.jsonl'))) + sorted(glob.glob(os.path.join(projects_root, '*', nid, 'subagents', '*.jsonl')))
+        if not found:
+            skipped.append(dict(thread=t, reason='no-session-file'))
+        files += [f for f in found if f not in files]
+    if not files:
+        reason = 'provider-not-claude' if any(x['reason'] == 'provider-not-claude' for x in skipped) and not natives else 'no-session-file'
+        return null(reason, skipped)
+    scanned = [r for r in (collect.scan(f, root=projects_root) for f in files) if r]
+    owner = collect.owners((r['meta']['path'], r['reqs']) for r in scanned)
+    reqs = [q for r in scanned for q in r['reqs'] if owner[q['msgid']][1] == r['meta']['path']]
+    total = Counter()
+    by_rate = {}
+    adv = dict(requests=0, input_tokens=0, output_tokens=0, cost_usd=0.0)
+    adv_models, models = set(), set()
+    for q in reqs:
+        models.add(q['model'])
+        ctx = q['inp'] + q['cw1h'] + q['cw5m'] + q['cr']
+        key = analyze.rate_key(q['model'], ctx)
+        c = analyze.request_cost(q)
+        x = by_rate.setdefault(key, dict(rate_key=key, requests=0, input=0, output=0, cache_read=0, cache_write_5m=0, cache_write_1h=0, cost_usd=0.0))
+        x['requests'] += 1
+        x['input'] += q['inp']
+        x['output'] += q['out']
+        x['cache_read'] += q['cr']
+        x['cache_write_5m'] += q['cw5m']
+        x['cache_write_1h'] += q['cw1h']
+        x['cost_usd'] += sum(c.values())
+        if q['adv_n']:
+            adv['requests'] += q['adv_n']
+            adv['input_tokens'] += q['adv_in']
+            adv['output_tokens'] += q['adv_out']
+            adv['cost_usd'] += analyze.advisor_cost(q)
+            adv_models.add(q['advisor_model'] or '?')
+    rows = sorted(by_rate.values(), key=lambda v: v['rate_key'])
+    for x in rows:
+        x['cost_usd'] = round(x['cost_usd'], 6)
+    cost = round(sum(x['cost_usd'] for x in rows), 6)
+    adv['cost_usd'] = round(adv['cost_usd'], 6)
+    adv.update(model=', '.join(sorted(adv_models)) or None, priced='analyze.advisor_cost')
+    mtimes = [os.path.getmtime(f) for f in files if os.path.exists(f)]
+    return dict(schema=1, thread=thread, requests=len(reqs), models=sorted(models),
+                input_tokens=sum(x['input'] for x in rows), output_tokens=sum(x['output'] for x in rows),
+                cache_read_tokens=sum(x['cache_read'] for x in rows), cache_write_5m_tokens=sum(x['cache_write_5m'] for x in rows),
+                cache_write_1h_tokens=sum(x['cache_write_1h'] for x in rows),
+                cost_usd=cost, advisor=adv, cost_total_usd=round(cost + adv['cost_usd'], 6), by_rate=rows,
+                child_threads=len(tree) - 1, subagent_files=sum(1 for f in files if os.sep + 'subagents' + os.sep in f),
+                files=len(files), skipped=skipped, incomplete=bool(skipped), last_write_age_s=round(max(0, now - max(mtimes)), 1) if mtimes else None,
+                rates='analyze.py RATES, list price')
+
+
+def thread_text(u):
+    if u.get('usage', 1) is None:
+        return 'thread %s: no usage (%s)' % (u['thread'], u['reason'])
+    out = ['thread %s: %d requests, models %s' % (u['thread'], u['requests'], ', '.join(u['models'])),
+           'tokens: input %d, output %d, cache read %d, cache write 5m %d, cache write 1h %d' % (
+               u['input_tokens'], u['output_tokens'], u['cache_read_tokens'], u['cache_write_5m_tokens'], u['cache_write_1h_tokens']),
+           'cost_usd %.4f (priced by %s)' % (u['cost_usd'], u['rates']),
+           'advisor: %d calls, %d input, %d output, $%.4f' % (u['advisor']['requests'], u['advisor']['input_tokens'], u['advisor']['output_tokens'], u['advisor']['cost_usd']),
+           'cost_total_usd %.4f' % u['cost_total_usd'],
+           'child threads %d, subagent files %d' % (u['child_threads'], u['subagent_files'])]
+    out += ['skipped: %s (%s)' % (x['thread'], x['reason']) for x in u['skipped']]
+    return '\n'.join(out)
+
+
+def thread_main(argv):
+    import uuid
+    ap = argparse.ArgumentParser(prog='session-cost thread', description='Tokens and list-price cost of one T3 thread and its child threads.')
+    ap.add_argument('thread', help='the T3 thread id (a workflow step threadId)')
+    ap.add_argument('--json', action='store_true', help='print the result as one JSON object (default: a short plain summary)')
+    ap.add_argument('--t3-db', default=T3_DB, help='T3 database, opened read-only (default %s)' % T3_DB)
+    ap.add_argument('--projects-root', default=collect.ROOT, help='Claude transcripts folder (default %s)' % collect.ROOT)
+    ap.add_argument('--state-dir', default=collect.STATE_DIR, help='where the action line (log.jsonl) goes (default %s)' % collect.STATE_DIR)
+    a = ap.parse_args(argv)
+    run_id, started, outcome, u, error = uuid.uuid4().hex[:12], time.time(), 'failed', None, None
+    try:
+        u = thread_usage(a.thread, a.t3_db, a.projects_root)
+        print(json.dumps(u) if a.json else thread_text(u))
+        outcome = 'null' if u.get('usage', 1) is None else 'ok'
+    except BaseException as e:
+        error = '%s: %s' % (type(e).__name__, e)
+        raise
+    finally:
+        record = dict(ts=iso(datetime.now(timezone.utc)), run=run_id, action='thread', thread=a.thread, outcome=outcome,
+                      reason=(u or {}).get('reason'), seconds=round(time.time() - started, 2))
+        if u and u.get('usage', 1) is not None:
+            record.update(requests=u['requests'], files=u['files'], cost_usd=u['cost_usd'], cost_total_usd=u['cost_total_usd'])
+        if u:
+            record.update(skipped=u.get('skipped', []))
+        if error:
+            record['error'] = error
+        collect.log_action(a.state_dir, record)
+
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == 'workstreams':
         return workstreams_main(argv[1:])
+    if argv and argv[0] == 'thread':
+        return thread_main(argv[1:])
     ap = argparse.ArgumentParser(description='List-price cost per agent seat, two windows side by side.')
     ap.add_argument('--days', type=int, default=7, help='window length in days (default 7)')
     ap.add_argument('--now', default=None, help='end of the last window, ISO UTC (default: now)')
