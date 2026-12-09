@@ -1074,6 +1074,8 @@ workflow(
     let adoptVerdicts: Array<{ name: string; verdict: string }> = [];
     // Who approved the intent an adopt record carries: the earlier record ("inherited-record"), the owner at the adopt gate ("owner-gate"), or no gate on the personal bar ("personal-bar").
     let adoptIntentApprovedBy = "";
+    // True when an earlier record already holds the approved intent (load-prior-record): the adopt gate is then not asked again.
+    let inheritedIntentApproval = false;
     // T3's id for this run (the same `end.id` `onEnd` gets): the key of the run's state file. Absent (an engine that passes none), there is no file and `onEnd` has nothing to act on.
     const t3RunId = run?.id ? String(run.id) : undefined;
 
@@ -1343,15 +1345,144 @@ workflow(
     const reportLine = (stage: string) =>
       `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(payload.name)} ${shq(stage)} builder "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.\n\n`;
 
+    // #1580 adopt: an earlier record (`priorRecord`) is used only when it proves what it claims. The file must be the change record of the run it names, inside change-records/; it must be
+    // complete, pass every review and name this branch; and workflows.jsonl must hold its history (the repo and bar, the record written for its head, the end `completed`, and on the
+    // shared bar an owner's approval). Anything else fails closed: an adopt run never falls back to a weaker reading. A trusted record can lend its intent (a vouched file, or stored text).
+    const priorInh = isAdopt
+      ? yield* step(
+        "load-prior-record",
+        {
+          returns: Schema.Struct({
+            ok: Schema.Boolean,
+            outcome: Schema.String,
+            detail: Schema.String,
+            name: Schema.String,
+            path: Schema.String,
+            head: Schema.String,
+            intentFile: Schema.String,
+            intentSha: Schema.String,
+            storedIntent: Schema.String,
+            approved: Schema.Boolean,
+            intentOverrideJson: Schema.String,
+            intentShartifactId: Schema.String,
+          }),
+        },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const empty = { ok: true, outcome: "none", detail: "", name: "", path: "", head: "", intentFile: "", intentSha: "", storedIntent: "", approved: false, intentOverrideJson: "", intentShartifactId: "" };
+          const fail = (outcome: string, detail: string) => {
+            appendStageLog(payload.name, "load-prior-record", outcome, Date.now() - t0, { detail: detail.slice(0, 240) });
+            return { ...empty, ok: false, outcome, detail };
+          };
+          // An adopt run never overwrites a record: its own slot must be free (a replay does not run this step again: it is journaled).
+          if (fs.existsSync(changeRecordPath(payload.name))) return fail("bad-payload", `a change record for ${payload.name} already exists: an adopt run never overwrites a record`);
+          const priorRaw = payload.priorRecord?.trim() ?? "";
+          if (!priorRaw) return empty;
+          const s = (v: unknown) => (typeof v === "string" ? v : "");
+          let priorReal = "";
+          let prior: any;
+          try {
+            priorReal = fs.realpathSync(path.resolve(priorRaw));
+            prior = JSON.parse(fs.readFileSync(priorReal, "utf8"));
+          } catch {
+            return fail("adopt-failed", `priorRecord ${priorRaw} is not a readable change record`);
+          }
+          const name = s(prior?.name);
+          const head = s(prior?.head).toLowerCase();
+          if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
+          if (!Array.isArray(prior.reviews) || prior.reviews.length === 0 || !prior.reviews.every((r: any) => r && r.verdict === "pass")) return fail("adopt-failed", "priorRecord does not hold a pass from every reviewer");
+          let slotReal = "";
+          try {
+            slotReal = fs.realpathSync(changeRecordPath(name));
+          } catch {
+            slotReal = "";
+          }
+          if (!slotReal || slotReal !== priorReal) return fail("adopt-failed", `priorRecord is not the change record of run ${name} inside change-records/`);
+          const branch = payload.adoptBranch?.trim() ?? "";
+          if (s(prior.branch) !== branch) return fail("adopt-failed", `priorRecord is for branch ${s(prior.branch)}, not ${branch}`);
+          const priorItem = s(prior.planeItem).trim().toLowerCase();
+          if (priorItem && priorItem !== (payload.planeItem ?? "").trim().toLowerCase()) return fail("adopt-failed", `priorRecord is for Plane item ${priorItem}, not ${payload.planeItem ?? "(none)"}`);
+          if (slugify(name) === slugify(payload.name)) return fail("bad-payload", "priorRecord has the same name as this run");
+          const intentFile = s(prior.intentFile);
+          const intentSha = s(prior.intentSha);
+          if (!intentFile !== !intentSha) return fail("adopt-failed", "priorRecord has an intent file without its digest, or a digest without a file");
+          if (prior.intentOverride && !s(prior.intentOverride.reason).trim()) return fail("adopt-failed", "priorRecord has an intent override with no reason");
+          const storedIntent = intentFile ? "" : (s(prior.approvedIntentText) || s(prior.intentText)).trim();
+          // The run's own history, from workflows.jsonl (rows of this run only).
+          let rows: Array<Record<string, any>> = [];
+          try {
+            rows = fs.readFileSync(workflowLogPath(), "utf8").split("\n").flatMap((l) => {
+              try {
+                const row = JSON.parse(l);
+                return row && row.workflow === "change" && row.run === name ? [row] : [];
+              } catch {
+                return [];
+              }
+            });
+          } catch {
+            rows = [];
+          }
+          const samePath = (p: string) => {
+            try {
+              return fs.realpathSync(p) === priorReal;
+            } catch {
+              return false;
+            }
+          };
+          const resolved = rows.find((r) => r.stage === "resolve-bar" && r.outcome === "bar-resolved");
+          const wrote = rows.find((r) => r.stage === "change-record" && r.outcome === "written" && s(r.head).toLowerCase() === head && samePath(s(r.path)));
+          if (!resolved || resolved.repo !== barRes.repo) return fail("adopt-failed", `run ${name} is not in this repo's history (no resolve-bar row for ${barRes.repo})`);
+          if (bar === "shared" && resolved.bar !== "shared") return fail("adopt-failed", `run ${name} ran on the ${resolved.bar} bar: a shared-bar adopt run does not inherit it`);
+          if (!wrote) return fail("adopt-failed", `workflows.jsonl has no change-record row for run ${name} at head ${head.slice(0, 12)} that names priorRecord`);
+          if (!rows.some((r) => r.stage === "end" && r.outcome === "completed")) return fail("adopt-failed", `run ${name} has no end row with outcome completed`);
+          const approvedBefore = rows.some((r) => (r.stage === "plan-approval" || r.stage === "adopt-approval") && r.outcome === "approved") || wrote.intent_approved_by === "inherited-record";
+          if (bar === "shared" && !approvedBefore) return fail("adopt-failed", `workflows.jsonl has no owner approval for run ${name}`);
+          // Stored inline intent: the digest its run logged must be the digest of the text on the record, or the record was edited.
+          let approved = false;
+          if (intentFile) {
+            approved = true;
+          } else if (storedIntent) {
+            if (s(wrote.intent_sha) !== sha256Text(storedIntent)) return fail("adopt-failed", `the intent stored on priorRecord does not match the digest run ${name} logged (the record was edited)`);
+            approved = true;
+          }
+          const inlineIn = (payload.ownerIntent ?? "").trim();
+          const fileIn = (payload.ownerIntentFile ?? "").trim();
+          if (intentFile && fileIn && path.resolve(fileIn) !== path.resolve(intentFile)) return fail("plan-mismatch", "ownerIntentFile differs from the vouched file of priorRecord");
+          if (storedIntent && (fileIn || (inlineIn && inlineIn !== storedIntent))) return fail("plan-mismatch", "the intent given differs from the intent stored on priorRecord");
+          appendStageLog(payload.name, "load-prior-record", "trusted", Date.now() - t0, { prior_record: priorReal, prior_run: name, approved });
+          return {
+            ok: true,
+            outcome: "trusted",
+            detail: "",
+            name,
+            path: priorReal,
+            head,
+            intentFile,
+            intentSha,
+            storedIntent,
+            approved,
+            intentOverrideJson: prior.intentOverride ? JSON.stringify(prior.intentOverride) : "",
+            intentShartifactId: s(prior.intentShartifactId),
+          };
+        }),
+      )
+      : null;
+    if (priorInh && !priorInh.ok) return yield* endWith(priorInh.outcome, priorInh.detail);
+    adoptInherited = priorInh !== null && priorInh.name !== "";
+    adoptPriorPath = priorInh ? priorInh.path : "";
+    inheritedIntentApproval = priorInh ? priorInh.approved : false;
+
     // The vouch lock. When the caller names `ownerIntentFile`, that file must pass `vouch verify` at sign-off, and its text IS the owner intent (a different `ownerIntent` in the payload ends the run).
     // The same file is checked again after the owner approves and before the record is written; an edit anywhere in between ends the run.
-    const vouchFile = payload.ownerIntentFile?.trim() ?? "";
+    // An adopt run that inherits a vouched intent uses the earlier record's file (load-prior-record checked the caller did not name another).
+    const vouchFile = priorInh && priorInh.intentFile ? priorInh.intentFile : (payload.ownerIntentFile?.trim() ?? "");
     // `~/` is expanded before every vouch call: `vouch verify` echoes its argument verbatim and the pass words are compared against the same string.
     const closeoutRaw = payload.closeoutFile?.trim() ?? "";
     const closeoutFile = closeoutRaw.startsWith("~/") ? path.join(os.homedir(), closeoutRaw.slice(2)) : closeoutRaw ? path.resolve(repoPath, closeoutRaw) : "";
     // The Owner Intent is the owner's, and nothing in this run writes it: it is read once here and both names below are `const`. A vouched file wins and is the only text agents see; the inline copy is the fallback.
     // No agent reply, revised plan or reviewer finding is ever assigned to either name (tests/t3-workflows fails the build on a second assignment).
-    const inlineIntent = payload.ownerIntent?.trim() ?? "";
+    // An inherited inline intent (load-prior-record) is the earlier record's stored text: the caller's text, if any, was checked to be the same.
+    const inlineIntent = priorInh && priorInh.storedIntent ? priorInh.storedIntent : (payload.ownerIntent?.trim() ?? "");
     const lock = vouchFile
       ? yield* step(
         "vouch-lock",
@@ -1378,8 +1509,12 @@ workflow(
       )
       : null;
     if (lock && !lock.ok) return yield* endWith(lock.outcome, lock.detail);
+    // The vouched file must still be the bytes the earlier record approved (an edit re-signs a new digest, which is a different intent).
+    if (lock && priorInh && priorInh.intentSha && lock.sha !== priorInh.intentSha) return yield* endWith("plan-mismatch", "the vouched intent file of priorRecord changed since that record was made: it is not the intent that was approved");
     const ownerIntentText: string = lock ? lock.text.trim() : inlineIntent;
     const intentSha: string = lock ? lock.sha : "";
+    // #1580: an adopt run on the shared bar reviews a branch against an Owner Intent, so it needs one (inline, or vouched). Checked here, unconditionally, so no path reaches the gate with none.
+    if (isAdopt && bar === "shared" && !ownerIntentText) return yield* endWith("bad-payload", "An adopt run on the shared bar needs an Owner Intent: pass ownerIntent or a vouched ownerIntentFile, or an earlier record (priorRecord) that carries one.");
     const ownerIntentBlock = ownerIntentText
       ? `\n\n## Owner Intent (verbatim — takes precedence)\n${ownerIntentText}\n`
       : "";
@@ -1471,6 +1606,8 @@ workflow(
       if (id && !shartifactIds.includes(id)) shartifactIds.push(id);
     };
     addShartifactId(payload.commentSync?.shartifact?.trim() ?? "");
+    // An inherited intent's review page is watched too, as the earlier run's was (empty for a run that inherits nothing).
+    addShartifactId(priorInh?.intentShartifactId ?? "");
     const hasCommentTargets = () => Boolean(csPr || shartifactIds.length > 0);
     const commentGate = (stepName: string) =>
       Effect.gen(function* () {
@@ -2411,6 +2548,47 @@ workflow(
       planText = `Adopted existing branch \`${adoptBranch}\` at \`${pre.pinnedHead.slice(0, 12)}\` (base \`${pre.baseRef}\` \`${pre.baseSha.slice(0, 12)}\`; no plan stage ran). Judge the whole branch diff against the Owner Intent.`;
       implSummary = `Adopted existing branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (no build stage ran; inspect git diff ${pre.baseSha}..HEAD).`;
       intentNotes.push("Adopt run: judge the whole branch diff against the Owner Intent verbatim.");
+      // What an earlier record lent: its override and its watched review page (both empty when the run inherits nothing).
+      intentOverride = priorInh && priorInh.intentOverrideJson ? (JSON.parse(priorInh.intentOverrideJson) as { reason: string }) : null;
+      artifact = { path: "", url: "", id: priorInh?.intentShartifactId ?? "" };
+      // The owner approves the intent before any reviewer runs or anything is recorded, unless an earlier record already holds that approval. The personal bar does not ask (its runs never do).
+      if (bar === "shared" && !inheritedIntentApproval) {
+        const mark = yield* markStageStart("mark-adopt-approval-start");
+        const opt = yield* askOwner(
+          "approve-adopt-intent",
+          {
+            title:
+              `Adopt run "${payload.name}" will review branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (base ${pre.baseSha.slice(0, 12)}, current main) against this Owner Intent, with no earlier approved record. ` +
+              `Approve it for the review of the whole branch diff? Nothing is reviewed or recorded unless you approve.\n\n${ownerIntentText.slice(0, 1500)}`,
+            choices: [
+              { value: "approve", description: "Run the check-in, verify and both diff reviews on this head, then record it" },
+              { value: "stop", description: "Stop: nothing is reviewed or recorded" },
+            ],
+          },
+          owner,
+        );
+        const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
+        // The wait is measured inside a journaled step, so a replay logs the same owner_wait_ms.
+        const waited = yield* step(
+          "log-adopt-approval",
+          { returns: Schema.Struct({ ownerWaitMs: Schema.Number, outcome: Schema.String }) },
+          Effect.gen(function* () {
+            const ownerWaitMs = Math.max(0, Date.now() - mark.startedAtMs);
+            const outcome = choice === "approve" ? "approved" : `rejected:${choice}`;
+            appendStageLog(payload.name, "adopt-approval", outcome, undefined, { owner_wait_ms: ownerWaitMs });
+            return { ownerWaitMs, outcome };
+          }),
+        );
+        adoptOwnerWaitMs = waited.ownerWaitMs;
+        if (choice !== "approve") return yield* endWith("adopt-rejected", `The owner did not approve the Owner Intent for adopt run ${payload.name} (answer: ${choice || "none"}). Nothing was reviewed or recorded.`, workDir, wt.branch);
+        if (vouchFile) {
+          const again = yield* vouchRecheck("vouch-recheck-approval");
+          if (!again.ok) return yield* endWith("vouch-failed", again.detail, workDir, wt.branch);
+        }
+        adoptIntentApprovedBy = "owner-gate";
+      } else {
+        adoptIntentApprovedBy = inheritedIntentApproval ? "inherited-record" : "personal-bar";
+      }
     }
     // The proof loop. Each pass: commit what the builder left, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
     // verify, then the dual diff review. A check-in gap or a failed review starts a builder fix round. The first round of each kind fixes at once; from the second, `agent-check churn` judges the round against the
