@@ -98,6 +98,17 @@ class SeatRules(unittest.TestCase):
         for seat in ("planner", "builder", "scout", "reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
+    def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):
+        # Where the view finds a workstream (S-COORDINATOR-18) and how a run is tied to it (S-LEAD-14): `fleet-view` joins a run to the thread it reports to, so a lead names its own thread, not the Coordinator's.
+        self.need("coordinator", ("id=S-COORDINATOR-18", "Start every lead as a top-level thread on the lead seat in the `personal hq` T3 project", "`leads_outside_hq`"))
+        self.need("lead", ("pass `notifyThreadId`: your own thread id, never the Coordinator's", "the run is listed under your workstream"))
+        self.assertNotIn("or the pinned Coordinator thread's", rules("lead"), "a lead no longer hands its runs to the Coordinator's thread")
+
+    def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
+        # An owner gate in a lead-started run lands in the lead's thread (ask-owner.ts); the lead forwards it so the Coordinator opens a decision card (S-COORDINATOR-16).
+        self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "decision", "S-COORDINATOR-16", "never signal an owner gate yourself"))
+        self.need("coordinator", ("lead forwards owner gates here, S-LEAD-14",))
+
 
 REAL = rule_tiers.REPO
 
