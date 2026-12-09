@@ -1840,6 +1840,112 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# Unit cases for the cut helper and the churn findings cap (new tests; CHANGE_LOOP is not changed).
+CHANGE_CUT_HELPER = r"""
+runScenario(async () => {
+const cut = changeMod.cutText('abcdef', 5);
+same([cut.text, cut.cut, cut.original], ['abcde\n[cut at 5 of 6 characters]', true, 6], 'a head cut keeps the start and marks the limit and the original length');
+same(changeMod.cutText('abcde', 5), { text: 'abcde', cut: false, original: 5 }, 'a text at the limit is returned unchanged');
+same(changeMod.cutText('abc', 5), { text: 'abc', cut: false, original: 3 }, 'a short text is returned unchanged');
+same(changeMod.cutText('abcdef', 5, 'tail').text, '[cut: showing last 5 of 6 characters]\nbcdef', 'a tail cut keeps the end and marks it first');
+const replies = (n) => [{ name: 'opus', text: Array.from({ length: n }, (_, i) => `l${i + 1}`).join('\n') }];
+same(changeMod.findingLines(replies(60)).length, 60, 'sixty findings are all kept, with no mark');
+const capped = changeMod.findingLines(replies(62));
+same([capped.length, capped[60]], [61, '[cut at 60 of 62 lines]'], 'more than sixty findings keep sixty and mark the cut');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The outside-in case: an oversized builder report and proof output reach the check-in marked, and each cut writes one input-cut row.
+CHANGE_CUT = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'CUT-OWNER-INTENT-SENTINEL';
+const TAIL = 'PROOF-TAIL-SENTINEL';
+const REPORT = 'REPORT-SENTINEL ' + 'r'.repeat(2000);
+reset();
+scripted({ implement: (name, opts, ctx) => { writes('a.txt')(name, opts, ctx); return REPORT; } });
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: `node -e "process.stdout.write('p'.repeat(5000) + '${TAIL}')"` });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a run whose inputs are cut still completes');
+let brief = r.calls.find((c) => c.name === 'checkin-c1-opus').opts.brief;
+same([brief.includes('[cut at 1500 of '), brief.includes('[cut: showing last 4000 of '), brief.includes(TAIL)], [true, true, true], 'the check-in brief marks the cut builder report and proof, and keeps the end of the proof');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').map((x) => [x.field, x.limit, x.mode ?? null]), [['proof-tail', 4000, 'tail'], ['builder-report', 1500, null]], 'one input-cut row per cut input, in the order the steps run');
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').length, 0, 'inputs that fit write no input-cut row');
+brief = r.calls.find((c) => c.name === 'checkin-c1-opus').opts.brief;
+same(brief.includes('[cut'), false, 'inputs that fit are not marked');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# Every cut input site a run can reach, in one outside-in run (the plan's 8/8 check). Plan-diff-stat is not in it: a one-file plan diff stat is about 110 characters, so no input can cut it.
+CHANGE_CUT_EVERY_SITE = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'EVERY-CUT-INTENT-SENTINEL';
+const TAIL = 'EVERY-CUT-TAIL-SENTINEL';
+const REPORT = 'EVERY-CUT-REPORT-SENTINEL ' + 'r'.repeat(2000);
+// A fail reply keeps its text as findings (a pass keeps none), so the long note is a FAIL in the last plan round; the owner overrides that round.
+const NOTE_REPLY = 'VERDICT: FAIL\n' + 'EVERY-CUT-NOTE-SENTINEL ' + 'n'.repeat(1600);
+const PLAN_BIG = 'PLAN-V2-SENTINEL\n' + 'p'.repeat(41000);
+const CLOSEOUT = 'EVERY-CUT-CLOSEOUT-SENTINEL\n' + 'c'.repeat(41000);
+// A commit of many files (its stat goes past 2,000 characters), and one big file (its diff goes past 40,000).
+const spread = (tag, big) => (name, opts, ctx) => {
+  const dir = ctx.worktreePath;
+  if (big) fs.writeFileSync(path.join(dir, `${tag}-big.txt`), big);
+  for (let i = 0; i < 100; i++) fs.writeFileSync(path.join(dir, `${tag}-${String(i).padStart(3, '0')}-${'x'.repeat(30)}.txt`), 'y\n');
+  gitIn(dir, 'add', '-A');
+  gitIn(dir, 'commit', '-m', `write ${tag}`);
+  return REPORT;
+};
+const closeoutPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'every-cut-')), 'closeout.md');
+fs.writeFileSync(closeoutPath, CLOSEOUT);
+
+// the plan: round 0 fails, the planner's revise is big (plan-diff), and round 1 fails with the long note; the churn judge (first call) says churn, so the owner overrides.
+// the review: round 1 fails, round 2 fails with a big fix in its delta, and the judge (second call) says progress, so round 3 passes.
+reset();
+scripted({
+  'explore-and-plan': 'PLAN-V1', 'plan-check-neon': 'VERDICT: FAIL\nneeds more', 'revise-plan-r1': PLAN_BIG, 'plan-check-opus-r1': NOTE_REPLY,
+  implement: spread('impl', null), 'diff-review-neon': 'VERDICT: FAIL\nneeds more', 'diff-review-neon-f1': 'VERDICT: FAIL\nstill wrong',
+  'fix-review-f1': spread('fix1', 'B'.repeat(41000)), 'fix-review-f2': writes('last.txt'),
+});
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'owner accepts the open point' } : 'approve');
+queueChurn('churn', 'progress');
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: `node -e "process.stdout.write('p'.repeat(5000) + '${TAIL}')"`, closeoutFile: closeoutPath });
+let r = await done(p);
+same(asks.map((a) => a.name), ['plan-blockers'], 'the one question is the plan blocker, which the owner overrides');
+const rows = logRows().filter((x) => x.run === p.name && x.stage === 'input-cut');
+const cutRows = (field) => rows.filter((x) => x.field === field);
+const brief1 = r.calls.find((c) => c.name === 'checkin-c1-opus')?.opts.brief ?? '';
+const closeoutBrief = r.calls.find((c) => c.name === 'closeout-review-opus')?.opts.brief ?? '';
+const planRound1 = churnInputs().find((c) => c.input.kind === 'plan')?.input.rounds[1] ?? {};
+const reviewRound2 = churnInputs().find((c) => c.input.kind === 'review')?.input.rounds[1] ?? {};
+const marked = {
+  'builder-report': brief1.includes(`[cut at 1500 of ${REPORT.length} characters]`) && cutRows('builder-report').length > 0,
+  'proof-tail': brief1.includes(`[cut: showing last 4000 of `) && brief1.includes(TAIL) && cutRows('proof-tail').some((x) => x.mode === 'tail'),
+  'intent-note': brief1.includes(`opus: ${NOTE_REPLY.slice(0, 1500)}\n[cut at 1500 of ${NOTE_REPLY.length} characters]`) && cutRows('intent-note').some((x) => x.reviewer === 'opus'),
+  'plan-diff': String(planRound1.diff ?? '').includes('[cut at 40000 of ') && cutRows('plan-diff').length > 0,
+  'delta-diff': String(reviewRound2.diff ?? '').includes('[cut at 40000 of ') && cutRows('delta-diff').some((x) => x.step === 'review-delta-f1'),
+  'delta-diff-stat': String(reviewRound2.diffStat ?? '').includes('[cut at 2000 of ') && cutRows('delta-diff-stat').length > 0,
+  closeout: closeoutBrief.includes(`[cut at 40000 of ${CLOSEOUT.length} characters]`) && cutRows('closeout').some((x) => x.original === CLOSEOUT.length),
+};
+same(marked, Object.fromEntries(Object.keys(marked).map((k) => [k, true])), 'every reachable cut input is marked where its reader sees it and logged');
+same([...new Set(rows.map((x) => x.field))].sort(), ['builder-report', 'closeout', 'delta-diff', 'delta-diff-stat', 'intent-note', 'plan-diff', 'proof-tail'], 'the input-cut rows name the seven reachable sites');
+same(rows.every((x) => x.original > x.limit), true, 'every input-cut row records a cut (original longer than its limit)');
+
+// inputs that fit: a plain run writes no input-cut row and marks nothing
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').length, 0, 'inputs that fit write no input-cut row');
+same(r.calls.filter((c) => String(c.opts.brief ?? '').includes('[cut')).length, 0, 'inputs that fit are marked nowhere');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 
 # the check-in brief each reviewer gets: the rows contract and the pass rule stay, and the step-by-step audit sentence is gone
 CHANGE_CHECKIN_BRIEF = r"""
@@ -2317,6 +2423,15 @@ class T3WorkflowsTests(unittest.TestCase):
             source = workflow_source(name)
             hits = [f"{name}:{source.count("\n", 0, m.start()) + 1} {m.group(0)}" for m in re.finditer(r"\b(?:MUST|ONLY)\b", source)]
             self.assertEqual(hits, [], "an all-caps emphasis word: write it in lower case")
+
+    def test_cut_text_marks_a_cut_and_caps_churn_findings_with_a_mark(self):
+        run_harness("change-cut-helper", CHANGE_CUT_HELPER)
+
+    def test_change_marks_and_logs_a_cut_builder_report_and_proof_and_writes_nothing_when_inputs_fit(self):
+        run_harness("change-cut", CHANGE_CUT)
+
+    def test_change_marks_and_logs_every_reachable_cut_input_outside_in(self):
+        run_harness("change-cut-every-site", CHANGE_CUT_EVERY_SITE)
 
     def test_workflow_prompts_carry_no_skill_trigger(self):
         # Claude Code's skillOverrides block `$skill` and `/skill` triggers, so a prompt that names one stalls or is refused: prompts spell the method out instead.

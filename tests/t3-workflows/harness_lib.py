@@ -1200,7 +1200,7 @@ const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearT
 
 const stewardsMod = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
-loadTs(path.join(wfDir, 'change.ts'), globals);
+const changeMod = loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
 loadTs(path.join(wfDir, 'decision.ts'), globals);
 const stageLimitsMod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);

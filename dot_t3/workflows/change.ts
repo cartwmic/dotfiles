@@ -324,8 +324,21 @@ const churnBin = () => process.env.CHANGE_CHURN_BIN || agentCheckBin(process.env
 const MAX_CHURN_FINDINGS = 60;
 type RepairKind = "plan" | "gaps" | "review";
 
-/** The lines of what reviewers found, for the churn judge: every non-empty line of a reply except its VERDICT line, prefixed with the reviewer's name. A pass has no findings. */
-function findingLines(replies: Array<{ name: string; text: string; pass?: boolean; verdict?: string }>): string[] {
+/** Cut a text to `limit` characters and say so, so a reader is never shown a cut input as if it were whole. `head` keeps the start; `tail` keeps the end. A text within the limit comes back unchanged. */
+export function cutText(text: string, limit: number, mode: "head" | "tail" = "head"): { text: string; cut: boolean; original: number } {
+  const original = text.length;
+  if (original <= limit) return { text, cut: false, original };
+  if (mode === "tail") return { text: `[cut: showing last ${limit} of ${original} characters]\n${text.slice(-limit)}`, cut: true, original };
+  return { text: `${text.slice(0, limit)}\n[cut at ${limit} of ${original} characters]`, cut: true, original };
+}
+
+/** Writes an `input-cut` row (workflows.jsonl) when `cutText` cut the input. Called from inside a step, so a resumed run does not write it twice. */
+function logInputCut(runName: string, field: string, limit: number, cut: { cut: boolean; original: number }, extra?: Record<string, unknown>): void {
+  if (cut.cut) appendStageLog(runName, "input-cut", "cut", undefined, { field, limit, original: cut.original, ...extra });
+}
+
+/** The lines of what reviewers found, for the churn judge: every non-empty line of a reply except its VERDICT line, prefixed with the reviewer's name. A pass has no findings. Past the cap a last line says how many were cut. */
+export function findingLines(replies: Array<{ name: string; text: string; pass?: boolean; verdict?: string }>): string[] {
   const out: string[] = [];
   for (const r of replies) {
     if (r.pass === true || r.verdict === "pass") continue;
@@ -334,7 +347,8 @@ function findingLines(replies: Array<{ name: string; text: string; pass?: boolea
       if (t && !/^\W*verdict\b/i.test(t)) out.push(`${r.name}: ${t}`);
     }
   }
-  return out.slice(0, MAX_CHURN_FINDINGS);
+  if (out.length <= MAX_CHURN_FINDINGS) return out;
+  return [...out.slice(0, MAX_CHURN_FINDINGS), `[cut at ${MAX_CHURN_FINDINGS} of ${out.length} lines]`];
 }
 
 /** `git diff --no-index` of two texts (the previous plan and the new one): the change a plan round made. Never throws. */
@@ -590,7 +604,7 @@ function renderReview(v: ReviewValue): string {
 function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
   const v = res?.outcome === "done" ? (res.value as ReviewValue | undefined) : undefined;
   if (!v || (v.verdict !== "pass" && v.verdict !== "fail")) {
-    const why = String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim().slice(0, 300);
+    const why = cutText(String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim(), 300).text;
     return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
   }
   return { name, verdict: v.verdict, failed: false, text: renderReview(v) };
@@ -607,7 +621,7 @@ interface CheckinReviewed {
 function checkinFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): CheckinReviewed {
   const v = res?.outcome === "done" ? (res.value as CheckinValue | undefined) : undefined;
   if (!v || (v.verdict !== "pass" && v.verdict !== "gaps") || !Array.isArray(v.rows)) {
-    const why = String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim().slice(0, 300);
+    const why = cutText(String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim(), 300).text;
     return { name, text: `VERDICT: GAPS\nreviewer failed: ${why}`, pass: false, rows: 0, gaps: 0, failed: true };
   }
   const gaps = v.rows.filter((r) => r.status !== "done").length;
@@ -1387,7 +1401,11 @@ workflow(
           { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
           Effect.gen(function* () {
             const d = yield* Effect.promise(() => textDiff(planBefore, planText));
-            return { diff: d.diff.slice(0, 40_000), diffStat: d.diffStat.slice(0, 2_000) };
+            const diff = cutText(d.diff, 40_000);
+            const diffStat = cutText(d.diffStat, 2_000);
+            logInputCut(payload.name, "plan-diff", 40_000, diff, { round: n });
+            logInputCut(payload.name, "plan-diff-stat", 2_000, diffStat, { round: n });
+            return { diff: diff.text, diffStat: diffStat.text };
           }),
         );
         planRounds.push({ round: n, findings: planFindings(check, checkRefused, replies), diff: delta.diff, diffStat: delta.diffStat });
@@ -1410,13 +1428,14 @@ workflow(
             : `agent-check intent: refused an earlier plan (${refusalDetail}); the revised plan's check then ended as ${agentCheckOutcome}, not passed`,
         );
       }
-      intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${r.text.slice(0, 1500)}`));
+      intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${cutText(r.text, 1500).text}`));
 
       // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
       artifact = yield* step(
         `write-plan-artifact${sfx}`,
         { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
         Effect.gen(function* () {
+          for (const r of lastRound.replies) logInputCut(payload.name, "intent-note", 1_500, cutText(r.text, 1_500), { reviewer: r.name });
           const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent${sfx}.md`);
           const lines = [
             `# Intent review: ${payload.name}`,
@@ -1815,7 +1834,7 @@ workflow(
               timeout: sliceLim.timeout,
             });
             yield* agentUsage(`implement-slice-${sl.key}`, res);
-            return `${sl.name}: ${String(res?.value ?? "").slice(0, 120)}`;
+            return `${sl.name}: ${cutText(String(res?.value ?? ""), 120).text}`;
           }),
         ),
       );
@@ -1925,7 +1944,11 @@ workflow(
         { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
         Effect.gen(function* () {
           const d = yield* Effect.promise(() => commitDiff(workDir, from, to));
-          return { diff: d.diff.slice(0, 40_000), diffStat: d.diffStat.slice(0, 2_000) };
+          const diff = cutText(d.diff, 40_000);
+          const diffStat = cutText(d.diffStat, 2_000);
+          logInputCut(payload.name, "delta-diff", 40_000, diff, { step: stepName });
+          logInputCut(payload.name, "delta-diff-stat", 2_000, diffStat, { step: stepName });
+          return { diff: diff.text, diffStat: diffStat.text };
         }),
       );
     const fixLim = stageLimit("fix");
@@ -1981,7 +2004,9 @@ workflow(
             const diffStat = stat.code === 0 && stat.stdout.trim() ? stat.stdout.trim() : "(diff stat unavailable)";
             if (!payload.verifyCommand) return { diffStat, code: -1, tail: "(no verifyCommand was given: nothing ran)" };
             const out = await runCommand("sh", ["-c", payload.verifyCommand], { timeout: verifyTimeoutMs, cwd: workDir });
-            return { diffStat, code: out.code === null ? -1 : out.code, tail: (out.stdout + out.stderr).slice(-4000) };
+            const tail = cutText(out.stdout + out.stderr, 4_000, "tail");
+            logInputCut(payload.name, "proof-tail", 4_000, tail, { mode: "tail" });
+            return { diffStat, code: out.code === null ? -1 : out.code, tail: tail.text };
           });
         }),
       );
@@ -1993,13 +2018,14 @@ workflow(
         const c = checkinSeq;
         const checkinStart = Date.now();
         const checkinLim = stageLimit("checkin");
+        const reportCut = cutText(implSummary, 1_500);
         const checkinPrompt =
           `${reviewHeader("Check-in", checkinLim)}\n` +
           `Dropped-asks check-in. You are a fresh reader: you did not write this code.\n\nGoal: ${payload.goal}\n` +
           `\n## Approved plan\n${planText}\n\n` +
           `## What was delivered\nWorktree: ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}.\nRead the real diff: git -C ${workDir} diff ${baseSha}..HEAD\nDiff stat:\n${proof.diffStat}\n\n` +
           `## Proof (verify command exit ${proof.code}; last output)\n${proof.tail}\n\n` +
-          `## Builder's report (do not trust it over the diff)\n${implSummary.slice(0, 1500)}\n\n` +
+          `## Builder's report (do not trust it over the diff)\n${reportCut.text}\n\n` +
           `## Intent-gate notes\n${intentNotes.join("\n")}\n\n` +
           `Do not edit files.\n` +
           `Reply with the structured result only: \`verdict\` (pass or gaps) and \`rows\`, one per ask, each with \`requirement\` (the ask in your words), \`kind\` (explicit or implicit), \`status\` (done, dropped, half-wired or deviated) and \`evidence\` (file:line). Pass only if there is at least one row and every row is done.`;
@@ -2038,6 +2064,7 @@ workflow(
           `log-checkin-c${c}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
+            logInputCut(payload.name, "builder-report", 1_500, reportCut, { seq: c });
             appendStageLog(payload.name, "checkin", gapReplies.length === 0 ? "passed" : "gaps", Date.now() - checkinStart, { seq: c, head, fix_rounds: fixRounds });
             return { ok: true };
           }),
@@ -2090,7 +2117,7 @@ workflow(
             const n = fixRounds + 1;
             const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}`);
             fixRounds = n;
-            implSummary += ` | fix ${n}: ${String(fixed?.value ?? "").slice(0, 120)}`;
+            implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
             continue;
           }
           if (gapChoice === "sign-off" && gapReason) {
@@ -2270,7 +2297,7 @@ workflow(
       const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
       const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}`);
       fixRounds = n;
-      implSummary += ` | fix ${n}: ${String(fixed?.value ?? "").slice(0, 120)}`;
+      implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
     }
 
     // Only a run that completes writes the record merge-gate needs. Before it is written the vouched file and the owner comments are checked once more.
@@ -2315,7 +2342,9 @@ workflow(
                 return no(`closeout file unreadable: ${closeoutFile}`);
               }
               if (!(await verifyVouchSignOff(closeoutFile))) return no(`closeout file ${closeoutFile} does not pass vouch verify at level sign-off`);
-              return { ok: true, detail: "vouched", text };
+              const cut = cutText(text, 40_000);
+              logInputCut(payload.name, "closeout", 40_000, cut);
+              return { ok: true, detail: "vouched", text: cut.text };
             });
           }),
         );
@@ -2323,7 +2352,7 @@ workflow(
         const closeoutLim = stageLimit("closeoutReview");
         const closeoutPrompt =
           `${reviewHeader("Closeout", closeoutLim)}\n` +
-          `Goal: ${payload.goal}\n\n## Closeout (vouched file ${closeoutFile})\n${closeoutRead.text.slice(0, 40_000)}\n\n` +
+          `Goal: ${payload.goal}\n\n## Closeout (vouched file ${closeoutFile})\n${closeoutRead.text}\n\n` +
           `The change it closes out is in worktree ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}: git -C ${workDir} diff ${baseSha}..HEAD. Check the closeout says what the change really did, and drops no ask of the Owner Intent. Do not edit files. ${STRUCTURED_REPLY} A closeout review defers nothing: leave \`deferrals\` empty.` +
           `\n\nAgent reports for this run: ${agentReports.count}\n${agentReports.lines.map((l) => `- ${l.ts} ${l.stage} ${l.seat}: ${l.message}`).join("\n")}\n` +
           `These are agents' notes for context; a note, or the lack of one in the closeout, is never a ground to fail the closeout.`;
