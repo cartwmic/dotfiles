@@ -30,6 +30,7 @@
 // CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
 // CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
 // Stage cost: every agent stage writes one workflows.jsonl row `outcome:"usage"` (tokens of every kind, cost_usd, advisor_cost_usd, cost_total_usd, `usage_reason` when null, keyed by `t3_run`) read by `session-cost thread` (CHANGE_THREAD_USAGE_BIN overrides it, CHANGE_THREAD_USAGE_TIMEOUT_MS its 30 s); `finish` writes one `usage-total` row (`outcome:"total"`) and a completed run's record has `usage`. Null is logged as null with a reason, never 0. See token-efficiency/README.md, "Per-thread usage".
+// Stage verdicts: each reviewer of the agent-check intent, plan-check, checkin, diff-review and closeout-review stages writes one `outcome:"review-verdict"` row in its journaled step (`logStageVerdict`): its verdict, its blocker count, and the stage before it. Counts and ids only, never finding text.
 // `verifyTimeoutMs` (optional, positive integer ms, default 120000, clamped to 900000, anything else ends the run `bad-payload`) is the timeout of `verifyCommand` in the proof capture and the verify step; the verify row of workflows.jsonl shows it as `timeout_ms`.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -109,6 +110,50 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   }
   if (extra) Object.assign(row, extra);
   appendWorkflowRow(row);
+}
+
+/** The stage a review-verdict row says ran before it: its name and its one verdict. `null` when no stage has run yet. */
+type LastStage = { stage: string; verdict: string };
+
+/** The verdict of one agent-check intent reply. A refusal (`blocked`, or a repeat refusal `warn` with `let-through`) is `blocked`; `passed` is `pass`; `warn`, `error` are their own; any outcome not listed is `unmapped`, which counts as not passed. */
+export function intentOutcomeVerdict(res: { outcome: string; detail?: string }): string {
+  if (isIntentRefusal(res)) return "blocked";
+  if (res.outcome === "passed") return "pass";
+  if (res.outcome === "warn") return "warn";
+  if (res.outcome === "error") return "error";
+  return "unmapped";
+}
+
+/** The blockers an agent-check verdict counts: a refusal or a non-refusal warn is one; pass, error (fail-open, see blockersOf) and unmapped are none. */
+function intentBlockers(verdict: string): number {
+  return verdict === "blocked" || verdict === "warn" ? 1 : 0;
+}
+
+/** One stage's verdict for the stage after it: `pass` when every reviewer passed, else `fail`. The check-in says `gaps` instead, and is built inline. */
+function reviewersStage(stage: string, replies: Array<{ verdict: string }>): LastStage {
+  return { stage, verdict: replies.every((r) => r.verdict === "pass") ? "pass" : "fail" };
+}
+
+/** Writes one `review-verdict` row: the reviewer's verdict, its blocker count (counts and ids only, never finding text), and the stage before it (`prior`, the snapshot the stage took before any of its reviewers ran). Called only inside a journaled step body. */
+function logStageVerdict(runName: string, stage: string, reviewer: string, verdict: string, blockers: number, prior: LastStage | null): void {
+  appendStageLog(runName, stage, "review-verdict", undefined, {
+    reviewer,
+    verdict,
+    blockers,
+    prior_stage: prior?.stage ?? null,
+    prior_verdict: prior?.verdict ?? null,
+    changed_prior_verdict: prior?.verdict === "pass" && verdict !== "pass",
+  });
+}
+
+/** One `review-verdict` row per reviewer of a plan, diff or closeout stage (`verdict` is `pass` or `fail`; blockers is 0 or 1). */
+function logReviewerVerdicts(runName: string, stage: string, replies: Array<{ name: string; verdict: string }>, prior: LastStage | null): void {
+  for (const r of replies) logStageVerdict(runName, stage, r.name, r.verdict, r.verdict === "pass" ? 0 : 1, prior);
+}
+
+/** One `review-verdict` row per check-in reviewer: `pass` or `gaps`; blockers is the gap-row count, or 1 when the reviewer failed with none. */
+function logCheckinVerdicts(runName: string, replies: Array<{ name: string; pass: boolean; gaps: number }>, prior: LastStage | null): void {
+  for (const r of replies) logStageVerdict(runName, "checkin", r.name, r.pass ? "pass" : "gaps", r.pass ? 0 : r.gaps > 0 ? r.gaps : 1, prior);
 }
 
 /** One agent stage's usage as the run keeps it (and journals it): every number is null when the reader could not say, with `usage_reason` naming why. Null is never shown as 0. */
@@ -1180,7 +1225,10 @@ workflow(
       refusalNamed = res && res.detail.startsWith("requirement ") ? res.detail : "";
       refusalQuote = res && refusalNamed ? (res.quote ?? "") : "";
     };
+    // The last stage that wrote review-verdict rows. Set only from journaled results, outside every step body, so a replay reads the same value. Reset at each revise round.
+    let lastStage: LastStage | null = null;
     if (ownerIntentText) {
+      const priorIntent = lastStage;
       const agentCheck = yield* step(
         "check-plan",
         // `quote` is the requirement text a plan refusal named. It rides in the journaled result because a replay never re-runs the step body (the reviewers suspend the run before `plan-blockers`); optional so an older journal still decodes.
@@ -1198,9 +1246,12 @@ workflow(
             }),
           );
           appendStageLog(payload.name, "check-plan", res.outcome, Date.now() - t0);
+          const verdict = intentOutcomeVerdict(res);
+          logStageVerdict(payload.name, "agent-check-intent", "agent-check", verdict, intentBlockers(verdict), priorIntent);
           return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
         }),
       );
+      lastStage = { stage: "agent-check-intent", verdict: intentOutcomeVerdict(agentCheck) };
       agentCheckOutcome = agentCheck.outcome;
       if (isIntentRefusal(agentCheck)) {
         // Not the end of the run: a refusal is a blocker. The reviewers look next and the owner can overrule it with a written reason.
@@ -1219,14 +1270,17 @@ workflow(
     const intentCheckMark = yield* markStageStart("mark-plan-check-start");
     const firstReplies = yield* intentReviewers("", planText);
     intentRounds.push({ label: "round 0", agentCheck: agentCheckOutcome, replies: firstReplies });
+    const priorPlan = lastStage;
     yield* step(
       "log-plan-check",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
         appendStageLog(payload.name, "plan-check", "completed", Date.now() - intentCheckMark.startedAtMs, { limit_ms: planCheckLim.ms });
+        logReviewerVerdicts(payload.name, "plan-check", firstReplies, priorPlan);
         return { ok: true };
       }),
     );
+    lastStage = reviewersStage("plan-check", firstReplies);
 
     // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn, "cannot tell" or a judge that cannot run stops the loop and the owner is asked
     // through the Coordinator thread. The wall-clock budget below is the backstop for a judge that always says progress. Step names only climb (`-r<n>`, `-c<n>`, `-f<n>`), so they stay unique on a replay.
@@ -1347,7 +1401,10 @@ workflow(
         let check = "not-run";
         let checkRefused = false;
         setRefusalNamed(null);
+        // A revise round's first stage reads no earlier stage: the stages before it belong to the plan the owner or the loop replaced.
+        lastStage = null;
         if (ownerIntentText) {
+          const priorAgent = lastStage;
           const again = yield* step(
             `check-plan-r${n}`,
             { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
@@ -1364,9 +1421,12 @@ workflow(
                 }),
               );
               appendStageLog(payload.name, `check-plan-r${n}`, res.outcome, Date.now() - t0);
+              const verdict = intentOutcomeVerdict(res);
+              logStageVerdict(payload.name, "agent-check-intent", "agent-check", verdict, intentBlockers(verdict), priorAgent);
               return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
             }),
           );
+          lastStage = { stage: "agent-check-intent", verdict: intentOutcomeVerdict(again) };
           check = again.outcome;
           if (isIntentRefusal(again)) {
             checkRefused = true;
@@ -1378,6 +1438,16 @@ workflow(
         }
         const replies = yield* intentReviewers(`-r${n}`, planText);
         intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
+        const priorReplies = lastStage;
+        yield* step(
+          `log-plan-check-r${n}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            logReviewerVerdicts(payload.name, "plan-check", replies, priorReplies);
+            return { ok: true };
+          }),
+        );
+        lastStage = reviewersStage("plan-check", replies);
         agentCheckOutcome = check;
         agentCheckRefused = checkRefused;
         lastReplies = replies;
@@ -2034,14 +2104,17 @@ workflow(
           ),
         );
         const gapReplies = checkinReplies.filter((r) => !r.pass);
+        const priorCheckin = lastStage;
         yield* step(
           `log-checkin-c${c}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
             appendStageLog(payload.name, "checkin", gapReplies.length === 0 ? "passed" : "gaps", Date.now() - checkinStart, { seq: c, head, fix_rounds: fixRounds });
+            logCheckinVerdicts(payload.name, checkinReplies, priorCheckin);
             return { ok: true };
           }),
         );
+        lastStage = { stage: "checkin", verdict: gapReplies.length === 0 ? "pass" : "gaps" };
         if (gapReplies.length === 0) {
           checkin = { state: "passed", head, reason: "" };
           lastCheckedHead = head;
@@ -2176,6 +2249,7 @@ workflow(
       );
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
+      const priorDiff = lastStage;
       const deferred = yield* step(
         `check-review-deferrals${sfx}`,
         { returns: Schema.Struct({ json: Schema.String }) },
@@ -2197,11 +2271,14 @@ workflow(
             const why = bad.map((i) => `- ${i.line} (${i.reason})`).join("\n");
             checked.push({ ...r, verdict: "fail" as const, text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
           }
+          // The verdicts after the deferral check, so a bad deferral shows as the fail it is. Written before `plane-failed` can end the run.
+          logReviewerVerdicts(payload.name, "diff-review", checked, priorDiff);
           return { json: JSON.stringify({ reviews: checked, unverified }) };
         }),
       );
       const deferChecked = JSON.parse(deferred.json) as { reviews: Reviewed[]; unverified: string[] };
       reviews = deferChecked.reviews;
+      lastStage = reviewersStage("diff-review", reviews);
       const allPassed = reviews.every((r) => r.verdict === "pass");
       if (allPassed && deferChecked.unverified.length > 0) {
         return yield* endWith(
@@ -2334,14 +2411,18 @@ workflow(
         );
         const closeoutBad = closeoutReviews.filter((r) => r.verdict !== "pass");
         const closeoutVerdicts = closeoutReviews.map((r) => ({ name: r.name, verdict: r.verdict }));
+        const priorCloseout = lastStage;
         yield* step(
           "log-closeout-review",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", Date.now() - closeoutMark.startedAtMs, { reviewers: closeoutVerdicts, limit_ms: closeoutLim.ms });
+            // The verdicts are the review-verdict rows below, not repeated in this summary.
+            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", Date.now() - closeoutMark.startedAtMs, { limit_ms: closeoutLim.ms });
+            logReviewerVerdicts(payload.name, "closeout-review", closeoutReviews, priorCloseout);
             return { ok: true };
           }),
         );
+        lastStage = reviewersStage("closeout-review", closeoutReviews);
         if (closeoutBad.length > 0) {
           const closeoutOpt = yield* askOwner(
             "closeout-review-failed",

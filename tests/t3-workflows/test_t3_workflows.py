@@ -1909,6 +1909,167 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+CHANGE_VERDICT_ROWS = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT = 'VERDICT-ROWS-INTENT';
+const FINDING = 'FINDING-SENTINEL keep this out of the log';
+const rowsOf = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.outcome === 'review-verdict');
+// the seven fields of a review-verdict row: `stage` and the log's own keys (utc, workflow, run, outcome) are not among them
+const FIELDS = ['blockers', 'changed_prior_verdict', 'prior_stage', 'prior_verdict', 'reviewer', 'verdict'];
+const fieldsOf = (r) => Object.keys(r).filter((k) => !['utc', 'workflow', 'run', 'stage', 'outcome'].includes(k)).sort();
+// [stage, reviewer, verdict, blockers, prior_stage, prior_verdict, changed_prior_verdict], in the order the log has the rows
+const table = (name) => rowsOf(name).map((r) => [r.stage, r.reviewer, r.verdict, r.blockers, r.prior_stage, r.prior_verdict, r.changed_prior_verdict]);
+const closeout = path.join(os.tmpdir(), `verdict-rows-closeout-${Math.random().toString(36).slice(2, 8)}.md`);
+fs.writeFileSync(closeout, '# Closeout\nall done\n');
+
+// 0. the pure mapping: a refusal is blocked (also a repeat refusal, `warn` with let-through); an outcome not listed is unmapped, never a pass
+const V = changeMod.intentOutcomeVerdict;
+same([V({ outcome: 'passed', detail: 'pass' }), V({ outcome: 'warn', detail: 'counted' }), V({ outcome: 'warn', detail: 'let-through' }), V({ outcome: 'blocked', detail: 'refused' }), V({ outcome: 'error', detail: 'exit 1' }), V({ outcome: 'mystery', detail: '' })],
+  ['pass', 'warn', 'blocked', 'blocked', 'error', 'unmapped'], 'intentOutcomeVerdict');
+
+// 1. every stage that ran with an Owner Intent: one row per reviewer (the agent check has one), all seven fields and no finding text, each prior stage read from the stage before
+reset();
+let p = changePayload(repo, { ownerIntent: INTENT, closeoutFile: closeout });
+let r = await done(p);
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+  ['closeout-review', 'opus', 'pass', 0, 'diff-review', 'pass', false],
+  ['closeout-review', 'neon', 'pass', 0, 'diff-review', 'pass', false],
+], 'the five stages, one row per reviewer, in order');
+for (const row of rowsOf(p.name)) same(fieldsOf(row), FIELDS, 'a review-verdict row has exactly the seven fields');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'closeout-review' && x.outcome === 'passed').map((x) => 'reviewers' in x), [false], 'the closeout summary row does not repeat the verdicts');
+
+// 2. no Owner Intent: no agent-check row, and the plan-check reviewers have no prior stage
+reset();
+p = changePayload(repo, {});
+r = await done(p);
+same(r.result.outcome, 'completed', 'a run with no Owner Intent completes');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, null, null, false],
+  ['plan-check', 'neon', 'pass', 0, null, null, false],
+  ['diff-review', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+], 'no Owner Intent: no agent-check row, plan-check starts with no prior stage');
+
+// 3. repairs: a check-in gap is fixed and the next check-in reads it; a diff review fail is fixed and the check-in after it reads the fail. A finding's text never reaches the log
+reset();
+scripted({
+  'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/a.ts:1',
+  'fix-gaps-f1': writes('gap.txt', 'gap fixed\n'),
+  // the fix counter is shared by the gap and the review fixes, so the first review after the gap fix is round `-f1`
+  'diff-review-neon-f1': `VERDICT: FAIL\n${FINDING}`,
+  'fix-review-f2': writes('review.txt', 'review fixed\n'),
+});
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the repairs');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'gaps', 1, 'plan-check', 'pass', true],
+  ['checkin', 'neon', 'gaps', 1, 'plan-check', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'checkin', 'gaps', false],
+  ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'fail', 1, 'checkin', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'diff-review', 'fail', false],
+  ['checkin', 'neon', 'pass', 0, 'diff-review', 'fail', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'gap, fix, check-in again; review fail, fix, check-in again');
+if (JSON.stringify(rowsOf(p.name)).includes('FINDING-SENTINEL')) fail('a finding text reached the verdict rows');
+
+// 4. a closeout reviewer that fails: its row is logged before the owner is asked, and the summary row does not repeat it
+reset();
+scripted({ 'closeout-review-neon': `VERDICT: FAIL\n${FINDING}` });
+script.answer = (n) => (n === 'closeout-review-failed' ? 'abort' : 'approve');
+p = changePayload(repo, { closeoutFile: closeout });
+r = await done(p);
+same(r.result.outcome, 'closeout-failed', 'an aborted closeout review ends the run');
+same(asks.map((a) => a.name), ['closeout-review-failed'], 'the owner is asked about the closeout review');
+same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
+  ['closeout-review', 'opus', 'pass', 0, 'diff-review', 'pass', false],
+  ['closeout-review', 'neon', 'fail', 1, 'diff-review', 'pass', true],
+], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
+
+// 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none
+for (const [mode, verdict, blockers] of [['counted', 'warn', 1], ['let-through', 'blocked', 1], ['exit1', 'error', 0]]) {
+  reset();
+  setIntentMode(mode);
+  script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+  p = changePayload(repo, { ownerIntent: INTENT });
+  r = await done(p);
+  const row = rowsOf(p.name).find((x) => x.stage === 'agent-check-intent');
+  same([row.verdict, row.blockers], [verdict, blockers], `agent-check ${mode}`);
+}
+
+// 6. a run cancelled at the plan-blockers question keeps the rows of the stages that ended
+reset();
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT });
+script.suspendAt = (n) => n === 'plan-blockers';
+let cut;
+try { cut = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(cut.suspended, true, 'the run waits at plan-blockers');
+const beforeCancel = table(p.name);
+await endOfRun('change', p, 'cancelled', cut.runId);
+same(table(p.name), beforeCancel, 'a cancel writes no review row and loses none');
+same(beforeCancel.slice(0, 3), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
+], 'the first round of the plan stage is kept after the cancel');
+
+// 7. a shared-bar run stops at approve-plan and resumes from its journal: each reviewer has one row, and the check-in and the diff review read what came before them
+reset();
+p = changePayload(repo, { ownerIntent: INTENT, bar: 'shared' });
+script.suspendAt = (n) => n === 'approve-plan';
+let held;
+try { held = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(held.suspended, true, 'the shared-bar run waits at approve-plan');
+const journal = JSON.parse(JSON.stringify(script.journal));
+const outcomes = JSON.parse(JSON.stringify(script.agentOutcomes));
+script.replayJournal = journal;
+script.agentReplay = outcomes;
+let resumed;
+try { resumed = await runAsync('change', p, held.runId); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, resumed.result);
+same(resumed.result.outcome, 'completed', 'the resumed run completes');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'the resume writes each stage row once, with the same priors');
+
+// 8. a journaled agent-check reply the mapping does not know: the plan-check rows say so, and it is not a pass
+reset();
+p = changePayload(repo, { ownerIntent: INTENT });
+script.replayJournal = { 'check-plan': { outcome: 'mystery', detail: '', quote: '' } };
+let mystery;
+try { mystery = await runAsync('change', p); } finally { script.replayJournal = null; }
+dropWorktree(repo, mystery.result);
+same(table(p.name).slice(0, 2), [
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'unmapped', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'unmapped', false],
+], 'an unmapped agent-check reply is the prior verdict, and it is not counted as a change');
+
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 PLANE = r"""
 runScenario(async () => {
 const repo = newRepo();
@@ -2227,6 +2388,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_logs_tokens_and_cost_for_every_agent_stage_and_a_total_per_run(self):
         run_harness("stage-cost", STAGE_COST)
+
+    def test_change_logs_review_stage_verdict_rows(self):
+        run_harness("verdict-rows", CHANGE_VERDICT_ROWS)
 
     def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
         run_harness("slices", SLICES)
