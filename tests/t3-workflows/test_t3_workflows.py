@@ -296,7 +296,7 @@ const verifyFailed = await runAsync('change', changePayload(repo, { notifyThread
 dropWorktree(repo, verifyFailed.result);
 expectNotice('verify-failed', verifyFailed, 'verify-failed');
 
-script.answer = () => 'revise';
+script.answer = () => 'stop'; // `revise` now sends the plan back to the planner, so a run that always answered it would never end
 expectNotice('rejected', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, bar: 'shared' })), 'rejected');
 script.answer = () => 'approve';
 
@@ -1084,6 +1084,280 @@ limitRows('explore-and-plan', 900000, 'change-gate');
 limitRows('plan-check', 600000, 'change-gate');
 limitRows('implement', 1800000, 'change-gate');
 limitRows('diff-review', 900000, 'change-gate');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+CHANGE_PLAN_POINTER = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-POINTER-SENTINEL';
+const realHome = process.env.HOME;
+const FILE_TEXT = 'FILE-PLAN-SENTINEL the whole plan lives here. ' + 'q'.repeat(7000);
+const POINTER = (where) => { const head = `POINTER-NOTE-SENTINEL The plan is saved at ${where}. Read it there. `; return head + 'z'.repeat(1881 - head.length); };
+// A scratch HOME with ~/.claude/plans in it: os.homedir() follows process.env.HOME.
+async function withHome(fn) {
+  const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
+  fs.mkdirSync(path.join(home, '.claude', 'plans'), { recursive: true });
+  process.env.HOME = home;
+  try { return await fn(home, path.join(home, '.claude', 'plans')); } finally { process.env.HOME = realHome; }
+}
+const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
+const brief = (r, n) => r.calls.find((c) => c.name === n).opts.brief;
+const GLOB_PLAN = 'PLAN-GLOB-SENTINEL a short full plan. Note: a pointer such as ~/.claude/plans/*.md is not a plan.';
+
+// 1. explore: a pointer reply is replaced by the file's text everywhere the plan goes
+await withHome(async (home, plans) => {
+  reset();
+  fs.writeFileSync(path.join(plans, 'foo.md'), FILE_TEXT);
+  scripted({ 'explore-and-plan': POINTER('~/.claude/plans/foo.md') });
+  const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+  const r = await done(p);
+  same(r.result.outcome, 'completed', 'a pointer reply whose file exists');
+  for (const n of ['plan-check-opus', 'plan-check-neon', 'implement']) {
+    if (!brief(r, n).includes('FILE-PLAN-SENTINEL') || brief(r, n).includes('POINTER-NOTE-SENTINEL')) fail(`${n} did not get the file text and only that`);
+  }
+  const art = fs.readFileSync(artifactOf(p.name), 'utf8');
+  if (!art.includes('FILE-PLAN-SENTINEL') || art.includes('POINTER-NOTE-SENTINEL')) fail('the artifact shows the pointer, not the plan');
+  same(intentCaptured('delivered').includes('FILE-PLAN-SENTINEL'), true, 'agent-check got the file text');
+  same(plannerRows(p.name).map((x) => [x.outcome, x.call, x.reply_chars, x.path, x.file_chars]), [['plan-file', 'explore', 1881, path.join(plans, 'foo.md'), FILE_TEXT.length]], 'the planner-reply row');
+});
+
+// 2. revise: a pointer reply from the planner's revise round is replaced the same way
+await withHome(async (home, plans) => {
+  reset();
+  fs.writeFileSync(path.join(plans, 'rev.md'), FILE_TEXT);
+  scripted({ 'explore-and-plan': 'PLAN-V1', 'plan-check-neon': 'VERDICT: FAIL\nneeds more', 'revise-plan-r1': POINTER('`~/.claude/plans/rev.md`') });
+  const p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  const r = await done(p);
+  same(r.result.outcome, 'completed', 'a pointer in the revise round');
+  for (const n of ['plan-check-opus-r1', 'plan-check-neon-r1', 'implement']) {
+    if (!brief(r, n).includes('FILE-PLAN-SENTINEL') || brief(r, n).includes('POINTER-NOTE-SENTINEL')) fail(`${n} did not get the file text and only that`);
+  }
+  same(plannerRows(p.name).map((x) => [x.outcome, x.call]), [['inline', 'explore'], ['plan-file', 'revise-r1']], 'a planner-reply row per planner call');
+});
+
+// 3. a pointer that cannot be used ends the run before agent-check, any reviewer or any publish; the pointer is never the plan
+const FAILS = [
+  ['missing', 'failed:missing', () => '~/.claude/plans/nope.md', () => {}],
+  ['empty', 'failed:empty', () => '~/.claude/plans/empty.md', (h, pl) => fs.writeFileSync(path.join(pl, 'empty.md'), '')],
+  ['whitespace only', 'failed:empty', () => '~/.claude/plans/blank.md', (h, pl) => fs.writeFileSync(path.join(pl, 'blank.md'), '  \n\t\n')],
+  ['outside, absolute', 'failed:outside', (h) => path.join(tmpRoot, 'other', '.claude', 'plans', 'x.md'), () => { const d = path.join(tmpRoot, 'other', '.claude', 'plans'); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'x.md'), FILE_TEXT); }],
+  // the real path starts with the plans folder's own text ("...plans-other" begins "...plans"), but its parent is another folder: a prefix check passes it, a parent check does not
+  ['outside, symlink to a sibling with a shared prefix', 'failed:outside', () => '~/.claude/plans/escape.md', (h, pl) => { const o = path.join(h, '.claude', 'plans-other'); fs.mkdirSync(o); fs.writeFileSync(path.join(o, 'x.md'), FILE_TEXT); fs.symlinkSync(path.join(o, 'x.md'), path.join(pl, 'escape.md')); }],
+  ['outside, symlink to a subfolder', 'failed:outside', () => '~/.claude/plans/escape2.md', (h, pl) => { fs.mkdirSync(path.join(pl, 'sub')); fs.writeFileSync(path.join(pl, 'sub', 'x.md'), FILE_TEXT); fs.symlinkSync(path.join(pl, 'sub', 'x.md'), path.join(pl, 'escape2.md')); }],
+  ['unreadable (a folder named like a plan)', 'failed:unreadable', () => '~/.claude/plans/unreadable.md', (h, pl) => fs.mkdirSync(path.join(pl, 'unreadable.md'))],
+  ['ambiguous', 'failed:ambiguous', () => '~/.claude/plans/a.md and ~/.claude/plans/b.md', (h, pl) => { fs.writeFileSync(path.join(pl, 'a.md'), FILE_TEXT); fs.writeFileSync(path.join(pl, 'b.md'), FILE_TEXT + 'b'); }],
+];
+for (const [what, want, named, setup] of FAILS) {
+  await withHome(async (home, plans) => {
+    reset();
+    setup(home, plans);
+    scripted({ 'explore-and-plan': POINTER(named(home)) });
+    const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+    const r = await done(p);
+    same(r.result.outcome, 'plan-file-failed', `${what}: the run ends`);
+    same(names(r.calls), ['explore-and-plan'], `${what}: no agent-check, reviewer or builder after the pointer`);
+    same(plannerRows(p.name).map((x) => x.outcome), [want], `${what}: the planner-reply row`);
+    same(endRows(p.name), ['plan-file-failed'], `${what}: an end row`);
+    same(asks.length, 0, `${what}: no question is asked`);
+    if (logRows().some((x) => x.run === p.name && (x.stage === 'check-plan' || x.stage === 'plan-artifact'))) fail(`${what}: the pointer reached agent-check or a publish`);
+    if (fs.existsSync(artifactOf(p.name))) fail(`${what}: an artifact was written from the pointer`);
+  });
+}
+
+// 4. what is not a pointer
+await withHome(async (home, plans) => {
+  // the glob in the planner brief's own rule, quoted inside a short full plan, is not a path
+  reset();
+  scripted({ 'explore-and-plan': GLOB_PLAN });
+  let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  let r = await done(p);
+  same(r.result.outcome, 'completed', 'a short plan that quotes ~/.claude/plans/*.md');
+  same(plannerRows(p.name).map((x) => [x.outcome, x.names_plan_file]), [['inline', undefined]], 'the glob echo is inline and not flagged');
+  if (!brief(r, 'implement').includes('PLAN-GLOB-SENTINEL')) fail('the glob echo plan was not used as the plan');
+  // two spellings of one file are one path
+  reset();
+  fs.writeFileSync(path.join(plans, 'foo.md'), FILE_TEXT);
+  scripted({ 'explore-and-plan': POINTER(`[~/.claude/plans/foo.md](${path.join(plans, 'foo.md')})`) });
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'completed', 'one file spelled two ways');
+  same(plannerRows(p.name).map((x) => x.outcome), ['plan-file'], 'one path, not ambiguous');
+  // a long reply is a plan, whatever it names; it is logged when it names a plan file
+  const LONG = (extra) => 'LONG-PLAN-SENTINEL ' + extra + ' ' + 'L'.repeat(4000);
+  const longCases = [
+    ['one contained path', () => `~/.claude/plans/foo.md`, true],
+    ['two paths', () => `~/.claude/plans/foo.md and ~/.claude/plans/b.md`, false],
+    ['one path outside the plans folder', () => path.join(tmpRoot, 'other', '.claude', 'plans', 'y.md'), false],
+  ];
+  fs.mkdirSync(path.join(tmpRoot, 'other', '.claude', 'plans'), { recursive: true });
+  fs.writeFileSync(path.join(tmpRoot, 'other', '.claude', 'plans', 'y.md'), FILE_TEXT);
+  fs.writeFileSync(path.join(plans, 'b.md'), 'b');
+  for (const [what, named, wantSize] of longCases) {
+    reset();
+    const touched = [];
+    const orig = {};
+    for (const k of ['realpathSync', 'statSync', 'lstatSync', 'readFileSync', 'openSync', 'existsSync', 'accessSync']) {
+      orig[k] = fs[k];
+      fs[k] = function (f, ...rest) { touched.push(String(f)); return orig[k].apply(this, [f, ...rest]); };
+    }
+    try {
+      scripted({ 'explore-and-plan': LONG(named()) });
+      p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+      r = await done(p);
+    } finally { for (const k of Object.keys(orig)) fs[k] = orig[k]; }
+    same(r.result.outcome, 'completed', `a long reply with ${what}`);
+    const row = plannerRows(p.name)[0];
+    same([row.outcome, row.names_plan_file, 'file_chars' in row], ['inline', true, wantSize], `a long reply with ${what}: logged, not used as a pointer`);
+    if (wantSize && row.file_chars !== FILE_TEXT.length) fail(`file_chars ${row.file_chars}`);
+    if (!brief(r, 'implement').includes('LONG-PLAN-SENTINEL') || brief(r, 'implement').includes('FILE-PLAN-SENTINEL')) fail(`a long reply with ${what}: the reply must stay the plan`);
+    if (touched.some((f) => f.includes(`${path.sep}other${path.sep}`))) fail(`a long reply with ${what}: a file outside the plans folder was opened: ${touched.filter((f) => f.includes('other')).join(', ')}`);
+  }
+});
+
+// 5. both planner briefs carry the rule
+await withHome(async () => {
+  reset();
+  scripted({ 'explore-and-plan': 'PLAN-V1', 'plan-check-neon': 'VERDICT: FAIL\nneeds more' });
+  const r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+  const RULE = 'Your final message IS the plan: put the whole plan in it. A pointer to a local file (including ~/.claude/plans/*.md) is not a plan and will not be used.';
+  for (const n of ['explore-and-plan', 'revise-plan-r1']) if (!brief(r, n).includes(RULE)) fail(`the ${n} brief lacks the rule`);
+});
+
+// 6+7. replay: a journaled read is never repeated; a journal from before this step runs it live
+await withHome(async (home, plans) => {
+  reset();
+  const file = path.join(plans, 'rp.md');
+  fs.writeFileSync(file, FILE_TEXT);
+  scripted({ 'explore-and-plan': POINTER('~/.claude/plans/rp.md') });
+  const p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  script.suspendAt = (n) => n === 'plan-check-opus';
+  let first;
+  try { first = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+  same(first.suspended, true, 'the run suspends at the first reviewer');
+  const journal = script.journal;
+  if (!journal['read-plan-file-x'] || !journal['read-plan-file-x'].text.includes('FILE-PLAN-SENTINEL')) fail(`the read is not journaled: ${JSON.stringify(journal['read-plan-file-x'])}`);
+  fs.rmSync(file);
+  script.replayJournal = JSON.parse(JSON.stringify(journal));
+  let again;
+  try { again = await runAsync('change', p, first.runId); } finally { script.replayJournal = null; }
+  dropWorktree(repo, again.result);
+  same(again.result.outcome, 'completed', 'replay after the plan file is gone');
+  if (!brief(again, 'implement').includes('FILE-PLAN-SENTINEL')) fail('the replay did not use the journaled plan text');
+  // an old journal (no read-plan-file-x): the step runs live; an inline reply gives the same text
+  reset();
+  scripted({ 'explore-and-plan': 'PLAN-INLINE-SENTINEL' });
+  const p2 = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  script.suspendAt = (n) => n === 'plan-check-opus';
+  try { first = await runUntilSuspended('change', p2); } finally { script.suspendAt = null; }
+  const old = JSON.parse(JSON.stringify(script.journal));
+  delete old['read-plan-file-x'];
+  script.replayJournal = old;
+  try { again = await runAsync('change', p2, first.runId); } finally { script.replayJournal = null; }
+  dropWorktree(repo, again.result);
+  same(again.result.outcome, 'completed', 'replay of a journal from before the read step');
+  if (!brief(again, 'implement').includes('PLAN-INLINE-SENTINEL')) fail('an old journal changed an inline plan');
+});
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+CHANGE_OWNER_REVISE = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-REVISE-SENTINEL';
+const REASON = 'OWNER-REASON-SENTINEL make step 2 smaller';
+const ownerAnswers = (...seq) => { const left = [...seq]; script.answer = (n) => (n.startsWith('approve-plan') ? left.shift() ?? 'approve' : n.startsWith('plan-blockers') ? 'stop' : 'approve'); };
+const brief = (r, n) => r.calls.find((c) => c.name === n).opts.brief;
+const gateRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'plan-gate');
+const approvalRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'plan-approval');
+// a publisher that gives each artifact its own id, so the final comment gate can be seen to hold both
+const counter = path.join(tmpRoot, 'pub-counter');
+fs.writeFileSync(counter, '0');
+process.env.CHANGE_SHARTIFACT_BIN = fakeBin('sp-count', `c=$(cat '${counter}'); c=$((c+1)); echo $c > '${counter}'; echo "rev$c"; echo "https://shartifacts.example.com/view/rev$c"`);
+const FIRST = { choice: 'revise', reason: REASON };
+
+// 8. revise, then approve: the owner's reason goes to the planner and the same gate runs again; no run ends
+reset();
+scripted({ 'explore-and-plan': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-OWNER' });
+script.answer = (n) => (n === 'approve-plan' ? FIRST : 'approve');
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'revise then approve');
+same(names(r.calls).slice(0, 7), ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'revise-plan-r1', 'plan-check-opus-r1', 'plan-check-neon-r1', 'implement'], 'the owner round: one revise, the same reviewers, then the build');
+same(asks.map((a) => a.name).filter((n) => !n.startsWith('repair')), ['approve-plan', 'approve-plan-o1'], 'asked again after the revise');
+same(asks[0].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['approve', false], ['revise', true], ['stop', false]], 'approve, revise (reason needed), stop');
+{
+  const b = brief(r, 'revise-plan-r1');
+  if (!b.startsWith('Seat: Planner') || !b.includes('The owner read your plan and asked for changes.')) fail('the revise brief does not open as an owner round');
+  if (b.includes('judged against the Owner Intent and did not pass')) fail('an owner round brief carries the reviewer-fail opening line');
+  const sec = b.slice(b.indexOf('## Owner asked for changes'));
+  if (!b.includes('## Owner asked for changes\n' + REASON) || b.indexOf('## Owner asked for changes') > b.indexOf('## Current plan') || !sec.includes('## Reviewer findings (from the last review round, for context)')) fail(`the owner section is missing or misplaced: ${b}`);
+  if (!b.includes('Your final message IS the plan')) fail('the owner round brief lacks the plan reply rule');
+  if (!b.includes(INTENT_TEXT)) fail('the Owner Intent is not in the owner round brief');
+}
+if (!brief(r, 'implement').includes('PLAN-V2-OWNER') || brief(r, 'implement').includes('PLAN-V1')) fail('the builder must get the plan the owner asked for');
+same(churnInputs().length, 0, 'the churn judge is not asked about the owner round');
+const art0 = fs.readFileSync(artifactOf(p.name), 'utf8');
+const art1 = fs.readFileSync(artifactOf(p.name).replace('-intent.md', '-intent-o1.md'), 'utf8');
+if (!art0.includes('PLAN-V1') || art0.includes('PLAN-V2-OWNER') || !art1.includes('PLAN-V2-OWNER') || !art1.includes(`Owner round 0 asked: ${REASON}`)) fail('the second artifact is not the revised plan with the owner round in its history');
+same(approvalRows(p.name).map((x) => [x.outcome, x.round, x.reason, x.owner_rounds]), [['revise', 0, REASON, undefined], ['approved', undefined, undefined, 1]], 'plan-approval rows: the revise, then the approval');
+same(gateRows(p.name).map((x) => [x.outcome, x.owner_round]), [['passed', 0], ['passed-after-revise', 1]], 'plan-gate rows carry the owner round');
+{
+  const checks = csCalls().filter((c) => c.startsWith('check '));
+  for (const id of ['rev1', 'rev2']) if (!checks.includes(`check --shartifact ${id}`)) fail(`the final comment gate does not hold ${id}: ${JSON.stringify(checks)}`);
+}
+same(recordOf(r.result).intentShartifactId, 'rev2', 'the record names the last intent review');
+
+// 9. a reviewer fails the owner's revised plan: one auto-revise first, then the judge sees only the rounds since the owner's revise
+reset();
+scripted({ 'explore-and-plan': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-OWNER', 'revise-plan-r2': 'PLAN-V3-AUTO', 'plan-check-neon-r*': 'VERDICT: FAIL\nstill wrong' });
+ownerAnswers(FIRST);
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'plan-failed', 'the owner round still fails a reviewer and the owner stops');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r2'], 'one auto-revise after the owner round, then the judge');
+same(churnInputs().map((c) => c.input.rounds.map((x) => x.round)), [[1, 2]], 'the judge sees the owner round and the auto round, not the plan before the owner');
+same(asks.map((a) => a.name), ['approve-plan', 'plan-blockers-o1'], 'the blocker question of owner round 1');
+same(asks[1].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['override', true], ['stop', false]], 'override still needs a reason');
+same(gateRows(p.name).map((x) => [x.outcome, x.owner_round]), [['passed', 0], ['failed:stop', 1]], 'a gate row per owner round; the last one is the run\'s');
+if (brief(r, 'revise-plan-r2').includes('The owner read your plan')) fail('the auto round is briefed as an owner round');
+
+// 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again
+reset();
+setIntentMode('refused-then-error');
+scripted({ 'explore-and-plan': 'PLAN-V1' });
+ownerAnswers(FIRST);
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise');
+{
+  const b = brief(r, 'implement');
+  if (!b.includes('agent-check intent (revised plan): error')) fail('a note from an earlier plan round was lost at the owner revise');
+  if (b.includes(artifactOf(p.name) + ' ') || b.includes(artifactOf(p.name) + '\n') || !b.includes('-intent-o1.md')) fail('the notes name the first artifact, or not the last');
+}
+
+// 11. revise then stop; revise with no reason
+reset();
+ownerAnswers(FIRST, 'stop');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'rejected:stop', 'revise, then stop');
+if (r.calls.some((c) => c.name === 'implement')) fail('the builder started after a stop');
+same(approvalRows(p.name).map((x) => x.outcome), ['revise', 'rejected:stop'], 'both owner answers are logged');
+reset();
+script.answer = (n) => (n === 'approve-plan' ? { choice: 'revise', reason: '  ' } : 'approve');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' }));
+same(r.result.outcome, 'rejected:revise-no-reason', 'revise with no reason');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), [], 'nothing was sent to the planner');
+
+// 12. the personal bar asks no approval and never loops
+reset();
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same([r.result.outcome, asks.length], ['completed', 0], 'personal bar');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1885,6 +2159,12 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_intent_gate_revises_while_the_churn_judge_sees_progress_asks_the_owner_and_writes_a_readable_artifact(self):
         run_harness("change-gate", CHANGE_GATE)
+
+    def test_change_uses_the_file_a_planner_pointer_reply_names_and_never_publishes_the_pointer(self):
+        run_harness("change-plan-pointer", CHANGE_PLAN_POINTER)
+
+    def test_change_sends_the_owners_revise_back_to_the_planner_and_runs_the_same_gate_again(self):
+        run_harness("change-owner-revise", CHANGE_OWNER_REVISE)
 
     def test_change_takes_its_bar_from_the_repo_and_the_bars_file_and_ends_before_any_agent_when_it_cannot(self):
         run_harness("change-bar", CHANGE_BAR)
