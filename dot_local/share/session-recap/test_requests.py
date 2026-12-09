@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,18 @@ class RequestCLI(unittest.TestCase):
         self.env = dict({k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'PYTHONPYCACHEPREFIX') if k in os.environ},
                         HOME=str(self.root), XDG_DATA_HOME=str(self.root / 'data'),
                         XDG_CONFIG_HOME=str(self.root / 'config'))
-        self.backend = self.root / 'backend.py'
-        self.backend.write_text('import sys\nsys.stdout.write("recap " + sys.stdin.read())\n')
+        self.backend = self.root / 'backend'
+        self.sh_backend('printf "recap "; cat\n')
+
+    # The scripted backend is a shell script unless a test needs Python (a regular expression, a child process): a shell start costs a few
+    # milliseconds, a Python start about 0.13 s of CPU (0.6 s without the bytecode folder), and some tests start a backend a dozen times.
+    def sh_backend(self, text):
+        self.runner = 'sh'
+        self.backend.write_text(text)
+
+    def py_backend(self, text):
+        self.runner = sys.executable
+        self.backend.write_text(text)
 
     def cli(self, *args):
         # The supervisor (`run`) is always started for real. Each other subcommand is started for real the first
@@ -47,7 +58,7 @@ class RequestCLI(unittest.TestCase):
         # pipe=True hands the caller the live stdout pipe (to close it); read it only with readline().
         request = dict(schema_version=1, request_key='arbitrary/key', token=token or self.reserve(),
                        kind='single', source_kind='generic', source_id='captured', material='fact alpha',
-                       instructions='Recap', command=[sys.executable, str(self.backend)],
+                       instructions='Recap', command=[self.runner, str(self.backend)],
                        timeout_seconds=2, recursive=False, input_budget_bytes=4096,
                        backend_identity={'provider': 'fake', 'model': 'script'}, metadata={'coverage': 'opaque'})
         request.update(updates)
@@ -100,7 +111,7 @@ class RequestCLI(unittest.TestCase):
         for cancel in (False, True):
             gate = self.root / 'gate'
             gate.unlink(missing_ok=True)
-            self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(30)\nprint("late")\n')
+            self.sh_backend('printf started > ' + shlex.quote(str(gate)) + '\nsleep 30\necho late\n')
             process, _ = self.start()
             end = time.monotonic() + 3
             while not gate.exists() and time.monotonic() < end:
@@ -117,7 +128,7 @@ class RequestCLI(unittest.TestCase):
 
     def test_timeout_and_one_retry(self):
         calls = self.root / 'calls'
-        self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\ntime.sleep(10)\n')
+        self.sh_backend('echo call >> ' + shlex.quote(str(calls)) + '\nsleep 10\n')
         process, _ = self.start(timeout_seconds=2)
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
@@ -134,7 +145,7 @@ class RequestCLI(unittest.TestCase):
 
     def test_retry_success(self):
         flag = self.root / 'flag'
-        self.backend.write_text('import pathlib,sys\np=pathlib.Path(' + repr(str(flag)) + ')\nif not p.exists():\n p.touch();sys.exit(4)\nprint("recovered")\n')
+        self.sh_backend('flag=' + shlex.quote(str(flag)) + '\n[ -e "$flag" ] || { : > "$flag"; exit 4; }\necho recovered\n')
         process, _ = self.start()
         result = self.finish(process)
         self.assertEqual(result['status'], 'published')
@@ -142,14 +153,14 @@ class RequestCLI(unittest.TestCase):
 
     def test_oversize_off_never_calls(self):
         marker = self.root / 'called'
-        self.backend.write_text('from pathlib import Path\nPath(' + repr(str(marker)) + ').touch()\nprint("no")\n')
+        self.sh_backend(': > ' + shlex.quote(str(marker)) + '\necho no\n')
         process, _ = self.start(material='x' * 1000, input_budget_bytes=200)
         self.assertEqual(self.finish(process)['status'], 'failed')
         self.assertFalse(marker.exists())
 
     def test_recursive_all_facts_and_disclosure(self):
         # Scripted reducer removes padding, retaining every numbered fact across chunks.
-        self.backend.write_text('import re,sys\nx=sys.stdin.read()\nprint(" ".join(re.findall(r"FACT[0-9]+", x)))\n')
+        self.sh_backend("x=$(grep -o 'FACT[0-9][0-9]*' | paste -sd' ' -)\necho \"$x\"\n")
         material = ''.join('FACT%d ' % i + ' ' * 80 for i in range(20))
         # The 20 chunks each start a backend process, so the supervisor's attempt deadline (timeout_seconds) is the
         # time a loaded machine needs for them, not what this test checks (test_timeout_* checks the deadline). Give
@@ -167,7 +178,7 @@ class RequestCLI(unittest.TestCase):
     def test_storage_fault_live_unsaved(self):
         # Gate generation until the authoritative records directory is made unwritable structurally.
         gate = self.root / 'release'
-        self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(gate)) + ')\nwhile not p.exists(): time.sleep(.01)\nprint("generated result")\n')
+        self.sh_backend('while [ ! -e ' + shlex.quote(str(gate)) + ' ]; do sleep 0.01; done\necho "generated result"\n')
         process, _ = self.start()
         (self.root / 'data/session-recap/records').write_text('not a directory')
         gate.touch()
@@ -181,7 +192,7 @@ class RequestCLI(unittest.TestCase):
         started = self.root / 'descendant-started'
         child = ('import pathlib,time; pathlib.Path(' + repr(str(started)) + ').touch(); '
                  'time.sleep(2); pathlib.Path(' + repr(str(marker)) + ').touch()')
-        self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(30)\n')
+        self.py_backend('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(30)\n')
         process, _ = self.start()
         end = time.monotonic() + 3
         while not started.exists() and time.monotonic() < end:
@@ -196,7 +207,7 @@ class RequestCLI(unittest.TestCase):
         token = self.reserve()
         request = dict(schema_version=1, request_key='arbitrary/key', token=token, kind='single',
                        source_kind='generic', source_id='departed', material='captured before exit',
-                       instructions='Recap', command=[sys.executable, str(self.backend)], timeout_seconds=2,
+                       instructions='Recap', command=[self.runner, str(self.backend)], timeout_seconds=2,
                        recursive=False, input_budget_bytes=4096)
         path = self.root / 'detached.json'
         path.write_text(json.dumps(request))
@@ -215,11 +226,11 @@ class RequestCLI(unittest.TestCase):
         self.assertIn('captured before exit', self.cli('read', terminal['record_id'], '--json')['record']['summary'])
 
     def test_optional_preflight_budget_and_opaque_command(self):
-        helper = self.root / 'preflight.py'
-        helper.write_text('import json,sys\nassert sys.stdin.read()=="all captured material"\n'
-                          'print(json.dumps({"input_budget_bytes":400,"command":[sys.executable,"-c", "import sys; assert len(sys.stdin.read().encode())<=400; print(\\\"adjusted argv used\\\")"]}))\n')
+        helper = self.root / 'preflight.sh'
+        adjusted = {"input_budget_bytes": 400, "command": [sys.executable, "-c", "import sys; assert len(sys.stdin.read().encode())<=400; print(\"adjusted argv used\")"]}
+        helper.write_text('[ "$(cat)" = "all captured material" ] || exit 1\nprintf "%s\\n" ' + shlex.quote(json.dumps(adjusted)) + '\n')
         process, _ = self.start(material='all captured material',
-                                preflight={'command': [sys.executable, str(helper)]})
+                                preflight={'command': ['sh', str(helper)]})
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'published')
         self.assertEqual(self.cli('read', terminal['record_id'], '--json')['record']['summary'], 'adjusted argv used')
@@ -233,7 +244,7 @@ class RequestCLI(unittest.TestCase):
                 request = dict(schema_version=1, request_key='arbitrary/key', token=self.reserve(),
                                source_kind='generic', source_id='captured', kind='single',
                                material='complete material', instructions='Recap',
-                               command=[sys.executable, str(self.backend)], timeout_seconds=2,
+                               command=[self.runner, str(self.backend)], timeout_seconds=2,
                                input_budget_bytes=4096, recursive=False, preflight=preflight)
                 path = self.root / 'invalid-request.json'
                 path.write_text(json.dumps(request)); path.chmod(0o600)
@@ -245,17 +256,15 @@ class RequestCLI(unittest.TestCase):
                 self.assertFalse(self.cli('list', '--json')['records'])
 
     def test_invalid_preflight_output_retried_not_policy_mutation(self):
-        helper = self.root / 'preflight.py'
+        helper = self.root / 'preflight.sh'
         calls = self.root / 'preflight-calls'
         for result in ({'input_budget_bytes': True}, {'input_budget_bytes': 0},
                        {'input_budget_bytes': 4097}, {'input_budget_bytes': 400, 'metadata': {}},
                        {'input_budget_bytes': 400, 'command': []}, ['unexpected'], 'not JSON'):
             with self.subTest(result=result):
                 calls.unlink(missing_ok=True)
-                helper.write_text('from pathlib import Path\n'
-                                  'Path(' + repr(str(calls)) + ').open("a").write("call\\n")\n'
-                                  'print(' + repr(json.dumps(result) if result != 'not JSON' else result) + ')\n')
-                process, request = self.start(preflight={'command': [sys.executable, str(helper)]})
+                helper.write_text('echo call >> ' + shlex.quote(str(calls)) + '\nprintf "%s\\n" ' + shlex.quote(json.dumps(result) if result != 'not JSON' else result) + '\n')
+                process, request = self.start(preflight={'command': ['sh', str(helper)]})
                 terminal = self.finish(process)
                 self.assertEqual(terminal['status'], 'failed')
                 self.assertEqual(terminal['attempt'], 2)
@@ -267,9 +276,8 @@ class RequestCLI(unittest.TestCase):
 
     def test_recursive_deadline_is_whole_attempt(self):
         calls = self.root / 'recursive-calls'
-        self.backend.write_text('import pathlib,re,sys,time\nx=sys.stdin.read()\n'
-                               'pathlib.Path(' + repr(str(calls)) + ').open("a").write("call\\n")\n'
-                               'time.sleep(.12)\nprint(" ".join(re.findall(r"FACT[0-9]+",x)))\n')
+        self.sh_backend('in=$(cat)\necho call >> ' + shlex.quote(str(calls)) + '\nsleep 0.12\n'
+                        'x=$(printf "%s" "$in" | grep -o \'FACT[0-9][0-9]*\' | paste -sd\' \' -)\necho "$x"\n')
         material = ''.join('FACT%d ' % i + ' ' * 80 for i in range(20))
         process, _ = self.start(material=material, recursive=True, input_budget_bytes=350, timeout_seconds=.3)
         terminal = self.finish(process)
@@ -286,14 +294,14 @@ class RequestCLI(unittest.TestCase):
         self.assertEqual(record['status'], 'published')
 
     def test_nonshrinking_recursive_pipeline_fails(self):
-        self.backend.write_text('import sys\nprint(sys.stdin.read())\n')
+        self.sh_backend('cat\necho\n')
         process, _ = self.start(material='unresolved ' * 100, recursive=True, input_budget_bytes=300)
         self.assertEqual(self.finish(process)['status'], 'failed')
         self.assertFalse(any(r['status'] == 'published' for r in self.cli('list', '--json')['records']))
 
     def test_broken_pipe_detached_save(self):
         gate = self.root / 'release'
-        self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(gate)) + ')\nwhile not p.exists(): time.sleep(.01)\nprint("after departure")\n')
+        self.sh_backend('while [ ! -e ' + shlex.quote(str(gate)) + ' ]; do sleep 0.01; done\necho "after departure"\n')
         process, _ = self.start(pipe=True)
         process.stdout.close()
         gate.touch()
