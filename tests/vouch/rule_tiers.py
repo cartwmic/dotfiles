@@ -2,7 +2,7 @@
 """Inverted-pyramid tier labels on the standing rules: the labels, the checker, the rekey tool and the lag report.
 
 Every rule in the seat playbooks (dot_local/share/agent-harness/seats/*.md), in the canonical instructions (canonical/instructions/AGENTS.md and
-profile-personal.md) carries two tiers: `actual`, the layer that refuses a breach today, and `should_be`, the layer it ought to be at. Tiers are the pyramid in AGENTS.md:
+profile-personal.md) and in the on-demand Main inbox skill (canonical/skills/main-inbox/SKILL.md, whose YAML frontmatter is not a rule) carries two tiers: `actual`, the layer that refuses a breach today, and `should_be`, the layer it ought to be at. Tiers are the pyramid in AGENTS.md:
 1 codebase (API design, architecture), 2 static analysis (lints, types, tests, CI), 3 verification (a runtime hook, formal checks, System One), 4 prose (rules,
 skills, AGENTS.md; a model reading it), 5 human review. A lower number is a stronger layer. `actual` is what refuses today, not what was meant to: a rule that only a model
 reads is 4 however firmly it is worded. A rule tagged 1-3 names its enforcer, `path:line` in this repo, and the check fails when the path or line is not there. The gap
@@ -54,7 +54,7 @@ BASE = "dot_local/share/agent-harness"
 SIDECAR = "seats/rule-tiers.json"
 PLAYBOOK_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md", "seats/lead.md", "seats/planner.md", "seats/reviewer.md", "seats/scout.md",
                   "canonical/instructions/profile-personal.md")
-RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md",)
+RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md", "canonical/skills/main-inbox/SKILL.md")
 NO_TAG_FILES = RULE_FILES + ("canonical/instructions/profile-work.md",)
 SIDECAR_PATH = BASE + "/" + SIDECAR
 RULE_PATHS = [BASE + "/" + name for name in RULE_FILES] + [SIDECAR_PATH]  # the window's pathspec: the labelled files and the sidecar
@@ -84,9 +84,13 @@ class Unit:
 
 
 def units(file, text):
-    """Every rule unit of one file's text (see the module docstring)."""
+    """Every rule unit of one file's text (see the module docstring). A leading YAML frontmatter block (`---` ... `---`) is not a rule and is skipped."""
     lines = text.split("\n")
     out, i = [], 0
+    if lines[0] == "---":
+        close = next((k for k in range(1, len(lines)) if lines[k] == "---"), None)
+        if close is not None:
+            i = close + 1
     while i < len(lines):
         line = lines[i]
         if not line.strip() or line.startswith("#"):

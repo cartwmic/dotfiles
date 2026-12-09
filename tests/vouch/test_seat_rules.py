@@ -190,6 +190,33 @@ class RuleTiers(unittest.TestCase):
         self.assertEqual([(u.kind, u.text) for u in found], [("item", "- first rule\n  carries on here"), ("item", "- second rule")])
 
 
+class MainInboxSkillRules(unittest.TestCase):
+    """The Main inbox rules live in canonical/skills/main-inbox/SKILL.md (personal only, on demand); profile-personal.md keeps one pointer (P-30)."""
+    SKILL = "canonical/skills/main-inbox/SKILL.md"
+    MOVED = ("P-26", "P-27", "P-28", "P-29", "P-31")
+
+    def test_the_skill_is_a_rule_file_with_no_tags_and_its_frontmatter_is_not_a_rule(self):
+        self.assertIn(self.SKILL, rule_tiers.RULE_FILES)
+        self.assertIn(self.SKILL, rule_tiers.NO_TAG_FILES)
+        text = "---\nname: x\ndescription: y\n---\n\nFirst rule.\n\n- item one\n  more\n"
+        units = rule_tiers.units(self.SKILL, text)
+        self.assertEqual([(u.kind, u.line) for u in units], [("paragraph", 6), ("item", 8)])
+
+    def test_a_paragraph_with_no_frontmatter_is_still_read_from_line_one(self):
+        self.assertEqual([u.line for u in rule_tiers.units(self.SKILL, "Only rule.\n")], [1])
+
+    def test_each_moved_rule_resolves_in_the_skill_and_the_pointer_stays_in_profile_personal(self):
+        rows, problems, _ = rule_tiers.records(REAL)
+        self.assertEqual(problems, [])
+        by_id = {r["id"]: r["file"] for r in rows}
+        for rule_id in self.MOVED:
+            self.assertEqual(by_id.get(rule_id), self.SKILL, rule_id)
+        self.assertEqual(by_id.get("P-30"), "canonical/instructions/profile-personal.md")
+
+    def test_no_rule_text_in_the_skill_carries_a_tier_tag(self):
+        self.assertEqual([p for p in rule_tiers.tag_problems(REAL) if self.SKILL in p], [])
+
+
 class RuleTiersCatchBreaches(unittest.TestCase):
     """The check goes red on each way the labels can rot. Each test edits a copy of the real tree and runs the real checker over it."""
 

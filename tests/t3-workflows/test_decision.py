@@ -6,7 +6,7 @@ The workflow runs against the strict stand-in for the T3 runtime (harness_lib.py
 (resumes the run from its journal) and `withdraw`. `sim.signal` answers as T3 0.1.16 does (proved with a probe): a right signal prints `Delivered.`; the same `--id` again prints `Already delivered.`; a wrong `--wait` name
 or an ended run prints `Kept until a run waits for it.` (exit 0, the card stays open); a choice not on the card, a requireReason choice with no reason and a value that is not JSON are refused at signal time (exit 1,
 nothing reaches the workflow); `answeredBy` is the title of the signalling thread, never what the caller wrote. The workflow's own checks of a bad answer stay as defence in depth and are driven past T3 on purpose
-(`answerPast`). The answer commands are not written here: they are read out of P-26 (profile-personal.md) and S-COORDINATOR-16 (seats/coordinator.md) and run. `t3 thread send` is a recorder, so no run ever messages a real thread. The seeded faults prove the checks can fail.
+(`answerPast`). The answer commands are not written here: they are read out of P-26 (canonical/skills/main-inbox/SKILL.md) and S-COORDINATOR-16 (seats/coordinator.md) and run. `t3 thread send` is a recorder, so no run ever messages a real thread. The seeded faults prove the checks can fail.
 
     python3 tests/t3-workflows/test_decision.py
 """
@@ -115,7 +115,7 @@ const runRuleCommand = (command) => {
   return r.argv;
 };
 const fill = (text, vars) => Object.entries(vars).reduce((t, [k, v]) => t.split(`<${k}>`).join(v), text);
-// P-26's answer command, from profile-personal.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
+// P-26's answer command, from canonical/skills/main-inbox/SKILL.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
 const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => {
   const r = RULES.p26;
   const argv = runRuleCommand(`${fill(r.send, { runId, name, n: String(n), choice })}\n${note}\n${r.close}`);

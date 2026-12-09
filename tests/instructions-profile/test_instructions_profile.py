@@ -99,20 +99,18 @@ PERSONAL_ESCALATION = (
     '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
 )
-# Personal only (profile-personal.md, P-26 to P-29): Main lists and answers the decision cards from a chat turn. The commands are the contract: a phone has no Workflows page.
+# Personal only. profile-personal.md keeps one pointer (P-30) to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
+# rules (P-26 to P-29 and P-31). The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
-MAIN_INBOX_TOKENS = (
-    '**"What\'s open?"**', '**"What happened?"**', "When the decision inbox is switched off",
-    "decision-answer list", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<n>", "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END",
-    "never reuse an `--id`", "already answered", "needs a reason",
-    "ONE Bash call", "counts as sent", "`Kept until a run waits for it.`",
-    "Exit 1 or any other exit",
-    "a choice not on the card means list the cards again and use a listed value", "Never change my choice and never write a reason for me.",
-    "Decision needed [", "DECISION_MSG_END", "then the last line `(answered by Main)`",
-    "coordinator-digest --since", "124 (timeout)", "nothing was posted",
-    "t3 workflow store set decision-inbox",
-    # P-29: "What's moving?" is one no-model command whose output Main posts as printed
-    '**"What\'s moving?"**', "`fleet-view --door main`", "exactly as printed", "do not summarise it",
+MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions")  # the pointer: each personal render carries it
+MAIN_MOVED_TOKENS = ('**"What\'s open?"**', "decision-answer list", "DECISION_NOTE_END", "coordinator-digest --since", "fleet-view --door main")  # moved out: no render carries them
+MAIN_SKILL = INSTR.parent / "skills" / "main-inbox" / "SKILL.md"
+MAIN_SKILL_TOKENS = (
+    "open-items", "approve-plan", "approve-merge", "revise", "hold", "when `other` is listed", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<n>",
+    "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END", "run `open-items` again", "coordinator-digest --since", "fleet-view --door main",
+    "What's currently moving?", "Catch me up", "(answered by Main)", "Decision needed [", "DECISION_MSG_END", "never reuse an `--id`", "already answered",
+    "needs a reason", "Kept until a run waits for it.", "Delivered.", "Already delivered.", "Nothing is open.", "Never change my choice and never write a reason for me.",
+    "124", "nothing was posted", "t3 workflow store set decision-inbox",
 )
 BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
@@ -265,6 +263,8 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertGreaterEqual(text.count(token), int(profile == "personal"), token)
                         if profile != "personal":
                             self.assertEqual(text.count(token), 0, f"{token} reached {profile}")
+                    for token in MAIN_MOVED_TOKENS:
+                        self.assertEqual(text.count(token), 0, f"{token} is in the instructions; it moved to the main-inbox skill")
                     self.assertEqual(text.count("does not ask me directly"), 1)
                     self.assertNotIn("lead asks", text)
                     if profile != "axon-work-computer":
@@ -277,10 +277,21 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertEqual(text.count(BAR_HAND_UP), 1)
         self.assertEqual(text.count(PERSONAL_ESCALATION), 1)
         self.assertNotIn("ledger", text)
-        # Main reads GEMINI.md: it carries the two chat replies, once each
+        # Main reads GEMINI.md: it carries the pointer to the skill, and none of the moved prose
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
         for token in MAIN_INBOX_TOKENS:
             self.assertIn(token, text)
+        for token in MAIN_MOVED_TOKENS:
+            self.assertNotIn(token, text)
+
+    def test_the_main_inbox_skill_carries_every_rule_token_and_is_personal_only(self):
+        skill = MAIN_SKILL.read_text(encoding="utf-8")
+        self.assertTrue(skill.startswith("---\nname: main-inbox\ndescription: "))
+        for token in MAIN_SKILL_TOKENS:
+            self.assertIn(token, skill)
+        self.assertLess(len(skill.split("\n---\n", 1)[0]), 1500)
+        # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
+        self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
 
     def test_no_render_carries_tier_tags(self):
         # The labels live in seats/rule-tiers.json. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.

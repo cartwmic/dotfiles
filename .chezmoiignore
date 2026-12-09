@@ -202,6 +202,10 @@ bin/**
 .local/bin/decision-answer
 .local/bin/decision-open
 .local/bin/coordinator-digest
+# open-items: the one Main list of open decision cards and approve gates (personal only). main-inbox: the on-demand skill that tells Main to use it (personal only; test_t3_hub.py).
+.local/bin/open-items
+.local/share/agent-harness/canonical/skills/main-inbox
+.local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/comment-sync

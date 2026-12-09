@@ -22,7 +22,9 @@
 {{ $skillsRoot := joinPath .chezmoi.sourceDir "dot_local/share/agent-harness/canonical/skills" -}}
 {{ $skills := list -}}
 {{ range (concat (glob (joinPath $skillsRoot "*/SKILL.md")) (glob (joinPath $skillsRoot "*/SKILL.md.tmpl")) | sortAlpha) -}}
-{{   $skills = append $skills (trimPrefix $skillsRoot .) -}}
+{{   if or (eq $.profile "personal") (ne (base (dir .)) "main-inbox") -}}
+{{     $skills = append $skills (trimPrefix $skillsRoot .) -}}
+{{   end -}}
 {{ end -}}
 # canonical/skills:        {{ $skills | join "\n" | sha256sum }}
 

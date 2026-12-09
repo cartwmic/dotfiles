@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""open-items (dot_local/bin/executable_open-items): the open decision cards and the approve-plan / approve-merge gates in ONE numbered list.
+
+The command runs the real sibling decision-answer (dot_local/bin/executable_decision-answer) and its real send path. Only `t3` is faked
+(DECISION_T3_BIN): a fixture file says what `t3 workflow questions` returns (`--kind decision` for the card call, the unfiltered call for the gate
+call), and what `t3 workflow signal` prints. Fault injection makes one of those calls fail, or replaces decision-answer with a stub
+(OPEN_ITEMS_DECISION_ANSWER_BIN). The card and gate shapes follow the live `t3 workflow questions --json` output (2026-12-09).
+
+    python3 tests/t3-workflows/test_open_items.py -v
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+OPEN_ITEMS = REPO / "dot_local/bin/executable_open-items"
+DECISION_ANSWER = REPO / "dot_local/bin/executable_decision-answer"
+OTHER_LINE = "other (say what you want, needs a reason)"
+
+FAKE_T3 = r'''
+import json, os, sys
+args = sys.argv[1:]
+fx = json.load(open(os.environ["FAKE_T3_FIXTURE"], encoding="utf-8"))
+if os.environ.get("FAKE_T3_LOG"):
+    with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(args) + "\n")
+if args[:2] == ["workflow", "signal"]:
+    sys.stdout.write(fx.get("signal_reply", "Delivered.") + "\n")
+    sys.exit(0)
+if args[:2] == ["workflow", "questions"]:
+    fault = fx.get("faults", {}).get("kind" if "--kind" in args else "all")
+    if fault:
+        sys.stderr.write(fault["stderr"])
+        sys.exit(fault["exit"])
+    payload = fx["decision"] if "--kind" in args else fx["all"]
+    sys.stdout.write((payload if isinstance(payload, str) else json.dumps(payload)) + "\n")
+    sys.exit(0)
+sys.exit(2)
+'''
+
+
+def card(key, decision, recommendation=None, choices=None, links=None, run_id="run-card-1"):
+    """An open decision card, as `t3 workflow questions --kind decision --json` returns it."""
+    choices = choices if choices is not None else [
+        {"value": "yes", "description": "Go ahead."}, {"value": "no", "description": "Skip it."},
+        {"value": "other", "requireReason": True}]
+    data = {"key": key, "decision": decision, "choices": choices}
+    if recommendation is not None:
+        data["recommendation"] = recommendation
+    request = {"title": "%s: %s" % (key, decision), "choices": [c["value"] for c in choices], "choiceDetails": choices, "kind": "decision", "data": data}
+    if links:
+        request["links"] = links
+    return {"runId": run_id, "name": "decision", "request": request, "kind": "decision", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None}
+
+
+def gate(name, run_id, title, choices, recommendation=None, links=None):
+    """An approve gate as the workflow opens it (approve-plan, approve-merge): no `other` choice; revise and hold need a reason."""
+    request = {"title": title, "choices": [c["value"] for c in choices], "choiceDetails": choices}
+    if recommendation is not None:
+        request["data"] = {"recommendation": recommendation}
+    if links:
+        request["links"] = links
+    return {"runId": run_id, "name": name, "request": request, "kind": "ask", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None}
+
+
+PLAN_CHOICES = [{"value": "approve", "description": "Intent looks good."},
+                {"value": "revise", "description": "Needs changes.", "requireReason": True},
+                {"value": "stop", "description": "Stop the run."}]
+MERGE_CHOICES = [{"value": "merge", "description": "Checks passed; merge now."},
+                 {"value": "hold", "description": "Hold merge for changes.", "requireReason": True}]
+
+
+class OpenItems(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="open-items-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        fake = self.tmp / "fake_t3.py"
+        fake.write_text(FAKE_T3, encoding="utf-8")
+        self.t3 = self.tmp / "t3"
+        self.t3.write_text("#!/bin/sh\nexec %s %s \"$@\"\n" % (sys.executable, fake), encoding="utf-8")
+        self.t3.chmod(0o755)
+        self.fixture = self.tmp / "fixture.json"
+        self.log = self.tmp / "decision-cli.jsonl"
+        self.t3_log = self.tmp / "t3-calls.jsonl"
+
+    def fixture_with(self, decision=(), all_items=(), faults=None, signal_reply=None):
+        """decision: the --kind decision list. all_items: the unfiltered list, or raw text to print as it is."""
+        doc = {"decision": list(decision), "all": all_items if isinstance(all_items, str) else list(all_items), "faults": faults or {}}
+        if signal_reply is not None:
+            doc["signal_reply"] = signal_reply
+        self.fixture.write_text(json.dumps(doc), encoding="utf-8")
+
+    def run_open_items(self, env_extra=None, t3=None):
+        env = dict(os.environ, DECISION_T3_BIN=str(t3 or self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
+                   DECISION_CLI_LOG=str(self.log))
+        env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
+        env.update(env_extra or {})
+        return subprocess.run([sys.executable, str(OPEN_ITEMS)], capture_output=True, text=True, env=env, timeout=120)
+
+    def log_rows(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def numbered(self, out):
+        """(number, gate name or None) for each item header: a card's "N. key: decision" line, or a gate's "N. [name] title" line."""
+        return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (?:\[(approve-[a-z0-9-]+)\]|[^\[\n]*?: )", out, re.M)]
+
+
+class Listing(OpenItems):
+    def test_nothing_open_prints_nothing_is_open_and_logs_an_empty_call(self):
+        self.fixture_with()
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "Nothing is open.\n", ""))
+        row = self.log_rows()[-1]
+        self.assertEqual((row["cmd"], row["outcome"], row["exit"], row["cards"], row["gates"], row["total"], row["failed_step"]),
+                         ("open-items", "empty", 0, 0, 0, 0, None))
+
+    def test_cards_only_are_one_list_with_the_card_text_and_the_footer(self):
+        cards = [card("k-one", "First decision?", "Yes: it helps.", run_id="run-1"), card("k-two", "Second decision?", run_id="run-2")]
+        self.fixture_with(decision=cards, all_items=cards)
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1. k-one: First decision?", r.stdout)
+        self.assertIn("2. k-two: Second decision?", r.stdout)
+        self.assertIn("   runId: run-2   name: decision", r.stdout)
+        self.assertIn("     - " + OTHER_LINE, r.stdout, "the other choice is printed with its reason note")
+        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, None)])
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["cards"], row["gates"], row["total"]), ("ok", 2, 0, 2))
+
+    def test_gates_only_are_numbered_from_one_and_show_the_reasons_and_links(self):
+        plan = gate("approve-plan", "run-plan", 'Approve shared-bar intent for "x"?', PLAN_CHOICES, recommendation="Approve: reviewers agree.",
+                    links=[{"label": "Plan", "url": "https://example.test/plan"}])
+        revised = gate("approve-plan-o1", "run-plan-2", "Approve the second round?", PLAN_CHOICES)
+        merge = gate("approve-merge", "run-merge", "Merge shared PR (squash): x?", MERGE_CHOICES)
+        noise = [gate("plan-blockers", "run-x", "not an approve gate", PLAN_CHOICES), gate("repair-budget-1", "run-y", "not one either", PLAN_CHOICES)]
+        self.fixture_with(all_items=[plan, revised, merge] + noise)
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan"), (2, "approve-plan-o1"), (3, "approve-merge")])
+        self.assertNotIn("plan-blockers", r.stdout)
+        self.assertNotIn("repair-budget", r.stdout)
+        self.assertIn("   Recommendation: Approve: reviewers agree.", r.stdout)
+        self.assertIn("     - revise: Needs changes. (needs a reason)", r.stdout)
+        self.assertIn("     - hold: Hold merge for changes. (needs a reason)", r.stdout)
+        self.assertIn("     - approve: Intent looks good.", r.stdout)
+        self.assertNotIn(OTHER_LINE, r.stdout, "an approve gate has no other choice")
+        self.assertIn("     - Plan: https://example.test/plan", r.stdout)
+        self.assertIn("   runId: run-merge   name: approve-merge", r.stdout)
+        self.assertEqual(r.stdout.count("Recommendation:"), 1, "a gate without a recommendation prints none")
+        row = self.log_rows()[-1]
+        self.assertEqual((row["cards"], row["gates"], row["total"]), (0, 3, 3))
+
+    def test_a_card_and_both_gates_are_one_continuous_list(self):
+        card_one = card("k-one", "Pick one?", run_id="run-card")
+        self.fixture_with(decision=[card_one], all_items=[card_one, gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES),
+                                                          gate("approve-merge", "run-merge", "Merge?", MERGE_CHOICES)])
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "approve-plan"), (3, "approve-merge")])
+        self.assertEqual(self.log_rows()[-1]["total"], 3)
+
+    def test_a_multi_paragraph_card_does_not_misnumber_the_gate_after_it(self):
+        multi = card("k-multi", "Para one.\n\nPara two with a list:\n1. first\n2. second", recommendation="Rec one.\n\nRec two.",
+                     choices=[{"value": "a", "description": "Desc one.\n\n3. not a card"}, {"value": "other", "requireReason": True}],
+                     run_id="run-multi")
+        self.fixture_with(decision=[multi], all_items=[multi, gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Para two with a list:", r.stdout)
+        self.assertIn("     - " + OTHER_LINE, r.stdout)
+        gates = [line for line in r.stdout.splitlines() if re.match(r"^\d+\. \[", line)]
+        self.assertEqual(gates, ["2. [approve-plan] Plan?"], "the gate after a multi-paragraph card is numbered 2, not 3 or 4")
+
+    def test_the_gate_numbers_follow_the_cards_in_this_call_not_the_gate_call(self):
+        # The card list and the gate call disagree (a card closes between them). The gate numbers follow the cards printed here.
+        cards = [card("k-a", "A?", run_id="run-a"), card("k-b", "B?", run_id="run-b")]
+        self.fixture_with(decision=cards, all_items=[cards[0], gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, None), (3, "approve-plan")])
+        self.fixture_with(decision=cards[:1], all_items=cards + [gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
+        r = self.run_open_items()
+        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "approve-plan")])
+
+    def test_a_printed_runid_and_name_answer_through_decision_answer_send(self):
+        plan = gate("approve-plan-o1", "run-plan-7", "Plan round two?", PLAN_CHOICES)
+        merge = gate("approve-merge", "run-merge-9", "Merge?", MERGE_CHOICES)
+        self.fixture_with(all_items=[plan, merge])
+        listed = self.run_open_items().stdout
+        footers = re.findall(r"^   runId: (\S+)   name: (\S+)$", listed, re.M)
+        self.assertEqual(footers, [("run-plan-7", "approve-plan-o1"), ("run-merge-9", "approve-merge")])
+        cases = [(0, "approve", None), (0, "revise", "Tighten the plan."), (1, "merge", None), (1, "hold", "Wait for the tests.")]
+        for index, choice, reason in cases:
+            run_id, name = footers[index]
+            with self.subTest(choice=choice):
+                self.t3_log.unlink(missing_ok=True)
+                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id, "--choice", choice]
+                if reason is not None:
+                    cmd.append("--reason-stdin")
+                env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
+                           DECISION_CLI_LOG=str(self.log))
+                done = subprocess.run(cmd, input=(reason + "\n") if reason is not None else "", capture_output=True, text=True, env=env, timeout=120)
+                self.assertEqual((done.returncode, done.stdout.strip()), (0, "Delivered."), done.stderr)
+                args = json.loads(self.t3_log.read_text(encoding="utf-8").splitlines()[-1])
+                expected = {"choice": choice} if reason is None else {"choice": choice, "reason": reason}
+                self.assertEqual(args[:8], ["workflow", "signal", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id])
+                self.assertEqual(json.loads(args[8]), expected)
+                self.assertEqual(len(args), 9)
+
+
+class Faults(OpenItems):
+    def test_decision_answer_that_fails_is_one_line_and_the_log_names_the_step(self):
+        self.fixture_with(faults={"kind": {"exit": 1, "stderr": "t3 workflow questions failed with exit 1.\n"}})
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["exit"], row["failed_step"], row["decision_answer_exit"], row["t3_exit"]),
+                         ("cli-error", 1, "decision-answer", 1, None))
+        self.assertIn("t3 workflow questions failed", row["error"])
+
+    def test_decision_answer_that_cannot_start_is_logged_with_no_exit_code(self):
+        self.fixture_with()
+        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(self.tmp / "missing-decision-answer")})
+        self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
+        row = self.log_rows()[-1]
+        self.assertEqual((row["failed_step"], row["decision_answer_exit"]), ("decision-answer", None))
+        self.assertTrue(row["error"])
+
+    def test_t3_that_fails_on_the_gate_call_is_logged_as_the_t3_step(self):
+        self.fixture_with(faults={"all": {"exit": 2, "stderr": "t3 could not read the workflow store.\n"}})
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, r.stdout, len(r.stderr.strip().splitlines())), (1, "", 1))
+        row = self.log_rows()[-1]
+        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", 0, 2))
+
+    def test_t3_that_cannot_start_is_logged_with_no_exit_code(self):
+        self.fixture_with()
+        ok_list = self.tmp / "ok-list"
+        ok_list.write_text("#!/bin/sh\necho 'Nothing is open.'\n", encoding="utf-8")
+        ok_list.chmod(0o755)
+        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(ok_list)}, t3=self.tmp / "no-such-t3")
+        self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
+        row = self.log_rows()[-1]
+        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", 0, None))
+        self.assertTrue(row["error"])
+
+    def test_t3_that_prints_no_json_array_is_the_t3_parse_step(self):
+        for text in ("not json at all", '{"not": "a list"}'):
+            with self.subTest(text=text):
+                self.fixture_with(all_items=text)
+                r = self.run_open_items()
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertEqual(r.stderr.strip(), "open-items: t3 did not print workflow questions as a JSON array.")
+                row = self.log_rows()[-1]
+                self.assertEqual((row["failed_step"], row["t3_exit"], row["error"]),
+                                 ("t3-parse", 0, "t3 did not print workflow questions as a JSON array."))
+
+    def test_an_argument_is_a_usage_error_and_is_logged(self):
+        self.fixture_with()
+        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), DECISION_CLI_LOG=str(self.log))
+        r = subprocess.run([sys.executable, str(OPEN_ITEMS), "extra"], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 64)
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("usage-error", 64, "usage"))
+
+    def test_the_log_holds_no_card_or_gate_text(self):
+        secret = "SECRET-TITLE-XYZ"
+        self.fixture_with(decision=[card("k-s", secret, run_id="run-s")],
+                          all_items=[card("k-s", secret, run_id="run-s"), gate("approve-plan", "run-p", secret, PLAN_CHOICES)])
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(secret, r.stdout, "the secret is printed to the user")
+        self.assertNotIn(secret, self.log.read_text(encoding="utf-8"))
+
+    def test_without_decision_cli_log_the_row_lands_under_xdg_state_home(self):
+        self.fixture_with()
+        state = self.tmp / "state"
+        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), XDG_STATE_HOME=str(state))
+        env.pop("DECISION_CLI_LOG", None)
+        env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
+        done = subprocess.run([sys.executable, str(OPEN_ITEMS)], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual((done.returncode, done.stdout), (0, "Nothing is open.\n"), done.stderr)
+        self.assertTrue((state / "agent-ops" / "decision-cli.jsonl").is_file())
+
+
+class Reach(OpenItems):
+    """The paths the other tests do not reach: junk in the gate list, gate choices as plain text, links with no label, an other choice on a gate,
+    a log that cannot be written, and a decision-answer found on PATH when there is no sibling."""
+
+    def test_junk_in_the_gate_list_is_skipped_and_the_real_gate_is_numbered_one(self):
+        junk = ["junk", 5, {"kind": "ask"}, {"name": 7, "kind": "ask"}, {"name": "plan-x", "request": "text"}]
+        self.fixture_with(all_items=junk + [gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan")])
+        self.assertNotIn("plan-x", r.stdout)
+
+    def test_a_gate_with_text_choices_an_unlabelled_link_and_an_other_choice(self):
+        bare = {"runId": "run-bare", "name": "approve-merge", "kind": "ask",
+                "request": {"title": "Merge?", "choices": ["merge", "other"], "links": [{"url": "https://example.test/bare"}]}}
+        other = gate("approve-plan", "run-other", "Plan?", PLAN_CHOICES + [{"value": "other", "requireReason": True}])
+        self.fixture_with(all_items=[other, bare])
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan"), (2, "approve-merge")])
+        self.assertIn("     - " + OTHER_LINE, r.stdout)
+        self.assertIn("     - merge\n", r.stdout, "a text choice with no details is printed as its value")
+        self.assertIn("     - https://example.test/bare", r.stdout, "a link with no label prints its url")
+        self.assertIn("   runId: run-bare   name: approve-merge", r.stdout)
+
+    def test_a_log_that_cannot_be_written_is_said_on_stderr_and_the_exit_is_kept(self):
+        blocker = self.tmp / "not-a-dir"
+        blocker.write_text("x", encoding="utf-8")
+        self.fixture_with()
+        r = self.run_open_items(env_extra={"DECISION_CLI_LOG": str(blocker / "decision-cli.jsonl")})
+        self.assertEqual((r.returncode, r.stdout), (0, "Nothing is open.\n"))
+        self.assertIn("could not write the call log", r.stderr)
+
+    def test_without_a_sibling_decision_answer_the_one_on_path_runs(self):
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "decision-answer"
+        stub.write_text("#!/bin/sh\necho 'Nothing is open.'\n", encoding="utf-8")
+        stub.chmod(0o755)
+        alone = self.tmp / "alone"
+        alone.mkdir()
+        copied = alone / "open-items"
+        shutil.copy(OPEN_ITEMS, copied)
+        self.fixture_with()
+        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
+                   DECISION_CLI_LOG=str(self.log), PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
+        r = subprocess.run([sys.executable, str(copied)], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual((r.returncode, r.stdout), (0, "Nothing is open.\n"), r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
