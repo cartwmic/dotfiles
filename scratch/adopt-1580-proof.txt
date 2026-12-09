@@ -1,2 +1,1 @@
-scratch proof for #1580, not for merge
-hand fix on top of the finished run (scratch proof for #1580)
+scratch proof for #1580, not for merge.
