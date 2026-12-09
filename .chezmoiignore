@@ -136,6 +136,11 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
+# fleet-view: the "What's moving?" list Main prints from the personal T3 coordination stack (lead threads, the change and merge-gate runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
+.local/bin/fleet-view
+{{- end }}
+
+{{- if ne .profile "personal" }}
 # video-rename: a personal media task on Michael's own video files, on whichever personal machine holds them (README.md, "video-rename").
 .local/bin/video-rename
 {{- end }}
