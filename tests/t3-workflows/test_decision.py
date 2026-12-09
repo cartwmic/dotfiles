@@ -41,19 +41,16 @@ def one_span(spans, start, exact=False):
 
 
 def rule_commands():
-    """The answer and start commands as the rules write them: P-26's note + signal and S-COORDINATOR-16's input + start and gate signal."""
+    """The answer and start commands as the rules write them: P-26's send (its note on stdin) and S-COORDINATOR-16's open (decision-open), gate (decision-answer send) and closing markers."""
     p26 = rule_spans("P-26")
     c16 = rule_spans("S-COORDINATOR-16")
-    out = {
-        "p26": {"open": one_span(p26, "F=$(mktemp /tmp/decision-note."), "close": one_span(p26, "DECISION_NOTE_END", True), "signal": one_span(p26, "t3 workflow signal --run <runId>")},
+    return {
+        "p26": {"send": one_span(p26, "decision-answer send --run <runId>"), "close": one_span(p26, "DECISION_NOTE_END", True)},
         "c16": {
-            "open": one_span(c16, "F=$(mktemp /tmp/decision-input."), "close": one_span(c16, "DECISION_INPUT_END", True),
-            "json": one_span(c16, '{"key":'), "start": one_span(c16, "jq -e . \"$F\""), "gate": one_span(c16, "t3 workflow signal --run <run id>"),
+            "open": one_span(c16, "decision-open <<'DECISION_INPUT_END'", True), "close": one_span(c16, "DECISION_INPUT_END", True),
+            "json": one_span(c16, '{"key":'), "gate": one_span(c16, "decision-answer send --run <run id>"),
         },
     }
-    for name in (out["p26"]["signal"], out["c16"]["start"], out["c16"]["gate"]):
-        assert name.endswith('; rc=$?; rm -f "$F"; (exit "$rc")'), f"the command must end with ; rc=$?; rm -f \"$F\"; (exit \"$rc\"): {name[-60:]}"
-    return out
 
 SETUP = r"""
 runScenario(async () => {
@@ -61,6 +58,7 @@ const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const REPLY = 'reply-thread';
 const DEC_SRC = path.join(wfDir, 'decision.ts');
 const RULES = __RULES__;
+const SCRIPTS = __SCRIPTS__;
 const BY = '\n(answered by Decision inbox: test)';   // the signalling thread's title, on its OWN trailing line
 const OUT_NOTE = "it's a \"quote\" and a back\\slash\nsecond line";
 
@@ -80,24 +78,33 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
 });
 `, { mode: 0o755 });
 process.env.ASK_OWNER_T3_BIN = path.join(fdir, 't3');
-// A second `t3` that only records its argv (the answer and start commands of the rules run against it) and prints nothing; it is put first on PATH for those commands.
+// A second `t3` that records its argv and answers as T3 does for the commands the rules run (start: a waiting run; questions: none open;
+// signal: delivered). It is first on PATH; the decision commands are linked into the same folder and call it through DECISION_T3_BIN.
 const rdir = fs.mkdtempSync(path.join(tmpRoot, 'rule-t3-'));
 const rlog = path.join(rdir, 'argv.jsonl');
 fs.writeFileSync(path.join(rdir, 't3'), `#!${process.execPath}
-require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-process.exit(Number(process.env.RULE_T3_EXIT || 0));   // RULE_T3_EXIT=1 plays T3 refusing the command
+const a = process.argv.slice(2);
+require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(a) + '\\n');
+if (process.env.RULE_T3_EXIT === '1') { process.stderr.write('t3: refused\\n'); process.exit(1); }   // RULE_T3_EXIT=1 plays T3 refusing the command
+if (a[1] === 'start') process.stdout.write(JSON.stringify({ run: { id: 'run-k', status: 'waiting', endedAt: null }, steps: [] }) + '\\n');
+else if (a[1] === 'questions') process.stdout.write('[]\\n');
+else process.stdout.write('Delivered.\\n');
+process.exit(0);
 `, { mode: 0o755 });
+for (const name of ['decision-answer', 'decision-open', 'coordinator-digest']) fs.symlinkSync(path.join(SCRIPTS, `executable_${name}`), path.join(rdir, name));
 const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision-note.') || f.startsWith('decision-input.')).sort();
 // Runs a command text exactly as a shell would run it from a rule, with the recording t3 first on PATH. Returns the argv t3 got; fails if the command left its temp file behind.
 // With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; (exit "$rc")`, a subshell exit so a harness that keeps one shell open between commands is not closed), and the temp file must still be gone. The command is followed by `echo STILL-OPEN:$?` in the same shell: it must run (the shell was not closed) and show the command's status.
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env: { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0' } });
+  const env = { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
+  delete env.T3CODE_CLI_PATH;
+  const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env });
   const after = strays();
   if (after.join() !== before.join()) fail(`the command left a temp file behind: ${after.filter((f) => !before.includes(f))}`);
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  if (got.length !== 1) fail(`the command called t3 ${got.length} times`);
+  if (got.length !== 1) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
   const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
   if (!open) fail(`the command closed the shell it ran in (no STILL-OPEN after it): ${JSON.stringify(res.stdout)}`);
   return { status: Number(open[1]), argv: got[0] };
@@ -111,7 +118,7 @@ const fill = (text, vars) => Object.entries(vars).reduce((t, [k, v]) => t.split(
 // P-26's answer command, from profile-personal.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
 const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => {
   const r = RULES.p26;
-  const argv = runRuleCommand(`${r.open}\n${note}\n${r.close}\n${fill(r.signal, { runId, name, n: String(n), choice })}`);
+  const argv = runRuleCommand(`${fill(r.send, { runId, name, n: String(n), choice })}\n${note}\n${r.close}`);
   const at = (flag) => argv[argv.indexOf(flag) + 1];
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
@@ -207,7 +214,7 @@ const answerWith = async (text, over = {}, title = null, force = false) => {
 };
 const answerPast = (text, over = {}, title = null) => answerWith(text, over, title, true);
 // The value P-26's command builds for a note (run from the rule's own text).
-const jqValue = (choice, note) => answerArgs(choice, note).value;
+const answerValue = (choice, note) => answerArgs(choice, note).value;
 // decision.ts again from a different text (a seeded fault): the real file stays unregistered.
 const useSource = (text) => {
   for (let i = registered.length - 1; i >= 0; i -= 1) if (registered[i].name === 'decision') registered.splice(i, 1);
@@ -225,7 +232,7 @@ console.log(JSON.stringify({ ok: true }));
 
 
 def scenario(name, body, prefix=""):
-    return run_harness(name, SETUP.replace("__RULES__", json.dumps(rule_commands())) + prefix + body + TAIL)
+    return run_harness(name, SETUP.replace("__RULES__", json.dumps(rule_commands())).replace("__SCRIPTS__", json.dumps(str(REPO / "dot_local/bin"))) + prefix + body + TAIL)
 
 
 HAPPY = r"""
@@ -386,7 +393,7 @@ class Decision(unittest.TestCase):
 
     def test_a_reason_with_quotes_a_backslash_and_a_newline_arrives_intact(self):
         scenario("decision-hostile", r"""
-const value = jqValue('other', OUT_NOTE);
+const value = answerValue('other', OUT_NOTE);
 same(JSON.parse(value), { choice: 'other', reason: OUT_NOTE }, 'jq built the value');
 const { rows, lines } = await answerWith(value);
 same(lines, [`Decision k1: other. ${OUT_NOTE}${BY}`], 'the reply carries the note byte for byte');
@@ -395,7 +402,7 @@ same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
 fresh();
 const c = RULES.c16;
 const body = '{"key":"k2","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
-const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}\n${fill(c.start, { key: 'k2' })}`);
+const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}`);
 same(argv.slice(0, 4), ['workflow', 'start', 'decision', '--key'], 'the start command');
 same(argv[argv.indexOf('--key') + 1], 'k2', 'the key');
 const input = argv[argv.indexOf('--input') + 1];
@@ -403,13 +410,13 @@ const s = await sim.start('k2', JSON.parse(input));
 const q = sim.questions('decision')[0];
 if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the quotes: ${q.request.title}`);
 // the gate command (S-COORDINATOR-16): the same recipe with a note, ending in the cleanup
-const g = runRuleCommand(`${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}`);
+const g = runRuleCommand(`${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`);
 same(JSON.parse(g[g.length - 1]), { choice: 'other', reason: OUT_NOTE }, 'the gate signal carries the note byte for byte');
 // a refusal keeps its non-zero exit (the cleanup must not hide it), in all three commands, and the temp file is still removed
 const refusals = [
-  ['P-26 answer', `${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(RULES.p26.signal, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}`],
-  ['S-COORDINATOR-16 start', `${c.open}\n${body}\n${c.close}\n${fill(c.start, { key: 'k3' })}`],
-  ['S-COORDINATOR-16 gate', `${RULES.p26.open}\n${OUT_NOTE}\n${RULES.p26.close}\n${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}`],
+  ['P-26 answer', `${fill(RULES.p26.send, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
+  ['S-COORDINATOR-16 start', `${c.open}\n${body}\n${c.close}`],
+  ['S-COORDINATOR-16 gate', `${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
 ];
 for (const [what, cmd] of refusals) {
   const r = runRuleCommandStatus(cmd, true);

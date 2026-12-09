@@ -103,5 +103,18 @@ class Measures(unittest.TestCase):
         self.assertIn("schema changed", r.stderr)
 
 
+    def test_proof_rows_are_not_counted(self):
+        # the live proof card (decision-open with a key starting proof-, plan section 4) writes decision rows: M1 to M6 skip them
+        self.write_log([
+            d(run="r1", key="k1", outcome="answered", choice="pick", choiceValid=True, answeredBy="Main"),
+            d(run="p1", key="proof-cli-20261209-1", outcome="answered", choice="other", choiceValid=True, answeredBy="Main"),
+            d(run="p2", key="proof-cli-20261209-2", outcome="answered", choice="pick", choiceValid=False, answeredBy="Main"),
+        ])
+        out = json.loads(run("--log", str(self.log), "--db", str(self.dir / "none.sqlite")).stdout)
+        self.assertEqual(out["answered"], 1, "only the real decision is counted")
+        self.assertEqual(out["m2_other_of_window"], 0)
+        self.assertEqual(out["m6_bad_signals_of_window"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
