@@ -365,7 +365,259 @@ function slugify(name: string): string {
 }
 
 const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
-const vouchBin = () => process.env.CHANGE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
+
+// The intent-review page (plan-page-readability). The planner writes a four-label `## Summary` at the top of its plan; checkPlanSummary blocks a plan that lacks one, and renderIntentReview builds the page from the run's recorded inputs. Both are pure: no network, no T3.
+const PLAN_SUMMARY_RULE =
+  "Open your plan with a `## Summary` section (under 1,500 characters total, readable on one screen) containing four short labelled bullets: " +
+  "`- **What changes:** ...`, `- **What you decide:** ...`, `- **Recommendation:** ...`, and `- **Risks:** ...`. " +
+  "All four labels are required; a plan missing any of them will be sent back for revision.";
+
+interface PlanSummaryCheck { ok: boolean; missing: string[]; section: string }
+interface DesignPrinciplesFound { found: boolean; sectionMarkdown: string; rowCount: number; planWithoutTable: string }
+interface IntentReviewReply { name: string; verdict: string; text: string }
+interface IntentReviewRound { label: string; agentCheck: string; replies: IntentReviewReply[] }
+interface IntentReviewInput {
+  name: string;
+  goal: string;
+  barLine: string;
+  ownerIntent: string;
+  ownerIntentLabel: string;
+  ownerIntentSha: string;
+  vouchFile: string;
+  planText: string;
+  blockers: string[];
+  gateHistory: string[];
+  rounds: IntentReviewRound[];
+}
+interface IntentReviewRendered { markdown: string; summaryPresent: boolean; pageChars: number; topScreenChars: number; longestLine: number; collapsedBlocks: number }
+
+const SUMMARY_LABELS = [
+  { name: "What changes", re: /^what changes\b/i },
+  { name: "What you decide", re: /^(?:what you decide|you are deciding)\b/i },
+  { name: "Recommendation", re: /^recommendation\b/i },
+  { name: "Risks", re: /^risks\b/i },
+];
+
+/** Which lines sit inside a fenced code block (``` or ~~~, closed by the same character at least as long). A fence line counts as inside. */
+function fencedLines(lines: string[]): boolean[] {
+  const inside: boolean[] = [];
+  let fence: { ch: string; len: number } | null = null;
+  for (const line of lines) {
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
+      inside.push(true);
+    } else if (open) {
+      fence = { ch: open[1][0], len: open[1].length };
+      inside.push(true);
+    } else inside.push(false);
+  }
+  return inside;
+}
+
+/** The level of a Markdown heading line (`#` to `######`), or 0 when the line is not a heading. */
+function headingLevel(line: string): number {
+  const m = /^(#{1,6})\s/.exec(line);
+  return m ? m[1].length : 0;
+}
+
+/** The index one past the last line of the section that starts at heading `start`: it runs to the next heading outside code fences of level `<= stopLevel`, or to the end. */
+function sectionEndIndex(lines: string[], inside: boolean[], start: number, stopLevel: number): number {
+  for (let i = start + 1; i < lines.length; i++) {
+    const level = inside[i] ? 0 : headingLevel(lines[i]);
+    if (level > 0 && level <= stopLevel) return i;
+  }
+  return lines.length;
+}
+
+/** The `Summary` heading outside code fences (`#`, `##` or `###`) and the index one past its section. `start` is -1 when there is none. A `# Summary` stops at `##`, so the plan's sections are never swallowed. */
+function summaryBlock(lines: string[], inside: boolean[]): { start: number; end: number } {
+  const start = lines.findIndex((l, i) => !inside[i] && /^(#{1,3})\s+Summary\s*$/i.test(l));
+  if (start < 0) return { start: -1, end: -1 };
+  const hashes = /^#+/.exec(lines[start]);
+  const level = hashes ? hashes[0].length : 2;
+  return { start, end: sectionEndIndex(lines, inside, start, Math.max(level, 2)) };
+}
+
+/** The text after a label on a top-level summary line, or null when the line does not open that label. Accepts an optional list marker, opening bold, then the label, then `:` `.` or a dash (bold may close before or after the value), or closing bold. */
+function labelRest(line: string, re: RegExp): string | null {
+  if (/^( {2,}|\t)/.test(line)) return null;
+  let s = line.replace(/^(?:[-*+]|\d+[.)])\s+/, "");
+  const opened = /^(\*\*|__)/.exec(s);
+  if (opened) s = s.slice(opened[0].length);
+  const label = re.exec(s);
+  if (!label) return null;
+  const rest = s.slice(label[0].length);
+  const delim = /^(?:\*\*|__)?\s*[:.—–-]\s*(.*)$/.exec(rest);
+  if (delim) return delim[1];
+  if (opened) {
+    const close = /^(?:\*\*|__)(?:\s+(.*)|\s*)$/.exec(rest);
+    if (close) return close[1] ?? "";
+  }
+  return null;
+}
+
+const plainText = (s: string) => s.replace(/\*\*|__/g, "").trim();
+
+/** Whether a summary label's item has text in the lines after its own line: an indented or prose line before the next top-level bullet or label. */
+function continuationHasText(body: string[], from: number): boolean {
+  for (const line of body.slice(from)) {
+    if (line.trim() === "") continue;
+    const topLevel = !/^( {2,}|\t)/.test(line);
+    if (topLevel && (/^(?:[-*+]|\d+[.)])\s/.test(line) || SUMMARY_LABELS.some((l) => labelRest(line, l.re) !== null))) return false;
+    if (plainText(line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")) !== "") return true;
+  }
+  return false;
+}
+
+/** Whether the top-level line `body[i]` opens the label `re` with text after it (on that line or the lines under it). */
+function labelHasContent(body: string[], i: number, re: RegExp): boolean {
+  const rest = labelRest(body[i], re);
+  if (rest === null) return false;
+  return plainText(rest) !== "" || continuationHasText(body, i + 1);
+}
+
+/** Whether the plan opens with a `## Summary` (`#`, `##` or `###`) that carries all four labels, each with text. The section is the lines under the heading; it is empty when a label is missing. */
+export function checkPlanSummary(planText: string): PlanSummaryCheck {
+  const lines = planText.split("\n");
+  const block = summaryBlock(lines, fencedLines(lines));
+  if (block.start < 0) return { ok: false, missing: ["## Summary section"], section: "" };
+  const body = lines.slice(block.start + 1, block.end);
+  const missing = SUMMARY_LABELS.filter((label) => !body.some((_, i) => labelHasContent(body, i, label.re))).map((label) => label.name);
+  return { ok: missing.length === 0, missing, section: missing.length === 0 ? body.join("\n").trim() : "" };
+}
+
+/** The blocker for a plan whose summary is not complete: the planner revises it like any other blocker. Empty when the summary is complete. */
+function summaryBlockerOf(planText: string): string[] {
+  const res = checkPlanSummary(planText);
+  return res.ok ? [] : [`plan summary missing required part(s): ${res.missing.join(", ")}`];
+}
+
+const LOCAL_LINK_DEST = /^(~\/|\$HOME\/|\$\{HOME\}\/|\/home\/|\/Users\/)/;
+
+/** Turns links to local files (`file://`, `~/`, `$HOME/`, `${HOME}/`, `/home/`, `/Users/`, or the given home folder) into their plain label, so the page has no dead links. Code fences, images and http(s) links are left as they are. */
+export function stripLocalLinks(text: string, home?: string): string {
+  const normHome = home ? home.replace(/\/+$/, "") : "";
+  const isLocal = (url: string) => /^file:\/\//i.test(url) || LOCAL_LINK_DEST.test(url) || (normHome !== "" && (url === normHome || url.startsWith(`${normHome}/`)));
+  const destOf = (raw: string) => (raw.startsWith("<") ? raw.slice(1, -1) : raw.split(/\s+/)[0]);
+  const lines = text.split("\n");
+  const inside = fencedLines(lines);
+  return lines
+    .map((line, i) => {
+      if (inside[i]) return line;
+      return line
+        .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?|<[^>\n]+>)\)/g, (whole: string, label: string, dest: string) => (isLocal(destOf(dest)) ? label : whole))
+        .replace(/<file:\/\/([^>\s]+)>/gi, (_whole: string, p: string) => p);
+    })
+    .join("\n");
+}
+
+/** The Design Principles section of a plan: its whole section (table and any prose around it), the table's row count, and the plan without that section. `found` is false when the section has no table. */
+function designPrinciplesOf(planText: string): DesignPrinciplesFound {
+  const none: DesignPrinciplesFound = { found: false, sectionMarkdown: "", rowCount: 0, planWithoutTable: planText };
+  const lines = planText.split("\n");
+  const inside = fencedLines(lines);
+  const start = lines.findIndex((l, i) => !inside[i] && /^#{1,4}\s+(?:\d+\.\s*)?design\s+principles(?:\s+table)?\b/i.test(l));
+  if (start < 0) return none;
+  const hashes = /^#+/.exec(lines[start]);
+  const end = sectionEndIndex(lines, inside, start, Math.max(hashes ? hashes[0].length : 2, 2));
+  const section = lines.slice(start, end);
+  const sep = section.findIndex((l) => /^\s*\|?\s*:?-{3,}:?\s*\|/.test(l));
+  if (sep < 0) return none;
+  let rowCount = 0;
+  for (let j = sep + 1; j < section.length && /^\s*\|/.test(section[j]); j++) rowCount++;
+  const rest = [...lines.slice(0, start), ...lines.slice(end)].join("\n").replace(/\n{3,}/g, "\n\n");
+  return { found: true, sectionMarkdown: section.join("\n").trim(), rowCount, planWithoutTable: rest };
+}
+
+/** The plan without its `## Summary` section (the same section checkPlanSummary reads). Used so the summary is shown once, at the top of the page. */
+function withoutSummary(planText: string): string {
+  const lines = planText.split("\n");
+  const block = summaryBlock(lines, fencedLines(lines));
+  if (block.start < 0) return planText;
+  return [...lines.slice(0, block.start), ...lines.slice(block.end)].join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+const escapeHtmlSummary = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** The intent-review page: a status line and the one-screen Summary on top, then the long detail in collapsed `<details>` blocks. Every fact of the run is in the page once. Pure: no network, no T3. The plan's local file links are stripped first, so the summary check, the table move and the page all see the same plan. */
+export function renderIntentReview(input: IntentReviewInput): IntentReviewRendered {
+  const cleanPlan = stripLocalLinks(input.planText);
+  const summary = checkPlanSummary(cleanPlan);
+  const dp = designPrinciplesOf(cleanPlan);
+  const trimmedIntent = input.ownerIntent.trim();
+  const effectiveSha = input.ownerIntentSha || (input.ownerIntent ? sha256Text(input.ownerIntent) : "(none)");
+  // The goal is often the owner intent itself: shown once, as a pointer to the block above. An empty owner intent never matches.
+  const sameAsIntent = "(same as Owner intent as given above)";
+  const goalDisplay =
+    trimmedIntent.length === 0 ? input.goal : input.goal.trim() === trimmedIntent ? sameAsIntent : input.goal.includes(trimmedIntent) ? input.goal.replace(trimmedIntent, sameAsIntent) : input.goal;
+
+  const blockerCount = input.blockers.length;
+  const state = blockerCount === 0 ? "**Ready for your decision**" : `**Blocked (${blockerCount} blocker${blockerCount === 1 ? "" : "s"} left)**`;
+  const lastRound = input.rounds[input.rounds.length - 1];
+  const verdicts = lastRound && lastRound.replies.length > 0 ? lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ") : "none";
+  const agentCheck = lastRound?.agentCheck || "not-run";
+  const barShort = input.barLine.replace(/^Bar:\s*/i, "");
+  const statusLine = `${state} · reviewers: ${verdicts} · agent-check intent: ${agentCheck} · blockers: ${blockerCount === 0 ? "none" : blockerCount} · bar: ${barShort}`;
+
+  const top: string[] = [`# Intent review: ${input.name}`, "", statusLine, ""];
+  if (blockerCount > 0) top.push(`> **Blockers:** ${input.blockers.join("; ")}`, "");
+  top.push(
+    "## Summary",
+    "",
+    summary.ok ? summary.section : `_No valid four-label summary was provided by the planner (missing: ${summary.missing.join(", ")})._`,
+    "",
+  );
+  const topScreen = top.join("\n") + "\n";
+
+  const details: string[] = [];
+  const block = (summaryTag: string, body: string) => details.push(`<details>\n<summary>${summaryTag}</summary>\n\n${body}\n\n</details>`);
+
+  const withoutTable = dp.found ? dp.planWithoutTable : cleanPlan;
+  const planBody = (summary.ok ? withoutSummary(withoutTable) || withoutTable : withoutTable) || "(empty plan)";
+  const planLines = planBody.split("\n");
+  const inPlan = fencedLines(planLines);
+  const sections = planLines.filter((l, i) => !inPlan[i] && headingLevel(l) > 0).length;
+  block(`<b>Plan in full</b> (${input.rounds.length > 1 ? "revised; " : ""}${sections} sections, ${planLines.length} lines)`, planBody);
+
+  if (dp.found) block(`<b>Design principles table</b> (${dp.rowCount} rows)`, dp.sectionMarkdown);
+
+  for (const rd of input.rounds) {
+    const roundVerdicts = rd.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ") || "no reviewer replies";
+    const findings = rd.replies.map((r) => `### ${r.name}: ${r.verdict.toUpperCase()}\n\n${r.text}`).join("\n\n") || "(no reviewer replies)";
+    block(`<b>Reviewer findings — ${escapeHtmlSummary(rd.label)}</b> (${roundVerdicts}; agent-check intent: ${escapeHtmlSummary(rd.agentCheck)})`, findings);
+  }
+
+  block(`<b>Owner intent as given</b> (${escapeHtmlSummary(input.ownerIntentLabel || "none given")})`, input.ownerIntent || "(no Owner Intent given)");
+
+  const vouch = input.vouchFile ? ` (file ${input.vouchFile}, vouched at sign-off)` : "";
+  block(
+    "<b>Run record</b> (goal, hashes, gate history)",
+    [
+      `- ${input.barLine}`,
+      `- Owner intent sha256: ${effectiveSha}${vouch}`,
+      `- Blockers left: ${blockerCount === 0 ? "none" : input.blockers.join("; ")}`,
+      ...input.gateHistory.map((h) => `- History: ${h}`),
+      "",
+      "**Goal as handed to the planner:**",
+      "",
+      goalDisplay,
+    ].join("\n"),
+  );
+
+  const markdown = `${topScreen}\n## Read more\n\nOpen each block for the detail: the plan, the design-principles table, the reviewer findings per round, the owner intent as given and the run record.\n\n${details.join("\n\n")}\n`;
+  return {
+    markdown,
+    summaryPresent: summary.ok,
+    pageChars: markdown.length,
+    topScreenChars: markdown.indexOf("\n## Read more\n"),
+    longestLine: markdown.split("\n").reduce((m, l) => Math.max(m, l.length), 0),
+    collapsedBlocks: details.length,
+  };
+}
+
+const vouchBin = () =>process.env.CHANGE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
 const threadUsageBin = () => process.env.CHANGE_THREAD_USAGE_BIN || path.join(os.homedir(), ".local/bin/session-cost");
 const threadUsageTimeoutMs = () => {
   const n = Number(process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS);
@@ -1193,7 +1445,7 @@ workflow(
         `Seat: Planner — ${seats.planner.label}\n` +
         `${barLine}\n${exploreLim.line}\n` +
         `Local repo path: ${repoPath}\nPlan file: ${planFile}\n\n` +
-        `Explore the repository and write a concise, verifiable plan (goal, constraints, files to edit, executable checks) to the plan file for:\n${payload.goal}\n\n${planFileRule(planFile, "explore")}` +
+        `Explore the repository and write a concise, verifiable plan (goal, constraints, files to edit, executable checks) to the plan file for:\n${payload.goal}\n\n${planFileRule(planFile, "explore")}\n${PLAN_SUMMARY_RULE}` +
         ownerIntentBlock,
       interactionMode: "plan",
       timeout: exploreLim.timeout,
@@ -1242,9 +1494,11 @@ workflow(
     // What stops the plan: agent-check flagging a drop, or any reviewer that did not pass it (a fail, or a reviewer that gave no usable structured reply).
     // A refusal (`refused`) is a blocker of its own; its outcome is `blocked`, or `warn` for a repeat refusal, which is why `warn` is only counted when it is not a refusal.
     const REFUSAL_BLOCKER = "agent-check intent refused the plan: it may have dropped part of the Owner Intent";
-    const blockersOf = (agentCheck: string, refused: boolean, replies: IntentReply[]) => [
+    // The plan's own summary is a blocker too (plan-page-readability): a plan without the four labels goes back to the planner like any other blocker.
+    const blockersOf = (agentCheck: string, refused: boolean, replies: IntentReply[], forPlan: string) => [
       ...(refused ? [REFUSAL_BLOCKER] : agentCheck === "warn" ? ["agent-check intent flagged a possible drop of the Owner Intent"] : []),
       ...replies.filter((r) => r.verdict !== "pass").map((r) => `${r.name}: ${r.failed ? "reviewer failed (no usable structured reply)" : "did not pass the plan"}`),
+      ...summaryBlockerOf(forPlan),
     ];
 
     let agentCheckOutcome = "not-run";
@@ -1372,14 +1626,15 @@ workflow(
         return true;
       });
     // What the churn judge sees of a round. A refusal is one finding; a `let-through` refusal has outcome `warn` too and must not count twice.
-    const planFindings = (check: string, refused: boolean, replies: IntentReply[]) => [
+    const planFindings = (check: string, refused: boolean, replies: IntentReply[], forPlan: string) => [
       ...(refused ? ["agent-check: intent refused the plan, it may have dropped part of the Owner Intent"] : check === "warn" ? ["agent-check: intent flagged a possible drop of the Owner Intent"] : []),
       ...findingLines(replies),
+      ...summaryBlockerOf(forPlan),
     ];
 
     // The plan stage offers override or stop, not `continue`, when the loop stops: a plan the judge calls churn or "cannot tell" needs the owner's intent or a new plan, not another identical revise round; the owner can stop and re-run.
     // The plan loop. Round 0 is the first review. Each round: revise, agent-check intent, every reviewer. From the second round on (the first revise has run) the churn judge compares the latest round with the ones before.
-    let blockers = blockersOf(agentCheckOutcome, agentCheckRefused, firstReplies);
+    let blockers = blockersOf(agentCheckOutcome, agentCheckRefused, firstReplies, planText);
     let lastReplies = firstReplies;
     let planStop = "";
     // The owner loop: `revise` at the approval sends the owner's reason to the planner and the plan goes through the same gate again. Round 0 keeps every step and ask name it always had; round k adds `-o<k>`.
@@ -1388,7 +1643,7 @@ workflow(
     let churnBase = 0;
     let ownerAsk = "";
     let artifact: { path: string; url: string; id: string };
-    const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies), diff: "", diffStat: "" }];
+    const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies, planText), diff: "", diffStat: "" }];
     for (let k = 0; ; k++) {
       const sfx = k === 0 ? "" : `-o${k}`;
       if (blockers.length > 0) yield* startRepairClock("plan", sfx);
@@ -1417,7 +1672,7 @@ workflow(
           (forceRound
             ? `The owner read your plan and asked for changes. Edit the plan file in place to make them.`
             : `Your plan for the goal below was judged against the Owner Intent and did not pass. Edit the plan file in place to fix every finding.`) +
-          `\n${planFileRule(planFile, "revise")}\n\nGoal:\n${payload.goal}` +
+          `\n${planFileRule(planFile, "revise")}\n${PLAN_SUMMARY_RULE}\n\nGoal:\n${payload.goal}` +
           ownerIntentBlock +
           (forceRound ? `\n## Owner asked for changes\n${ownerAsk}\n` : "") +
           `\n## Current plan\n${planBefore}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings${forceRound ? " (from the last review round, for context)" : ""}\n${findings}`;
@@ -1507,7 +1762,7 @@ workflow(
         agentCheckOutcome = check;
         agentCheckRefused = checkRefused;
         lastReplies = replies;
-        blockers = blockersOf(check, checkRefused, replies);
+        blockers = blockersOf(check, checkRefused, replies, planText);
         const delta = yield* step(
           `plan-diff-r${n}`,
           { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
@@ -1520,7 +1775,7 @@ workflow(
             return { diff: diff.text, diffStat: diffStat.text };
           }),
         );
-        planRounds.push({ round: n, findings: planFindings(check, checkRefused, replies), diff: delta.diff, diffStat: delta.diffStat });
+        planRounds.push({ round: n, findings: planFindings(check, checkRefused, replies, planText), diff: delta.diff, diffStat: delta.diffStat });
         if (forceRound) {
           // the churn judge compares only the rounds since the owner's revise, so a reviewer finding on the first revised plan still gets one auto-revise before it
           churnBase = planRounds.length - 1;
@@ -1549,30 +1804,21 @@ workflow(
         Effect.gen(function* () {
           for (const r of lastRound.replies) logInputCut(payload.name, "intent-note", 1_500, cutText(r.text, 1_500), { reviewer: r.name });
           const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent${sfx}.md`);
-          const lines = [
-            `# Intent review: ${payload.name}`,
-            "",
-            `Goal: ${payload.goal}`,
-            `${barLine}`,
-            `Owner intent sha256: ${intentSha || (ownerIntentText ? sha256Text(ownerIntentText) : "(none)")}${vouchFile ? ` (file ${vouchFile}, vouched at sign-off)` : ""}`,
-            `Blockers left: ${blockers.length === 0 ? "none" : blockers.join("; ")}`,
-            ...gateHistory.map((h) => `History: ${h}`),
-            "",
-            `## Owner Intent (${intentLabel || "none given"})`,
-            "",
-            ownerIntentText || "(no Owner Intent given)",
-            "",
-            "## Plan" + (intentRounds.length > 1 ? " (revised)" : ""),
-            "",
+          // The page (plan-page-readability): the status line and the one-screen Summary on top, the long detail in collapsed blocks. renderIntentReview is pure; this step only writes it.
+          const rendered = renderIntentReview({
+            name: payload.name,
+            goal: payload.goal,
+            barLine,
+            ownerIntent: ownerIntentText,
+            ownerIntentLabel: intentLabel,
+            ownerIntentSha: intentSha,
+            vouchFile,
             planText,
-            "",
-            ...intentRounds.flatMap((rd) => [
-              `## Reviews: ${rd.label} (agent-check intent: ${rd.agentCheck})`,
-              "",
-              ...rd.replies.flatMap((r) => [`### ${r.name}: ${r.verdict.toUpperCase()}`, "", r.text, ""]),
-            ]),
-          ];
-          fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
+            blockers,
+            gateHistory,
+            rounds: intentRounds,
+          });
+          fs.writeFileSync(file, rendered.markdown, "utf8");
           const t0 = Date.now();
           // Machine-written for each run and never vouched, so it is a draft: the publisher adds `[DRAFT]` to the title and checks nothing. A failure keeps the local file.
           const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name}${k ? ` (owner round ${k})` : ""}`, "--draft", file]));
@@ -1584,6 +1830,12 @@ workflow(
             ...(watch ? { watch } : {}),
             ...(page.id ? { shartifact: page.id } : {}),
             ...(page.url ? { url: page.url } : {}),
+            // Readability measures (plan-page-readability): the page's size, its longest line, whether the planner's summary was there, and the collapsed blocks.
+            page_chars: rendered.pageChars,
+            top_screen_chars: rendered.topScreenChars,
+            longest_line: rendered.longestLine,
+            summary_present: rendered.summaryPresent,
+            collapsed_blocks: rendered.collapsedBlocks,
           });
           return { path: file, url: page.url, id: page.id };
         }),
@@ -1619,7 +1871,7 @@ workflow(
             `log-plan-gate-failed${sfx}`,
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, owner_round: k });
+              appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, owner_round: k, summary_missing: !checkPlanSummary(planText).ok });
               return { ok: true };
             }),
           );
@@ -1631,7 +1883,7 @@ workflow(
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
             fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
-            appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200), owner_round: k });
+            appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200), owner_round: k, summary_missing: !checkPlanSummary(planText).ok });
             return { ok: true };
           }),
         );
