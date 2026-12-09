@@ -173,6 +173,10 @@ class RuleTiers(unittest.TestCase):
         done = inproc.run(Path(rule_tiers.__file__), "check", timeout=60)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "rule-tiers: every rule is labelled"))
 
+    def test_a_list_item_takes_its_indented_continuation_lines(self):
+        found = rule_tiers.units("seats/x.md", "- first rule\n  carries on here\n- second rule")
+        self.assertEqual([(u.kind, u.text) for u in found], [("item", "- first rule\n  carries on here"), ("item", "- second rule")])
+
 
 class RuleTiersCatchBreaches(unittest.TestCase):
     """The check goes red on each way the labels can rot. Each test edits a copy of the real tree and runs the real checker over it."""
@@ -364,6 +368,101 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertEqual((rekey["event"], rekey["outcome"], rekey["exit_code"], rekey["mode"]), ("rekey", "error", 2, "usage"))
         self.assertEqual((trailer["event"], trailer["outcome"], trailer["exit_code"]), ("check-trailer", "error", 2))
 
+    def test_a_stray_or_missing_top_level_key_fails(self):
+        self.sidecar(lambda d: d.update(colour="red"))
+        self.assertProblem("unknown top-level key(s) colour")
+        self.sidecar(lambda d: (d.pop("colour"), d.pop("notes")))
+        self.assertProblem("missing top-level key(s) notes")
+
+    def test_a_rule_with_a_bad_kind_hash_or_enforcer_type_fails(self):
+        self.set_rule("S-SCOUT-04", kind="sentence")
+        self.assertProblem("kind must be one of")
+        self.set_rule("S-SCOUT-04", kind="paragraph", text_sha256="xyz")
+        self.assertProblem("text_sha256 must be 64 lowercase hex digits")
+        self.set_rule("S-SCOUT-04", enforcer=5)
+        self.assertProblem("enforcer must be null or a string")
+
+    def test_rekey_is_a_noop_when_every_label_is_in_step(self):
+        code, _ = rule_tiers.rekey(self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads((self.repo / "rule-tiers.jsonl").read_text().splitlines()[-1])["outcome"], "noop")
+
+    def test_rekey_names_an_ambiguous_file_and_writes_nothing_even_with_yes(self):
+        for rule_id in ("S-SCOUT-03", "S-SCOUT-04"):
+            entry, unit = self.unit_of(rule_id)
+            self.edit("seats/scout.md", unit.text, unit.text + " Check it.")
+        before = (self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8")
+        code, text = rule_tiers.rekey(self.repo, yes=True)
+        self.assertEqual(code, 1)
+        self.assertIn("ambiguous seats/scout.md", text)
+        self.assertEqual((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"), before)
+        self.assertEqual(json.loads((self.repo / "rule-tiers.jsonl").read_text().splitlines()[-1])["outcome"], "manual-needed")
+
+    def test_rekey_yes_writes_the_one_to_one_pair_and_keeps_the_ambiguous_file_pending(self):
+        entry, unit = self.unit_of("S-SCOUT-04")
+        self.edit("seats/scout.md", unit.text, unit.text + " Check it twice.")
+        for rule_id in ("A-09", "A-10"):
+            _, unit = self.unit_of(rule_id)
+            self.edit("canonical/instructions/AGENTS.md", unit.text, unit.text + " Edited.")
+        code, text = rule_tiers.rekey(self.repo, yes=True)
+        self.assertEqual(code, 1, text)
+        self.assertIn("still pending", text)
+        self.assertNotEqual(self.unit_of("S-SCOUT-04")[0]["text_sha256"], entry["text_sha256"])
+
+    def test_the_command_line_runs_rekey_and_check_trailer_and_refuses_an_unknown_pair(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "rekey", "--yes"]), 0)
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "rekey", "--pair", "S-GONE-01"]), 2)
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "check-trailer", "HEAD", "HEAD"]), 0)
+
+    def test_a_max_lag_above_the_real_lag_is_reported_for_lowering(self):
+        self.sidecar(lambda d: d.update(max_lag=d["max_lag"] + 1))
+        lag = len(rule_tiers.lagging(rule_tiers.records(self.repo)[0]))
+        self.assertIn("lag is below max_lag: lower max_lag in %s to %d" % (rule_tiers.SIDECAR, lag), rule_tiers.report(self.repo))
+
+    def test_two_sidecar_entries_for_the_same_text_fail(self):
+        def twin(data):
+            original = next(e for e in data["rules"] if e["id"] == "S-SCOUT-04")
+            data["rules"].append(dict(original, id="S-SCOUT-99"))
+        self.sidecar(twin)
+        self.assertProblem("sidecar has two entries for the same text in seats/scout.md (S-SCOUT-04 and S-SCOUT-99)")
+
+    def test_the_log_follows_xdg_state_home_when_no_override_is_set(self):
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")}):
+            os.environ.pop("RULE_TIERS_LOG")
+            self.assertEqual(rule_tiers.log_path(), self.repo / "state" / "agent-harness" / "rule-tiers.jsonl")
+
+    def test_a_log_write_that_fails_never_changes_the_exit_code(self):
+        (self.repo / "blocker").write_text("a file, not a folder", encoding="utf-8")
+        with patch.dict(os.environ, {"RULE_TIERS_LOG": str(self.repo / "blocker" / "rule-tiers.jsonl")}):
+            code, text = rule_tiers.rekey(self.repo)
+        self.assertEqual((code, text.startswith("rekey: every label is in step")), (0, True), text)
+
+    def test_a_sidecar_that_is_not_json_makes_rekey_exit_2(self):
+        (self.base / rule_tiers.SIDECAR).write_text("{ not json", encoding="utf-8")
+        code, text = rule_tiers.rekey(self.repo, yes=True)
+        self.assertEqual(code, 2)
+        self.assertTrue(text.startswith("rekey error:"), text)
+
+    def test_a_sidecar_write_that_fails_exits_2_and_says_so(self):
+        entry, unit = self.unit_of("S-SCOUT-04")
+        self.edit("seats/scout.md", unit.text, unit.text + " Check it three times.")
+        before = (self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8")
+        with patch.object(rule_tiers, "write_sidecar", side_effect=OSError("disk full")):
+            code, text = rule_tiers.rekey(self.repo, yes=True)
+        self.assertEqual(code, 2, text)
+        self.assertIn("writing seats/rule-tiers.json failed: disk full", text)
+        self.assertEqual((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"), before)
+
+    def test_a_file_that_is_not_utf8_is_skipped_by_the_citation_scan(self):
+        (self.repo / "blob.txt").write_bytes(b"\xff\xfe not text")
+        self.assertEqual(self.problems(), [])
+
+    def test_no_arguments_prints_the_usage_and_exits_2(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(rule_tiers.main(["rule_tiers.py"]), 2)
+        self.assertIn("GITHUB_STEP_SUMMARY", err.getvalue())
+
 
 class TrailerCheck(unittest.TestCase):
     """`check-trailer` on throwaway git repos (the only file is the sidecar): a re-key says why, a delete-then-re-add cannot hide one, and the
@@ -448,6 +547,28 @@ class TrailerCheck(unittest.TestCase):
         head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2")], "Squash-like rekey, trailer dropped")
         code, text, record = self.check(head, head)
         self.assertEqual((record["window_commits"], record["window_manual"], record["window_unmarked"], record["threshold_reached"]), (1, 1, 1, False), text)
+
+    def test_a_commit_that_only_adds_a_label_is_not_a_rekey_and_rekey_manual_counts_manual(self):
+        self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Migrate the seat labels")
+        self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1"), rule("S-LEAD-01", "seats/lead.md", "h1")], "Add a label only")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2"), rule("S-LEAD-01", "seats/lead.md", "h1")], "Reword\n\nRekey: manual")
+        code, text, record = self.check(head, head)
+        self.assertEqual(code, 0, text)
+        self.assertEqual((record["window_commits"], record["window_manual"], record["window_auto"], record["window_unmarked"]), (2, 1, 0, 0), text)
+
+    def test_a_ref_that_does_not_exist_exits_2_and_is_logged(self):
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Label the builder rule")
+        code, text, record = self.check("no-such-ref", head)
+        self.assertEqual((code, record["outcome"], record["exit_code"]), (2, "error", 2), text)
+        logged = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((logged["event"], logged["outcome"]), ("check-trailer", "error"))
+
+    def test_a_summary_that_cannot_be_written_never_changes_the_verdict(self):
+        base = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Label the builder rule")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2")], "Reword the builder rule\n\nRekey: auto")
+        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.dir)}):  # a folder: the open fails
+            code, text, record = self.check(base, head)
+        self.assertEqual((code, record["outcome"]), (0, "ok"), text)
 
 
 def rule(rule_id, file, sha):
