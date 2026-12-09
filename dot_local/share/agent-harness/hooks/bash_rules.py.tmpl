@@ -38,7 +38,7 @@
               `--body`/`-b`, `--fill`, a create with no body flag, a body from stdin (`-F -`), a different file. The refusal names
               `pr-open --title T --body-file F` (create) or `pr-open --edit N --body-file F` (edit) as the shortest path, then the chained form
               `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description (the principles table,
-              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a
+              a table in a Proven section, a Decisions: line, {{ if eq .profile "personal" }}ask/decision/grant{{ else }}ledger{{ end }} or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a
               Proven section as plain prose stays, playbook f5a367b5) fails when the body is written, not at merge. `gh pr edit` with no
               body flag and no title (labels, reviewers) passes; one that sets only a title needs the chained check given the same title. One check must see both the file and the title. `gh api` on `repos/<o>/<r>/pulls[/<n>]` (POST, PATCH, PUT) or a PATCH on `issues/<n>` (a PR is an issue) with a `title` field is held to the same rule:
               every `title` must have been given to an earlier `pr-body-check --body-file F --title T` in the and-list, and a `-F title=@file` is always refused (its text cannot be seen). No repo is exempt: unlike the merge rule, nothing else runs this check at create time.
@@ -78,7 +78,7 @@
   docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
               subcommand such as `docker -H x run` or `docker compose -f f.yml up`): this workstation runs no local Docker; the refusal
-              names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,
+              names kgate and a throwaway namespace on the homelab cluster{{ if ne .profile "personal" }} (ledger grant 21){{ end }}. Read-only commands (`docker ps`, `images`,
               `inspect`, `manifest inspect`, `compose ps`) pass, and so does anything after `kgate`. Other personal hosts (the Mac, which
               has Docker Desktop for agents) are untouched, since Docker is provisioned there on purpose.
   stash       (both profiles)  `git stash` that writes the stash list, in any directory (`git -C <dir>` too): push, save, pop, apply, drop, clear,
@@ -311,7 +311,7 @@ COST_COMMANDS = {"session-cost", "session_cost.py"}
 
 DOCKER = (
     "`%s` is refused in agent sessions: this workstation runs no local Docker. "
-    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "
+    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster{{ if ne .profile "personal" }} under ledger grant 21{{ end }} "
     "(create the namespace, run the job there, delete the namespace)."
 )
 
