@@ -1,5 +1,5 @@
 // Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from seats/models.json in F1.2, locks added in Phase 3 slice 1a).
-// Order: Coordinator thread -> seat models -> the repo's bar -> vouch lock -> comment-sync -> Plane start (guard and claim) -> explore -> intent gate (agent-check, every configured reviewer, a repair loop the churn judge governs, then the owner) -> readable intent artifact -> approval (shared) -> isolated worktree -> implement
+// Order: Coordinator thread -> seat models -> the repo's bar -> vouch lock -> comment-sync -> Plane start (guard and claim) -> explore -> intent gate (agent-check, every configured reviewer, a repair loop the churn judge governs, then the owner) -> readable intent artifact -> approval (shared; revise sends the owner's reason back to the planner for another round) -> isolated worktree -> implement
 //        -> loop { commit -> proof -> dropped-asks check-in by fresh readers -> verify -> dual diff review -> repair loop the churn judge governs } -> change record.
 // Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // The bar comes from ~/.local/share/agent-harness/seats/bars.json by the repo's `origin` remote, never from the caller (a `bar` in the payload is ignored); an unknown repo ends the run `bar-unknown` before any agent starts.
@@ -985,8 +985,8 @@ workflow(
     // A refusal (`blocked`, or a repeat refusal `let-through`) is a plan blocker, as is a reviewer that does not say PASS or `agent-check` in `count` mode flagging a drop. Blockers get auto-revise rounds by the planner
     // (each with a second look) while the churn judge sees progress; blockers that remain are put to the owner (override with a written reason, or stop). Nothing ends the run before the reviewers have looked.
     // The one fail-open left is `agent-check` itself erroring (a timeout, no binary): it is logged and noted, because it times out often.
-    // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the `plan-gate` rows of `change` in workflows.jsonl with `refusedEarlier: true`
-    // (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
+    // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the LAST `plan-gate` row of each run (the highest `owner_round`; a run the owner sent back to the planner has several)
+    // of `change` in workflows.jsonl with `refusedEarlier: true` (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
     // `refused: false` with `refusedEarlier: true` is a refusal a revise round cleared; it counts in the 10, not as overridden.
     let planText = exploreReply.text;
     const intentNotes: string[] = [];
@@ -1139,249 +1139,292 @@ workflow(
     let blockers = blockersOf(agentCheckOutcome, agentCheckRefused, firstReplies);
     let lastReplies = firstReplies;
     let planStop = "";
+    // The owner loop: `revise` at the approval sends the owner's reason to the planner and the plan goes through the same gate again. Round 0 keeps every step and ask name it always had; round k adds `-o<k>`.
+    // `forceRound` makes the next plan round the owner's, and `churnBase` is where the churn judge starts counting, so an owner round is not judged against the plan before it.
+    let forceRound = false;
+    let churnBase = 0;
+    let ownerAsk = "";
+    let artifact: { path: string; url: string; id: string };
     const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies), diff: "", diffStat: "" }];
-    if (blockers.length > 0) yield* startRepairClock("plan", "");
-    while (blockers.length > 0) {
-      const n = planRounds.length;
-      if (n >= 2) {
-        const verdict = yield* judgeRepair("plan", `r${n}`, planRounds);
-        if (verdict.verdict !== "progress") {
-          planStop = `${verdict.verdict}: ${verdict.summary}`;
-          yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
-          break;
+    for (let k = 0; ; k++) {
+      const sfx = k === 0 ? "" : `-o${k}`;
+      if (blockers.length > 0) yield* startRepairClock("plan", sfx);
+      while (blockers.length > 0) {
+        const n = planRounds.length;
+        if (!forceRound && planRounds.length - churnBase >= 2) {
+          const verdict = yield* judgeRepair("plan", `r${n}`, planRounds.slice(churnBase));
+          if (verdict.verdict !== "progress") {
+            planStop = `${verdict.verdict}: ${verdict.summary}`;
+            yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
+            break;
+          }
+          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1))) {
+            planStop = "budget: the repair loop ran past its time budget";
+            break;
+          }
         }
-        if (!(yield* mayRepairMore("plan", `r${n}`, n - 1))) {
-          planStop = "budget: the repair loop ran past its time budget";
-          break;
+        // The planner gets the findings; the same checks run again on the revised plan (new turn key, new agent names).
+        const findings = lastReplies.map((r) => `### ${r.name} (${r.verdict})\n${r.text}`).join("\n\n");
+        const revised = yield* agent(`revise-plan-r${n}`, {
+          project: payload.project,
+          model: modelOf(seats.planner),
+          title: `Revise plan: ${payload.name}`,
+          brief:
+            `Seat: Planner — ${seats.planner.label}\n${barLine}\nLocal repo path: ${repoPath}\n\n` +
+            (forceRound
+              ? `The owner read your plan and asked for changes. Make them and reply with the full revised plan only.\n${PLAN_REPLY_RULE}\n\nGoal:\n${payload.goal}`
+              : `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n${PLAN_REPLY_RULE}\n\nGoal:\n${payload.goal}`) +
+            ownerIntentBlock +
+            (forceRound ? `\n## Owner asked for changes\n${ownerAsk}\n` : "") +
+            `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings${forceRound ? " (from the last review round, for context)" : ""}\n${findings}`,
+          interactionMode: "plan",
+          timeout: "15 minutes",
+        });
+        const revisedReply = yield* planReplyStep(`read-plan-file-r${n}`, `revise-r${n}`, String(revised?.value ?? ""));
+        if (revisedReply.outcome.startsWith("failed:")) return yield* planFileFailed(revisedReply);
+        const revisedText = revisedReply.text;
+        const planBefore = planText;
+        if (revisedText) planText = revisedText;
+        gateHistory.push(`Revise round ${n} ran because: ${blockers.join("; ")}`);
+        let check = "not-run";
+        let checkRefused = false;
+        setRefusalNamed(null);
+        if (ownerIntentText) {
+          const again = yield* step(
+            `check-plan-r${n}`,
+            { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
+            Effect.gen(function* () {
+              const t0 = Date.now();
+              const res = yield* Effect.promise(() =>
+                runAgentCheckIntent({
+                  bin: agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN),
+                  ownerIntent: ownerIntentText,
+                  asks: payload.goal,
+                  delivered: planText,
+                  turnKey: `change:${payload.name}:r${n}:${Date.now()}`,
+                  kind: "plan",
+                }),
+              );
+              appendStageLog(payload.name, `check-plan-r${n}`, res.outcome, Date.now() - t0);
+              return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
+            }),
+          );
+          check = again.outcome;
+          if (isIntentRefusal(again)) {
+            checkRefused = true;
+            refusedEarlier = true;
+            refusalDetail = `${again.outcome}: ${again.detail}`;
+          }
+          setRefusalNamed(checkRefused ? again : null);
+          if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
         }
-      }
-      // The planner gets the findings; the same checks run again on the revised plan (new turn key, new agent names).
-      const findings = lastReplies.map((r) => `### ${r.name} (${r.verdict})\n${r.text}`).join("\n\n");
-      const revised = yield* agent(`revise-plan-r${n}`, {
-        project: payload.project,
-        model: modelOf(seats.planner),
-        title: `Revise plan: ${payload.name}`,
-        brief:
-          `Seat: Planner — ${seats.planner.label}\n${barLine}\nLocal repo path: ${repoPath}\n\n` +
-          `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n${PLAN_REPLY_RULE}\n\nGoal:\n${payload.goal}` +
-          ownerIntentBlock +
-          `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings\n${findings}`,
-        interactionMode: "plan",
-        timeout: "15 minutes",
-      });
-      const revisedReply = yield* planReplyStep(`read-plan-file-r${n}`, `revise-r${n}`, String(revised?.value ?? ""));
-      if (revisedReply.outcome.startsWith("failed:")) return yield* planFileFailed(revisedReply);
-      const revisedText = revisedReply.text;
-      const planBefore = planText;
-      if (revisedText) planText = revisedText;
-      gateHistory.push(`Revise round ${n} ran because: ${blockers.join("; ")}`);
-      let check = "not-run";
-      let checkRefused = false;
-      setRefusalNamed(null);
-      if (ownerIntentText) {
-        const again = yield* step(
-          `check-plan-r${n}`,
-          { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
+        const replies = yield* intentReviewers(`-r${n}`, planText);
+        intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
+        agentCheckOutcome = check;
+        agentCheckRefused = checkRefused;
+        lastReplies = replies;
+        blockers = blockersOf(check, checkRefused, replies);
+        const delta = yield* step(
+          `plan-diff-r${n}`,
+          { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
           Effect.gen(function* () {
-            const t0 = Date.now();
-            const res = yield* Effect.promise(() =>
-              runAgentCheckIntent({
-                bin: agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN),
-                ownerIntent: ownerIntentText,
-                asks: payload.goal,
-                delivered: planText,
-                turnKey: `change:${payload.name}:r${n}:${Date.now()}`,
-                kind: "plan",
-              }),
-            );
-            appendStageLog(payload.name, `check-plan-r${n}`, res.outcome, Date.now() - t0);
-            return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
+            const d = yield* Effect.promise(() => textDiff(planBefore, planText));
+            return { diff: d.diff.slice(0, 40_000), diffStat: d.diffStat.slice(0, 2_000) };
           }),
         );
-        check = again.outcome;
-        if (isIntentRefusal(again)) {
-          checkRefused = true;
-          refusedEarlier = true;
-          refusalDetail = `${again.outcome}: ${again.detail}`;
+        planRounds.push({ round: n, findings: planFindings(check, checkRefused, replies), diff: delta.diff, diffStat: delta.diffStat });
+        if (forceRound) {
+          // the churn judge compares only the rounds since the owner's revise, so a reviewer finding on the first revised plan still gets one auto-revise before it
+          churnBase = planRounds.length - 1;
+          forceRound = false;
         }
-        setRefusalNamed(checkRefused ? again : null);
-        if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
       }
-      const replies = yield* intentReviewers(`-r${n}`, planText);
-      intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
-      agentCheckOutcome = check;
-      agentCheckRefused = checkRefused;
-      lastReplies = replies;
-      blockers = blockersOf(check, checkRefused, replies);
-      const delta = yield* step(
-        `plan-diff-r${n}`,
-        { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
-        Effect.gen(function* () {
-          const d = yield* Effect.promise(() => textDiff(planBefore, planText));
-          return { diff: d.diff.slice(0, 40_000), diffStat: d.diffStat.slice(0, 2_000) };
-        }),
-      );
-      planRounds.push({ round: n, findings: planFindings(check, checkRefused, replies), diff: delta.diff, diffStat: delta.diffStat });
-    }
-    if (planStop) gateHistory.push(`The repair loop stopped (${planStop}) with ${blockers.length} blocker(s) left`);
-    const lastRound = intentRounds[intentRounds.length - 1];
-    // One refusal note, written once the loop is over so it is never stale: it says the plan was refused only when the last check still refused it.
-    if (agentCheckRefused) intentNotes.push(`agent-check intent: refused (${refusalDetail}): the plan may have dropped part of the Owner Intent`);
-    else if (refusedEarlier) {
-      intentNotes.push(
-        agentCheckOutcome === "passed"
-          ? `agent-check intent: refused an earlier plan (${refusalDetail}); a revised plan then passed the check`
-          : `agent-check intent: refused an earlier plan (${refusalDetail}); the revised plan's check then ended as ${agentCheckOutcome}, not passed`,
-      );
-    }
-    intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${r.text.slice(0, 1500)}`));
+      if (planStop) gateHistory.push(`The repair loop stopped (${planStop}) with ${blockers.length} blocker(s) left`);
+      const lastRound = intentRounds[intentRounds.length - 1];
+      // Where this round's own notes start: an owner revise drops the notes written after the loop (refusal, reviewer replies, artifact, override) and keeps the ones the loop wrote.
+      const notesBase = intentNotes.length;
+      // One refusal note, written once the loop is over so it is never stale: it says the plan was refused only when the last check still refused it.
+      if (agentCheckRefused) intentNotes.push(`agent-check intent: refused (${refusalDetail}): the plan may have dropped part of the Owner Intent`);
+      else if (refusedEarlier) {
+        intentNotes.push(
+          agentCheckOutcome === "passed"
+            ? `agent-check intent: refused an earlier plan (${refusalDetail}); a revised plan then passed the check`
+            : `agent-check intent: refused an earlier plan (${refusalDetail}); the revised plan's check then ended as ${agentCheckOutcome}, not passed`,
+        );
+      }
+      intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${r.text.slice(0, 1500)}`));
 
-    // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
-    const artifact = yield* step(
-      "write-plan-artifact",
-      { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
-      Effect.gen(function* () {
-        const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent.md`);
-        const lines = [
-          `# Intent review: ${payload.name}`,
-          "",
-          `Goal: ${payload.goal}`,
-          `${barLine}`,
-          `Owner intent sha256: ${intentSha || (ownerIntentText ? sha256Text(ownerIntentText) : "(none)")}${vouchFile ? ` (file ${vouchFile}, vouched at sign-off)` : ""}`,
-          `Blockers left: ${blockers.length === 0 ? "none" : blockers.join("; ")}`,
-          ...gateHistory.map((h) => `History: ${h}`),
-          "",
-          `## Owner Intent (${intentLabel || "none given"})`,
-          "",
-          ownerIntentText || "(no Owner Intent given)",
-          "",
-          "## Plan" + (intentRounds.length > 1 ? " (revised)" : ""),
-          "",
-          planText,
-          "",
-          ...intentRounds.flatMap((rd) => [
-            `## Reviews: ${rd.label} (agent-check intent: ${rd.agentCheck})`,
+      // The readable artifact: the plan and every finding, in full, at an absolute path the owner can open. The approval and the blocker question both name it.
+      artifact = yield* step(
+        `write-plan-artifact${sfx}`,
+        { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
+        Effect.gen(function* () {
+          const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-intent${sfx}.md`);
+          const lines = [
+            `# Intent review: ${payload.name}`,
             "",
-            ...rd.replies.flatMap((r) => [`### ${r.name}: ${r.verdict.toUpperCase()}`, "", r.text, ""]),
-          ]),
-        ];
-        fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
-        const t0 = Date.now();
-        // Machine-written for each run and never vouched, so it is a draft: the publisher adds `[DRAFT]` to the title and checks nothing. A failure keeps the local file.
-        const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name}`, "--draft", file]));
-        const watch = page.id ? yield* Effect.promise(() => watchShartifact(page.id, repoPath)) : "";
-        appendStageLog(payload.name, "plan-artifact", "written", Date.now() - t0, {
-          path: file,
-          publish: page.status === "published" ? "published" : `failed:${page.status}`,
-          ...(watch ? { watch } : {}),
-          ...(page.id ? { shartifact: page.id } : {}),
-          ...(page.url ? { url: page.url } : {}),
-        });
-        return { path: file, url: page.url, id: page.id };
-      }),
-    );
-    addShartifactId(artifact.id);
-    yield* planeProgress("plan-artifact", "intent review published", artifact.url ? [{ label: "Intent review", url: artifact.url }] : []);
-    intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (on shartifacts, commentable inline: ${artifact.url})` : ""}`);
-    const reviewLinks = artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {};
-    const reviewWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
-    const verdictLine = lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ");
-
-    if (blockers.length > 0) {
-      const blockOpt = yield* askOwner(
-        "plan-blockers",
-        {
-          title:
-            `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after ${planRounds.length - 1} revise round(s)${planStop ? ` (the repair loop stopped: ${planStop})` : ""}: ${blockers.join("; ")}. ` +
-            // The latest check's own words, in this ask only: which requirement it refused and the first 120 characters of it. Nothing else (blockers, notes, logs, briefs) carries the quote.
-            (agentCheckRefused && refusalNamed ? `agent-check named ${refusalNamed}${refusalQuote ? `: "${refusalQuote}"` : ""}. ` : "") +
-            `Read ${reviewWhere} before you decide.`,
-          ...reviewLinks,
-          choices: [
-            { value: "override", description: `Go on anyway; your reason is recorded in the log and the change record (findings: ${artifact.path})`, requireReason: true },
-            { value: "stop", description: "Stop the run" },
-          ],
-        },
-        owner,
+            `Goal: ${payload.goal}`,
+            `${barLine}`,
+            `Owner intent sha256: ${intentSha || (ownerIntentText ? sha256Text(ownerIntentText) : "(none)")}${vouchFile ? ` (file ${vouchFile}, vouched at sign-off)` : ""}`,
+            `Blockers left: ${blockers.length === 0 ? "none" : blockers.join("; ")}`,
+            ...gateHistory.map((h) => `History: ${h}`),
+            "",
+            `## Owner Intent (${intentLabel || "none given"})`,
+            "",
+            ownerIntentText || "(no Owner Intent given)",
+            "",
+            "## Plan" + (intentRounds.length > 1 ? " (revised)" : ""),
+            "",
+            planText,
+            "",
+            ...intentRounds.flatMap((rd) => [
+              `## Reviews: ${rd.label} (agent-check intent: ${rd.agentCheck})`,
+              "",
+              ...rd.replies.flatMap((r) => [`### ${r.name}: ${r.verdict.toUpperCase()}`, "", r.text, ""]),
+            ]),
+          ];
+          fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
+          const t0 = Date.now();
+          // Machine-written for each run and never vouched, so it is a draft: the publisher adds `[DRAFT]` to the title and checks nothing. A failure keeps the local file.
+          const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name}${k ? ` (owner round ${k})` : ""}`, "--draft", file]));
+          const watch = page.id ? yield* Effect.promise(() => watchShartifact(page.id, repoPath)) : "";
+          appendStageLog(payload.name, "plan-artifact", "written", Date.now() - t0, {
+            path: file,
+            ...(k ? { owner_round: k } : {}),
+            publish: page.status === "published" ? "published" : `failed:${page.status}`,
+            ...(watch ? { watch } : {}),
+            ...(page.id ? { shartifact: page.id } : {}),
+            ...(page.url ? { url: page.url } : {}),
+          });
+          return { path: file, url: page.url, id: page.id };
+        }),
       );
-      const blockChoice = Option.isSome(blockOpt) ? blockOpt.value.choice : "timeout";
-      const blockReason = Option.isSome(blockOpt) ? String(blockOpt.value.reason ?? blockOpt.value.note ?? "").trim() : "";
-      if (blockChoice !== "override" || !blockReason) {
+      addShartifactId(artifact.id);
+      yield* planeProgress(`plan-artifact${sfx}`, "intent review published", artifact.url ? [{ label: "Intent review", url: artifact.url }] : []);
+      intentNotes.push(`Full plan and review findings: ${artifact.path}${artifact.url ? ` (on shartifacts, commentable inline: ${artifact.url})` : ""}`);
+      const reviewLinks = artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {};
+      const reviewWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
+      const verdictLine = lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ");
+
+      if (blockers.length > 0) {
+        const blockOpt = yield* askOwner(
+          `plan-blockers${sfx}`,
+          {
+            title:
+              `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after ${planRounds.length - 1} revise round(s)${planStop ? ` (the repair loop stopped: ${planStop})` : ""}: ${blockers.join("; ")}. ` +
+              // The latest check's own words, in this ask only: which requirement it refused and the first 120 characters of it. Nothing else (blockers, notes, logs, briefs) carries the quote.
+              (agentCheckRefused && refusalNamed ? `agent-check named ${refusalNamed}${refusalQuote ? `: "${refusalQuote}"` : ""}. ` : "") +
+              `Read ${reviewWhere} before you decide.`,
+            ...reviewLinks,
+            choices: [
+              { value: "override", description: `Go on anyway; your reason is recorded in the log and the change record (findings: ${artifact.path})`, requireReason: true },
+              { value: "stop", description: "Stop the run" },
+            ],
+          },
+          owner,
+        );
+        const blockChoice = Option.isSome(blockOpt) ? blockOpt.value.choice : "timeout";
+        const blockReason = Option.isSome(blockOpt) ? String(blockOpt.value.reason ?? blockOpt.value.note ?? "").trim() : "";
+        if (blockChoice !== "override" || !blockReason) {
+          yield* step(
+            `log-plan-gate-failed${sfx}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, owner_round: k });
+              return { ok: true };
+            }),
+          );
+          return yield* endWith("plan-failed", `The intent gate did not pass (${blockers.join("; ")}) and the owner did not override. Findings: ${artifact.path}`);
+        }
+        intentOverride = { reason: blockReason };
         yield* step(
-          "log-plan-gate-failed",
+          `log-plan-override${sfx}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier });
+            fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
+            appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200), owner_round: k });
             return { ok: true };
           }),
         );
-        return yield* endWith("plan-failed", `The intent gate did not pass (${blockers.join("; ")}) and the owner did not override. Findings: ${artifact.path}`);
-      }
-      intentOverride = { reason: blockReason };
-      yield* step(
-        "log-plan-override",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
-          appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200) });
-          return { ok: true };
-        }),
-      );
-      intentNotes.push(`The owner overrode the intent gate (${blockers.join("; ")}): ${blockReason}`);
-    } else {
-      yield* step(
-        "log-plan-gate",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed", undefined, { refused: agentCheckRefused, refusedEarlier });
-          return { ok: true };
-        }),
-      );
-    }
-
-    if (bar === "shared") {
-      const approvalMark = yield* markStageStart("mark-approval-start");
-      const approvalOpt = yield* askOwner(
-        "approve-plan",
-        {
-          title:
-            `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${reviewWhere} — ` +
-            `reviewers: ${verdictLine}; agent-check intent: ${agentCheckOutcome}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
-          ...reviewLinks,
-          choices: [
-            { value: "approve", description: `Intent looks good — proceed to implementation (full text: ${artifact.path})` },
-            { value: "revise", description: "Needs changes", requireReason: true },
-          ],
-        },
-        owner,
-      );
-      const choice = Option.isSome(approvalOpt) ? approvalOpt.value.choice : "timeout";
-      if (choice !== "approve") {
+        intentNotes.push(`The owner overrode the intent gate (${blockers.join("; ")}): ${blockReason}`);
+      } else {
         yield* step(
-          "log-rejected",
+          `log-plan-gate${sfx}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "plan-approval", `rejected:${choice}`, Date.now() - approvalMark.startedAtMs);
-            appendStageLog(payload.name, "end", `rejected:${choice}`);
+            appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed", undefined, { refused: agentCheckRefused, refusedEarlier, owner_round: k });
             return { ok: true };
           }),
         );
-        return yield* finish({
-          name: payload.name,
-          outcome: `rejected:${choice}`,
-          worktreePath: "",
-          branch: "",
-          summary: "Intent not approved by owner.",
-        });
       }
-      yield* step(
-        "log-approved",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendStageLog(payload.name, "plan-approval", "approved", Date.now() - approvalMark.startedAtMs);
-          return { ok: true };
-        }),
-      );
+
+      if (bar === "shared") {
+        const approvalMark = yield* markStageStart(`mark-approval-start${sfx}`);
+        const approvalOpt = yield* askOwner(
+          `approve-plan${sfx}`,
+          {
+            title:
+              `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${reviewWhere} — ` +
+              `reviewers: ${verdictLine}; agent-check intent: ${agentCheckOutcome}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
+            ...reviewLinks,
+            choices: [
+              { value: "approve", description: `Intent looks good — proceed to implementation (full text: ${artifact.path})` },
+              { value: "revise", description: "Needs changes: your reason goes to the planner for another round (comments on the page are not sent to it)", requireReason: true },
+              { value: "stop", description: "Stop the run" },
+            ],
+          },
+          owner,
+        );
+        const choice = Option.isSome(approvalOpt) ? String(approvalOpt.value.choice ?? "") : "timeout";
+        const reviseReason = Option.isSome(approvalOpt) ? String(approvalOpt.value.reason ?? approvalOpt.value.note ?? "").trim() : "";
+        if (choice === "revise" && reviseReason) {
+          // The owner's reason goes to the planner for another round, reviewed by the same gate; the Owner Intent itself is never changed.
+          yield* step(
+            `log-revise${sfx}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "plan-approval", "revise", Date.now() - approvalMark.startedAtMs, { round: k, reason: reviseReason.slice(0, 200) });
+              return { ok: true };
+            }),
+          );
+          gateHistory.push(`Owner round ${k} asked: ${reviseReason}`);
+          ownerAsk = reviseReason;
+          blockers = [`Owner asked for changes: ${reviseReason}`];
+          forceRound = true;
+          planStop = "";
+          intentOverride = null;
+          intentNotes.length = notesBase;
+          continue;
+        }
+        if (choice !== "approve") {
+          const ended = choice === "revise" ? "revise-no-reason" : choice;
+          yield* step(
+            `log-rejected${sfx}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "plan-approval", `rejected:${ended}`, Date.now() - approvalMark.startedAtMs);
+              appendStageLog(payload.name, "end", `rejected:${ended}`);
+              return { ok: true };
+            }),
+          );
+          return yield* finish({
+            name: payload.name,
+            outcome: `rejected:${ended}`,
+            worktreePath: "",
+            branch: "",
+            summary: "Intent not approved by owner.",
+          });
+        }
+        yield* step(
+          `log-approved${sfx}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "plan-approval", "approved", Date.now() - approvalMark.startedAtMs, { owner_rounds: k });
+            return { ok: true };
+          }),
+        );
+      }
+      break;
     }
 
     // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
