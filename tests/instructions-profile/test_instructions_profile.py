@@ -115,7 +115,7 @@ MAIN_INBOX_TOKENS = (
     "timeout 300 t3 thread send --wait --json", "cat ~/.local/state/agent-ops/coordinator-thread-id",
     "t3 workflow store set decision-inbox",
     # P-29: "What's moving?" is one no-model command whose output Main posts as printed
-    "id=P-29", "`fleet-view --door main`", "exactly as printed", "do not summarise it",
+    '**"What\'s moving?"**', "`fleet-view --door main`", "exactly as printed", "do not summarise it",
 )
 BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
