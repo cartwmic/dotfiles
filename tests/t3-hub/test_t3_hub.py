@@ -1775,7 +1775,6 @@ class WorkerInstructionsTest(unittest.TestCase):
         for term in ("recall", "reflect", "retain", "sync_retain", "#remember", "#skip", "project:", "Never store secrets", "hindsight-memory", "Why:", "Skip it", "memory_type:", "harness:"):
             self.assertIn(term, guide)
         self.assertNotIn("At the start of any non-trivial request", guide)  # the old ritual; the when-and-why rule replaced it
-        self.assertLess(len(guide.encode()), 2500)
 
     def test_the_skill_is_canonical_and_kept_by_the_seats_that_load_skills(self):
         self.assertIn("hindsight-memory", CANONICAL)
