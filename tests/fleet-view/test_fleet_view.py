@@ -1,0 +1,387 @@
+"""fleet-view (dot_local/bin/executable_fleet-view): one short list of what is moving in T3 Code, read from T3 when asked.
+
+Every test starts the real script as a child process with a stand-in `t3` command (FLEET_VIEW_T3) that answers from a JSON file of recorded-shape
+replies and writes down every call it gets. No T3 server, no network. The clock is FLEET_VIEW_NOW.
+
+Run directly: python3 tests/fleet-view/test_fleet_view.py
+"""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "dot_local/bin/executable_fleet-view"
+NOW = "2026-12-08T20:00:00Z"
+COORDINATOR = "mcp:coordinator"
+
+FAKE_T3 = """#!/usr/bin/env python3
+import json, os, sys
+args = [a for a in sys.argv[1:] if a != "--json"]
+with open(os.environ["FAKE_T3_CALLS"], "a") as calls:
+    calls.write(json.dumps(sys.argv[1:]) + "\\n")
+replies = json.load(open(os.environ["FAKE_T3_REPLIES"]))
+key = " ".join(a for a in args if a not in ("--project", "--messages", "1"))
+if "--json" not in sys.argv or key not in replies:
+    sys.stderr.write("fake t3: no reply for " + key + "\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps(replies[key]))
+"""
+
+
+def thread(tid, title, project="hq", **over):
+    row = {
+        "threadId": tid, "projectId": "id-" + project, "title": title, "link": "https://t3.example/" + tid, "status": "completed",
+        "providerInstanceId": "seat-lead", "parentThreadId": None, "createdBy": "agent", "settled": False, "settledAt": None,
+        "openPullRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": False,
+        "createdAt": "2026-12-07T20:00:00Z", "updatedAt": "2026-12-08T19:55:00Z",
+    }
+    row.update(over)
+    return row
+
+
+def run(rid, workflow, name, status="waiting", **over):
+    row = {"runId": rid, "workflow": workflow, "title": "%s %s" % (workflow, name), "status": status, "detail": None, "result": None,
+           "startedAt": "2026-12-08T18:00:00Z", "endedAt": None}
+    row.update(over)
+    return row
+
+
+def shown(row, text=None):
+    return {"thread": row, "messages": [] if text is None else [{"role": "assistant", "runId": "r", "text": text}], "error": None}
+
+
+def steps(thread_id):
+    return {"run": {}, "steps": [{"name": "resolve-thread", "status": "completed", "result": {"ok": True, "threadId": thread_id, "source": "payload"}}]}
+
+
+class FleetView(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.t3 = self.dir / "t3"
+        self.t3.write_text(FAKE_T3, encoding="utf-8")
+        self.t3.chmod(self.t3.stat().st_mode | stat.S_IXUSR)
+        self.state = self.dir / "agent-ops"
+        (self.state / "change-runs").mkdir(parents=True)
+        (self.state / "coordinator-thread-id").write_text(COORDINATOR + "\n", encoding="utf-8")
+        self.log = self.dir / "fleet.jsonl"
+        self.calls = self.dir / "calls.jsonl"
+        self.replies = {"thread list hq": [], "thread list scratch": [], "workflow list": [], "workflow questions": []}
+
+    def view(self, *args, projects="hq:scratch"):
+        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS=projects, FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
+                   FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC")
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False)
+
+    def rows(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def section(self, out, heading):
+        """The lines under one bold heading, up to the next blank line."""
+        lines = out.splitlines()
+        at = next(n for n, line in enumerate(lines) if line.startswith("**" + heading))
+        end = next((n for n in range(at, len(lines)) if not lines[n]), len(lines))
+        return lines[at:end]
+
+    def add_thread(self, row, text=None, project="hq"):
+        self.replies["thread list " + project].append(row)
+        self.replies["thread show " + row["threadId"]] = shown(row, text)
+
+    def add_run(self, row, reports_to=None, plane=None):
+        self.replies["workflow list"].append(row)
+        self.replies["workflow show " + row["runId"]] = steps(reports_to) if reports_to else {"run": {}, "steps": []}
+        if plane:
+            (self.state / "change-runs" / (row["runId"] + ".json")).write_text(json.dumps({"claim": {"key": plane, "runId": "x", "owns": True}}), encoding="utf-8")
+
+    def full_picture(self):
+        prs = [{"number": 1600, "url": "https://github.com/o/r/pull/1600", "state": "open"}, {"number": 1590, "url": "https://github.com/o/r/pull/1590", "state": "merged"},
+               {"number": 1601, "url": "https://github.com/o/r/pull/1601", "state": "open"}]
+        self.add_thread(thread("mcp:lead-a", "Garden dotfiles", openPullRequestCount=2, pullRequests=prs), "Planning the next slice. " + "x" * 300)
+        self.add_thread(thread("mcp:lead-b", "Readarr [leftovers]", status="waiting", updatedAt="2026-12-08T19:00:00Z"), "Waiting on the import.")
+        self.add_thread(thread("mcp:lead-old", "Old upgrade", updatedAt="2026-12-05T20:00:00Z"), "never quoted")
+        self.add_thread(thread("mcp:lead-old-busy", "Old but building", updatedAt="2026-12-06T19:00:00Z"), "Run is going.")
+        self.add_thread(thread("mcp:lead-s", "Scratch lead", project="scratch", status="running"), "Working.", project="scratch")
+        self.add_thread(thread("mcp:lead-done", "Decision inbox", settled=True, settledAt="2026-12-08T10:00:00Z"), "Merged and proven live.")
+        self.add_thread(thread("mcp:lead-long-done", "Closed last week", settled=True, settledAt="2026-12-01T10:00:00Z"), "old close")
+        self.add_thread(thread("mcp:child", "A helper", parentThreadId="mcp:lead-a"), "helper words")
+        self.add_thread(thread("workflow:step", "steward-obligations", createdBy="system"), "steward words")
+        self.add_thread(thread("mcp:planner", "A planner", providerInstanceId="seat-planner"), "planner words")
+        self.add_run(run("r-lead", "change", "gard-close-cites", detail="agent implement"), "mcp:lead-a", "AGENT-7")
+        self.add_run(run("r-old", "change", "old-build", detail="agent verify"), "mcp:lead-old-busy")
+        self.add_run(run("r-coord", "change", "qmd-slim", detail="agent diff-review"), COORDINATOR, "AGENT-158")
+        self.add_run(run("r-stuck", "change", "kernel-c", status="paused", detail="revise-plan-r1: the agent's turn was stopped"), COORDINATOR)
+        self.add_run(run("r-else", "vouch", "bench", status="running", detail="reader facts"), "mcp:planner")
+        self.add_run(run("r-gate", "change", "ci-under-120", detail="repair-stop-gaps-r5"), COORDINATOR)
+        self.add_run(run("r-dec", "decision", "proof-b"))
+        for n in range(7):
+            self.replies["workflow list"].append(run("m%d" % n, "merge-gate", "mg-%d" % n, status="completed", endedAt="2026-12-08T1%d:00:00Z" % n,
+                                                     result={"merged": True, "outcome": "merged", "prUrl": "https://github.com/o/r/pull/16%d" % n}))
+        self.replies["workflow list"] += [
+            run("m-old", "merge-gate", "mg-old", status="completed", endedAt="2026-12-06T10:00:00Z", result={"merged": True, "prUrl": "https://github.com/o/r/pull/1"}),
+            run("m-blocked", "merge-gate", "mg-blocked", status="completed", endedAt="2026-12-08T12:00:00Z", result={"merged": False, "outcome": "blocked: no-checks"}),
+            run("c-built", "change", "built", status="completed", endedAt="2026-12-08T12:00:00Z", result={"outcome": "completed"}),
+            run("c-failed", "change", "failed", status="completed", endedAt="2026-12-08T12:00:00Z", result={"outcome": "verify-failed"}),
+            run("c-cancelled", "change", "cancelled", status="cancelled", endedAt="2026-12-08T12:00:00Z"),
+        ]
+        self.replies["workflow questions"] = [
+            {"runId": "r-gate", "name": "repair-stop-gaps-r5", "askedAt": "2026-12-08T17:00:00Z",
+             "request": {"title": "The check-in still finds gaps after 4 fix rounds.", "links": [{"label": "Intent review", "url": "https://art.example/v/1"}]}},
+            {"runId": "r-dec", "name": "decision", "askedAt": "2026-12-08T19:00:00Z",
+             "request": {"title": "t", "kind": "decision", "data": {"decision": "Ship proof B?"}, "links": [{"label": "Pull [Request]", "url": "https://github.com/o/r/pull/9"}, {"label": "no url"}]}},
+        ]
+
+    def test_the_five_parts_come_in_order_and_each_shows_what_t3_holds(self):
+        self.full_picture()
+        done = self.view("--door", "main")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        out = done.stdout
+        heads = [line for line in out.splitlines() if line.startswith("**")]
+        self.assertEqual([h.split("**")[1].split(" (")[0].rstrip(",") for h in heads],
+                         ["What's moving", "Waiting on an answer", "Stuck", "Open", "Reporting to the Coordinator", "Reporting to another thread", "Closed, last 24 h"])
+        self.assertTrue(heads[0].endswith("Tue 8 Dec, 20:00"), heads[0])
+
+        self.assertEqual(self.section(out, "Waiting on an answer"), [
+            "**Waiting on an answer (2)**",
+            "1. For you: proof-b: Ship proof B? · [Pull (Request)](https://github.com/o/r/pull/9)",
+            "2. Run gate: ci-under-120 (waiting 3h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)",
+        ])
+        self.assertEqual(self.section(out, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+
+        opened = self.section(out, "Open")
+        self.assertEqual(opened[0], "**Open (5 leads, 4 active in the last day)**")
+        # newest activity first; a lead and its link, its state, age and each open pull request as a link; the run that reports to it with its Plane key; its last words cut at 160 characters
+        self.assertEqual(opened[1], "- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago, "
+                                    "open PRs [#1600](https://github.com/o/r/pull/1600), [#1601](https://github.com/o/r/pull/1601)")
+        self.assertEqual(opened[2], "  ↳ gard-close-cites ([AGENT-7](https://plane.internal.cartwmic.com/personal/browse/AGENT-7/)): agent implement")
+        self.assertTrue(opened[3].startswith("  “Planning the next slice. xxx") and opened[3].endswith("…”"), opened[3])
+        self.assertEqual(len(opened[3]), len("  “”") + 160)
+        self.assertIn("- [Scratch lead](https://t3.example/mcp:lead-s) — working, started 1d ago", opened)
+        # a title's square brackets cannot break the link
+        self.assertIn("- [Readarr (leftovers)](https://t3.example/mcp:lead-b) — waiting, started 1d ago", opened)
+        # a lead idle for over a day keeps its full entry while a run reports to it, and is one line when nothing does
+        self.assertIn("  ↳ old-build: agent verify", opened)
+        self.assertIn("  “Run is going.”", opened)
+        self.assertEqual(opened[-1], "- [Old upgrade](https://t3.example/mcp:lead-old) — idle 3d")
+        self.assertNotIn("never quoted", out)
+        # not workstreams: a helper thread, a workflow step's own thread, another seat's thread, a settled lead
+        for absent in ("A helper", "steward-obligations", "- [A planner]", "- [Decision inbox] —"):
+            self.assertNotIn(absent, "\n".join(opened))
+
+        self.assertEqual(self.section(out, "Reporting to the Coordinator"), [
+            "**Reporting to the Coordinator (3)**",
+            "- qmd-slim ([AGENT-158](https://plane.internal.cartwmic.com/personal/browse/AGENT-158/)): agent diff-review",
+            "- kernel-c: revise-plan-r1: the agent's turn was stopped",
+            "- ci-under-120: repair-stop-gaps-r5",
+        ])
+        self.assertEqual(self.section(out, "Reporting to another thread"), ["**Reporting to another thread (1)**", "- bench: reader facts → [A planner](https://t3.example/mcp:planner)"])
+        self.assertEqual(self.section(out, "Closed, last 24 h"), [
+            "**Closed, last 24 h**",
+            "1 lead closed · 7 merged · 1 built · 2 ended without finishing",
+            "- [Decision inbox](https://t3.example/mcp:lead-done): “Merged and proven live.”",
+            "- merged mg-6 [#166](https://github.com/o/r/pull/166)",
+            "- merged mg-5 [#165](https://github.com/o/r/pull/165)",
+            "- merged mg-4 [#164](https://github.com/o/r/pull/164)",
+            "- merged mg-3 [#163](https://github.com/o/r/pull/163)",
+            "- merged mg-2 [#162](https://github.com/o/r/pull/162)",
+        ])
+        self.assertNotIn("Closed last week", out)
+
+        (row,) = self.rows()
+        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms")}, {
+            "action": "fleet-view", "door": "main", "outcome": "ok", "waiting": 2, "stuck": 1, "open": 5, "open_idle_48h": 2, "coordinator_runs": 3,
+            "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
+        })
+        self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIsInstance(row["duration_ms"], int)
+        self.assertTrue(row["id"])
+        # the log holds counts, never a title or a lead's words
+        for text in ("Garden", "Planning", "proof-b", "qmd-slim"):
+            self.assertNotIn(text, self.log.read_text(encoding="utf-8"))
+
+    def test_it_only_reads_t3_and_asks_for_no_message_it_does_not_print(self):
+        self.full_picture()
+        self.assertEqual(self.view().returncode, 0)
+        calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({tuple(c[:2]) for c in calls}, {("thread", "list"), ("thread", "show"), ("workflow", "list"), ("workflow", "questions"), ("workflow", "show")})
+        self.assertTrue(all(c[-1] == "--json" for c in calls))
+        read = sorted(c[2] for c in calls if c[:2] == ["thread", "show"])
+        # quoted leads, the lead a run reports to, and the thread no listed project's lead rule covers; never the Coordinator, a folded lead, or a long-closed one
+        self.assertEqual(read, ["mcp:lead-a", "mcp:lead-b", "mcp:lead-done", "mcp:lead-old-busy", "mcp:lead-s", "mcp:planner"])
+        self.assertEqual(sorted(c[2] for c in calls if c[:2] == ["workflow", "show"]), ["r-coord", "r-else", "r-gate", "r-lead", "r-old", "r-stuck"])
+        self.assertEqual(self.rows()[0]["door"], "cli")
+
+    def test_an_empty_t3_prints_nothing_in_every_part(self):
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count("Nothing."), 4)
+        self.assertIn("**Open (0 leads, 0 active in the last day)**", done.stdout)
+        self.assertIn("0 leads closed · 0 merged · 0 built · 0 ended without finishing", done.stdout)
+        self.assertNotIn("Reporting to another thread", done.stdout)
+        self.assertEqual(self.rows()[0]["outcome"], "ok")
+
+    def test_decisions_sent_to_main_while_the_inbox_was_off_get_a_notice_and_no_count(self):
+        # decision.ts with the inbox off: the run sends Main a message and ends at once (`off`, or `off-undelivered` when the send failed); no card, nothing waiting
+        ended = {"status": "completed", "endedAt": "2026-12-08T19:00:00Z"}
+        self.replies["workflow list"] += [
+            run("d1", "decision", "seat-switch", result={"outcome": "off", "key": "seat-switch", "choice": ""}, **ended),
+            run("d2", "decision", "lost", result={"outcome": "off-undelivered", "key": "lost", "choice": ""}, **ended),
+            run("d3", "decision", "lost-too", result={"outcome": "off-undelivered", "key": "lost-too", "choice": ""}, **ended),
+            run("d4", "decision", "answered", result={"outcome": "answered", "key": "answered", "choice": "a"}, **ended),
+            run("d5", "decision", "last-week", status="completed", endedAt="2026-12-01T19:00:00Z", result={"outcome": "off", "key": "last-week", "choice": ""}),
+        ]
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), [
+            "**Waiting on an answer (0)**",
+            "Nothing.",
+            "1 decision went to Main chat in the last 24 h while the inbox was off; check Main for any still open.",
+            "2 decisions could not reach Main in the last 24 h while the inbox was off; check the Coordinator thread.",
+        ])
+        self.assertEqual(self.rows()[0]["waiting"], 0)
+
+    def test_a_waiting_decision_with_no_card_yet_is_still_listed(self):
+        self.add_run(run("r-dec", "decision", "seat-switch"))
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), ["**Waiting on an answer (1)**", "1. For you: seat-switch"])
+        self.assertNotIn("r-dec", self.calls.read_text(encoding="utf-8"))
+
+    def test_a_cut_never_lands_inside_a_link(self):
+        early = "See https://example.org/" + "a" * 200 + " for the rest."
+        self.add_thread(thread("mcp:a", "Link in the middle"), "w " * 70 + "https://example.org/a/long/path/that/crosses/the/cut and more words after it")
+        self.add_thread(thread("mcp:b", "Link first", updatedAt="2026-12-08T19:54:00Z"), "https://example.org/" + "b" * 200 + " then words")
+        self.add_thread(thread("mcp:c", "Link early", updatedAt="2026-12-08T19:53:00Z"), early)
+        self.add_thread(thread("mcp:d", "Link last", updatedAt="2026-12-08T19:52:00Z"), "w " * 70 + "https://example.org/" + "d" * 200)
+        opened = self.section(self.view().stdout, "Open")
+        self.assertEqual(opened[2], "  “" + ("w " * 70).strip() + "…”")
+        self.assertEqual(opened[4], "  “https://example.org/" + "b" * 200 + "…”")
+        self.assertEqual(opened[6], "  “See…”")
+        self.assertEqual(opened[8], "  “" + ("w " * 70).strip() + "…”")
+
+    def test_an_active_run_whose_thread_t3_does_not_give_is_still_shown(self):
+        self.add_run(run("r1", "change", "no-thread", status="running", detail="agent plan"))
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Reporting to another thread"), ["**Reporting to another thread (1)**", "- no-thread: agent plan → (thread unknown)"])
+
+    def test_a_project_that_cannot_be_listed_is_named_and_the_rest_is_printed(self):
+        self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
+        del self.replies["thread list scratch"]
+        # a lead of the unread project that a run names is shown, but nothing can say it is outside the listed projects
+        far = thread("mcp:lead-far", "Lead in the unread project", project="scratch")
+        self.replies["thread show mcp:lead-far"] = shown(far, "Building there.")
+        self.add_run(run("r-far", "change", "far-build", detail="agent implement"), "mcp:lead-far")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago\n", done.stdout)
+        self.assertIn("- [Lead in the unread project](https://t3.example/mcp:lead-far)", done.stdout)
+        self.assertTrue(done.stdout.endswith("\n\n(Project scratch could not be read; its leads are missing from this list.)\n"), done.stdout[-120:])
+        row = self.rows()[0]
+        self.assertEqual((row["outcome"], row["projects_unread"], row["leads_unscanned"], row["leads_outside_hq"], row["open"]), ("partial", 1, None, 1, 2))
+
+    def test_the_leads_home_unread_or_empty_does_not_miscount_leads_outside_it(self):
+        self.add_thread(thread("mcp:lead-s", "Scratch lead", project="scratch"), "Working.", project="scratch")
+        self.assertEqual(self.view().returncode, 0)
+        del self.replies["thread list hq"]
+        self.assertEqual(self.view().returncode, 0)
+        empty, unread = self.rows()
+        # an empty home: the scratch lead is outside it; an unread home: not known
+        self.assertEqual((empty["leads_outside_hq"], empty["outcome"]), (1, "ok"))
+        self.assertEqual((unread["leads_outside_hq"], unread["outcome"], unread["projects_unread"]), (None, "partial", 1))
+
+    def test_with_no_folder_named_the_state_and_the_log_are_under_the_users_state_folder(self):
+        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        for name, env_add, base in (("xdg", {"XDG_STATE_HOME": str(self.dir / "xdg")}, self.dir / "xdg"), ("home", {"HOME": str(self.dir / "home")}, self.dir / "home/.local/state")):
+            with self.subTest(name):
+                (base / "agent-ops").mkdir(parents=True)
+                (base / "agent-ops/coordinator-thread-id").write_text(COORDINATOR + "\n", encoding="utf-8")
+                env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS="hq:scratch", FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"),
+                           FAKE_T3_CALLS=str(self.calls), **env_add)
+                for gone in ("FLEET_VIEW_STATE", "FLEET_VIEW_LOG") + (("XDG_STATE_HOME",) if name == "home" else ()):
+                    env.pop(gone, None)
+                done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                (row,) = [json.loads(line) for line in (base / "agent-ops/fleet.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(row["outcome"], "ok")
+
+    def test_a_lead_a_run_names_outside_the_listed_projects_is_shown_and_counted(self):
+        far = thread("mcp:lead-far", "Lead in another project", project="elsewhere")
+        self.replies["thread show mcp:lead-far"] = shown(far, "Building there.")
+        self.add_run(run("r-far", "change", "far-build", detail="agent implement"), "mcp:lead-far")
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Open"), [
+            "**Open (1 leads, 1 active in the last day)**",
+            "- [Lead in another project](https://t3.example/mcp:lead-far) — idle 5m, started 1d ago",
+            "  ↳ far-build: agent implement",
+            "  “Building there.”",
+        ])
+        self.assertEqual(self.rows()[0]["leads_unscanned"], 1)
+        self.assertEqual(self.section(done.stdout, "Reporting to the Coordinator")[1:], ["Nothing."])
+
+    def test_thread_states_say_what_the_lead_is_waiting_on(self):
+        self.add_thread(thread("mcp:a", "Helper out", pendingBackgroundTasks=[{"taskId": "t", "kind": "agent"}]), "a")
+        self.add_thread(thread("mcp:b", "Command out", pendingBackgroundTasks=[{"taskId": "t", "kind": "command"}], updatedAt="2026-12-08T19:54:00Z"), "b")
+        self.add_thread(thread("mcp:c", "Cut off", status="interrupted", updatedAt="2026-12-08T17:53:00Z", openPullRequestCount=2), "c")
+        self.add_thread(thread("mcp:d", "Blocked", blockedOnThreadWait=True, updatedAt="2026-12-08T17:52:00Z", createdAt="2026-12-08T19:30:00Z"), "d")
+        opened = "\n".join(self.section(self.view().stdout, "Open"))
+        self.assertIn("Helper out](https://t3.example/mcp:a) — waiting on a helper, started 1d ago", opened)
+        self.assertIn("Command out](https://t3.example/mcp:b) — waiting on a background command, started 1d ago", opened)
+        self.assertIn("Cut off](https://t3.example/mcp:c) — interrupted, idle 2h, started 1d ago, 2 open PRs", opened)
+        self.assertIn("Blocked](https://t3.example/mcp:d) — waiting, started 30m ago", opened)
+
+    def test_a_failed_list_prints_only_the_error_and_exits_1(self):
+        del self.replies["workflow list"]
+        done = self.view()
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("fleet-view: T3 could not be read: ", done.stderr)
+        self.assertIn("workflow list", done.stderr)
+        (row,) = self.rows()
+        self.assertEqual((row["outcome"], row["action"], row["door"]), ("failed", "fleet-view", "cli"))
+        self.assertIn("workflow list", row["error"])
+        self.assertNotIn("open", row)
+
+    def test_a_failed_detail_read_still_prints_the_list_and_says_so(self):
+        self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
+        del self.replies["thread show mcp:lead-a"]
+        self.add_run(run("r1", "change", "build-one", detail="agent implement"), COORDINATOR)
+        del self.replies["workflow show r1"]
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago\n", done.stdout)
+        self.assertTrue(done.stdout.endswith("\n(2 detail reads failed; some lines are short.)\n"), done.stdout[-80:])
+        self.assertEqual(self.rows()[0]["outcome"], "partial")
+
+    def test_no_coordinator_thread_file_and_no_log_folder_do_not_stop_it(self):
+        (self.state / "coordinator-thread-id").unlink()
+        self.add_run(run("r1", "change", "build-one", detail="agent implement"), COORDINATOR)
+        self.log = self.dir / "file-in-the-way" / "fleet.jsonl"
+        (self.dir / "file-in-the-way").write_text("not a folder", encoding="utf-8")
+        self.replies["thread show " + COORDINATOR] = shown(thread(COORDINATOR, "Coordinator", providerInstanceId="seat-coordinator"), "x")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("- build-one: agent implement → [Coordinator](https://t3.example/mcp:coordinator)", done.stdout)
+
+    def test_bad_arguments_exit_2_and_read_nothing(self):
+        done = self.view("--nope")
+        self.assertEqual(done.returncode, 2)
+        self.assertFalse(self.calls.exists())
+
+    def test_the_built_in_project_list_names_the_leads_home_first(self):
+        # with no FLEET_VIEW_PROJECTS the three projects that hold leads are read, by path, home first
+        (self.dir / "replies.json").write_text("{}", encoding="utf-8")
+        env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log), FAKE_T3_REPLIES=str(self.dir / "replies.json"),
+                   FAKE_T3_CALLS=str(self.calls), HOME="/home/someone")
+        env.pop("FLEET_VIEW_PROJECTS", None)
+        done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(done.returncode, 1)
+        calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sorted(c[3] for c in calls if c[:2] == ["thread", "list"]),
+                         ["/home/someone/.local/share/chezmoi", "/home/someone/.local/share/coordinator-workspace", "/home/someone/.t3/scratch"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -106,11 +106,12 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(self.guard(payload("ls")), {"decision": "allow"})
 
     def test_the_decision_inbox_commands_main_runs_from_a_chat_turn_are_allowed(self):
-        # profile-personal.md P-26 to P-28: a refused command would break the phone flow ("what's open?", answering a card, "what happened?").
+        # profile-personal.md P-26 to P-29: a refused command would break the phone flow ("what's open?", answering a card, "what happened?", "what's moving?").
         note = ("F=$(mktemp /tmp/decision-note.XXXXXX); cat > \"$F\" <<'DECISION_NOTE_END'\nit's a \"quote\"\nDECISION_NOTE_END\n"
                 "t3 workflow signal --run run-1 --wait decision --id ans-run-1-2 \"$(jq -nc --arg c 'other' --rawfile r \"$F\" '{choice:$c,reason:($r|rtrimstr(\"\\n\"))}')\"; rc=$?; rm -f \"$F\"; (exit \"$rc\")")
         for command in (
             "t3 workflow questions --kind decision --json",
+            "fleet-view --door main",
             note,
             "t3 workflow signal --run run-1 --wait decision --id ans-run-1-1 \"$(jq -nc --arg c 'pick' '{choice:$c}')\"",
             "t3 thread send reply-thread - <<'DECISION_MSG_END'\nDecision k1: pick. fine\n(answered by Main)\nDECISION_MSG_END",

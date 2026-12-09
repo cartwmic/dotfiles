@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""fleet-view: one short list of what is moving in T3 Code right now, from the ask to its close. No model, no stored state.
+
+usage: fleet-view [--door NAME]
+
+It reads T3 through the `t3` command each time it is asked and prints Markdown in five parts, in this order (the output contract):
+
+  1. Waiting on an answer   every waiting `decision` run ("For you"), then every other open workflow question ("Run gate"), each
+                            with the links its card carries. A decision raised while the inbox was off went to Main chat and its
+                            run ended at once, so T3 cannot say whether it was answered: those get one notice line and no count.
+  2. Stuck                  paused workflow runs, with the step that stopped.
+  3. Open                   lead threads that are not settled, newest activity first: state, age, open pull requests (linked), the runs that
+                            report to the thread with their current step, and the start of the lead's last message. A lead idle for
+                            over 24 hours gets one line.
+  4. Reporting to the Coordinator   active runs that report to the Coordinator thread (and, under their own heading, to any other
+                            thread that is not a lead, or `(thread unknown)` when T3 did not give one), with the Plane key the
+                            run holds.
+  5. Closed, last 24 h      lead threads settled in that time with their closing words, then how many runs merged and ended, with
+                            the five newest merges.
+
+A workstream is a lead's T3 thread: open while the thread is unsettled, closed once the lead settles it. A lead thread is a top-level
+thread on the `seat-lead` provider instance. A run is joined to a thread by the thread id in its `resolve-thread` step; nothing is
+matched by title or time. The Plane key of a live `change` run is read from agent-ops/change-runs/<run id>.json, which that run writes.
+
+`t3 thread list` takes one project and the CLI cannot list projects, so the projects that hold lead threads are named in PROJECTS
+below. A lead thread that a run names but no listed project holds is still shown, and counted in the log as `leads_unscanned`.
+A listed project whose thread list fails does not stop the list: the rest is printed, and a last line names the project not read.
+
+Environment (the tests use these): FLEET_VIEW_T3 (the `t3` command), FLEET_VIEW_PROJECTS (project paths, separated by `:`),
+FLEET_VIEW_STATE (the agent-ops folder), FLEET_VIEW_LOG (the log file), FLEET_VIEW_NOW (the clock, ISO 8601 UTC).
+Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action
+(`fleet-view`), door, outcome (`ok`, `partial` when a detail read or a project's thread list failed, `failed`), duration_ms,
+waiting, stuck, open, open_idle_48h, coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that would
+say so was not read), projects_unread, closed_24h, merged_24h, and the error for a failure. Never a title or message text. A
+failure to write the log never changes the outcome.
+Exit 0 printed the list, 1 the workflow runs or questions could not be read (nothing but the error is printed), 2 bad arguments.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# The projects that hold lead threads, by a path inside each. The first is the leads' home (`personal hq`).
+PROJECTS = ("~/.local/share/coordinator-workspace", "~/.t3/scratch", "~/.local/share/chezmoi")
+LEAD_INSTANCE = "seat-lead"
+PLANE_ITEM_URL = "https://plane.internal.cartwmic.com/personal/browse/%s/"
+ACTIVE = ("running", "waiting", "paused")
+QUOTE_CHARS = 160
+IDLE_FOLD = timedelta(hours=24)
+IDLE_FLAG = timedelta(hours=48)
+WINDOW = timedelta(hours=24)
+NEWEST_MERGES = 5
+T3_TIMEOUT_SECONDS = 60
+WORKERS = 8
+
+
+class Failure(Exception):
+    """T3 could not be read: exit 1."""
+
+
+# ---- the pure half: records in, text and counts out -------------------------------------------------------------------------
+
+
+def parse_time(text):
+    return datetime.fromisoformat(str(text).replace("Z", "+00:00")) if text else None
+
+
+def span(delta):
+    seconds = max(0, int(delta.total_seconds()))
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
+
+
+def one_line(text, limit=QUOTE_CHARS):
+    """The text on one line, cut to `limit` characters. A cut never lands inside a link: the list keeps the whole link or none of it."""
+    flat = " ".join(str(text or "").split())
+    if len(flat) <= limit:
+        return flat
+    cut = limit - 1
+    start = flat.rfind(" ", 0, cut) + 1
+    end = flat.find(" ", cut)
+    end = len(flat) if end < 0 else end
+    if start < cut < end and "://" in flat[start:end]:
+        cut = start or end
+    kept = flat[:cut].rstrip()
+    return kept + "…" if len(kept) < len(flat) else kept
+
+
+def link(label, url):
+    safe = str(label).replace("[", "(").replace("]", ")")
+    return "[%s](%s)" % (safe, url) if url else safe
+
+
+def run_name(run):
+    title = str(run.get("title") or run.get("runId") or "")
+    workflow = str(run.get("workflow") or "")
+    return title[len(workflow) + 1 :] if workflow and title.startswith(workflow + " ") else title
+
+
+def is_lead(thread):
+    """A top-level thread on the lead seat that a person or an agent started; a workflow step's own thread (`createdBy: system`) is not a workstream."""
+    return thread.get("providerInstanceId") == LEAD_INSTANCE and not thread.get("parentThreadId") and thread.get("createdBy") != "system"
+
+
+def thread_state(thread, now):
+    status = thread.get("status")
+    pending = thread.get("pendingBackgroundTasks") or []
+    if status == "waiting" or thread.get("blockedOnThreadWait"):
+        return "waiting"
+    if status in ("running", "starting", "preparing", "queued"):
+        return "working"
+    if pending:
+        return "waiting on a %s" % ("helper" if pending[0].get("kind") == "agent" else "background " + str(pending[0].get("kind") or "task"))
+    updated = parse_time(thread.get("updatedAt"))
+    idle = "idle %s" % span(now - updated) if updated else "idle"
+    return idle if status == "completed" else "%s, %s" % (status, idle)
+
+
+def links_of(question):
+    """The links a question card carries (`request.links`: label and url), ready to print after its text."""
+    found = [link(l.get("label") or "link", l.get("url")) for l in (question.get("request") or {}).get("links") or [] if l.get("url")]
+    return " · " + " · ".join(found) if found else ""
+
+
+def pull_requests(thread):
+    """A lead's open pull requests as links; the bare count when T3 gives no numbered pull request."""
+    found = [link("#%s" % p["number"], p.get("url")) for p in thread.get("pullRequests") or [] if p.get("state") == "open" and p.get("number")]
+    if found:
+        return "open PR%s %s" % ("" if len(found) == 1 else "s", ", ".join(found))
+    count = thread.get("openPullRequestCount") or 0
+    return "%d open PR%s" % (count, "" if count == 1 else "s") if count else ""
+
+
+def run_line(run, keys):
+    key = keys.get(run.get("runId"))
+    plane = " (%s)" % link(key, PLANE_ITEM_URL % key) if key else ""
+    step = one_line(run.get("detail") or run.get("status"), 80)
+    return "%s%s: %s" % (run_name(run), plane, step)
+
+
+def build(data, now):
+    """Turn what T3 holds into the list. `data` keys: threads (every thread of the listed projects), extra_threads (threads a run
+    names that no listed project holds), runs, questions, run_threads {run id: thread id}, last_messages {thread id: text},
+    plane_keys {run id: key}, coordinator (thread id), hq_threads (the thread ids of the leads' home, or None when it was not
+    read), projects_unread (the listed projects whose thread list failed)."""
+    runs = data["runs"]
+    by_id = {t["threadId"]: t for t in data["threads"]}
+    extra = {t["threadId"]: t for t in data.get("extra_threads", []) if t["threadId"] not in by_id}
+    leads = [t for t in list(by_id.values()) + list(extra.values()) if is_lead(t)]
+    lead_ids = {t["threadId"] for t in leads}
+    keys = data.get("plane_keys", {})
+    said = data.get("last_messages", {})
+    active = [r for r in runs if r.get("status") in ACTIVE and not r.get("endedAt")]
+
+    # 1. waiting on an answer
+    decisions = [r for r in active if r.get("workflow") == "decision" and r.get("status") == "waiting"]
+    decision_ids = {r["runId"] for r in decisions}
+    gates = [q for q in data["questions"] if q.get("runId") not in decision_ids]
+    title_of = {r["runId"]: r for r in runs}
+    waiting = []
+    for run in decisions:
+        asked = [q for q in data["questions"] if q.get("runId") == run["runId"]]
+        text = one_line(((asked[0].get("request") or {}).get("data") or {}).get("decision"), 200) if asked else ""
+        waiting.append("For you: %s%s%s" % (run_name(run), ": " + text if text else "", links_of(asked[0]) if asked else ""))
+    for q in gates:
+        run = title_of.get(q.get("runId"), {})
+        asked = parse_time(q.get("askedAt"))
+        since = " (waiting %s)" % span(now - asked) if asked else ""
+        name = run_name(run) or str(q.get("name") or q.get("runId"))
+        waiting.append("Run gate: %s%s. %s%s" % (name, since, one_line((q.get("request") or {}).get("title")), links_of(q)))
+
+    # 2. stuck
+    stuck = ["%s: %s" % (run_name(r), one_line(r.get("detail") or "paused", 120)) for r in active if r.get("status") == "paused"]
+
+    # the join: which active runs report where
+    under = {}
+    for run in active:
+        if run.get("workflow") == "decision":
+            continue
+        # a run whose thread T3 did not give is still shown, under the key None
+        under.setdefault(data["run_threads"].get(run["runId"]), []).append(run)
+    coordinator_runs = under.get(data.get("coordinator"), []) if data.get("coordinator") else []
+    elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == data.get("coordinator")) and tid not in lead_ids]
+
+    # 3. open
+    def updated(thread):
+        return parse_time(thread.get("updatedAt")) or now
+
+    open_leads = sorted((t for t in leads if not t.get("settled")), key=updated, reverse=True)
+    fresh = [t for t in open_leads if now - updated(t) <= IDLE_FOLD or under.get(t["threadId"])]
+    folded = [t for t in open_leads if t not in fresh]
+    open_lines = []
+    for thread in fresh:
+        created = parse_time(thread.get("createdAt"))
+        facts = [thread_state(thread, now)]
+        if created:
+            facts.append("started %s ago" % span(now - created))
+        if pull_requests(thread):
+            facts.append(pull_requests(thread))
+        entry = ["%s — %s" % (link(thread.get("title"), thread.get("link")), ", ".join(facts))]
+        entry += ["↳ " + run_line(r, keys) for r in under.get(thread["threadId"], [])]
+        quote = one_line(said.get(thread["threadId"]))
+        if quote:
+            entry.append("“%s”" % quote)
+        open_lines.append(entry)
+    folded_lines = ["%s — idle %s" % (link(t.get("title"), t.get("link")), span(now - updated(t))) for t in folded]
+
+    # 5. closed in the window
+    def within(text):
+        at = parse_time(text)
+        return bool(at) and now - at <= WINDOW
+
+    closed = sorted((t for t in leads if t.get("settled") and within(t.get("settledAt"))), key=lambda t: t["settledAt"], reverse=True)
+    ended = [r for r in runs if within(r.get("endedAt"))]
+    merged = sorted(
+        (r for r in ended if r.get("workflow") == "merge-gate" and (r.get("result") or {}).get("merged") is True),
+        key=lambda r: r["endedAt"],
+        reverse=True,
+    )
+    changes = [r for r in ended if r.get("workflow") == "change"]
+    built = [r for r in changes if r.get("status") == "completed" and (r.get("result") or {}).get("outcome") == "completed"]
+
+    # a decision raised while the inbox was off went to Main chat as a message and its run ended at once: T3 cannot say whether it
+    # was answered, so it is a notice and never a count
+    sent = [(r.get("result") or {}).get("outcome") for r in ended if r.get("workflow") == "decision"]
+    notices = []
+    for outcome, where in (("off", "went to Main chat"), ("off-undelivered", "could not reach Main")):
+        n = sent.count(outcome)
+        if n:
+            notices.append(
+                "%d decision%s %s in the last 24 h while the inbox was off; check %s."
+                % (n, "" if n == 1 else "s", where, "Main for any still open" if outcome == "off" else "the Coordinator thread")
+            )
+
+    hq = data.get("hq_threads")
+    unread = data.get("projects_unread") or []
+    counts = {
+        "waiting": len(waiting),
+        "stuck": len(stuck),
+        "open": len(open_leads),
+        "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
+        "coordinator_runs": len(coordinator_runs),
+        # null when the project that would say so was not read
+        "leads_outside_hq": None if hq is None else sum(1 for t in open_leads if t["threadId"] not in hq),
+        "leads_unscanned": None if unread else sum(1 for t in extra.values() if is_lead(t)),
+        "projects_unread": len(unread),
+        "closed_24h": len(closed),
+        "merged_24h": len(merged),
+    }
+
+    out = ["**What's moving** · %s" % now.astimezone().strftime("%a %-d %b, %H:%M"), ""]
+    out.append("**Waiting on an answer (%d)**" % len(waiting))
+    out += ["%d. %s" % (n, line) for n, line in enumerate(waiting, 1)] or ["Nothing."]
+    out += notices
+    out += ["", "**Stuck (%d)**" % len(stuck)]
+    out += ["- " + line for line in stuck] or ["Nothing."]
+    out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), len(fresh))]
+    for entry in open_lines:
+        out.append("- " + entry[0])
+        out += ["  " + line for line in entry[1:]]
+    out += ["- " + line for line in folded_lines]
+    if not open_leads:
+        out.append("Nothing.")
+    out += ["", "**Reporting to the Coordinator (%d)**" % len(coordinator_runs)]
+    out += ["- " + run_line(r, keys) for r in coordinator_runs] or ["Nothing."]
+    if elsewhere:
+        out += ["", "**Reporting to another thread (%d)**" % sum(len(rs) for _, rs in elsewhere)]
+        for tid, rs in elsewhere:
+            where = by_id.get(tid) or extra.get(tid) or {}
+            out += ["- %s → %s" % (run_line(r, keys), link(where.get("title") or tid or "(thread unknown)", where.get("link"))) for r in rs]
+    out += ["", "**Closed, last 24 h**"]
+    out.append(
+        "%d lead%s closed · %d merged · %d built · %d ended without finishing"
+        % (len(closed), "" if len(closed) == 1 else "s", len(merged), len(built), len(changes) - len(built))
+    )
+    for thread in closed:
+        quote = one_line(said.get(thread["threadId"]))
+        out.append("- %s%s" % (link(thread.get("title"), thread.get("link")), ": “%s”" % quote if quote else ""))
+    for run in merged[:NEWEST_MERGES]:
+        url = str((run.get("result") or {}).get("prUrl") or "")
+        number = url.rstrip("/").rsplit("/", 1)[-1]
+        out.append("- merged %s%s" % (run_name(run), " " + link("#" + number, url) if number.isdigit() else ""))
+    for project in unread:
+        out += ["", "(Project %s could not be read; its leads are missing from this list.)" % project]
+    return "\n".join(out) + "\n", counts
+
+
+# ---- the thin shell: ask T3, write the log --------------------------------------------------------------------------------
+
+
+def t3(*args):
+    command = [os.environ.get("FLEET_VIEW_T3") or "t3", *args, "--json"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=T3_TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failure("%s: %s" % (" ".join(command[:3]), error)) from error
+    if done.returncode != 0:
+        raise Failure("%s: exit %d: %s" % (" ".join(command[:3]), done.returncode, one_line(done.stderr or done.stdout, 200)))
+    try:
+        return json.loads(done.stdout)
+    except ValueError as error:
+        raise Failure("%s: not JSON" % " ".join(command[:3])) from error
+
+
+def state_dir():
+    given = os.environ.get("FLEET_VIEW_STATE")
+    if given:
+        return Path(given)
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
+
+
+def gather(now):
+    """Every read, the detail reads side by side. Returns (data, how many detail reads failed)."""
+    projects = [str(Path(p).expanduser()) for p in (os.environ.get("FLEET_VIEW_PROJECTS") or ":".join(PROJECTS)).split(":") if p]
+    failed = []
+
+    def detail(call, *args):
+        try:
+            return call(*args)
+        except Failure:
+            failed.append(args)
+            return None
+
+    def said_wanted(thread):
+        """A lead whose last message the list quotes: closed in the window, or open and active in the last day."""
+        if not is_lead(thread):
+            return False
+        at = parse_time(thread.get("settledAt") if thread.get("settled") else thread.get("updatedAt"))
+        return bool(at) and now - at <= (WINDOW if thread.get("settled") else IDLE_FOLD)
+
+    # Each chain starts its detail reads as soon as its own list is back, so the slowest list does not hold the others up.
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+
+        def show_thread(thread_id):
+            return pool.submit(detail, t3, "thread", "show", thread_id, "--messages", "1")
+
+        def project_chain(project):
+            """One project's threads and the reads of its quoted leads; None when its list failed (the rest is still printed)."""
+            try:
+                found = t3("thread", "list", "--project", project)
+            except Failure:
+                return None
+            return found, {t["threadId"]: show_thread(t["threadId"]) for t in found if said_wanted(t)}
+
+        def run_chain():
+            found = t3("workflow", "list")
+            live = [r for r in found if r.get("status") in ACTIVE and not r.get("endedAt") and r.get("workflow") != "decision"]
+            return found, live, {r["runId"]: pool.submit(detail, t3, "workflow", "show", r["runId"]) for r in live}
+
+        # the chains run on their own threads: a chain waits on its list and must not hold a pool worker its detail reads need
+        with ThreadPoolExecutor(max_workers=len(projects) + 2) as chains:
+            project_jobs = [chains.submit(project_chain, p) for p in projects]
+            runs_job = chains.submit(run_chain)
+            questions_job = chains.submit(t3, "workflow", "questions")
+            listed = [job.result() for job in project_jobs]
+            runs, joined, shows = runs_job.result()
+            questions = questions_job.result()
+        per_project = [found for found in listed if found]
+        unread = [project for project, found in zip(projects, listed) if found is None]
+        threads = [t for found, _ in per_project for t in found]
+        shown_jobs = {tid: job for _, jobs in per_project for tid, job in jobs.items()}
+
+        run_threads = {}
+        for run_id, job in shows.items():
+            steps = (job.result() or {}).get("steps") or []
+            named = [(s.get("result") or {}).get("threadId") for s in steps if s.get("name") == "resolve-thread"]
+            if named and named[0]:
+                run_threads[run_id] = named[0]
+
+        coordinator = None
+        try:
+            coordinator = (state_dir() / "coordinator-thread-id").read_text(encoding="utf-8").strip() or None
+        except OSError:
+            pass
+        # a thread a run names that is not read yet: a lead idle for over a day, or a thread no listed project holds
+        for thread_id in sorted(set(run_threads.values())):
+            if thread_id != coordinator and thread_id not in shown_jobs:
+                shown_jobs[thread_id] = show_thread(thread_id)
+        known = {t["threadId"] for t in threads}
+        said, extra = {}, []
+        for thread_id, job in shown_jobs.items():
+            shown = job.result() or {}
+            if thread_id not in known and shown.get("thread"):
+                extra.append(shown["thread"])
+            messages = shown.get("messages") or []
+            if messages:
+                said[thread_id] = messages[-1].get("text") or ""
+
+    keys = {}
+    for run in joined:
+        try:
+            claim = json.loads((state_dir() / "change-runs" / (run["runId"] + ".json")).read_text(encoding="utf-8")).get("claim") or {}
+        except (OSError, ValueError):
+            continue
+        if claim.get("key"):
+            keys[run["runId"]] = str(claim["key"])
+    data = {
+        "threads": threads,
+        "extra_threads": extra,
+        "runs": runs,
+        "questions": questions,
+        "run_threads": run_threads,
+        "last_messages": said,
+        "plane_keys": keys,
+        "coordinator": coordinator,
+        "hq_threads": {t["threadId"] for t in listed[0][0]} if listed and listed[0] else None,
+        "projects_unread": unread,
+    }
+    return data, len(failed)
+
+
+def log_row(row):
+    try:
+        path = Path(os.environ.get("FLEET_VIEW_LOG") or state_dir() / "fleet.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="fleet-view", description="One short list of what is moving in T3 Code right now.")
+    parser.add_argument("--door", default="cli", help="who asked, for the log (Main passes `main`); default cli")
+    args = parser.parse_args(argv)
+    started = time.monotonic()
+    fixed = os.environ.get("FLEET_VIEW_NOW")
+    now = parse_time(fixed) if fixed else datetime.now(timezone.utc)
+    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view", "door": args.door}
+    try:
+        data, misses = gather(now)
+        text, counts = build(data, now)
+    except Failure as error:
+        log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300]})
+        print("fleet-view: T3 could not be read: %s" % error, file=sys.stderr)
+        return 1
+    if misses:
+        text += "\n(%d detail read%s failed; some lines are short.)\n" % (misses, "" if misses == 1 else "s")
+    sys.stdout.write(text)
+    log_row({**row, "outcome": "partial" if misses or counts["projects_unread"] else "ok", "duration_ms": int((time.monotonic() - started) * 1000), **counts})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

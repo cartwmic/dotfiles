@@ -100,7 +100,7 @@ PERSONAL_ESCALATION = (
     '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
 )
-# Personal only (profile-personal.md, P-26 to P-28): Main lists and answers the decision cards from a chat turn. The commands are the contract: a phone has no Workflows page.
+# Personal only (profile-personal.md, P-26 to P-29): Main lists and answers the decision cards from a chat turn. The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = (
     "id=P-26", "id=P-27", "id=P-28",
@@ -114,6 +114,8 @@ MAIN_INBOX_TOKENS = (
     "Decision needed [", "DECISION_MSG_END", "then the last line `(answered by Main)`",
     "timeout 300 t3 thread send --wait --json", "cat ~/.local/state/agent-ops/coordinator-thread-id",
     "t3 workflow store set decision-inbox",
+    # P-29: "What's moving?" is one no-model command whose output Main posts as printed
+    "id=P-29", "`fleet-view --door main`", "exactly as printed", "do not summarise it",
 )
 BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
