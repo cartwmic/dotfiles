@@ -254,6 +254,7 @@ class CompleteTest(Base):
                 code, out, _ = self.run_sync()
                 self.assertEqual(posts(self.tick), [], mode)
                 self.assertEqual(self.results(), {"a": result}, mode)
+                self.assertEqual(self.lines()[0]["plane_key"], "TT-1", mode)   # every skip names the Plane item the task already has
                 self.assertEqual(self.e.last()["counts"]["ticktick_complete_failed"], 1)
                 self.assertEqual(self.undone(), ["a"])
                 self.assertEqual(code, 0, "a complete failure never fails the sync: " + out)
@@ -316,6 +317,9 @@ class CompleteTest(Base):
         self.assertEqual([l["result"] for l in self.lines() if l["ticktick_id"] == "r"], ["kept_open:repeat"] * 2)
         self.assertEqual(len(self.plane.issues("TT")), 4)
         self.assertEqual(self.e.last()["counts"]["ticktick_kept_open"], 3)
+        keys = {l["ticktick_id"]: l["plane_key"] for l in self.lines()}
+        self.assertTrue(all(v and v.startswith("TT-") for v in keys.values()), keys)   # a new dated task and a kept-open backlog task both name their Plane item
+        self.assertEqual(len(set(keys.values())), 4)
 
     def test_nothing_else_is_kept_open(self):
         self.tasks([task("s", "S", "p1", startDate="2026-12-20T00:00:00+0000"), task("p", "P", "p1", childIds=["kid"]), task("kid", "Kid", "p1", parentId="p")])
@@ -329,7 +333,9 @@ class CompleteTest(Base):
         self.assertEqual((code, self.results()), (0, {"a": "complete_failed:ticktick-http-500"}))
         self.assertEqual(self.e.last()["counts"]["ticktick_complete_failed"], 1)
         self.tick.world["complete_status"] = None
+        patches = len([r for r in self.plane.requests if r[0] == "PATCH"])
         self.run_sync()
+        self.assertEqual(len([r for r in self.plane.requests if r[0] == "PATCH"]), patches, "the item is already labelled: the retry makes no second label PATCH")
         self.assertEqual(self.results(), {"a": "completed"})
         self.assertEqual(self.group("a"), "backlog")
         self.tasks([task("b", "B", "p1")])

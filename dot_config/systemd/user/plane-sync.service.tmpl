@@ -1,5 +1,5 @@
 {{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
-# plane-sync: mirror GitHub issues and TickTick tasks into the personal Plane. Deterministic, no model call, read only upstream.
+# plane-sync: mirror GitHub issues and TickTick tasks into the personal Plane. Deterministic, no model call, read only upstream except that a TickTick task is completed once its Plane item is read back (PLANE_SYNC_TICKTICK_COMPLETE=0 turns that off).
 # Started every 15 minutes by plane-sync.timer. `--scheduled` makes the command read the approval row (~/.config/agent-harness/schedule-approvals.yaml, key plane-sync):
 # a disabled or other-host row is a logged `skipped-disabled`, never a run. Output goes to the journal (journalctl --user -u plane-sync) and one JSON line per run to
 # ~/.local/state/agent-ops/plane-sync.jsonl. Personal Linux only (.chezmoiignore, planeSync.enabled). The sources come from planeSync.sources (docs/plane-sync.md).

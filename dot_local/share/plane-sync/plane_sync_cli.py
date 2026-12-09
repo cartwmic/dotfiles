@@ -159,12 +159,15 @@ def sync_source(run, name, ident, adapter):
         part.hidden_listed = set(hidden_listed)
         part.seen = {k: hash16(r) for k, r in scope.records.items()}
         part.extra["skipped"] = scope.skipped
-        execute(plane, project, acts, part.counts, part.hidden, run.dry_run, run.today)
+        made = {}
+        execute(plane, project, acts, part.counts, part.hidden, run.dry_run, run.today, made)
         part.counts["lookups"] = adapter.lookups
         if name == "ticktick" and not run.dry_run and not run.probe and complete.enabled():
             # Completion needs the whole open set read and every create through: a partial fetch raised above, a skipped scope (Inbox unreachable) holds it back.
             reason = "scope-%s" % scope.skipped[0] if scope.skipped else None
-            complete.run_phase(run, plane, project, adapter, scope, part.hidden | part.hidden_listed, part.counts, reason)
+            known = {(i.get("external_source"), i.get("external_id")): i for i in items}
+            known.update(made)   # the listing plus the items this run created: the Plane key of every task whose item exists
+            complete.run_phase(run, plane, project, adapter, scope, part.hidden | part.hidden_listed, part.counts, reason, known)
     except NotConfigured as exc:
         part.outcome, part.error_class = "skipped-unconfigured", str(exc)
     except Incomplete as exc:

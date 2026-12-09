@@ -69,8 +69,13 @@ def read_back(plane, project, rec):
     return item, None
 
 
-def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=None):
-    """Runs after the sync pass. `hidden` holds the keys Plane hides (409 on create, archived in the listing). Mutates `counts`. A BudgetStop propagates."""
+def plane_key(project, item):
+    return "%s-%s" % (project.identifier, item.get("sequence_id")) if item and item.get("sequence_id") else None
+
+
+def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=None, known=None):
+    """Runs after the sync pass. `hidden` holds the keys Plane hides (409 on create, archived in the listing). `known` maps a key to its Plane item
+    (the listing plus what this run created), so every line names the Plane key when an item exists. Mutates `counts`. A BudgetStop propagates."""
     for name in ("ticktick_completed", "ticktick_kept_open", "ticktick_complete_failed", "ticktick_phase_skipped"):
         counts.setdefault(name, 0)
     if skip_reason:
@@ -83,23 +88,24 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
             continue
         tid = rec["key"]
         reason = rec.get("tt_keep")
+        key_name = plane_key(project, (known or {}).get(key))
         if reason:
             counts["ticktick_kept_open"] += 1
-            log_line(run, tid, None, "kept_open:%s" % reason)
+            log_line(run, tid, key_name, "kept_open:%s" % reason)
             continue
-        result, plane_key = None, None
+        result = None
         if key in hidden:
             result = "complete_failed:plane-hidden"
         else:
             item, result = read_back(plane, project, rec)
             if item is not None:
-                plane_key = "%s-%s" % (project.identifier, item.get("sequence_id"))
+                key_name = plane_key(project, item) or key_name
                 result = file_and_complete(plane, project, adapter, rec, item)
         if result == "completed":
             counts["ticktick_completed"] += 1
         else:
             counts["ticktick_complete_failed"] += 1
-        log_line(run, tid, plane_key, result)
+        log_line(run, tid, key_name, result)
 
 
 def file_and_complete(plane, project, adapter, rec, item):
