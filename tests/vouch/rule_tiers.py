@@ -27,10 +27,14 @@ for an id nobody has; a required audit id (R16, L22, L23) missing from the unit 
     python3 tests/vouch/rule_tiers.py rekey                  preview: shows each proposed pair and writes nothing (exit 1 when pairs are pending)
     python3 tests/vouch/rule_tiers.py rekey --yes            confirm and write every proposed pair
     python3 tests/vouch/rule_tiers.py rekey --pair ID ...    confirm and write only the pairs for those ids
+    python3 tests/vouch/rule_tiers.py check-trailer BASE HEAD  a commit that re-keys a label must say `Rekey: auto` or `Rekey: manual` (PR side); the
+                                                              count of such commits on BASE since the labels moved into git is printed (advisory)
 
 Exit codes: check and rekey: 0 when clean or written, 1 when a problem or a pending pair remains, 2 for bad arguments or an I/O error.
+check-trailer: 0 when every re-key says why, 1 when one does not (refused), 2 for bad arguments or a git error.
 Log: log_path() (RULE_TIERS_LOG, else $XDG_STATE_HOME/agent-harness/rule-tiers.jsonl, else ~/.local/state/agent-harness/rule-tiers.jsonl), one JSON line per
-`report --log` and per `rekey`. Each line has ts, outcome and the ids; a log write that fails never changes the exit code.
+`report --log`, per `rekey` and per `check-trailer` (and per bad command line of those two). Each line has ts, outcome and the ids; a log write that fails never changes
+the exit code. In CI, check-trailer also appends the record to $GITHUB_STEP_SUMMARY.
 """
 import hashlib
 import json
@@ -50,6 +54,10 @@ PLAYBOOK_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md
                   "canonical/instructions/profile-personal.md")
 RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md",)
 NO_TAG_FILES = RULE_FILES + ("canonical/instructions/profile-work.md",)
+SIDECAR_PATH = BASE + "/" + SIDECAR
+RULE_PATHS = [BASE + "/" + name for name in RULE_FILES] + [SIDECAR_PATH]  # the window's pathspec: the labelled files and the sidecar
+sys.path.insert(0, str(REPO / "scripts"))
+import commit_range  # noqa: E402  the git helper the other commit-range checks use (scripts/commit_range.py)
 REQUIRED_AUDITS = {"R16": ("Gemini 4 Hydrogen", "Swarm synthesis"), "L22": ("harness's question tool",), "L23": ("about 120 words",)}
 TIERS = (1, 2, 3, 4, 5)
 KINDS = ("paragraph", "item", "table-row")
@@ -340,7 +348,7 @@ def rekey(repo=REPO, yes=False, pair_ids=()):
     """Move a label to its rule's new text, only when confirmed. Returns (exit code, text). Writes nothing unless --yes or --pair names the pair."""
     started = time.monotonic()
     mode = "pair" if pair_ids else ("yes" if yes else "preview")
-    record = {"ts": now(), "action_id": "rekey-" + uuid.uuid4().hex[:12], "event": "rekey", "mode": mode, "requested_ids": list(pair_ids)}
+    record = new_record("rekey", mode=mode, requested_ids=list(pair_ids))
     try:
         sidecar, pairs, ambiguous = rekey_candidates(repo)
     except (OSError, ValueError) as error:
@@ -385,12 +393,133 @@ def rekey(repo=REPO, yes=False, pair_ids=()):
     return finish(record, started, "preview", 1, text="\n\n".join(lines) + "\n\nnothing written. Confirm with `rekey --yes` (all pairs) or `rekey --pair <id>` (only those ids).")
 
 
+def new_record(event, **fields):
+    record = {"ts": now(), "action_id": event + "-" + uuid.uuid4().hex[:12], "event": event}
+    record.update(fields)
+    return record
+
+
 def finish(record, started, outcome, code, text="", error=None):
+    """Stamp the record, append it to the log (and to the CI step summary for check-trailer), and return (exit code, text to print)."""
     record.update(duration_ms=int((time.monotonic() - started) * 1000), outcome=outcome, exit_code=code, error=error)
-    for key, default in (("rekeyed", []), ("proposed", []), ("ambiguous", []), ("auto", 0), ("manual", 0)):
-        record.setdefault(key, default)
+    if record["event"] == "rekey":
+        for key, default in (("rekeyed", []), ("proposed", []), ("ambiguous", []), ("auto", 0), ("manual", 0)):
+            record.setdefault(key, default)
     append_log(record)
-    return code, (text or ("rekey error: %s" % error))
+    if record["event"] == "check-trailer":
+        summarise(record)
+    return code, (text or ("%s error: %s" % (record["event"], error)))
+
+
+def usage_error(event, message, **fields):
+    """A bad command line is a logged error too (design principle 14): the record says what was passed, and the exit code is 2."""
+    return finish(new_record(event, **fields), time.monotonic(), "error", 2, text=message, error=message)
+
+
+def summarise(record):
+    """The CI job summary gets the record as a fenced block. A write that fails never changes the verdict."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("### rule-tiers check-trailer\n\n```json\n%s\n```\n\n" % json.dumps(record, indent=1))
+    except OSError:
+        pass
+
+
+TRAILER_LINE = re.compile(r"(?mi)^Rekey:[ \t]*(auto|manual)[ \t]*$")
+
+
+def sidecar_at(rev, cwd=None):
+    """The sidecar's rules at a commit, or None when that commit has no sidecar (no parent, or the file was not there yet)."""
+    try:
+        text = commit_range.git("show", "%s:%s" % (rev, SIDECAR_PATH), cwd=cwd)
+    except RuntimeError:
+        return None
+    return json.loads(text).get("rules", [])
+
+
+def moved_ids(before, after):
+    """The ids present on both sides whose text_sha256 changed: a label moved to new text (a re-key). A deleted or new id is not one."""
+    old = {e.get("id"): e.get("text_sha256") for e in before or []}
+    new = {e.get("id"): e.get("text_sha256") for e in after or []}
+    return sorted(i for i in old if i in new and old[i] != new[i])
+
+
+def rekey_marks(commit, cwd=None):
+    """The `Rekey: auto` / `Rekey: manual` values in a commit's message, lower case."""
+    message = commit_range.git("log", "-1", "--format=%B", commit, cwd=cwd)
+    return {m.group(1).lower() for m in TRAILER_LINE.finditer(message)}
+
+
+def is_post_migration(before):
+    """A commit is after the migration when its parent's sidecar already has a seat-file label: the seat labels first entered the sidecar in one commit."""
+    return any(str(e.get("file", "")).startswith("seats/") for e in before or [])
+
+
+def trailer_check(base, head, cwd, record):
+    """Fill `record` and return (exit code, text). Refused (1) when a re-key in BASE..HEAD has no Rekey line, per commit or across the range (a
+    delete in one commit and a re-add in the next is one re-key). The window on BASE is printed and logged, never a refusal."""
+    base_sha, head_sha = (commit_range.git("rev-parse", "--verify", "--quiet", rev + "^{commit}", cwd=cwd).strip() for rev in (base, head))
+    commits = commit_range.git("rev-list", "--first-parent", "--no-merges", "--reverse", base_sha + ".." + head_sha, cwd=cwd).split()
+    missing, rekeyed = [], set()
+    for commit in commits:
+        moved = moved_ids(sidecar_at(commit + "^", cwd), sidecar_at(commit, cwd))
+        if moved:
+            rekeyed.update(moved)
+            if not rekey_marks(commit, cwd):
+                missing.append(commit)
+    merge_base = commit_range.git("merge-base", base_sha, head_sha, cwd=cwd).strip()
+    net = moved_ids(sidecar_at(merge_base, cwd), sidecar_at(head_sha, cwd))
+    net_unmarked = bool(net) and not any(rekey_marks(commit, cwd) for commit in commits)
+    window = {"commits": 0, "manual": 0, "auto": 0, "unmarked": 0}
+    walked = commit_range.git("log", "--first-parent", "--no-merges", "--format=%H", "-n", "20", base_sha, "--", *[":(top)" + p for p in RULE_PATHS], cwd=cwd).split()
+    for commit in walked:
+        before = sidecar_at(commit + "^", cwd)
+        if not is_post_migration(before):
+            break  # the migration commit and everything before it: not counted
+        window["commits"] += 1
+        if not moved_ids(before, sidecar_at(commit, cwd)):
+            continue
+        marks = rekey_marks(commit, cwd)
+        if "manual" in marks:
+            window["manual"] += 1
+        elif "auto" in marks:
+            window["auto"] += 1
+        else:  # no trailer (a squash merge can drop it): counted as manual, never as less
+            window["manual"] += 1
+            window["unmarked"] += 1
+    record.update(checked_commits=len(commits), missing_commits=missing, rekeyed_ids=sorted(rekeyed), net_rekeyed_ids=net,
+                  window_commits=window["commits"], window_manual=window["manual"], window_auto=window["auto"], window_unmarked=window["unmarked"],
+                  threshold_reached=window["manual"] >= 3)
+    lines = []
+    if missing:
+        lines.append("refused: %d commit(s) re-key a label with no `Rekey: auto` or `Rekey: manual` line: %s" % (len(missing), ", ".join(c[:12] for c in missing)))
+    if net_unmarked:
+        lines.append("refused: %s re-keyed across this range (a delete and a re-add count), and no commit in it says `Rekey: auto` or `Rekey: manual`" % ", ".join(net))
+    if not lines:
+        lines.append("check-trailer: ok (%d commit(s) checked; re-keyed: %s)" % (len(commits), ", ".join(sorted(rekeyed)) or "none"))
+    lines.append("rekey-window (last %d post-migration commits touching rule files on %s): manual=%d (unmarked=%d) auto=%d"
+                 % (window["commits"], base, window["manual"], window["unmarked"], window["auto"]))
+    if window["manual"] >= 3:
+        lines.append("WARNING: course-change threshold reached (manual=%d >= 3)" % window["manual"])
+    refused = bool(missing) or net_unmarked
+    record["outcome"] = "refused" if refused else "ok"
+    return (1 if refused else 0), "\n".join(lines)
+
+
+def check_trailer(base, head, cwd=None):
+    """The `check-trailer BASE HEAD` verdict as (exit code, text, record). Every run is logged, including a git error (exit 2)."""
+    started = time.monotonic()
+    record = new_record("check-trailer", range="%s..%s" % (base, head))
+    try:
+        code, text = trailer_check(base, head, cwd, record)
+    except (RuntimeError, OSError, ValueError) as error:
+        code, text = finish(record, started, "error", 2, error=str(error))
+        return code, text, record
+    code, text = finish(record, started, record["outcome"], code, text=text)
+    return code, text, record
 
 
 def main(argv):
@@ -414,9 +543,20 @@ def main(argv):
                 bad = args[i]
             i += 1
         if bad or (yes and pair_ids):
-            print("usage: rule_tiers.py rekey [--yes | --pair ID ...]   (bad argument: %s)" % (bad or "--yes with --pair"), file=sys.stderr)
-            return 2
+            code, text = usage_error("rekey", "usage: rule_tiers.py rekey [--yes | --pair ID ...]   (bad argument: %s)" % (bad or "--yes with --pair"),
+                                     mode="usage", requested_ids=pair_ids)
+            print(text, file=sys.stderr)
+            return code
         code, text = rekey(REPO, yes=yes, pair_ids=pair_ids)
+        print(text)
+        return code
+    if args[:1] == ["check-trailer"]:
+        if len(args) != 3 or any(a.startswith("-") for a in args[1:]):
+            code, text = usage_error("check-trailer", "usage: rule_tiers.py check-trailer BASE HEAD   (got %d argument(s))" % (len(args) - 1),
+                                     range=" ".join(args[1:]))
+            print(text, file=sys.stderr)
+            return code
+        code, text, _ = check_trailer(args[1], args[2], cwd=REPO)
         print(text)
         return code
     print(__doc__.split("\n\n")[-1], file=sys.stderr)

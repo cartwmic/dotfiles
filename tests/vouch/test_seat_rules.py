@@ -3,6 +3,8 @@
 
     python3 -m unittest discover -s tests/vouch -v
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -352,6 +354,104 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         code, _ = rule_tiers.rekey(self.repo, pair_ids=["S-GONE-01"])
         self.assertEqual(code, 2)
         self.assertEqual((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"), before)
+
+    def test_a_bad_command_line_is_logged_as_an_error_with_exit_2(self):
+        log = Path(os.environ["RULE_TIERS_LOG"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "rekey", "--bogus"]), 2)
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "check-trailer", "origin/main"]), 2)
+        rekey, trailer = (json.loads(line) for line in log.read_text().splitlines()[-2:])
+        self.assertEqual((rekey["event"], rekey["outcome"], rekey["exit_code"], rekey["mode"]), ("rekey", "error", 2, "usage"))
+        self.assertEqual((trailer["event"], trailer["outcome"], trailer["exit_code"]), ("check-trailer", "error", 2))
+
+
+class TrailerCheck(unittest.TestCase):
+    """`check-trailer` on throwaway git repos (the only file is the sidecar): a re-key says why, a delete-then-re-add cannot hide one, and the
+    post-migration window counts what landed on the base without ever counting pre-migration history."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.sidecar = self.dir / rule_tiers.BASE / rule_tiers.SIDECAR
+        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "builder", "GIT_AUTHOR_EMAIL": "builder@example.invalid",
+               "GIT_COMMITTER_NAME": "builder", "GIT_COMMITTER_EMAIL": "builder@example.invalid",
+               "RULE_TIERS_LOG": str(self.dir / "rule-tiers.jsonl"), "GITHUB_STEP_SUMMARY": str(self.dir / "summary.md")}
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            os.environ.pop(var, None)
+        self.git("init", "-q")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.dir, check=True, capture_output=True, text=True).stdout
+
+    def commit(self, rules, message):
+        self.sidecar.parent.mkdir(parents=True, exist_ok=True)
+        self.sidecar.write_text(json.dumps({"rules": rules}), encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def check(self, base, head):
+        return rule_tiers.check_trailer(base, head, cwd=self.dir)
+
+    def test_fault_6a_a_rekey_with_no_trailer_is_refused_and_logged(self):
+        base = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Label the builder rule")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2")], "Reword the builder rule")
+        code, text, record = self.check(base, head)
+        self.assertEqual((code, record["outcome"]), (1, "refused"), text)
+        self.assertEqual((record["rekeyed_ids"], record["missing_commits"]), (["S-BUILDER-01"], [head]))
+        logged = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((logged["event"], logged["outcome"], logged["exit_code"]), ("check-trailer", "refused", 1))
+
+    def test_a_rekey_with_a_trailer_passes_and_the_summary_gets_the_record(self):
+        base = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Label the builder rule")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2")], "Reword the builder rule\n\nRekey: auto")
+        code, text, record = self.check(base, head)
+        self.assertEqual((code, record["outcome"], record["rekeyed_ids"], record["missing_commits"]), (0, "ok", ["S-BUILDER-01"], []), text)
+        self.assertIn("```json", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text(encoding="utf-8"))
+
+    def test_fault_6b_a_delete_then_readd_split_is_refused_by_the_net_check(self):
+        base = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Label the builder rule")
+        self.commit([], "Delete the builder label")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2")], "Re-add the builder label with new text")
+        code, text, record = self.check(base, head)
+        self.assertEqual((code, record["outcome"]), (1, "refused"), text)
+        self.assertEqual((record["rekeyed_ids"], record["net_rekeyed_ids"]), ([], ["S-BUILDER-01"]), text)
+
+    def test_fault_7a_pre_migration_history_never_counts_toward_the_window(self):
+        self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1")], "Pre-migration: label an AGENTS rule")
+        reword = self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h2")], "Pre-migration: reword it with no trailer")
+        migration = self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h2"), rule("S-BUILDER-01", "seats/builder.md", "h1")],
+                                "Migrate the seat labels into the sidecar")
+        code, text, record = self.check(reword, migration)
+        self.assertEqual(code, 0, text)
+        self.assertEqual((record["window_commits"], record["window_manual"], record["window_unmarked"], record["threshold_reached"]), (0, 0, 0, False), text)
+
+    def test_fault_7b_post_migration_unmarked_rekeys_are_counted_manual_and_trip_the_threshold(self):
+        self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1")], "Pre-migration")
+        self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1"), rule("S-BUILDER-01", "seats/builder.md", "h1")], "Migrate the seat labels")
+        self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1"), rule("S-BUILDER-01", "seats/builder.md", "h2")], "Squash-like rekey, trailer dropped")
+        self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1"), rule("S-BUILDER-01", "seats/builder.md", "h3")], "Rekey: auto\nRekey ok")
+        self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1"), rule("S-BUILDER-01", "seats/builder.md", "h4")], "Squash-like rekey, trailer dropped")
+        head = self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1"), rule("S-BUILDER-01", "seats/builder.md", "h5")], "Squash-like rekey, trailer dropped")
+        code, text, record = self.check(head, head)
+        self.assertEqual(code, 0, text)
+        self.assertEqual((record["window_commits"], record["window_manual"], record["window_auto"], record["window_unmarked"]), (4, 3, 1, 3), text)
+        self.assertTrue(record["threshold_reached"])
+        self.assertIn("WARNING: course-change threshold reached", text)
+
+    def test_a_single_post_migration_dropped_trailer_is_never_zero(self):
+        self.commit([rule("S-BUILDER-01", "seats/builder.md", "h1")], "Migrate the seat labels")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "h2")], "Squash-like rekey, trailer dropped")
+        code, text, record = self.check(head, head)
+        self.assertEqual((record["window_commits"], record["window_manual"], record["window_unmarked"], record["threshold_reached"]), (1, 1, 1, False), text)
+
+
+def rule(rule_id, file, sha):
+    return {"id": rule_id, "file": file, "text_sha256": sha}
 
 
 if __name__ == "__main__":

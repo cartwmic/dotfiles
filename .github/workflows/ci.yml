@@ -83,6 +83,22 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
+      # A commit that re-keys a rule's label (changes the text_sha256 of an existing id in seats/rule-tiers.json) says why: a `Rekey: auto|manual` line. The
+      # run also prints the count of such commits on main since the labels moved into git (advisory). PRs only: it needs the PR's base; the log is an artifact.
+      - name: "Rekey trailers: fail when a commit re-keys a rule label with no Rekey: line (tests/vouch/rule_tiers.py check-trailer)"
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+        run: python3 tests/vouch/rule_tiers.py check-trailer "$BASE_SHA" "$HEAD_SHA"
+      - name: "Rekey trailers: keep the check's record (rule-tiers.jsonl) as a workflow artifact"
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rule-tiers-check-trailer-log
+          path: ${{ runner.temp }}/state/agent-harness/rule-tiers.jsonl
+          if-no-files-found: warn
       # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
       # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
       - name: "Refusal baseline: fail when it gains a line or raises a count since the base (scripts/check-refusal-log.py --base)"
