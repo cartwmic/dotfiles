@@ -19,12 +19,29 @@ _spec = importlib.util.spec_from_file_location("_check_verdict_inproc", VERDICT_
 _verdict_mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_verdict_mod)
 _REAL_RUN = vouch_disk.SubprocessRunner.run
+_COPIES = {}   # a folder -> whether it is a copy of the scripts folder in which only repair_scope.py may differ
+
+
+def _is_verdict(tok):
+    """True for the real check_verdict.py and for the one in a test's copy of its folder (broken_scripts in test_vouch_workflow.py swaps repair_scope.py in a copy): the same bytes,
+    the same imports, so the same answer. A copy that differs in any other script is started for real."""
+    path = os.path.realpath(tok)
+    if path == VERDICT_PATH:
+        return True
+    here, real = os.path.dirname(path), os.path.dirname(VERDICT_PATH)
+    if here not in _COPIES:
+        try:
+            _COPIES[here] = os.path.basename(path) == "check_verdict.py" and sorted(os.listdir(here)) == sorted(os.listdir(real)) and all(
+                Path(here, n).read_bytes() == Path(real, n).read_bytes() for n in os.listdir(real) if n != "repair_scope.py" and os.path.isfile(os.path.join(real, n)))
+        except OSError:
+            _COPIES[here] = False
+    return _COPIES[here]
 
 
 def _patched_run(self, argv):
     argv_list = list(argv)
     for i, tok in enumerate(argv_list):
-        if os.path.basename(tok) == "check_verdict.py" and os.path.realpath(tok) == VERDICT_PATH:
+        if os.path.basename(tok) == "check_verdict.py" and _is_verdict(tok):
             buf = io.StringIO()
             old_out, old_err = sys.stdout, sys.stderr
             try:

@@ -124,7 +124,17 @@ function heldCommand(name, after) {
 const loopTurns = async (n) => { for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const okVerdict = { severity: 'warn', summary: 'TRIAGE-SUMMARY-SENTINEL', recommended_action: 'investigate' };
 fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
-const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
+// The triage helper stand-in: it records its arguments and its input and answers with the verdict file. Every reset() makes a new one and a scan calls it hundreds of times, so after its first
+// real run in a scenario it answers in this process (see _inprocBins) with the same file writes.
+const triageOk = () => {
+  const bin = fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
+  _inprocBins.set(bin, Object.assign((args, stdin) => {
+    fs.appendFileSync(triageCalls, `${args.join(' ')}\n`);
+    fs.writeFileSync(triageInput, stdin);
+    return { code: 0, stdout: fs.readFileSync(verdictFile, 'utf8'), stderr: '' };
+  }, { kind: 'triage' }));
+  return bin;
+};
 fs.writeFileSync(t3ListFile, '');
 process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
 process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
@@ -170,7 +180,33 @@ function makeT3Db(file, rows = {}) {
     }
   }
   for (const [i, it] of (rows.items || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti${i}', ${sqlq(it.thread)}, ${sqlq(it.type)}, ${sqlq(it.status)}, ${sqlq(minsAgo(it.ago ?? 1))});`);
-  execFileSync('sqlite3', [file], { input: sql.join('\n') });
+  _buildT3Db(file, sql.join('\n'));
+}
+// The scratch database is built in this process with node:sqlite (SQLite itself) rather than a start of the sqlite3 program, which costs far more than the build and runs a few times per scenario.
+// The first build in the worker process also runs the real program into a second file and the schema and every row of the two must be equal; a host with no node:sqlite, or any error, runs the real program.
+function _buildT3Db(file, script) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { DatabaseSync = null; }
+  if (!DatabaseSync) { execFileSync('sqlite3', [file], { input: script }); return; }
+  const dump = (f) => {
+    const db = new DatabaseSync(f, { readOnly: true });
+    try {
+      const objs = db.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY name').all().map((o) => ({ ...o }));
+      return objs.map((o) => ({ ...o, rows: o.type === 'table' ? db.prepare(`SELECT * FROM "${o.name}" ORDER BY rowid`).all().map((r) => ({ ...r })) : [] }));
+    } finally { db.close(); }
+  };
+  const first = !_inprocState.t3db;
+  const db = new DatabaseSync(file);
+  try { db.exec(script); } finally { db.close(); }
+  if (first) {
+    const real = file + '.real';
+    fs.rmSync(real, { force: true });
+    execFileSync('sqlite3', [real], { input: script });
+    const same = require('node:util').isDeepStrictEqual(dump(file), dump(real));
+    fs.rmSync(real, { force: true });
+    if (!same) { const e = new Error('the in-process scratch T3 database differs from the one the sqlite3 program builds'); e.code = 'T3DB_MISMATCH'; throw e; }
+    _inprocState.t3db = true;
+  }
 }
 // What a healthy host holds: a workflow thread open for days (never judged), a chat thread updated a minute ago, and an old idle subagent.
 const healthyDbRows = () => ({
@@ -180,7 +216,7 @@ const healthyDbRows = () => ({
 });
 const t3DbFile = path.join(tmpRoot, 'statev2.sqlite');
 // A host without the sqlite3 program fails the watchdog scenarios that read the database (the thread check then reports `unavailable`), not every scenario of this file.
-try { makeT3Db(t3DbFile, healthyDbRows()); } catch (e) { console.error(`no scratch T3 database: ${e.message}`); }
+try { makeT3Db(t3DbFile, healthyDbRows()); } catch (e) { if (e.code === 'T3DB_MISMATCH') throw e; console.error(`no scratch T3 database: ${e.message}`); }
 process.env.WATCHDOG_T3_DB = t3DbFile;
 
 const K8S_STEWARDS_UNDER_TEST = [['media-steward', 'StatefulSet', 'media-steward-bridge'], ['homelab-steward', 'Deployment', 'homelab-steward'], ['budget-steward', 'Deployment', 'budget-steward'], ['spotify-steward', 'Deployment', 'agent-pod']];
@@ -986,6 +1022,45 @@ function _asyncReply(cb, fn) {
   });
   return { stdin: { on() {}, end() {} }, kill() { return true; } };
 }
+// The sqlite3 program, answered in this process. The watchdog reads T3's database with `sqlite3 -readonly -json DB` and the query on stdin about ten times a scan, and one scenario
+// scans hundreds of times: a start of the program costs far more than the answer. node:sqlite is SQLite itself, so the rows are the program's rows; only the output format is written here.
+// The first call of each query shape in a scenario (quoted words and digits taken out) runs the real program as well, and its code and parsed rows must equal the in-process answer.
+// Whatever the in-process answer cannot give exactly (a missing or unreadable database, an SQL error, more than one statement, a blob or an unsafe integer, no node:sqlite) runs the real program.
+const _sqliteShapes = new Set();
+function _sqliteInproc(args, stdin) {
+  if (args.length !== 3 || args[0] !== '-readonly' || args[1] !== '-json' || !stdin.startsWith('.timeout 3000\n')) return null;
+  let sql = stdin.slice('.timeout 3000\n'.length).trim();
+  if (sql.endsWith(';')) sql = sql.slice(0, -1);
+  if (sql === '' || sql.includes(';')) return null;
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(args[2], { readOnly: true });
+    const rows = db.prepare(sql).all();
+    for (const r of rows) for (const v of Object.values(r)) if (typeof v === 'bigint' || v instanceof Uint8Array) return null;
+    return { code: 0, stdout: rows.length ? '[' + rows.map((r) => JSON.stringify(r)).join(',\n') + ']\n' : '', stderr: '' };   // the program prints nothing, not [], when there are no rows
+  } catch { return null; } finally { try { if (db) db.close(); } catch {} }
+}
+function _sqliteExecFile(bin, args, opts, cb) {
+  let inp = '';
+  let ended = false;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    const mine = _sqliteInproc(args, inp);
+    const shape = inp.replace(/'[^']*'/g, "''").replace(/\d+/g, '0');
+    if (mine !== null && _sqliteShapes.has(shape)) { setImmediate(() => cb(null, mine.stdout, mine.stderr)); return; }
+    if (mine !== null) _sqliteShapes.add(shape);
+    const child = _realChildProcess.execFile(bin, args, opts, mine === null ? cb : (err, so, se) => {
+      const same = !err && require('node:util').isDeepStrictEqual(JSON.parse(String(so).trim() || '[]'), JSON.parse(mine.stdout.trim() || '[]'));
+      if (same) cb(null, so, se);
+      else cb(Object.assign(new Error(`the in-process sqlite3 answer differs from the real program's (query shape ${shape.slice(0, 160)}): ${err ? 'the real one failed: ' + String(se).slice(0, 200) : 'rows differ'}`), { code: 97 }), '', '');
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(inp);
+  };
+  return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+}
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
@@ -1008,6 +1083,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
       });
     }
     // The kubectl, op and t3-send stand-ins below answer in this process (the first call of each runs the real script, as for the others): a scan runs them hundreds of times and a start of each costs more than the answer.
+    if (path.basename(String(bin)) === 'sqlite3' && Array.isArray(args) && args[0] === '-readonly') return _sqliteExecFile(bin, args, opts, cb);
     if (bin === kubectlStandIn && Array.isArray(args)) {
       if (!_inprocState.kubectl) { _inprocState.kubectl = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => {
@@ -2669,6 +2745,26 @@ fs.writeFileSync(qScript, [
   "});",
 ].join('\n'));
 const quietBin = fakeBin('quiet', `exec '${process.execPath}' '${qScript}' "$@"`);
+// The same answers in this process after the script's first real run in a scenario (a node start for each of about eighty calls otherwise): the same call log line, agent-check rows, output and exit code.
+_inprocBins.set(quietBin, Object.assign((args, stdin) => {
+  const cfg = JSON.parse(fs.readFileSync(qState, 'utf8'));
+  let input;
+  try { input = JSON.parse(stdin); } catch (e) { return { code: 1, stdout: '', stderr: String((e && e.stack) || e) + '\n' }; }
+  fs.appendFileSync(qCalls, JSON.stringify({ ids: input.threads.map((t) => t.threadId), blob: stdin }) + '\n');
+  const row = (outcome, session) => fs.appendFileSync(acLog, JSON.stringify({ utc: new Date(cfg.now).toISOString(), action: 'quiet', rule: 'quiet-judge', outcome, session }) + '\n');
+  if (cfg.crash) return { code: 1, stdout: '', stderr: '' };
+  if (cfg.garbage) return { code: 0, stdout: 'not json', stderr: '' };
+  const out = { verdicts: [], errors: [] };
+  if (cfg.noKey) { row('error', null); return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' }; }
+  let inRow = 0;
+  for (const t of input.threads) {
+    if (cfg.failAll || (cfg.fail || []).includes(t.threadId)) { row('error', t.threadId); out.errors.push({ threadId: t.threadId, messageId: t.messageId, step: t.step }); if (++inRow >= 2) break; continue; }
+    inRow = 0;
+    const v = (cfg.verdicts || {})[t.threadId] || cfg.default || 'done';
+    row(v, t.threadId); out.verdicts.push({ threadId: t.threadId, messageId: t.messageId, step: t.step, verdict: v });
+  }
+  return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' };
+}, { kind: 'quiet' }));
 let qCfg = {};
 const qWrite = () => fs.writeFileSync(qState, JSON.stringify(qCfg));
 let qSeq = 0;
