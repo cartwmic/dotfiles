@@ -233,6 +233,7 @@ class CompleteTest(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.results(), {"c": "complete_failed:no-project-id"})
         self.assertEqual(posts(self.tick), [])
+        self.assertEqual([r for r in self.plane.requests if r[0] == "PATCH"], [], "nothing is labelled before the ids are checked")
 
     def test_no_complete_on_a_failed_create_and_the_other_tasks_stay_open_too(self):
         self.tasks([task("a", "A", "p1"), task("b", "B", "p1"), task("c", "C", "p1")])
@@ -335,15 +336,56 @@ class CompleteTest(Base):
         self.assertEqual((code, self.results()), (0, {"a": "complete_failed:ticktick-http-500"}))
         self.assertEqual(self.e.last()["counts"]["ticktick_complete_failed"], 1)
         self.tick.world["complete_status"] = None
-        patches = len([r for r in self.plane.requests if r[0] == "PATCH"])
+        self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"), "a failed completion leaves no label")
         self.run_sync()
-        self.assertEqual(len([r for r in self.plane.requests if r[0] == "PATCH"]), patches, "the item is already labelled: the retry makes no second label PATCH")
         self.assertEqual(self.results(), {"a": "completed"})
+        self.assertIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
         self.assertEqual(self.group("a"), "backlog")
         self.tasks([task("b", "B", "p1")])
         self.tick.world["complete_status"] = 403
         self.run_sync()
         self.assertEqual(self.results()["b"], "complete_failed:ticktick-http-403")
+        self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "b", "ticktick"))
+
+    def test_a_refused_completion_leaves_no_label_so_a_hand_completed_task_still_closes_its_item(self):
+        for status in (403, 500):
+            with self.subTest(status=status):
+                self.e.close()
+                Base.setUp(self)
+                self.tasks([task("a", "A", "p1")])
+                self.tick.world["complete_status"] = status
+                code, out, _ = self.run_sync()
+                self.assertEqual((code, self.results()), (0, {"a": "complete_failed:ticktick-http-%d" % status}), out)
+                self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+                self.tasks([])   # the owner completes it by hand: it leaves the open listing
+                self.tick.world["tasks"]["p1/a"] = task("a", "A", "p1", status=2)
+                self.run_sync()
+                self.assertEqual(self.group("a"), "completed", "the close-sync still works")
+
+    def test_an_owner_label_survives_a_failed_completion(self):
+        self.tasks([task("a", "A", "p1")])
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0")
+        self.plane.projects["TT"].labels.append({"id": "lb-own", "name": "mine"})
+        self.item("a")["labels"].append("lb-own")
+        before = list(self.item("a")["labels"])
+        self.tick.world["complete_status"] = 403
+        self.run_sync()
+        self.assertEqual(self.item("a")["labels"], before)
+
+    def test_a_403_stops_the_phase_for_the_run_without_labelling_the_rest(self):
+        self.tasks([task("a", "A", "p1"), task("b", "B", "p1"), task("c", "C", "p1")])
+        self.tick.world["complete_status"] = 403
+        self.run_sync()
+        self.assertEqual(sorted(self.results().values()), ["complete_failed:ticktick-http-403", "complete_failed:ticktick-write-denied", "complete_failed:ticktick-write-denied"])
+        self.assertEqual(len(posts(self.tick)), 1)
+        for k in "abc":
+            self.assertNotIn("ticktick-filed", self.plane.label_names("TT", k, "ticktick"))
+
+    def test_a_bad_id_leaves_no_label_and_makes_no_label_patch(self):
+        self.tasks([task("..", "Odd", "p1")])
+        self.run_sync()
+        self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "..", "ticktick"))
+        self.assertEqual([r for r in self.plane.requests if r[0] == "PATCH"], [])
 
     def test_the_backlog_is_completed_through_the_same_path_in_one_run(self):
         self.tasks([task("a", "A", "p1"), task("b", "B", "p1")], [task("c", "C", "p2")])

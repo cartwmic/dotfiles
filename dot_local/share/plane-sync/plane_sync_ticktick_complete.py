@@ -9,7 +9,8 @@ Each completion and each skip writes one line to the run log: {ts, run_id, comma
 `kept_open:<reason>` or `complete_failed:<error>`. A failure never fails the Plane sync; the task stays open and the next run retries it.
 Switch: PLANE_SYNC_TICKTICK_COMPLETE=0 turns the whole phase off with no other change. PLANE_SYNC_TICKTICK_COMPLETE_LISTS=name,name limits it to those lists (proof only).
 A completed task would otherwise leave the open listing and make the engine close its Plane item, so the item gets the plain label `ticktick-filed` first and the engine
-leaves a filed item alone.
+leaves a filed item alone. A completion that fails takes the label off again, so a task the owner later completes by hand still closes its Plane item.
+A 401 or 403 from TickTick (no write scope) stops the phase for the rest of the run: the other tasks log `complete_failed:ticktick-write-denied` with no label and no call.
 """
 import os
 import urllib.error
@@ -83,6 +84,7 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
         log_line(run, None, None, "phase-skipped:%s" % skip_reason)
         return
     only = list_filter()
+    denied = False
     for key, rec in scope.records.items():
         if only is not None and rec.get("list") not in only:
             continue
@@ -100,7 +102,11 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
             item, result = read_back(plane, project, rec)
             if item is not None:
                 key_name = plane_key(project, item) or key_name
-                result = file_and_complete(plane, project, adapter, rec, item)
+                if denied:
+                    result = "complete_failed:ticktick-write-denied"
+                else:
+                    result = file_and_complete(plane, project, adapter, rec, item)
+                    denied = result in ("complete_failed:ticktick-http-401", "complete_failed:ticktick-http-403")
         if result == "completed":
             counts["ticktick_completed"] += 1
         else:
@@ -109,22 +115,40 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
 
 
 def file_and_complete(plane, project, adapter, rec, item):
-    """Label the item `ticktick-filed` (once), then complete the task. Returns the result string."""
-    try:
-        wanted = project.ensure_labels({FILED_LABEL})[0]
-        if wanted not in (item.get("labels") or []):
-            plane.patch_issue(project.id, item["id"], {"labels": list(item.get("labels") or []) + [wanted]})
-    except BudgetStop:
-        raise
-    except Failure:
-        return "complete_failed:label"
+    """Check the ids, label the item `ticktick-filed` (once), then complete the task. Returns the result string.
+    The label keeps the engine from closing the item when the task leaves the open list, so it must never outlive a failed completion: any failure after this call
+    added the label takes it off again (best effort; a failed take-off is retried by the next run, which labels nothing new and completes or rolls back again)."""
     project_id = rec.get("tt_project_id")
     if not project_id:
         return "complete_failed:no-project-id"
     try:
-        tt_complete(project_id, rec["key"], adapter.token)
-    except TickTickHttp as exc:
-        return "complete_failed:ticktick-http-%s" % exc.status
+        quote(project_id), quote(rec["key"])   # an unusable id is refused before anything is written
     except Failure as exc:
         return "complete_failed:%s" % exc.error_class
-    return "completed"
+    before = list(item.get("labels") or [])
+    added = False
+    try:
+        wanted = project.ensure_labels({FILED_LABEL})[0]
+        if wanted not in before:
+            plane.patch_issue(project.id, item["id"], {"labels": before + [wanted]})
+            added = True
+    except BudgetStop:
+        raise
+    except Failure:
+        return "complete_failed:label"
+    try:
+        tt_complete(project_id, rec["key"], adapter.token)
+    except TickTickHttp as exc:
+        result = "complete_failed:ticktick-http-%s" % exc.status
+    except Failure as exc:
+        result = "complete_failed:%s" % exc.error_class
+    else:
+        return "completed"
+    if added:
+        try:
+            plane.patch_issue(project.id, item["id"], {"labels": before})
+        except BudgetStop:
+            raise
+        except Failure:
+            pass
+    return result
