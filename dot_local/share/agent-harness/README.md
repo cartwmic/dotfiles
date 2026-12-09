@@ -325,12 +325,13 @@ Procedure: when the gate refuses, read what it lists, answer it, run the `commen
 
 ## Seat policy as data (AGENT-34)
 
-`seats/seats.json` says once what each seat is: its playbook, capability class, model and effort, and the Claude Code skill and tool rules. Per-harness files are projections of it, so a model or a keep-list changes in one place. Contract: `seats/CONTRACT.md`. Loader and checker: `scripts/seat_policy.py`.
+`seats/seats.json` (version 2) says once what each seat is, in harness-neutral fields: tool classes, MCP scope, skills, compaction window, advisor and effort. Per-harness mapping hangs off those fields, so a model or a keep-list changes in one place. Contract: `seats/CONTRACT.md`. Loader, validator and conformance matrix (every policy item x claude, antigravity, pi, codex, cursor; each cell `supported`, `limit` or `todo`): `scripts/seat_policy.py`.
 
 - **Claude Code:** `.chezmoitemplates/fleet_seat` reads it and keeps only the skeleton (hooks, env, the homelab allow list, the bundled-skill rules).
 - **Pi:** `.chezmoitemplates/pi_settings_desired` renders the default model, the personal subagent model and the thinking levels from it (an ordered list per profile). `enabledModels`, `packages` and the work profile's `work-glm/<workGlmModelId>` stay literal.
 - **Workflows:** `seats/models.json` (what `load-seat-models.ts` reads) is generated: `python3 scripts/render_seat_models.py`; `--check` fails on drift. Antigravity runs the seats whose model is on Antigravity (the coordinator and planner) and the cross-review reviewer entry, each with the catalog entry's instance.
 - **Proof:** `python3 -m unittest discover -s tests/seat-policy -v`. The `axon-work-computer` render of every seat file and of `pi_settings_desired` is byte for byte what it was before the data moved.
+- **Logs:** `scripts/seat_policy.py` appends one JSON line per run to `$SEAT_POLICY_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy.jsonl`); the conformance suite appends one per run to `$SEAT_POLICY_CONFORMANCE_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy-conformance.jsonl`) and prints it on stderr as `seat-policy-conformance: <json>`. The counts it logs are cells by state, the suite time and the skipped count.
 
 ## Workflow bars, notices and repair loops (personal profile)
 
