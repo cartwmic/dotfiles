@@ -13,6 +13,7 @@
   (run_after, so it runs on every apply and prints nothing when nothing changed) links the skills again and runs refresh_seat_files.sh, which renders every seat file
   again (`chezmoi cat`, so no state lock), and chezmoi sees no drift.
   skillOverrides has no wildcard. A hand-installed skill shows in the listing until the next apply.
+  hindsight-memory (the memory contract's fuller notes; the always-loaded guide is the essentials only) is kept for every seat that can load skills: all but homelab-chat, whose hook denies the Skill tool.
   Keep-lists: the skills the seat called at least once between 2026-11-11 18:00Z and 2026-11-13 (tool-call counts in the token baseline),
   plus reviewing-prs and review-plans for reviewers, using-shartifacts
   for leads and the coordinator, and correcting-repeated-mistakes for every seat (playbook

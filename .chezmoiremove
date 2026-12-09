@@ -254,3 +254,9 @@ bin/herdr-jump
 .local/share/agent-harness/canonical/skills/using-lean-change-provider
 .local/share/agent-harness/canonical/skills/using-policy-document-provider
 .local/share/agent-harness/canonical/skills/desloppify
+
+# Moved 2026-12-09: the hindsight-memory skill (the full memory contract, loaded on demand) was a worker-only skill under the worker folder. It is now a canonical
+# skill, with the guide slimmed to its essentials in every harness's always-loaded file. Source deletion alone leaves the old 8,711-byte skill on every applied host,
+# so chezmoi removes the folder on apply. The canonical skill path is NOT listed here: a revert of that change adds .local/share/agent-harness/canonical/skills/hindsight-memory
+# here, and that line must come out again on any later re-land (tests/t3-hub fails while a canonical skill is also listed in this file).
+.claude/fleet/worker/.claude/skills/hindsight-memory

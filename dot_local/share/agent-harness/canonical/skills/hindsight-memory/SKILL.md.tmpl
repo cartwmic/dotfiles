@@ -1,0 +1,63 @@
+---
+name: hindsight-memory
+description: Use before you call any hindsight memory tool (recall, reflect, retain, sync_retain, list_memories, get_memory, list_tags, list_documents). It holds the memory contract - when to recall and retain, how to tag, the #remember and #skip markers, and what never to store.
+---
+
+{{ include "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md" }}
+
+---
+
+## Reference notes
+
+These add to the rules above. The rules above are the contract; the notes below are examples and detail.
+
+### Auto-recall (Pi only)
+
+In Pi an extension recalls before your turn and injects a `<hindsight_memories>` block, and retains after your turn. Use the block; do not `recall` the same ground unless the request goes wider or deeper. In Claude Code, Codex, Gemini and Cursor there is no hook, so the tools are the only mechanism. In Pi, `#skip` also means do not rely on auto-retain: note it, but store nothing.
+
+### The tools
+
+Hindsight is not a key-value store. It extracts facts from what you give it, consolidates them into deduplicated observations, and synthesizes answers with the bank's configured personality (skeptical, literal, flags superseded decisions). `list_memories`, `list_tags`, `get_memory` and `list_documents` are for browsing and debugging, not routine work. The mental-model and directive tools are managed out of band: do not touch them unless asked.
+
+After `retain`, the fact is not searchable yet. Do not `retain` and then `recall` the same fact in one turn; use `sync_retain` if you must.
+
+### recall or reflect
+
+Use `reflect` when the question needs a judgment over many facts rather than a lookup: "what do we usually do for X", design trade-offs, security, architecture or auth questions.
+
+| The user says | Tool |
+|---|---|
+| "What did we decide about…", "Remind me how we…", "Remember when…" | `reflect` |
+| "Similar to what we did…", "Like we used for…" | `recall` |
+| "Continue with…", "Next step on…", "Pick up where we left off…" | `recall` |
+| A non-trivial architecture, security, database or auth design | `reflect` |
+
+When you recall, search by repo or branch terms if you are in a repo, bias toward recent facts unless the question is historical, and ask for about 5 to 10 results. More is noise.
+
+### What to retain
+
+| Pattern | Examples |
+|---|---|
+| The user makes a choice | a decision, a trade-off, a pin |
+| A defect is found or fixed | the cause, the fix, the regression |
+| A non-obvious discovery | a gotcha, "turns out…" |
+| Something built or configured | a schema, a config, an integration shape |
+| The user flags something as critical | "remember this", "note that" |
+| Project background | people, goals |
+
+Write the fact plainly. Hindsight does its own extraction, so there is no memory type to set. Say when a new decision reverses an earlier one ("supersedes the previous pin"), so the bank can flag the old one. When recalled memories conflict, prefer the most recent and call out the superseded one.
+
+### What not to retain
+
+- Transient state: the current branch, scratch paths, ephemeral ids, raw command or debug output.
+- Approaches that were tried and dropped.
+- Mechanical edits with no decision behind them (reformatting, lint fixes, renames).
+- Pleasantries, and trivia the user could re-derive in seconds.
+- Anything under `#skip`, or that the user told you not to remember.
+- Secret values. Internal hostnames, service names and file paths are useful context: keep them.
+
+### Style
+
+- Do not ask permission for a routine retain. Store it and say so briefly: "Retained that decision."
+- Ask only when the content is sensitive, unusually broad, or you doubt it generalizes.
+- When a recall or reflect finds something that shapes your answer, say so first: "From prior context: …".

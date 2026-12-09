@@ -21,7 +21,7 @@
 # axon playbook repo:      {{ dig "axonPlaybook" "repo" "" . | sha256sum }}
 {{ $skillsRoot := joinPath .chezmoi.sourceDir "dot_local/share/agent-harness/canonical/skills" -}}
 {{ $skills := list -}}
-{{ range (glob (joinPath $skillsRoot "*/SKILL.md") | sortAlpha) -}}
+{{ range (concat (glob (joinPath $skillsRoot "*/SKILL.md")) (glob (joinPath $skillsRoot "*/SKILL.md.tmpl")) | sortAlpha) -}}
 {{   $skills = append $skills (trimPrefix $skillsRoot .) -}}
 {{ end -}}
 # canonical/skills:        {{ $skills | join "\n" | sha256sum }}
