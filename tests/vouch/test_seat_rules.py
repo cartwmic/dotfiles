@@ -183,6 +183,8 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         for name in rule_tiers.RULE_FILES + (rule_tiers.SIDECAR, "canonical/instructions/profile-work.md"):
             (base / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / rule_tiers.BASE / name, base / name)
+        (self.repo / "dot_claude").mkdir(parents=True, exist_ok=True)
+        shutil.copy(REAL / "dot_claude/modify_settings.json.tmpl", self.repo / "dot_claude/modify_settings.json.tmpl")  # cites P-24 at :113, so the citation check has a live citer
         for enforcer in {r["enforcer"].split(":")[0] for r in rule_tiers.records(REAL)[0] if r["enforcer"]}:
             (self.repo / enforcer).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / enforcer, self.repo / enforcer)
@@ -303,6 +305,10 @@ class RuleTiersCatchBreaches(unittest.TestCase):
     def test_lag_above_max_lag(self):
         self.set_rule("S-SCOUT-04", should_be=3)
         self.assertProblem("lag is %d, above max_lag %d" % (json.loads((self.base / rule_tiers.SIDECAR).read_text())["max_lag"] + 1, json.loads((self.base / rule_tiers.SIDECAR).read_text())["max_lag"]))
+
+    def test_fault_2_a_renamed_id_still_cited_elsewhere_fails_the_citation_check(self):
+        self.set_rule("P-24", id="P-99")
+        self.assertProblem("dot_claude/modify_settings.json.tmpl:113 cites P-24, which no rule has")
 
     def test_a_note_for_an_id_nobody_has(self):
         self.sidecar(lambda d: d["notes"].update({"S-GONE-01": "x"}))

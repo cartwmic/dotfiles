@@ -189,6 +189,35 @@ def tag_problems(repo):
     return problems
 
 
+CITED_ID = re.compile(r"\b(?:P-\d{2,}|A-\d{2,}|T-(?:SEATS|BAR)-\d{2,}|S-(?:BUILDER|COMPUTER|COORDINATOR|LEAD|PLANNER|REVIEWER|SCOUT)-\d{2,})\b")
+SCAN_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "gold"}
+SCAN_SKIP_PREFIXES = ("tests/auditing-obligations/fixtures/", "dot_local/share/terminal-review-recording/assets/")
+SCAN_SKIP_FILES = ("tests/vouch/test_seat_rules.py",)  # the checker's own fault suite: it cites synthetic ids on purpose
+SCAN_SKIP_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".gz", ".mp4", ".woff", ".woff2", ".ttf", ".ico", ".pyc", ".db", ".sqlite", ".bin")
+
+
+def citation_problems(repo, sidecar):
+    """Every rule id cited anywhere in the repo (a rule's id is a handle others write down) must be an id in the sidecar. A reword that drops or renames a rule fails here."""
+    ids = {e.get("id") for e in sidecar.get("rules", [])}
+    problems = []
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in SCAN_SKIP_DIRS]
+        for name in files:
+            path = Path(root) / name
+            rel = path.relative_to(repo).as_posix()
+            if rel in SCAN_SKIP_FILES or rel.startswith(SCAN_SKIP_PREFIXES) or name.endswith(SCAN_SKIP_SUFFIXES):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for number, line in enumerate(text.split("\n"), 1):
+                for cited in CITED_ID.findall(line):
+                    if cited not in ids:
+                        problems.append("%s:%d cites %s, which no rule has (a rule id must be an id in %s)" % (rel, number, cited, SIDECAR))
+    return problems
+
+
 def check_rows(repo, rows, sidecar):
     problems, seen = [], Counter()
     for row in rows:
@@ -234,7 +263,7 @@ def lagging(rows):
 def check(repo=REPO):
     """The list of problems (empty when the labels are whole)."""
     rows, problems, sidecar = records(repo)
-    return tag_problems(repo) + problems + check_rows(repo, rows, sidecar)
+    return tag_problems(repo) + problems + check_rows(repo, rows, sidecar) + citation_problems(repo, sidecar)
 
 
 def matrix(rows):
