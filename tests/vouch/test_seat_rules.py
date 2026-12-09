@@ -175,9 +175,15 @@ class RuleTiers(unittest.TestCase):
         for name in rule_tiers.NO_TAG_FILES:
             self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / name).read_text(encoding="utf-8"), name)
 
-    def test_the_command_line_check_exits_0_when_whole(self):
-        done = inproc.run(Path(rule_tiers.__file__), "check", timeout=60)
-        self.assertEqual((done.returncode, done.stdout.strip()), (0, "rule-tiers: every rule is labelled"))
+    def test_the_command_line_check_exits_0_when_whole_and_logs_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "rule-tiers.jsonl"
+            env = dict(os.environ, RULE_TIERS_LOG=str(log))
+            done = inproc.run(Path(rule_tiers.__file__), "check", env=env, timeout=60)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, "rule-tiers: every rule is labelled"), done.stderr)
+            line = json.loads(log.read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"], line["problem_count"]), ("check", "ok", 0, 0), line)
+        self.assertEqual(line["problem_groups"], {"tier-tag": 0, "sidecar": 0, "row": 0, "citation": 0})
 
     def test_a_list_item_takes_its_indented_continuation_lines(self):
         found = rule_tiers.units("seats/x.md", "- first rule\n  carries on here\n- second rule")
@@ -472,6 +478,42 @@ class RuleTiersCatchBreaches(unittest.TestCase):
             self.assertEqual(rule_tiers.main(["rule_tiers.py"]), 2)
         self.assertIn("GITHUB_STEP_SUMMARY", err.getvalue())
 
+    def test_the_check_command_logs_a_refusal_with_the_count_and_the_strings_of_each_rule_that_fired(self):
+        entry, unit = self.unit_of("S-SCOUT-04")
+        self.edit("seats/scout.md", unit.text, unit.text + " Check it three times.")  # an orphan and an unlabelled unit: the sidecar group
+        (self.repo / "notes.md").write_text("see S-BUILDER-99 for the old rule\n", encoding="utf-8")  # a citation of an id nobody has
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(rule_tiers, "REPO", self.repo):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "check"]), 1)
+        line = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"]), ("check", "refused", 1), line)
+        self.assertEqual(line["problem_groups"]["tier-tag"], 0)
+        self.assertGreater(line["problem_groups"]["sidecar"], 0)
+        self.assertEqual(line["problem_groups"]["citation"], 1)
+        self.assertEqual(line["problem_count"], sum(line["problem_groups"].values()))
+        self.assertTrue(any("S-BUILDER-99" in p for p in line["problems"]["citation"]), line["problems"])
+        self.assertTrue(any("no label" in p for p in line["problems"]["sidecar"]), line["problems"])
+
+    def test_a_check_that_cannot_read_the_sidecar_exits_2_and_is_logged(self):
+        (self.base / rule_tiers.SIDECAR).write_text("{ not json", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), patch.object(rule_tiers, "REPO", self.repo):
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "check"]), 2)
+        line = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["outcome"], line["exit_code"]), ("check", "error", 2), line)
+        self.assertTrue(line["error"], line)
+
+    def test_a_bad_check_or_top_level_command_line_is_logged_with_exit_2(self):
+        log = Path(os.environ["RULE_TIERS_LOG"])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "check", "extra"]), 2)
+            self.assertEqual(rule_tiers.main(["rule_tiers.py", "bogus"]), 2)
+            self.assertEqual(rule_tiers.main(["rule_tiers.py"]), 2)
+        check, bogus, none = (json.loads(line) for line in log.read_text().splitlines()[-3:])
+        self.assertEqual((check["event"], check["outcome"], check["exit_code"]), ("check", "error", 2), check)
+        self.assertEqual((bogus["event"], bogus["outcome"], bogus["exit_code"], bogus["command"]), ("usage", "error", 2, "bogus"), bogus)
+        self.assertEqual((none["event"], none["outcome"], none["command"]), ("usage", "error", None), none)
+        self.assertIn("unknown or missing subcommand: bogus", err.getvalue())
+        self.assertIn("GITHUB_STEP_SUMMARY", err.getvalue())
+
 
 class TrailerCheck(unittest.TestCase):
     """`check-trailer` on throwaway git repos (the only file is the sidecar): a re-key says why, a delete-then-re-add cannot hide one, and the
@@ -528,6 +570,27 @@ class TrailerCheck(unittest.TestCase):
         code, text, record = self.check(base, head)
         self.assertEqual((code, record["outcome"]), (1, "refused"), text)
         self.assertEqual((record["rekeyed_ids"], record["net_rekeyed_ids"]), ([], ["S-BUILDER-01"]), text)
+
+    def test_fault_6c_a_split_is_refused_even_when_another_commit_in_the_range_carries_a_rekey(self):
+        # B is deleted and re-added with new text, unmarked; A is re-keyed properly in between. A's marker must not cover B's split.
+        base = self.commit([rule("S-BUILDER-01", "seats/builder.md", "a1"), rule("S-BUILDER-02", "seats/builder.md", "b1")], "Label two builder rules")
+        self.commit([rule("S-BUILDER-01", "seats/builder.md", "a2"), rule("S-BUILDER-02", "seats/builder.md", "b1")], "Reword A\n\nRekey: auto")
+        self.commit([rule("S-BUILDER-01", "seats/builder.md", "a2")], "Delete the B label")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "a2"), rule("S-BUILDER-02", "seats/builder.md", "b2")], "Re-add the B label with new text")
+        code, text, record = self.check(base, head)
+        self.assertEqual((code, record["outcome"]), (1, "refused"), text)
+        # A is re-keyed properly (its own commit says so); B is the split. Only B is refused.
+        self.assertEqual((record["rekeyed_ids"], record["net_rekeyed_ids"]), (["S-BUILDER-01"], ["S-BUILDER-01", "S-BUILDER-02"]), text)
+        self.assertIn("refused: S-BUILDER-02 re-keyed", text)
+        self.assertNotIn("refused: S-BUILDER-01", text)
+
+    def test_a_split_passes_when_the_commit_that_re_adds_the_label_says_why(self):
+        base = self.commit([rule("S-BUILDER-01", "seats/builder.md", "a1"), rule("S-BUILDER-02", "seats/builder.md", "b1")], "Label two builder rules")
+        self.commit([rule("S-BUILDER-01", "seats/builder.md", "a1")], "Delete the B label")
+        head = self.commit([rule("S-BUILDER-01", "seats/builder.md", "a1"), rule("S-BUILDER-02", "seats/builder.md", "b2")],
+                           "Re-add the B label with new text\n\nRekey: manual")
+        code, text, record = self.check(base, head)
+        self.assertEqual((code, record["outcome"], record["net_rekeyed_ids"]), (0, "ok", ["S-BUILDER-02"]), text)
 
     def test_fault_7a_pre_migration_history_never_counts_toward_the_window(self):
         self.commit([rule("A-01", "canonical/instructions/AGENTS.md", "h1")], "Pre-migration: label an AGENTS rule")

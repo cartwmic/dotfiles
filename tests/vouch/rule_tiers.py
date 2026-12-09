@@ -33,8 +33,9 @@ for an id nobody has; a required audit id (R16, L22, L23) missing from the unit 
 Exit codes: check and rekey: 0 when clean or written, 1 when a problem or a pending pair remains, 2 for bad arguments or an I/O error.
 check-trailer: 0 when every re-key says why, 1 when one does not (refused), 2 for bad arguments or a git error.
 Log: log_path() (RULE_TIERS_LOG, else $XDG_STATE_HOME/agent-harness/rule-tiers.jsonl, else ~/.local/state/agent-harness/rule-tiers.jsonl), one JSON line per
-`report --log`, per `rekey` and per `check-trailer` (and per bad command line of those two). Each line has ts, outcome and the ids; a log write that fails never changes
-the exit code. In CI, check-trailer also appends the record to $GITHUB_STEP_SUMMARY.
+`check`, `report --log`, `rekey` and `check-trailer` run, and one per bad command line (an unknown or missing subcommand is event `usage`). Each line has ts,
+outcome and the ids; a check line also counts the problems of each rule that fired (tier-tag, sidecar, row, citation) and keeps their first strings. A log write
+that fails never changes the exit code. In CI, check-trailer also appends the record to $GITHUB_STEP_SUMMARY.
 """
 import hashlib
 import json
@@ -268,10 +269,23 @@ def lagging(rows):
     return [r for r in rows if r["actual"] in TIERS and r["should"] in TIERS and r["actual"] > r["should"]]
 
 
-def check(repo=REPO):
-    """The list of problems (empty when the labels are whole)."""
+CHECK_GROUPS = ("tier-tag", "sidecar", "row", "citation")
+
+
+def check_groups(repo=REPO):
+    """The problems in four groups, in the order check() prints them: a [tier: tag in a rule file; a sidecar or pairing problem; a row problem (tiers,
+    enforcers, notes, required audits, lag); a broken id citation. The group tells the log which refusal rule fired."""
     rows, problems, sidecar = records(repo)
-    return tag_problems(repo) + problems + check_rows(repo, rows, sidecar) + citation_problems(repo, sidecar)
+    return {"tier-tag": tag_problems(repo), "sidecar": problems, "row": check_rows(repo, rows, sidecar), "citation": citation_problems(repo, sidecar)}
+
+
+def flat(groups):
+    return [problem for group in CHECK_GROUPS for problem in groups[group]]
+
+
+def check(repo=REPO):
+    """The list of problems (empty when the labels are whole). Writes nothing."""
+    return flat(check_groups(repo))
 
 
 def matrix(rows):
@@ -411,9 +425,26 @@ def finish(record, started, outcome, code, text="", error=None):
     return code, (text or ("%s error: %s" % (record["event"], error)))
 
 
-def usage_error(event, message, **fields):
-    """A bad command line is a logged error too (design principle 14): the record says what was passed, and the exit code is 2."""
-    return finish(new_record(event, **fields), time.monotonic(), "error", 2, text=message, error=message)
+def usage_error(event, message, error=None, **fields):
+    """A bad command line is a logged error too (design principle 14): the record says what was passed, and the exit code is 2. `error` is the short
+    reason kept in the record; the message (what the user reads) defaults to it."""
+    return finish(new_record(event, **fields), time.monotonic(), "error", 2, text=message, error=error or message)
+
+
+def run_check(repo=REPO):
+    """`check` as the command runs it: the verdict and one log line. The line counts the problems of each rule that fired and keeps the first 20
+    strings of each, so a citation problem is not hidden behind a pile of labels. A sidecar that cannot be read is an error (exit 2), not a traceback."""
+    started = time.monotonic()
+    record = new_record("check")
+    try:
+        groups = check_groups(repo)
+    except (OSError, ValueError) as error:
+        return finish(record, started, "error", 2, error=str(error))
+    counts = {group: len(groups[group]) for group in CHECK_GROUPS}
+    record.update(problem_count=sum(counts.values()), problem_groups=counts, problems={g: groups[g][:20] for g in CHECK_GROUPS if groups[g]})
+    if record["problem_count"]:
+        return finish(record, started, "refused", 1, text="\n".join(flat(groups)))
+    return finish(record, started, "ok", 0, text="rule-tiers: every rule is labelled")
 
 
 def summarise(record):
@@ -447,6 +478,13 @@ def moved_ids(before, after):
     return sorted(i for i in old if i in new and old[i] != new[i])
 
 
+def changed_ids(before, after):
+    """Every id whose entry differs between two sides: its text moved, or the id was deleted or added. Each of those touches the id."""
+    old = {e.get("id"): e.get("text_sha256") for e in before or []}
+    new = {e.get("id"): e.get("text_sha256") for e in after or []}
+    return {i for i in old.keys() | new.keys() if old.get(i) != new.get(i)}
+
+
 def rekey_marks(commit, cwd=None):
     """The `Rekey: auto` / `Rekey: manual` values in a commit's message, lower case."""
     message = commit_range.git("log", "-1", "--format=%B", commit, cwd=cwd)
@@ -463,16 +501,23 @@ def trailer_check(base, head, cwd, record):
     delete in one commit and a re-add in the next is one re-key). The window on BASE is printed and logged, never a refusal."""
     base_sha, head_sha = (commit_range.git("rev-parse", "--verify", "--quiet", rev + "^{commit}", cwd=cwd).strip() for rev in (base, head))
     commits = commit_range.git("rev-list", "--first-parent", "--no-merges", "--reverse", base_sha + ".." + head_sha, cwd=cwd).split()
-    missing, rekeyed = [], set()
+    missing, rekeyed, marked = [], set(), set()  # marked: every id that a commit carrying a Rekey line touched (moved, deleted or added)
     for commit in commits:
-        moved = moved_ids(sidecar_at(commit + "^", cwd), sidecar_at(commit, cwd))
+        before, after = sidecar_at(commit + "^", cwd), sidecar_at(commit, cwd)
+        touched = changed_ids(before, after)
+        marks = rekey_marks(commit, cwd) if touched else set()
+        if marks:
+            marked |= touched
+        moved = moved_ids(before, after)
         if moved:
             rekeyed.update(moved)
-            if not rekey_marks(commit, cwd):
+            if not marks:
                 missing.append(commit)
     merge_base = commit_range.git("merge-base", base_sha, head_sha, cwd=cwd).strip()
     net = moved_ids(sidecar_at(merge_base, cwd), sidecar_at(head_sha, cwd))
-    net_unmarked = bool(net) and not any(rekey_marks(commit, cwd) for commit in commits)
+    # An id that is not re-keyed in one commit (a delete in one, a re-add in another) needs a Rekey line on a commit that touched that id: a line on an
+    # unrelated commit in the range does not cover it.
+    net_unmarked = sorted(i for i in net if i not in rekeyed and i not in marked)
     window = {"commits": 0, "manual": 0, "auto": 0, "unmarked": 0}
     walked = commit_range.git("log", "--first-parent", "--no-merges", "--format=%H", "-n", "20", base_sha, "--", *[":(top)" + p for p in RULE_PATHS], cwd=cwd).split()
     for commit in walked:
@@ -497,14 +542,15 @@ def trailer_check(base, head, cwd, record):
     if missing:
         lines.append("refused: %d commit(s) re-key a label with no `Rekey: auto` or `Rekey: manual` line: %s" % (len(missing), ", ".join(c[:12] for c in missing)))
     if net_unmarked:
-        lines.append("refused: %s re-keyed across this range (a delete and a re-add count), and no commit in it says `Rekey: auto` or `Rekey: manual`" % ", ".join(net))
+        lines.append("refused: %s re-keyed across this range by a delete and a re-add, and no commit that touched it says `Rekey: auto` or `Rekey: manual`"
+                     % ", ".join(net_unmarked))
     if not lines:
         lines.append("check-trailer: ok (%d commit(s) checked; re-keyed: %s)" % (len(commits), ", ".join(sorted(rekeyed)) or "none"))
     lines.append("rekey-window (last %d post-migration commits touching rule files on %s): manual=%d (unmarked=%d) auto=%d"
                  % (window["commits"], base, window["manual"], window["unmarked"], window["auto"]))
     if window["manual"] >= 3:
         lines.append("WARNING: course-change threshold reached (manual=%d >= 3)" % window["manual"])
-    refused = bool(missing) or net_unmarked
+    refused = bool(missing or net_unmarked)
     record["outcome"] = "refused" if refused else "ok"
     return (1 if refused else 0), "\n".join(lines)
 
@@ -525,9 +571,13 @@ def check_trailer(base, head, cwd=None):
 def main(argv):
     args = argv[1:]
     if args[:1] == ["check"]:
-        problems = check()
-        print("\n".join(problems) if problems else "rule-tiers: every rule is labelled")
-        return 1 if problems else 0
+        if len(args) != 1:
+            code, text = usage_error("check", "usage: rule_tiers.py check   (it takes no arguments; got: %s)" % " ".join(args[1:]))
+            print(text, file=sys.stderr)
+            return code
+        code, text = run_check(REPO)
+        print(text, file=sys.stderr if code == 2 else sys.stdout)
+        return code
     if args[:1] == ["report"]:
         print(report(log="--log" in args))
         return 0
@@ -559,8 +609,11 @@ def main(argv):
         code, text, _ = check_trailer(args[1], args[2], cwd=REPO)
         print(text)
         return code
-    print(__doc__.split("\n\n")[-1], file=sys.stderr)
-    return 2
+    command = args[0] if args else None
+    error = "unknown or missing subcommand: %s" % (command or "(none)")
+    code, text = usage_error("usage", error + "\n" + __doc__.split("\n\n")[-1], error=error, command=command)
+    print(text, file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
