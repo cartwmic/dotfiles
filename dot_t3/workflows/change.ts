@@ -360,6 +360,17 @@ function parseWorktreeList(stdout: string): { path: string; branch: string }[] {
   }
   return entries;
 }
+// #1580 adopt runs: the pure payload rules. A non-empty string is the refusal; null is a valid payload. Git and record checks are journaled steps in the run.
+export function adoptPayloadError(p: { adoptBranch?: string; priorRecord?: string; branch?: string; slices?: unknown[] }): string | null {
+  if (p.adoptBranch === undefined) return p.priorRecord !== undefined ? "priorRecord needs adoptBranch: an earlier record is only inherited by an adopt run" : null;
+  const branch = p.adoptBranch.trim();
+  if (!branch) return "adoptBranch is blank";
+  if (branch === "main" || branch === "master") return `adoptBranch is ${branch}: an adopt run reviews a branch of its own, never the base`;
+  if (p.branch !== undefined) return "adoptBranch cannot be combined with branch: the adopted branch is the run's branch";
+  if (p.slices !== undefined) return "adoptBranch cannot be combined with slices: an adopt run does not build";
+  if (p.priorRecord !== undefined && !p.priorRecord.trim()) return "priorRecord is blank";
+  return null;
+}
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
 }
@@ -1012,6 +1023,8 @@ workflow(
       bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       parallel: Schema.optionalKey(Schema.Boolean),
       slices: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String, goal: Schema.String }))),
+      adoptBranch: Schema.optionalKey(Schema.String), // #1580: adopt this existing local branch (no plan, no build; the same reviews and record for its head)
+      priorRecord: Schema.optionalKey(Schema.String), // an earlier completed change record whose approved intent an adopt run inherits
     }),
     returns: Schema.Struct({
       name: Schema.String,
@@ -1044,8 +1057,27 @@ workflow(
     notifyThreadId?: string;
     parallel?: boolean;
     slices?: SliceSpec[];
+    adoptBranch?: string;
+    priorRecord?: string;
   }, run?: { id: string }) {
     const repoPath = payload.projectPath || payload.project;
+    // #1580: an adopt run starts from an existing branch and skips explore, plan, plan review and build. A payload without the adopt keys is a normal run, unchanged.
+    const isAdopt = payload.adoptBranch !== undefined || payload.priorRecord !== undefined;
+    let adoptStarted: { startedAtMs: number } | null = null;
+    let adoptSummaryLogged = false;
+    let adoptPre: { ok: boolean; outcome: string; detail: string; baseRef: string; baseSha: string; pinnedHead: string; workDir: string } | null = null;
+    // What the adopt stage row says: the head read at the start, the owner's wait (the journaled answer), whether an earlier record was inherited, and the compact reviewer verdicts.
+    let adoptHead = "";
+    let adoptOwnerWaitMs = 0;
+    let adoptInherited = false;
+    let adoptPriorPath = "";
+    let adoptPriorRun = "";
+    let adoptPriorHead = "";
+    let adoptVerdicts: Array<{ name: string; verdict: string }> = [];
+    // Who approved the intent an adopt record carries: the earlier record ("inherited-record"), the owner at the adopt gate ("owner-gate"), or no gate on the personal bar ("personal-bar").
+    let adoptIntentApprovedBy = "";
+    // True when an earlier record already holds the approved intent (load-prior-record): the adopt gate is then not asked again.
+    let inheritedIntentApproval = false;
     // T3's id for this run (the same `end.id` `onEnd` gets): the key of the run's state file. Absent (an engine that passes none), there is no file and `onEnd` has nothing to act on.
     const t3RunId = run?.id ? String(run.id) : undefined;
 
@@ -1108,6 +1140,33 @@ workflow(
             }),
           );
         }
+        if (isAdopt && !adoptSummaryLogged) {
+          adoptSummaryLogged = true;
+          yield* step(
+            "log-adopt-summary",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const endedMs = Date.now();
+              const startedMs = adoptStarted ? adoptStarted.startedAtMs : endedMs;
+              const wallMs = Math.max(0, endedMs - startedMs);
+              const machineMs = Math.max(0, wallMs - adoptOwnerWaitMs);
+              appendStageLog(payload.name, "adopt", result.outcome, wallMs, {
+                owner_wait_ms: adoptOwnerWaitMs,
+                machine_duration_ms: machineMs,
+                started_at: new Date(startedMs).toISOString(),
+                ended_at: new Date(endedMs).toISOString(),
+                t3_run: t3RunId ?? null,
+                branch: payload.adoptBranch?.trim() ?? null,
+                head: adoptHead || null,
+                base_sha: adoptPre?.baseSha || null,
+                inherited_record: adoptInherited,
+                prior_record: adoptPriorPath || null,
+                reviews: adoptVerdicts,
+              });
+              return { ok: true };
+            }),
+          );
+        }
         yield* closePlane(result);
         yield* notifyRunEnd(owner, result);
         removeRunState(t3RunId);
@@ -1128,6 +1187,7 @@ workflow(
           }),
         );
       });
+    adoptStarted = isAdopt ? yield* markStageStart("mark-adopt-start") : null;
     const thread = yield* resolveThread(payload.notifyThreadId);
     owner.threadId = thread.threadId;
     owner.threadSource = thread.source;
@@ -1171,6 +1231,18 @@ workflow(
     }
 
     // The verify timeout is checked before any agent starts. An invalid value fails closed: guessing a default would hide the caller's mistake.
+    const adoptError = adoptPayloadError(payload);
+    if (adoptError) {
+      yield* step(
+        "log-bad-adopt-payload",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "bad-payload", undefined, { detail: adoptError });
+          return { ok: true };
+        }),
+      );
+      return yield* finish({ name: payload.name, outcome: "bad-payload", worktreePath: "", branch: "", summary: adoptError });
+    }
     const verifyTimeout = resolveVerifyTimeout(payload.verifyTimeoutMs);
     if (!verifyTimeout.ok) {
       yield* step(
@@ -1275,15 +1347,151 @@ workflow(
     const reportLine = (stage: string) =>
       `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(payload.name)} ${shq(stage)} builder "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.\n\n`;
 
+    // #1580 adopt: an earlier record (`priorRecord`) is used only when it proves what it claims. The file must be the change record of the run it names, inside change-records/; it must be
+    // complete, pass every review and name this branch; and workflows.jsonl must hold its history (the repo and bar, the record written for its head, the end `completed`, and on the
+    // shared bar an owner's approval). Anything else fails closed: an adopt run never falls back to a weaker reading. A trusted record can lend its intent (a vouched file, or stored text).
+    const priorInh = isAdopt
+      ? yield* step(
+        "load-prior-record",
+        {
+          returns: Schema.Struct({
+            ok: Schema.Boolean,
+            outcome: Schema.String,
+            detail: Schema.String,
+            name: Schema.String,
+            path: Schema.String,
+            head: Schema.String,
+            intentFile: Schema.String,
+            intentSha: Schema.String,
+            storedIntent: Schema.String,
+            approved: Schema.Boolean,
+            intentOverrideJson: Schema.String,
+            intentShartifactId: Schema.String,
+          }),
+        },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const empty = { ok: true, outcome: "none", detail: "", name: "", path: "", head: "", intentFile: "", intentSha: "", storedIntent: "", approved: false, intentOverrideJson: "", intentShartifactId: "" };
+          const fail = (outcome: string, detail: string) => {
+            appendStageLog(payload.name, "load-prior-record", outcome, Date.now() - t0, { detail: detail.slice(0, 240) });
+            return { ...empty, ok: false, outcome, detail };
+          };
+          // An adopt run never overwrites a record: its own slot must be free (a replay does not run this step again: it is journaled).
+          if (fs.existsSync(changeRecordPath(payload.name))) return fail("bad-payload", `a change record for ${payload.name} already exists: an adopt run never overwrites a record`);
+          const priorRaw = payload.priorRecord?.trim() ?? "";
+          if (!priorRaw) return empty;
+          const s = (v: unknown) => (typeof v === "string" ? v : "");
+          let priorReal = "";
+          let prior: any;
+          try {
+            priorReal = fs.realpathSync(path.resolve(priorRaw));
+            prior = JSON.parse(fs.readFileSync(priorReal, "utf8"));
+          } catch {
+            return fail("adopt-failed", `priorRecord ${priorRaw} is not a readable change record`);
+          }
+          const name = s(prior?.name);
+          const head = s(prior?.head).toLowerCase();
+          if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
+          if (!Array.isArray(prior.reviews) || prior.reviews.length === 0 || !prior.reviews.every((r: any) => r && r.verdict === "pass")) return fail("adopt-failed", "priorRecord does not hold a pass from every reviewer");
+          let slotReal = "";
+          try {
+            slotReal = fs.realpathSync(changeRecordPath(name));
+          } catch {
+            slotReal = "";
+          }
+          if (!slotReal || slotReal !== priorReal) return fail("adopt-failed", `priorRecord is not the change record of run ${name} inside change-records/`);
+          const branch = payload.adoptBranch?.trim() ?? "";
+          if (s(prior.branch) !== branch) return fail("adopt-failed", `priorRecord is for branch ${s(prior.branch)}, not ${branch}`);
+          const priorItem = s(prior.planeItem).trim().toLowerCase();
+          if (priorItem && priorItem !== (payload.planeItem ?? "").trim().toLowerCase()) return fail("adopt-failed", `priorRecord is for Plane item ${priorItem}, not ${payload.planeItem ?? "(none)"}`);
+          if (slugify(name) === slugify(payload.name)) return fail("bad-payload", "priorRecord has the same name as this run");
+          const intentFile = s(prior.intentFile);
+          const intentSha = s(prior.intentSha);
+          if (!intentFile !== !intentSha) return fail("adopt-failed", "priorRecord has an intent file without its digest, or a digest without a file");
+          if (prior.intentOverride && !s(prior.intentOverride.reason).trim()) return fail("adopt-failed", "priorRecord has an intent override with no reason");
+          // The check-in must be one merge-gate accepts for that head (validateChangeRecord in merge-gate.ts): a valid state, the same head unless not-applicable, and a reason when signed off.
+          const pc = prior.checkin;
+          if (!pc || typeof pc !== "object" || !["passed", "signed-off", "not-applicable"].includes(pc.state)) return fail("adopt-failed", "priorRecord has no valid check-in state");
+          if (pc.state !== "not-applicable" && s(pc.head).toLowerCase() !== head) return fail("adopt-failed", "priorRecord's check-in covered a different head than the record");
+          if (pc.state === "signed-off" && !s(pc.reason).trim()) return fail("adopt-failed", "priorRecord's check-in was signed off with no reason");
+          const storedIntent = intentFile ? "" : (s(prior.approvedIntentText) || s(prior.intentText)).trim();
+          // The run's own history, from workflows.jsonl (rows of this run only).
+          let rows: Array<Record<string, any>> = [];
+          try {
+            rows = fs.readFileSync(workflowLogPath(), "utf8").split("\n").flatMap((l) => {
+              try {
+                const row = JSON.parse(l);
+                return row && row.workflow === "change" && row.run === name ? [row] : [];
+              } catch {
+                return [];
+              }
+            });
+          } catch {
+            rows = [];
+          }
+          const samePath = (p: string) => {
+            try {
+              return fs.realpathSync(p) === priorReal;
+            } catch {
+              return false;
+            }
+          };
+          const resolved = rows.find((r) => r.stage === "resolve-bar" && r.outcome === "bar-resolved");
+          const wrote = rows.find((r) => r.stage === "change-record" && r.outcome === "written" && s(r.head).toLowerCase() === head && samePath(s(r.path)));
+          if (!resolved || resolved.repo !== barRes.repo) return fail("adopt-failed", `run ${name} is not in this repo's history (no resolve-bar row for ${barRes.repo})`);
+          if (bar === "shared" && resolved.bar !== "shared") return fail("adopt-failed", `run ${name} ran on the ${resolved.bar} bar: a shared-bar adopt run does not inherit it`);
+          if (!wrote) return fail("adopt-failed", `workflows.jsonl has no change-record row for run ${name} at head ${head.slice(0, 12)} that names priorRecord`);
+          if (!rows.some((r) => r.stage === "end" && r.outcome === "completed")) return fail("adopt-failed", `run ${name} has no end row with outcome completed`);
+          const approvedBefore = rows.some((r) => (r.stage === "plan-approval" || r.stage === "adopt-approval") && r.outcome === "approved") || wrote.intent_approved_by === "inherited-record";
+          if (bar === "shared" && !approvedBefore) return fail("adopt-failed", `workflows.jsonl has no owner approval for run ${name}`);
+          // Stored inline intent: the digest its run logged must be the digest of the text on the record, or the record was edited.
+          let approved = false;
+          if (intentFile) {
+            approved = true;
+          } else if (storedIntent) {
+            if (s(wrote.intent_sha) !== sha256Text(storedIntent)) return fail("adopt-failed", `the intent stored on priorRecord does not match the digest run ${name} logged (the record was edited)`);
+            approved = true;
+          }
+          const inlineIn = (payload.ownerIntent ?? "").trim();
+          const fileIn = (payload.ownerIntentFile ?? "").trim();
+          if (intentFile && fileIn && path.resolve(fileIn) !== path.resolve(intentFile)) return fail("plan-mismatch", "ownerIntentFile differs from the vouched file of priorRecord");
+          if (storedIntent && (fileIn || (inlineIn && inlineIn !== storedIntent))) return fail("plan-mismatch", "the intent given differs from the intent stored on priorRecord");
+          appendStageLog(payload.name, "load-prior-record", "trusted", Date.now() - t0, { prior_record: priorReal, prior_run: name, approved });
+          return {
+            ok: true,
+            outcome: "trusted",
+            detail: "",
+            name,
+            path: priorReal,
+            head,
+            intentFile,
+            intentSha,
+            storedIntent,
+            approved,
+            intentOverrideJson: prior.intentOverride ? JSON.stringify(prior.intentOverride) : "",
+            intentShartifactId: s(prior.intentShartifactId),
+          };
+        }),
+      )
+      : null;
+    if (priorInh && !priorInh.ok) return yield* endWith(priorInh.outcome, priorInh.detail);
+    adoptInherited = priorInh !== null && priorInh.name !== "";
+    adoptPriorPath = priorInh ? priorInh.path : "";
+    adoptPriorRun = priorInh ? priorInh.name : "";
+    adoptPriorHead = priorInh ? priorInh.head : "";
+    inheritedIntentApproval = priorInh ? priorInh.approved : false;
+
     // The vouch lock. When the caller names `ownerIntentFile`, that file must pass `vouch verify` at sign-off, and its text IS the owner intent (a different `ownerIntent` in the payload ends the run).
     // The same file is checked again after the owner approves and before the record is written; an edit anywhere in between ends the run.
-    const vouchFile = payload.ownerIntentFile?.trim() ?? "";
+    // An adopt run that inherits a vouched intent uses the earlier record's file (load-prior-record checked the caller did not name another).
+    const vouchFile = priorInh && priorInh.intentFile ? priorInh.intentFile : (payload.ownerIntentFile?.trim() ?? "");
     // `~/` is expanded before every vouch call: `vouch verify` echoes its argument verbatim and the pass words are compared against the same string.
     const closeoutRaw = payload.closeoutFile?.trim() ?? "";
     const closeoutFile = closeoutRaw.startsWith("~/") ? path.join(os.homedir(), closeoutRaw.slice(2)) : closeoutRaw ? path.resolve(repoPath, closeoutRaw) : "";
     // The Owner Intent is the owner's, and nothing in this run writes it: it is read once here and both names below are `const`. A vouched file wins and is the only text agents see; the inline copy is the fallback.
     // No agent reply, revised plan or reviewer finding is ever assigned to either name (tests/t3-workflows fails the build on a second assignment).
-    const inlineIntent = payload.ownerIntent?.trim() ?? "";
+    // An inherited inline intent (load-prior-record) is the earlier record's stored text: the caller's text, if any, was checked to be the same.
+    const inlineIntent = priorInh && priorInh.storedIntent ? priorInh.storedIntent : (payload.ownerIntent?.trim() ?? "");
     const lock = vouchFile
       ? yield* step(
         "vouch-lock",
@@ -1310,8 +1518,12 @@ workflow(
       )
       : null;
     if (lock && !lock.ok) return yield* endWith(lock.outcome, lock.detail);
+    // The vouched file must still be the bytes the earlier record approved (an edit re-signs a new digest, which is a different intent).
+    if (lock && priorInh && priorInh.intentSha && lock.sha !== priorInh.intentSha) return yield* endWith("plan-mismatch", "the vouched intent file of priorRecord changed since that record was made: it is not the intent that was approved");
     const ownerIntentText: string = lock ? lock.text.trim() : inlineIntent;
     const intentSha: string = lock ? lock.sha : "";
+    // #1580: an adopt run on the shared bar reviews a branch against an Owner Intent, so it needs one (inline, or vouched). Checked here, unconditionally, so no path reaches the gate with none.
+    if (isAdopt && bar === "shared" && !ownerIntentText) return yield* endWith("bad-payload", "An adopt run on the shared bar needs an Owner Intent: pass ownerIntent or a vouched ownerIntentFile, or an earlier record (priorRecord) that carries one.");
     const ownerIntentBlock = ownerIntentText
       ? `\n\n## Owner Intent (verbatim — takes precedence)\n${ownerIntentText}\n`
       : "";
@@ -1353,6 +1565,48 @@ workflow(
       });
 
     // Unread owner comments stop the run before it starts and again before the record: the caller reads them, acks them and reruns.
+    // #1580 adopt: read the base from the live remote and check the branch before any comment check, Plane claim or agent. Read-only: nothing is fetched, moved,
+    // checked out or pushed, and there is no fallback to a local ref or to HEAD. A failure names what the caller must do (rebasing is the caller's job, outside this run).
+    adoptPre = isAdopt
+      ? yield* step(
+        "check-adopt-preconditions",
+        { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, baseRef: Schema.String, baseSha: Schema.String, pinnedHead: Schema.String, workDir: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const branch = payload.adoptBranch?.trim() ?? "";
+          const no = (outcome: string, detail: string) => {
+            appendStageLog(payload.name, "check-adopt-preconditions", outcome, Date.now() - t0);
+            return { ok: false, outcome, detail, baseRef: "", baseSha: "", pinnedHead: "", workDir: "" };
+          };
+          return yield* Effect.promise(async () => {
+            const remote = process.env.CHANGE_ADOPT_REMOTE?.trim() || "origin";
+            const baseRef = `${remote}/main`;
+            const ls = await runCommand("git", ["-C", repoPath, "ls-remote", "--exit-code", remote, "refs/heads/main"], { timeout: 15_000 });
+            const baseSha = ls.code === 0 ? (ls.stdout.trim().split(/\s+/)[0] ?? "") : "";
+            if (!/^[0-9a-f]{40}$/.test(baseSha)) return no("adopt-failed", `could not read refs/heads/main from ${remote}: an adopt run needs the live base and never falls back to a local ref or HEAD`);
+            const rp = await runCommand("git", ["-C", repoPath, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], { timeout: 30_000 });
+            if (rp.code !== 0) return no("adopt-failed", `branch ${branch} is not a local branch of ${repoPath}. A pull request that exists only on the remote: fetch it and check it out into a clean local worktree outside this run, then rerun.`);
+            const pinnedHead = rp.stdout.trim();
+            if (pinnedHead === baseSha) return no("adopt-failed", `branch ${branch} has no commits ahead of ${baseRef} ${baseSha.slice(0, 12)}: nothing to review`);
+            const has = await runCommand("git", ["-C", repoPath, "cat-file", "-e", `${baseSha}^{commit}`], { timeout: 30_000 });
+            const anc = has.code === 0 ? await runCommand("git", ["-C", repoPath, "merge-base", "--is-ancestor", baseSha, pinnedHead], { timeout: 30_000 }) : has;
+            if (anc.code !== 0) return no("adopt-not-rebased", `branch ${branch} at ${pinnedHead.slice(0, 12)} does not descend from ${baseRef} ${baseSha.slice(0, 12)} (current main). Rebasing the branch onto current main is the caller's job, outside this run: rebase it, then rerun.`);
+            const wl = await runCommand("git", ["-C", repoPath, "worktree", "list", "--porcelain"], { timeout: 30_000 });
+            const found = parseWorktreeList(wl.stdout).find((w) => w.branch === branch);
+            if (wl.code !== 0 || !found) return no("adopt-failed", `branch ${branch} is not checked out in any local worktree. Check it out into a clean local worktree outside this run, then rerun.`);
+            const st = await runCommand("git", ["-C", found.path, "status", "--porcelain"], { timeout: 30_000 });
+            const hd = await runCommand("git", ["-C", found.path, "rev-parse", "HEAD"], { timeout: 30_000 });
+            if (st.code !== 0 || hd.code !== 0) return no("adopt-failed", `could not read the worktree of ${branch} at ${found.path}`);
+            if (st.stdout.trim()) return no("adopt-dirty-worktree", `the worktree of ${branch} has uncommitted changes: commit or discard them, then rerun`);
+            if (hd.stdout.trim() !== pinnedHead) return no("adopt-head-moved", `the worktree of ${branch} is not at the branch head ${pinnedHead.slice(0, 12)}`);
+            appendStageLog(payload.name, "check-adopt-preconditions", "passed", Date.now() - t0, { branch, head: pinnedHead, base_sha: baseSha });
+            return { ok: true, outcome: "passed", detail: "", baseRef, baseSha, pinnedHead, workDir: found.path };
+          });
+        }),
+      )
+      : null;
+    if (adoptPre && !adoptPre.ok) return yield* endWith(adoptPre.outcome, adoptPre.detail);
+    if (adoptPre) adoptHead = adoptPre.pinnedHead;
     // Every shartifact this run watches, in order: the caller's own, then the intent review and the closeout this run publishes (a caller's id is never overwritten). A run with no caller
     // `commentSync` still checks the artifacts it published. The array is rebuilt the same way on a replay, because the ids come back from journaled steps.
     const csPr = payload.commentSync?.pr?.trim() ?? "";
@@ -1361,6 +1615,8 @@ workflow(
       if (id && !shartifactIds.includes(id)) shartifactIds.push(id);
     };
     addShartifactId(payload.commentSync?.shartifact?.trim() ?? "");
+    // An inherited intent's review page is watched too, as the earlier run's was (empty for a run that inherits nothing).
+    addShartifactId(priorInh?.intentShartifactId ?? "");
     const hasCommentTargets = () => Boolean(csPr || shartifactIds.length > 0);
     const commentGate = (stepName: string) =>
       Effect.gen(function* () {
@@ -1413,6 +1669,123 @@ workflow(
     writeRunState(t3RunId, { claim: planeClaim }, payload.name);
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
+    // Declared outside the isAdopt split so the adopt path and the plan-and-build path share one set of outputs (the proof loop reads them).
+    let wt: { branch: string; baseSha: string } = { branch: "", baseSha: "" };
+    let workDir = "";
+    let planText = "";
+    let implSummary = "";
+    const intentNotes: string[] = [];
+    let intentOverride: { reason: string } | null = null;
+    let artifact: { path: string; url: string; id: string } = { path: "", url: "", id: "" };
+    let lastStage: LastStage | null = null;
+    // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
+    const vouchRecheck = (stepName: string) =>
+      Effect.gen(function* () {
+        const res = yield* step(
+          stepName,
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              let text = "";
+              try {
+                text = await fs.promises.readFile(vouchFile, "utf8");
+              } catch {
+                return { ok: false, detail: "owner intent file unreadable" };
+              }
+              if (sha256Text(text) !== intentSha) return { ok: false, detail: "owner intent file changed since the run started" };
+              if (!(await verifyVouchSignOff(vouchFile))) return { ok: false, detail: "owner intent file no longer passes vouch verify at sign-off" };
+              return { ok: true, detail: "vouched and unchanged" };
+            });
+            appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? undefined : { detail: out.detail });
+            return out;
+          }),
+        );
+        return res;
+      });
+
+    // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn, "cannot tell" or a judge that cannot run stops the loop and the owner is asked
+    // through the Coordinator thread. The wall-clock budget below is the backstop for a judge that always says progress. Step names only climb (`-r<n>`, `-c<n>`, `-f<n>`), so they stay unique on a replay.
+    const repairStartedAt: Record<RepairKind, number> = { plan: 0, gaps: 0, review: 0 };
+    const startRepairClock = (kind: RepairKind, tag: string) =>
+      Effect.gen(function* () {
+        const mark = yield* markStageStart(`mark-repair-start-${kind}${tag}`);
+        repairStartedAt[kind] = mark.startedAtMs;
+      });
+    const judgeRepair = (kind: RepairKind, tag: string, rounds: ChurnRoundInput[]) =>
+      step(
+        `churn-${kind}-${tag}`,
+        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind, rounds }));
+          appendStageLog(payload.name, "repair-round", res.verdict, Date.now() - t0, { kind, round: rounds[rounds.length - 1].round, source: res.source, ms: Date.now() - t0, summary: res.summary });
+          return { verdict: res.verdict, summary: res.summary, source: res.source };
+        }),
+      );
+    const logRepairStop = (kind: RepairKind, tag: string, reason: string, choice: string, round: number) =>
+      step(
+        `log-repair-stop-${kind}-${tag}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "repair-stop", reason, undefined, { kind, round, choice });
+          return { ok: true };
+        }),
+      );
+    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
+    const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
+      Effect.gen(function* () {
+        const over = yield* step(
+          `budget-${kind}-${tag}`,
+          { returns: Schema.Struct({ over: Schema.Boolean }) },
+          Effect.gen(function* () {
+            return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
+          }),
+        );
+        if (!over.over) return true;
+        const opt = yield* askOwner(
+          `repair-budget-${kind}-${tag}`,
+          {
+            title: `The ${kind} repair loop of "${payload.name}" has run past its ${Math.round(repairBudgetMs() / 60_000)} minute budget and the churn judge still sees progress. Continue for another budget, or stop repairing?`,
+            choices: [
+              { value: "continue", description: "Another budget of the same length" },
+              { value: "abort", description: "Stop repairing now" },
+            ],
+          },
+          owner,
+        );
+        const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
+        yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
+        if (choice !== "continue") return false;
+        yield* startRepairClock(kind, `-${tag}`);
+        return true;
+      });
+
+    // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
+    // AGENT-38: a builder turn is cut off at its stage limit (stage-limits.ts) and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
+    // each wrapped in suite-receipt (docs/suite-receipt.md), so a retry gets the passes back instead of running every suite again. Repo-agnostic: the base is the pinned wt.baseSha.
+    const slowSuites = (lim: StageLimit) =>
+      `Slow suites. Your turn is cut off at ${lim.minutes} minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
+      `1. Finish and commit all edits first: any later edit changes the tree and voids every receipt. Run \`date\` at the start of your turn and again before each new suite.\n` +
+      `2. Pick the suites. If the repo has a changed-suites selector (in dotfiles: \`scripts/test-changed --list\`), run it and read its rows as printed: the suite path is the first column, used verbatim; skip its rule, summary and "!!" banner lines; run a Node or Bun suite with its own runner, not unittest. If it exits 2 (it refuses, as for a shared file), is missing, or lists no suite, run the suites the approved plan names; if the plan names none, one suite per touched folder (\`git diff --name-only ${wt.baseSha}...HEAD\`). Never run a whole-repo script such as scripts/ci-linux.sh in your turn unless the plan names it.\n` +
+      `3. Run \`suite-receipt status\` first. After a restart it lists what already passed for this exact tree. Re-issue the same commands: a passed suite returns at once and one still running is joined, not started twice.\n` +
+      `4. Launch each suite as its own job, in parallel, at most 6 at a time, with the wrapper inside run-and-wake: \`SUITE_RECEIPT_RUN=${payload.name} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>\` (for a Python suite in dotfiles <suite-cmd> is \`python3 -m unittest discover -s <suite>\`). run-and-wake prints a job id for each launch.\n` +
+      `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
+      `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
+      `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
+    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
+      `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
+      `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
+      `Edit files only inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
+      `Goal:\n${goal}` +
+      ownerIntentBlock +
+      `\nApproved plan:\n${planText}\n\n` +
+      extra +
+      reportLine(stage) +
+      slowSuites(lim) +
+      `Address these intent-check notes and run all verification checks:\n` +
+      intentNotes.join("\n");
+    if (!isAdopt) {
 
     // The plan file steps (#1581). Each is journaled: a replay takes the journaled result and never writes or reads the file again.
     const writePlanFileStep = (stepName: string, content: string) =>
@@ -1473,12 +1846,10 @@ workflow(
     // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the LAST `plan-gate` row of each run (the highest `owner_round`; a run the owner sent back to the planner has several)
     // of `change` in workflows.jsonl with `refusedEarlier: true` (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
     // `refused: false` with `refusedEarlier: true` is a refusal a revise round cleared; it counts in the 10, not as overridden.
-    let planText = exploreReply.text;
-    const intentNotes: string[] = [];
+    planText = exploreReply.text;
     type IntentReply = Reviewed;
     const intentRounds: Array<{ label: string; agentCheck: string; replies: IntentReply[] }> = [];
     const gateHistory: string[] = [];
-    let intentOverride: { reason: string } | null = null;
 
     const planCheckLim = stageLimit("planCheck");
     const intentCheckPrompt = (forPlan: string) =>
@@ -1513,7 +1884,6 @@ workflow(
       refusalQuote = res && refusalNamed ? (res.quote ?? "") : "";
     };
     // The last stage that wrote review-verdict rows. Set only from journaled results, outside every step body, so a replay reads the same value. Reset at each revise round.
-    let lastStage: LastStage | null = null;
     if (ownerIntentText) {
       const priorIntent = lastStage;
       const agentCheck = yield* step(
@@ -1569,62 +1939,6 @@ workflow(
     );
     lastStage = reviewersStage("plan-check", firstReplies);
 
-    // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn, "cannot tell" or a judge that cannot run stops the loop and the owner is asked
-    // through the Coordinator thread. The wall-clock budget below is the backstop for a judge that always says progress. Step names only climb (`-r<n>`, `-c<n>`, `-f<n>`), so they stay unique on a replay.
-    const repairStartedAt: Record<RepairKind, number> = { plan: 0, gaps: 0, review: 0 };
-    const startRepairClock = (kind: RepairKind, tag: string) =>
-      Effect.gen(function* () {
-        const mark = yield* markStageStart(`mark-repair-start-${kind}${tag}`);
-        repairStartedAt[kind] = mark.startedAtMs;
-      });
-    const judgeRepair = (kind: RepairKind, tag: string, rounds: ChurnRoundInput[]) =>
-      step(
-        `churn-${kind}-${tag}`,
-        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String }) },
-        Effect.gen(function* () {
-          const t0 = Date.now();
-          const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind, rounds }));
-          appendStageLog(payload.name, "repair-round", res.verdict, Date.now() - t0, { kind, round: rounds[rounds.length - 1].round, source: res.source, ms: Date.now() - t0, summary: res.summary });
-          return { verdict: res.verdict, summary: res.summary, source: res.source };
-        }),
-      );
-    const logRepairStop = (kind: RepairKind, tag: string, reason: string, choice: string, round: number) =>
-      step(
-        `log-repair-stop-${kind}-${tag}`,
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendStageLog(payload.name, "repair-stop", reason, undefined, { kind, round, choice });
-          return { ok: true };
-        }),
-      );
-    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
-    const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
-      Effect.gen(function* () {
-        const over = yield* step(
-          `budget-${kind}-${tag}`,
-          { returns: Schema.Struct({ over: Schema.Boolean }) },
-          Effect.gen(function* () {
-            return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
-          }),
-        );
-        if (!over.over) return true;
-        const opt = yield* askOwner(
-          `repair-budget-${kind}-${tag}`,
-          {
-            title: `The ${kind} repair loop of "${payload.name}" has run past its ${Math.round(repairBudgetMs() / 60_000)} minute budget and the churn judge still sees progress. Continue for another budget, or stop repairing?`,
-            choices: [
-              { value: "continue", description: "Another budget of the same length" },
-              { value: "abort", description: "Stop repairing now" },
-            ],
-          },
-          owner,
-        );
-        const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
-        yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
-        if (choice !== "continue") return false;
-        yield* startRepairClock(kind, `-${tag}`);
-        return true;
-      });
     // What the churn judge sees of a round. A refusal is one finding; a `let-through` refusal has outcome `warn` too and must not count twice.
     const planFindings = (check: string, refused: boolean, replies: IntentReply[], forPlan: string) => [
       ...(refused ? ["agent-check: intent refused the plan, it may have dropped part of the Owner Intent"] : check === "warn" ? ["agent-check: intent flagged a possible drop of the Owner Intent"] : []),
@@ -1642,7 +1956,6 @@ workflow(
     let forceRound = false;
     let churnBase = 0;
     let ownerAsk = "";
-    let artifact: { path: string; url: string; id: string };
     const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies, planText), diff: "", diffStat: "" }];
     for (let k = 0; ; k++) {
       const sfx = k === 0 ? "" : `-o${k}`;
@@ -1968,31 +2281,6 @@ workflow(
       break;
     }
 
-    // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
-    const vouchRecheck = (stepName: string) =>
-      Effect.gen(function* () {
-        const res = yield* step(
-          stepName,
-          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
-          Effect.gen(function* () {
-            const t0 = Date.now();
-            const out = yield* Effect.promise(async () => {
-              let text = "";
-              try {
-                text = await fs.promises.readFile(vouchFile, "utf8");
-              } catch {
-                return { ok: false, detail: "owner intent file unreadable" };
-              }
-              if (sha256Text(text) !== intentSha) return { ok: false, detail: "owner intent file changed since the run started" };
-              if (!(await verifyVouchSignOff(vouchFile))) return { ok: false, detail: "owner intent file no longer passes vouch verify at sign-off" };
-              return { ok: true, detail: "vouched and unchanged" };
-            });
-            appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? undefined : { detail: out.detail });
-            return out;
-          }),
-        );
-        return res;
-      });
     if (vouchFile) {
       const again = yield* vouchRecheck("vouch-recheck-approval");
       if (!again.ok) return yield* endWith("vouch-failed", again.detail);
@@ -2034,7 +2322,7 @@ workflow(
     if (!wtCheck.ok) {
       return yield* finish({ name: payload.name, outcome: "worktree-failed", worktreePath: "", branch: wtCheck.branch, summary: wtCheck.detail });
     }
-    const wt = { branch: wtCheck.branch, baseSha: wtCheck.baseSha };
+    wt = { branch: wtCheck.branch, baseSha: wtCheck.baseSha };
     // Where T3 put a branch's worktree: `git worktree list --porcelain` read in the repo, matched by branch. An agent() call returns no path, so this is the one way to know it.
     const resolveWorktree = (stepName: string, branches: string[]) =>
       step(
@@ -2087,41 +2375,17 @@ workflow(
         }),
       );
 
-    let workDir = "";
+    workDir = "";
     const implMark = yield* markStageStart("mark-implement-start");
     const sliceSpecs = payload.slices ?? [];
     const useSlices = sliceSpecs.length >= 2;
-    // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
-    // AGENT-38: a builder turn is cut off at its stage limit (stage-limits.ts) and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
-    // each wrapped in suite-receipt (docs/suite-receipt.md), so a retry gets the passes back instead of running every suite again. Repo-agnostic: the base is the pinned wt.baseSha.
-    const slowSuites = (lim: StageLimit) =>
-      `Slow suites. Your turn is cut off at ${lim.minutes} minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
-      `1. Finish and commit all edits first: any later edit changes the tree and voids every receipt. Run \`date\` at the start of your turn and again before each new suite.\n` +
-      `2. Pick the suites. If the repo has a changed-suites selector (in dotfiles: \`scripts/test-changed --list\`), run it and read its rows as printed: the suite path is the first column, used verbatim; skip its rule, summary and "!!" banner lines; run a Node or Bun suite with its own runner, not unittest. If it exits 2 (it refuses, as for a shared file), is missing, or lists no suite, run the suites the approved plan names; if the plan names none, one suite per touched folder (\`git diff --name-only ${wt.baseSha}...HEAD\`). Never run a whole-repo script such as scripts/ci-linux.sh in your turn unless the plan names it.\n` +
-      `3. Run \`suite-receipt status\` first. After a restart it lists what already passed for this exact tree. Re-issue the same commands: a passed suite returns at once and one still running is joined, not started twice.\n` +
-      `4. Launch each suite as its own job, in parallel, at most 6 at a time, with the wrapper inside run-and-wake: \`SUITE_RECEIPT_RUN=${payload.name} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>\` (for a Python suite in dotfiles <suite-cmd> is \`python3 -m unittest discover -s <suite>\`). run-and-wake prints a job id for each launch.\n` +
-      `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
-      `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
-      `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
-    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
-      `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
-      `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
-      `Edit files only inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
-      `Goal:\n${goal}` +
-      ownerIntentBlock +
-      `\nApproved plan:\n${planText}\n\n` +
-      extra +
-      reportLine(stage) +
-      slowSuites(lim) +
-      `Address these intent-check notes and run all verification checks:\n` +
-      intentNotes.join("\n");
 
     // The item was claimed and moved to In Progress at the start (`plane-start`); the build starting is a progress comment.
     yield* planeProgress("build-started", `intent approved, building on branch ${wt.branch}`);
 
     const worktreeFailed = (detail: string, branch: string) => finish({ name: payload.name, outcome: "worktree-failed", worktreePath: "", branch, summary: detail });
     const baseMoved = () => endWith("worktree-failed", `branch ${wt.branch} does not start at the pinned base ${wt.baseSha}: its worktree was made from another commit`, workDir, wt.branch);
-    let implSummary = "";
+    implSummary = "";
     if (!useSlices) {
       const implWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
       const implLim = stageLimit("implement");
@@ -2284,10 +2548,135 @@ workflow(
       }),
     );
 
+    } else {
+      // #1580 adopt: the branch is the run's work. Nothing is planned or built; the base, worktree and head come from the preconditions, which read them once.
+      const pre = adoptPre!;
+      const adoptBranch = payload.adoptBranch?.trim() ?? "";
+      wt = { branch: adoptBranch, baseSha: pre.baseSha };
+      workDir = pre.workDir;
+      planText = `Adopted existing branch \`${adoptBranch}\` at \`${pre.pinnedHead.slice(0, 12)}\` (base \`${pre.baseRef}\` \`${pre.baseSha.slice(0, 12)}\`; no plan stage ran). Judge the whole branch diff against the Owner Intent.`;
+      implSummary = `Adopted existing branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (no build stage ran; inspect git diff ${pre.baseSha}..HEAD).`;
+      intentNotes.push("Adopt run: judge the whole branch diff against the Owner Intent verbatim.");
+      // What an earlier record lent: its override and its watched review page (both empty when the run inherits nothing).
+      intentOverride = priorInh && priorInh.intentOverrideJson ? (JSON.parse(priorInh.intentOverrideJson) as { reason: string }) : null;
+      artifact = { path: "", url: "", id: priorInh?.intentShartifactId ?? "" };
+      // The owner approves the intent before any reviewer runs or anything is recorded, unless an earlier record already holds that approval. The personal bar does not ask (its runs never do).
+      if (bar === "shared" && !inheritedIntentApproval) {
+        // The readable file the owner approves: the branch, its pinned head and base, the diff stat, and the Owner Intent in full. The question names the file, so nothing is cut short.
+        artifact = yield* step(
+          "write-adopt-intent-artifact",
+          { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
+          Effect.gen(function* () {
+            const stat = yield* Effect.promise(() => runCommand("git", ["-C", pre.workDir, "diff", "--stat", `${pre.baseSha}..${pre.pinnedHead}`], { timeout: 30_000 }));
+            const statText = stat.code === 0 && stat.stdout.trim() ? stat.stdout.trim() : "(diff stat unavailable)";
+            const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-adopt-intent.md`);
+            fs.writeFileSync(
+              file,
+              [
+                `# Adopt run ${payload.name}: the Owner Intent to approve`,
+                "",
+                barLine,
+                `Goal: ${payload.goal}`,
+                `Branch: ${adoptBranch} at ${pre.pinnedHead}`,
+                `Base: ${pre.baseRef} ${pre.baseSha} (current main). The reviewers judge the whole branch diff against this base.`,
+                "",
+                "## Diff stat (base..head)",
+                "",
+                "```",
+                statText,
+                "```",
+                "",
+                "## Owner Intent (verbatim)",
+                "",
+                ownerIntentText,
+                "",
+              ].join("\n"),
+              "utf8",
+            );
+            // Published on the same review surface as the plan's intent review, as a draft (machine-written, never vouched). A failure keeps the local file.
+            const t0 = Date.now();
+            const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name} (adopt of ${adoptBranch})`, "--draft", file]));
+            // Watched in the repo and in the worktree the adopt agents work in (the closeout watches both the same way), so owner comments reach them.
+            const watchRepo = page.id ? yield* Effect.promise(() => watchShartifact(page.id, repoPath)) : "";
+            const watchTree = page.id && path.resolve(pre.workDir) !== path.resolve(repoPath) ? yield* Effect.promise(() => watchShartifact(page.id, pre.workDir)) : "";
+            appendStageLog(payload.name, "adopt-intent-artifact", "written", Date.now() - t0, {
+              path: file,
+              publish: page.status === "published" ? "published" : `failed:${page.status}`,
+              ...(watchRepo ? { watch: watchRepo } : {}),
+              ...(watchTree ? { watch_worktree: watchTree } : {}),
+              ...(page.id ? { shartifact: page.id } : {}),
+              ...(page.url ? { url: page.url } : {}),
+            });
+            return { path: file, url: page.url, id: page.id };
+          }),
+        );
+        addShartifactId(artifact.id);
+        const adoptWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
+        const mark = yield* markStageStart("mark-adopt-approval-start");
+        const opt = yield* askOwner(
+          "approve-adopt-intent",
+          {
+            title:
+              `Adopt run "${payload.name}" will review branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (base ${pre.baseSha.slice(0, 12)}, current main) with no earlier approved record. ` +
+              `Read the Owner Intent in full at ${adoptWhere}. Approve it for the review of the whole branch diff? Nothing is reviewed or recorded unless you approve.`,
+            ...(artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {}),
+            choices: [
+              { value: "approve", description: "Run the check-in, verify and both diff reviews on this head, then record it" },
+              { value: "stop", description: "Stop: nothing is reviewed or recorded" },
+            ],
+          },
+          owner,
+        );
+        const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
+        // The wait is measured inside a journaled step, so a replay logs the same owner_wait_ms.
+        const waited = yield* step(
+          "log-adopt-approval",
+          { returns: Schema.Struct({ ownerWaitMs: Schema.Number, outcome: Schema.String }) },
+          Effect.gen(function* () {
+            const ownerWaitMs = Math.max(0, Date.now() - mark.startedAtMs);
+            const outcome = choice === "approve" ? "approved" : `rejected:${choice}`;
+            appendStageLog(payload.name, "adopt-approval", outcome, undefined, { owner_wait_ms: ownerWaitMs });
+            return { ownerWaitMs, outcome };
+          }),
+        );
+        adoptOwnerWaitMs = waited.ownerWaitMs;
+        if (choice !== "approve") return yield* endWith("adopt-rejected", `The owner did not approve the Owner Intent for adopt run ${payload.name} (answer: ${choice || "none"}). Nothing was reviewed or recorded.`, workDir, wt.branch);
+        if (vouchFile) {
+          const again = yield* vouchRecheck("vouch-recheck-approval");
+          if (!again.ok) return yield* endWith("vouch-failed", again.detail, workDir, wt.branch);
+        }
+        adoptIntentApprovedBy = "owner-gate";
+      } else {
+        adoptIntentApprovedBy = inheritedIntentApproval ? "inherited-record" : "personal-bar";
+      }
+    }
     // The proof loop. Each pass: commit what the builder left, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
     // verify, then the dual diff review. A check-in gap or a failed review starts a builder fix round. The first round of each kind fixes at once; from the second, `agent-check churn` judges the round against the
     // ones before (gaps and review keep separate rounds): progress fixes again, churn or "cannot tell" asks the owner (through the Coordinator thread). A time budget per kind stops a judge that never says churn.
     // Names never collide: `fixRounds` only goes up and suffixes every re-run step (`-f<n>`), and `checkinSeq` only goes up and numbers every check-in (`checkin-c<seq>-<reviewer>`).
+    // #1580 adopt: the branch head must still be the commit the run pinned and the worktree must be clean. Read-only: it never adds, commits or pushes, and it fails closed on any move.
+    // `untracked` is false after the verify command, whose build caches are not the branch's work; a tracked change is always a move.
+    const verifyAdoptHead = (stepName: string, checkUntracked: boolean) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const pin = adoptPre ? adoptPre.pinnedHead : "";
+          const branch = payload.adoptBranch?.trim() ?? "";
+          const out = yield* Effect.promise(async () => {
+            const ref = await runCommand("git", ["-C", repoPath, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], { timeout: 30_000 });
+            if (ref.code !== 0 || ref.stdout.trim() !== pin) return { ok: false, detail: `branch ${branch} moved from ${pin.slice(0, 12)} during the run: nothing is recorded for a head that changed` };
+            const hd = await runCommand("git", ["-C", workDir, "rev-parse", "HEAD"], { timeout: 30_000 });
+            if (hd.code !== 0 || hd.stdout.trim() !== pin) return { ok: false, detail: `the worktree of ${branch} is no longer at ${pin.slice(0, 12)}` };
+            const st = await runCommand("git", ["-C", workDir, "status", "--porcelain", ...(checkUntracked ? [] : ["--untracked-files=no"])], { timeout: 30_000 });
+            if (st.code !== 0 || st.stdout.trim()) return { ok: false, detail: `the worktree of ${branch} has changes since the run pinned ${pin.slice(0, 12)}` };
+            return { ok: true, detail: "" };
+          });
+          appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? { head: pin } : { detail: out.detail });
+          return out;
+        }),
+      );
     const baseSha = wt.baseSha;
     const hasIntent = ownerIntentText !== "";
     let fixRounds = 0;
@@ -2334,7 +2723,12 @@ workflow(
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
 
       // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
-      const committed = yield* step(
+      // An adopt run reads its pinned head and changes nothing (no add, no commit): see verifyAdoptHead.
+      if (isAdopt) {
+        const pin = yield* verifyAdoptHead("check-adopt-head", true);
+        if (!pin.ok) return yield* endWith("adopt-head-moved", pin.detail, workDir, wt.branch);
+      }
+      const committed = isAdopt ? { ok: true, head: adoptHead, detail: "" } : yield* step(
         `commit-work${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean, head: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
@@ -2441,6 +2835,8 @@ workflow(
           lastCheckedHead = head;
         } else {
           const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+          // An adopt run never fixes code: its gaps end the run here, with nothing recorded (the fix is made by hand, then the run is rerun).
+          if (isAdopt) return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)}; an adopt run does not fix code, so nothing was recorded. Fix the branch by hand, then rerun.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
           // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous gaps round saw and this head).
           const gapDelta = yield* deltaStep(`gaps-delta-c${c}`, gapsPrevHead, head);
           gapsRounds.push({ round: gapsRounds.length + 1, findings: findingLines(gapReplies), diff: gapDelta.diff, diffStat: gapDelta.diffStat });
@@ -2599,6 +2995,7 @@ workflow(
       );
       const deferChecked = JSON.parse(deferred.json) as { reviews: Reviewed[]; unverified: string[] };
       reviews = deferChecked.reviews;
+      adoptVerdicts = reviews.map((r) => ({ name: r.name, verdict: r.verdict }));
       lastStage = reviewersStage("diff-review", reviews);
       const allPassed = reviews.every((r) => r.verdict === "pass");
       if (allPassed && deferChecked.unverified.length > 0) {
@@ -2610,7 +3007,8 @@ workflow(
         );
       }
       let willFix = false;
-      if (!allPassed) {
+      // An adopt run never sends the builder back: a failed review ends the run as review-failed (the log row and the verdicts still show it).
+      if (!allPassed && !isAdopt) {
         // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous review saw and this head).
         const reviewDelta = yield* deltaStep(`review-delta-f${fixRounds}`, reviewPrevHead, head);
         reviewRounds.push({ round: reviewRounds.length + 1, findings: findingLines(reviews), diff: reviewDelta.diff, diffStat: reviewDelta.diffStat });
@@ -2676,6 +3074,11 @@ workflow(
     let closeoutShartifactId = "";
     let closeoutOverride: { reason: string; reviewers: Array<{ name: string; verdict: string }> } | null = null;
     if (finalOutcome === "completed") {
+      // An adopt run checks the head again before anything is published or recorded: a branch moved during the review ends here, with no closeout and no record.
+      if (isAdopt) {
+        const post = yield* verifyAdoptHead("check-adopt-head-post-review", false);
+        if (!post.ok) return yield* endWith("adopt-head-moved", post.detail, workDir, wt.branch);
+      }
       if (vouchFile) {
         const fin = yield* vouchRecheck("vouch-recheck-final");
         if (!fin.ok) return yield* endWith("vouch-failed", fin.detail, workDir, wt.branch);
@@ -2811,11 +3214,17 @@ workflow(
         if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
         if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
       }
+      // An adopt run checks the head once more just before the record: a move during the closeout ends the run with no record.
+      if (isAdopt) {
+        const fin2 = yield* verifyAdoptHead("check-adopt-head-final", false);
+        if (!fin2.ok) return yield* endWith("adopt-head-moved", fin2.detail, workDir, wt.branch);
+      }
       const written = yield* step(
         "write-change-record",
         { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
           const file = changeRecordPath(payload.name);
+          const inlineIntentSha = ownerIntentText ? sha256Text(ownerIntentText) : "";
           const record = {
             schema: 1,
             name: payload.name,
@@ -2829,6 +3238,14 @@ workflow(
             fixRounds,
             intentFile: vouchFile,
             intentSha,
+            // An inline intent is stored on the record, so a later adopt run can inherit it (`approvedIntentText`). merge-gate reads only `intentText`, and only on an adopt record.
+            approvedIntentText: !vouchFile && ownerIntentText ? ownerIntentText : "",
+            approvedIntentSha: inlineIntentSha,
+            ...(isAdopt && !vouchFile && ownerIntentText ? { intentText: ownerIntentText } : {}),
+            // Which review produced this record: a full run, or an adopt run that reviewed an existing branch's head (and the earlier record whose intent it used).
+            reviewSource: isAdopt
+              ? { kind: "adopt", inheritedRecord: adoptInherited ? adoptPriorPath : null, inheritedRun: adoptInherited ? adoptPriorRun : null, inheritedHead: adoptInherited ? adoptPriorHead : null, intentApprovedBy: adoptIntentApprovedBy }
+              : { kind: "full" },
             intentOverride,
             closeoutFile,
             closeoutShartifactId,
@@ -2844,7 +3261,14 @@ workflow(
             const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
             fs.writeFileSync(tmp, JSON.stringify(record, null, 1) + "\n", "utf8");
             fs.renameSync(tmp, file);
-            appendStageLog(payload.name, "change-record", "written", undefined, { path: file, head, reports: agentReports.count });
+            // `intent_sha` is what a later adopt run checks its inherited intent against (load-prior-record).
+            appendStageLog(payload.name, "change-record", "written", undefined, {
+              path: file,
+              head,
+              reports: agentReports.count,
+              intent_sha: inlineIntentSha,
+              ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
+            });
             return { ok: true, path: file, detail: "written" };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
