@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/shx"))
 sys.path.insert(0, str(ROOT / "tests/support"))
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
 import test_agent_access as access  # the chezmoi helper, with the local data keys the work profile needs
 import sys as _sys
 from pathlib import Path as _Path
@@ -31,6 +32,7 @@ HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 ADAPTER = ROOT / "dot_cursor/hooks/executable_shell_guard.py"
 HARNESS = hooks_render.hooks_dir()  # bash_rules.py is a template: the work render, which holds every rule
 PROFILES = ("personal", "axon-work-computer")
+GUARD_COMMAND = 'python3 -I "$HOME/.cursor/hooks/shell_guard.py"'   # what chezmoi renders for the guard entry; any other shape is always started for real
 
 
 def shell(command, cwd="/tmp", tool="Shell"):
@@ -61,9 +63,18 @@ class CursorShellGuard(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.home, ignore_errors=True)
 
+    started = set()   # the profiles whose guard command has been started for real (by sh -c, as Cursor starts it)
+
     def run_guard(self, profile, payload, home=None):
-        return subprocess.run(["sh", "-c", self.commands[profile]], input=payload, capture_output=True, text=True, timeout=30,
-                              env=dict(os.environ, HOME=str(home or self.home)))
+        env = dict(os.environ, HOME=str(home or self.home))
+        command = self.commands[profile]
+        # The first call of each profile starts the exact command string through `sh -c` (so the rendered command, its quoting and $HOME, are run as Cursor runs them).
+        # The later calls with the standard scratch HOME run the same adapter file in this process: a new interpreter, and a second one for the classifier the adapter
+        # starts, cost about 0.15 s of CPU a call. A call with a HOME of its own (a missing or a changed classifier) always starts for real: the loaded classifier is shared here.
+        if home is not None or command != GUARD_COMMAND or profile not in self.started:
+            self.started.add(profile)
+            return subprocess.run(["sh", "-c", command], input=payload, capture_output=True, text=True, timeout=30, env=env)
+        return inproc.run_script(self.home / ".cursor/hooks/shell_guard.py", input=payload, env=env)
 
     def answer(self, profile, payload):
         r = self.run_guard(profile, payload)
