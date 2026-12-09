@@ -1840,6 +1840,47 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# Unit cases for the cut helper and the churn findings cap (new tests; CHANGE_LOOP is not changed).
+CHANGE_CUT_HELPER = r"""
+runScenario(async () => {
+const cut = changeMod.cutText('abcdef', 5);
+same([cut.text, cut.cut, cut.original], ['abcde\n[cut at 5 of 6 characters]', true, 6], 'a head cut keeps the start and marks the limit and the original length');
+same(changeMod.cutText('abcde', 5), { text: 'abcde', cut: false, original: 5 }, 'a text at the limit is returned unchanged');
+same(changeMod.cutText('abc', 5), { text: 'abc', cut: false, original: 3 }, 'a short text is returned unchanged');
+same(changeMod.cutText('abcdef', 5, 'tail').text, '[cut: showing last 5 of 6 characters]\nbcdef', 'a tail cut keeps the end and marks it first');
+const replies = (n) => [{ name: 'opus', text: Array.from({ length: n }, (_, i) => `l${i + 1}`).join('\n') }];
+same(changeMod.findingLines(replies(60)).length, 60, 'sixty findings are all kept, with no mark');
+const capped = changeMod.findingLines(replies(62));
+same([capped.length, capped[60]], [61, '[cut at 60 of 62 lines]'], 'more than sixty findings keep sixty and mark the cut');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The outside-in case: an oversized builder report and proof output reach the check-in marked, and each cut writes one input-cut row.
+CHANGE_CUT = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'CUT-OWNER-INTENT-SENTINEL';
+const TAIL = 'PROOF-TAIL-SENTINEL';
+const REPORT = 'REPORT-SENTINEL ' + 'r'.repeat(2000);
+reset();
+scripted({ implement: (name, opts, ctx) => { writes('a.txt')(name, opts, ctx); return REPORT; } });
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: `node -e "process.stdout.write('p'.repeat(5000) + '${TAIL}')"` });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a run whose inputs are cut still completes');
+let brief = r.calls.find((c) => c.name === 'checkin-c1-opus').opts.brief;
+same([brief.includes('[cut at 1500 of '), brief.includes('[cut: showing last 4000 of '), brief.includes(TAIL)], [true, true, true], 'the check-in brief marks the cut builder report and proof, and keeps the end of the proof');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').map((x) => [x.field, x.limit, x.mode ?? null]), [['proof-tail', 4000, 'tail'], ['builder-report', 1500, null]], 'one input-cut row per cut input, in the order the steps run');
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').length, 0, 'inputs that fit write no input-cut row');
+brief = r.calls.find((c) => c.name === 'checkin-c1-opus').opts.brief;
+same(brief.includes('[cut'), false, 'inputs that fit are not marked');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 
 # the check-in brief each reviewer gets: the rows contract and the pass rule stay, and the step-by-step audit sentence is gone
 CHANGE_CHECKIN_BRIEF = r"""
@@ -2317,6 +2358,12 @@ class T3WorkflowsTests(unittest.TestCase):
             source = workflow_source(name)
             hits = [f"{name}:{source.count("\n", 0, m.start()) + 1} {m.group(0)}" for m in re.finditer(r"\b(?:MUST|ONLY)\b", source)]
             self.assertEqual(hits, [], "an all-caps emphasis word: write it in lower case")
+
+    def test_cut_text_marks_a_cut_and_caps_churn_findings_with_a_mark(self):
+        run_harness("change-cut-helper", CHANGE_CUT_HELPER)
+
+    def test_change_marks_and_logs_a_cut_builder_report_and_proof_and_writes_nothing_when_inputs_fit(self):
+        run_harness("change-cut", CHANGE_CUT)
 
     def test_workflow_prompts_carry_no_skill_trigger(self):
         # Claude Code's skillOverrides block `$skill` and `/skill` triggers, so a prompt that names one stalls or is refused: prompts spell the method out instead.
