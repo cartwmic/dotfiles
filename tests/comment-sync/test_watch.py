@@ -5,6 +5,7 @@ no network. The older cases are in test_comment_sync.py.
 
 Run directly: python3 tests/comment-sync/test_watch.py
 """
+import contextlib
 import json
 import os
 import subprocess
@@ -13,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -21,6 +23,7 @@ import old_suite  # noqa: E402
 
 SCRIPT = ROOT / "dot_local/bin/executable_comment-sync"
 _WATCH_CONTRACT_RAN = False
+_CHECK_ALL_CONTRACT_RAN = False
 PAGE = "6f1c2a9e-0000-4000-8000-000000000001"
 GONE = "http://127.0.0.1:9/api"  # nothing listens: a shartifacts fetch fails fast
 PR = "octo/repo#7"
@@ -55,6 +58,18 @@ else:
 
 FAKE_GH_SLOW = FAKE_GH.replace('if sys.argv[1:3] == ["pr", "view"]:', FAKE_GH_SLOW_BLOCK + 'if sys.argv[1:3] == ["pr", "view"]:', 1)
 
+def _returns_the_exit_code(code):
+    raise SystemExit(code)
+
+
+@contextlib.contextmanager
+def check_all_returns_its_exit():
+    """check-all ends with os._exit, which would end the test process. While open, os._exit raises SystemExit, which inproc turns into the exit code, as a started
+    process's exit gives. What a hard exit adds, abandoning a fetch that is still waiting, only shows in a run that has a slow gh: those tests start the script for real."""
+    with mock.patch.object(os, "_exit", _returns_the_exit_code):
+        yield
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -84,12 +99,17 @@ class Base(unittest.TestCase):
         return env
 
     def run_script(self, *args, stdin=None, cwd=None, **env):
-        global _WATCH_CONTRACT_RAN
+        global _WATCH_CONTRACT_RAN, _CHECK_ALL_CONTRACT_RAN
         run_env = self.env(**env)
-        if old_suite.OLD or not _WATCH_CONTRACT_RAN or (args and args[0] == "check-all"):
+        check_all = bool(args) and args[0] == "check-all"
+        # A real start for the first run of the script, the first check-all, and every check-all with a slow gh (they check the kill and the hard exit).
+        real = old_suite.OLD or not _WATCH_CONTRACT_RAN or (check_all and (not _CHECK_ALL_CONTRACT_RAN or "FAKE_GH_SLOW" in env))
+        if real:
             _WATCH_CONTRACT_RAN = True
+            _CHECK_ALL_CONTRACT_RAN = _CHECK_ALL_CONTRACT_RAN or check_all
             return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=run_env, input=stdin, cwd=cwd or self.work)
-        return inproc.run_script(SCRIPT, *args, input=stdin, env=run_env, cwd=cwd or self.work)
+        with check_all_returns_its_exit() if check_all else contextlib.nullcontext():
+            return inproc.run_script(SCRIPT, *args, input=stdin, env=run_env, cwd=cwd or self.work)
 
     def calls_text(self):
         return self.calls.read_text()
