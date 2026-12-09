@@ -238,29 +238,27 @@ function foldUsage(stages: StageUsage[]): Record<string, unknown> {
   };
 }
 
-/** The planner's brief says this in the explore and the revise round: the reply is the plan. A literal `*` keeps the line itself from reading as a pointer (`planFileRef`'s names have no `*`). */
-const PLAN_REPLY_RULE = "Your final message IS the plan: put the whole plan in it. A pointer to a local file (including ~/.claude/plans/*.md) is not a plan and will not be used.";
+interface WritePlanFileResult { ok: boolean; outcome: string; path: string; bytes: number; sha256: string }
+interface ReadPlanFileResult { outcome: string; text: string; path: string; replyChars: number; fileChars: number }
+const WritePlanFileReturns = Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, path: Schema.String, bytes: Schema.Number, sha256: Schema.String });
+const ReadPlanFileReturns = Schema.Struct({ outcome: Schema.String, text: Schema.String, path: Schema.String, replyChars: Schema.Number, fileChars: Schema.Number });
 
-/** A reply this short (under 4,000 chars) may be a pointer to a plan file. Observed: 44 pointer replies, the longest 3,990 chars; the nearest full plan that names a plan file is 4,223 chars. A heuristic, not a clean split. */
-const PLAN_POINTER_MAX_CHARS = 4000;
-
-// `<root>/.claude/plans/<name>.md`: root is `~`, `$HOME`, `${HOME}` or an absolute path; the name is `[A-Za-z0-9._-]+` (no `/`, `*`, `<`, `>`, so `~/.claude/plans/*.md` is not a path).
-const PLAN_FILE_RE = /(?<![\w.~$\/-])(~|\$HOME|\$\{HOME\}|\/[^\s\x60\x27\x22()\[\]<>*|]*?)\/\.claude\/plans\/([A-Za-z0-9._-]+\.md)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
-
-/** Pure. Whether the reply is short and which plan files it names: each `<root>/.claude/plans/<name>.md` expanded with `home`, normalized, then de-duplicated in order. Short with one path is a pointer; callers decide the rest. */
-function planFileRef(reply: string, home: string): { short: boolean; paths: string[] } {
-  const text = reply.trim();
-  const paths: string[] = [];
-  for (const m of text.matchAll(PLAN_FILE_RE)) {
-    const root = m[1] === "~" || m[1] === "$HOME" || m[1] === "${HOME}" ? home : m[1];
-    const file = path.normalize(`${root}/.claude/plans/${m[2]}`);
-    if (!paths.includes(file)) paths.push(file);
-  }
-  return { short: text.length < PLAN_POINTER_MAX_CHARS, paths };
+/** The plan file of one run (#1581): `<home>/.claude/plans/change-<run id>.md`. One file per run, so a planner's chat reply can never be the plan. */
+function runPlanFilePath(home: string, runId: string): string {
+  const safe = runId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80) || "run";
+  return path.join(home, ".claude", "plans", `change-${safe}.md`);
 }
 
-/** The one place a named plan file is opened. It must sit directly in `<home>/.claude/plans` (checked by name, then again on the real paths, so a symlink out of the folder fails): `outside`. ENOENT is `missing`; any other error `unreadable`. */
-function openPlanFile(file: string, home: string, wantText: boolean): { ok: true; text: string; chars: number } | { ok: false; outcome: string } {
+/** What the planner is told about its plan file. The file is the plan; the chat reply is logged and ignored as plan text, whatever its length. */
+function planFileRule(planFile: string, mode: "explore" | "revise"): string {
+  const reply = "Reply in chat with one short confirmation line only. The chat reply is logged and ignored as plan text: the plan file is the plan.";
+  return mode === "explore"
+    ? `Write the complete plan to the plan file ${planFile}, creating it if it is missing. ${reply}`
+    : `The plan file ${planFile} holds the current plan. Edit that file in place with the complete revised plan. ${reply}`;
+}
+
+/** The one place a plan file is opened for reading. It must sit directly in `<home>/.claude/plans` (checked by name, then on the real paths, so a symlink out of the folder fails): `outside`. ENOENT is `missing`; any other error `unreadable`; only whitespace is `empty`. */
+function openPlanFile(file: string, home: string): { ok: true; text: string; raw: string; chars: number; bytes: number } | { ok: false; outcome: string } {
   const plansDir = path.join(home, ".claude", "plans");
   if (path.dirname(file) !== plansDir) return { ok: false, outcome: "failed:outside" };
   const bad = (e: unknown) => ({ ok: false as const, outcome: (e as NodeJS.ErrnoException)?.code === "ENOENT" ? "failed:missing" : "failed:unreadable" });
@@ -273,34 +271,48 @@ function openPlanFile(file: string, home: string, wantText: boolean): { ok: true
     return bad(e);
   }
   try {
-    if (!wantText) return { ok: true, text: "", chars: fs.statSync(real).size };
-    const text = fs.readFileSync(real, "utf8").trim();
-    return text ? { ok: true, text, chars: text.length } : { ok: false, outcome: "failed:empty" };
+    const raw = fs.readFileSync(real, "utf8");
+    const text = raw.trim();
+    return text ? { ok: true, text, raw, chars: text.length, bytes: Buffer.byteLength(raw, "utf8") } : { ok: false, outcome: "failed:empty" };
   } catch (e) {
     return bad(e);
   }
 }
 
-/** What to do with a planner reply, with the one disk read: `inline` (use the reply), `plan-file` (use the file's text), or `failed:<reason>`. Writes the `planner-reply` row. `call` is `explore` or `revise-r<n>`. */
-function resolvePlannerReply(runName: string, call: string, reply: string): { outcome: string; text: string; path: string; replyChars: number; fileChars: number } {
-  const text = reply.trim();
-  const home = os.homedir();
-  const ref = planFileRef(text, home);
-  const row = (outcome: string, extra: Record<string, unknown> = {}) => appendStageLog(runName, "planner-reply", outcome, undefined, { call, reply_chars: text.length, ...extra });
-  const done = (outcome: string, out: string, file: string, fileChars: number, extra: Record<string, unknown> = {}) => {
-    row(outcome, { ...(file ? { path: file } : {}), ...(fileChars ? { file_chars: fileChars } : {}), ...extra });
-    return { outcome, text: out, path: file, replyChars: text.length, fileChars };
-  };
-  if (ref.paths.length === 0) return done("inline", text, "", 0);
-  if (!ref.short) {
-    // A real long plan can cite plan files: keep it, and log that it did. `file_chars` only for one path that is inside the plans folder; nothing outside it is touched.
-    const only = ref.paths.length === 1 ? openPlanFile(ref.paths[0], home, false) : null;
-    return done("inline", text, "", only && only.ok ? only.chars : 0, { names_plan_file: true });
+/** Writes the whole plan to the run's plan file. It refuses a symlink or a non-file in the file's place, and checks the real path is still in the plans folder. Always returns all five fields (the journaled step's schema). */
+function writePlanFile(file: string, home: string, content: string): WritePlanFileResult {
+  const plansDir = path.join(home, ".claude", "plans");
+  const fail = (outcome: string): WritePlanFileResult => ({ ok: false, outcome, path: file, bytes: 0, sha256: "" });
+  if (path.dirname(file) !== plansDir) return fail("failed:outside");
+  try {
+    fs.mkdirSync(plansDir, { recursive: true });
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(file);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") return fail("failed:unreadable");
+    }
+    if (st?.isSymbolicLink()) return fail("failed:outside");
+    if (st && !st.isFile()) return fail("failed:unreadable");
+    fs.writeFileSync(file, content, "utf8");
+    if (path.dirname(fs.realpathSync(file)) !== fs.realpathSync(plansDir)) return fail("failed:outside");
+  } catch {
+    return fail("failed:unreadable");
   }
-  if (ref.paths.length > 1) return done("failed:ambiguous", "", "", 0, { paths: ref.paths });
-  const got = openPlanFile(ref.paths[0], home, true);
-  if (!got.ok) return done(got.outcome, "", ref.paths[0], 0);
-  return done("plan-file", got.text, ref.paths[0], got.chars);
+  return { ok: true, outcome: "written", path: file, bytes: Buffer.byteLength(content, "utf8"), sha256: sha256Text(content) };
+}
+
+/** The plan text for one planner turn (#1581): the plan file's text, never the chat reply. Writes the one `planner-reply` row. A file that is byte-for-byte the text change.ts wrote before the turn was not revised (`failed:unchanged`). */
+function readRunPlanFile(runName: string, runId: string, call: string, planFile: string, reply: string, opts?: { expectedBeforeSha?: string; retry?: boolean; retryReason?: string }): ReadPlanFileResult {
+  const replyChars = reply.trim().length;
+  const finish = (outcome: string, text: string, fileChars: number, fileBytes: number): ReadPlanFileResult => {
+    appendStageLog(runName, "planner-reply", outcome, undefined, { run_id: runId, call, reply_chars: replyChars, path: planFile, file_chars: fileChars, file_bytes: fileBytes, ...(opts?.retry ? { retry: true, retry_reason: opts.retryReason ?? "" } : {}) });
+    return { outcome, text, path: planFile, replyChars, fileChars };
+  };
+  const got = openPlanFile(planFile, os.homedir());
+  if (!got.ok) return finish(got.outcome, "", 0, 0);
+  if (opts?.expectedBeforeSha !== undefined && sha256Text(got.raw) === opts.expectedBeforeSha) return finish("failed:unchanged", "", got.chars, got.bytes);
+  return finish("plan-file", got.text, got.chars, got.bytes);
 }
 
 const VERIFY_TIMEOUT_DEFAULT_MS = 120_000;
@@ -1150,7 +1162,28 @@ workflow(
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
 
+    // The plan file steps (#1581). Each is journaled: a replay takes the journaled result and never writes or reads the file again.
+    const writePlanFileStep = (stepName: string, content: string) =>
+      step(stepName, { returns: WritePlanFileReturns }, Effect.gen(function* () {
+        return writePlanFile(runPlanFilePath(os.homedir(), started.runId), os.homedir(), content);
+      }));
+    const readPlanFileStep = (stepName: string, call: string, file: string, reply: string, opts?: { expectedBeforeSha?: string; retry?: boolean; retryReason?: string }) =>
+      step(stepName, { returns: ReadPlanFileReturns }, Effect.gen(function* () {
+        return readRunPlanFile(payload.name, started.runId, call, file, reply, opts);
+      }));
+    const planFileFailed = (r: { outcome: string; path: string; replyChars?: number }) =>
+      endWith(
+        "plan-file-failed",
+        r.replyChars === undefined
+          ? `The plan file could not be prepared before the planner turn (${r.outcome}${r.path ? `, file ${r.path}` : ""}).`
+          : `The plan file could not be used as the plan (${r.outcome}${r.path ? `, file ${r.path}` : ""}; the planner's chat reply, ${r.replyChars} chars, is never used as plan text).`,
+      );
+
     const exploreLim = stageLimit("explore");
+    // The plan file is created empty before the planner's turn. The planner writes the plan there; change.ts reads it after the turn (#1581).
+    const initFile = yield* writePlanFileStep("write-plan-file-x", "");
+    if (!initFile.ok) return yield* planFileFailed(initFile);
+    const planFile = initFile.path;
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-plan", {
       project: payload.project,
@@ -1159,8 +1192,8 @@ workflow(
       brief:
         `Seat: Planner — ${seats.planner.label}\n` +
         `${barLine}\n${exploreLim.line}\n` +
-        `Local repo path: ${repoPath}\n\n` +
-        `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}\n\n${PLAN_REPLY_RULE}` +
+        `Local repo path: ${repoPath}\nPlan file: ${planFile}\n\n` +
+        `Explore the repository and write a concise, verifiable plan (goal, constraints, files to edit, executable checks) to the plan file for:\n${payload.goal}\n\n${planFileRule(planFile, "explore")}` +
         ownerIntentBlock,
       interactionMode: "plan",
       timeout: exploreLim.timeout,
@@ -1177,22 +1210,8 @@ workflow(
       }),
     );
 
-    // The planner's final reply is the plan. In plan mode it is often a short pointer to the file ExitPlanMode wrote (`~/.claude/plans/<name>.md`): then the plan is that file's text, never the pointer.
-    // Any failure to read it ends the run (`plan-file-failed`) before agent-check, any reviewer or any publish. The read is one journaled step, so a replay takes the journaled text.
-    const planReplyStep = (stepName: string, call: string, reply: string) =>
-      step(
-        stepName,
-        { returns: Schema.Struct({ outcome: Schema.String, text: Schema.String, path: Schema.String, replyChars: Schema.Number, fileChars: Schema.Number }) },
-        Effect.gen(function* () {
-          return resolvePlannerReply(payload.name, call, reply);
-        }),
-      );
-    const planFileFailed = (r: { outcome: string; path: string; replyChars: number }) =>
-      endWith(
-        "plan-file-failed",
-        `The planner's reply (${r.replyChars} chars) could not be used as the plan (${r.outcome}${r.path ? `, file ${r.path}` : ""}). A pointer to a local file is never published as the plan.`,
-      );
-    const exploreReply = yield* planReplyStep("read-plan-file-x", "explore", String(plan?.value ?? ""));
+    // The plan is the plan file's text, never the planner's chat reply (#1581). Any failure to read it ends the run (`plan-file-failed`) before agent-check, any reviewer or any publish.
+    const exploreReply = yield* readPlanFileStep("read-plan-file-x", "explore", planFile, String(plan?.value ?? ""));
     if (exploreReply.outcome.startsWith("failed:")) return yield* planFileFailed(exploreReply);
 
     // The intent gate. `agent-check intent` (one cheap decision-model call, only when there is an owner intent) and every configured reviewer judge the plan against the Owner Intent.
@@ -1390,26 +1409,49 @@ workflow(
         // The planner gets the findings; the same checks run again on the revised plan (new turn key, new agent names).
         const findings = lastReplies.map((r) => `### ${r.name} (${r.verdict})\n${r.text}`).join("\n\n");
         const reviseLim = stageLimit("revise");
+        const planBefore = planText;
+        // The brief of a revise turn. The plan file holds the plan and is edited in place; `retryFrom` is the outcome that sent the one retry (`revise-plan-r${n}-file`).
+        const reviseBrief = (retryFrom: string) =>
+          `Seat: Planner — ${seats.planner.label}\n${barLine}\n${reviseLim.line}\nLocal repo path: ${repoPath}\nPlan file: ${planFile}\n\n` +
+          (retryFrom ? `The previous revise turn left ${planFile} ${retryFrom.replace("failed:", "")}, so it does not hold the revised plan. Chat replies are never used as plan text. Edit ${planFile} in place now.\n\n` : "") +
+          (forceRound
+            ? `The owner read your plan and asked for changes. Edit the plan file in place to make them.`
+            : `Your plan for the goal below was judged against the Owner Intent and did not pass. Edit the plan file in place to fix every finding.`) +
+          `\n${planFileRule(planFile, "revise")}\n\nGoal:\n${payload.goal}` +
+          ownerIntentBlock +
+          (forceRound ? `\n## Owner asked for changes\n${ownerAsk}\n` : "") +
+          `\n## Current plan\n${planBefore}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings${forceRound ? " (from the last review round, for context)" : ""}\n${findings}`;
+        const preRevise = yield* writePlanFileStep(`write-plan-file-r${n}`, planBefore);
+        if (!preRevise.ok) return yield* planFileFailed(preRevise);
         const revised = yield* agent(`revise-plan-r${n}`, {
           project: payload.project,
           model: modelOf(seats.planner),
           title: `Revise plan: ${payload.name}`,
-          brief:
-            `Seat: Planner — ${seats.planner.label}\n${barLine}\n${reviseLim.line}\nLocal repo path: ${repoPath}\n\n` +
-            (forceRound
-              ? `The owner read your plan and asked for changes. Make them and reply with the full revised plan only.\n${PLAN_REPLY_RULE}\n\nGoal:\n${payload.goal}`
-              : `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n${PLAN_REPLY_RULE}\n\nGoal:\n${payload.goal}`) +
-            ownerIntentBlock +
-            (forceRound ? `\n## Owner asked for changes\n${ownerAsk}\n` : "") +
-            `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings${forceRound ? " (from the last review round, for context)" : ""}\n${findings}`,
+          brief: reviseBrief(""),
           interactionMode: "plan",
           timeout: reviseLim.timeout,
         });
         yield* agentUsage(`revise-plan-r${n}`, revised);
-        const revisedReply = yield* planReplyStep(`read-plan-file-r${n}`, `revise-r${n}`, String(revised?.value ?? ""));
+        let revisedReply = yield* readPlanFileStep(`read-plan-file-r${n}`, `revise-r${n}`, planFile, String(revised?.value ?? ""), { expectedBeforeSha: preRevise.sha256 });
+        if (revisedReply.outcome === "failed:missing" || revisedReply.outcome === "failed:empty" || revisedReply.outcome === "failed:unchanged") {
+          // The planner did not revise the file: put back the plan it was given, and ask once more under a new agent name.
+          const firstOutcome = revisedReply.outcome;
+          const retryWrite = yield* writePlanFileStep(`write-plan-file-r${n}-file`, planBefore);
+          if (!retryWrite.ok) return yield* planFileFailed(retryWrite);
+          const retried = yield* agent(`revise-plan-r${n}-file`, {
+            project: payload.project,
+            model: modelOf(seats.planner),
+            title: `Revise plan (file retry): ${payload.name}`,
+            brief: reviseBrief(firstOutcome),
+            interactionMode: "plan",
+            timeout: reviseLim.timeout,
+          });
+          yield* agentUsage(`revise-plan-r${n}-file`, retried);
+          revisedReply = yield* readPlanFileStep(`read-plan-file-r${n}-file`, `revise-r${n}-file`, planFile, String(retried?.value ?? ""), { expectedBeforeSha: retryWrite.sha256, retry: true, retryReason: firstOutcome });
+          if (!revisedReply.outcome.startsWith("failed:")) gateHistory.push(`Revise round ${n} retried (revise-plan-r${n}-file) after ${firstOutcome} and updated the plan file`);
+        }
         if (revisedReply.outcome.startsWith("failed:")) return yield* planFileFailed(revisedReply);
         const revisedText = revisedReply.text;
-        const planBefore = planText;
         if (revisedText) planText = revisedText;
         gateHistory.push(`Revise round ${n} ran because: ${blockers.join("; ")}`);
         let check = "not-run";
