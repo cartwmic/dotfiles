@@ -127,6 +127,7 @@ const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '
 fs.writeFileSync(t3ListFile, '');
 process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
 process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
 process.env.WATCHDOG_TRACE_PATH = tracePath;
 process.env.WATCHDOG_TRIAGE_BIN = triageOk();
 process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
@@ -2167,6 +2168,7 @@ const fresh12 = () => {
   for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'STEWARD_WATCHDOG_CHURN', 'STEWARD_WATCHDOG_QUIET', 'WATCHDOG_QUIET_MINUTES', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_CHURN_WINDOW_HOURS', 'WATCHDOG_CHURN_NOT_PASSED', 'WATCHDOG_CHURN_MAX_ROUNDS', 'WATCHDOG_SQLITE_TIMEOUT_MS']) delete process.env[k];
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
+  process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
   makeT3Db(t3DbFile, healthyDbRows());
   healthyK8s();
   fs.rmSync(k8sCalls, { force: true });
@@ -3125,6 +3127,93 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   try { decodeReply(schema, { ...old, quietItems: [{ threadId: 'a' }] }, 'bad2'); } catch { threw = true; }
   same(threw, true, 'harness guard: a present optional key is still checked');
 }
+
+// 12k. Quiet threads waiting on the owner: a thread that an open ledger row points at is left out of the notice, the judge and the remembered keys, and is judged once the row closes.
+// The stand-in ledger answers `list asks --state open --json` and `list workstreams --json` from a state file; `mode` makes every call exit 1 ('exit'), print junk ('junk') or print `{}` ('object'). Each call is appended to a calls file.
+const lState = path.join(tmpRoot, 'ledger-state.json');
+const lCalls = path.join(tmpRoot, 'ledger-calls.log');
+const lScript = path.join(tmpRoot, 'ledger-standin.js');
+fs.writeFileSync(lScript, [
+  "const fs = require('fs');",
+  `const st = JSON.parse(fs.readFileSync(${JSON.stringify(lState)}, 'utf8'));`,
+  "const args = process.argv.slice(2).join(' ');",
+  `fs.appendFileSync(${JSON.stringify(lCalls)}, args + '\\n');`,
+  "if (st.mode === 'exit') process.exit(1);",
+  "if (st.mode === 'junk') { process.stdout.write('{not json'); process.exit(0); }",
+  "if (st.mode === 'object') { process.stdout.write('{}'); process.exit(0); }",
+  "process.stdout.write(JSON.stringify(args === 'list asks --state open --json' ? st.asks : args === 'list workstreams --json' ? st.workstreams : []));",
+].join('\n'));
+const lBin = fakeBin('ledger', `exec '${process.execPath}' '${lScript}' "$@"`);
+const lSet = (cfg) => fs.writeFileSync(lState, JSON.stringify({ asks: [], workstreams: [], mode: 'ok', ...cfg }));
+const lCallList = () => (fs.existsSync(lCalls) ? fs.readFileSync(lCalls, 'utf8').trim().split('\n').filter(Boolean) : []);
+// Call after qfresh, which resets the ledger path to a missing one.
+const ledgerFresh = (cfg) => { lSet(cfg); fs.rmSync(lCalls, { force: true }); process.env.WATCHDOG_LEDGER_BIN = lBin; };
+{
+  // Case 1: an open row whose worker is the thread (with the t3: prefix, or bare) skips it: not judged, not remembered, not noticed; the info line counts it. Once the rows close, both are judged.
+  qfresh([{ id: 'q-ask-t3', quiet: 70 }, { id: 'q-ask-bare', quiet: 70 }]);
+  ledgerFresh({ asks: [{ id: 1, worker: 't3:q-ask-t3', workstream: 'ws-a', state: 'open', question: 'Q1' }, { id: 2, worker: 'q-ask-bare', workstream: 'ws-b', state: 'open', question: 'Q2' }] });
+  const judgeBefore = qCallList().length;
+  const sentBefore = qSent();
+  const t = await tick(0);
+  same([t.found.quietThreads, t.found.quietToJudge, t.found.quietItems.length, t.found.quietInfo, qCallList().length - judgeBefore, qSent() - sentBefore, Object.keys(savedQuiet())],
+    [0, 0, 0, 'ok: 0 quiet, 0 new to judge (first step 60 min), 2 waiting on owner (open ask)', 0, 0, []], 'ledger: two open rows skip two threads: none judged, none noticed, none remembered');
+  lSet({ asks: [] });
+  const t2 = await tick(10);
+  same([t2.found.quietToJudge, t2.j.judged, Object.keys(savedQuiet()).sort(), t2.found.quietInfo], [2, 2, ['q-ask-bare', 'q-ask-t3'], 'ok: 2 quiet, 2 new to judge (first step 60 min)'], 'ledger: when the rows close, both are judged on the next tick');
+}
+{
+  // Case 2: a thread is skipped through a ledger workstream: an open row names the workstream (by its worker or its workstream) and the workstream's conversation or pane is the thread. A workstream no open row names skips nothing.
+  qfresh([{ id: 'q-ws-conv', quiet: 70 }, { id: 'q-ws-pane', quiet: 70 }, { id: 'q-ws-free', quiet: 70 }]);
+  ledgerFresh({
+    asks: [{ id: 3, worker: 'ws-one', workstream: '', state: 'open', question: 'Q3' }, { id: 4, worker: 'lead-x', workstream: 'ws-two', state: 'open', question: 'Q4' }],
+    workstreams: [
+      { name: 'ws-one', pane: '', conversation: 't3:mcp:q-ws-conv', state: 'open', status: 'waiting' },
+      { name: 'ws-two', pane: 't3:q-ws-pane', conversation: '', state: 'open', status: 'waiting' },
+      { name: 'ws-free', pane: '', conversation: 't3:mcp:q-ws-free', state: 'open', status: 'working' },
+    ],
+  });
+  const t = await tick(0);
+  same([t.found.quietThreads, t.found.quietToJudge, t.found.quietInfo, qCallList().map((c) => c.ids), t.j.judged, Object.keys(savedQuiet())],
+    [1, 1, 'ok: 1 quiet, 1 new to judge (first step 60 min), 2 waiting on owner (open ask)', [['q-ws-free']], 1, ['q-ws-free']], 'ledger: the two threads an open row reaches through a workstream are skipped; the free one is judged');
+}
+{
+  // Case 3: no row for the thread, or only a closed one, judges it as before; the info line is unchanged and the ledger is still asked (both commands).
+  for (const [what, asks] of [['no row', []], ['a closed row', [{ id: 9, worker: 't3:q-open-none', workstream: 'ws-c', state: 'closed', question: 'Q9' }]]]) {
+    qfresh([{ id: 'q-open-none', quiet: 70 }]);
+    ledgerFresh({ asks, workstreams: [{ name: 'ws-c', pane: '', conversation: 't3:mcp:q-open-none', state: 'closed', status: 'done' }] });
+    const t = await tick(0);
+    same([t.found.quietInfo, t.j.judged, Object.keys(savedQuiet()), lCallList().sort()],
+      ['ok: 1 quiet, 1 new to judge (first step 60 min)', 1, ['q-open-none'], ['list asks --state open --json', 'list workstreams --json']], `ledger: ${what} judges the thread as before`);
+  }
+}
+{
+  // Case 4: a ledger that fails, or prints something other than two JSON arrays, skips nothing (even where a row would match); the info line ends with ', ledger failed'.
+  for (const mode of ['exit', 'junk', 'object']) {
+    qfresh([{ id: 'q-led', quiet: 70 }]);
+    ledgerFresh({ asks: [{ id: 5, worker: 't3:q-led', workstream: '', state: 'open', question: 'Q5' }], mode });
+    const t = await tick(0);
+    same([t.found.quietInfo, t.found.quietToJudge, t.j.judged, t.found.workflowFailures + t.found.crashedRuns],
+      ['ok: 1 quiet, 1 new to judge (first step 60 min), ledger failed', 1, 1, 0], `ledger: a ledger that ${mode} skips nothing`);
+  }
+}
+{
+  // Case 5: a thread already alerted as a handoff keeps its key while an open row names it: no `left` row, no second notice. Once the row closes, the same key is still not noticed again.
+  qfresh([{ id: 'q-alerted-ask', quiet: 70 }], { verdicts: { 'q-alerted-ask': 'handoff' } });
+  ledgerFresh({ asks: [] });
+  const sent0 = qSent();
+  const t0 = await tick(0);
+  same([t0.j.judged, savedQuiet()['q-alerted-ask'] && savedQuiet()['q-alerted-ask'].verdict, qSent() - sent0], [1, 'handoff', 1], 'ledger: a handoff is noticed once before the row opens');
+  lSet({ asks: [{ id: 6, worker: 't3:q-alerted-ask', workstream: '', state: 'open', question: 'Q6' }] });
+  const sent10 = qSent();
+  const t10 = await tick(10);
+  same([t10.found.quietThreads, t10.found.quietToJudge, t10.found.quietInfo, quietRows().filter((r) => r.outcome === 'left').length, savedQuiet()['q-alerted-ask'] && savedQuiet()['q-alerted-ask'].verdict, qSent() - sent10],
+    [0, 0, 'ok: 0 quiet, 0 new to judge (first step 60 min), 1 waiting on owner (open ask)', 0, 'handoff', 0], 'ledger: an alerted thread that gains an open row gets no left row and no notice, and keeps its key');
+  lSet({ asks: [] });
+  const sent20 = qSent();
+  const t20 = await tick(20);
+  same([t20.found.quietToJudge, qSent() - sent20, quietRows().filter((r) => r.outcome === 'left').length, Object.keys(savedQuiet())], [0, 0, 0, ['q-alerted-ask']], 'ledger: once the row closes, the same key is not noticed again');
+}
+process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
 
 // 10b. Proof on a replay of a real thread (manual: REAL_REPLAY_DB=<a scratch database from `quiet-bench.py replay-db`>). The stand-in judge answers handoff; only ids, counts, open PRs and the notice are printed.
 if (process.env.REAL_REPLAY_DB) {
