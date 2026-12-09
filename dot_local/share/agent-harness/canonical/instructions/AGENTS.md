@@ -19,7 +19,7 @@ Replies to me. Open with the answer or the decision in one plain sentence. Keep 
 
 Subagents. Prefer to use subagents. In a session I open myself that is not a seat, confirm with me at the start when you will use subagents and which models they will use; if that is not clear, ask again, and do not guess. In a seat session (coordinator, lead, planner, builder or reviewer: its brief's first line names the seat), do not ask me which subagents or models to use: the seat table decides, and the brief says the rest.
 
-Reading files. Leads and the coordinator do not read files to find or understand something: in Claude Code they ask the `reader` helper and get the answer; in another harness they use its cheapest read-only helper, or read directly if it has none. Builders read the files they edit and reviewers the diffs they judge.
+Reading files. Leads and the coordinator delegate wide searches and long reads because they fill their context: in Claude Code they ask the `reader` helper; in another harness they use its cheapest read-only helper, or read directly if it has none. They read small known files themselves. Builders read the files they edit and reviewers the diffs they judge.
 
 Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. A helper (a sub-agent started with the Agent tool) never calls it.
 
