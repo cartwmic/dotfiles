@@ -139,12 +139,16 @@ def coordinator_thread_id():
 
 
 def kill_group(proc):
-    """Kill t3's whole process group (t3 and anything it started), then reap t3. A group that is already gone is fine."""
+    """Kill t3's whole process group (t3 and anything it started), reap t3, and close our pipe ends. A group that is already gone is fine.
+    It waits for t3 only, not for the pipes to reach EOF: a grandchild that left the group and still holds the pipes open cannot hold
+    this past --timeout."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
         pass
-    proc.communicate()
+    proc.wait()
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        pipe.close()
 
 
 # ---- the command ----
