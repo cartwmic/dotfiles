@@ -1,0 +1,124 @@
+"""plane_sync_ticktick_complete: the one TickTick write of plane-sync, completing a task once its Plane item has been read back.
+
+TickTick is Michael's general inbox; Plane tracks the coding work. After the sync pass has created or held the Plane item for an open TickTick task, this phase reads the
+item back from Plane (a fresh GET by external_source=ticktick and external_id=the task id, checking the id and the marker) and only then completes the task with
+POST /open/v1/project/{projectId}/task/{taskId}/complete. It never deletes a task. A failed create, a failed or mismatched read-back, a dry run, a probe or a partial sync
+leaves the task open. Kept open on purpose, three reasons only: a repeat rule, a reminder, a due date. Every other open task is completed.
+
+Each completion and each skip writes one line to the run log: {ts, run_id, command: "ticktick-complete", ticktick_id, plane_key, result} with result `completed`,
+`kept_open:<reason>` or `complete_failed:<error>`. A failure never fails the Plane sync; the task stays open and the next run retries it.
+Switch: PLANE_SYNC_TICKTICK_COMPLETE=0 turns the whole phase off with no other change. PLANE_SYNC_TICKTICK_COMPLETE_LISTS=name,name limits it to those lists (proof only).
+A completed task would otherwise leave the open listing and make the engine close its Plane item, so the item gets the plain label `ticktick-filed` first and the engine
+leaves a filed item alone.
+"""
+import os
+import urllib.error
+import urllib.request
+
+import plane_sync_runlog as runlog
+from plane_sync_model import hash16, read_marker
+from plane_sync_plane import BudgetStop, Failure, quote
+from plane_sync_ticktick import TIMEOUT_SECONDS, TickTickHttp, base
+
+FILED_LABEL = "ticktick-filed"
+
+
+def tt_complete(project_id, task_id, token):
+    """The one TickTick write: a bodyless POST to the task's complete endpoint. Raises TickTickHttp for an HTTP status, Failure for an unusable id."""
+    request = urllib.request.Request(base() + "/open/v1/project/" + quote(project_id) + "/task/" + quote(task_id) + "/complete",
+                                     headers={"Authorization": "Bearer " + token, "Accept": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise TickTickHttp(exc.code)
+    except (urllib.error.URLError, OSError, ValueError):
+        raise TickTickHttp("unreachable")
+
+
+def enabled():
+    return os.environ.get("PLANE_SYNC_TICKTICK_COMPLETE", "1").strip() != "0"
+
+
+def list_filter():
+    """None when every list is in scope; else the set of list names (an empty string is zero lists)."""
+    text = os.environ.get("PLANE_SYNC_TICKTICK_COMPLETE_LISTS")
+    return None if text is None else {n.strip() for n in text.split(",") if n.strip()}
+
+
+def log_line(run, ticktick_id, plane_key, result):
+    runlog.append({"ts": runlog.utc_now(), "run_id": getattr(run, "run_id", None), "command": "ticktick-complete", "ticktick_id": ticktick_id, "plane_key": plane_key,
+                   "result": result})
+
+
+def read_back(plane, project, rec):
+    """The Plane item for the record read fresh, or a failure result string. Returns (item, None) or (None, result)."""
+    try:
+        item = plane.find_by_external(project.id, rec["source"], rec["key"])
+    except Failure as exc:
+        return None, "complete_failed:%s" % exc.error_class
+    if item is None:
+        return None, "complete_failed:readback-missing"
+    if item.get("external_source") != rec["source"] or item.get("external_id") != rec["key"]:
+        return None, "complete_failed:readback-mismatch"
+    if item.get("archived_at"):
+        return None, "complete_failed:plane-hidden"
+    if read_marker(item.get("description_html")) != hash16(rec):
+        return None, "complete_failed:readback-mismatch"
+    return item, None
+
+
+def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=None):
+    """Runs after the sync pass. `hidden` holds the keys Plane hides (409 on create, archived in the listing). Mutates `counts`. A BudgetStop propagates."""
+    for name in ("ticktick_completed", "ticktick_kept_open", "ticktick_complete_failed", "ticktick_phase_skipped"):
+        counts.setdefault(name, 0)
+    if skip_reason:
+        counts["ticktick_phase_skipped"] += 1
+        log_line(run, None, None, "phase-skipped:%s" % skip_reason)
+        return
+    only = list_filter()
+    for key, rec in scope.records.items():
+        if only is not None and rec.get("list") not in only:
+            continue
+        tid = rec["key"]
+        reason = rec.get("tt_keep")
+        if reason:
+            counts["ticktick_kept_open"] += 1
+            log_line(run, tid, None, "kept_open:%s" % reason)
+            continue
+        result, plane_key = None, None
+        if key in hidden:
+            result = "complete_failed:plane-hidden"
+        else:
+            item, result = read_back(plane, project, rec)
+            if item is not None:
+                plane_key = "%s-%s" % (project.identifier, item.get("sequence_id"))
+                result = file_and_complete(plane, project, adapter, rec, item)
+        if result == "completed":
+            counts["ticktick_completed"] += 1
+        else:
+            counts["ticktick_complete_failed"] += 1
+        log_line(run, tid, plane_key, result)
+
+
+def file_and_complete(plane, project, adapter, rec, item):
+    """Label the item `ticktick-filed` (once), then complete the task. Returns the result string."""
+    try:
+        wanted = project.ensure_labels({FILED_LABEL})[0]
+        if wanted not in (item.get("labels") or []):
+            plane.patch_issue(project.id, item["id"], {"labels": list(item.get("labels") or []) + [wanted]})
+    except BudgetStop:
+        raise
+    except Failure:
+        return "complete_failed:label"
+    project_id = rec.get("tt_project_id")
+    if not project_id:
+        return "complete_failed:no-project-id"
+    try:
+        tt_complete(project_id, rec["key"], adapter.token)
+    except TickTickHttp as exc:
+        return "complete_failed:ticktick-http-%s" % exc.status
+    except Failure as exc:
+        return "complete_failed:%s" % exc.error_class
+    return "completed"

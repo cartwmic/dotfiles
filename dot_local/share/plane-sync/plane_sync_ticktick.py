@@ -1,4 +1,5 @@
-"""plane_sync_ticktick: the TickTick adapter of plane-sync. Read only: GET requests with an OAuth bearer token, no POST of any kind, no sign-in, no refresh grant.
+"""plane_sync_ticktick: the TickTick adapter of plane-sync. Read only: GET requests with an OAuth bearer token, no POST of any kind, no sign-in, no refresh grant. The one
+TickTick write (completing a task after its Plane item is read back) lives in plane_sync_ticktick_complete; the token needs scopes tasks:read and tasks:write.
 
 TickTick has no password login for the owner (Google sign-in only), so the Open API with an OAuth access token is the only way in. The token lives in 1Password item
 developer/TickTick, concealed field `access_token` (owner-run steps: docs/plane-sync.md). It is read through op_read_cached.sh (12 h cache). On a 401 the cache is bypassed
@@ -86,10 +87,21 @@ def read_token(refresh=False):
         raise
 
 
+def keep_reason(task):
+    """Why an open task is not completed once filed, or None: a repeat rule, a reminder or a due date. Those three only."""
+    if task.get("repeatFlag"):
+        return "repeat"
+    if task.get("reminders"):
+        return "reminder"
+    if task.get("dueDate"):
+        return "due-date"
+    return None
+
+
 def normalize_ticktick(task, list_name, project_id):
     status = task.get("status", 0)
     closed = status != 0
-    return {"source": "ticktick", "key": str(task["id"]), "title": task.get("title") or "", "body": task.get("content") or task.get("desc") or "",
+    return {"tt_keep": keep_reason(task), "tt_project_id": None, "source": "ticktick", "key": str(task["id"]), "title": task.get("title") or "", "body": task.get("content") or task.get("desc") or "",
             "url": "https://ticktick.com/webapp/#p/%s/tasks/%s" % (task.get("projectId") or project_id, task["id"]),
             "created_at": task.get("createdTime"), "updated_at": task.get("modifiedTime"), "state": "closed" if closed else "open",
             "close_reason": ("not_planned" if status in CANCELLED else "completed") if closed else "none", "labels": sorted(set(task.get("tags") or [])),
@@ -100,6 +112,7 @@ class TickTick:
     name = "ticktick"
     project_ident = "TT"
     sources = ("ticktick",)
+    filed_label = "ticktick-filed"   # an item with this label was completed in TickTick on purpose: it leaves the open listing without closing the Plane item
     skip_vanished_lookups = True   # an item already labelled upstream-vanished costs no per-list lookups on later runs (it comes back only through the open listing)
 
     def __init__(self):
@@ -183,6 +196,8 @@ class TickTick:
             for task in (data or {}).get("tasks") or []:
                 if task.get("status", 0) == 0 and task.get("id"):
                     rec = normalize_ticktick(task, name, pid)
+                    real = str(task.get("projectId") or ((data or {}).get("project") or {}).get("id") or "")
+                    rec["tt_project_id"] = real if real and real != "inbox" else None   # never the literal `inbox` alias
                     records[("ticktick", rec["key"])] = rec
         scope = Scope(records, (), skipped)
         scope.project_ids = [pid for pid, _ in sources]
@@ -220,17 +235,21 @@ def probe():
     """Read-only capability report: which endpoints answer, task counts, which timestamp fields and statuses exist, the Inbox outcome. Writes nothing anywhere."""
     adapter = TickTick()
     adapter.configured()
-    report = {"endpoints": {}, "projects": 0, "tasks": 0, "timestamp_fields": [], "statuses": [], "inbox": None}
+    report = {"endpoints": {}, "projects": 0, "tasks": 0, "timestamp_fields": [], "statuses": [], "inbox": None, "task_fields": {}}
     scope = adapter.fetch()
     report["endpoints"] = {"project": True, "project/{id}/data": True}
     report["projects"] = len(adapter.projects)
     report["tasks"] = len(scope.records)
     report["inbox"] = "reachable" if adapter.inbox_id else "unreachable"
-    fields, statuses = set(), set()
+    fields, statuses, present = set(), set(), {}
     for pid in scope.project_ids:
         for task in (adapter.checked("/open/v1/project/%s/data" % pid) or {}).get("tasks") or []:
             fields |= {f for f in ("createdTime", "modifiedTime", "completedTime") if task.get(f)}
             statuses.add(task.get("status"))
+            for field, value in task.items():   # keys and counts only, never values
+                if value not in (None, "", [], {}):
+                    present[field] = present.get(field, 0) + 1
     report["timestamp_fields"], report["statuses"] = sorted(fields), sorted(s for s in statuses if s is not None)
+    report["task_fields"] = dict(sorted(present.items()))
     report["skipped"] = scope.skipped
     return report

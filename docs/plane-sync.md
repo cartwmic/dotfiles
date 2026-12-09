@@ -65,9 +65,19 @@ Pass order is fixed: fetch, resolve the missing, update, create last, so no item
 - Plane: paced to 40 requests a minute (burst 10) of the 60 it allows. A 429 waits for `Retry-After`, else for `X-RateLimit-Reset`; a second 429 ends the pass as `rate-limited`.
 - One run stops at 600 s of sync work (`PLANE_SYNC_BUDGET_S`) and 780 s in all (`PLANE_SYNC_RUN_DEADLINE_S`); systemd ends it at 840 s. A source that starts with no budget left is `skipped-budget`.
 
+## Completing TickTick tasks
+
+TickTick is the owner's general inbox; Plane tracks the coding work. After a TickTick sync has created (or already holds) the Plane item for an open task, `plane_sync_ticktick_complete` reads that item back from Plane (a fresh `GET` by `external_source=ticktick` and `external_id` = the task id, checking the id and the marker) and then completes the task in TickTick. It never deletes a task.
+- Left open: a failed create, a failed or mismatched read-back, a Plane item that is hidden (409 on create or archived), a `--dry-run`, a `--probe`, `check`, a partial fetch, and a run whose Inbox could not be read (`phase-skipped:<reason>` is logged). A budget stop ends the phase.
+- Kept open on purpose (three reasons only): a repeat rule (`repeatFlag`), any reminder (`reminders`), a due date (`dueDate`). Plane still gets them. Every other open task is completed, including one with only a start date and a parent with open subtasks.
+- The Plane item gets the plain label `ticktick-filed` before the TickTick call, and the engine leaves a filed item alone when its task leaves the open list. Without it the engine would set the item Done.
+- Each completion and skip writes one line to the run log: `{ts, run_id, command: "ticktick-complete", ticktick_id, plane_key, result}` with `result` = `completed`, `kept_open:repeat|reminder|due-date`, `complete_failed:<error>` or `phase-skipped:<reason>`. The run line counts `ticktick_completed`, `ticktick_kept_open`, `ticktick_complete_failed` and `ticktick_phase_skipped`. A `complete_failed` never fails the Plane sync; the task stays open and the next run retries it. The tasks already in Plane and still open in TickTick (the backlog) go through the same checked path on the first run, so that run's `ticktick_completed` is the backlog count.
+- Way back: `PLANE_SYNC_TICKTICK_COMPLETE=0` in the environment turns the whole phase off with nothing else changed. `PLANE_SYNC_TICKTICK_COMPLETE_LISTS=name,name` limits it to those lists by name (used for proofs; unset means every list).
+- Profile: plane-sync is a personal-host (omarchy timer) job; the work profile has no plane-sync (docs/profiles.md), so this is personal only.
+
 ## Read only upstream
 
-Grant #30 item 1 only. The program can read GitHub (`gh api`, REST GET paths and GraphQL `query` documents), TickTick (HTTP GET). It writes to Plane (POST and PATCH). `tests/plane-sync/test_read_only.py` pins this twice: a static parse of every source file (the only two places that start a process, the only two that make an HTTP request, the exact `gh` argument shapes, no `mutation` or write verb outside the guard's own text) and a runtime run against fakes that records every call. A new call site fails that test. That is a design change for the owner, not a test to loosen.
+Grant #30 item 1, plus one TickTick write the owner asked for on 2026-12-09 (see "Completing TickTick tasks"). The program can read GitHub (`gh api`, REST GET paths and GraphQL `query` documents) and TickTick (HTTP GET), and it writes to Plane (POST and PATCH). The one write upstream is `POST /open/v1/project/{projectId}/task/{taskId}/complete` on TickTick, a bodyless call that cannot delete or edit a task. `tests/plane-sync/test_read_only.py` pins this twice: a static parse of every source file (the only two places that start a process, the only three that make an HTTP request, the one TickTick `POST` is bodyless and ends in `/complete`, no `DELETE`, `PUT` or `PATCH` to TickTick, the exact `gh` argument shapes, no `mutation` or write verb outside the guard's own text) and a runtime run against fakes that records every call. A new call site fails that test. That is a design change for the owner, not a test to loosen.
 
 ## Check
 
@@ -111,7 +121,7 @@ A failed run exits 1, so the unit goes to `failed` state (`systemctl --user --fa
 1. Create the Plane projects `GH` and `TT` (the program never creates a project). Until then `plane-sync github` stops with `project-missing`, zero writes.
 2. TickTick sign-in is Google only, so there is no password login. Use the TickTick Open API:
    1. Register an app at `developer.ticktick.com` (a client id and secret; redirect URL `http://localhost`).
-   2. Authorise it for the scopes `tasks:read` and run the OAuth code exchange once to get an access token.
+   2. Authorise it for the scopes `tasks:read` and `tasks:write` (completing a task needs the write scope) and run the OAuth code exchange once to get an access token.
    3. Store the access token in 1Password: item `developer/TickTick`, concealed field `access_token`. Optional field `inbox_project_id` if the Inbox is not reachable at `/project/inbox/data`.
    4. Run `plane-sync ticktick --probe` and read what it prints. The API facts in `plane_sync_ticktick.py` come from secondary sources; the probe is the authority.
    5. The token's lifetime and a refresh grant are not documented in what was read. A `401` bypasses the 12-hour op cache once and retries once; a second `401` is `ticktick-auth`, and you re-issue the token.

@@ -13,7 +13,9 @@ A budget stop with work left and zero writes is `failed` (no-progress, or rate-l
 Run log line fields: ts, run_id, command, scheduled, dry_run, probe, outcome, duration_ms, deadline_s, counts{}, drift{}, consecutive_failures, error_class,
 and for `all` parts{name: {outcome, error_class, consecutive_failures, counts, ...}}; a `--scheduled` run the approvals file does not allow logs `skipped-disabled` with skip_reason (disabled, host-mismatch or approval-incomplete: enabled here but no approved_by or approved_at). Counts, ids and error classes only: no title, body, token or email.
 Environment (the tests use these): PLANE_SYNC_LOG, PLANE_SYNC_LOCK, PLANE_SYNC_APPROVALS, STEWARD_HOSTNAME, PLANE_SYNC_BUDGET_S, PLANE_SYNC_RUN_DEADLINE_S,
-plus the ones in plane_sync_plane, plane_sync_github and plane_sync_ticktick.
+plus the ones in plane_sync_plane, plane_sync_github, plane_sync_ticktick and plane_sync_ticktick_complete (PLANE_SYNC_TICKTICK_COMPLETE=0 is the way back).
+A TickTick sync also writes one `ticktick-complete` line per task (ticktick_id, plane_key, result completed | kept_open:<reason> | complete_failed:<error>); the run counts
+hold ticktick_completed, ticktick_kept_open, ticktick_complete_failed and ticktick_phase_skipped.
 """
 import argparse
 import json
@@ -26,6 +28,7 @@ from datetime import datetime, timezone
 
 import plane_sync_gate as gate
 import plane_sync_runlog as runlog
+import plane_sync_ticktick_complete as complete
 from plane_sync_engine import COUNTERS, DRIFT_CLASSES, Classes, Incomplete, blank_counts, build_plan, classify, execute
 from plane_sync_github import GitHub, GhError, probe as github_probe
 from plane_sync_model import hash16
@@ -54,7 +57,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def parser():
-    top = Parser(prog="plane-sync", description="Deterministic, read-only-upstream mirror of GitHub issues, TickTick tasks into the personal Plane. No model call.")
+    top = Parser(prog="plane-sync", description="Deterministic mirror of GitHub issues and TickTick tasks into the personal Plane: read-only upstream, except that a filed TickTick task is completed (never deleted). No model call.")
     sub = top.add_subparsers(dest="command", required=True, parser_class=Parser)
     for name, project in (("github", "GH"), ("ticktick", "TT")):
         p = sub.add_parser(name)
@@ -91,6 +94,7 @@ class Part:
     def __init__(self, outcome="ok", error_class=None, counts=None):
         self.outcome, self.error_class, self.counts = outcome, error_class, counts if counts is not None else {}
         self.seen, self.hidden, self.extra, self.writes = None, set(), {}, 0
+        self.hidden_listed = set()
 
     def entry(self, name):
         prior = runlog.streak(name)
@@ -115,6 +119,8 @@ class Run:
         self.plane_client = None
         self.today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         self.partial = {}
+        self.run_id = None
+        self.probe = False
 
     def plane(self):
         if self.plane_client is None:
@@ -149,18 +155,23 @@ def sync_source(run, name, ident, adapter):
         project = open_project(plane, ident)
         scope = adapter.fetch()
         items = plane.issues(project.id)
-        acts, _ = build_plan(adapter, scope, items, project, part.counts)
+        acts, hidden_listed = build_plan(adapter, scope, items, project, part.counts)
+        part.hidden_listed = set(hidden_listed)
         part.seen = {k: hash16(r) for k, r in scope.records.items()}
         part.extra["skipped"] = scope.skipped
         execute(plane, project, acts, part.counts, part.hidden, run.dry_run, run.today)
         part.counts["lookups"] = adapter.lookups
+        if name == "ticktick" and not run.dry_run and not run.probe and complete.enabled():
+            # Completion needs the whole open set read and every create through: a partial fetch raised above, a skipped scope (Inbox unreachable) holds it back.
+            reason = "scope-%s" % scope.skipped[0] if scope.skipped else None
+            complete.run_phase(run, plane, project, adapter, scope, part.hidden | part.hidden_listed, part.counts, reason)
     except NotConfigured as exc:
         part.outcome, part.error_class = "skipped-unconfigured", str(exc)
     except Incomplete as exc:
         part.outcome, part.error_class = "partial-fetch", exc.error_class
     except BudgetStop as exc:
         part.counts["lookups"] = adapter.lookups
-        part.outcome, part.error_class = stop_outcome(exc, plane.writes - writes_before if plane else 0)
+        part.outcome, part.error_class = stop_outcome(exc, (plane.writes - writes_before if plane else 0) + part.counts.get("ticktick_completed", 0))
     except Failure as exc:
         part.outcome, part.error_class = "failed", exc.error_class
     except GhError as exc:
@@ -326,6 +337,7 @@ def cmd_probe(run, args):
 def command_source(args, started, run_id):
     record = base_record(args.command, args, started, run_id)
     run = Run(args.dry_run, CLOCK)
+    run.run_id, run.probe = run_id, bool(getattr(args, "probe", False))
     record["deadline_s"] = run.budget.remaining()
     with runlog.run_lock() as got:
         if not got:
@@ -391,6 +403,7 @@ def command_all(args, started, run_id):
             print("plane-sync: not approved to run on this host (schedule-approvals.yaml: %s); skipped" % reason)
             return 0
     run = Run(args.dry_run, CLOCK)
+    run.run_id = run_id
     t0 = run.clock.monotonic()
     record["deadline_s"] = RUN_DEADLINE_S
     with runlog.run_lock() as got:

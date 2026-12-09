@@ -93,6 +93,8 @@ def build_plan(adapter, scope, items, project, counts):
             counts["plane_hidden"] += 1
             hidden_seen.append(k)
             continue
+        if getattr(adapter, "filed_label", None) and adapter.filed_label in label_names(project, item):
+            continue   # completed in TickTick on purpose (plane_sync_ticktick_complete): leaving the open listing must not close the Plane item
         if getattr(adapter, "skip_vanished_lookups", False) and "upstream-vanished" in label_names(project, item):
             # Already known gone: no per-list lookups (a deleted task would otherwise cost one request per list on every run). The flag act keeps it in `check` as
             # vanished_open and, being already flagged, writes nothing. It comes back through the open listing (the unvanish path), never through a lookup.
