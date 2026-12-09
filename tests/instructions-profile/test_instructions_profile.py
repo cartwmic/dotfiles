@@ -45,7 +45,7 @@ SEAT_ROWS = {
         "| Coordinator | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
         "| Lead | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
         "| Planner | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
-        "| Reviewer | Opus 5.5 medium, Claude Code (claude-opus-5-5) |",
+        "| Reviewer | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
         "| Builder | GLM 5.3 Flash H200 high, Pi (work-glm/test-model) |",
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
@@ -62,9 +62,8 @@ ADVISOR_LIMIT = (
 )
 CLI_PROXY_LINE = "- Computer use runs through my cli proxy, like the other seats."
 WORK_SEAT_BULLETS = (
-    "- Coordinator and the planner use Cursor (`gemini-4-neon`, `medium` effort). Leads use Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort); T3 provider claudeAgent. Reviewers use Claude Code (Anthropic, `claude-opus-5-5`, `medium` effort); "
-    "T3 provider claudeAgent. Builders use Pi (`work-glm/test-model`, `high` thinking). Computer use uses Claude Code "
-    "(Anthropic, `claude-sonnet-5-5`, `high` effort).",
+    "- Coordinator, the planner and the reviewer use Cursor (`gemini-4-neon`, `medium` effort). Leads use Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort); T3 provider claudeAgent. "
+    "Builders use Pi (`work-glm/test-model`, `high` thinking). Computer use uses Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort).",
 )
 SUBAGENTS = (
     "Subagents. Prefer to use subagents. In a session I open myself that is not a seat, confirm with me at the start "
