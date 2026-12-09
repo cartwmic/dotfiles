@@ -3,13 +3,17 @@
 TickTick is Michael's general inbox; Plane tracks the coding work. After the sync pass has created or held the Plane item for an open TickTick task, this phase reads the
 item back from Plane (a fresh GET by external_source=ticktick and external_id=the task id, checking the id and the marker) and only then completes the task with
 POST /open/v1/project/{projectId}/task/{taskId}/complete. It never deletes a task. A failed create, a failed or mismatched read-back, a dry run, a probe or a partial sync
-leaves the task open. Kept open on purpose, three reasons only: a repeat rule, a reminder, a due date. Every other open task is completed.
+leaves the task open. Kept open on purpose, three reasons only within scope: a repeat rule, a reminder, a due date. Every other open task in scope is completed.
+By default the scope is the TickTick list named `Personal` only: the other lists, and the Inbox, may be real to-do lists. A task outside the scope is still mirrored to Plane
+and is kept open with `kept_open:list-not-in-scope`.
 
-Each completion and each skip writes one line to the run log: {ts, run_id, command: "ticktick-complete", ticktick_id, plane_key, result} with result `completed`,
+Each completion and each keep writes one line to the run log: {ts, run_id, command: "ticktick-complete", ticktick_id, plane_key, result} with result `completed`,
 `kept_open:<reason>` or `complete_failed:<error>`. A failure never fails the Plane sync; the task stays open and the next run retries it.
-Switch: PLANE_SYNC_TICKTICK_COMPLETE=0 turns the whole phase off with no other change. PLANE_SYNC_TICKTICK_COMPLETE_LISTS=name,name limits it to those lists (proof only).
+Switches: PLANE_SYNC_TICKTICK_COMPLETE=0 turns the whole phase off with no other change. PLANE_SYNC_TICKTICK_COMPLETE_LISTS sets the lists in scope by exact name: unset means
+`Personal` only, `*` means every list, `name,name` means those lists, an empty string means no list.
 A completed task would otherwise leave the open listing and make the engine close its Plane item, so the item gets the plain label `ticktick-filed` first and the engine
-leaves a filed item alone. A completion that fails takes the label off again, so a task the owner later completes by hand still closes its Plane item.
+leaves a filed item alone. A completion that fails takes the label off again, and a filed task kept open for any reason (a keep reason, or a list outside the scope) loses
+the label on the run that keeps it, so a task the owner later completes by hand still closes its Plane item.
 A 401 or 403 from TickTick (no write scope) stops the phase for the rest of the run: the other tasks log `complete_failed:ticktick-write-denied` with no label and no call.
 """
 import os
@@ -22,6 +26,7 @@ from plane_sync_plane import BudgetStop, Failure, quote
 from plane_sync_ticktick import TIMEOUT_SECONDS, TickTickHttp, base
 
 FILED_LABEL = "ticktick-filed"
+DEFAULT_LIST = "Personal"
 
 
 def tt_complete(project_id, task_id, token):
@@ -43,9 +48,13 @@ def enabled():
 
 
 def list_filter():
-    """None when every list is in scope; else the set of list names (an empty string is zero lists)."""
+    """The lists in scope, by exact name. Unset means `Personal` only; a value with `*` in it means every list (None); `name,name` means those lists;
+    an empty string means no list (an empty set)."""
     text = os.environ.get("PLANE_SYNC_TICKTICK_COMPLETE_LISTS")
-    return None if text is None else {n.strip() for n in text.split(",") if n.strip()}
+    if text is None:
+        return {DEFAULT_LIST}
+    names = {n.strip() for n in text.split(",") if n.strip()}
+    return None if "*" in names else names
 
 
 def log_line(run, ticktick_id, plane_key, result):
@@ -87,6 +96,9 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
     denied = False
     for key, rec in scope.records.items():
         if only is not None and rec.get("list") not in only:
+            counts["ticktick_kept_open"] += 1
+            unfile(plane, project, (known or {}).get(key))
+            log_line(run, rec["key"], plane_key(project, (known or {}).get(key)), "kept_open:list-not-in-scope")
             continue
         tid = rec["key"]
         reason = rec.get("tt_keep")
@@ -115,8 +127,9 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
 
 
 def unfile(plane, project, item):
-    """Takes `ticktick-filed` off an item whose task is open and now kept open (the owner reopened it and gave it a due date, reminder or repeat), so completing it
-    in TickTick later still closes the item. No call when the item does not carry the label. The listing copy can be stale (this run's sync pass may just have
+    """Takes `ticktick-filed` off an item whose task is open and now kept open, for a keep reason (the owner reopened it and gave it a due date, reminder or repeat) or
+    because it is outside the list scope (reopened, or moved to another list), so completing it in TickTick later still closes the item. No call when the item does
+    not carry the label. The listing copy can be stale (this run's sync pass may just have
     patched the item's labels), so the labels are read fresh from Plane before the PATCH; a PATCH built from the stale copy would undo the sync's own list and tag labels.
     Best effort: a failure is retried by the next run; a BudgetStop propagates."""
     if not item:
