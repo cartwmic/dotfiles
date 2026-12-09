@@ -49,7 +49,9 @@ EXPECTED_STEWARDS = {
     "steward-board-gaps": {"kind": "daily", "t": "07:20"},
 }
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
-EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")
+# stewards pinned to omarchy (the T3 database and the session records are there), not to agent-host: they have their own scenario under STEWARD_HOSTNAME=omarchy
+OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}}
+EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")
 EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "session-cost")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
@@ -80,7 +82,10 @@ const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
-fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+// The shipped steward-obligations row is off until 2026-12-10 20:00Z; scenarios run it on. Remove the replace when the row is switched back on.
+const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-runtime.yaml');
+fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-obligations:\n[\s\S]*?enabled:\s*)false/, '$1true'));
+fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
 process.env.STEWARD_HOSTNAME = 'agent-host'; // the shipped approvals pin the stewards to hosts: [agent-host]; the real hostname must not decide the tests
@@ -244,6 +249,43 @@ const checkInput = (script) => JSON.parse(fs.readFileSync(checkIn(script), 'utf8
 setCheck('burn-check.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
 process.env.STEWARD_CHECKS_DIR = checksDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
+// A skill's script, as a steward's `skill-script` precheck and its ack step run it: STEWARD_SKILLS_DIR holds a stand-in standing.py (run by the real python3 -I, as in production) that logs its
+// arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` exits as the ack-mode file says: `ok`, or `fail`.
+const skillsDir = path.join(tmpRoot, 'skills');
+const standingScripts = path.join(skillsDir, 'auditing-obligations', 'scripts');
+fs.mkdirSync(standingScripts, { recursive: true });
+const standingLog = path.join(tmpRoot, 'standing-calls.log');
+const standingMode = path.join(tmpRoot, 'standing.mode');
+const standingAck = path.join(tmpRoot, 'standing-ack.mode');
+// `inputs` also stands in for the model running `standing.py settle`: it appends the settle row the real script writes (action, outcome, run_id as a string) to the skill's log.
+// The settle-mode file says which: `ok` (default), `refused` (an outcome `refused` row), or `none` (no row).
+const standingSettle = path.join(tmpRoot, 'standing-settle.mode');
+const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
+fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import sys
+open(${JSON.stringify(standingLog)}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'ack':
+    sys.exit(0 if open(${JSON.stringify(standingAck)}).read() == 'ok' else 7)
+mode = open(${JSON.stringify(standingMode)}).read()
+if sys.argv[1] == 'inputs' and not mode.startswith('exit:'):
+    import json, os
+    settle = open(${JSON.stringify(standingSettle)}).read()
+    if settle in ('ok', 'refused') and '--run-id' in sys.argv:
+        os.makedirs(os.path.dirname(${JSON.stringify(settleLog)}), exist_ok=True)
+        open(${JSON.stringify(settleLog)}, 'a').write(json.dumps({'action': 'standing-settle', 'outcome': settle, 'run_id': sys.argv[sys.argv.index('--run-id') + 1]}) + '\\n')
+if mode.startswith('exit:'):
+    sys.stderr.write('stand-in standing.py failed\\n')
+    sys.exit(int(mode[5:]))
+print('a line that is not the last')
+print(mode)
+`);
+const setStanding = (out) => fs.writeFileSync(standingMode, typeof out === 'string' ? out : JSON.stringify(out));
+const setStandingAck = (m) => fs.writeFileSync(standingAck, m);
+const setSettle = (m) => fs.writeFileSync(standingSettle, m);
+const standingCalls = () => (fs.existsSync(standingLog) ? fs.readFileSync(standingLog, 'utf8').trim().split('\n').filter(Boolean) : []);
+setStanding({ wake: false, text: 'nothing new' });
+setStandingAck('ok');
+setSettle('ok');
+process.env.STEWARD_SKILLS_DIR = skillsDir;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
 fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
@@ -1718,7 +1760,7 @@ process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${a
 
 // 9. Switched off in schedule-approvals.yaml: no scan, no model call
 reset();
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?enabled:\s*)true/, '$1false'));
 writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'turn-failed' }]);
 const disabled = await runAsync(WD, {});
 same(disabled.result.outcome, 'skipped-disabled', 'a disabled watchdog');
@@ -1727,7 +1769,7 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
 // so a blocking child process would deadlock: here the stand-in `t3` and the triage helper call back into this very process over HTTP before they answer.
 {
   const http = require('node:http');
-  fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml')); // section 9 switched the watchdog off
+  fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml')); // section 9 switched the watchdog off
   let hits = 0;
   const server = http.createServer((req, res) => {
     hits += 1;
@@ -1928,14 +1970,20 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is 
 reset();
 writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-board-gaps'));
 seenLongAgo(['steward-board-gaps'], 40 * HOUR);
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-board-gaps:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  steward-board-gaps:\n[\s\S]*?enabled:\s*)true/, '$1false'));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled schedule is not a miss');
-fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 reset();
 process.env.STEWARD_HOSTNAME = 'omarchy';
+// ...the pod's stewards are not expected on omarchy; the one steward pinned to omarchy is, and a missed wake of it alerts there and nowhere else
+writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }, { utc: iso(1000), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+seenLongAgo([...everyWake.filter((n) => n !== WD), 'steward-obligations'], 40 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are not expected to wake on omarchy');
+reset();
 writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
-seenLongAgo(everyWake.filter((n) => n !== WD), 40 * HOUR);
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'the stewards are not expected to wake on omarchy');
+seenLongAgo(['steward-obligations'], 27 * HOUR);
+same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'steward-obligations silent for 27 hours on omarchy');
+if (!scans().pop().detail.includes('missed wake: steward-obligations')) fail('the omarchy steward miss must be named');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // a damaged state file is the same as none: no crash, the worst case is one repeated alert
 reset();
@@ -1949,7 +1997,7 @@ fs.rmSync(alertedFile, { force: true });
 
 // 11b. An entry that is enabled on this host but names no approver or date is refused by every reader. The watchdog says so once, naming the entry; completing it clears the alert.
 const cfgApprovalsFile = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
-const withoutApproval = (name, keys = ['approved_by', 'approved_at']) => fs.readFileSync(approvalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)${keys.map((k) => `    ${k}: [^\\n]*\\n`).join('')}`), '$1');
+const withoutApproval = (name, keys = ['approved_by', 'approved_at']) => fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)${keys.map((k) => `    ${k}: [^\\n]*\\n`).join('')}`), '$1');
 const alertsAgain = (what, r) => { if (!String(r.result.outcome).startsWith('alerted:') || r.result.candidateCount !== 1) fail(`${what}: expected one alert, got ${JSON.stringify(r.result)}`); };
 const approvalAlerts = () => JSON.parse(fs.readFileSync(alertedFile, 'utf8')).approval;
 process.env.STEWARD_HOSTNAME = 'agent-host';
@@ -1969,7 +2017,7 @@ fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_b
 alertsAgain('a second incomplete entry', await runAsync(WD, {}));
 if (!scans().pop().detail.includes('steward-x-list') || scans().pop().detail.includes('steward-retro')) fail(`only the new entry alerts: ${scans().pop().detail}`);
 // the entry is completed: nothing is remembered; breaking it again alerts again
-fs.copyFileSync(approvalsPath, cfgApprovalsFile);
+fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a completed entry is quiet');
 same(approvalAlerts(), {}, 'a completed entry is forgotten');
 fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_at']));
@@ -2005,7 +2053,7 @@ same(ownTriage.incompleteApprovals, 1, 'the watchdog alert count reaches triage'
 if (!/approval incomplete: watchdog-hourly is enabled on agent-host but has no approved_by or approved_at/.test(JSON.stringify(ownTriage))) fail(`the watchdog's own alert must name it: ${JSON.stringify(ownTriage)}`);
 same(approvalAlerts(), { 'watchdog-hourly': 'incomplete' }, 'the watchdog alert is remembered');
 same((await runAsync(WD, {})).result.outcome, 'skipped-disabled', 'the same incomplete watchdog entry does not alert twice');
-fs.copyFileSync(approvalsPath, cfgApprovalsFile);
+fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 reset();
 fs.rmSync(alertedFile, { force: true });
 
@@ -2113,7 +2161,7 @@ const infoStop = async (what, rows, prep = () => {}) => {
 
 // 12. T3's own state and the Kubernetes stewards. Every row below is a scan of the real watchdog against a scratch sqlite database (read by the real sqlite3 program) and a stand-in kubectl and op.
 process.env.STEWARD_HOSTNAME = 'agent-host';
-fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 const envFile = path.join(tmpCfg, 'agent-harness', 'watchdog.env');
 const fresh12 = () => {
   reset();
@@ -2148,7 +2196,7 @@ fresh12();
   same(calls(triageCalls), [], 'a healthy tick makes no model call');
   same(asks.map((a) => a.name), [], 'a healthy tick asks nothing');
   const row = newestScan();
-  if (!/^ok: 1 active non-workflow runs, oldest silent \d+ min; 0 stalled, 0 orphaned \(limit 30 min\)$/.test(row.threads)) fail(`threads info: ${row.threads}`);
+  if (!/^ok: 1 active non-workflow runs, oldest silent \d+ min; 0 stalled, 0 orphaned, 0 stale \(child idle\) \(limit 30 min\)$/.test(row.threads)) fail(`threads info: ${row.threads}`);
   for (const [name] of K8S_STEWARDS_UNDER_TEST) if (!row.stewards.includes(`${name}=1/1 ok`)) fail(`stewards info lacks ${name}: ${row.stewards}`);
   same([row.stalledThreads, row.orphanSubagents, row.stewardFaults, row.outcome], [0, 0, 0, 'quiet'], 'healthy scan counts');
   const kube = calls(k8sCalls);
@@ -2220,7 +2268,8 @@ fresh12();
   if (!/limit 5 min/.test(newestScan().threads)) fail(`the row does not show the limit: ${newestScan().threads}`);
 }
 
-// 12c. An orphaned subagent: still "running", quiet, and its parent has no open run. Idle debris and a parent that is still running are not.
+// 12c. An orphaned subagent: still "running", quiet, its parent has no open run, and its child thread has an open run (or it has no child thread). Idle debris, a parent that is still running, and a child that has no open run (stale: a reused builder thread) are not.
+// Every fixture child below has an open run, so each negative control is held back by its own guard and not by the stale rule.
 // Its age runs from the later of the subagent row's update and its child thread's update (a child that is still working is not an orphan).
 fresh12();
 {
@@ -2229,6 +2278,8 @@ fresh12();
   const orphanId = `node:delegated-task:${'f0e1d2c3-'.repeat(12)}`;
   rows.threads.push({ id: parentId, ago: 90 });
   rows.runs.push({ id: 'r-parent', thread: parentId, status: 'completed', done: true });
+  const openChild = (child) => rows.runs.push({ id: `r-${child}`, thread: child, status: 'running' });
+  for (const child of ['gone', 'gone2', 'x', 'gone3', 'child-busy']) openChild(child);
   rows.subagents.push({ id: orphanId, thread: parentId, child: 'gone', origin: 'provider_native', status: 'running', ago: 45 });
   rows.subagents.push({ id: 'sa-recent', thread: parentId, child: 'gone2', status: 'running', ago: 5 });
   rows.subagents.push({ id: 'sa-live-parent', thread: 'chat-live', child: 'x', status: 'running', ago: 45 });
@@ -2240,6 +2291,7 @@ fresh12();
   if (!newestScan().detail.includes(`parent thread ${parentId} has no open run`)) fail(`the orphan line cuts the parent thread id: ${newestScan().detail}`);
   if (newestScan().detail.length <= 240) fail(`the scan detail is not longer than the old 240-character cut: ${newestScan().detail.length}`);
   same([newestScan().orphanSubagents, newestScan().stalledThreads], [1, 0], 'only the orphan counts (the idle one, the recent one, the busy-child one, the one with a running parent and the one under a workflow thread do not)');
+  if (!newestScan().threads.includes('0 stale (child idle)')) fail(`no control may fall into the stale count: ${newestScan().threads}`);
   same(Object.keys(alertedNow().orphans), [orphanId], 'the orphan is remembered');
   await stillQuiet('the same orphan does not alert twice');
   rows.subagents.find((a) => a.id === orphanId).status = 'completed';
@@ -2253,12 +2305,27 @@ for (const [what, ago, childAgo, expectAge] of [['aged from the child thread, no
   const rows = healthyDbRows();
   rows.threads.push({ id: 'chat-parent', ago: 120 });
   rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
+  rows.runs.push({ id: 'r-child-aged', thread: 'child-aged', status: 'running' });
+  rows.requests = [{ thread: 'child-aged', status: 'pending' }]; // an open run on a quiet thread would also be a stall; a pending ask excludes it
   rows.subagents.push({ id: 'sa-aged', thread: 'chat-parent', child: 'child-aged', status: 'running', ago, childAgo });
   makeT3Db(t3DbFile, rows);
   oneAlert(`orphan ${what}`, await runAsync(WD, {}), `orphaned subagent sa-aged (app_owned) still running ${expectAge}`);
   const m = /still running (\d+) min/.exec(newestScan().detail);
   const want = Math.min(ago, childAgo ?? ago);
   if (!m || Math.abs(Number(m[1]) - want) > 1) fail(`orphan ${what}: expected about ${want} min, got ${m && m[1]}`);
+}
+// A running subagent whose child thread has no open run is stale (a lead that reuses one builder thread): no alert, shown in the scan line. One whose child has an open run still alerts.
+for (const [what, childRuns, alerts] of [['a child with only completed runs', [{ status: 'completed', done: true }], false], ['a child with an open run', [{ status: 'running' }], true]]) {
+  fresh12();
+  const rows = healthyDbRows();
+  rows.threads.push({ id: 'chat-parent', ago: 120 });
+  rows.runs.push({ id: 'r-parent', thread: 'chat-parent', status: 'completed', done: true });
+  childRuns.forEach((cr, i) => rows.runs.push({ id: `r-child-${i}`, thread: 'child-x', ...cr }));
+  rows.subagents.push({ id: 'sa-reused', thread: 'chat-parent', child: 'child-x', status: 'running', ago: 90 });
+  makeT3Db(t3DbFile, rows);
+  if (alerts) oneAlert(`orphan: ${what}`, await runAsync(WD, {}), 'orphaned subagent sa-reused (app_owned) still running');
+  else await stillQuiet(`stale subagent: ${what}`);
+  same([newestScan().orphanSubagents, / 1 orphaned, 0 stale \(child idle\)/.test(newestScan().threads), / 0 orphaned, 1 stale \(child idle\)/.test(newestScan().threads)], [alerts ? 1 : 0, alerts, !alerts], `${what}: the orphan count and the scan line (${newestScan().threads})`);
 }
 
 // 12d. State that cannot be read is one alert, not a quiet skip, and it clears after a good read.

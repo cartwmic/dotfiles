@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import APPROVALS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
+from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
 
 
 STEWARDS = r"""
@@ -192,7 +192,7 @@ script.reply = () => 'HEALTHY';
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
 const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-token-audit': 1, 'steward-retro-intent-replay': 1 };
 const origDay = Date.prototype.getDay;
-for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report')) {
+for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario
   Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
   try {
     const r = await runAsync(st, {});
@@ -241,13 +241,13 @@ process.env.SEAT_MODELS_PATH = modelsPath;
 
 // a steward switched off in schedule-approvals.yaml starts nothing
 const off = approvalsRaw => approvalsRaw.replace(/(  steward-x-list:\n[\s\S]*?enabled:\s*)true/, '$1false');
-fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), off(fs.readFileSync(approvalsPath, 'utf8')));
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), off(fs.readFileSync(runtimeApprovalsPath, 'utf8')));
 const disabled = (await runAsync('steward-x-list', {}));
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
 
 // STEWARD_HOSTNAME decides where an entry with hosts: runs. The shipped approvals pin the stewards to agent-host: another host starts nothing and says which host it was in the log.
 const cfgApprovals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
-fs.copyFileSync(approvalsPath, cfgApprovals);
+fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
 process.env.STEWARD_HOSTNAME = 'omarchy';
 for (const st of ['steward-x-list', 'steward-token-burn-rate', 'steward-retro', 'steward-board-grooming', 'link-renew-daily']) {
   const elsewhere = await runAsync(st, {});
@@ -259,18 +259,18 @@ process.env.STEWARD_HOSTNAME = 'agent-host';
 const listed = await runAsync('steward-x-list', {});
 if (listed.result.outcome === 'skipped-disabled' || listed.calls.length === 0) fail(`a steward did not run on its listed host: ${JSON.stringify(listed)}`);
 // moving the pin moves the steward
-const pinTo = (name, list) => fs.writeFileSync(cfgApprovals, fs.readFileSync(approvalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)    hosts: \\[[^\\]]*\\]\\n`), `$1    hosts: [${list}]\n`));
+const pinTo = (name, list) => fs.writeFileSync(cfgApprovals, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)    hosts: \\[[^\\]]*\\]\\n`), `$1    hosts: [${list}]\n`));
 pinTo('steward-x-list', 'omarchy');
 process.env.STEWARD_HOSTNAME = 'omarchy';
 if ((await runAsync('steward-x-list', {})).result.outcome === 'skipped-disabled') fail('a steward pinned to omarchy did not run there');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 if ((await runAsync('steward-x-list', {})).result.outcome !== 'skipped-disabled') fail('a steward pinned to omarchy ran on agent-host');
 // an entry without hosts: runs on any host
-fs.writeFileSync(cfgApprovals, fs.readFileSync(approvalsPath, 'utf8').replace(/^    hosts: \[[^\]]*\]\n/gm, ''));
+fs.writeFileSync(cfgApprovals, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/^    hosts: \[[^\]]*\]\n/gm, ''));
 process.env.STEWARD_HOSTNAME = 'some-other-host';
 if ((await runAsync('steward-x-list', {})).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
 // the watchdog runs on both personal machines, and not on a third
-fs.copyFileSync(approvalsPath, cfgApprovals);
+fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
 for (const host of ['omarchy', 'agent-host']) {
   process.env.STEWARD_HOSTNAME = host;
   if ((await runAsync('watchdog-hourly', {})).result.outcome === 'skipped-disabled') fail(`the watchdog was skipped on ${host}`);
@@ -278,9 +278,218 @@ for (const host of ['omarchy', 'agent-host']) {
 process.env.STEWARD_HOSTNAME = 'laptop';
 same((await runAsync('watchdog-hourly', {})).result.outcome, 'skipped-disabled', 'the watchdog on a host that is not listed');
 process.env.STEWARD_HOSTNAME = 'agent-host';
-fs.copyFileSync(approvalsPath, cfgApprovals);
+fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
 
 console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(registered.filter((w) => names.includes(w.name)).map((w) => [w.name, w.opts.triggers])) }));
+});
+"""
+
+
+# steward-obligations (the daily dropped-asks audit): pinned to omarchy, a model-free check from the skill's standing.py, findings to the Coordinator thread as one message and no card.
+OBLIGATIONS = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const NAME = 'steward-obligations';
+const HEADER = 'steward-obligations: unvouched leads, check live state before acting.';
+const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner');
+const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
+const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setSettle('ok'); };
+const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [a, b)\nprev_cost_usd: 1.5', counts: {} };
+const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
+script.answer = () => 'ack';
+
+// a quiet day: the check says no, so no model starts, nothing is sent, and the row carries the run id the check was given
+clearAll();
+setStanding({ wake: false, text: 'nothing new' });
+let r = await runAsync(NAME, {});
+same([r.result.outcome, r.calls.length, sends().length, asks.length], ['precheck-quiet', 0, 0, 0], 'a quiet check starts no model and sends nothing');
+const inputsCall = standingCalls()[0];
+if (!/^inputs --run-id \d+$/.test(inputsCall)) fail(`the check is run as "standing.py inputs --run-id <id>": ${JSON.stringify(standingCalls())}`);
+const runId = Number(inputsCall.split(' ').pop());
+if (!rowsOf(NAME).length || !rowsOf(NAME).every((x) => x.run_id === runId)) fail(`every row carries the check's run id ${runId}: ${JSON.stringify(rowsOf(NAME))}`);
+if (!outcomes().includes('precheck-quiet')) fail('a quiet check must be logged');
+
+// a wake with nothing to report: one lead-seat turn, 2 hours, the check text in the brief, and nothing sent
+clearAll();
+setStanding(woke);
+script.reply = () => 'HEALTHY';
+r = await runAsync(NAME, {});
+same(r.calls.map((c) => c.name), ['run-steward'], 'one steward turn');
+const c = r.calls[0].opts;
+same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
+if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
+if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
+if (c.brief.includes('--model')) fail('the brief must not contain --model');
+if (/\bvouch\b/i.test(c.brief.replace(/Do not vouch or publish a report\./, ''))) fail('the audit goes out unvouched: no vouch step in the brief');
+same([r.result.outcome, sends().length, asks.length, ackCalls().length], ['healthy', 0, 0, 0], 'HEALTHY sends nothing, opens no card, acks nothing');
+
+// findings: ONE plain message to the Coordinator thread, and no card
+clearAll();
+setStanding(woke);
+script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+const stepsFrom = stepNames.length;
+r = await runAsync(NAME, {});
+same(r.result.outcome, 'flagged', 'a finding is flagged');
+same(sends().length, 1, 'exactly one message');
+same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coordinator thread');
+if (!sends()[0].stdin.startsWith(HEADER) || !sends()[0].stdin.includes('F20300103-1 new')) fail(`the message is the header and the reply: ${sends()[0].stdin}`);
+same(asks.length, 0, 'no card is opened');
+for (const want of ['flagged', 'delivered']) if (!outcomes().includes(want)) fail(`missing ${want} row: ${JSON.stringify(outcomes())}`);
+same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
+const order = stepNames.slice(stepsFrom).filter((n) => n === 'check-settled' || n === 'deliver-coordinator' || n === 'ack-coordinator');
+same(order, ['check-settled', 'deliver-coordinator', 'ack-coordinator'], 'the settle check, the send and the ack are journaled steps, in that order');
+
+// the brief tells the steward to wait for its helpers: a progress note is not a finding
+clearAll();
+setStanding(woke);
+script.reply = () => 'HEALTHY';
+r = await runAsync(NAME, {});
+for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+
+// no settle row for this run: a progress note is not sent, not acked, and the run ends `incomplete`
+const PROGRESS = 'Extraction is running: 10 of 41 batches are out';
+const incompleteChecks = (what) => {
+  same([r.result.outcome, sends().length, ackCalls().length, asks.length], ['incomplete', 0, 0, 0], `${what}: nothing sent, no ack, no card`);
+  if (!outcomes().includes('incomplete') || outcomes().includes('delivered')) fail(`${what}: expected an incomplete row and no delivered row: ${JSON.stringify(outcomes())}`);
+  const row = rowsOf(NAME).find((x) => x.outcome === 'incomplete');
+  if (!row || row.run_id !== runIdOfRun()) fail(`${what}: the incomplete row carries the run id: ${JSON.stringify(row)}`);
+};
+const runIdOfRun = () => Number(standingCalls()[0].split(' ').pop());
+clearAll();
+setStanding(woke);
+setSettle('none');
+script.reply = () => PROGRESS;
+r = await runAsync(NAME, {});
+incompleteChecks('no settle row');
+// a refused settle row, and an ok row for a different run, do not count either
+clearAll();
+setStanding(woke);
+setSettle('refused');
+r = await runAsync(NAME, {});
+incompleteChecks('a refused settle row');
+clearAll();
+setStanding(woke);
+setSettle('none');
+fs.mkdirSync(path.dirname(settleLog), { recursive: true });
+fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: '1' }) + '\n' + 'not json\n');
+r = await runAsync(NAME, {});
+incompleteChecks('an ok settle row for a different run');
+// HEALTHY needs no settle row
+clearAll();
+setStanding(woke);
+setSettle('none');
+script.reply = () => 'HEALTHY';
+r = await runAsync(NAME, {});
+same(r.result.outcome, 'healthy', 'HEALTHY is unchanged by the settle check');
+if (outcomes().includes('incomplete')) fail('HEALTHY must not log incomplete');
+script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+
+// the check is journaled: a replay after the settle row is gone still sends once; a replay after a row appears still returns incomplete
+{
+  clearAll();
+  setStanding(woke);
+  r = await runAsync(NAME, {});
+  const journal = JSON.parse(JSON.stringify(script.journal));
+  const recorded = JSON.parse(JSON.stringify(script.agentOutcomes));
+  same([sends().length, ackCalls().length], [1, 1], 'settled first pass');
+  fs.rmSync(settleLog, { force: true });
+  delete journal['deliver-coordinator']; delete journal['ack-coordinator'];
+  script.replayJournal = journal;
+  script.agentReplay = recorded;
+  const from = stepNames.length;
+  try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; }
+  if (stepNames.slice(from).includes('check-settled')) fail('check-settled must be read from the journal on a replay');
+  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 2, 2], 'a replay with the settle row gone still sends (the answer was journaled)');
+  if (outcomes().includes('incomplete')) fail('the replay must not log incomplete');
+}
+{
+  clearAll();
+  setStanding(woke);
+  setSettle('none');
+  script.reply = () => PROGRESS;
+  r = await runAsync(NAME, {});
+  incompleteChecks('first pass');
+  const journal = JSON.parse(JSON.stringify(script.journal));
+  const recorded = JSON.parse(JSON.stringify(script.agentOutcomes));
+  fs.mkdirSync(path.dirname(settleLog), { recursive: true });
+  fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: String(runIdOfRun()) }) + '\n');
+  script.replayJournal = journal;
+  script.agentReplay = recorded;
+  try { r = await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; }
+  same([r.result.outcome, sends().length, ackCalls().length], ['incomplete', 0, 0], 'a replay after a settle row appears still returns incomplete');
+  same(outcomes().filter((o) => o === 'incomplete').length, 1, 'one incomplete row only');
+  script.reply = () => 'Audit: 1 new.\nF20300103-1 new: the nightly export job (unvouched, check live state before acting)';
+}
+
+// a crash between the send and the ack: the replay skips the journaled send and runs only the ack
+{
+  clearAll();
+  setStanding(woke);
+  r = await runAsync(NAME, {});
+  const journal = JSON.parse(JSON.stringify(script.journal));
+  const outcomesRecorded = JSON.parse(JSON.stringify(script.agentOutcomes));
+  same([sends().length, ackCalls().length], [1, 1], 'first pass');
+  delete journal['ack-coordinator'];
+  script.replayJournal = journal;
+  script.agentReplay = outcomesRecorded;
+  try { await runAsync(NAME, {}); } finally { script.replayJournal = null; script.agentReplay = null; }
+  same([sends().length, ackCalls().length], [1, 2], 'a replay after a crash between send and ack never sends twice; it acks again');
+}
+
+// a failed send: logged, returned directly (no second notice to the thread that just failed), no ack, no card
+clearAll();
+setStanding(woke);
+setSendMode('fail');
+r = await runAsync(NAME, {});
+same(r.result.outcome, 'deliver-failed', 'a failed send');
+same([sends().length, ackCalls().length, asks.length], [1, 0, 0], 'one attempt, no ack, no card');
+if (!outcomes().includes('deliver-failed') || outcomes().some((o) => o === 'notify-failed' || o === 'run-end-notified')) fail(`deliver-failed must not trigger a second notice: ${JSON.stringify(outcomes())}`);
+// no Coordinator thread id: nothing is attempted
+clearAll();
+setStanding(woke);
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+r = await runAsync(NAME, {});
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+same([r.result.outcome, sends().length, ackCalls().length], ['deliver-failed', 0, 0], 'no Coordinator thread id');
+// a failed ack is logged and does not fail the run
+clearAll();
+setStanding(woke);
+setStandingAck('fail');
+r = await runAsync(NAME, {});
+same(r.result.outcome, 'flagged', 'a failed ack does not fail the run');
+if (!outcomes().includes('ack-failed')) fail(`a failed ack must be logged: ${JSON.stringify(outcomes())}`);
+
+// the check cannot run, or woke with no text: a failure the watchdog sees, and no model
+for (const [what, mode] of [['exits non-zero', 'exit:3'], ['prints no JSON', 'not json'], ['wakes with no text', JSON.stringify({ wake: true })]]) {
+  clearAll();
+  setStanding(mode);
+  r = await runAsync(NAME, {});
+  same([r.result.outcome, r.calls.length], ['precheck-failed', 0], `standing.py ${what}`);
+}
+clearAll();
+process.env.STEWARD_SKILLS_DIR = '/nonexistent/skills';
+r = await runAsync(NAME, {});
+process.env.STEWARD_SKILLS_DIR = skillsDir;
+same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no skills folder');
+if (!rowsOf(NAME).some((x) => x.outcome === 'precheck-failed' && x.detail.includes('not found'))) fail('the failed precheck must say what was missing');
+
+// pinned to omarchy: another host starts nothing and does not even run the check
+clearAll();
+setStanding(woke);
+process.env.STEWARD_HOSTNAME = 'agent-host';
+r = await runAsync(NAME, {});
+same([r.result.outcome, r.calls.length, standingCalls().length], ['skipped-disabled', 0, 0], 'agent-host');
+process.env.STEWARD_HOSTNAME = 'omarchy';
+
+// the option changes nothing else: a steward without `deliver` still tells the owner through askOwner (a card)
+clearAll();
+process.env.STEWARD_HOSTNAME = 'agent-host';
+script.reply = () => 'pod x is down';
+r = await runAsync('steward-board-grooming', {});
+same(r.result.outcome, 'flagged', 'a steward without deliver');
+if (asks.length !== 1) fail(`a steward without deliver opens its card: ${JSON.stringify(asks)}`);
+console.log(JSON.stringify({ ok: true }));
 });
 """
 
@@ -714,18 +923,19 @@ class SeatModelsFile(unittest.TestCase):
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["model"], m["coordinator"]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
-        for seat in ("lead", "planner", "builder"):
-            self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]), seat)
-        for seat in ("builder_small", "scout"):
+        for seat in ("coordinator", "planner"):
+            self.assertEqual((m[seat]["instanceId"], m[seat]["model"], m[seat]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "high"}]), seat)
+        self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
+        for seat in ("builder", "builder_small", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
+        self.assertEqual((m["builder"]["instanceId"], m["builder_small"]["instanceId"]), ("seat-builder", "seat-builder"))
 
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_stewards_are_the_four_requested_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)
-        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
-        for name, trigger in EXPECTED_STEWARDS.items():
+        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
+        for name, trigger in {**EXPECTED_STEWARDS, **OMARCHY_STEWARDS}.items():
             self.assertEqual(data["triggers"][name], [trigger], name)
         self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "10 minutes"}])
 
@@ -734,6 +944,9 @@ class T3WorkflowsTests(unittest.TestCase):
         for case in ("failedFirstTurnThenReuse", "failedFirstTurnWithNoThread", "lostThreadThenNewThreadTurnFails", "saveFailsWritesNoRow", "sharedKeyRowCarriesTheKey", "everyRowIsWrittenInsideItsStep"):
             with self.subTest(case=case):
                 run_harness("steward-first-turn", STEWARD_FIRST_TURN, extra=(case,))
+
+    def test_the_obligations_steward_checks_first_delivers_to_the_coordinator_without_a_card_and_acks_once(self):
+        run_harness("obligations", OBLIGATIONS)
 
     def test_prechecks_thread_families_weekday_gates_and_link_renewal_run_without_a_silent_skip(self):
         run_harness("prechecks", PRECHECKS)
@@ -767,18 +980,18 @@ class T3WorkflowsTests(unittest.TestCase):
         source = workflow_source("stewards.ts")
         self.assertNotRegex(source, r"liquid/|nace-ai|baseten|--model")
 
-    def test_approvals_list_exactly_the_stewards_and_the_watchdog_with_none_paused(self):
+    def test_approvals_list_exactly_the_stewards_and_the_watchdog_with_only_obligations_paused(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
-        # no row is paused (qmd-refresh was, 2026-12-07, until ask #1452 turned it back on as keyword-only)
-        self.assertEqual(text.count("    enabled: false\n"), 0)
-        self.assertEqual(text.count("    enabled: true\n"), len(names))
+        # only steward-obligations is paused (by hand on 2026-12-08, until the settle fix is live; remove this exception when the row is switched back on, 2026-12-10)
+        self.assertEqual(text.count("    enabled: false\n"), 1)
+        self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
         for part in ("    hosts: [omarchy]\n", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n'):
             self.assertIn(part, blocks["qmd-refresh"])
         for n, b in blocks.items():
-            self.assertIn("    enabled: true\n", b, n)
+            self.assertIn("    enabled: false\n" if n == "steward-obligations" else "    enabled: true\n", b, n)
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
@@ -797,11 +1010,15 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 3)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5)
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS))
         # the shared stewards and the link renewal run on the pod only (one host runs each steward once); the watchdog on both personal machines
         for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertIn("    hosts: [agent-host]\n", entry, name)
+        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database and the session records are there
+            entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
+            enabled = "false" if name == "steward-obligations" else "true"  # remove when the row is switched back on, 2026-12-10
+            self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: %s\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n' % enabled), name)
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)

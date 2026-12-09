@@ -162,6 +162,33 @@ const SCHEDULE_PERIODS = new Map<string, SchedulePeriod>();
 function stewardChecksDir(): string {
   return process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks");
 }
+// True when the skill's own log has an ok `standing-settle` row for this run id (standing.py writes `action`, `outcome` and `run_id` as a string). A missing or unreadable log, or an empty run id, is false.
+function settledThisRun(skill: string, runId: string): boolean {
+  if (!runId) return false;
+  try {
+    const file = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), skill, "log.jsonl");
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && row.action === "standing-settle" && row.outcome === "ok" && String(row.run_id) === runId) return true;
+      } catch {
+        // a bad line is skipped
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+// Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
+function stewardSkillsDir(): string {
+  return process.env.STEWARD_SKILLS_DIR || path.join(os.homedir(), ".local/share/agent-harness/canonical/skills");
+}
+// The python a skill script runs with: the system one (a mise shim on the PATH can refuse to run outside a project). STEWARD_PYTHON_BIN replaces it (the tests).
+function pythonBin(): string {
+  return process.env.STEWARD_PYTHON_BIN || (fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3");
+}
 // The PATH a check or a report runs with: ~/.local/bin, the mise command wrappers and the op shim ahead of the daemon's own PATH (a T3 daemon starts with little of it).
 function checkPath(): string {
   const home = os.homedir();
@@ -178,7 +205,9 @@ type Precheck =
   // A check script in the steward-checks folder: reads a check input on stdin, prints {wake, text, result, error?}. Its check input carries a `run.id`, which the steward's log rows repeat as `run_id`.
   | { kind: "steward-check"; script: string; args: string[]; schedule: string; optional: boolean; timeoutMs: number }
   // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
-  | { kind: "mistakes-report"; timeoutMs: number };
+  | { kind: "mistakes-report"; timeoutMs: number }
+  // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
+  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number };
 
 interface StewardSpec {
   name: string;
@@ -199,6 +228,11 @@ interface StewardSpec {
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
+  // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
+  deliver?: "coordinator";
+  deliverHeader?: string;
+  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run.
+  ack?: { skill: string; script: string; args: string[] };
 }
 
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
@@ -436,6 +470,32 @@ const STEWARDS: StewardSpec[] = [
       `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
   },
   {
+    name: "steward-obligations",
+    threadKey: "steward-obligations",
+    trigger: daily("04:00"),
+    period: DAILY,
+    seat: "lead",
+    // One audit is 35 to 60 minutes of helper work on a normal day and up to 3 hours on a busy one.
+    timeout: "120 minutes",
+    project: SCRATCH_PROJECT,
+    // standing.py inputs is the model-free check: it prints `wake: false` when no thread has a new message, nothing is due a re-send and nothing sent is unacknowledged. When it wakes it has already cut every thread.
+    precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
+    deliver: "coordinator",
+    deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",
+    ack: { skill: "auditing-obligations", script: "standing.py", args: ["ack"] },
+    task:
+      "Daily audit of dropped asks and obligations, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already cut every thread with new messages and written ADAPT-ARGS.txt, THREADS.tsv, NOT-READ.txt and OPEN-TARGETS.tsv into OUT. You cut nothing yourself. " +
+      "1. Save, as JSON per references/inputs.md into OUT/extra/, the shartifacts pages with comments that changed in the window, the pull requests (`gh search prs --owner cartwmic --updated <start>..<end>`) and the Plane items updated in the window. Name anything you could not fetch in OUT/NOT-READ.txt. " +
+      "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
+      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only Haiku helpers, giving each OUT/OPEN-TARGETS.tsv: a restated ask reuses the exact target text of an open row. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
+      "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with read-only helpers into OUT/VERDICTS.tsv. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
+      "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
+      "6. Read OUT/NEW.tsv. If it has no rows, reply HEALTHY. Otherwise reply with one summary line (how many new, changed, re-sent; the previous run's cost from the check output, and name it if it is over $40; what could not be read, from NOT-READ.txt) and then each row (id, reason, target, words, verdict, evidence), each marked unvouched, check live state before acting. " +
+      "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. " +
+      "Do not vouch or publish a report. Read-only except OUT and the ledger the script keeps: change no repo, thread or Plane item.",
+  },
+  {
     name: "steward-board-grooming",
     threadKey: "steward-board-grooming",
     trigger: daily("07:00"),
@@ -487,7 +547,7 @@ const lastLineOf = (text: string): string => text.split("\n").map((l) => l.trim(
 async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   const pre = spec.precheck!;
   const now = new Date();
-  const runId = pre.kind === "steward-check" ? now.getTime() : 0;
+  const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
   const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "steward-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), runId });
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
@@ -497,6 +557,15 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     const url = lastLineOf(r.stdout);
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
     return { status: "quiet", text: "", detail: url, runId };
+  }
+  if (pre.kind === "skill-script") {
+    const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);
+    if (!fs.existsSync(script)) return fail(`${script} not found`);
+    const r = await runCommandResult(pythonBin(), ["-I", script, ...pre.args, "--run-id", String(runId)], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
+    if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
+    const parsed = parseCheckOutput(pre.script, r.stdout, runId, fail);
+    // The brief carries the check's text (it names the run folder), so a wake with none is a broken script.
+    return parsed.status === "wake" && parsed.text === "" ? fail(`${pre.script} woke the steward with no text`) : parsed;
   }
   const dir = stewardChecksDir();
   const script = path.join(dir, pre.script);
@@ -511,14 +580,19 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   });
   const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: dir, env: { ...process.env, PATH: checkPath() } });
   if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
+  return parseCheckOutput(pre.script, r.stdout, runId, fail);
+}
+
+// The last stdout line of a check or a skill script: JSON {wake, text?, error?}. Anything else is a failed check, never a silent skip.
+function parseCheckOutput(name: string, stdout: string, runId: number, fail: (detail: string) => PrecheckResult): PrecheckResult {
   let out: { wake?: unknown; text?: unknown; result?: unknown; error?: unknown };
   try {
-    out = JSON.parse(lastLineOf(r.stdout));
+    out = JSON.parse(lastLineOf(stdout));
   } catch {
-    return fail(`${pre.script} printed no JSON`);
+    return fail(`${name} printed no JSON`);
   }
-  if (typeof out.error === "string" && out.error) return fail(`${pre.script}: ${out.error}`);
-  if (typeof out.wake !== "boolean") return fail(`${pre.script} printed no wake flag`);
+  if (typeof out.error === "string" && out.error) return fail(`${name}: ${out.error}`);
+  if (typeof out.wake !== "boolean") return fail(`${name} printed no wake flag`);
   const text = typeof out.text === "string" ? out.text.slice(0, 8000) : "";
   return { status: out.wake ? "wake" : "quiet", text, detail: out.wake ? "" : "no wake", runId };
 }
@@ -735,6 +809,59 @@ for (const spec of STEWARDS) {
           return { ok: true };
         }),
       );
+      // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
+      // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
+      if (spec.deliver === "coordinator") {
+        // A steward with an ack sends only after its settle ran for THIS run. Without that row the reply is a progress note, not a finding: nothing is sent or acked, and the `incomplete` row is the record
+        // (`incomplete` is not a notice outcome, so no second message goes out; the next run's check still sees the unacked findings). The check is journaled, so a replay returns the same answer.
+        if (spec.ack) {
+          const settleSkill = spec.ack.skill;
+          const settleRunId = String(runExtra.run_id ?? "");
+          const settled = yield* step(
+            "check-settled",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const ok = settledThisRun(settleSkill, settleRunId);
+              if (!ok) appendWorkflowLog(spec.name, "incomplete", "standing.py settle did not complete for this run; nothing was sent", runExtra);
+              return { ok };
+            }),
+          );
+          if (!settled.ok) return { outcome: "incomplete", summary: "standing.py settle did not complete for this run; nothing was sent" };
+        }
+        const sent = yield* step(
+          "deliver-coordinator",
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const coordinator = readThreadId().threadId;
+            if (!coordinator) {
+              appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
+              return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
+            }
+            const res = yield* Effect.promise(() => sendToThread(runIntentCommand, coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
+            if (!res.ok) {
+              appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
+              return { ok: false, detail: res.detail };
+            }
+            appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
+            return { ok: true, detail: "" };
+          }),
+        );
+        if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
+        if (spec.ack) {
+          const ack = spec.ack;
+          yield* step(
+            "ack-coordinator",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const script = path.join(stewardSkillsDir(), ack.skill, "scripts", ack.script);
+              const r = yield* Effect.promise(() => runCommandResult(pythonBin(), ["-I", script, ...ack.args, "--run-id", String(runExtra.run_id ?? "")], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } }));
+              if (r.code !== 0) appendWorkflowLog(spec.name, "ack-failed", `${ack.script} exited ${r.code}: ${lastLineOf(r.stderr)}`.slice(0, 240), runExtra);
+              return { ok: r.code === 0 };
+            }),
+          );
+        }
+        return { outcome: "flagged", summary: reply.slice(0, 500) };
+      }
       const flagOpt = yield* helpers.askOwner(
         "steward-flag",
         {
@@ -1429,7 +1556,8 @@ function raiseFaults(map: Record<string, string>, current: Map<string, string>):
 // The queries read T3's own database read-only (never written). An open run is one with no `completed_at` and a status that is not final; an open ask is a pending runtime request.
 // They are the scout's queries, validated against this host's real state: a thread waiting on a live child run, or on a running subagent with no child thread that was touched inside the window, is not stalled;
 // a thread blocked on a live thread wait (an open link request, or a command or tool call T3 touched inside the window) is not stalled; a hung call that T3 keeps touching counts as live (a known gap, shown by age in the scan row);
-// only a subagent that is still "running" counts as an orphan (the 151 "idle" ones are old debris, and a parent with no open run would otherwise flag provider_native children that finished quietly).
+// only a subagent that is still "running" counts as an orphan (the 151 "idle" ones are old debris, and a parent with no open run would otherwise flag provider_native children that finished quietly);
+// a running subagent whose child thread has no open run is stale, not an orphan: a lead that reuses one builder thread leaves the row "running" for ever. Stale rows are counted in the scan line and never alert.
 // Rule C scans the whole subagents table (no index on status): about 4 seconds on this host's 18 GB database.
 const OPEN_RUN_SQL = "r.completed_at IS NULL AND r.status IN ('queued','preparing','starting','running','waiting')";
 const quietSince = (mins: number) => `strftime('%Y-%m-%dT%H:%M:%fZ','now','-${mins} minutes')`;
@@ -1452,7 +1580,8 @@ ORDER BY t.updated_at;`;
 // An orphan's age and quiet cutoff run from the later of the subagent row's update and its child thread's update: the subagent row does not move while the child works.
 // With no child thread row, the subagent row's own time stands.
 const ORPHAN_LAST_TOUCH = "MAX(s.updated_at, COALESCE(ct.updated_at, s.updated_at))";
-const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min
+const ORPHAN_SUBAGENTS_SQL = (mins: number) => `SELECT s.subagent_id, s.origin, s.thread_id AS parent_thread_id, s.child_thread_id, ${ageMin(ORPHAN_LAST_TOUCH)} AS age_min,
+  CASE WHEN s.child_thread_id IS NULL OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs cr WHERE cr.thread_id = s.child_thread_id AND cr.completed_at IS NULL AND cr.status IN ('queued','preparing','starting','running','waiting')) THEN 1 ELSE 0 END AS child_open
 FROM orchestration_v2_projection_subagents s
 LEFT JOIN orchestration_v2_projection_threads ct ON ct.thread_id = s.child_thread_id
 WHERE s.status = 'running'
@@ -1493,7 +1622,9 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
   if (!fs.existsSync(dbPath)) return unavailable(`no database at ${dbPath}`);
   try {
     const stalled = await sqliteRows(bin, dbPath, STALLED_THREADS_SQL(mins));
-    const orphans = await sqliteRows(bin, dbPath, ORPHAN_SUBAGENTS_SQL(mins));
+    const orphanRows = await sqliteRows(bin, dbPath, ORPHAN_SUBAGENTS_SQL(mins));
+    const orphans = orphanRows.filter((r) => Number(r.child_open) === 1);
+    const stale = orphanRows.filter((r) => Number(r.child_open) !== 1);
     const active = (await sqliteRows(bin, dbPath, ACTIVE_THREADS_SQL))[0] ?? {};
     const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${String(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
@@ -1502,7 +1633,7 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     found.stalledThreads += stalledFresh.length;
     found.orphanSubagents += orphanFresh.length;
     found.details.push(...stalledFresh, ...orphanFresh);
-    return `ok: ${Number(active.active ?? 0)} active non-workflow runs, oldest silent ${Number(active.oldest_min ?? 0)} min; ${stalled.length} stalled, ${orphans.length} orphaned (limit ${mins} min)`;
+    return `ok: ${Number(active.active ?? 0)} active non-workflow runs, oldest silent ${Number(active.oldest_min ?? 0)} min; ${stalled.length} stalled, ${orphans.length} orphaned, ${stale.length} stale (child idle) (limit ${mins} min)`;
   } catch (err) {
     return unavailable(String((err as Error).message ?? err).split("\n")[0].slice(0, 160));
   }

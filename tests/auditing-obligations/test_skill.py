@@ -51,7 +51,7 @@ class SkillFolderTest(unittest.TestCase):
             self.assertTrue((SKILL / target).is_file(), target)
         shipped = {f"references/{p.name}" for p in (SKILL / "references").glob("*.md")} | {f"scripts/{n}" for n in CLI}
         self.assertEqual(shipped - linked, set())
-        self.assertEqual(CLI, ["adapt_inputs.py", "check_coverage.py", "check_verdict.py", "cut_window.py", "merge_obligations.py", "repair_scope.py", "shard_obligations.py"])
+        self.assertEqual(CLI, ["adapt_inputs.py", "check_coverage.py", "check_verdict.py", "cut_window.py", "merge_obligations.py", "repair_scope.py", "shard_obligations.py", "standing.py"])
 
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())

@@ -1,6 +1,6 @@
 # Seat: Reviewer
 
-**Model:** Both Gemini 4 Neon and Opus 5.5 medium (via Claude Code). [tier: actual=4 should=3 id=S-REVIEWER-01]
+**Model:** Both Gemini 4 Neon (via Antigravity) and Opus 5.5 medium (via Claude Code). [tier: actual=4 should=3 id=S-REVIEWER-01]
 
 ## Role
 Provide independent, fresh-context judgment on intents, designs, and diffs against the owner's stated intent and `~/.local/share/agent-harness/design-principles.md`. [tier: actual=4 should=4 id=S-REVIEWER-02]
