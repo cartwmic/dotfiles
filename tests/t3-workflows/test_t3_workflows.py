@@ -2948,6 +2948,10 @@ const adoptNoDrop = async (extra) => {
   return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
 };
 runScenario(async () => {
+// a publisher that gives each intent review its own id, so the owner's question, the watch and the final comment check can be seen to name it
+const pubCounter = path.join(tmpRoot, 'adopt-pub-counter');
+fs.writeFileSync(pubCounter, '0');
+process.env.CHANGE_SHARTIFACT_BIN = fakeBin('adopt-publish', `c=$(cat '${pubCounter}'); c=$((c+1)); echo $c > '${pubCounter}'; echo "adopt$c"; echo "https://shartifacts.example.com/view/adopt$c"`);
 let x = await adoptNoDrop({ adoptBranch: 'feat' });
 same([x.r.result.outcome, x.r.calls.length], ['bad-payload', 0], 'no intent on the shared bar is refused before any agent');
 script.answer = (name) => (name === 'approve-adopt-intent' ? 'stop' : 'approve');
@@ -2974,6 +2978,10 @@ const files = fs.readdirSync(os.tmpdir()).filter((n) => n.includes(x.p.name) && 
 same(files.length, 1, 'one readable adopt-intent file for the run');
 const body = fs.readFileSync(path.join(os.tmpdir(), files[0]), 'utf8');
 same([gateAsk.opts.title.includes(path.join(os.tmpdir(), files[0])), gateAsk.opts.title.includes('TAIL-SENTINEL'), body.includes('TAIL-SENTINEL'), body.includes('Branch: feat at ')], [true, false, true, true], 'the question names the file; the file holds the whole intent and the branch; the question does not cut it');
+// the intent is published on shartifacts like the plan's intent review: the row says so, the question links it, and comment-sync watches it and the final check reads its id
+const pub = logRows().find((r) => r.run === x.p.name && r.stage === 'adopt-intent-artifact');
+same([pub.publish, /^adopt\d+$/.test(pub.shartifact), pub.url === `https://shartifacts.example.com/view/${pub.shartifact}`, gateAsk.opts.links?.[0]?.url === pub.url], ['published', true, true, true], 'the adopt intent review is published, and the approval question links it');
+same([csCalls().includes(`watch --shartifact ${pub.shartifact}`), csCalls().includes(`check --shartifact ${pub.shartifact}`)], [true, true], 'comment-sync watches the adopt intent review, and the final comment check reads its id');
 dropWorktree(repo, x.r.result);
 console.log(JSON.stringify({ ok: true }));
 });

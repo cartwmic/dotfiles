@@ -2576,6 +2576,7 @@ workflow(
                 `# Adopt run ${payload.name}: the Owner Intent to approve`,
                 "",
                 barLine,
+                `Goal: ${payload.goal}`,
                 `Branch: ${adoptBranch} at ${pre.pinnedHead}`,
                 `Base: ${pre.baseRef} ${pre.baseSha} (current main). The reviewers judge the whole branch diff against this base.`,
                 "",
@@ -2592,17 +2593,33 @@ workflow(
               ].join("\n"),
               "utf8",
             );
-            appendStageLog(payload.name, "adopt-intent-artifact", "written", undefined, { path: file });
-            return { path: file, url: "", id: "" };
+            // Published on the same review surface as the plan's intent review, as a draft (machine-written, never vouched). A failure keeps the local file.
+            const t0 = Date.now();
+            const page = yield* Effect.promise(() => publishShartifact(["--title", `Intent review: ${payload.name} (adopt of ${adoptBranch})`, "--draft", file]));
+            // Watched in the repo and in the worktree the adopt agents work in (the closeout watches both the same way), so owner comments reach them.
+            const watchRepo = page.id ? yield* Effect.promise(() => watchShartifact(page.id, repoPath)) : "";
+            const watchTree = page.id && path.resolve(pre.workDir) !== path.resolve(repoPath) ? yield* Effect.promise(() => watchShartifact(page.id, pre.workDir)) : "";
+            appendStageLog(payload.name, "adopt-intent-artifact", "written", Date.now() - t0, {
+              path: file,
+              publish: page.status === "published" ? "published" : `failed:${page.status}`,
+              ...(watchRepo ? { watch: watchRepo } : {}),
+              ...(watchTree ? { watch_worktree: watchTree } : {}),
+              ...(page.id ? { shartifact: page.id } : {}),
+              ...(page.url ? { url: page.url } : {}),
+            });
+            return { path: file, url: page.url, id: page.id };
           }),
         );
+        addShartifactId(artifact.id);
+        const adoptWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
         const mark = yield* markStageStart("mark-adopt-approval-start");
         const opt = yield* askOwner(
           "approve-adopt-intent",
           {
             title:
               `Adopt run "${payload.name}" will review branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (base ${pre.baseSha.slice(0, 12)}, current main) with no earlier approved record. ` +
-              `Read the Owner Intent in full at ${artifact.path}. Approve it for the review of the whole branch diff? Nothing is reviewed or recorded unless you approve.`,
+              `Read the Owner Intent in full at ${adoptWhere}. Approve it for the review of the whole branch diff? Nothing is reviewed or recorded unless you approve.`,
+            ...(artifact.url ? { links: [{ label: "Intent review", url: artifact.url }] } : {}),
             choices: [
               { value: "approve", description: "Run the check-in, verify and both diff reviews on this head, then record it" },
               { value: "stop", description: "Stop: nothing is reviewed or recorded" },
