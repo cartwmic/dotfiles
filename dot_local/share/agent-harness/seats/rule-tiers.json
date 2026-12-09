@@ -254,7 +254,7 @@
    "id": "A-11",
    "file": "canonical/instructions/AGENTS.md",
    "kind": "paragraph",
-   "text_sha256": "675a2162c5e5b7b08e0091859bd144a8015f69d75b5f641d19a39355c43539b5",
+   "text_sha256": "f10f1cda2f279a64b8100729e3bbc69582d59732dedfe57a74d7b681ac3fcc21",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,

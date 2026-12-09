@@ -1718,7 +1718,8 @@ class FleetFilesTest(unittest.TestCase):
 
     def test_the_reader_instruction_is_in_the_canonical_instructions(self):
         text = (REPO / "dot_local/share/agent-harness/canonical/instructions/AGENTS.md").read_text()
-        self.assertIn("Leads and the coordinator do not read files to find or understand something: in Claude Code they ask the `reader` helper", text)
+        self.assertIn("Leads and the coordinator delegate wide searches and long reads because they fill their context: in Claude Code they ask the `reader` helper", text)
+        self.assertIn("They read small known files themselves.", text)
         self.assertIn("in another harness they use its cheapest read-only helper, or read directly if it has none", text)
         self.assertIn("Wait for CI with `gh run watch <id> --exit-status --interval 60` (the default 3 s poll costs ~3,300 API calls an hour) and for long jobs with `run-and-wake`. Never poll by hand in a loop.", text)
         self.assertIn("Builders read the files they edit and reviewers the diffs they judge.", text)
