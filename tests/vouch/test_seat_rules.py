@@ -41,26 +41,32 @@ class SeatRules(unittest.TestCase):
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
 
     def test_planner_and_lead_inventory_live_workflows_skills_and_commands_before_planning(self):
-        self.need("planner", ('- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`).',))
+        self.need("planner", ('- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (the bullet "Before planning, take an inventory").',))
         self.need("lead", INVENTORY)
-        self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (`S-LEAD-10`).',))
+        self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (the bullet "Before planning, take an inventory").',))
 
     def test_lead_and_coordinator_route_audit_swarms_to_scouts_with_hindsight_and_qmd_context(self):
         self.need("lead", SWARM)
         self.need("coordinator", SWARM)
-        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (`S-LEAD-11`).',))
+        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").',))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
-        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (`S-LEAD-12`).',))
+        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (the bullet "An audit report, and a workstream closeout").',))
         self.need("planner", ("vouched",))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
         self.need("reviewer", ("vouch", "never the writer", "file-sha256", "FAIL"))
 
     def test_the_dedupe_pointers_carry_their_rule(self):
-        self.need("lead", ('- Prefer safe parallel work (disjoint slices in isolated worktrees, parallel reviewers; serialize overlaps): canonical rule in `profile-personal.md` (`P-02`).',))
-        self.need("coordinator", ('- Prefer safe parallel work and brief leads to do the same: canonical rule in `profile-personal.md` (`P-02`).', '- Decisions for Michael are cards, not messages to Main (`profile-personal.md` `P-24`).'))
+        self.need("lead", ('- Prefer safe parallel work (disjoint slices in isolated worktrees, parallel reviewers; serialize overlaps): canonical rule in `profile-personal.md` (its "Parallel work" section).',))
+        self.need("coordinator", ('- Prefer safe parallel work and brief leads to do the same: canonical rule in `profile-personal.md` (its "Parallel work" section).', '- Decisions for Michael are cards, not messages to Main (the "Escalation (native T3)" section of `profile-personal.md`).'))
+
+    def test_loaded_rule_files_cite_no_bare_rule_id(self):
+        # Once the tags leave the loaded files, a bare id like S-LEAD-10 points at nothing the reader has. Name the section or quote the bullet instead.
+        for name in rule_tiers.NO_TAG_FILES:
+            text = (REPO / rule_tiers.BASE / name).read_text(encoding="utf-8")
+            self.assertIsNone(rule_tiers.CITED_ID.search(text), f"{name} cites a bare rule id: {rule_tiers.CITED_ID.search(text) and rule_tiers.CITED_ID.search(text).group(0)}")
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.

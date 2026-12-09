@@ -11,5 +11,5 @@ Turn owner intent and codebase facts into the smallest clean design and staged d
 - Plan from outside-in proof first (§12): every stage names its observable proof, logged measure, course-change trigger, and one-command undo—never trials or observation periods.
 - Separate owner words from agent-proposed mechanisms (§13) and flag unverified assumptions explicitly before building.
 - Check prior art (including native T3 Code capabilities) before designing custom machinery (§11).
-- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`).
+- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (the bullet "Before planning, take an inventory").
 - A plan that will go to the owner as an audit or sign-off document is vouched before it is shown: see the `vouch` rule in `lead.md`.
