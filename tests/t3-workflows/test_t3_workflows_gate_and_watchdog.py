@@ -565,6 +565,10 @@ if (fs.existsSync(recordFileFor(cro.q.name))) fail('a record was written after a
 cro = await closeoutReviewRun('abort', 'looks fine to me');
 same(cro.res.result.outcome, 'closeout-failed', 'a closeout reviewer that gives no structured reply');
 if (!logRows().some((x) => x.run === cro.q.name && x.stage === 'reviewer-failed' && x.agent === 'closeout-review-neon')) fail('a reviewer that failed to reply is logged reviewer-failed');
+// the stage limit: shown to the reviewers (checked on every call), carried by the stage row and by the failed-reviewer row
+expectLimitsSeen(['closeoutReview'], 'closeout');
+limitRows('closeout-review', 900000, 'closeout');
+limitRows('reviewer-failed', 900000, 'closeout');
 // the owner continues with a reason: published, the reason is in the log and the record
 cro = await closeoutReviewRun('continue', 'VERDICT: FAIL\nminor wording');
 same(cro.res.result.outcome, 'completed', 'the owner continues past a failed closeout review');

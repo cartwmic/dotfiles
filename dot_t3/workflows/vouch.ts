@@ -49,6 +49,7 @@ import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { appendLineage, claimLocks, fileLockPath, folderLockPath, lineageState, nonConvergingText, peekLock, readLineage, releaseLocks, touchLocks } from "../../.local/share/agent-harness/workflow_clients/vouch-lineage.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { stageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 
 const { workflow, step, agent } = T3;
 // The one way this workflow reaches the Coordinator thread and writes workflows.jsonl (workflow_clients/ask-owner.ts). It asks nobody today; a bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -786,12 +787,13 @@ workflow(
               `Shared context, already copied for you: ${manifestPath} (read the manifest first; do not re-open what it already holds). ` +
               `A line-numbered copy of the file is ${prep.numberedPath}: use it for line numbers and do not run \`nl\` or \`sed\` on the report.\n`
             : "";
+          const readLim = stageLimit("vouchRead");
           yield* agent(`read-r${rd}-${r.tag}`, {
             project: payload.project,
             model: modelOf(readerSeat),
             title: `Vouch r${rd} ${r.tag}: ${payload.name}`,
             brief:
-              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
+              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n${readLim.line}\n\n` +
               `You are a fresh vouch reader. You wrote none of the file and have seen none of its work.\n` +
               `Your reader name is: ${r.name}\n` +
               `File to check: ${file}\n` +
@@ -811,14 +813,14 @@ workflow(
                 : `PASS means the file can go to the owner as it is for this check: no repair would change a count, a verdict, a fact or what the owner would do. ` +
                   `A FAIL with a clear repair list is a good result; do not pass a file to be kind. `) +
               `You do not record anything: the workflow does, and the file passes only when \`vouch verify\` does.`,
-            timeout: "20 minutes",
+            timeout: readLim.timeout,
           });
           const done = yield* step(
             `log-r${rd}-${r.tag}`,
             { returns: Schema.Struct({ ms: Schema.Number }) },
             Effect.gen(function* () {
               const ms = Date.now() - t0.startedAtMs;
-              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: r.name, checks: r.checks, path: prep.path });
+              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: r.name, checks: r.checks, path: prep.path, limit_ms: readLim.ms });
               touch(); // best effort: three serial readers still leave at most one agent step between refreshes
               return { ms };
             }),
@@ -1087,19 +1089,20 @@ workflow(
         ? `File: ${file}\nOnly these checks need a repair (each report ends with a numbered "Repairs" list, most serious first); the other checks passed and need nothing:\n${listed.join("\n")}\nWhere it stands: ${rec.detail}\n\n`
         : `File: ${file}\nRound ${rd} reports (each ends with a numbered "Repairs" list, most serious first): ${path.join(prep.roundDir, "checks")}\n` +
           `Verdict files for the round: ${prep.roundDir}\nWhere it stands: ${rec.detail}\n\n`;
+      const repairLim = stageLimit("vouchRepair");
       if (!scoped || (plan?.agent_items.length ?? 0) > 0) yield* agent(`repair-r${rd}`, {
         project: payload.project,
         model: modelOf(seats.builder),
         title: `Vouch repair r${rd}: ${payload.name}`,
         brief:
-          `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
+          `Seat: Builder — ${seats.builder.label}\nBar: ${payload.project} = ${payload.bar}\n${repairLim.line}\n\n` +
           `You repair a file that did not pass its vouch checks. Your name is: ${repairName}. You are not its writer and not a reader.\n` +
           repairInput +
           (scoped ? `Apply only the items listed above, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. ` : `Apply the repairs of every check that failed or is lacking, to ${file} in place, and nothing else. Name which finding each change fixes in your reply. `) +
           `Do not write verdict files or run vouch: the workflow records the new bytes and fresh readers check them.` +
           (scoped ? `\n\n${SCOPED_REPAIR}` : fast ? `\n\n${severityOn ? SURGICAL_REPAIR_SEVERITY : SURGICAL_REPAIR}` : "") +
           contextBlock,
-        timeout: "20 minutes",
+        timeout: repairLim.timeout,
       });
       type Repaired = { changed: boolean; detail: string; held: boolean; unappliedJson: string; resultPath: string };
       const scopeCall = (): { res: ScopeOut | null; err: string } => {
@@ -1141,7 +1144,7 @@ workflow(
           const by = scoped && plan && (plan.agent_items.length === 0 || sha256(file) === sha256(preCopy)) ? `vouch-apply-${slug}-r${rd}` : repairName;
           const added = sh(vouchBin(), ["add", file, "--by", by, "--level", level]);
           const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
-          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra });
+          appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, limit_ms: repairLim.ms });
           touch();
           return { changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(res?.unapplied ?? []), resultPath: scoped && plan ? resultPath : "" };
         }),
@@ -1206,12 +1209,13 @@ workflow(
         if (scopedStep.needsRead) {
           const secondStart = yield* markStageStart(`mark-r${rd}-second-read-start`);
           const perCheck = checksForLevel.map((c) => `- ${c}: ${DIFF_EVIDENCE[c]}${DIFF_TAIL[c]}`).join("\n");
+          const secondLim = stageLimit("vouchSecondRead");
           yield* agent(`second-read-r${rd}`, {
             project: payload.project,
             model: modelOf(readerSeat),
             title: `Vouch r${rd} second read: ${payload.name}`,
             brief:
-              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n\n` +
+              `Seat: Builder (small) — ${readerSeat.label}\nBar: ${payload.project} = ${payload.bar}\n${secondLim.line}\n\n` +
               `You are a fresh vouch reader, the second read of a repair. You wrote none of the file, you did not repair it and you read none of the round's checks.\n` +
               `Your reader name is: ${secondName}\n` +
               `Repaired file (the candidate; read it, do not edit it): ${file}\n` +
@@ -1227,14 +1231,14 @@ workflow(
               `\nShared context, already copied for you: ${manifestPath} (read the manifest first; do not re-open what it already holds). ${BATCH_RULE}.\n${SNAPSHOT_POLICY}\n` +
               `\nWrite exactly one file: ${verdictPath}. It holds one row per key of ${linesFile}, each row on its own line, in this form and no other: \`Line N: CONFIRMED\` or \`Line N: WITHDRAW <one short reason>\` (\`After line N: ...\` for an inserted block). ` +
               `A key with no row counts as WITHDRAW. Write no Repairs list and no replacement text. Change nothing except that file: not the repaired file, not the copy as read, not any other file. You do not record anything: the workflow does.`,
-            timeout: "20 minutes",
+            timeout: secondLim.timeout,
           });
           const logged2 = yield* step(
             `log-r${rd}-second-read`,
             { returns: Schema.Struct({ ms: Schema.Number }) },
             Effect.gen(function* () {
               const ms = Date.now() - secondStart.startedAtMs;
-              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: secondName, checks: checksForLevel, path: "second-read" });
+              appendLog(payload.name, "reader", "done", ms, { round: rd, reader: secondName, checks: checksForLevel, path: "second-read", limit_ms: secondLim.ms });
               touch();
               return { ms };
             }),
@@ -1267,7 +1271,7 @@ workflow(
               }
               const added = sh(vouchBin(), ["add", file, "--by", scopedStep.by, "--level", level]);
               const atLevel = added.code === 0 && added.out.includes(` at level ${level} (`);
-              appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, ...sec });
+              appendLog(payload.name, "repair", atLevel ? "recorded" : "add-failed", Date.now() - repairMark.startedAtMs, { round: rd, record_ms: Date.now() - t0, ...extra, ...sec, limit_ms: repairLim.ms });
               touch();
               return out({ changed: atLevel, detail: added.out.trim().slice(0, 200), held: true, unappliedJson: JSON.stringify(unapplied), resultPath }, withdrawn, withdrawnLines);
             };

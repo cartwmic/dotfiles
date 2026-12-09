@@ -371,7 +371,7 @@ const repairFiles = {};
 if (result && result.outDir && fs.existsSync(result.outDir)) for (const r of fs.readdirSync(result.outDir).filter((n) => /^r\d+$/.test(n))) for (const n of fs.readdirSync(path.join(result.outDir, r)).filter((n) => /^(REPAIR-|SECOND-READ)/.test(n) && fs.statSync(path.join(result.outDir, r, n)).isFile())) repairFiles[`${r}/${n}`] = fs.readFileSync(path.join(result.outDir, r, n), 'utf8');
 const archives = {};
 if (result && result.outDir && fs.existsSync(result.outDir)) for (const r of fs.readdirSync(result.outDir).filter((n) => /^r\d+$/.test(n))) { const f = path.join(result.outDir, r, path.basename(file)); if (fs.existsSync(f)) archives[`${r}/${path.basename(file)}`] = fs.readFileSync(f, 'utf8'); }
-console.log(JSON.stringify({ archives, finalText: fs.readFileSync(file, 'utf8'), repairFiles, probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, secondReads, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
+console.log(JSON.stringify({ archives, finalText: fs.readFileSync(file, 'utf8'), repairFiles, probes: globalThis.__probes || [], threw, lineage, lockNow, folders, workDir: dir, onEndWired: typeof wf.opts.onEnd, payloadSchema: wf.opts.payload, diffs, secondReads, context, result, rows, records, allCalls, agentCalls: agentCalls.map((c) => ({ name: c.name, brief: c.opts.brief, model: c.opts.model, timeout: c.opts.timeout })), stepNames, sends, finalVerify: verify.status, finalSha: sha(file) }));
 """
 
 
@@ -384,6 +384,25 @@ def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False,
     }
 
 
+# The vouch stage limits (workflow_clients/stage-limits.ts), written a second time and literally: a limit cannot change without this table saying so.
+STAGE_LIMITS = [(re.compile(r"read-r\d+-"), 20), (re.compile(r"repair-r\d+$"), 20), (re.compile(r"second-read-r\d+$"), 20)]
+LIMIT_LINE = "Time limit: {m} minutes for this stage, with no extension. All {m} were left when the stage started. No run-wide deadline shortens it."
+
+
+def check_stage_limits(out):
+    """Every recorded agent call: its timeout is the table's, and its brief has exactly one Time limit line, third (after Seat and Bar), with the same minutes."""
+    for c in out.get("agentCalls", []):  # a scenario that ends before the harness prints its calls has none
+        hit = next((m for rx, m in STAGE_LIMITS if rx.match(c["name"])), None)
+        if hit is None:
+            raise AssertionError(f"an agent call the stage limit table does not know: {c['name']}")
+        if c["timeout"] != f"{hit} minutes":
+            raise AssertionError(f"{c['name']} timeout is {c['timeout']!r}, the table says {hit} minutes")
+        lines = c["brief"].split("\n")
+        limit_lines = [l for l in lines if l.startswith("Time limit:")]
+        if limit_lines != [LIMIT_LINE.format(m=hit)] or not lines[0].startswith("Seat:") or not lines[1].startswith("Bar:") or lines[2] != limit_lines[0]:
+            raise AssertionError(f"{c['name']} brief does not carry the Time limit line third: {lines[:4]!r}")
+
+
 def run_scenario(sc, wf=None):
     use_helper = (not old_suite.OLD) and _HELPER_STATE["contract_ran"]
     _HELPER_STATE["contract_ran"] = True
@@ -393,7 +412,10 @@ def run_scenario(sc, wf=None):
     r = node_worker.run_node(HARNESS, [str(wf or WF), json.dumps(sc), str(TS_LOADER)], 240)
     if r.returncode != 0:
         raise AssertionError(f"harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
-    return json.loads(r.stdout.strip().splitlines()[-1])
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    if wf is None:  # an old workflow (a `git show` of main) has no time limit line
+        check_stage_limits(out)
+    return out
 
 
 def fast_reader_seat(effort):
@@ -619,6 +641,7 @@ def normalise(text):
     # `vouch verify` says how to run the failed check again, with the checkout's path to check_verdict.py; the workflow cuts that detail at 400 characters,
     # so where it ends depends on where the checkout is. The line is not part of what the test compares.
     text = re.sub(r"(?m)^Next: .*$", "Next: <the vouch run command, which holds the checkout path>", text)
+    text = re.sub(r"(?m)^Time limit: .*\n", "", text)  # the stage limit line is new; test_vouch_briefs_show_the_stage_limit checks it on its own
     for seat in ("builder_small", "builder"):
         text = text.replace(SEATS[seat]["label"], "<%s label>" % seat)
     return text
@@ -1512,13 +1535,13 @@ class VouchScopedRepair(unittest.TestCase):
             self.assertEqual(out["repairFiles"].get("r1/REPAIR-PLAN.json"), None)  # no plan, no scope
             self.assertEqual(out["finalText"], DOC + "repair r1 line 0\n")  # the free-editing repairer: its append stays
             row = repair_row(out)
-            self.assertTrue(set(row) <= {"utc", "workflow", "run", "stage", "outcome", "duration_ms", "round", "record_ms"}, row)
+            self.assertTrue(set(row) <= {"utc", "workflow", "run", "stage", "outcome", "duration_ms", "round", "record_ms", "limit_ms"}, row)
             self.assertNotIn("repair_mode", next(r for r in out["rows"] if r["stage"] == "start"))
             if old is None:
                 continue
             was = run_scenario(scenario(f"sd-{tag}", {"maxRounds": 2, **payload}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": report}, fileText=DOC), wf=old)
             self.assertEqual(normalise(brief_of(was, "repair-r1")), normalise(brief), tag)
-            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms"})) for r in was["rows"]], tag)
+            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms"})) for r in was["rows"]], tag)
             self.assertEqual(out["finalText"], was["finalText"])
 
     # ---- rules
@@ -1726,6 +1749,20 @@ class VouchSecondRead(unittest.TestCase):
     """The second read: before the repaired bytes are recorded one fresh reader confirms each changed line, and only confirmed lines are recorded.
     Real entry point, real vouch, check_verdict.py and repair_scope.py; only the agents are scripted."""
 
+    def test_every_vouch_agent_shows_its_stage_limit_and_the_rows_carry_it_as_limit_ms(self):
+        # run_scenario has already checked each recorded call (check_stage_limits): its timeout, and one Time limit line, third, with the same minutes.
+        out = second_run("sr-limit", {})
+        names = [c["name"] for c in out["agentCalls"]]
+        self.assertTrue(any(n.startswith("read-r1-") for n in names) and "repair-r1" in names and "second-read-r1" in names, names)  # all three vouch stages ran
+        self.assertEqual({c["timeout"] for c in out["agentCalls"]}, {"20 minutes"})
+        for c in out["agentCalls"]:
+            self.assertEqual(c["brief"].split("\n")[2], LIMIT_LINE.format(m=20), c["name"])
+        want = 20 * 60_000
+        readers = [r for r in out["rows"] if r["stage"] == "reader"]
+        self.assertTrue(readers and all(r["limit_ms"] == want for r in readers), readers)
+        recorded = [r for r in out["rows"] if r["stage"] == "repair" and r["outcome"] == "recorded"]
+        self.assertTrue(recorded and all(r["limit_ms"] == want for r in recorded), recorded)
+
     # ---- P2a
     def test_the_second_reader_withdraws_one_of_two_changed_lines_the_record_holds_one_change_and_the_list_and_round_two_passes(self):
         out = second_run("sr-a", {"withdraw": ["Line 4"]})
@@ -1805,7 +1842,7 @@ class VouchSecondRead(unittest.TestCase):
         self.assertEqual(off["secondReads"], {})
         key_sets = lambda out, stage: sorted({tuple(sorted(r)) for r in out["rows"] if r["stage"] == stage})
         repair_off = {"workflow", "run", "stage", "outcome", "duration_ms", "round", "record_ms", "mechanical_applied", "agent_items", "unapplied", "out_of_scope_reverted", "uncited", "conflict_skipped",
-                      "not_applied_no_anchor", "already_applied", "unscoped_checks", "repair_mode", "second_read", "utc"}
+                      "not_applied_no_anchor", "already_applied", "unscoped_checks", "repair_mode", "second_read", "utc", "limit_ms"}
         self.assertEqual(key_sets(off, "repair"), [tuple(sorted(repair_off))])
         self.assertEqual([r["second_read"] for r in off["rows"] if r["stage"] in ("start", "repair")], [False, False])
         end_off = next(r for r in off["rows"] if r["stage"] == "end")
