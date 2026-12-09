@@ -1,6 +1,6 @@
 """plane_sync_runlog: the run log, the failure streaks and the run lock of plane-sync.
 
-One JSON line per run goes to $PLANE_SYNC_LOG, else $XDG_STATE_HOME/agent-ops/plane-sync.jsonl (default ~/.local/state/agent-ops/plane-sync.jsonl). A failure to
+One JSON line per run (and one `ticktick-complete` line per completed or skipped TickTick task, see plane_sync_ticktick_complete) goes to $PLANE_SYNC_LOG, else $XDG_STATE_HOME/agent-ops/plane-sync.jsonl (default ~/.local/state/agent-ops/plane-sync.jsonl). A failure to
 write never changes the outcome. A line holds counts, ids, error classes and a git sha: never a title, a body, a token or an email.
 
 Part outcomes (a part is a source or `check`):

@@ -105,6 +105,8 @@ class RenderTest(unittest.TestCase):
             (fake / "plane-sync").write_text("#!/bin/sh\n")
             (fake / "plane-sync").chmod(0o755)
             r = subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(Path(tmp) / "plane-sync.timer")], capture_output=True, text=True, env=dict(os.environ))
+            if r.returncode and "Failed to initialize manager" in r.stderr:
+                self.skipTest("no systemd user manager here (a kgate pod), so systemd-analyze cannot run")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertNotIn("plane-sync", "".join(l for l in (r.stdout + r.stderr).splitlines() if "Failed" in l or "error" in l.lower()))
 

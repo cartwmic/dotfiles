@@ -6,8 +6,9 @@ usage: plane-sync github    [--probe] [--dry-run]
        plane-sync check     [--json] [--sources github,ticktick]
        plane-sync all       [--scheduled] [--sources github,ticktick]
 
-No model call. Upstream (GitHub, TickTick) is read only. It never creates a Plane project: GH and TT must exist. A 15-minute systemd user timer runs `all --scheduled`.
-Every run logs one JSON line to ~/.local/state/agent-ops/plane-sync.jsonl. The design, the state table and the log schema are in the module docstrings under
+No model call. Upstream (GitHub, TickTick) is read only, with one exception: after a TickTick task has a read-back Plane item, it is completed in TickTick (never deleted;
+kept open when it has a repeat rule, a reminder or a due date; PLANE_SYNC_TICKTICK_COMPLETE=0 turns that off). It never creates a Plane project: GH and TT must exist. A 15-minute systemd user timer runs `all --scheduled`.
+Every run logs one JSON line (a TickTick sync adds one `ticktick-complete` line per task) to ~/.local/state/agent-ops/plane-sync.jsonl. The design, the state table and the log schema are in the module docstrings under
 ~/.local/share/plane-sync/ and in docs/plane-sync.md. Exit 0 ok, 1 failed or drift, 2 usage, 3 cannot prove (check).
 """
 import os

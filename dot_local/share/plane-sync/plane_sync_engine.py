@@ -93,6 +93,8 @@ def build_plan(adapter, scope, items, project, counts):
             counts["plane_hidden"] += 1
             hidden_seen.append(k)
             continue
+        if getattr(adapter, "filed_label", None) and adapter.filed_label in label_names(project, item):
+            continue   # completed in TickTick on purpose (plane_sync_ticktick_complete): leaving the open listing must not close the Plane item
         if getattr(adapter, "skip_vanished_lookups", False) and "upstream-vanished" in label_names(project, item):
             # Already known gone: no per-list lookups (a deleted task would otherwise cost one request per list on every run). The flag act keeps it in `check` as
             # vanished_open and, being already flagged, writes nothing. It comes back through the open listing (the unvanish path), never through a lookup.
@@ -178,8 +180,9 @@ def github_url_for(key):
     return "https://github.com/%s/issues/%s" % (repo, number)
 
 
-def execute(plane, project, acts, counts, hidden_keys, dry_run, today):
-    """Runs the plan in stage order. A BudgetStop raised by the client propagates; counts hold what was done before it."""
+def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_items=None):
+    """Runs the plan in stage order. A BudgetStop raised by the client propagates; counts hold what was done before it.
+    `made_items`, when given, receives {key: created item} for every create, so a caller can name the new Plane item."""
     for act in acts:
         rec, item = act.rec, act.item
         if act.kind == "create":
@@ -199,6 +202,8 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today):
                     continue
                 raise
             counts["created"] += 1
+            if made_items is not None and isinstance(made, dict):
+                made_items[act.key] = made
             url = rec.get("url") or ""
             if url.lower().startswith(("http://", "https://")) and isinstance(made, dict) and made.get("id"):
                 try:
