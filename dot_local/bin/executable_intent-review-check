@@ -6,6 +6,7 @@
 # pr-body-check runs the same rule in its merge form. Both desktop profiles, like pr-body-check (docs/gate-coverage.md).
 # The gh calls are made by intent-review-check.ts, started below, so they inherit these. They are merge-chain reads: GH_URGENT=1 keeps the
 # gh budget guard from refusing them, and GH_CALLER names this check in the gh wrapper's log.
+set -e
 export GH_URGENT=1 GH_CALLER=intent-review-check
 # The coordinator checkout: COORDINATOR_REPO, else line 1 of ~/.local/share/agent-harness/coordinator-instance (chezmoi renders it per profile: personal
 # ~/git/coordinator, work the work coordinator's checkout), else ~/git/coordinator. On the work profile line 2 is the work coordinator's state dir; it is used
@@ -13,9 +14,9 @@ export GH_URGENT=1 GH_CALLER=intent-review-check
 instance="$HOME/.local/share/agent-harness/coordinator-instance"
 repo="${COORDINATOR_REPO:-}"
 if [ -z "$repo" ] && [ -f "$instance" ]; then
-  repo="$(sed -n 1p "$instance")"
+  repo="$(sed -n 1p "$instance")" || :
   if [ -z "${COORDINATOR_STATE_DIR:-}" ]; then
-    state="$(sed -n 2p "$instance")"
+    state="$(sed -n 2p "$instance")" || :
     [ -z "$state" ] || [ ! -e "$state/pane-bin/ledger" ] || export COORDINATOR_STATE_DIR="$state"
   fi
 fi

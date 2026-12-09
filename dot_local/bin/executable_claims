@@ -5,12 +5,14 @@
 # The coordinator checkout: COORDINATOR_REPO, else line 1 of ~/.local/share/agent-harness/coordinator-instance (chezmoi renders it per profile: personal
 # ~/git/coordinator, work the work coordinator's checkout), else ~/git/coordinator. On the work profile line 2 is the work coordinator's state dir; it is used
 # only when COORDINATOR_STATE_DIR is unset and that dir holds pane-bin/ledger, so the ledger read is the work instance's, never the personal default.
+set -e
+
 instance="$HOME/.local/share/agent-harness/coordinator-instance"
 repo="${COORDINATOR_REPO:-}"
 if [ -z "$repo" ] && [ -f "$instance" ]; then
-  repo="$(sed -n 1p "$instance")"
+  repo="$(sed -n 1p "$instance")" || :
   if [ -z "${COORDINATOR_STATE_DIR:-}" ]; then
-    state="$(sed -n 2p "$instance")"
+    state="$(sed -n 2p "$instance")" || :
     [ -z "$state" ] || [ ! -e "$state/pane-bin/ledger" ] || export COORDINATOR_STATE_DIR="$state"
   fi
 fi

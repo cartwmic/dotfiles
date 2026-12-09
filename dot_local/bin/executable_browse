@@ -10,6 +10,8 @@
 # It runs the mise shim, which picks the pinned version. It is not the self-updating binary that `browse install` writes to this path
 # (do not run that; the README says why). A shim that cannot find browse in the toolset would search PATH and could land here again;
 # BROWSE_PATH_WRAPPER stops that loop.
+set -e
+
 if [ -n "${BROWSE_PATH_WRAPPER:-}" ]; then
     echo "browse: mise did not resolve browse (run mise install; see the agent-harness README, \"Agent browser\")" >&2
     exit 127

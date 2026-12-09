@@ -2,6 +2,8 @@
 # agent-traces: the agent-kit traces CLI, for review drivers. Usage: agent-traces review <normalize|add|label|record|report> ...
 # Runs the kit from its pinned install (dot_local/share/agent-kit, installed by run_onchange_after_65_agent_kit_install.sh.tmpl).
 # Exit 3 means the CLI is not installed here (on the work profile: neither the pinned install nor the coordinator checkout's copy exists), or no usable node is (none found, or older than 22.19); keep the review log by hand (playbook 58fdb05d).
+set -e
+
 kit="${AGENT_TRACES_KIT:-$HOME/.local/share/agent-kit}"
 cli="$kit/node_modules/@cartwmic/agent-kit/dist/traces/cli.js"
 {{- if eq .profile "axon-work-computer" }}
@@ -24,7 +26,7 @@ wlog() { # wlog OUTCOME KIT VERSION LOOKED
 looked="$cli"
 outcome=pinned
 if [ ! -f "$cli" ] && [ -z "${AGENT_TRACES_KIT:-}" ]; then
-  repo="${COORDINATOR_REPO:-$(sed -n 1p "$HOME/.local/share/agent-harness/coordinator-instance" 2>/dev/null)}"
+  repo="${COORDINATOR_REPO:-$(sed -n 1p "$HOME/.local/share/agent-harness/coordinator-instance" 2>/dev/null || true)}"
   if [ -n "$repo" ]; then
     alt="$repo/node_modules/@cartwmic/agent-kit/dist/traces/cli.js"
     looked="$cli and $alt"
@@ -40,6 +42,7 @@ if [ -f "$cli" ]; then wlog "$outcome" "$cli" "$(kitversion "$cli")" "$looked"; 
 if [ ! -f "$cli" ]; then
 {{- if (includeTemplate "agent_kit_config" . | fromJson).enabled }}
   echo "agent-traces: the agent-kit install is enabled here but missing or failed (looked for ${looked:-$cli}); retry with:" >&2
+  # shellcheck disable=SC2016
   echo 'cd ~/.local/share/agent-kit && NODE_AUTH_TOKEN=$(gh auth token --user ACCOUNT) npm ci   # ACCOUNT: a gh account that can read @cartwmic/agent-kit (gh auth status lists them)' >&2
   echo "agent-traces: until it works, keep the review log by hand (playbook 58fdb05d)" >&2
 {{- else }}
@@ -53,7 +56,7 @@ fi
 # The shim resolves the node version itself. Exit 3 for no node or one below the floor, the same code as "not installed here";
 # the kit needs node:sqlite (22.19 or later, kit CONTRACT.md "The wrapper").
 node="${AGENT_TRACES_NODE:-}"
-[ -n "$node" ] || { [ -x "$HOME/.local/share/mise/shims/node" ] && node="$HOME/.local/share/mise/shims/node"; }
+if [ -z "$node" ] && [ -x "$HOME/.local/share/mise/shims/node" ]; then node="$HOME/.local/share/mise/shims/node"; fi
 [ -n "$node" ] || node="$(command -v node || true)"
 if [ ! -x "$node" ]; then
   echo "agent-traces: no node found (looked at AGENT_TRACES_NODE, $HOME/.local/share/mise/shims/node and PATH); the kit needs node 22.19 or later" >&2
@@ -101,8 +104,8 @@ if [ "$1" = review ] && [ "$2" = record ] && [ "$3" = disposition ]; then
   d_check="$HOME/.local/share/agent-harness/bin/disposition-check"
   d_dir="${AGENT_TRACES_DIR:-$HOME/.local/share/agent-traces}/emitted/review/$d_item"
   if [ "$d_outcome" = fixed ] && [ -n "$d_item" ] && [ -n "$d_finding" ] && [ -x "$d_check" ] && [ -d "$d_dir" ]; then
-    "$d_check" --sweep-only --item-dir "$d_dir" --finding "$d_finding" ${d_sha:+--head "$d_sha"} --repo "${DISPOSITION_CHECK_REPO:-.}"
-    d_status=$?
+    d_status=0
+    "$d_check" --sweep-only --item-dir "$d_dir" --finding "$d_finding" ${d_sha:+--head "$d_sha"} --repo "${DISPOSITION_CHECK_REPO:-.}" || d_status=$?
     if [ "$d_status" -eq 10 ]; then
       exec agent-refuse agent-traces disposition-class-left 1 "the disposition was not recorded: the fix leaves its class behind. Fix every line above, then record it again."
     fi

@@ -339,6 +339,7 @@ python3 scripts/ci-par.py \
   tests/agent-host \
   tests/sync-harness-skills \
   tests/refusal-log \
+  tests/scripts-errexit \
   tests/agent-report \
   tests/video-rename \
   tests/deriving-readable-docs \

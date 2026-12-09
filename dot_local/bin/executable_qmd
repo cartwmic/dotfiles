@@ -9,6 +9,8 @@
 #
 # It runs the mise shim, which picks the pinned version and puts node on PATH for it. A shim that cannot find qmd in the
 # toolset would search PATH and could land here again; QMD_PATH_WRAPPER stops that loop.
+set -e
+
 if [ -n "${QMD_PATH_WRAPPER:-}" ]; then
     echo "qmd: mise did not resolve qmd (run mise install; see docs/qmd.md)" >&2
     exit 127
@@ -21,6 +23,7 @@ fi
 # Search log (docs/qmd.md, "Search log"): one JSON line per call in ${XDG_STATE_HOME:-~/.local/state}/agent-ops/search.jsonl.
 # It never prints, never changes the exit code and never touches the caller's environment: every name starts _qmdlog_ and is unset
 # below. One write, under 4 KB. A `search-log.off` file next to search.jsonl turns it off.
+# shellcheck disable=SC1003
 _qmdlog_esc() {
     _qmdlog_v=$1
     _qmdlog_r=

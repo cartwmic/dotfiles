@@ -24,7 +24,8 @@ HELPER = ROOT / "dot_local/share/agent-harness/hooks/pr_plane_key.py"
 PERSONAL, WORK = render_shim("personal"), render_shim("axon-work-computer")
 # The work render is pinned: a change to it must be deliberate. It was the shim as it was before the Plane gate (git show 5fe97327:dot_local/bin/executable_pr-body-check),
 # and was re-pinned on 2026-12-05 when the stack-map-merge-check call was retired (the work profile never kept the checkouts that check built from).
-WORK_SHA256 = "76d6bb50606ee4f0d4062245041671aead2fddaeb327e1e8893229ecf2279d64"
+# It was re-pinned again for A-SCR-3, a comment-only change: the `# errexit:` and `# shellcheck disable=SC2015` lines under the shebang.
+WORK_SHA256 = "4c4101d8138e9dd4291cbe4c3bfa410de3f63cea938ef7c6315133a5bffd7efc"
 
 FAKE_GH = r'''#!/bin/sh
 # gh pr view N --repo R --json FIELDS: answers the file FAKE_PR_JSON (a whole PR object); any other call exits 1. Records the call.

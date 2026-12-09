@@ -1,4 +1,6 @@
 #!/bin/sh
+# errexit: not used because every gate step ends with its own exit or refusal, and the one optional checkout lookup reads a file that may be missing or unreadable and must go on without it.
+# shellcheck disable=SC2015
 # pr-body-check REPO PR [--body-file F ...]: the coordinator's PR body check (design-principles table, no decision/mockup/task ids,
 # a `Decisions:` line, a `Promises:` line, a Proven section, no unresolved review thread). Exit 0 OK, 1 a rule failed (the output names the rule and the fix), 2 bad arguments or gh failed.
 # A playbook-only PR (no code to check) passes without a principles table when the check is told the changed files: add `--files-file F`, `--pr N [--repo R]` or `--base REF`.

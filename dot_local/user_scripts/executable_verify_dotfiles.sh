@@ -10,6 +10,8 @@
 # Run it after `chezmoi apply`:  ~/.local/user_scripts/verify_dotfiles.sh
 # Not covered: codex hook trust (script 90 prints its own error) and whether run_onchange scripts ran.
 
+set -e
+
 FAILURE_MARKER="${PI_PATCH_FAILURE_MARKER:-${XDG_STATE_HOME:-$HOME/.local/state}/pi-patches/failed}"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 status=0
@@ -17,7 +19,7 @@ status=0
 # The patches to check are the ones in the chezmoi source, the same set script 30 applies. The deployed ~/.local/share/pi-patches can also
 # hold orphans of retired patches (chezmoi does not delete removed files from it), and those must not fail a clean machine.
 if [ -z "${PI_PATCHES_ROOT:-}" ]; then
-  source_dir=$(chezmoi source-path 2>/dev/null)
+  source_dir=$(chezmoi source-path 2>/dev/null) || :
   if [ -n "$source_dir" ] && [ -d "$source_dir/dot_local/share/pi-patches" ]; then
     PATCHES_ROOT="$source_dir/dot_local/share/pi-patches"
   else
@@ -44,9 +46,9 @@ else
 fi
 
 if [ -d "$PATCHES_ROOT" ] && command -v node >/dev/null 2>&1; then
-  profile="${PI_CHEZMOI_PROFILE:-$(chezmoi data --format json 2>/dev/null | jq -er '.profile' 2>/dev/null)}"
+  profile="${PI_CHEZMOI_PROFILE:-$(chezmoi data --format json 2>/dev/null | jq -er '.profile' 2>/dev/null || true)}"
   export PI_CHEZMOI_PROFILE="$profile"
-  pi_root=$(node --input-type=module -e 'import { pathToFileURL } from "node:url"; const { piCodingAgentRoot } = await import(pathToFileURL(process.argv[1]).href); process.stdout.write(piCodingAgentRoot() ?? "");' "$PATCHES_ROOT/pi-root.mjs" 2>/dev/null)
+  pi_root=$(node --input-type=module -e 'import { pathToFileURL } from "node:url"; const { piCodingAgentRoot } = await import(pathToFileURL(process.argv[1]).href); process.stdout.write(piCodingAgentRoot() ?? "");' "$PATCHES_ROOT/pi-root.mjs" 2>/dev/null) || :
   if [ -z "$pi_root" ]; then
     pass "Pi is not installed; no Pi patches to check"
   elif [ -z "$profile" ]; then
@@ -54,7 +56,7 @@ if [ -d "$PATCHES_ROOT" ] && command -v node >/dev/null 2>&1; then
   else
     for patch_dir in "$PATCHES_ROOT"/*/; do
       [ -f "${patch_dir}patch.mjs" ] || continue
-      name=$(basename "$patch_dir")
+      name=$(basename "$patch_dir") || :
       if node "${patch_dir}patch.mjs" --check >/dev/null 2>&1; then
         pass "Pi patch $name"
       else

@@ -6,7 +6,7 @@
 # session id (letters, digits and . _ : % - only), else null. Control characters in any field become spaces. A log that cannot be written is said and counted, not
 # hidden: it goes through agent-refuse (stderr, one line in guard.jsonl, exit 1); so does a call with fewer than four arguments (exit 2, rule usage).
 # Off switch: when ${XDG_STATE_HOME:-~/.local/state}/agent-harness/agent-report.off exists the command exits 0 and writes nothing.
-set -u
+set -eu
 
 state=${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness
 [ -e "$state/agent-report.off" ] && exit 0
@@ -24,7 +24,7 @@ shift 3
 message=$*
 
 session=${T3CODE_THREAD_ID:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}
-session=$(printf '%s' "$session" | tr -cd 'A-Za-z0-9._:%-')
+session=$(printf '%s' "$session" | tr -cd 'A-Za-z0-9._:%-') || :
 if [ -n "$session" ]; then session="\"$session\""; else session=null; fi
 log=${AGENT_HARNESS_REPORT_LOG:-$state/agent-reports.jsonl}
 

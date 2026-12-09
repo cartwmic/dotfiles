@@ -1,4 +1,6 @@
 #!/bin/sh
+# errexit: not used because each instance's failures are reported as that instance's own status line, and the run must go on to the next instance and exit 0.
+# shellcheck disable=SC1090,SC2034
 # instances_reconcile.sh: make each instance (coordinator) match its opt-in flag. Run by chezmoi on every apply
 # (run_after_75_instances_reconcile.sh.tmpl); it can also be run by hand with the same environment.
 #
