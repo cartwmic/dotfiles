@@ -38,21 +38,26 @@ class SeatRules(unittest.TestCase):
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
 
     def test_planner_and_lead_inventory_live_workflows_skills_and_commands_before_planning(self):
-        self.need("planner", INVENTORY)
+        self.need("planner", ('- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`). [tier: actual=4 should=4 id=S-PLANNER-08]',))
         self.need("lead", INVENTORY)
-        self.need("coordinator", ("~/.t3/workflows/*.ts",))
+        self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (`S-LEAD-10`). [tier: actual=4 should=4 id=S-COORDINATOR-10]',))
 
     def test_lead_and_coordinator_route_audit_swarms_to_scouts_with_hindsight_and_qmd_context(self):
         self.need("lead", SWARM)
         self.need("coordinator", SWARM)
+        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (`S-LEAD-11`). [tier: actual=4 should=4 id=S-COORDINATOR-09]',))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
-        self.need("coordinator", SIGN_OFF + ("closeout",))
+        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (`S-LEAD-12`). [tier: actual=4 should=3 id=S-COORDINATOR-11]',))
         self.need("planner", ("vouched",))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
         self.need("reviewer", ("vouch", "never the writer", "file-sha256", "FAIL"))
+
+    def test_the_dedupe_pointers_carry_their_rule(self):
+        self.need("lead", ('- Prefer safe parallel work (disjoint slices in isolated worktrees, parallel reviewers; serialize overlaps): canonical rule in `profile-personal.md` (`P-02`). [tier: actual=4 should=4 id=S-LEAD-15]',))
+        self.need("coordinator", ('- Prefer safe parallel work and brief leads to do the same: canonical rule in `profile-personal.md` (`P-02`). [tier: actual=4 should=4 id=S-COORDINATOR-15]', '- Decisions for Michael are cards, not messages to Main (`profile-personal.md` `P-24`).'))
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.
