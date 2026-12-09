@@ -4,7 +4,7 @@
   dot_claude/CLAUDE.md.tmpl calls it with guide true: ~/.claude/CLAUDE.md, for Michael's own sessions, leads, the coordinator and the default instance.
   dot_claude/fleet/worker/CLAUDE.md.tmpl calls it with guide false: the same text minus the hindsight memory guide, for the builder, planner and
   reviewer seats. Those seats exclude ~/.claude/CLAUDE.md (claudeMdExcludes, .chezmoitemplates/fleet_seat) and load the worker folder as an extra
-  directory, which also holds the skill that carries the guide (dot_claude/fleet/worker/dot_claude/skills/hindsight-memory). With guide false the
+  directory; the guide's fuller notes are the canonical skill hindsight-memory (dot_local/share/agent-harness/canonical/skills/hindsight-memory), which every seat keeps. With guide false the
   output is the guide-true output minus exactly the guide's bytes (tests/t3-hub WorkerInstructionsTest).
 */ -}}
 # User-level instructions for Claude Code

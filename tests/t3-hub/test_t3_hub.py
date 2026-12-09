@@ -63,7 +63,7 @@ FIVE_MIN = {"name": "FORCE_PROMPT_CACHING_5M", "sensitive": False, "value": "1"}
 # The durable lead that answers #homelab: a seat-like instance on personal Linux only (where the coordinator runs), with a hook-enforced tool list. Restated here on purpose.
 HOMELAB_CHAT = "seat-homelab-chat"
 FIZZY_IDS = ("claudeAgent", "coordinator", "claude-hub") + SEATS  # every Claude instance the template owns or finds
-# The builder, planner and reviewer seats load their user instructions from ~/.claude/fleet/worker (the same text without the hindsight guide, plus the skill that holds it)
+# The builder, planner and reviewer seats load their user instructions from ~/.claude/fleet/worker (the same text without the hindsight guide; the canonical skill hindsight-memory has the guide and its fuller notes)
 # instead of ~/.claude/CLAUDE.md. The instance adds the folder and the variable that makes Claude Code read CLAUDE.md from an added folder; the seat file excludes CLAUDE.md.
 WORKER_SEATS = ("builder", "planner", "reviewer", "computer", "scout")
 WORKER_ENV = {"name": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "sensitive": False, "value": "1"}
@@ -1277,13 +1277,13 @@ WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gatew
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 # The skills each seat keeps (restated; the template holds the same lists and the reasons for them).
 KEEP = {
-    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
-    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
-    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
-    "planner": {"correcting-repeated-mistakes", "designing-the-smallest-version", "no-ai-slop", "research-method"},
-    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "review-plans", "reviewing-prs"},
-    "computer": {"correcting-repeated-mistakes", "using-computer", "using-browse"},
-    "scout": {"correcting-repeated-mistakes"},
+    "coordinator": {"auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "hindsight-memory", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"},
+    "lead": {"auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "running-a-design-trial", "statechart", "using-shartifacts"},
+    "builder": {"correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "statechart", "systematic-debugging"},
+    "planner": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "no-ai-slop", "research-method"},
+    "reviewer": {"correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "review-plans", "reviewing-prs"},
+    "computer": {"correcting-repeated-mistakes", "hindsight-memory", "using-browse", "using-computer"},
+    "scout": {"correcting-repeated-mistakes", "hindsight-memory"},
 }
 for _seat in ("lead", "builder"):  # the seats that drive PRs also keep the review-bot loop and reviewing-prs, which its last step runs
     KEEP[_seat] = KEEP[_seat] | {"reviewing-prs", "triaging-automated-review"}
@@ -1705,7 +1705,7 @@ class FleetFilesTest(unittest.TestCase):
 
     def test_fleet_files_and_reader_deploy_on_both_profiles(self):
         want = {".claude/agents/reader.md", ".claude/fleet/mcp.json", *(".claude/fleet/seat-%s.json" % s for s in KEEP),
-                ".claude/fleet/worker/CLAUDE.md", ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"}
+                ".claude/fleet/worker/CLAUDE.md", ".local/share/agent-harness/canonical/skills/hindsight-memory/SKILL.md"}
         for profile in ("personal", "axon-work-computer"):
             self.assertTrue(want <= set(fleet_chezmoi(profile, "managed", "--include=files").split()), profile)
 
@@ -1727,7 +1727,7 @@ class FleetFilesTest(unittest.TestCase):
 
 
 class WorkerInstructionsTest(unittest.TestCase):
-    """Builder, planner and reviewer sessions start without the hindsight memory guide; the skill that holds it loads when they use the memory tools.
+    """Builder, planner and reviewer sessions start without the hindsight memory guide; the canonical skill hindsight-memory (the guide plus fuller notes) loads when they use the memory tools.
 
     Three pieces must stay together, or a worker loses all its user instructions and a "no guide" check still passes: the seat file excludes ~/.claude/CLAUDE.md,
     the T3 instance adds the worker folder, and the T3 instance sets the variable that makes Claude Code read CLAUDE.md from an added folder."""
@@ -1754,27 +1754,84 @@ class WorkerInstructionsTest(unittest.TestCase):
         self.assertIn(guide, self.full_file("personal"))
         self.assertIn(guide, fleet_chezmoi("personal", "cat", "~/.codex/AGENTS.md"))
 
-    def test_the_skill_holds_the_guide_as_written(self):
+    SKILL = "~/.local/share/agent-harness/canonical/skills/hindsight-memory/SKILL.md"
+
+    def test_the_skill_holds_the_guide_and_the_reference_notes(self):
         guide = self.GUIDE.read_text()
         for profile in ("personal", "axon-work-computer"):
-            skill = fleet_chezmoi(profile, "cat", "~/.claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md")
+            skill = fleet_chezmoi(profile, "cat", self.SKILL)
             front, body = skill.split("---\n", 2)[1:]
-            self.assertEqual(body.lstrip("\n"), guide, profile)
+            self.assertTrue(body.lstrip("\n").startswith(guide), profile)
+            for heading in ("### Auto-recall (Pi only)", "### recall or reflect", "### What to retain", "### What not to retain", "### Style"):
+                self.assertIn(heading, body, profile)
             meta = dict(l.split(": ", 1) for l in front.strip().splitlines())
             self.assertEqual(meta["name"], "hindsight-memory")
             for tool in ("recall", "reflect", "retain", "sync_retain"):
                 self.assertIn(tool, meta["description"])
 
-    def test_the_skill_is_not_a_canonical_skill(self):
-        """A canonical skill is linked into Codex, Pi, ~/.agents and the default Claude instance; this one is only for the worker seats."""
-        self.assertNotIn("hindsight-memory", CANONICAL)
-        for harness in ("dot_codex", "dot_pi"):
-            self.assertEqual(list((REPO / harness).rglob("hindsight-memory")), [], harness)
+    def test_the_guide_keeps_what_the_hindsight_contract_needs(self):
+        """The always-loaded guide is the whole contract for a seat that cannot load skills (homelab chat), so these terms must stay in it."""
+        guide = self.GUIDE.read_text()
+        for term in ("recall", "reflect", "retain", "sync_retain", "#remember", "#skip", "project:", "Never store secrets", "hindsight-memory", "Why:", "Skip it", "memory_type:", "harness:"):
+            self.assertIn(term, guide)
+        self.assertNotIn("At the start of any non-trivial request", guide)  # the old ritual; the when-and-why rule replaced it
+        self.assertLess(len(guide.encode()), 2500)
+
+    def test_the_skill_is_canonical_and_kept_by_the_seats_that_load_skills(self):
+        self.assertIn("hindsight-memory", CANONICAL)
+        for seat, keep in KEEP.items():
+            self.assertIn("hindsight-memory", keep, seat)
+        policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())
+        for seat in KEEP:
+            self.assertIn("hindsight-memory", policy["seats"][seat]["claude"]["skills_keep"], seat)
+        self.assertNotIn("hindsight-memory", policy["seats"]["homelab-chat"]["claude"]["skills_keep"])  # its hook denies the Skill tool
+        self.assertEqual(list((REPO / "dot_claude/fleet/worker").rglob("hindsight-memory")), [])  # the old worker-only copy is gone
+
+    def test_no_canonical_skill_is_also_listed_in_chezmoiremove(self):
+        """A revert of a skill adds its canonical path to .chezmoiremove; a later re-land must take the line out, or apply deletes the skill again."""
+        listed = {l.strip() for l in (REPO / ".chezmoiremove").read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")}
+        for name in CANONICAL:
+            self.assertNotIn(".local/share/agent-harness/canonical/skills/" + name, listed, name)
+
+    def test_the_old_worker_skill_is_removed_from_hosts(self):
+        listed = {l.strip() for l in (REPO / ".chezmoiremove").read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")}
+        self.assertIn(".claude/fleet/worker/.claude/skills/hindsight-memory", listed)
 
     def test_the_worker_files_deploy_on_both_profiles(self):
         for profile in ("personal", "axon-work-computer"):
             managed = set(fleet_chezmoi(profile, "managed", "--include=files").split())
-            self.assertTrue({".claude/fleet/worker/CLAUDE.md", ".claude/fleet/worker/.claude/skills/hindsight-memory/SKILL.md"} <= managed, profile)
+            self.assertTrue({".claude/fleet/worker/CLAUDE.md", ".local/share/agent-harness/canonical/skills/hindsight-memory/SKILL.md"} <= managed, profile)
+
+
+class HindsightSkillLinkTest(unittest.TestCase):
+    """The canonical hindsight-memory skill is a SKILL.md.tmpl: one scoped apply renders it and apply_harness_config.sh links it into every harness."""
+
+    LINKS = (".claude/skills", ".agents/skills", ".codex/skills", ".pi/agent/skills", ".gemini/config/skills")
+    SKILL = ".local/share/agent-harness/canonical/skills/hindsight-memory"
+
+    def test_one_apply_and_the_link_step_link_the_rendered_skill_in_every_harness(self):
+        env = fleet_env("personal")
+        try:
+            (env.home / self.SKILL).parent.mkdir(parents=True)  # a scoped apply makes the folder itself, not its parents
+            env.chezmoi("apply", str(env.home / self.SKILL))
+            (env.home / ".local/share/agent-harness/canonical/mcp").mkdir(parents=True)
+            env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"))  # the file that turns the Antigravity link step on
+            shutil.rmtree(env.home / ".claude/skills/hindsight-memory")  # fleet_env installs a stand-in for every kept skill; this test wants the link
+            self.assertTrue((env.home / self.SKILL / "SKILL.md").is_file())
+            self.assertFalse((env.home / self.SKILL / "SKILL.md.tmpl").exists())
+            run = subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_apply_harness_config.sh"), "skills"], env=dict(os.environ, HOME=str(env.home)),
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            for root in self.LINKS:
+                link = env.home / root / "hindsight-memory"
+                self.assertTrue(link.is_symlink(), root)
+                self.assertTrue((link / "SKILL.md").is_file(), root)
+        finally:
+            env.close()
+
+    def test_adding_a_skill_template_alone_changes_script_20s_hash_list(self):
+        text = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
+        self.assertIn('*/SKILL.md.tmpl', text)  # the glob names plain and templated skills, as .chezmoitemplates/fleet_seat does
 
 
 # --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
