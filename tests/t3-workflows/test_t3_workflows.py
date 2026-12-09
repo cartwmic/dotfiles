@@ -1920,7 +1920,7 @@ const FIELDS = ['blockers', 'changed_prior_verdict', 'prior_stage', 'prior_verdi
 const fieldsOf = (r) => Object.keys(r).filter((k) => !['utc', 'workflow', 'run', 'stage', 'outcome'].includes(k)).sort();
 // [stage, reviewer, verdict, blockers, prior_stage, prior_verdict, changed_prior_verdict], in the order the log has the rows
 const table = (name) => rowsOf(name).map((r) => [r.stage, r.reviewer, r.verdict, r.blockers, r.prior_stage, r.prior_verdict, r.changed_prior_verdict]);
-const closeout = path.join(os.tmpdir(), `verdict-rows-closeout-${Math.random().toString(36).slice(2, 8)}.md`);
+const closeout = path.join(tmpRoot, `verdict-rows-closeout-${Math.random().toString(36).slice(2, 8)}.md`);
 fs.writeFileSync(closeout, '# Closeout\nall done\n');
 
 // 0. the pure mapping: a refusal is blocked (also a repeat refusal, `warn` with let-through); an outcome not listed is unmapped, never a pass
@@ -2000,15 +2000,14 @@ same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
   ['closeout-review', 'neon', 'fail', 1, 'diff-review', 'pass', true],
 ], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
 
-// 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none
-for (const [mode, verdict, blockers] of [['counted', 'warn', 1], ['let-through', 'blocked', 1], ['exit1', 'error', 0]]) {
+// 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage
+for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2], ['exit1', 'error', 0, 1]]) {
   reset();
   setIntentMode(mode);
   script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
   p = changePayload(repo, { ownerIntent: INTENT });
   r = await done(p);
-  const row = rowsOf(p.name).find((x) => x.stage === 'agent-check-intent');
-  same([row.verdict, row.blockers], [verdict, blockers], `agent-check ${mode}`);
+  same(table(p.name).filter((x) => x[0] === 'agent-check-intent'), Array.from({ length: rounds }, () => ['agent-check-intent', 'agent-check', verdict, blockers, null, null, false]), `agent-check ${mode}, every round`);
 }
 
 // 6. a run cancelled at the plan-blockers question keeps the rows of the stages that ended
@@ -2023,11 +2022,15 @@ same(cut.suspended, true, 'the run waits at plan-blockers');
 const beforeCancel = table(p.name);
 await endOfRun('change', p, 'cancelled', cut.runId);
 same(table(p.name), beforeCancel, 'a cancel writes no review row and loses none');
-same(beforeCancel.slice(0, 3), [
+same(beforeCancel, [
   ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
   ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
   ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
-], 'the first round of the plan stage is kept after the cancel');
+  // the revise round: its check starts with no prior stage, and neon still fails the plan (`plan-check-neon*`)
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
+], 'both plan rounds are kept after the cancel');
 
 // 7. a shared-bar run stops at approve-plan and resumes from its journal: each reviewer has one row, and the check-in and the diff review read what came before them
 reset();
@@ -2084,6 +2087,110 @@ same(table(p.name), [
 const rowAt = logRows().findIndex((x) => x.run === p.name && x.outcome === 'review-verdict' && x.stage === 'diff-review');
 const endAt = logRows().findIndex((x) => x.run === p.name && x.stage === 'end' && x.outcome === 'plane-failed');
 if (rowAt < 0 || endAt < 0 || rowAt > endAt) fail(`the diff-review rows must come before the plane-failed end row: ${rowAt} vs ${endAt}`);
+
+// 10. a plan revise round: neon fails the plan in round 0, the planner revises once, and the revised plan passes. The revise round's check starts with no prior stage, its reviewers read that check, and the check-in reads the revised plan's pass
+reset();
+scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': 'PLAN-V2-REVISED' });
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a revised plan that then passes');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'one revise');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'a revise round: its check has no prior stage, its reviewers read it, and the check-in reads the revised pass');
+
+// 11. a non-pass prior verdict is not a change: neon fails the plan after an agent-check reply the mapping does not know (`unmapped`), so that row has changed_prior_verdict false
+reset();
+scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': 'PLAN-V2-REVISED' });
+p = changePayload(repo, { ownerIntent: INTENT });
+script.replayJournal = { 'check-plan': { outcome: 'mystery', detail: '', quote: '' } };
+try { r = await done(p); } finally { script.replayJournal = null; }
+same(r.result.outcome, 'completed', 'the unmapped run completes after the revise');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'unmapped', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'unmapped', false],
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'a fail after an unmapped reply is not a change');
+
+// 12. a check-in gap after a diff-review fail: the check-in reads the fail, which is not a pass, so its changed_prior_verdict is false
+reset();
+scripted({
+  'diff-review-neon': 'VERDICT: FAIL\nnope',
+  'fix-review-f1': writes('review.txt', 'review fixed\n'),
+  'checkin-c2-neon': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/c.ts:1',
+  'fix-gaps-f2': writes('gap.txt', 'gap fixed\n'),
+});
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the review fix and the gap fix');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'fail', 1, 'checkin', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'diff-review', 'fail', false],
+  ['checkin', 'neon', 'gaps', 1, 'diff-review', 'fail', false],
+  ['checkin', 'opus', 'pass', 0, 'checkin', 'gaps', false],
+  ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'a gap after a review fail: the check-in does not count the fail as a change');
+
+// 13. a diff reviewer defers to a Plane item that is Done: the deferral check turns its pass into a fail, so the row says fail with one blocker, not the pass the reviewer wrote
+reset();
+setPlaneItem('WORK-77', { state: 'Done', group: 'completed' });
+scripted({ 'diff-review-neon': 'VERDICT: PASS\nDEFER (WORK-77): a later change', 'fix-review-f1': writes('defer.txt', 'deferral fixed\n') });
+p = changePayload(repo, {});
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the fix');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, null, null, false],
+  ['plan-check', 'neon', 'pass', 0, null, null, false],
+  ['diff-review', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'neon', 'fail', 1, 'plan-check', 'pass', true],
+  ['diff-review', 'opus', 'pass', 0, 'diff-review', 'fail', false],
+  ['diff-review', 'neon', 'pass', 0, 'diff-review', 'fail', false],
+], 'a closed deferral is logged as the fail it is');
+
+// 14. check-in blockers: each gap row of a reviewer is one blocker (two rows, two), and a gaps verdict with no rows is one blocker, never zero
+reset();
+scripted({
+  'checkin-c1-opus': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/a.ts:1\nASK 2 | explicit | dropped | src/b.ts:2',
+  'checkin-c1-neon': 'VERDICT: GAPS',
+  'fix-gaps-f1': writes('gap.txt', 'gap fixed\n'),
+});
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the gap fix');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'gaps', 2, 'plan-check', 'pass', true],
+  ['checkin', 'neon', 'gaps', 1, 'plan-check', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'checkin', 'gaps', false],
+  ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'check-in blockers: the gap rows, or one for a gaps verdict with none');
 
 console.log(JSON.stringify({ ok: true }));
 });
