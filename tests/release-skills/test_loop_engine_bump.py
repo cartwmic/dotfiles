@@ -282,7 +282,10 @@ class BumpTests(Fixture):
                 "FAKE_ORIGIN": str(self.origin), "FAKE_GATE_REFUSE": self.refuse, "FAKE_SETTINGS_OUT": self.settings_out, "FAKE_SETTINGS_EXIT": str(self.settings_exit), "FAKE_TRACES_DIR": str(self.dir / "traces"), "TMPDIR": str(self.dir), **self.git_env,
                 # Where this machine keeps compiled Python (a read-only stdlib has none): without it each of the ~1000 Python processes a run starts
                 # compiles json, re and subprocess again.
-                **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ}}
+                **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ},
+                # chezmoi is started about ten times a bump (300 times a run of this suite): its start is mostly the Go collector running over a heap that
+                # a run this small never needs collected (kgate: 59 ms of CPU a start, 48 ms with the collector off).
+                "GOGC": "off"}
 
     def sh(self, *cmd, cwd=None):
         result = subprocess.run([str(c) for c in cmd], cwd=cwd, env=self.env(), capture_output=True, text=True, timeout=120)
