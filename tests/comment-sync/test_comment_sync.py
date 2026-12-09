@@ -1,7 +1,7 @@
 """comment-sync (dot_local/bin/executable_comment-sync): the gate that refuses a write while comments are unread.
 
-Every test starts the real script as a child process. GitHub is a stand-in `gh` (a small Python script that answers `gh api --paginate PATH` from a JSON file
-the test writes) and shartifacts is a local HTTP server; no network. One test runs the script under the repo's log-probe to show the record survives the terminal.
+Every test starts the real script as a child process. GitHub is a stand-in `gh` (a small sh script that answers `gh api --paginate PATH` from files
+the test writes, tests/comment-sync/fake_gh.py) and shartifacts is a local HTTP server; no network. One test runs the script under the repo's log-probe to show the record survives the terminal.
 
 Run directly: python3 tests/comment-sync/test_comment_sync.py
 """
@@ -18,27 +18,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_comment-sync"
 sys.path.insert(0, str(ROOT / "tests/support"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_gh  # noqa: E402  the stand-in gh is a small sh script (tests/comment-sync/fake_gh.py)
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 PR = "octo/repo#7"
 SECRET_BODY = "please rename the flag before you merge, token-looking-text-ghp_NOTREAL"
-
-FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys
-data = json.load(open(os.environ["FAKE_GH_DATA"]))
-if os.environ.get("FAKE_GH_FAIL"):
-    sys.exit(4)
-path = sys.argv[-1]
-if os.environ.get("FAKE_GH_PAGES") and path in data:
-    items = data[path]
-    for i in range(0, len(items), 2):          # --paginate prints one array per page, back to back
-        sys.stdout.write(json.dumps(items[i:i + 2]))
-elif path in data:
-    sys.stdout.write(json.dumps(data[path]))
-else:
-    sys.stderr.write("404 " + path)
-    sys.exit(1)
-"""
 
 
 def gh_comment(cid, login="reviewer", body=SECRET_BODY):
@@ -66,9 +51,9 @@ class CommentSyncTests(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.state = self.dir / "state/comment-sync-state.json"
         self.log = self.dir / "log.jsonl"
-        self.gh_data = self.dir / "gh.json"
+        self.gh_data = self.dir / "gh-data"
         self.gh = self.dir / "gh"
-        self.gh.write_text(FAKE_GH)
+        self.gh.write_text(fake_gh.SCRIPT)
         self.gh.chmod(0o755)
         self.set_gh()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Shartifacts)
@@ -78,7 +63,7 @@ class CommentSyncTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
 
     def set_gh(self, issue=None, review=None):
-        self.gh_data.write_text(json.dumps({"repos/octo/repo/issues/7/comments": issue or [], "repos/octo/repo/pulls/7/comments": review or []}))
+        fake_gh.write_data(self.gh_data, {"repos/octo/repo/issues/7/comments": issue or [], "repos/octo/repo/pulls/7/comments": review or []})
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "COMMENT_SYNC_STATE_PATH": str(self.state), "COMMENT_SYNC_LOG": str(self.log),
@@ -145,7 +130,7 @@ class CommentSyncTests(unittest.TestCase):
         self.assertEqual(r.returncode, 3)
 
     def test_unparseable_answer_is_a_failed_read(self):
-        self.gh_data.write_text(json.dumps({"repos/octo/repo/issues/7/comments": {"message": "Not Found"}, "repos/octo/repo/pulls/7/comments": []}))
+        fake_gh.write_data(self.gh_data, {"repos/octo/repo/issues/7/comments": {"message": "Not Found"}, "repos/octo/repo/pulls/7/comments": []})
         self.assertEqual(self.run_script("check", "--pr", PR).returncode, 3)
 
     def test_a_broken_state_file_fails_the_gate(self):
