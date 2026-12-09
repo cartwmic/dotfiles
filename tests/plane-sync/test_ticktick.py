@@ -411,6 +411,18 @@ class CompleteTest(Base):
         self.run_sync()
         self.assertEqual(self.group("a"), "completed")
 
+    def test_reopening_a_filed_task_with_a_due_date_and_a_new_tag_keeps_the_synced_labels(self):
+        self.tasks([task("a", "A", "p1", tags=["old"])])
+        self.run_sync()
+        self.assertIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+        self.tasks([task("a", "A", "p1", tags=["new"], dueDate="2026-12-20T00:00:00+0000")])   # reopened, dated and re-tagged: the sync pass patches the labels first
+        self.run_sync()
+        names = self.plane.label_names("TT", "a", "ticktick")
+        self.assertEqual(self.results(), {"a": "kept_open:due-date"})
+        self.assertNotIn("ticktick-filed", names)
+        self.assertTrue(any("new" in n for n in names), names)
+        self.assertFalse(any("old" in n for n in names), names)
+
     def test_a_kept_open_task_that_was_never_filed_costs_no_label_patch(self):
         self.tasks([task("d", "D", "p1", dueDate="2026-12-20T00:00:00+0000")])
         self.run_sync()

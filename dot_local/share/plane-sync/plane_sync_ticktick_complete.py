@@ -116,14 +116,19 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
 
 def unfile(plane, project, item):
     """Takes `ticktick-filed` off an item whose task is open and now kept open (the owner reopened it and gave it a due date, reminder or repeat), so completing it
-    in TickTick later still closes the item. No call when the item does not carry the label. Best effort: a failure is retried by the next run; a BudgetStop propagates."""
+    in TickTick later still closes the item. No call when the item does not carry the label. The listing copy can be stale (this run's sync pass may just have
+    patched the item's labels), so the labels are read fresh from Plane before the PATCH; a PATCH built from the stale copy would undo the sync's own list and tag labels.
+    Best effort: a failure is retried by the next run; a BudgetStop propagates."""
     if not item:
         return
     wanted = project.label_id.get(FILED_LABEL)
-    labels = list(item.get("labels") or [])
-    if wanted is None or wanted not in labels:
+    if wanted is None or wanted not in (item.get("labels") or []):
         return
     try:
+        fresh = plane.get_issue(project.id, item["id"])
+        labels = list(fresh.get("labels") or []) if isinstance(fresh, dict) else None
+        if labels is None or wanted not in labels:
+            return
         plane.patch_issue(project.id, item["id"], {"labels": [l for l in labels if l != wanted]})
     except BudgetStop:
         raise
