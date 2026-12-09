@@ -56,8 +56,18 @@ def render_list(profile="personal"):
     return re.sub(r'\{\{ if eq \.profile "axon-work-computer" -\}\}\n(.*?)\{\{ end -\}\}\s*', keep, t, flags=re.S)
 
 
+_CANONICAL = {}   # profile -> the template's rendering, as text: the same source and data each time, so chezmoi renders it once per profile in a process
+
+
 def render_canonical(profile="personal"):
-    """servers.json.tmpl as real chezmoi renders it, as on macOS (so every canonical gate in the template is evaluated, not re-implemented here)."""
+    """servers.json.tmpl as real chezmoi renders it, as on macOS (so every canonical gate in the template is evaluated, not re-implemented here).
+    A fresh object each call (a test edits what it gets); chezmoi runs once per profile."""
+    if profile not in _CANONICAL:
+        _CANONICAL[profile] = _render_canonical(profile)
+    return json.loads(_CANONICAL[profile])
+
+
+def _render_canonical(profile):
     work = "axon-work-computer"
     data = {"profile": profile, "chezmoi": {"os": "darwin", "homeDir": "/Users/test"}, **(WORK_DATA if profile == work else {})}
     with tempfile.TemporaryDirectory() as tmp:
@@ -65,7 +75,8 @@ def render_canonical(profile="personal"):
         cfg.write_text("{}\n")
         rendered = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(TMPL.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template", "--override-data", json.dumps(data)],
                                   input=TMPL.read_text(), text=True, capture_output=True, timeout=120, check=True).stdout
-    return json.loads(rendered)
+    json.loads(rendered)   # it must parse here, where chezmoi ran
+    return rendered
 
 
 class World:
