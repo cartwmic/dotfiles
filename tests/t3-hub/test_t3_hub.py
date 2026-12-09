@@ -1829,8 +1829,52 @@ class HindsightSkillLinkTest(unittest.TestCase):
             env.close()
 
     def test_adding_a_skill_template_alone_changes_script_20s_hash_list(self):
-        text = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
-        self.assertIn('*/SKILL.md.tmpl', text)  # the glob names plain and templated skills, as .chezmoitemplates/fleet_seat does
+        """Render script 20 from scratch source trees that differ only by one skill: the rendered `# canonical/skills:` line must change.
+        A skill that is only a template must trigger the script that links it, the same as a plain SKILL.md skill does."""
+        tpl = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
+        skills = "dot_local/share/agent-harness/canonical/skills"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "c.yaml").write_text("data:\n  profile: personal\n")
+            home = tmp / "home"
+            home.mkdir()
+            base = tmp / "base"
+            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+
+            def hash_line(src):
+                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(tmp / "c.yaml"), "--config-format", "yaml",
+                                    "--destination", str(home), "execute-template"],
+                                   input=tpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                lines = [l for l in r.stdout.splitlines() if l.startswith("# canonical/skills:")]
+                self.assertEqual(len(lines), 1, r.stdout)
+                return lines[0]
+
+            def variant(name, edit):
+                dest = tmp / name
+                shutil.copytree(base, dest, symlinks=True)
+                edit(dest / skills)
+                return dest
+
+            def add_template_skill(root):
+                (root / "zz-probe").mkdir()
+                (root / "zz-probe/SKILL.md.tmpl").write_text("---\nname: zz-probe\ndescription: probe\n---\n")
+
+            def drop_template_skill(root):
+                (root / "hindsight-memory/SKILL.md.tmpl").unlink()
+
+            def add_plain_skill(root):
+                (root / "zz-probe").mkdir()
+                (root / "zz-probe/SKILL.md").write_text("---\nname: zz-probe\ndescription: probe\n---\n")
+
+            before = hash_line(base)
+            self.assertTrue((base / skills / "hindsight-memory/SKILL.md.tmpl").is_file())
+            added = hash_line(variant("added", add_template_skill))
+            dropped = hash_line(variant("dropped", drop_template_skill))
+            plain = hash_line(variant("plain", add_plain_skill))
+            self.assertNotEqual(before, added)  # a templated skill alone changes the hash
+            self.assertNotEqual(before, dropped)  # so does removing one
+            self.assertNotEqual(before, plain)  # a plain skill still counts
 
 
 # --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
