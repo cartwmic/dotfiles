@@ -214,6 +214,12 @@ class Answer(Base):
         self.assertEqual(r.returncode, 0)
         self.assertFalse(self.log.exists())
 
+    def test_with_no_log_path_set_the_log_goes_under_the_state_dir(self):
+        r = self.run_cmd(ANSWER, ["list"], env={"DECISION_CLI_LOG": None, "FAKE_REPLY": "[]"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        default = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "decision-cli.jsonl"
+        self.assertEqual(len(default.read_text(encoding="utf-8").splitlines()), 1)
+
 
 class Open(Base):
     def open(self, stdin=json.dumps(PAYLOAD), env=None):
@@ -228,6 +234,13 @@ class Open(Base):
         self.assertEqual(json.loads(argv[7]), PAYLOAD)
         r = self.open(env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})))
         self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"))
+
+    def test_with_no_log_path_set_the_log_goes_under_the_state_dir(self):
+        envelope = json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}, "steps": []})
+        r = self.open(env={**self.replies(envelope), "DECISION_CLI_LOG": None})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        default = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "decision-cli.jsonl"
+        self.assertEqual(len(default.read_text(encoding="utf-8").splitlines()), 1)
 
     def test_off_exits_0_and_off_undelivered_exits_1(self):
         off = json.dumps({"run": {"status": "completed", "endedAt": "2026-12-09T00:00:00Z", "result": {"outcome": "off"}}})
