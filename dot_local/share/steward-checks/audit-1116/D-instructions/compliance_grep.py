@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compliance signals per seat: hindsight use, release/bump scripts, hook refusals, reviewer-brief reads by any tool.
+"""Compliance signals per seat: hindsight use (calls per tool, and retains carrying a project: tag), release/bump scripts, hook refusals, reviewer-brief reads by any tool.
     nice -n 10 python3 compliance_grep.py --start ISO_START [--end ISO_END] [--out DIR]   (--out defaults to $AUDIT_OUT/instructions)
 Counts tool_use blocks (deduped by tool_use id) in assistant messages inside the window (--start up to --end, when given), and refusal strings in tool results.
 Seat comes from <out>/sessions.jsonl (path -> seat_label). Output: <out>/compliance.json"""
@@ -38,6 +38,8 @@ for dp, dn, fn in os.walk(P):
                     if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("id") in seen: continue
                     seen.add(b.get("id")); nm = b.get("name") or ""; inp = b.get("input") or {}
                     if nm.startswith("mcp__hindsight__"): res[s]["hindsight:" + nm[16:]] += 1
+                    if nm in ("mcp__hindsight__retain", "mcp__hindsight__sync_retain") and any(str(t).startswith("project:") for t in (inp.get("tags") or [])):
+                        res[s]["hindsight:retain_project_tagged"] += 1   # tagged share = this / (retain + sync_retain); the guide's tag rule
                     if nm == "Read":
                         fp = str(inp.get("file_path", ""))
                         for k in ("reviewer-brief.md", "design-principles.md", "findings-contract.md", "COMMON.md"):
