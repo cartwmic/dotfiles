@@ -103,7 +103,7 @@ class ContainerHome(Scratch):
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json", ".local/share/steward-checks/audit-1116/README.md", ".local/share/steward-checks/audit-1116/A-spend-map/spend_map.py"}, self.managed)
 
     def test_agent_refuse_is_in_the_pod_beside_the_four_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
-        self.assertLessEqual({".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
+        self.assertLessEqual({".local/bin/agent-report", ".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
 
     def test_the_files_that_stay_verify_clean(self):
         r = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")

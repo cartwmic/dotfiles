@@ -1,0 +1,36 @@
+#!/bin/sh
+# agent-report RUN STAGE SEAT MESSAGE...: how an agent running unattended says "this hampered me" and keeps working. It appends one JSON line to the report log and
+# exits 0. Nothing waits on it and nobody is asked; the line is read later (the change record and closeout review prompt show a run's lines; `jq` reads the rest).
+# The log is ${XDG_STATE_HOME:-~/.local/state}/agent-harness/agent-reports.jsonl (AGENT_HARNESS_REPORT_LOG names another file). The line is
+# {ts, run, stage, seat, message, session}: ts is UTC with a trailing Z (so jq fromdateiso8601 and string sort both work), session is the T3, Codex or Claude Code
+# session id (letters, digits and . _ : % - only), else null. Control characters in any field become spaces. A log that cannot be written is said and counted, not
+# hidden: it goes through agent-refuse (stderr, one line in guard.jsonl, exit 1); so does a call with fewer than four arguments (exit 2, rule usage).
+# Off switch: when ${XDG_STATE_HOME:-~/.local/state}/agent-harness/agent-report.off exists the command exits 0 and writes nothing.
+set -u
+
+state=${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness
+[ -e "$state/agent-report.off" ] && exit 0
+
+if [ "$#" -lt 4 ]; then
+  PATH="${0%/*}:$PATH" exec agent-refuse agent-report usage 2 'usage: agent-report RUN STAGE SEAT MESSAGE...'
+fi
+
+esc() { # esc TEXT: TEXT as the inside of a JSON string
+  printf '%s' "$1" | tr '\n\t' '  ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+run=$1 stage=$2 seat=$3
+shift 3
+message=$*
+
+session=${T3CODE_THREAD_ID:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}
+session=$(printf '%s' "$session" | tr -cd 'A-Za-z0-9._:%-')
+if [ -n "$session" ]; then session="\"$session\""; else session=null; fi
+log=${AGENT_HARNESS_REPORT_LOG:-$state/agent-reports.jsonl}
+
+if mkdir -p "$(dirname "$log")" 2>/dev/null \
+  && printf '{"ts":"%s","run":"%s","stage":"%s","seat":"%s","message":"%s","session":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(esc "$run")" "$(esc "$stage")" "$(esc "$seat")" "$(esc "$message")" "$session" >> "$log" 2>/dev/null; then
+  exit 0
+fi
+PATH="${0%/*}:$PATH" exec agent-refuse agent-report log-unwritable 1 "could not write $log"

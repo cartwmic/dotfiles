@@ -213,6 +213,9 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
     if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
+    // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
+    const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
+    if (!rep || rep[1] !== st || rep[2] !== (brief.startsWith('Seat: Lead') ? 'lead' : 'scout') || !/do not stop or ask/.test(brief)) fail(`${st} brief must carry the agent-report line with its name and seat: ${brief}`);
     if (/run (the )?`?(coordinator|ledger)\b/i.test(brief) || /`?ledger (open|decide|publish-plan|owe|workstream)\b|coordinator board/i.test(brief)) fail(`${st} brief tells the scout to run a retired command: ${brief}`);
   } finally {
     Date.prototype.getDay = origDay;
@@ -320,6 +323,7 @@ same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours
 if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
 if (c.brief.includes('--model')) fail('the brief must not contain --model');
+if (!c.brief.includes(`agent-report '${NAME}' 'run-steward' lead "one line"`)) fail(`a lead steward brief carries the report line with the lead seat word: ${c.brief}`);
 if (/\bvouch\b/i.test(c.brief.replace(/Do not vouch or publish a report\./, ''))) fail('the audit goes out unvouched: no vouch step in the brief');
 same([r.result.outcome, sends().length, asks.length, ackCalls().length], ['healthy', 0, 0, 0], 'HEALTHY sends nothing, opens no card, acks nothing');
 
