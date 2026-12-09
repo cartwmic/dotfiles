@@ -1616,8 +1616,23 @@ class FleetFilesTest(unittest.TestCase):
                     self.assertEqual(set(f["skillOverrides"].values()), {"off"})
                     # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there; the homelab chat seat keeps both
                     self.assertEqual("workflow-authoring" in f["skillOverrides"], seat in UNUSED_TOOL_SEATS, (profile, seat))
-                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | set(CANONICAL) | FROM_SOURCE) - keep) | BUNDLED_OFF | ({"workflow-authoring"} if seat in UNUSED_TOOL_SEATS else set()), (profile, seat))
+                    # main-inbox is personal only: the work seat files do not name it (.chezmoitemplates/fleet_seat)
+                    canonical = set(CANONICAL) - (set() if profile == "personal" else {"main-inbox"})
+                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | ({"workflow-authoring"} if seat in UNUSED_TOOL_SEATS else set()), (profile, seat))
                     self.assertNotIn("synced", f["skillOverrides"])
+            finally:
+                env.close()
+
+    @pruned
+    def test_main_inbox_is_listed_off_in_every_personal_seat_file_and_absent_from_the_work_seat_files(self):
+        # main-inbox is the personal Main inbox skill (canonical/skills/main-inbox). Every personal seat file lists it off, since no seat keeps it;
+        # the work profile's seat files do not name it at all, so the work profile's files do not change for this skill.
+        for profile in ("personal", "axon-work-computer"):
+            env = fleet_env(profile)
+            try:
+                for seat in sorted(KEEP):
+                    f = self.render(env, "seat-%s.json" % seat)
+                    self.assertEqual(f["skillOverrides"].get("main-inbox"), "off" if profile == "personal" else None, (profile, seat))
             finally:
                 env.close()
 
@@ -1875,6 +1890,36 @@ class HindsightSkillLinkTest(unittest.TestCase):
             self.assertNotEqual(before, added)  # a templated skill alone changes the hash
             self.assertNotEqual(before, dropped)  # so does removing one
             self.assertNotEqual(before, plain)  # a plain skill still counts
+
+    def test_script_20_hashes_main_inbox_for_personal_only(self):
+        """main-inbox is personal only (the skills loop in script 20, and .chezmoitemplates/fleet_seat). A work render must hash the same list
+        with the skill or without it; a personal render must hash a list that has it."""
+        tpl = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
+        skills = "dot_local/share/agent-harness/canonical/skills"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home = tmp / "home"
+            home.mkdir()
+            base = tmp / "base"
+            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            self.assertTrue((base / skills / "main-inbox/SKILL.md").is_file())
+            without = tmp / "without"
+            shutil.copytree(base, without, symlinks=True)
+            shutil.rmtree(without / skills / "main-inbox")
+
+            def hash_line(src, profile):
+                (tmp / "c.yaml").write_text("data:\n  profile: %s\n" % profile)
+                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(tmp / "c.yaml"), "--config-format", "yaml",
+                                    "--destination", str(home), "execute-template"],
+                                   input=tpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                lines = [l for l in r.stdout.splitlines() if l.startswith("# canonical/skills:")]
+                self.assertEqual(len(lines), 1, r.stdout)
+                return lines[0]
+
+            work = hash_line(base, "axon-work-computer")
+            self.assertEqual(work, hash_line(without, "axon-work-computer"))  # the work render does not list main-inbox
+            self.assertNotEqual(hash_line(base, "personal"), work)  # the personal render lists it
 
 
 # --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---

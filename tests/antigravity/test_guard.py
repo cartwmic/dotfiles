@@ -106,11 +106,13 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(self.guard(payload("ls")), {"decision": "allow"})
 
     def test_the_decision_inbox_commands_main_runs_from_a_chat_turn_are_allowed(self):
-        # profile-personal.md P-26 to P-29: a refused command would break the phone flow ("what's open?", answering a card, "what happened?", "what's moving?").
+        # canonical/skills/main-inbox/SKILL.md P-26 to P-29 and P-31 (pointed to from profile-personal.md P-30): a refused command would break the phone flow ("what's open?", answering a card or gate, "what happened?", "what's moving?", "catch me up").
         note = ("decision-answer send --run run-1 --wait decision --id ans-run-1-2 --choice other --reason-stdin <<'DECISION_NOTE_END'\nit's a \"quote\"\nDECISION_NOTE_END")
         for command in (
             "decision-answer list",
             "decision-answer list --has-key k1",
+            "open-items",
+            "cat ~/.gemini/config/skills/main-inbox/SKILL.md",
             "fleet-view --door main",
             note,
             "decision-answer send --run run-1 --wait decision --id ans-run-1-1 --choice pick",
@@ -121,6 +123,15 @@ class AntigravityGuard(unittest.TestCase):
         ):
             with self.subTest(command=command[:60]):
                 self.assertEqual(self.guard(payload(command)), {"decision": "allow"})
+
+    def test_main_can_read_the_inbox_skill_with_a_plain_read_and_with_read_file(self):
+        # The skill is read on demand: a plain shell read, and the editor's read_file tool, must both pass the guard for Main.
+        path = "/home/user/.gemini/config/skills/main-inbox/SKILL.md"
+        self.assertEqual(self.guard(payload("cat %s" % path)), {"decision": "allow"})
+        raw = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"id": "toolu_02", "name": "read_file", "args": {"AbsolutePath": path}},
+                          "cwd": "/tmp", "workspacePaths": ["/tmp"], "lastUserInput": "what needs my focus?", "modelName": "auto",
+                          "conversationId": "c-1", "transcriptPath": "/tmp/t.jsonl", "stepIdx": 3})
+        self.assertEqual(self.guard(raw), {"decision": "allow"})
 
     def test_a_refused_command_in_the_users_prompt_does_not_deny_a_clean_command(self):
         for text in ("please run pkill -f x and then sleep 30; ls", "killall node"):
