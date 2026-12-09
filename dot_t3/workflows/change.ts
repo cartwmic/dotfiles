@@ -1066,6 +1066,14 @@ workflow(
     let adoptStarted: { startedAtMs: number } | null = null;
     let adoptSummaryLogged = false;
     let adoptPre: { ok: boolean; outcome: string; detail: string; baseRef: string; baseSha: string; pinnedHead: string; workDir: string } | null = null;
+    // What the adopt stage row says: the head read at the start, the owner's wait (the journaled answer), whether an earlier record was inherited, and the compact reviewer verdicts.
+    let adoptHead = "";
+    let adoptOwnerWaitMs = 0;
+    let adoptInherited = false;
+    let adoptPriorPath = "";
+    let adoptVerdicts: Array<{ name: string; verdict: string }> = [];
+    // Who approved the intent an adopt record carries: the earlier record ("inherited-record"), the owner at the adopt gate ("owner-gate"), or no gate on the personal bar ("personal-bar").
+    let adoptIntentApprovedBy = "";
     // T3's id for this run (the same `end.id` `onEnd` gets): the key of the run's state file. Absent (an engine that passes none), there is no file and `onEnd` has nothing to act on.
     const t3RunId = run?.id ? String(run.id) : undefined;
 
@@ -1137,17 +1145,19 @@ workflow(
               const endedMs = Date.now();
               const startedMs = adoptStarted ? adoptStarted.startedAtMs : endedMs;
               const wallMs = Math.max(0, endedMs - startedMs);
+              const machineMs = Math.max(0, wallMs - adoptOwnerWaitMs);
               appendStageLog(payload.name, "adopt", result.outcome, wallMs, {
-                owner_wait_ms: 0,
-                machine_duration_ms: wallMs,
+                owner_wait_ms: adoptOwnerWaitMs,
+                machine_duration_ms: machineMs,
                 started_at: new Date(startedMs).toISOString(),
                 ended_at: new Date(endedMs).toISOString(),
                 t3_run: t3RunId ?? null,
                 branch: payload.adoptBranch?.trim() ?? null,
+                head: adoptHead || null,
                 base_sha: adoptPre?.baseSha || null,
-                inherited_record: false,
-                prior_record: null,
-                reviews: [],
+                inherited_record: adoptInherited,
+                prior_record: adoptPriorPath || null,
+                reviews: adoptVerdicts,
               });
               return { ok: true };
             }),
@@ -1452,8 +1462,7 @@ workflow(
       )
       : null;
     if (adoptPre && !adoptPre.ok) return yield* endWith(adoptPre.outcome, adoptPre.detail);
-    // TEMPORARY stop (this revision): the adopt review path (owner gate, head checks, record) is not built yet, so an adopt run ends here after its checks.
-    if (isAdopt) return yield* endWith("adopt-not-built", "This revision of the change workflow checks an adopt run's branch and stops here: the adopt review path is not built yet. Nothing was run and nothing was written.");
+    if (adoptPre) adoptHead = adoptPre.pinnedHead;
     // Every shartifact this run watches, in order: the caller's own, then the intent review and the closeout this run publishes (a caller's id is never overwritten). A run with no caller
     // `commentSync` still checks the artifacts it published. The array is rebuilt the same way on a replay, because the ids come back from journaled steps.
     const csPr = payload.commentSync?.pr?.trim() ?? "";
@@ -2393,11 +2402,43 @@ workflow(
       }),
     );
 
+    } else {
+      // #1580 adopt: the branch is the run's work. Nothing is planned or built; the base, worktree and head come from the preconditions, which read them once.
+      const pre = adoptPre!;
+      const adoptBranch = payload.adoptBranch?.trim() ?? "";
+      wt = { branch: adoptBranch, baseSha: pre.baseSha };
+      workDir = pre.workDir;
+      planText = `Adopted existing branch \`${adoptBranch}\` at \`${pre.pinnedHead.slice(0, 12)}\` (base \`${pre.baseRef}\` \`${pre.baseSha.slice(0, 12)}\`; no plan stage ran). Judge the whole branch diff against the Owner Intent.`;
+      implSummary = `Adopted existing branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (no build stage ran; inspect git diff ${pre.baseSha}..HEAD).`;
+      intentNotes.push("Adopt run: judge the whole branch diff against the Owner Intent verbatim.");
     }
     // The proof loop. Each pass: commit what the builder left, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
     // verify, then the dual diff review. A check-in gap or a failed review starts a builder fix round. The first round of each kind fixes at once; from the second, `agent-check churn` judges the round against the
     // ones before (gaps and review keep separate rounds): progress fixes again, churn or "cannot tell" asks the owner (through the Coordinator thread). A time budget per kind stops a judge that never says churn.
     // Names never collide: `fixRounds` only goes up and suffixes every re-run step (`-f<n>`), and `checkinSeq` only goes up and numbers every check-in (`checkin-c<seq>-<reviewer>`).
+    // #1580 adopt: the branch head must still be the commit the run pinned and the worktree must be clean. Read-only: it never adds, commits or pushes, and it fails closed on any move.
+    // `untracked` is false after the verify command, whose build caches are not the branch's work; a tracked change is always a move.
+    const verifyAdoptHead = (stepName: string, checkUntracked: boolean) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const pin = adoptPre ? adoptPre.pinnedHead : "";
+          const branch = payload.adoptBranch?.trim() ?? "";
+          const out = yield* Effect.promise(async () => {
+            const ref = await runCommand("git", ["-C", repoPath, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], { timeout: 30_000 });
+            if (ref.code !== 0 || ref.stdout.trim() !== pin) return { ok: false, detail: `branch ${branch} moved from ${pin.slice(0, 12)} during the run: nothing is recorded for a head that changed` };
+            const hd = await runCommand("git", ["-C", workDir, "rev-parse", "HEAD"], { timeout: 30_000 });
+            if (hd.code !== 0 || hd.stdout.trim() !== pin) return { ok: false, detail: `the worktree of ${branch} is no longer at ${pin.slice(0, 12)}` };
+            const st = await runCommand("git", ["-C", workDir, "status", "--porcelain", ...(checkUntracked ? [] : ["--untracked-files=no"])], { timeout: 30_000 });
+            if (st.code !== 0 || st.stdout.trim()) return { ok: false, detail: `the worktree of ${branch} has changes since the run pinned ${pin.slice(0, 12)}` };
+            return { ok: true, detail: "" };
+          });
+          appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? { head: pin } : { detail: out.detail });
+          return out;
+        }),
+      );
     const baseSha = wt.baseSha;
     const hasIntent = ownerIntentText !== "";
     let fixRounds = 0;
@@ -2444,7 +2485,12 @@ workflow(
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
 
       // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
-      const committed = yield* step(
+      // An adopt run reads its pinned head and changes nothing (no add, no commit): see verifyAdoptHead.
+      if (isAdopt) {
+        const pin = yield* verifyAdoptHead("check-adopt-head", true);
+        if (!pin.ok) return yield* endWith("adopt-head-moved", pin.detail, workDir, wt.branch);
+      }
+      const committed = isAdopt ? { ok: true, head: adoptHead, detail: "" } : yield* step(
         `commit-work${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean, head: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
@@ -2551,6 +2597,8 @@ workflow(
           lastCheckedHead = head;
         } else {
           const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+          // An adopt run never fixes code: its gaps end the run here, with nothing recorded (the fix is made by hand, then the run is rerun).
+          if (isAdopt) return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)}; an adopt run does not fix code, so nothing was recorded. Fix the branch by hand, then rerun.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
           // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous gaps round saw and this head).
           const gapDelta = yield* deltaStep(`gaps-delta-c${c}`, gapsPrevHead, head);
           gapsRounds.push({ round: gapsRounds.length + 1, findings: findingLines(gapReplies), diff: gapDelta.diff, diffStat: gapDelta.diffStat });
@@ -2709,6 +2757,7 @@ workflow(
       );
       const deferChecked = JSON.parse(deferred.json) as { reviews: Reviewed[]; unverified: string[] };
       reviews = deferChecked.reviews;
+      adoptVerdicts = reviews.map((r) => ({ name: r.name, verdict: r.verdict }));
       lastStage = reviewersStage("diff-review", reviews);
       const allPassed = reviews.every((r) => r.verdict === "pass");
       if (allPassed && deferChecked.unverified.length > 0) {
@@ -2720,7 +2769,8 @@ workflow(
         );
       }
       let willFix = false;
-      if (!allPassed) {
+      // An adopt run never sends the builder back: a failed review ends the run as review-failed (the log row and the verdicts still show it).
+      if (!allPassed && !isAdopt) {
         // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous review saw and this head).
         const reviewDelta = yield* deltaStep(`review-delta-f${fixRounds}`, reviewPrevHead, head);
         reviewRounds.push({ round: reviewRounds.length + 1, findings: findingLines(reviews), diff: reviewDelta.diff, diffStat: reviewDelta.diffStat });
@@ -2786,6 +2836,11 @@ workflow(
     let closeoutShartifactId = "";
     let closeoutOverride: { reason: string; reviewers: Array<{ name: string; verdict: string }> } | null = null;
     if (finalOutcome === "completed") {
+      // An adopt run checks the head again before anything is published or recorded: a branch moved during the review ends here, with no closeout and no record.
+      if (isAdopt) {
+        const post = yield* verifyAdoptHead("check-adopt-head-post-review", false);
+        if (!post.ok) return yield* endWith("adopt-head-moved", post.detail, workDir, wt.branch);
+      }
       if (vouchFile) {
         const fin = yield* vouchRecheck("vouch-recheck-final");
         if (!fin.ok) return yield* endWith("vouch-failed", fin.detail, workDir, wt.branch);
@@ -2921,11 +2976,17 @@ workflow(
         if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
         if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
       }
+      // An adopt run checks the head once more just before the record: a move during the closeout ends the run with no record.
+      if (isAdopt) {
+        const fin2 = yield* verifyAdoptHead("check-adopt-head-final", false);
+        if (!fin2.ok) return yield* endWith("adopt-head-moved", fin2.detail, workDir, wt.branch);
+      }
       const written = yield* step(
         "write-change-record",
         { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String }) },
         Effect.gen(function* () {
           const file = changeRecordPath(payload.name);
+          const inlineIntentSha = ownerIntentText ? sha256Text(ownerIntentText) : "";
           const record = {
             schema: 1,
             name: payload.name,
@@ -2939,6 +3000,14 @@ workflow(
             fixRounds,
             intentFile: vouchFile,
             intentSha,
+            // An inline intent is stored on the record, so a later adopt run can inherit it (`approvedIntentText`). merge-gate reads only `intentText`, and only on an adopt record.
+            approvedIntentText: !vouchFile && ownerIntentText ? ownerIntentText : "",
+            approvedIntentSha: inlineIntentSha,
+            ...(isAdopt && !vouchFile && ownerIntentText ? { intentText: ownerIntentText } : {}),
+            // Which review produced this record: a full run, or an adopt run that reviewed an existing branch's head (and the earlier record whose intent it used).
+            reviewSource: isAdopt
+              ? { kind: "adopt", inheritedRecord: adoptInherited ? adoptPriorPath : null, intentApprovedBy: adoptIntentApprovedBy }
+              : { kind: "full" },
             intentOverride,
             closeoutFile,
             closeoutShartifactId,
@@ -2954,7 +3023,14 @@ workflow(
             const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
             fs.writeFileSync(tmp, JSON.stringify(record, null, 1) + "\n", "utf8");
             fs.renameSync(tmp, file);
-            appendStageLog(payload.name, "change-record", "written", undefined, { path: file, head, reports: agentReports.count });
+            // `intent_sha` is what a later adopt run checks its inherited intent against (load-prior-record).
+            appendStageLog(payload.name, "change-record", "written", undefined, {
+              path: file,
+              head,
+              reports: agentReports.count,
+              intent_sha: inlineIntentSha,
+              ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
+            });
             return { ok: true, path: file, detail: "written" };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
