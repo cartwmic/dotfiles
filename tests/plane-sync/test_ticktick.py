@@ -2,6 +2,8 @@
 
 TickTick is reached with an OAuth bearer token only (the owner signs in with Google). Nothing here touches the real service; the real-API facts are secondary-source
 until the owner provides the token and `plane-sync ticktick --probe` is run.
+Covers plane_sync_ticktick and plane_sync_ticktick_complete, plus the completion phase of plane_sync_cli (sync_source) and the ticktick-filed skip of plane_sync_engine
+(build_plan).
 Run directly: python3 tests/plane-sync/test_ticktick.py
 """
 import json
