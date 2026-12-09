@@ -32,6 +32,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import inproc  # noqa: E402  (common put tests/support on sys.path)
 
 SCRATCH_SESSION_ID = "scratch-session-0000"
 SYSTEM_PATH = "/usr/bin:/bin"
@@ -107,19 +108,25 @@ class DoorbellTestCase(unittest.TestCase):
     def now(self):
         return self.frozen_now if self.frozen_now is not None else time.time()
 
-    def run_doorbell(self, line=EVENT_LINE, timeout=30, **env_options):
-        """Run the real doorbell directly, with the event line on standard input."""
+    def run_doorbell(self, line=EVENT_LINE, timeout=30, real=False, **env_options):
+        """Run the doorbell directly, with the event line on standard input. The first run in this test process starts the real file (its shebang, its
+        exit code, its streams); every later run calls the same script in this process (tests/support/inproc.py: same arguments, input, environment and
+        exit code), and costs no new interpreter. `claude` and the held-ring process (`--flush`) are still real processes. real=True starts the real file
+        (a test of the process itself: what it leaves open)."""
         started = time.monotonic()
-        result = subprocess.run(
-            [sys.executable, str(self.doorbell)],
-            input=line,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=self.env(**env_options),
-            timeout=timeout,
-            text=True,
-            encoding="utf-8",
-        )
+        if real:
+            result = subprocess.run(
+                [sys.executable, str(self.doorbell)],
+                input=line,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.env(**env_options),
+                timeout=timeout,
+                text=True,
+                encoding="utf-8",
+            )
+        else:
+            result = inproc.run(self.doorbell, input=line, env=self.env(**env_options), timeout=timeout, isolated=False)
         result.elapsed = time.monotonic() - started
         return result
 
@@ -526,14 +533,14 @@ class HeldRingTests(DoorbellTestCase):
             return None
         return stored.get("last") if isinstance(stored, dict) else stored
 
-    def run_held(self, line):
+    def run_held(self, line, real=False):
         # An event inside an open window is held, and the flusher it relies on sleeps until the window ends. The doorbell has detached if it
         # returned while that flusher still sleeps: one that waited for the window (or for the flusher's pipes) returns only after the flusher
         # rang and ended. A condition, not a clock (a 3 s bar failed at 4.29 s in a loaded pod). Every test that holds an event opens its window
         # fresh (age 0 or the first ring), so the window cannot end inside a slow call, and ends it by hand with end_window_now().
         last = self.last_ring()
         held = last is not None and 0 <= self.now() - last < 30
-        result = self.run_doorbell(line=line)
+        result = self.run_doorbell(line=line, real=real)
         self.assertEqual(result.returncode, 0, result.stderr)
         if held:
             pid = self.flusher_pid()
@@ -814,8 +821,8 @@ class HeldRingTests(DoorbellTestCase):
     def test_held_ring_process_is_detached_and_leaves_no_pipe_open(self):
         # subprocess.run waits for end-of-file on the pipes; if the held-ring process kept them
         # open this would take until the window ended (the whole of it: the first event opened a full window).
-        self.run_held(EVENT_LINE)
-        result = self.run_held(self.event_line(8, "pane-4"))
+        self.run_held(EVENT_LINE, real=True)   # real processes: only a started one can leave a pipe open
+        result = self.run_held(self.event_line(8, "pane-4"), real=True)
         self.assertEqual((result.stdout, result.stderr), ("", ""))
         self.assertIsNotNone(self.flusher_pid())
 
