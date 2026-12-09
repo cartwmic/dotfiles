@@ -656,11 +656,48 @@ let threadSeq = 0;
 const AGENT_OPTIONS = ['brief', 'returns', 'model', 'project', 'environment', 'thread', 'issue', 'timeout', 'quiet', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
 const NEW_THREAD_OPTIONS = ['project', 'environment', 'model', 'title', 'workspace', 'runtimeMode', 'interactionMode'];
 
+// The stage time limits (workflow_clients/stage-limits.ts), written here a second time and literally, so a limit cannot change without this table saying so. Every `change` and `vouch` agent call is checked as
+// it is made: its `timeout` is the one in this table, and its brief carries exactly one `Time limit:` line, third (after `Seat:` and `Bar:`), with the same minutes and the exact words the module builds for that stage.
+// `limitSeen` holds the stage keys this run has called, so a scenario can say which stages it covers.
+const EXPECTED_STAGE_LIMITS = [
+  [/^explore-and-plan$/, 'explore', 15], [/^plan-check-/, 'planCheck', 10], [/^revise-plan-r\d+$/, 'revise', 15], [/^prepare-run-branch$/, 'prepare', 5], [/^implement$/, 'implement', 30],
+  [/^implement-slice-/, 'slice', 30], [/^checkin-c\d+-/, 'checkin', 15], [/^diff-review-/, 'diffReview', 15], [/^closeout-review-/, 'closeoutReview', 15], [/^fix-/, 'fix', 30],
+  [/^read-r\d+-/, 'vouchRead', 20], [/^repair-r\d+$/, 'vouchRepair', 20], [/^second-read-r\d+$/, 'vouchSecondRead', 20],
+];
+const limitSeen = new Set();
+// A scenario says which stages it ran, so a stage whose limit no scenario checks cannot go unnoticed.
+function expectLimitsSeen(keys, what) {
+  const missing = keys.filter((k) => !limitSeen.has(k));
+  if (missing.length) throw new Error(`${what}: no recorded call for the stage limit(s) ${missing.join(', ')}`);
+}
+// The logged `limit_ms` of the rows of one stage, from the stage's own limit (minutes x 60000), written here as a plain number.
+const limitRows = (stage, ms, what) => {
+  const rows = logRows().filter((x) => x.workflow === 'change' && x.stage === stage && !['result-keys', 'vouch-failed'].includes(x.outcome)); // a row logged before any agent ran has no limit to carry
+  if (!rows.length) throw new Error(`${what}: no ${stage} row to carry limit_ms`);
+  const bad = rows.filter((x) => x.limit_ms !== ms);
+  if (bad.length) throw new Error(`${what}: ${stage} rows without limit_ms ${ms}: ${JSON.stringify(bad)}`);
+};
+function checkStageLimit(name, opts) {
+  const hit = EXPECTED_STAGE_LIMITS.find(([re]) => re.test(name));
+  if (!hit) return;
+  const [, key, minutes] = hit;
+  limitSeen.add(key);
+  if (opts.timeout !== `${minutes} minutes`) throw new Error(`agent(${name}) timeout is ${JSON.stringify(opts.timeout)}, the table says "${minutes} minutes"`);
+  const lim = stageLimitsMod.stageLimit(key);
+  if (lim.timeout !== opts.timeout || lim.minutes !== minutes) throw new Error(`stage-limits.ts says ${JSON.stringify(lim)} for ${key}; the table says ${minutes} minutes`);
+  const lines = String(opts.brief).split('\n');
+  const limitLines = lines.filter((l) => l.startsWith('Time limit:'));
+  if (limitLines.length !== 1) throw new Error(`agent(${name}) brief has ${limitLines.length} "Time limit:" lines, wants exactly one`);
+  if (!lines[0].startsWith('Seat:') || !lines[1].startsWith('Bar:') || lines[2] !== limitLines[0]) throw new Error(`agent(${name}) brief: the Time limit line must come third, after Seat and Bar; got ${JSON.stringify(lines.slice(0, 3))}`);
+  if (limitLines[0] !== lim.line) throw new Error(`agent(${name}) time limit line is ${JSON.stringify(limitLines[0])}, stage-limits.ts builds ${JSON.stringify(lim.line)}`);
+  if (!new RegExp(`^Time limit: ${minutes} minutes for this stage, with no extension\\. All ${minutes} were left when the stage started\\. No run-wide deadline shortens it\\.$`).test(limitLines[0])) throw new Error(`agent(${name}) time limit line lost its words: ${limitLines[0]}`);
+}
 function checkAgent(name, opts) {
   if (seenAgents.has(name)) throw new Error(`agent name used twice in one run (the journal is keyed by name): ${name}`);
   seenAgents.add(name);
   if (!opts || typeof opts !== 'object') throw new Error(`agent(${name}) needs options`);
   for (const key of Object.keys(opts)) if (!AGENT_OPTIONS.includes(key)) throw new Error(`agent(${name}) does not take \`${key}\``);
+  if (!opts.thread) checkStageLimit(name, opts);
   if (opts.thread !== undefined) {
     if (!opts.thread || typeof opts.thread.threadId !== 'string' || !opts.thread.threadId) throw new Error(`agent(${name}) thread must be { threadId }, got ${JSON.stringify(opts.thread)}`);
     const shaping = NEW_THREAD_OPTIONS.filter((k) => opts[k] !== undefined);
@@ -1129,6 +1166,7 @@ const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
 loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
 loadTs(path.join(wfDir, 'decision.ts'), globals);
+const stageLimitsMod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {

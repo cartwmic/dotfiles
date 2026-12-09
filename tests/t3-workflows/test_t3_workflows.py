@@ -239,6 +239,27 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+STAGE_LIMITS = r"""
+runScenario(async () => {
+// workflow_clients/stage-limits.ts, loaded by the workflow loader. The 13 values are written here a third time, as plain numbers: a limit changes only when this table says so.
+const want = { explore: 15, planCheck: 10, revise: 15, prepare: 5, implement: 30, slice: 30, checkin: 15, diffReview: 15, closeoutReview: 15, fix: 30, vouchRead: 20, vouchRepair: 20, vouchSecondRead: 20 };
+for (const [key, minutes] of Object.entries(want)) {
+  const lim = stageLimitsMod.stageLimit(key);
+  same([lim.minutes, lim.timeout, lim.ms], [minutes, `${minutes} minutes`, minutes * 60000], `stage ${key}`);
+  same(lim.line, `Time limit: ${minutes} minutes for this stage, with no extension. All ${minutes} were left when the stage started. No run-wide deadline shortens it.`, `stage ${key} line`);
+}
+let threw = '';
+try { stageLimitsMod.stageLimit('nope'); } catch (e) { threw = String(e.message); }
+if (!threw.includes('unknown stage nope')) fail(`an unknown stage must throw, got "${threw}"`);
+// a builder is told to start no new suite 5 minutes before its limit: 30 gives 25
+same([stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('implement')), stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('fix'))], [25, 25], 'suite stop minutes');
+// the table in the harness (EXPECTED_STAGE_LIMITS) has the same 13 keys, so no stage escapes the per-call check
+same(EXPECTED_STAGE_LIMITS.map(([, k, m]) => [k, m]).sort(), Object.entries(want).sort(), 'the per-call table and this table agree');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 NOTIFY = r"""
 runScenario(async () => {
 const repo = newRepo();
@@ -444,6 +465,9 @@ same(lost.result.outcome, 'slice-worktree-failed', 'a slice worktree T3 does not
 if (lost.calls.some((c) => /^(checkin|diff-review|verify)/.test(c.name))) fail('a run with a lost slice worktree was reviewed');
 if (!logRows().some((x) => x.run === lost.result.name && x.stage === 'end' && x.outcome === 'slice-worktree-failed')) fail('no slice-worktree-failed end row');
 script.loseWorktree = null;
+// the stage limits shown to a slice run's agents (check 2 of the plan runs on every call); the slice stage's rows carry its limit
+expectLimitsSeen(['prepare', 'slice'], 'slices');
+limitRows('implement-slices', 1800000, 'slices');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1054,6 +1078,12 @@ const title = asks[0].opts.title;
 if (!path.isAbsolute(artifactOf(p.name)) || !title.includes(artifactOf(p.name))) fail(`the approval does not name the artifact path: ${title}`);
 for (const want of ['opus PASS', 'neon PASS', 'blockers: 0']) if (!title.includes(want)) fail(`the approval prompt lacks "${want}": ${title}`);
 if (!fs.readFileSync(artifactOf(p.name), 'utf8').includes('PLAN-SHARED-SENTINEL')) fail('the artifact lacks the plan');
+// the stage limits: every stage this scenario ran showed its limit (checked on each call), and the stage rows carry it
+expectLimitsSeen(['explore', 'planCheck', 'revise', 'implement', 'checkin', 'diffReview'], 'change-gate');
+limitRows('explore-and-plan', 900000, 'change-gate');
+limitRows('plan-check', 600000, 'change-gate');
+limitRows('implement', 1800000, 'change-gate');
+limitRows('diff-review', 900000, 'change-gate');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1231,7 +1261,7 @@ if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped 
 
 // AGENT-38: every builder brief (implement, slice, fix-gaps, fix-review) carries the slow-suites paragraph, built from the run's own name and pinned base
 const slowSuitesWants = (runName) => ['Slow suites.', 'Finish and commit all edits first', 'Run `date` at the start of your turn', 'scripts/test-changed --list', 'exits 2', 'first column, used verbatim',
-  'Never run a whole-repo script such as scripts/ci-linux.sh', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
+  'Never run a whole-repo script such as scripts/ci-linux.sh', 'Your turn is cut off at 30 minutes', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
   'at most 6 at a time', 'run-and-wake --wait <JOB_ID>', 't3_background_wait', 'A bare `run-and-wake --wait` exits 2', 'About 25 minutes', 'start no new suite',
   'arrives after your step has ended, reply in one line and change nothing', '...HEAD'];
 for (const n of ['implement', 'fix-gaps-f1', 'fix-review-f2']) {
@@ -1420,6 +1450,7 @@ p = changePayload(repo, {});
 r = await done(p);
 vr = verifyRows(p.name);
 same([vr[0].outcome, vr[0].timeout_ms, 'command' in vr[0]], ['passed', 120000, false], 'no verifyCommand: the passed row has no command');
+expectLimitsSeen(['fix', 'checkin', 'diffReview', 'implement'], 'change-loop');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1811,6 +1842,15 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
         run_harness("slices", SLICES)
+
+    def test_stage_limits_are_one_table_and_no_call_site_writes_its_own_limit(self):
+        run_harness("stage-limits", STAGE_LIMITS)
+        for name in ("change.ts", "vouch.ts"):
+            code = "\n".join(line for line in workflow_source(name).splitlines() if not line.strip().startswith("//"))
+            # a timeout is `timeout: lim.timeout`, never a quoted literal, and no number of minutes is spelled in the code (the slowSuites text takes it from the stage's limit)
+            self.assertNotRegex(code, r'timeout: "', name)
+            self.assertNotRegex(code, r"[0-9]+ minutes", name)
+            self.assertIn("stage-limits.ts", code, name)
 
     def test_change_resumes_a_run_whose_builder_already_made_its_branch_and_worktree(self):
         run_harness("resume", RESUME)

@@ -44,6 +44,8 @@ import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
+import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, agent } = T3;
@@ -779,13 +781,13 @@ workflow(
     const intentLabel = lock ? `immutable, vouched at sign-off, sha256 ${intentSha}` : ownerIntentText ? "owner-supplied, not vouched" : "";
     const PRINCIPLES_PATH = "~/.local/share/agent-harness/design-principles.md";
     /** The start of every reviewer's brief, for all four artifacts (Plan, Check-in, Diff, Closeout): the Bar, the design principles to review against, and the Owner Intent. Same words every time, so no artifact is reviewed against less. */
-    const reviewHeader = (kind: "Plan" | "Check-in" | "Diff" | "Closeout") =>
-      `${barLine}\n` +
+    const reviewHeader = (kind: "Plan" | "Check-in" | "Diff" | "Closeout", lim: StageLimit) =>
+      `${barLine}\n${lim.line}\n` +
       `You are reviewing the ${kind}. Review it against the design principles in ${PRINCIPLES_PATH}, the Owner Intent and the Bar. The Owner Intent takes precedence; this run never changes it.\n\n` +
       (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
     const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, timeout: string, worktreePath = "") =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "") =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -795,7 +797,7 @@ workflow(
           ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
           returns: ReviewReturns,
           interactionMode: "plan",
-          timeout,
+          timeout: lim.timeout,
         });
         const out = reviewedFrom(r.name, res);
         if (out.failed) {
@@ -803,7 +805,7 @@ workflow(
             `log-reviewer-failed-${agentName}`,
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendStageLog(payload.name, "reviewer-failed", "failed", undefined, { agent: agentName, reviewer: r.name, reason: out.text.slice(0, 300) });
+              appendStageLog(payload.name, "reviewer-failed", "failed", undefined, { agent: agentName, reviewer: r.name, reason: out.text.slice(0, 300), limit_ms: lim.ms });
               return { ok: true };
             }),
           );
@@ -873,6 +875,7 @@ workflow(
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
 
+    const exploreLim = stageLimit("explore");
     const exploreMark = yield* markStageStart("mark-explore-start");
     const plan = yield* agent("explore-and-plan", {
       project: payload.project,
@@ -880,18 +883,18 @@ workflow(
       title: `Explore: ${payload.name}`,
       brief:
         `Seat: Planner — ${seats.planner.label}\n` +
-        `${barLine}\n` +
+        `${barLine}\n${exploreLim.line}\n` +
         `Local repo path: ${repoPath}\n\n` +
         `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}` +
         ownerIntentBlock,
       interactionMode: "plan",
-      timeout: "15 minutes",
+      timeout: exploreLim.timeout,
     });
     yield* step(
       "log-explore",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "explore-and-plan", "completed", Date.now() - exploreMark.startedAtMs);
+        appendStageLog(payload.name, "explore-and-plan", "completed", Date.now() - exploreMark.startedAtMs, { limit_ms: exploreLim.ms });
         // Probe: key names of the planner step result only (never its text), to learn whether a plan-file field exists.
         appendStageLog(payload.name, "explore-and-plan", "result-keys", undefined, { keys: Object.keys((plan as Record<string, unknown> | null | undefined) ?? {}).sort() });
         return { ok: true };
@@ -912,15 +915,16 @@ workflow(
     const gateHistory: string[] = [];
     let intentOverride: { reason: string } | null = null;
 
+    const planCheckLim = stageLimit("planCheck");
     const intentCheckPrompt = (forPlan: string) =>
-      `${reviewHeader("Plan")}\n` +
+      `${reviewHeader("Plan", planCheckLim)}\n` +
       `Review this plan against the goal (${payload.goal}) for missing requirements, edge cases, and weak checks:\n\n` +
       `## Proposed Plan\n${forPlan}\n\n` +
       `${STRUCTURED_REPLY} A plan review defers nothing: leave \`deferrals\` empty.`;
     const intentReviewers = (suffix: string, forPlan: string) =>
       runAll<IntentReply>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`plan-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), "10 minutes")),
+        seats.reviewers.map((r) => reviewOne(`plan-check-${r.name}${suffix}`, r, `Intent check (${r.name}): ${payload.name}`, intentCheckPrompt(forPlan), planCheckLim)),
       );
     // What stops the plan: agent-check flagging a drop, or any reviewer that did not pass it (a fail, or a reviewer that gave no usable structured reply).
     // A refusal (`refused`) is a blocker of its own; its outcome is `blocked`, or `warn` for a repeat refusal, which is why `warn` is only counted when it is not a refusal.
@@ -984,7 +988,7 @@ workflow(
       "log-plan-check",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "plan-check", "completed", Date.now() - intentCheckMark.startedAtMs);
+        appendStageLog(payload.name, "plan-check", "completed", Date.now() - intentCheckMark.startedAtMs, { limit_ms: planCheckLim.ms });
         return { ok: true };
       }),
     );
@@ -1074,17 +1078,18 @@ workflow(
       }
       // The planner gets the findings; the same checks run again on the revised plan (new turn key, new agent names).
       const findings = lastReplies.map((r) => `### ${r.name} (${r.verdict})\n${r.text}`).join("\n\n");
+      const reviseLim = stageLimit("revise");
       const revised = yield* agent(`revise-plan-r${n}`, {
         project: payload.project,
         model: modelOf(seats.planner),
         title: `Revise plan: ${payload.name}`,
         brief:
-          `Seat: Planner — ${seats.planner.label}\n${barLine}\nLocal repo path: ${repoPath}\n\n` +
+          `Seat: Planner — ${seats.planner.label}\n${barLine}\n${reviseLim.line}\nLocal repo path: ${repoPath}\n\n` +
           `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n\nGoal:\n${payload.goal}` +
           ownerIntentBlock +
           `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings\n${findings}`,
         interactionMode: "plan",
-        timeout: "15 minutes",
+        timeout: reviseLim.timeout,
       });
       const revisedText = String(revised?.value ?? "").trim();
       const planBefore = planText;
@@ -1423,26 +1428,26 @@ workflow(
     const sliceSpecs = payload.slices ?? [];
     const useSlices = sliceSpecs.length >= 2;
     // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
-    // AGENT-38: a builder turn is cut off at 30 minutes and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
+    // AGENT-38: a builder turn is cut off at its stage limit (stage-limits.ts) and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
     // each wrapped in suite-receipt (docs/suite-receipt.md), so a retry gets the passes back instead of running every suite again. Repo-agnostic: the base is the pinned wt.baseSha.
-    const slowSuites =
-      `Slow suites. Your turn is cut off at 30 minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
+    const slowSuites = (lim: StageLimit) =>
+      `Slow suites. Your turn is cut off at ${lim.minutes} minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
       `1. Finish and commit all edits first: any later edit changes the tree and voids every receipt. Run \`date\` at the start of your turn and again before each new suite.\n` +
       `2. Pick the suites. If the repo has a changed-suites selector (in dotfiles: \`scripts/test-changed --list\`), run it and read its rows as printed: the suite path is the first column, used verbatim; skip its rule, summary and "!!" banner lines; run a Node or Bun suite with its own runner, not unittest. If it exits 2 (it refuses, as for a shared file), is missing, or lists no suite, run the suites the approved plan names; if the plan names none, one suite per touched folder (\`git diff --name-only ${wt.baseSha}...HEAD\`). Never run a whole-repo script such as scripts/ci-linux.sh in your turn unless the plan names it.\n` +
       `3. Run \`suite-receipt status\` first. After a restart it lists what already passed for this exact tree. Re-issue the same commands: a passed suite returns at once and one still running is joined, not started twice.\n` +
       `4. Launch each suite as its own job, in parallel, at most 6 at a time, with the wrapper inside run-and-wake: \`SUITE_RECEIPT_RUN=${payload.name} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>\` (for a Python suite in dotfiles <suite-cmd> is \`python3 -m unittest discover -s <suite>\`). run-and-wake prints a job id for each launch.\n` +
       `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
-      `6. About 25 minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
+      `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
       `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
-    const builderBrief = (where: string, branch: string, goal: string, extra: string) =>
-      `Seat: Builder — ${seats.builder.label}\n${barLine}\n` +
+    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit) =>
+      `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
       `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
       `Edit files ONLY inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
       `Goal:\n${goal}` +
       ownerIntentBlock +
       `\nApproved plan:\n${planText}\n\n` +
       extra +
-      slowSuites +
+      slowSuites(lim) +
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
 
@@ -1454,13 +1459,14 @@ workflow(
     let implSummary = "";
     if (!useSlices) {
       const implWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
+      const implLim = stageLimit("implement");
       const impl = yield* agent("implement", {
         project: payload.project,
         model: modelOf(seats.builder),
         title: `Implement: ${payload.name}`,
         workspace: implWs.workspace,
-        brief: builderBrief(implWs.where, wt.branch, payload.goal, ""),
-        timeout: "30 minutes",
+        brief: builderBrief(implWs.where, wt.branch, payload.goal, "", implLim),
+        timeout: implLim.timeout,
       });
       implSummary = String(impl?.value ?? "");
       const where = yield* resolveWorktree("resolve-worktree", [wt.branch]);
@@ -1476,13 +1482,14 @@ workflow(
     } else {
       // The run's branch comes first, from a builder call that changes nothing: T3 makes the worktree and the branch, and every slice branches from it. Each slice then has a worktree of its own, made by T3, in parallel.
       const prepWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
+      const prepLim = stageLimit("prepare");
       yield* agent("prepare-run-branch", {
         project: payload.project,
         model: modelOf(seats.builder_small),
         title: `Prepare worktree: ${payload.name}`,
         workspace: prepWs.workspace,
-        brief: `Seat: Builder — ${seats.builder_small.label}\n${barLine}\nMake no changes. Reply OK.`,
-        timeout: "5 minutes",
+        brief: `Seat: Builder — ${seats.builder_small.label}\n${barLine}\n${prepLim.line}\nMake no changes. Reply OK.`,
+        timeout: prepLim.timeout,
       });
       const runWhere = yield* resolveWorktree("resolve-worktree", [wt.branch]);
       if (!runWhere.ok) {
@@ -1506,6 +1513,7 @@ workflow(
         sliceRuns.map((sl) =>
           Effect.gen(function* () {
             const sliceWs = builderWorkspace(ownSlices, sl.branch, wt.branch);
+            const sliceLim = stageLimit("slice");
             const res = yield* agent(`implement-slice-${sl.key}`, {
               project: payload.project,
               model: modelOf(seats.builder),
@@ -1517,8 +1525,9 @@ workflow(
                 `${payload.goal}\n\nYour slice: ${sl.name}\n${sl.goal}`,
                 `You build ONE slice of this change; other slices are built at the same time in their own worktrees, so stay inside your slice and do not edit what they own:\n${others(sl)}\n` +
                   `Commit your finished work on branch ${sl.branch}; the run merges the slice branches afterwards and a conflict ends the run.\n\n`,
+                sliceLim,
               ),
-              timeout: "30 minutes",
+              timeout: sliceLim.timeout,
             });
             return `${sl.name}: ${String(res?.value ?? "").slice(0, 120)}`;
           }),
@@ -1529,7 +1538,7 @@ workflow(
         "log-implement-slices",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "implement-slices", "completed", Date.now() - implMark.startedAtMs);
+          appendStageLog(payload.name, "implement-slices", "completed", Date.now() - implMark.startedAtMs, { limit_ms: stageLimit("slice").ms });
           return { ok: true };
         }),
       );
@@ -1601,7 +1610,7 @@ workflow(
       "log-implement",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        appendStageLog(payload.name, "implement", "completed", Date.now() - implMark.startedAtMs);
+        appendStageLog(payload.name, "implement", "completed", Date.now() - implMark.startedAtMs, { limit_ms: stageLimit(useSlices ? "slice" : "implement").ms });
         return { ok: true };
       }),
     );
@@ -1633,14 +1642,15 @@ workflow(
           return { diff: d.diff.slice(0, 40_000), diffStat: d.diffStat.slice(0, 2_000) };
         }),
       );
+    const fixLim = stageLimit("fix");
     const fixAgent = (name: string, title: string, goal: string) =>
       agent(name, {
         project: payload.project,
         model: modelOf(seats.builder),
         title,
         workspace: { type: "existing_worktree", worktreePath: workDir },
-        brief: builderBrief(workDir, wt.branch, goal, ""),
-        timeout: "30 minutes",
+        brief: builderBrief(workDir, wt.branch, goal, "", fixLim),
+        timeout: fixLim.timeout,
       });
 
     for (;;) {
@@ -1692,8 +1702,9 @@ workflow(
         checkinSeq += 1;
         const c = checkinSeq;
         const checkinStart = Date.now();
+        const checkinLim = stageLimit("checkin");
         const checkinPrompt =
-          `${reviewHeader("Check-in")}\n` +
+          `${reviewHeader("Check-in", checkinLim)}\n` +
           `Dropped-asks check-in. You are a fresh reader: you did not write this code.\n\nGoal: ${payload.goal}\n` +
           `\n## Approved plan\n${planText}\n\n` +
           `## What was delivered\nWorktree: ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}.\nRead the real diff: git -C ${workDir} diff ${baseSha}..HEAD\nDiff stat:\n${proof.diffStat}\n\n` +
@@ -1714,7 +1725,7 @@ workflow(
                 workspace: { type: "existing_worktree", worktreePath: workDir },
                 returns: CheckinReturns,
                 interactionMode: "plan",
-                timeout: "15 minutes",
+                timeout: checkinLim.timeout,
               });
               const out = checkinFrom(r.name, res);
               if (out.failed) {
@@ -1722,7 +1733,7 @@ workflow(
                   `log-reviewer-failed-checkin-c${c}-${r.name}`,
                   { returns: Schema.Struct({ ok: Schema.Boolean }) },
                   Effect.gen(function* () {
-                    appendStageLog(payload.name, "reviewer-failed", "failed", undefined, { agent: `checkin-c${c}-${r.name}`, reviewer: r.name, reason: out.text.slice(0, 300) });
+                    appendStageLog(payload.name, "reviewer-failed", "failed", undefined, { agent: `checkin-c${c}-${r.name}`, reviewer: r.name, reason: out.text.slice(0, 300), limit_ms: checkinLim.ms });
                     return { ok: true };
                   }),
                 );
@@ -1861,15 +1872,16 @@ workflow(
 
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
+      const diffLim = stageLimit("diffReview");
       const reviewPrompt =
-        `${reviewHeader("Diff")}\n` +
+        `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
         `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, "15 minutes", workDir)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir)),
       );
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
@@ -1947,7 +1959,7 @@ workflow(
         `log-review${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "diff-review", allPassed ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds });
+          appendStageLog(payload.name, "diff-review", allPassed ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds, limit_ms: diffLim.ms });
           return { ok: true };
         }),
       );
@@ -2004,14 +2016,15 @@ workflow(
           }),
         );
         if (!closeoutRead.ok) return yield* endWith("vouch-failed", closeoutRead.detail, workDir, wt.branch);
+        const closeoutLim = stageLimit("closeoutReview");
         const closeoutPrompt =
-          `${reviewHeader("Closeout")}\n` +
+          `${reviewHeader("Closeout", closeoutLim)}\n` +
           `Goal: ${payload.goal}\n\n## Closeout (vouched file ${closeoutFile})\n${closeoutRead.text.slice(0, 40_000)}\n\n` +
           `The change it closes out is in worktree ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}: git -C ${workDir} diff ${baseSha}..HEAD. Check the closeout says what the change really did, and drops no ask of the Owner Intent. Do not edit files. ${STRUCTURED_REPLY} A closeout review defers nothing: leave \`deferrals\` empty.`;
         const closeoutMark = yield* markStageStart("mark-closeout-review-start");
         const closeoutReviews = yield* runAll<Reviewed>(
           payload,
-          seats.reviewers.map((r) => reviewOne(`closeout-review-${r.name}`, r, `Closeout review (${r.name}): ${payload.name}`, closeoutPrompt, "15 minutes", workDir)),
+          seats.reviewers.map((r) => reviewOne(`closeout-review-${r.name}`, r, `Closeout review (${r.name}): ${payload.name}`, closeoutPrompt, closeoutLim, workDir)),
         );
         const closeoutBad = closeoutReviews.filter((r) => r.verdict !== "pass");
         const closeoutVerdicts = closeoutReviews.map((r) => ({ name: r.name, verdict: r.verdict }));
@@ -2019,7 +2032,7 @@ workflow(
           "log-closeout-review",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", Date.now() - closeoutMark.startedAtMs, { reviewers: closeoutVerdicts });
+            appendStageLog(payload.name, "closeout-review", closeoutBad.length === 0 ? "passed" : "failed", Date.now() - closeoutMark.startedAtMs, { reviewers: closeoutVerdicts, limit_ms: closeoutLim.ms });
             return { ok: true };
           }),
         );
