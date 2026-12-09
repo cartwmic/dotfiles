@@ -203,6 +203,9 @@ class PolicyDataTest(unittest.TestCase):
             "a seat harness flag that is not a boolean": lambda p: p["seats"]["scout"]["harnesses"]["claude"].update(seat_default_model="yes"),
             "a default model on a seat with no model": lambda p: p["seats"]["computer"].update(harnesses={"claude": {"seat_default_model": True}}),
             "a seat that still carries a Claude block": lambda p: p["seats"]["scout"].update(claude={}),
+            "a model entry that is not an object": lambda p: p["models"].update(bad="x"),
+            "a seat with a blank instance": lambda p: p["seats"]["lead"].update(instance=""),
+            "a seat entry that is not an object": lambda p: p["seats"].update(lead="lead"),
         }
         for what, change in cases.items():
             with self.subTest(what):
