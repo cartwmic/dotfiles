@@ -577,6 +577,92 @@ if (!calls().some((c) => c.includes('--sign-off'))) fail('the closeout was not p
 const ovRow = logRows().find((x) => x.run === cro.q.name && x.stage === 'closeout-review' && x.outcome === 'override');
 if (!ovRow || ovRow.reason !== 'a stated reason') fail(`the override row: ${JSON.stringify(ovRow)}`);
 same(recordOf(cro.res.result).closeoutOverride.reason, 'a stated reason', 'the change record holds the closeout override');
+
+// --- agent-report: unattended agents report problems into one log; the run shows the count and lines ---
+const reportLog = path.join(tmpRoot, 'agent-reports.jsonl');
+process.env.AGENT_HARNESS_REPORT_LOG = reportLog;
+process.env.CHANGE_SHARTIFACT_BIN = pubSignOff();
+const reportRow = (run, stage, seat, message) => JSON.stringify({ ts: '2026-12-08T10:00:00Z', run, stage, seat, message, session: null });
+const seedReports = (name, extra = []) => fs.writeFileSync(reportLog, [reportRow(name, 'implement', 'builder', 'tool x failed'), reportRow('other-run', 'implement', 'builder', 'not mine'), reportRow(name, 'fix-review-f2', 'builder', 'limit too tight'), ...extra].join('\n') + '\n');
+const closeoutPromptOf = (res) => res.calls.find((c) => c.name === 'closeout-review-opus').opts.brief;
+// the report flow: the builder brief names the run and stage; the record and the closeout prompt carry this run's lines only
+seedReports('rep-flow');
+({ p, r } = await closeRun({}, { name: 'rep-flow' }));
+same(r.result.outcome, 'completed', 'a run with reports completes');
+const implBrief = r.calls.find((c) => c.name === 'implement').opts.brief;
+if (!implBrief.includes(`agent-report 'rep-flow' 'implement' builder "one line"`) || !implBrief.includes('do not stop or ask')) fail(`the implement brief lacks the report line: ${implBrief}`);
+rec = recordOf(r.result);
+same([rec.agentReports.count, rec.agentReports.lines.map((l) => l.message)], [2, ['tool x failed', 'limit too tight']], 'the record holds this run\'s lines and not the other run\'s');
+same(rec.agentReports.lines[0], { ts: '2026-12-08T10:00:00Z', stage: 'implement', seat: 'builder', message: 'tool x failed' }, 'a line keeps ts, stage, seat and message');
+const prompt = closeoutPromptOf(r);
+for (const want of ['Agent reports for this run: 2', 'implement builder: tool x failed', 'fix-review-f2 builder: limit too tight', 'never a ground to fail the closeout']) if (!prompt.includes(want)) fail(`the closeout prompt lacks ${want}: ${prompt}`);
+if (prompt.includes('not mine')) fail('the other run\'s line reached the closeout prompt');
+same(logRows().find((x) => x.run === p.name && x.stage === 'change-record' && x.outcome === 'written').reports, 2, 'the change-record row counts the reports');
+same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts a record with agentReports');
+const bare = { ...rec }; delete bare.agentReports;
+same(mergeGateMod.validateChangeRecord(bare, rec.head).ok, true, 'merge-gate accepts a record without agentReports');
+// no log: count 0, the run completes
+fs.rmSync(reportLog, { force: true });
+({ p, r } = await closeRun({}, { name: 'rep-empty' }));
+same([r.result.outcome, recordOf(r.result).agentReports], ['completed', { count: 0, lines: [] }], 'no log: zero reports');
+if (!closeoutPromptOf(r).includes('Agent reports for this run: 0')) fail('the closeout prompt shows a zero count');
+// a partial line (no ts, a numeric message, not JSON) cannot fail the step's decoder
+seedReports('rep-coerce', ['{"run":"rep-coerce","stage":"s","seat":"builder","message":5}', 'not json at all', '{"run":"rep-coerce"}']);
+({ p, r } = await closeRun({}, { name: 'rep-coerce' }));
+same(r.result.outcome, 'completed', 'partial report lines do not fail the run');
+same(recordOf(r.result).agentReports.lines.slice(2), [{ ts: '', stage: 's', seat: 'builder', message: '5' }, { ts: '', stage: '', seat: '', message: '' }], 'missing fields become empty strings, a number becomes its text');
+// a run name with a quote is escaped in the brief
+seedReports("it's");
+({ p, r } = await closeRun({}, { name: "it's" }));
+if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes(`agent-report 'it'\\''s' 'implement' builder`)) fail('a quote in the run name is escaped for the shell');
+
+// replay 1: a resumed run re-reads the JOURNALED lines. write-change-record is taken out of the replay journal so it runs live (a replayed step returns without running), and the record file is removed first.
+seedReports('rep-replay');
+({ p, r } = await closeRun({}, { name: 'rep-replay' }));
+same(r.result.outcome, 'completed', 'replay: the first run');
+const journal1 = JSON.parse(JSON.stringify(script.journal));
+const outcomes1 = JSON.parse(JSON.stringify(script.agentOutcomes));
+same(journal1['agent-reports-read'].count, 2, 'replay: the step journals the count');
+fs.rmSync(recordFileFor('rep-replay'), { force: true });
+fs.writeFileSync(reportLog, [1, 2, 3, 4, 5].map((n) => reportRow('rep-replay', 'later', 'builder', `later ${n}`)).join('\n') + '\n');
+delete journal1['write-change-record'];
+const sn0 = stepNames.length;
+script.replayJournal = journal1;
+script.agentReplay = outcomes1;
+let again;
+try { again = await runAsync('change', p, r.runId); } finally { script.replayJournal = null; script.agentReplay = null; }
+// the first run's worktree was already dropped by closeRun, and the replay reuses its journaled path
+const ran = stepNames.slice(sn0);
+if (!ran.includes('write-change-record') || ran.includes('agent-reports-read')) fail(`replay: write-change-record must run live and agent-reports-read must be replayed: ${ran}`);
+const rec2 = JSON.parse(fs.readFileSync(recordFileFor('rep-replay'), 'utf8'));
+same([rec2.agentReports.count, rec2.agentReports.lines.map((l) => l.message)], [2, ['tool x failed', 'limit too tight']], 'replay: the record has the journaled lines, not the 5 now on disk');
+
+// replay 2: a journal saved by an older change.ts has no agent-reports-read. The step runs live once and is journaled; the old closeout-read and write-change-record values decode against the base schemas.
+seedReports('rep-resume');
+({ p, r } = await closeRun({}, { name: 'rep-resume' }));
+const journal2 = JSON.parse(JSON.stringify(script.journal));
+const outcomes2 = JSON.parse(JSON.stringify(script.agentOutcomes));
+delete journal2['agent-reports-read'];
+const sn1 = stepNames.length;
+script.replayJournal = journal2;
+script.agentReplay = outcomes2;
+try { again = await runAsync('change', p, r.runId); } finally { script.replayJournal = null; script.agentReplay = null; }
+// the first run's worktree was already dropped by closeRun, and the replay reuses its journaled path
+same(again.result.outcome, 'completed', 'resume: an older journal still completes');
+if (!stepNames.slice(sn1).includes('agent-reports-read') || script.journal['agent-reports-read'].count !== 2) fail('resume: the new step runs live and is journaled');
+// replay does not decode saved entries, so decode the fixed old values against the schemas the code registered; a missing required key must throw
+const oldValues = { 'closeout-read': { ok: true, detail: 'vouched', text: 'x' }, 'write-change-record': { ok: true, path: '/p', detail: 'written' } };
+for (const [step, old] of Object.entries(oldValues)) {
+  const schema = stepReturns[step];
+  if (!schema) fail(`resume: the harness did not record ${step} returns`);
+  decodeReply(schema, old, `old ${step}`);
+  for (const key of Object.keys(old)) {
+    let threw = false;
+    try { decodeReply(schema, { ...old, [key]: undefined }, 'bad'); } catch { threw = true; }
+    same(threw, true, `resume: ${step} without ${key} must not decode (the guard works)`);
+  }
+}
+delete process.env.AGENT_HARNESS_REPORT_LOG;
 console.log(JSON.stringify({ ok: true }));
 });
 """

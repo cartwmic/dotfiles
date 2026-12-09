@@ -719,7 +719,10 @@ for (const spec of STEWARDS) {
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
       const turnTimeout = spec.timeout ?? "10 minutes";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      // One line that lets the steward report a problem it can work around, then carry on (agent-report writes one line to a log; nobody answers it). RUN and STAGE are single-quoted, a `'` inside escaped.
+      const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
+      const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${spec.seat ?? "scout"} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.

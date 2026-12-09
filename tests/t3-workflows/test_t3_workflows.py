@@ -483,6 +483,7 @@ const allBefore = allCalls.length;
 const ok = await runAsync('change', changePayload(repo, { slices: slicePair, verifyCommand: 'test -f api.txt && test -f ui.txt' }));
 same(names(ok.calls, 'implement'), ['implement-slice-1-api', 'implement-slice-2-ui'], 'one builder per slice, no whole-change builder');
 if (ok.result.outcome !== 'completed') fail(`two clean slices: ${JSON.stringify(ok.result)}`);
+for (const c of ok.calls.filter((x) => x.name.startsWith('implement-slice-'))) if (!c.opts.brief.includes(`agent-report '${c.opts.title.split(': ').pop()}' '${c.name}' builder "one line"`)) fail(`${c.name}: the slice brief carries the report line with the run name and its own stage: ${c.opts.brief}`);
 const dirs = sliceWorktrees(ok.calls);
 if (new Set(dirs).size !== 2 || dirs.includes(ok.result.worktreePath)) fail(`each slice needs its own worktree apart from the run's: ${JSON.stringify(dirs)}`);
 for (const d of dirs) if (!fs.existsSync(d)) fail(`slice worktree ${d} is T3's to clean, not the workflow's: it must still be there`);
@@ -1615,6 +1616,7 @@ p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a rowless check-in pass is repaired, then passes');
 if (!names(r.calls).includes('fix-gaps-f1')) fail('a check-in PASS with no rows was taken as a pass');
+if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes(`agent-report '${p.name}' 'fix-gaps-f1' builder "one line"`)) fail('a fix round brief carries the report line with the run name and the fix stage');
 
 // gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
 // The first round of a loop fixes without asking anyone and without the churn judge.

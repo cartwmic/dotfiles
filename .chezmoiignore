@@ -195,6 +195,7 @@ bin/**
 .local/share/agent-harness/workflow_clients
 .local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
+.local/bin/agent-report
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch

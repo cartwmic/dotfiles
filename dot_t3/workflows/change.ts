@@ -368,6 +368,30 @@ function changeRecordPath(name: string): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-records", `${slugify(name)}.json`);
 }
 
+/** The lines `agent-report` wrote for this run name (dot_local/bin/executable_agent-report). Every field is coerced to a string, so one partial line cannot fail the step's Schema decoder; a line that is not JSON, or a missing file, counts for nothing. */
+function readAgentReports(run: string): { count: number; lines: Array<{ ts: string; stage: string; seat: string; message: string }> } {
+  const file = process.env.AGENT_HARNESS_REPORT_LOG || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-harness", "agent-reports.jsonl");
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return { count: 0, lines: [] };
+  }
+  const lines: Array<{ ts: string; stage: string; seat: string; message: string }> = [];
+  for (const raw of text.split("\n")) {
+    if (!raw.trim()) continue;
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (row === null || typeof row !== "object" || String(row.run ?? "") !== run) continue;
+    lines.push({ ts: String(row.ts ?? ""), stage: String(row.stage ?? ""), seat: String(row.seat ?? ""), message: String(row.message ?? "") });
+  }
+  return { count: lines.length, lines };
+}
+
 /** A log write that can never throw: a log file that cannot be written must not make `onEnd` reject, because T3 retries a rejected `onEnd` (END_TRIES) and the notice would go out again. */
 function safeLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
   try {
@@ -923,6 +947,10 @@ workflow(
     if (barRes.kind !== "ok") return yield* endWith("bar-unknown", barRes.detail);
     const bar = barRes.bar as "personal" | "shared";
     const barLine = `Bar: ${barRes.repo} = ${bar}`;
+    // One line in each builder brief: report a problem you can work around, then carry on. The run name and stage are filled in so the agent looks nothing up; the log is read later, nobody answers it.
+    const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
+    const reportLine = (stage: string) =>
+      `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(payload.name)} ${shq(stage)} builder "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.\n\n`;
 
     // The vouch lock. When the caller names `ownerIntentFile`, that file must pass `vouch verify` at sign-off, and its text IS the owner intent (a different `ownerIntent` in the payload ends the run).
     // The same file is checked again after the owner approves and before the record is written; an edit anywhere in between ends the run.
@@ -1692,7 +1720,7 @@ workflow(
       `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
       `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
       `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
-    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit) =>
+    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
       `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
       `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
       `Edit files ONLY inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
@@ -1700,6 +1728,7 @@ workflow(
       ownerIntentBlock +
       `\nApproved plan:\n${planText}\n\n` +
       extra +
+      reportLine(stage) +
       slowSuites(lim) +
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
@@ -1718,7 +1747,7 @@ workflow(
         model: modelOf(seats.builder),
         title: `Implement: ${payload.name}`,
         workspace: implWs.workspace,
-        brief: builderBrief(implWs.where, wt.branch, payload.goal, "", implLim),
+        brief: builderBrief(implWs.where, wt.branch, payload.goal, "", implLim, "implement"),
         timeout: implLim.timeout,
       });
       yield* agentUsage("implement", impl);
@@ -1781,6 +1810,7 @@ workflow(
                 `You build ONE slice of this change; other slices are built at the same time in their own worktrees, so stay inside your slice and do not edit what they own:\n${others(sl)}\n` +
                   `Commit your finished work on branch ${sl.branch}; the run merges the slice branches afterwards and a conflict ends the run.\n\n`,
                 sliceLim,
+                `implement-slice-${sl.key}`,
               ),
               timeout: sliceLim.timeout,
             });
@@ -1906,7 +1936,7 @@ workflow(
           model: modelOf(seats.builder),
           title,
           workspace: { type: "existing_worktree", worktreePath: workDir },
-          brief: builderBrief(workDir, wt.branch, goal, "", fixLim),
+          brief: builderBrief(workDir, wt.branch, goal, "", fixLim, name),
           timeout: fixLim.timeout,
         });
         yield* agentUsage(name, res);
@@ -2252,6 +2282,19 @@ workflow(
         const fin = yield* vouchRecheck("vouch-recheck-final");
         if (!fin.ok) return yield* endWith("vouch-failed", fin.detail, workDir, wt.branch);
       }
+      // The lines agents wrote with `agent-report` for this run, read once and journaled, so a resumed run shows the same lines. The closeout file cannot take them (it is vouched bytes); the closeout prompt and the change record do.
+      const agentReports = yield* step(
+        "agent-reports-read",
+        {
+          returns: Schema.Struct({
+            count: Schema.Number,
+            lines: Schema.Array(Schema.Struct({ ts: Schema.String, stage: Schema.String, seat: Schema.String, message: Schema.String })),
+          }),
+        },
+        Effect.gen(function* () {
+          return readAgentReports(payload.name);
+        }),
+      );
       // The closeout review. The closeout is vouched bytes: it is read and verified first (so a missing or unvouched file ends the run `vouch-failed` with no reviewer spent), then every reviewer judges it against the principles,
       // the Owner Intent and the Bar. A reviewer that fails it, or gives no usable reply, goes to the owner (continue with a reason, or abort). It never enters a repair loop: an agent edit would un-vouch it.
       if (closeoutFile) {
@@ -2281,7 +2324,9 @@ workflow(
         const closeoutPrompt =
           `${reviewHeader("Closeout", closeoutLim)}\n` +
           `Goal: ${payload.goal}\n\n## Closeout (vouched file ${closeoutFile})\n${closeoutRead.text.slice(0, 40_000)}\n\n` +
-          `The change it closes out is in worktree ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}: git -C ${workDir} diff ${baseSha}..HEAD. Check the closeout says what the change really did, and drops no ask of the Owner Intent. Do not edit files. ${STRUCTURED_REPLY} A closeout review defers nothing: leave \`deferrals\` empty.`;
+          `The change it closes out is in worktree ${workDir} (branch ${wt.branch}), head ${head}, base ${baseSha}: git -C ${workDir} diff ${baseSha}..HEAD. Check the closeout says what the change really did, and drops no ask of the Owner Intent. Do not edit files. ${STRUCTURED_REPLY} A closeout review defers nothing: leave \`deferrals\` empty.` +
+          `\n\nAgent reports for this run: ${agentReports.count}\n${agentReports.lines.map((l) => `- ${l.ts} ${l.stage} ${l.seat}: ${l.message}`).join("\n")}\n` +
+          `These are agents' notes for context; a note, or the lack of one in the closeout, is never a ground to fail the closeout.`;
         const closeoutMark = yield* markStageStart("mark-closeout-review-start");
         const closeoutReviews = yield* runAll<Reviewed>(
           payload,
@@ -2383,6 +2428,7 @@ workflow(
             intentOverride,
             closeoutFile,
             closeoutShartifactId,
+            agentReports: { count: agentReports.count, lines: agentReports.lines },
             closeoutOverride,
             intentShartifactId: artifact.id,
             planeItem: planeItem || null,
@@ -2394,7 +2440,7 @@ workflow(
             const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
             fs.writeFileSync(tmp, JSON.stringify(record, null, 1) + "\n", "utf8");
             fs.renameSync(tmp, file);
-            appendStageLog(payload.name, "change-record", "written", undefined, { path: file, head });
+            appendStageLog(payload.name, "change-record", "written", undefined, { path: file, head, reports: agentReports.count });
             return { ok: true, path: file, detail: "written" };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
