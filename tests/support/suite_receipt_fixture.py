@@ -26,6 +26,11 @@ REPO = Path(__file__).resolve().parents[2]
 HELPER = REPO / "dot_local/bin/executable_suite-receipt"
 KGATE_TEMPLATE = REPO / "dot_local/bin/executable_kgate.tmpl"
 
+# How the helper is started. `-I` (isolated mode) also ignores PYTHONPYCACHEPREFIX, so every start compiled the standard library again (about 0.6 s of CPU per
+# start in the kgate pod, which has no .pyc of its own, against 0.13 s with the bytecode folder). `-s -P` keeps the user site and the script's folder off
+# sys.path as -I does; `env()` below drops every other PYTHON* variable, which is what -E did.
+ISOLATE = ("-s", "-P")
+
 FAKE_KGATE = """#!/bin/sh
 echo run >> "$FAKE_DIR/calls"
 : > "$FAKE_DIR/started"
@@ -112,14 +117,19 @@ class Fixture:
         shutil.rmtree(self.root, True)
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("KGATE_", "SUITE_RECEIPT_", "T3CODE_", "RUN_AND_WAKE_"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("KGATE_", "SUITE_RECEIPT_", "T3CODE_", "RUN_AND_WAKE_"))
+               and (not k.startswith("PYTHON") or k == "PYTHONPYCACHEPREFIX")}
         env.update({"HOME": str(self.home), "XDG_STATE_HOME": str(self.state), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
                     "FAKE_DIR": str(self.fake), "SUITE_RECEIPT_KGATE_MODULE": str(kgate_script()), "PYTHONDONTWRITEBYTECODE": "1"})
         env.update(extra)
         return env
 
     def cmd(self, suite, command=("true",), flags=(), sub="run", extra=()):
-        return [sys.executable, "-I", str(HELPER), sub, *extra, "--suite", suite, "--", "kgate", *flags, "--", *command]
+        return [sys.executable, *ISOLATE, str(HELPER), *self.cmd_args(suite, command, flags, sub, extra)]
+
+    def cmd_args(self, suite, command=("true",), flags=(), sub="run", extra=()):
+        """The arguments of `cmd` after the helper's path: what an in-process call passes."""
+        return [sub, *extra, "--suite", suite, "--", "kgate", *flags, "--", *command]
 
     def start(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
         proc = subprocess.Popen(self.cmd(suite, command, flags, extra=extra), cwd=str(cwd or self.repo), env=self.env(**env),
@@ -132,7 +142,7 @@ class Fixture:
         return done
 
     def helper(self, *args, cwd=None, **env):
-        return subprocess.run([sys.executable, "-I", str(HELPER), *args], cwd=str(cwd or self.repo), env=self.env(**env), capture_output=True, text=True, timeout=120)
+        return subprocess.run([sys.executable, *ISOLATE, str(HELPER), *args], cwd=str(cwd or self.repo), env=self.env(**env), capture_output=True, text=True, timeout=120)
 
     def calls(self):
         path = self.fake / "calls"

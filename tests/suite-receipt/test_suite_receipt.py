@@ -82,7 +82,7 @@ class Fixture(F.Fixture):
                 signal.signal(s, h)
 
     def run(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
-        return self.call(self.cmd(suite, command, flags, extra=extra)[3:], cwd, self.env(**env))
+        return self.call(self.cmd_args(suite, command, flags, extra=extra), cwd, self.env(**env))
 
     def helper(self, *args, cwd=None, **env):
         return self.call(args, cwd, self.env(**env))
