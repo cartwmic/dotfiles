@@ -683,7 +683,21 @@ let seenSteps = new Set();
 let seenAgents = new Set();
 // Scripted by each scenario: what an agent replies, whether one fails, how an ask is answered, which saved threads are gone.
 // a reviewer's PASS; a dropped-asks check-in's PASS must also carry its ask rows (a PASS with no rows is not a pass)
-const passReply = (name) => (String(name).startsWith('checkin-') ? 'VERDICT: PASS\nASK 1 | explicit | done | src/a.ts:1' : 'VERDICT: PASS');
+// A plan with the four-label Summary the planner must write (plan-page-readability). No trailing newline: the plan text is read trimmed.
+const validPlan = (body = '') =>
+  '## Summary\n\n' +
+  '- **What changes:** planned test change.\n' +
+  '- **What you decide:** approve this test plan.\n' +
+  '- **Recommendation:** approve.\n' +
+  '- **Risks:** low.' +
+  (body ? `\n\n## Details\n\n${body}` : '');
+const passReply = (name) => (
+  name === 'explore-and-plan' || String(name).startsWith('revise-plan-')
+    ? validPlan()
+    : String(name).startsWith('checkin-')
+      ? 'VERDICT: PASS\nASK 1 | explicit | done | src/a.ts:1'
+      : 'VERDICT: PASS'
+);
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
@@ -845,7 +859,9 @@ function runAgent(name, opts) {
   let value = script.reply(name, opts, { worktreePath, planFile });
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
   if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
-    fs.writeFileSync(planFile, name.startsWith('revise-plan-') && value === 'VERDICT: PASS' ? `plan(${name})` : value, 'utf8');
+    // A revise that answers with the default pass writes its own distinct plan (a summary and a body that names the turn), so the file changes and the revise is not `failed:unchanged`.
+    const revisedPlan = name.startsWith('revise-plan-') && (value === 'VERDICT: PASS' || value === validPlan()) ? validPlan(`plan(${name})`) : value;
+    fs.writeFileSync(planFile, revisedPlan, 'utf8');
   }
   // A scenario may make T3 lose a worktree it just made (script.loseWorktree(name) true): the branch stays, the folder and its `git worktree list` entry go.
   if (ws && ws.type === 'worktree' && script.loseWorktree && script.loseWorktree(name)) execFileSync('git', ['-C', script.repo, 'worktree', 'remove', '--force', worktreePath], { stdio: 'pipe' });

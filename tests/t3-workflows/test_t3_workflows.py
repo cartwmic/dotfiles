@@ -122,7 +122,7 @@ dropWorktree(tmpRepo, changeRes);
 if (!stepNames.includes('check-plan')) fail('change with an ownerIntent did not run the journaled check-plan step');
 if (stepNames.indexOf('check-plan') < stepNames.indexOf('log-explore') || stepNames.indexOf('check-plan') > stepNames.indexOf('mark-plan-check-start')) fail('check-plan must run after explore-and-plan and before the reviewers');
 same(intentCaptured('messages'), sentinelIntent, 'agent-check intent was given the owner intent verbatim');
-same(intentCaptured('delivered'), 'VERDICT: PASS', 'agent-check intent was given the proposed plan');
+same(intentCaptured('delivered'), passReply('explore-and-plan'), 'agent-check intent was given the proposed plan');
 same(intentCaptured('asks'), 'test goal', 'agent-check intent was given the goal as the asks');
 if (intentCalls().length !== 1 || !/--turn-key change:f1-test\b/.test(intentCalls()[0]) || /--model/.test(intentCalls()[0])) fail(`unexpected agent-check intent call: ${JSON.stringify(intentCalls())}`);
 if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'check-plan' && r.outcome === 'passed' && typeof r.duration_ms === 'number')) fail('change did not log the check-plan outcome');
@@ -154,7 +154,7 @@ if (!probeRow) fail('change did not log the explore-and-plan result-keys probe r
 else {
   same(probeRow.keys, ['thread', 'value'], 'the result-keys probe row lists the planner result key names');
   same(Object.keys(probeRow).sort(), ['keys', 'outcome', 'run', 'stage', 'utc', 'workflow'], 'the result-keys probe row has only the expected fields');
-  if (JSON.stringify(probeRow).includes('VERDICT: PASS')) fail('the result-keys probe row leaked planner text');
+  if (['What changes', 'planned test change'].some((s) => JSON.stringify(probeRow).includes(s))) fail('the result-keys probe row leaked planner text');
 }
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
@@ -389,7 +389,7 @@ dropWorktree(repo, completed.result);
 expectNotice('completed', completed, 'completed');
 if (!completed.result.worktreePath || !endNotices(completed.result.name)[0].stdin.includes(`Worktree: ${completed.result.worktreePath}`)) fail('the completed notice does not name the worktree');
 
-script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : 'VERDICT: PASS');
+script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : passReply(name));
 // a failing review is a churn stop now: the first round fixes, the second judge call (no progress) asks the owner, who aborts
 script.answer = (name) => (name.startsWith('repair-stop') ? 'abort' : 'approve');
 const reviewFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
@@ -897,7 +897,7 @@ const neonFixture = `Requested model gemini-4-neon; the provider reported runnin
 
 // a reviewer that fails the plan: one auto-revise by the planner, the same checks again on the revised plan, then the run goes on
 reset();
-scripted({ 'explore-and-plan': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-REVISED', 'plan-check-opus': opusFixture, 'plan-check-neon': neonFixture });
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-REVISED'), 'plan-check-opus': opusFixture, 'plan-check-neon': neonFixture });
 let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 let r = await done(p);
 same(r.result.outcome, 'completed', 'a revised plan that then passes');
@@ -942,7 +942,7 @@ for (const answer of [{ choice: 'override', reason: '  ' }, 'override']) {
 
 // the plan loop has no cap of one: while the judge sees progress the planner keeps revising; the first churn (or a judge that cannot tell) asks the owner, naming why the loop stopped
 reset();
-scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => `PLAN-${n}` });
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => validPlan(`PLAN-${n}`) });
 script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
 queueChurn('progress', 'progress');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
@@ -1179,7 +1179,7 @@ for (const [what, edit, wantQuote] of [['the journal as it is', (j) => j, true],
 
 // the shared bar: the approve-plan prompt carries the absolute path of the readable plan and the verdicts, and the file holds the plan
 reset();
-scripted({ 'explore-and-plan': 'PLAN-SHARED-SENTINEL' });
+scripted({ 'explore-and-plan': validPlan('PLAN-SHARED-SENTINEL') });
 p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 r = await done(p);
 same(r.result.outcome, 'completed', 'shared bar');
@@ -1211,8 +1211,8 @@ const fresh = () => { reset(); script.manualPlanFile = true; };
 // A journaled step decodes against the schema the code registered for it (stepReturns), as a replayed journal would be read. No schema registered is a failure, not a pass.
 const decodes = (step) => { if (!stepReturns[step]) return false; try { decodeReply(stepReturns[step], script.journal[step], step); return true; } catch { return false; } };
 const putPlan = (ctx, text) => fs.writeFileSync(ctx.planFile, text, 'utf8');
-const PLAN_V1 = 'PLAN-V1 the first full plan. ' + 'a'.repeat(400);
-const FILE_PLAN = 'FILE-PLAN-SENTINEL a full revised plan. ' + 'f'.repeat(400);
+const PLAN_V1 = validPlan('PLAN-V1 the first full plan. ' + 'a'.repeat(400));
+const FILE_PLAN = validPlan('FILE-PLAN-SENTINEL a full revised plan. ' + 'f'.repeat(400));
 const LONG_REPLY = 'LONG-REPLY-SENTINEL ' + 'x'.repeat(5500);
 
 // 1. the revise round leaves the file as it was: one retry under revise-plan-r1-file, then the loud end; no reviewer or builder runs after it
@@ -1366,7 +1366,7 @@ for (const n of ['explore-and-plan', 'revise-plan-r1']) {
 // 6. replay: the journaled read is not repeated, and a replay does not write the plan file again
 reset();
 let seenFile = '';
-scripted({ 'explore-and-plan': (n, o, ctx) => { seenFile = ctx.planFile; return 'REPLAY-PLAN-SENTINEL ' + 'q'.repeat(300); } });
+scripted({ 'explore-and-plan': (n, o, ctx) => { seenFile = ctx.planFile; return validPlan('REPLAY-PLAN-SENTINEL ' + 'q'.repeat(300)); } });
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 script.suspendAt = (n) => n === 'plan-check-opus';
 let first;
@@ -1405,8 +1405,8 @@ runScenario(async () => {
 """ + CHANGE_COMMON + r"""
 const INTENT_TEXT = 'OWNER-INTENT-R2B-SENTINEL';
 const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
-const INITIAL_PLAN = 'INITIAL-PLAN-SENTINEL a full first plan. ' + 'i'.repeat(1800);
-const REVISED_FILE_PLAN = 'REVISED-FILE-PLAN-SENTINEL a full revised plan, every section. ' + 'v'.repeat(1800);
+const INITIAL_PLAN = validPlan('INITIAL-PLAN-SENTINEL a full first plan. ' + 'i'.repeat(1800));
+const REVISED_FILE_PLAN = validPlan('REVISED-FILE-PLAN-SENTINEL a full revised plan, every section. ' + 'v'.repeat(1800));
 const R2B_NOTE = """ + json.dumps(R2B_NOTE) + r""";
 let seenExplorePlanFile = '';
 let seenRevisePlanFile = '';
@@ -1467,7 +1467,7 @@ const FIRST = { choice: 'revise', reason: REASON };
 
 // 8. revise, then approve: the owner's reason goes to the planner and the same gate runs again; no run ends
 reset();
-scripted({ 'explore-and-plan': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-OWNER' });
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-OWNER') });
 script.answer = (n) => (n === 'approve-plan' ? FIRST : 'approve');
 let p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 let r = await done(p);
@@ -1499,7 +1499,7 @@ same(recordOf(r.result).intentShartifactId, 'rev2', 'the record names the last i
 
 // 9. a reviewer fails the owner's revised plan: one auto-revise first, then the judge sees only the rounds since the owner's revise
 reset();
-scripted({ 'explore-and-plan': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-OWNER', 'revise-plan-r2': 'PLAN-V3-AUTO', 'plan-check-neon-r*': 'VERDICT: FAIL\nstill wrong' });
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-OWNER'), 'revise-plan-r2': validPlan('PLAN-V3-AUTO'), 'plan-check-neon-r*': 'VERDICT: FAIL\nstill wrong' });
 ownerAnswers(FIRST);
 p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 r = await done(p);
@@ -1514,7 +1514,7 @@ if (brief(r, 'revise-plan-r2').includes('The owner read your plan')) fail('the a
 // 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again
 reset();
 setIntentMode('refused-then-error');
-scripted({ 'explore-and-plan': 'PLAN-V1' });
+scripted({ 'explore-and-plan': validPlan('PLAN-V1') });
 ownerAnswers(FIRST);
 p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 r = await done(p);
@@ -1547,8 +1547,8 @@ same([r.result.outcome, asks.length], ['completed', 0], 'personal bar');
 // 13. the owner's revise (#1581): the planner does not edit the plan file, so the retry under revise-plan-r1-file carries the owner's reason before the current plan, and its file is the plan
 reset();
 script.manualPlanFile = true;
-const OWNER_PLAN_V1 = 'OWNER-PLAN-V1 the first full plan. ' + 'o'.repeat(400);
-const OWNER_FILE_PLAN = 'OWNER-FILE-PLAN-SENTINEL the revised plan the owner asked for. ' + 'w'.repeat(400);
+const OWNER_PLAN_V1 = validPlan('OWNER-PLAN-V1 the first full plan. ' + 'o'.repeat(400));
+const OWNER_FILE_PLAN = validPlan('OWNER-FILE-PLAN-SENTINEL the revised plan the owner asked for. ' + 'w'.repeat(400));
 scripted({
   'explore-and-plan': (n, o, ctx) => { fs.writeFileSync(ctx.planFile, OWNER_PLAN_V1, 'utf8'); return 'Plan written.'; },
   'revise-plan-r1': 'Revised in chat only.',
@@ -1989,7 +1989,7 @@ const TAIL = 'EVERY-CUT-TAIL-SENTINEL';
 const REPORT = 'EVERY-CUT-REPORT-SENTINEL ' + 'r'.repeat(2000);
 // A fail reply keeps its text as findings (a pass keeps none), so the long note is a FAIL in the last plan round; the owner overrides that round.
 const NOTE_REPLY = 'VERDICT: FAIL\n' + 'EVERY-CUT-NOTE-SENTINEL ' + 'n'.repeat(1600);
-const PLAN_BIG = 'PLAN-V2-SENTINEL\n' + 'p'.repeat(41000);
+const PLAN_BIG = validPlan('PLAN-V2-SENTINEL\n' + 'p'.repeat(41000));
 const CLOSEOUT = 'EVERY-CUT-CLOSEOUT-SENTINEL\n' + 'c'.repeat(41000);
 // A commit of many files (its stat goes past 2,000 characters), and one big file (its diff goes past 40,000).
 const spread = (tag, big) => (name, opts, ctx) => {
@@ -2007,7 +2007,7 @@ fs.writeFileSync(closeoutPath, CLOSEOUT);
 // the review: round 1 fails, round 2 fails with a big fix in its delta, and the judge (second call) says progress, so round 3 passes.
 reset();
 scripted({
-  'explore-and-plan': 'PLAN-V1', 'plan-check-neon': 'VERDICT: FAIL\nneeds more', 'revise-plan-r1': PLAN_BIG, 'plan-check-opus-r1': NOTE_REPLY,
+  'explore-and-plan': validPlan('PLAN-V1'), 'plan-check-neon': 'VERDICT: FAIL\nneeds more', 'revise-plan-r1': PLAN_BIG, 'plan-check-opus-r1': NOTE_REPLY,
   implement: spread('impl', null), 'diff-review-neon': 'VERDICT: FAIL\nneeds more', 'diff-review-neon-f1': 'VERDICT: FAIL\nstill wrong',
   'fix-review-f1': spread('fix1', 'B'.repeat(41000)), 'fix-review-f2': writes('last.txt'),
 });
@@ -2315,7 +2315,7 @@ if (rowAt < 0 || endAt < 0 || rowAt > endAt) fail(`the diff-review rows must com
 
 // 10. a plan revise round: neon fails the plan in round 0, the planner revises once, and the revised plan passes. The revise round's check starts with no prior stage, its reviewers read that check, and the check-in reads the revised plan's pass
 reset();
-scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': 'PLAN-V2-REVISED' });
+scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': validPlan('PLAN-V2-REVISED') });
 p = changePayload(repo, { ownerIntent: INTENT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a revised plan that then passes');
@@ -2335,7 +2335,7 @@ same(table(p.name), [
 
 // 11. a non-pass prior verdict is not a change: neon fails the plan after an agent-check reply the mapping does not know (`unmapped`), so that row has changed_prior_verdict false
 reset();
-scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': 'PLAN-V2-REVISED' });
+scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': validPlan('PLAN-V2-REVISED') });
 p = changePayload(repo, { ownerIntent: INTENT });
 script.replayJournal = { 'check-plan': { outcome: 'mystery', detail: '', quote: '' } };
 try { r = await done(p); } finally { script.replayJournal = null; }
@@ -2682,6 +2682,148 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+# The intent-review page (plan-page-readability): unit cases for the pure helpers, and the outside-in change runs that write it.
+CHANGE_PAGE_UNIT = r"""
+runScenario(async () => {
+const home = '/custom/root';
+const strip = (t) => changeMod.stripLocalLinks(t, home);
+// stripLocalLinks: each local form becomes its plain label; http(s), images, relative links and code fences are untouched
+same(strip('[change.ts](file:///home/u/repo/change.ts#L10-L20)'), 'change.ts', 'file:// link');
+same(strip('[a](/home/u/a.ts)'), 'a', 'a /home path');
+same(strip('[b](/Users/u/b.ts)'), 'b', 'a /Users path');
+same(strip('[c](~/c.ts)'), 'c', 'a ~/ path');
+same(strip('[d]($HOME/d.ts)'), 'd', 'a $HOME path');
+same(strip('[e](${HOME}/e.ts)'), 'e', 'a ${HOME} path');
+same(strip('[f](/custom/root/f.ts)'), 'f', 'the given home folder');
+same(strip('[`:10-20`](file:///home/u/a.ts#L10-L20)'), '`:10-20`', 'a backticked label keeps its code marks');
+same(strip('[g](file:///home/u/g.ts "t")'), 'g', 'a link with a title');
+same(strip('<file:///home/u/h.ts>'), '/home/u/h.ts', 'a file autolink becomes its path');
+same(strip('[audit](https://shartifacts.internal.cartwmic.com/view/abc)'), '[audit](https://shartifacts.internal.cartwmic.com/view/abc)', 'an https link is kept');
+same(strip('[site](http://example.com)'), '[site](http://example.com)', 'an http link is kept');
+same(strip('![img](/home/u/img.png)'), '![img](/home/u/img.png)', 'an image is kept');
+same(strip('[rel](docs/x.md)'), '[rel](docs/x.md)', 'a relative link is kept');
+same(strip('```\n[x](/home/u/x.ts)\n```'), '```\n[x](/home/u/x.ts)\n```', 'a backtick fence is kept');
+same(strip('~~~\n[y](file:///home/u/y.ts)\n~~~'), '~~~\n[y](file:///home/u/y.ts)\n~~~', 'a tilde fence is kept');
+
+// checkPlanSummary: the four labels, each with text
+const ok = (text) => changeMod.checkPlanSummary(text);
+const std = '## Summary\n\n- **What changes:** a.\n- **What you decide:** b.\n- **Recommendation:** approve.\n- **Risks:** low.';
+same([ok(std).ok, ok(std).missing], [true, []], 'the standard format passes');
+const mock = '## Summary\n\n- **What changes.** a.\n- **You are deciding.** b.\n- **Recommendation: approve.** Both reviewers passed the plan.\n- **Risks.**\n  - low, and tested.\n';
+same([ok(mock).ok, ok(mock).missing], [true, []], 'the approved mock format passes (bold closing after the value, sub-bullets)');
+const h1 = '# Summary\n\n- **What changes:** a.\n- **What you decide:** b.\n- **Recommendation:** approve.\n- **Risks:** low.\n\n## 1. Goal\n\nTHE-GOAL-SENTINEL';
+same(ok(h1).ok, true, 'a # Summary with a ## section after it passes');
+if (ok(h1).section.includes('1. Goal') || ok(h1).section.includes('THE-GOAL-SENTINEL')) fail('a # Summary swallowed the ## 1. Goal section');
+same(ok('# Plan\n\n## 1. Goal\n\nx').missing, ['## Summary section'], 'a plan without a Summary heading is missing it');
+for (const label of ['What changes', 'What you decide', 'Recommendation', 'Risks']) {
+  const lines = std.split('\n').filter((l) => !l.includes(`**${label}`));
+  same(ok(lines.join('\n')).missing, [label], `a plan missing ${label} names it`);
+}
+same(ok('## Summary\n\n- **Risks:**\n- **Recommendation:** approve\n- **What changes:** a\n- **What you decide:** b').missing, ['Risks'], 'a label with no text is missing (the next bullet is not its text)');
+same(ok('## Summary\n\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\n- **Risks:**').missing, ['Risks'], 'a label with no text at the end is missing');
+same(ok('## Summary\n\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\nRisks are low').missing, ['Risks'], 'prose without a label is not a Risks label');
+same(ok('~~~\n## Summary\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\n- **Risks:** low\n~~~').missing, ['## Summary section'], 'a Summary heading inside a code fence does not count');
+
+// renderIntentReview: the page from recorded inputs
+const PLAN = [
+  '# Plan: demo', '',
+  '## Summary', '',
+  '- **What changes:** the page, see [repo file](file:///home/u/repo/change.ts#L1).',
+  '- **What you decide:** approve.',
+  '- **Recommendation:** approve. Read [the audit](https://shartifacts.internal.cartwmic.com/view/abc).',
+  '- **Risks:** low.', '',
+  '## 1. Goal', '', 'Do the thing, see [a](/home/u/a.ts).', '',
+  '## 6. Design Principles Table (§1–§16)', '', 'DP-INTRO-SENTINEL see [x](~/x.md).', '',
+  '| # | Principle | Answer |', '|---|---|---|',
+  '| 1 | Composable | ROW-ONE-SENTINEL [y](file:///home/u/y.ts) |',
+  '| 2 | Kernel | ROW-TWO-SENTINEL |', '',
+  'DP-OUTRO-SENTINEL.', '',
+  '## 7. Next', '', 'PLAN-TAIL-SENTINEL',
+].join('\n');
+const INTENT = 'OWNER-INTENT-SENTINEL the owner text, see [o](file:///home/u/o.md)';
+const rounds = [
+  { label: 'round 0', agentCheck: 'passed', replies: [{ name: 'opus', verdict: 'pass', text: 'OPUS-FINDINGS-SENTINEL one' }, { name: 'neon', verdict: 'fail', text: 'NEON-FINDINGS-SENTINEL two' }] },
+  { label: 'round 1 (revised plan)', agentCheck: 'passed', replies: [{ name: 'opus', verdict: 'pass', text: 'OPUS-R1-SENTINEL' }, { name: 'neon', verdict: 'pass', text: 'NEON-R1-SENTINEL' }] },
+];
+const input = (over = {}) => ({ name: 'demo-run', goal: 'GOAL-SENTINEL the goal', barLine: 'Bar: cartwmic/dotfiles = shared', ownerIntent: INTENT, ownerIntentLabel: 'owner-supplied, not vouched', ownerIntentSha: 'c'.repeat(64), vouchFile: '/home/u/vouch.md', planText: PLAN, blockers: [], gateHistory: ['Revise round 1 ran because: neon: did not pass the plan', 'HISTORY-SENTINEL-2'], rounds, ...over });
+const page = changeMod.renderIntentReview(input());
+const md = page.markdown;
+const count = (s, sub) => s.split(sub).length - 1;
+same([page.summaryPresent, page.collapsedBlocks], [true, 6], 'two rounds and a table: six collapsed blocks');
+if (!md.startsWith('# Intent review: demo-run\n')) fail('the page does not open with its title');
+const at = (s) => md.indexOf(s);
+if (!(at('**Ready for your decision**') > 0 && at('**Ready for your decision**') < at('## Summary') && at('## Summary') < at('## Read more') && at('## Read more') < at('<details>'))) fail('the order is not status line, Summary, Read more, details');
+if (!(page.topScreenChars > 0 && page.topScreenChars < 2000)) fail(`the top screen is ${page.topScreenChars} characters`);
+const top = md.slice(0, page.topScreenChars);
+for (const want of ['reviewers: opus PASS, neon PASS', 'agent-check intent: passed', 'blockers: none', 'bar: cartwmic/dotfiles = shared', '- **What changes:**', 'Risks:']) if (!top.includes(want)) fail(`the top screen lacks ${want}`);
+if (top.includes('## 1. Goal') || top.includes('DP-INTRO') || top.includes('OWNER-INTENT-SENTINEL')) fail('the top screen carries detail');
+const facts = ['demo-run', 'GOAL-SENTINEL', 'Bar: cartwmic/dotfiles = shared', 'c'.repeat(64), '/home/u/vouch.md', 'HISTORY-SENTINEL-2', 'Revise round 1 ran because: neon: did not pass the plan', 'OWNER-INTENT-SENTINEL', '## 1. Goal', 'DP-INTRO-SENTINEL', 'ROW-ONE-SENTINEL', 'ROW-TWO-SENTINEL', 'DP-OUTRO-SENTINEL', 'PLAN-TAIL-SENTINEL', 'round 0', 'round 1 (revised plan)', 'agent-check intent: passed', 'OPUS-FINDINGS-SENTINEL one', 'NEON-FINDINGS-SENTINEL two', 'OPUS-R1-SENTINEL', 'NEON-R1-SENTINEL', '### neon: FAIL', '### opus: PASS', 'owner-supplied, not vouched', '(2 rows)', 'vouched at sign-off'];
+const missing = facts.filter((f) => !md.includes(f));
+same(missing, [], 'every input fact is in the page');
+same(count(md, 'OWNER-INTENT-SENTINEL'), 1, 'the owner intent is shown once');
+same(count(md, '<summary>'), 6, 'the six summaries are collapsible blocks');
+const planLinks = md.split(INTENT).join('').match(/\]\((file:|\/home\/|~\/)/g);
+if (planLinks) fail(`a local link survived in the plan: ${planLinks}`);
+if (!md.includes('[the audit](https://shartifacts.internal.cartwmic.com/view/abc)') || !md.includes('[o](file:///home/u/o.md)')) fail('an https link was changed, or the owner intent was passed through the link strip');
+if (!md.includes('the page, see repo file')) fail('a local link in the summary was not made plain');
+same(page.longestLine, Math.max(...md.split('\n').map((l) => l.length)), 'the longest line is measured');
+// the Summary is never a list of details: the summary's own lines are the four labels, and the plan in full holds the rest
+const withoutDp = changeMod.renderIntentReview(input({ rounds: rounds.slice(0, 1) }));
+same(withoutDp.collapsedBlocks, 5, 'one round and a table: five collapsed blocks');
+const noTable = changeMod.renderIntentReview(input({ planText: '## Summary\n\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\n- **Risks:** low\n\n## 1. Goal\n\nx', rounds: rounds.slice(0, 1) }));
+same(noTable.collapsedBlocks, 4, 'one round and no table: four collapsed blocks');
+const blocked = changeMod.renderIntentReview(input({ blockers: ['neon: did not pass the plan', 'plan summary missing required part(s): Risks'] }));
+if (!blocked.markdown.includes('**Blocked (2 blockers left)**') || !blocked.markdown.includes('> **Blockers:** neon: did not pass the plan; plan summary missing required part(s): Risks')) fail('blockers are not on the status line and callout');
+// the goal is the owner intent: shown once, as a pointer
+const same1 = changeMod.renderIntentReview(input({ goal: INTENT }));
+same(count(same1.markdown, 'OWNER-INTENT-SENTINEL'), 1, 'a goal equal to the owner intent does not repeat it');
+if (!same1.markdown.includes('(same as Owner intent as given above)')) fail('the goal is not shown as a pointer to the owner intent');
+const embed = changeMod.renderIntentReview(input({ goal: `Ship it. ${INTENT} Thanks.` }));
+same(count(embed.markdown, 'OWNER-INTENT-SENTINEL'), 1, 'a goal that embeds the owner intent does not repeat it');
+// no owner intent: no hash is invented, no goal is corrupted
+const none = changeMod.renderIntentReview(input({ ownerIntent: '', ownerIntentLabel: '', ownerIntentSha: '', vouchFile: '', goal: 'GOAL-ONLY' }));
+same([none.markdown.includes('Owner intent sha256: (none)'), none.markdown.includes('(no Owner Intent given)'), none.markdown.includes('**Goal as handed to the planner:**\n\nGOAL-ONLY')], [true, true, true], 'no owner intent: sha (none), the owner block says so, and the goal is kept whole');
+// an inline run with the intent but no sha in the record: the sha is computed the way change.ts does
+const inline = changeMod.renderIntentReview(input({ ownerIntentSha: '' }));
+if (!inline.markdown.includes(`Owner intent sha256: ${sha256(INTENT)}`)) fail('an inline intent did not get its sha256 in the record');
+// no summary: the page says so and invents none
+const bare = changeMod.renderIntentReview(input({ planText: '## 1. Goal\n\nPLAIN-PLAN-SENTINEL' }));
+same([bare.summaryPresent, bare.markdown.includes('_No valid four-label summary was provided by the planner (missing: ## Summary section)._'), bare.markdown.includes('- **What changes:**')], [false, true, false], 'a plan without a summary is said so, and no summary is invented');
+if (!bare.markdown.includes('PLAIN-PLAN-SENTINEL')) fail('a plan without a summary lost its text');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The outside-in change runs (the real workflow with scripted planner replies): a missing summary is a blocker the planner revises; a plan still without one stops at the owner gate.
+CHANGE_PAGE_FLOW = CHANGE_COMMON + r"""
+const SUMMARY_NO_RISKS = '## Summary\n\n- **What changes:** the change.\n- **What you decide:** approve.\n- **Recommendation:** approve.\n\n## Details\n\nPLAN-NO-RISKS-V1';
+runScenario(async () => {
+// 1. a planner that leaves out Risks is sent back once; the revise carries the summary and the run completes
+scripted({ 'explore-and-plan': SUMMARY_NO_RISKS, 'revise-plan-r1': validPlan('PLAN-FIXED-R1') });
+let p = changePayload(repo, { ownerIntent: 'OWNER-PAGE-SENTINEL' });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a plan revised to carry its summary completes');
+const revBrief = r.calls.find((c) => c.name === 'revise-plan-r1').opts.brief;
+if (!revBrief.includes('plan summary missing required part(s): Risks') || !revBrief.includes('Open your plan with a `## Summary` section')) fail('the revise brief lacks the summary blocker or the summary rule');
+let art = logRows().find((x) => x.run === p.name && x.stage === 'plan-artifact');
+same([art.summary_present, art.collapsed_blocks > 0, art.top_screen_chars > 0, art.page_chars > 0, art.longest_line > 0], [true, true, true, true, true], 'the plan-artifact row logs the page measures');
+// 2. a planner that never adds Risks: the owner gate holds the run, and the page says the summary is missing
+scripted({ 'explore-and-plan': SUMMARY_NO_RISKS, 'revise-plan-*': (n) => SUMMARY_NO_RISKS.replace('PLAN-NO-RISKS-V1', `PLAN-NO-RISKS-${n}`) });
+script.answer = () => 'stop';
+p = changePayload(repo, { ownerIntent: 'OWNER-PAGE-SENTINEL' });
+r = await done(p);
+if (names(r.calls).includes('implement')) fail('a plan without its summary reached the builder');
+const gate = logRows().find((x) => x.run === p.name && x.stage === 'plan-gate' && String(x.outcome).startsWith('failed:'));
+same(gate && gate.summary_missing, true, 'the plan-gate stop logs summary_missing');
+art = logRows().find((x) => x.run === p.name && x.stage === 'plan-artifact');
+same(art.summary_present, false, 'the page logs that the summary is missing');
+const page = fs.readFileSync(artifactOf(p.name), 'utf8');
+if (!page.includes('_No valid four-label summary was provided by the planner (missing: Risks)._') || page.includes('- **Risks:**')) fail('the page invented a summary or hid the gap');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 class SuiteReceiptTests(unittest.TestCase):
     """AGENT-38: the builder brief tells a builder to run its suites through `suite-receipt` (the brief's text is checked in the change-loop and slices
     scenarios above). These cases run the real helper in a scratch repo, so what the brief promises, a retry that skips what already passed, is shown to hold.
@@ -2818,6 +2960,12 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_cut_text_marks_a_cut_and_caps_churn_findings_with_a_mark(self):
         run_harness("change-cut-helper", CHANGE_CUT_HELPER)
+
+    def test_change_intent_review_page_summary_and_local_links(self):
+        run_harness("change-page-unit", CHANGE_PAGE_UNIT)
+
+    def test_change_intent_review_page_is_written_with_its_summary_and_a_plan_without_one_stops_at_the_owner(self):
+        run_harness("change-page-flow", CHANGE_PAGE_FLOW)
 
     def test_change_marks_and_logs_a_cut_builder_report_and_proof_and_writes_nothing_when_inputs_fit(self):
         run_harness("change-cut", CHANGE_CUT)
