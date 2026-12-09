@@ -112,8 +112,8 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
         # An owner gate in a lead-started run lands in the lead's thread (ask-owner.ts); the lead forwards it so the Coordinator opens a decision card (S-COORDINATOR-16).
-        self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "decision", "S-COORDINATOR-16", "never signal an owner gate yourself"))
-        self.need("coordinator", ("lead forwards owner gates here, S-LEAD-14",))
+        self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "decision", "signals the gate's run when Michael answers", "never signal an owner gate yourself"))
+        self.need("coordinator", ("lead forwards owner gates here)",))
 
 
 REAL = rule_tiers.REPO
