@@ -124,7 +124,17 @@ function heldCommand(name, after) {
 const loopTurns = async (n) => { for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const okVerdict = { severity: 'warn', summary: 'TRIAGE-SUMMARY-SENTINEL', recommended_action: 'investigate' };
 fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
-const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
+// The triage helper stand-in: it records its arguments and its input and answers with the verdict file. Every reset() makes a new one and a scan calls it hundreds of times, so after its first
+// real run in a scenario it answers in this process (see _inprocBins) with the same file writes.
+const triageOk = () => {
+  const bin = fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
+  _inprocBins.set(bin, Object.assign((args, stdin) => {
+    fs.appendFileSync(triageCalls, `${args.join(' ')}\n`);
+    fs.writeFileSync(triageInput, stdin);
+    return { code: 0, stdout: fs.readFileSync(verdictFile, 'utf8'), stderr: '' };
+  }, { kind: 'triage' }));
+  return bin;
+};
 fs.writeFileSync(t3ListFile, '');
 process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
 process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
@@ -2709,6 +2719,26 @@ fs.writeFileSync(qScript, [
   "});",
 ].join('\n'));
 const quietBin = fakeBin('quiet', `exec '${process.execPath}' '${qScript}' "$@"`);
+// The same answers in this process after the script's first real run in a scenario (a node start for each of about eighty calls otherwise): the same call log line, agent-check rows, output and exit code.
+_inprocBins.set(quietBin, Object.assign((args, stdin) => {
+  const cfg = JSON.parse(fs.readFileSync(qState, 'utf8'));
+  let input;
+  try { input = JSON.parse(stdin); } catch (e) { return { code: 1, stdout: '', stderr: String((e && e.stack) || e) + '\n' }; }
+  fs.appendFileSync(qCalls, JSON.stringify({ ids: input.threads.map((t) => t.threadId), blob: stdin }) + '\n');
+  const row = (outcome, session) => fs.appendFileSync(acLog, JSON.stringify({ utc: new Date(cfg.now).toISOString(), action: 'quiet', rule: 'quiet-judge', outcome, session }) + '\n');
+  if (cfg.crash) return { code: 1, stdout: '', stderr: '' };
+  if (cfg.garbage) return { code: 0, stdout: 'not json', stderr: '' };
+  const out = { verdicts: [], errors: [] };
+  if (cfg.noKey) { row('error', null); return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' }; }
+  let inRow = 0;
+  for (const t of input.threads) {
+    if (cfg.failAll || (cfg.fail || []).includes(t.threadId)) { row('error', t.threadId); out.errors.push({ threadId: t.threadId, messageId: t.messageId, step: t.step }); if (++inRow >= 2) break; continue; }
+    inRow = 0;
+    const v = (cfg.verdicts || {})[t.threadId] || cfg.default || 'done';
+    row(v, t.threadId); out.verdicts.push({ threadId: t.threadId, messageId: t.messageId, step: t.step, verdict: v });
+  }
+  return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' };
+}, { kind: 'quiet' }));
 let qCfg = {};
 const qWrite = () => fs.writeFileSync(qState, JSON.stringify(qCfg));
 let qSeq = 0;
