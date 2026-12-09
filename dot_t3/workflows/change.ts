@@ -115,7 +115,7 @@ const PLAN_REPLY_RULE = "Your final message IS the plan: put the whole plan in i
 const PLAN_POINTER_MAX_CHARS = 4000;
 
 // `<root>/.claude/plans/<name>.md`: root is `~`, `$HOME`, `${HOME}` or an absolute path; the name is `[A-Za-z0-9._-]+` (no `/`, `*`, `<`, `>`, so `~/.claude/plans/*.md` is not a path).
-const PLAN_FILE_RE = /(?<![\w.~$\/-])(~|\$HOME|\$\{HOME\}|\/[^\s`'"()\[\]<>*|]*?)\/\.claude\/plans\/([A-Za-z0-9._-]+\.md)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
+const PLAN_FILE_RE = /(?<![\w.~$\/-])(~|\$HOME|\$\{HOME\}|\/[^\s\x60\x27\x22()\[\]<>*|]*?)\/\.claude\/plans\/([A-Za-z0-9._-]+\.md)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
 
 /** Pure. Whether the reply is short and which plan files it names: each `<root>/.claude/plans/<name>.md` expanded with `home`, normalized, then de-duplicated in order. Short with one path is a pointer; callers decide the rest. */
 function planFileRef(reply: string, home: string): { short: boolean; paths: string[] } {
