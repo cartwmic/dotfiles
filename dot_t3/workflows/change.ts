@@ -1413,6 +1413,124 @@ workflow(
     writeRunState(t3RunId, { claim: planeClaim }, payload.name);
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
+    // Declared outside the isAdopt split so the adopt path and the plan-and-build path share one set of outputs (the proof loop reads them).
+    let wt: { branch: string; baseSha: string } = { branch: "", baseSha: "" };
+    let workDir = "";
+    let planText = "";
+    let implSummary = "";
+    const intentNotes: string[] = [];
+    let intentOverride: { reason: string } | null = null;
+    let artifact: { path: string; url: string; id: string } = { path: "", url: "", id: "" };
+    let lastStage: LastStage | null = null;
+    const isAdopt = false; // replaced by the adoptBranch payload check in a later step
+    // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
+    const vouchRecheck = (stepName: string) =>
+      Effect.gen(function* () {
+        const res = yield* step(
+          stepName,
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              let text = "";
+              try {
+                text = await fs.promises.readFile(vouchFile, "utf8");
+              } catch {
+                return { ok: false, detail: "owner intent file unreadable" };
+              }
+              if (sha256Text(text) !== intentSha) return { ok: false, detail: "owner intent file changed since the run started" };
+              if (!(await verifyVouchSignOff(vouchFile))) return { ok: false, detail: "owner intent file no longer passes vouch verify at sign-off" };
+              return { ok: true, detail: "vouched and unchanged" };
+            });
+            appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? undefined : { detail: out.detail });
+            return out;
+          }),
+        );
+        return res;
+      });
+
+    // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn, "cannot tell" or a judge that cannot run stops the loop and the owner is asked
+    // through the Coordinator thread. The wall-clock budget below is the backstop for a judge that always says progress. Step names only climb (`-r<n>`, `-c<n>`, `-f<n>`), so they stay unique on a replay.
+    const repairStartedAt: Record<RepairKind, number> = { plan: 0, gaps: 0, review: 0 };
+    const startRepairClock = (kind: RepairKind, tag: string) =>
+      Effect.gen(function* () {
+        const mark = yield* markStageStart(`mark-repair-start-${kind}${tag}`);
+        repairStartedAt[kind] = mark.startedAtMs;
+      });
+    const judgeRepair = (kind: RepairKind, tag: string, rounds: ChurnRoundInput[]) =>
+      step(
+        `churn-${kind}-${tag}`,
+        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind, rounds }));
+          appendStageLog(payload.name, "repair-round", res.verdict, Date.now() - t0, { kind, round: rounds[rounds.length - 1].round, source: res.source, ms: Date.now() - t0, summary: res.summary });
+          return { verdict: res.verdict, summary: res.summary, source: res.source };
+        }),
+      );
+    const logRepairStop = (kind: RepairKind, tag: string, reason: string, choice: string, round: number) =>
+      step(
+        `log-repair-stop-${kind}-${tag}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "repair-stop", reason, undefined, { kind, round, choice });
+          return { ok: true };
+        }),
+      );
+    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
+    const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
+      Effect.gen(function* () {
+        const over = yield* step(
+          `budget-${kind}-${tag}`,
+          { returns: Schema.Struct({ over: Schema.Boolean }) },
+          Effect.gen(function* () {
+            return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
+          }),
+        );
+        if (!over.over) return true;
+        const opt = yield* askOwner(
+          `repair-budget-${kind}-${tag}`,
+          {
+            title: `The ${kind} repair loop of "${payload.name}" has run past its ${Math.round(repairBudgetMs() / 60_000)} minute budget and the churn judge still sees progress. Continue for another budget, or stop repairing?`,
+            choices: [
+              { value: "continue", description: "Another budget of the same length" },
+              { value: "abort", description: "Stop repairing now" },
+            ],
+          },
+          owner,
+        );
+        const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
+        yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
+        if (choice !== "continue") return false;
+        yield* startRepairClock(kind, `-${tag}`);
+        return true;
+      });
+
+    // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
+    // AGENT-38: a builder turn is cut off at its stage limit (stage-limits.ts) and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
+    // each wrapped in suite-receipt (docs/suite-receipt.md), so a retry gets the passes back instead of running every suite again. Repo-agnostic: the base is the pinned wt.baseSha.
+    const slowSuites = (lim: StageLimit) =>
+      `Slow suites. Your turn is cut off at ${lim.minutes} minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
+      `1. Finish and commit all edits first: any later edit changes the tree and voids every receipt. Run \`date\` at the start of your turn and again before each new suite.\n` +
+      `2. Pick the suites. If the repo has a changed-suites selector (in dotfiles: \`scripts/test-changed --list\`), run it and read its rows as printed: the suite path is the first column, used verbatim; skip its rule, summary and "!!" banner lines; run a Node or Bun suite with its own runner, not unittest. If it exits 2 (it refuses, as for a shared file), is missing, or lists no suite, run the suites the approved plan names; if the plan names none, one suite per touched folder (\`git diff --name-only ${wt.baseSha}...HEAD\`). Never run a whole-repo script such as scripts/ci-linux.sh in your turn unless the plan names it.\n` +
+      `3. Run \`suite-receipt status\` first. After a restart it lists what already passed for this exact tree. Re-issue the same commands: a passed suite returns at once and one still running is joined, not started twice.\n` +
+      `4. Launch each suite as its own job, in parallel, at most 6 at a time, with the wrapper inside run-and-wake: \`SUITE_RECEIPT_RUN=${payload.name} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>\` (for a Python suite in dotfiles <suite-cmd> is \`python3 -m unittest discover -s <suite>\`). run-and-wake prints a job id for each launch.\n` +
+      `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
+      `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
+      `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
+    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
+      `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
+      `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
+      `Edit files only inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
+      `Goal:\n${goal}` +
+      ownerIntentBlock +
+      `\nApproved plan:\n${planText}\n\n` +
+      extra +
+      reportLine(stage) +
+      slowSuites(lim) +
+      `Address these intent-check notes and run all verification checks:\n` +
+      intentNotes.join("\n");
+    if (!isAdopt) {
 
     // The plan file steps (#1581). Each is journaled: a replay takes the journaled result and never writes or reads the file again.
     const writePlanFileStep = (stepName: string, content: string) =>
@@ -1473,12 +1591,10 @@ workflow(
     // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the LAST `plan-gate` row of each run (the highest `owner_round`; a run the owner sent back to the planner has several)
     // of `change` in workflows.jsonl with `refusedEarlier: true` (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
     // `refused: false` with `refusedEarlier: true` is a refusal a revise round cleared; it counts in the 10, not as overridden.
-    let planText = exploreReply.text;
-    const intentNotes: string[] = [];
+    planText = exploreReply.text;
     type IntentReply = Reviewed;
     const intentRounds: Array<{ label: string; agentCheck: string; replies: IntentReply[] }> = [];
     const gateHistory: string[] = [];
-    let intentOverride: { reason: string } | null = null;
 
     const planCheckLim = stageLimit("planCheck");
     const intentCheckPrompt = (forPlan: string) =>
@@ -1513,7 +1629,6 @@ workflow(
       refusalQuote = res && refusalNamed ? (res.quote ?? "") : "";
     };
     // The last stage that wrote review-verdict rows. Set only from journaled results, outside every step body, so a replay reads the same value. Reset at each revise round.
-    let lastStage: LastStage | null = null;
     if (ownerIntentText) {
       const priorIntent = lastStage;
       const agentCheck = yield* step(
@@ -1569,62 +1684,6 @@ workflow(
     );
     lastStage = reviewersStage("plan-check", firstReplies);
 
-    // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn, "cannot tell" or a judge that cannot run stops the loop and the owner is asked
-    // through the Coordinator thread. The wall-clock budget below is the backstop for a judge that always says progress. Step names only climb (`-r<n>`, `-c<n>`, `-f<n>`), so they stay unique on a replay.
-    const repairStartedAt: Record<RepairKind, number> = { plan: 0, gaps: 0, review: 0 };
-    const startRepairClock = (kind: RepairKind, tag: string) =>
-      Effect.gen(function* () {
-        const mark = yield* markStageStart(`mark-repair-start-${kind}${tag}`);
-        repairStartedAt[kind] = mark.startedAtMs;
-      });
-    const judgeRepair = (kind: RepairKind, tag: string, rounds: ChurnRoundInput[]) =>
-      step(
-        `churn-${kind}-${tag}`,
-        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String }) },
-        Effect.gen(function* () {
-          const t0 = Date.now();
-          const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind, rounds }));
-          appendStageLog(payload.name, "repair-round", res.verdict, Date.now() - t0, { kind, round: rounds[rounds.length - 1].round, source: res.source, ms: Date.now() - t0, summary: res.summary });
-          return { verdict: res.verdict, summary: res.summary, source: res.source };
-        }),
-      );
-    const logRepairStop = (kind: RepairKind, tag: string, reason: string, choice: string, round: number) =>
-      step(
-        `log-repair-stop-${kind}-${tag}`,
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendStageLog(payload.name, "repair-stop", reason, undefined, { kind, round, choice });
-          return { ok: true };
-        }),
-      );
-    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
-    const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
-      Effect.gen(function* () {
-        const over = yield* step(
-          `budget-${kind}-${tag}`,
-          { returns: Schema.Struct({ over: Schema.Boolean }) },
-          Effect.gen(function* () {
-            return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
-          }),
-        );
-        if (!over.over) return true;
-        const opt = yield* askOwner(
-          `repair-budget-${kind}-${tag}`,
-          {
-            title: `The ${kind} repair loop of "${payload.name}" has run past its ${Math.round(repairBudgetMs() / 60_000)} minute budget and the churn judge still sees progress. Continue for another budget, or stop repairing?`,
-            choices: [
-              { value: "continue", description: "Another budget of the same length" },
-              { value: "abort", description: "Stop repairing now" },
-            ],
-          },
-          owner,
-        );
-        const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
-        yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
-        if (choice !== "continue") return false;
-        yield* startRepairClock(kind, `-${tag}`);
-        return true;
-      });
     // What the churn judge sees of a round. A refusal is one finding; a `let-through` refusal has outcome `warn` too and must not count twice.
     const planFindings = (check: string, refused: boolean, replies: IntentReply[], forPlan: string) => [
       ...(refused ? ["agent-check: intent refused the plan, it may have dropped part of the Owner Intent"] : check === "warn" ? ["agent-check: intent flagged a possible drop of the Owner Intent"] : []),
@@ -1642,7 +1701,6 @@ workflow(
     let forceRound = false;
     let churnBase = 0;
     let ownerAsk = "";
-    let artifact: { path: string; url: string; id: string };
     const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies, planText), diff: "", diffStat: "" }];
     for (let k = 0; ; k++) {
       const sfx = k === 0 ? "" : `-o${k}`;
@@ -1968,31 +2026,6 @@ workflow(
       break;
     }
 
-    // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
-    const vouchRecheck = (stepName: string) =>
-      Effect.gen(function* () {
-        const res = yield* step(
-          stepName,
-          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
-          Effect.gen(function* () {
-            const t0 = Date.now();
-            const out = yield* Effect.promise(async () => {
-              let text = "";
-              try {
-                text = await fs.promises.readFile(vouchFile, "utf8");
-              } catch {
-                return { ok: false, detail: "owner intent file unreadable" };
-              }
-              if (sha256Text(text) !== intentSha) return { ok: false, detail: "owner intent file changed since the run started" };
-              if (!(await verifyVouchSignOff(vouchFile))) return { ok: false, detail: "owner intent file no longer passes vouch verify at sign-off" };
-              return { ok: true, detail: "vouched and unchanged" };
-            });
-            appendStageLog(payload.name, stepName, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? undefined : { detail: out.detail });
-            return out;
-          }),
-        );
-        return res;
-      });
     if (vouchFile) {
       const again = yield* vouchRecheck("vouch-recheck-approval");
       if (!again.ok) return yield* endWith("vouch-failed", again.detail);
@@ -2034,7 +2067,7 @@ workflow(
     if (!wtCheck.ok) {
       return yield* finish({ name: payload.name, outcome: "worktree-failed", worktreePath: "", branch: wtCheck.branch, summary: wtCheck.detail });
     }
-    const wt = { branch: wtCheck.branch, baseSha: wtCheck.baseSha };
+    wt = { branch: wtCheck.branch, baseSha: wtCheck.baseSha };
     // Where T3 put a branch's worktree: `git worktree list --porcelain` read in the repo, matched by branch. An agent() call returns no path, so this is the one way to know it.
     const resolveWorktree = (stepName: string, branches: string[]) =>
       step(
@@ -2087,41 +2120,17 @@ workflow(
         }),
       );
 
-    let workDir = "";
+    workDir = "";
     const implMark = yield* markStageStart("mark-implement-start");
     const sliceSpecs = payload.slices ?? [];
     const useSlices = sliceSpecs.length >= 2;
-    // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
-    // AGENT-38: a builder turn is cut off at its stage limit (stage-limits.ts) and its retry starts with no memory of what passed. The suites run as parallel jobs under run-and-wake,
-    // each wrapped in suite-receipt (docs/suite-receipt.md), so a retry gets the passes back instead of running every suite again. Repo-agnostic: the base is the pinned wt.baseSha.
-    const slowSuites = (lim: StageLimit) =>
-      `Slow suites. Your turn is cut off at ${lim.minutes} minutes and a retry thread remembers nothing, so never run suites one after another and never run a long suite bare. Use suite-receipt, which skips a suite that already passed for this exact tree:\n` +
-      `1. Finish and commit all edits first: any later edit changes the tree and voids every receipt. Run \`date\` at the start of your turn and again before each new suite.\n` +
-      `2. Pick the suites. If the repo has a changed-suites selector (in dotfiles: \`scripts/test-changed --list\`), run it and read its rows as printed: the suite path is the first column, used verbatim; skip its rule, summary and "!!" banner lines; run a Node or Bun suite with its own runner, not unittest. If it exits 2 (it refuses, as for a shared file), is missing, or lists no suite, run the suites the approved plan names; if the plan names none, one suite per touched folder (\`git diff --name-only ${wt.baseSha}...HEAD\`). Never run a whole-repo script such as scripts/ci-linux.sh in your turn unless the plan names it.\n` +
-      `3. Run \`suite-receipt status\` first. After a restart it lists what already passed for this exact tree. Re-issue the same commands: a passed suite returns at once and one still running is joined, not started twice.\n` +
-      `4. Launch each suite as its own job, in parallel, at most 6 at a time, with the wrapper inside run-and-wake: \`SUITE_RECEIPT_RUN=${payload.name} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>\` (for a Python suite in dotfiles <suite-cmd> is \`python3 -m unittest discover -s <suite>\`). run-and-wake prints a job id for each launch.\n` +
-      `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
-      `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
-      `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
-    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
-      `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
-      `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
-      `Edit files only inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
-      `Goal:\n${goal}` +
-      ownerIntentBlock +
-      `\nApproved plan:\n${planText}\n\n` +
-      extra +
-      reportLine(stage) +
-      slowSuites(lim) +
-      `Address these intent-check notes and run all verification checks:\n` +
-      intentNotes.join("\n");
 
     // The item was claimed and moved to In Progress at the start (`plane-start`); the build starting is a progress comment.
     yield* planeProgress("build-started", `intent approved, building on branch ${wt.branch}`);
 
     const worktreeFailed = (detail: string, branch: string) => finish({ name: payload.name, outcome: "worktree-failed", worktreePath: "", branch, summary: detail });
     const baseMoved = () => endWith("worktree-failed", `branch ${wt.branch} does not start at the pinned base ${wt.baseSha}: its worktree was made from another commit`, workDir, wt.branch);
-    let implSummary = "";
+    implSummary = "";
     if (!useSlices) {
       const implWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
       const implLim = stageLimit("implement");
@@ -2284,6 +2293,7 @@ workflow(
       }),
     );
 
+    }
     // The proof loop. Each pass: commit what the builder left, capture the proof, run the dropped-asks check-in (when there is an owner intent and the head is one no check-in has covered),
     // verify, then the dual diff review. A check-in gap or a failed review starts a builder fix round. The first round of each kind fixes at once; from the second, `agent-check churn` judges the round against the
     // ones before (gaps and review keep separate rounds): progress fixes again, churn or "cannot tell" asks the owner (through the Coordinator thread). A time budget per kind stops a judge that never says churn.
