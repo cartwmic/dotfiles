@@ -1,6 +1,6 @@
 {
  "version": 1,
- "definition": "actual is the layer that refuses a breach of the rule's main prohibition today, not the layer it was meant for: a rule that only a model reads is 4. should_be is where it ought to be (1 codebase, 2 static analysis, 3 verification, 4 prose, 5 human review). A rule tagged 1-3 names an enforcer, path:line in this repo. Rules in seats/*.md and profile-personal.md carry an inline [tier: ...] tag; AGENTS.md rules and table rows are listed here by the sha256 of their whitespace-normalised text. max_lag is the count of rules whose actual is worse than should_be; it may only fall.",
+ "definition": "actual is the layer that refuses a breach of the rule's main prohibition today, not the layer it was meant for: a rule that only a model reads is 4. should_be is where it ought to be (1 codebase, 2 static analysis, 3 verification, 4 prose, 5 human review). A rule tagged 1-3 names an enforcer, path:line in this repo. Every rule is listed here, keyed by file and the sha256 of its whitespace-normalised text: the units of seats/*.md, profile-personal.md and AGENTS.md, and each table row. No rule file carries a [tier: ...] tag; the check fails on one. max_lag is the count of rules whose actual is worse than should_be; it may only fall.",
  "max_lag": 34,
  "notes": {
   "S-SCOUT-01": "The swarm model rows (Gemini 4 Hydrogen workers, Gemini 4 Neon synthesis) and the scout model line are prose. seats/models.json is read by the change, vouch and steward workflows for the seats it names (scout, reviewers, leads), and has no entry for swarm workers or swarm synthesis. should_be 3 is a launch check that the swarm's model is the one the table names.",
@@ -485,6 +485,946 @@
    "file": "canonical/instructions/AGENTS.md",
    "kind": "item",
    "text_sha256": "30bb0aebda24a9c92300b2db500405064c0f4cb88b2996b9cc86514393fc28b9",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-01",
+   "file": "seats/builder.md",
+   "kind": "paragraph",
+   "text_sha256": "dbb2afdb3ad155ec9e4d7558adc4602863ddb1a978e356b93490fb2cfd444af8",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-02",
+   "file": "seats/builder.md",
+   "kind": "paragraph",
+   "text_sha256": "ac764e6cd3f0fd60750fd22a2fa672754eb370fbc2e45f51a0fc0b27899c4394",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-03",
+   "file": "seats/builder.md",
+   "kind": "item",
+   "text_sha256": "a64316d4d90d58967c568b59c2837486bda58f952a70e8dca8471a2b7d3c059d",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-04",
+   "file": "seats/builder.md",
+   "kind": "item",
+   "text_sha256": "0e125bdad3b9fbcb3ecb4d596e0549d792fad84942ad3306cdae2c96437ccfb0",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-05",
+   "file": "seats/builder.md",
+   "kind": "item",
+   "text_sha256": "f90cc7c6802972ccbfe09695f9a831de503adfd0f2a90c37d89003f9d6b8acfc",
+   "actual": 3,
+   "should_be": 3,
+   "enforcer": "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl:1411",
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-06",
+   "file": "seats/builder.md",
+   "kind": "item",
+   "text_sha256": "fb6e177f3e136f200b8bf9ab8e7231da24b574c73a14af7dec60f1fe1ce0a756",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-07",
+   "file": "seats/builder.md",
+   "kind": "item",
+   "text_sha256": "da4fdf9fde8b3d48327bbec1346ca00ce3825525d4fc6904623d9fc3570049f1",
+   "actual": 2,
+   "should_be": 2,
+   "enforcer": "dot_local/bin/executable_pr-body-check.tmpl:104",
+   "audit_id": null
+  },
+  {
+   "id": "S-BUILDER-08",
+   "file": "seats/builder.md",
+   "kind": "item",
+   "text_sha256": "a9fb153eabf512fc31fe498624b7f45322aa9704fb962aaba1680e9027d1eb11",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-01",
+   "file": "seats/computer.md",
+   "kind": "paragraph",
+   "text_sha256": "ba0e6b5e1532b28d73192a56767878c7394472a778093674bb8149b0b0307c27",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-02",
+   "file": "seats/computer.md",
+   "kind": "paragraph",
+   "text_sha256": "2565cbc8a8aaaf4852bd22b82c359163a5083a85fa90732dd424402d09b3daeb",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-03",
+   "file": "seats/computer.md",
+   "kind": "item",
+   "text_sha256": "00f3df65c5f833121f43e650b2345749948cbcb91bb61fdd7ac3024e4f87f403",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-04",
+   "file": "seats/computer.md",
+   "kind": "item",
+   "text_sha256": "67fd6f49d69c8c07b112e8d40066a1af94e0d5eb391b7f883e3b77ac0c3c64a0",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-05",
+   "file": "seats/computer.md",
+   "kind": "item",
+   "text_sha256": "9923db8f806bffb405498838837fffd0871ea3ce509dadfc996d1340bf3034c7",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-06",
+   "file": "seats/computer.md",
+   "kind": "item",
+   "text_sha256": "915e148e7a0287368e2bf200600f349e7f7b8e28847c5c2b3333d65e3a59bc43",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COMPUTER-07",
+   "file": "seats/computer.md",
+   "kind": "item",
+   "text_sha256": "4c7118f87d1914648ee19ecba0d89eb4640ef98dd8f457779ceb043cdb96b5b3",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-01",
+   "file": "seats/coordinator.md",
+   "kind": "paragraph",
+   "text_sha256": "811c8e4d42339bada88239253466d6f8c2f5e2322580ea48d6df8977f79b68bf",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-02",
+   "file": "seats/coordinator.md",
+   "kind": "paragraph",
+   "text_sha256": "f0cfb5e370f6352dd7ea4309481049afb3075c913051a4e951cd26c6f51b3c7c",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-03",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "2fd81a75704a6ea39d4a962d52dc0791ddcfa19c673bd6ed67ba34a46ffb9868",
+   "actual": 3,
+   "should_be": 3,
+   "enforcer": "dot_local/share/agent-harness/seats/seats.json:63",
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-04",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "1ba8cb95c6bb09681e431f2ff1856c7663a93011fe402b19472da0d49d7d13b4",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-05",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "ccb2d60cc30a86f31383e35bcc57f77ec4138e4d3c686eeb75afb77d2973b46f",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-06",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "a1604e2252e522bd058188d27799c0513b21b2eb38f6fc314fba38db0f440d0f",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-07",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "9ee48a4b5c882d707ab13f04b2e6d5dc177a50c5402403f31126da146f277c3d",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-08",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "fd1a434d4710e85b280bd8bc3ebfec533eda8a2de8961814f0a786f9767d8788",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-09",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "80ed374fc215e3d968f747ede50942372206c563ce791c56958e477eb68e023e",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-10",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "396d62b62341f90cf79530706da714b68a125b26271453c8bc7e4bda0dd81e7f",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-11",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "a4dd29005b88c49ca4d91bed54f9b937cebfd3a9a6b5032f4cd41be3786a6d9f",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-12",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "16ae1fc38c681de02d4d1096ac0a08826ad09da0df5d971f9f43664c6910f575",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-13",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "5a84496aac1c38870da9f368ea8326cee1d86f7e87fb22e55c4919f6836af788",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-14",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "d0058f574e171376c69fac46ada967966a5657ec73ee4fd674e21385ed4857d3",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-15",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "5617c51ffaa571739310a164c925412019f5c2a1da87a0c95170bb9891864ca5",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-16",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "9e6980977145dba127662fd96d9e25aef19d9721ab45966f2a566c24fa4ce55d",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-17",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "dc957979a6c9e29856299808fb48572269427f39ae7d36efaf7af87eecb0f0cd",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-18",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "070a215fedae0503a66f1d3dd6fc9500dfebee61fc1ea2cdf2d902c293d73b42",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-01",
+   "file": "seats/lead.md",
+   "kind": "paragraph",
+   "text_sha256": "50ea7c6ede60df326ea0b2e5790e37ee18780a63e0708fc7616c556209828e87",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-02",
+   "file": "seats/lead.md",
+   "kind": "paragraph",
+   "text_sha256": "ce4fd36313f697fd0b20bbf6d9a63523e41fbf8c6898fe56c02c49f582fd62a6",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-03",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "b8fcf41443cfe571dd016a8e55fc57247a7c93b177a94f3f80b1713c6636b276",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-04",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "c7785b0566a074c12676693dd6c1fa459348c5a68cc308f0665c4f83c2cd8112",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-05",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "449e498ef258ed4b77d09ec2a27aa721b8264c8666e89f398844d17073a0b3d2",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-06",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "be8613ac023430d80d93c82ab0184c93e8ab33de07ac5c86dd45df557e525694",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-07",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "2fdf6c3556ddda43f210565f988436be29eed5edb07cbba06cf92d3ee66dc306",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-08",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "9919cf038ff2801720131646cf9ce3900cc80aadb8f92926a868af20943a911b",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-09",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "fdc0b23cee031c246bd2c777474c88ed31e9eddc0bef6f4911c9a54a22af006e",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-10",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "ea97f6fa9bad6c09e0584a526d4937bfd75ef9678f7c053af5e9c7abe33426df",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-11",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "69721c481e0a12a4cad607215315ec8be4c744ea0c6a8f495454398ca9e0a13e",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-12",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "673d84171cdef4146bbbe39dcc57e2a7bb75ee313769293f17e3c204f2613365",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-13",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "78ba13783f29facb86faf58608cd65ba8604d33384e2bb040c95aed7ce0a74e0",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-14",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "5dd9e46e048c11c43f1a6987d2537c7d44220ce974f378548a0d5d3e4921cc60",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-15",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "c169c110a6420ec1506ef41245f39b57eba3266b92c3733f61d9d857582d620d",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-16",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "b5d480223211236c35e6d29f3d1e67e196b9c98e6b761595eda23f1cb11b2efa",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-01",
+   "file": "seats/planner.md",
+   "kind": "paragraph",
+   "text_sha256": "811c8e4d42339bada88239253466d6f8c2f5e2322580ea48d6df8977f79b68bf",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-02",
+   "file": "seats/planner.md",
+   "kind": "paragraph",
+   "text_sha256": "be8d4cf449749123aeea10270250c97a8a5616b2d77fd0ab20220610167ae9ff",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-03",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "9a98670aa58dd71dca5d767404e68aeb0ff40683d8628506fde5eb42ec49caff",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-04",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "10631abf64992bb6eb8dd54874e88b60fb728fd66cdee256614588671de2d8e0",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-05",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "5e2aa5e296e6c4be220706f5db636612dff644d1ed5fc791b101bd901bfeb526",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-06",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "241b622df98d1e53306a4f5798cafbec33950fa8ed0c7012344b58832686f24b",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-07",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "654332059e6e5d19872619e9f007f4b989bb7250509612cf021fcabf62ac5839",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-08",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "2713121f9f0d7770a0807b37e61257763f99772920e711e9fc48e3cf65c4c3f8",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-PLANNER-09",
+   "file": "seats/planner.md",
+   "kind": "item",
+   "text_sha256": "f89d8db7d372caf8e350bab878e4a2b7e74c3586095f007684b9d80e692de9df",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-01",
+   "file": "seats/reviewer.md",
+   "kind": "paragraph",
+   "text_sha256": "6309d7fdfce59103ba3eece3f6e2d246e5402103e73451dd69a55caf55bba379",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-02",
+   "file": "seats/reviewer.md",
+   "kind": "paragraph",
+   "text_sha256": "aeacaaf480874db363b5aacdb5871acfe9d4ce97490d46ebaf00cf26a3284d56",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-03",
+   "file": "seats/reviewer.md",
+   "kind": "item",
+   "text_sha256": "9bbf28d9165b13ec2b836aaba96e72bcb126c7efadd1c9cd9ae4ffba5e615dc8",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-04",
+   "file": "seats/reviewer.md",
+   "kind": "item",
+   "text_sha256": "ee594f94f723bbac62a40eb449e0becb8431589fae8f0116ec46401a0739a14c",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-05",
+   "file": "seats/reviewer.md",
+   "kind": "item",
+   "text_sha256": "cd2a2d6dd190192b7e72643409ee9b759cff3cea9c9d06a0acdcd2ef653f9c21",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-06",
+   "file": "seats/reviewer.md",
+   "kind": "item",
+   "text_sha256": "68629961fb777245db1ff873c3f715c1987c3dc2a51368ea3630da19d1efa6ef",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-07",
+   "file": "seats/reviewer.md",
+   "kind": "item",
+   "text_sha256": "d090bdd8876cd95124f9deeec05d24422c05d36e578b179bf89c563794fa90b6",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-REVIEWER-08",
+   "file": "seats/reviewer.md",
+   "kind": "item",
+   "text_sha256": "6f3689a0de2cf7265a85707904c7be24d8cec4c1a1c8cd56f9e3d23a121194d1",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-01",
+   "file": "seats/scout.md",
+   "kind": "paragraph",
+   "text_sha256": "36104c1fdae0c2754e64d6ed93afdbbe066c7d3384eabffe65d87b0fc39f1ee5",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": "R16"
+  },
+  {
+   "id": "S-SCOUT-02",
+   "file": "seats/scout.md",
+   "kind": "paragraph",
+   "text_sha256": "a98ff1011cb36d99ca2c214fc6552ddcf7614c038b7f216c489164bc16f63f32",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-03",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "afce4cbaf24f86da361e5b64106bea981d6ba8cd64d77bec0a8978fd61afa4a2",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-04",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "d43cf9930865db15f751165217255628ec4808e0e0acd80bbe8cc1db88c03cd6",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-05",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "bd72f9c07f17391de1c81a956c975488a6ffcd3272884e66da4d5a76ac87d082",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-06",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "19caa67f144ea5213ea72616e846da2e0f568e81a1d0295ff2122f45818343fb",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-07",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "d4a237917137a387e5b668c6a07d3c383ad645d415f7a9d2723ffce677afab23",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-09",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "3e9a3780899f7dd57560a00032f08459b2ebe5885234a3527cab242e3da3177e",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-SCOUT-08",
+   "file": "seats/scout.md",
+   "kind": "item",
+   "text_sha256": "e330e3401fab2c225a48aece5d4b5cdbf0cc90dc2a48b77402b1087cfcaca9b2",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-01",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "714642fc6c26dacc330f82aab18d4cebf8321c38d6d803728f00d0760ead9c4f",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-02",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "b1b3906e45de905f56e136a096d66ac5a2e61f4146c87f5e263f3136335da842",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-03",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "f988fc33da7d0e1e30414f41fcf7424b48fc2191dfd2ac24aa72cddd82db42fb",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-23",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "9acae347b8f7ce5c7c25606f9fe7cb796b6e7ce8c771799c67bea9ab1815841d",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-24",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "60c02d1012167c66630bb9df6862e841e3c527fc9069a1955d30e443f23c7a5d",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-26",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "65db1ea938462af61087b0f2fc3bd59d2b1a372f929c6f54fc4dde6b41ac99cf",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-27",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "b5b29c66d4bcf066e8141d1d806f03cb51c24f59dc881f4a4a5d4fbd48729d79",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-29",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "25e6f7009ca7693d2c4d072b82fef187b9e9833fa9cab8c55244bb4425273599",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-28",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "69ea035e63641e621a139c4b3d3c6c270baddcee9ded768c0349a4bfb9a28304",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-04",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "2c3ecec940dcf6b1d2f234ee889ce51059b927c79dc2dce36d27267828ec8df1",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-14",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "6e5d9d56a83b3a2ad4a6823e2bd888fa8ffa44e903c45877887df909eb959201",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-15",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "1186e8b700a3f49e4f9e80ae175dc2ed0c9bbc3ecce6404f83bb51ccdc59b1c2",
+   "actual": 4,
+   "should_be": 3,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-16",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "47a49f335cea5791ff9e88b6e720ffba0ad50eb33e64b92d8c716d304c33d2c3",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-17",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "9e569cfdebc4e9c0d64924768b7601d2b62443b8ad45335419774127abcf9493",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-18",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "39f34a6b925a736294f95099271761cbc687be0d02ed22379d0d54beb72d8359",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-19",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "d141e5e28f5121d494b86c932ee2cef534fe073497e11c8ff54d087d6b8236a6",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-21",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "item",
+   "text_sha256": "0eb66aeb8724add0b589fef7b4a45955344065c54a6e0002580553140733ecfd",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-22",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "426160dd2d3373d216d074c4da2e6b2717a601ecf51f8c4a256105bf12daa70f",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "P-25",
+   "file": "canonical/instructions/profile-personal.md",
+   "kind": "paragraph",
+   "text_sha256": "b3c0547a6b73c1b4b2cfd65df50c05f711415076f4156eac7b21b458497ef493",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,

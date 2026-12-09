@@ -22,15 +22,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ask_ban  # noqa: E402
 from harness_lib import REPO, run_harness, workflow_source  # noqa: E402
 
-PROFILE = REPO / "dot_local/share/agent-harness/canonical/instructions/profile-personal.md"
-COORDINATOR = REPO / "dot_local/share/agent-harness/seats/coordinator.md"
+sys.path.insert(0, str(REPO / "tests/vouch"))
+import rule_tiers  # noqa: E402
 
 
-def rule_spans(path, rule_id):
-    """The inline code spans of one rule line (the rule is one line; its commands are `spans`), found by rule id."""
-    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if f"id={rule_id}]" in l]
-    assert len(lines) == 1, f"{rule_id}: expected one rule line, got {len(lines)}"
-    return re.findall(r"`([^`]+)`", lines[0])
+def rule_spans(rule_id):
+    """The inline code spans of one rule (its commands are `spans`), found by its id in seats/rule-tiers.json."""
+    rows, _, _ = rule_tiers.records(REPO)
+    found = [r for r in rows if r["id"] == rule_id]
+    assert len(found) == 1, f"{rule_id}: expected one rule, got {len(found)}"
+    return re.findall(r"`([^`]+)`", found[0]["text"])
 
 
 def one_span(spans, start, exact=False):
@@ -41,8 +42,8 @@ def one_span(spans, start, exact=False):
 
 def rule_commands():
     """The answer and start commands as the rules write them: P-26's note + signal and S-COORDINATOR-16's input + start and gate signal."""
-    p26 = rule_spans(PROFILE, "P-26")
-    c16 = rule_spans(COORDINATOR, "S-COORDINATOR-16")
+    p26 = rule_spans("P-26")
+    c16 = rule_spans("S-COORDINATOR-16")
     out = {
         "p26": {"open": one_span(p26, "F=$(mktemp /tmp/decision-note."), "close": one_span(p26, "DECISION_NOTE_END", True), "signal": one_span(p26, "t3 workflow signal --run <runId>")},
         "c16": {
