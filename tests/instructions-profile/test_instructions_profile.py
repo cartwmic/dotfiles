@@ -103,7 +103,7 @@ PERSONAL_ESCALATION = (
 # Personal only (profile-personal.md, P-26 to P-29): Main lists and answers the decision cards from a chat turn. The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = (
-    "id=P-26", "id=P-27", "id=P-28",
+    '**"What\'s open?"**', '**"What happened?"**', "When the decision inbox is switched off",
     "t3 workflow questions --kind decision --json",
     "jq -nc --arg c", "--rawfile r", "DECISION_NOTE_END",
     "t3 workflow signal --run <runId> --wait <name> --id ans-<runId>-<n>",
@@ -263,7 +263,6 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(PERSONAL_ESCALATION), int(profile == "personal"))
                     self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
-                    self.assertEqual(text.count("[tier: actual=4 should=4 id=P-24]"), int(profile == "personal"))
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), int(profile == "personal"))
                     for token in MAIN_INBOX_TOKENS:
                         self.assertGreaterEqual(text.count(token), int(profile == "personal"), token)
@@ -285,6 +284,15 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
         for token in MAIN_INBOX_TOKENS:
             self.assertIn(token, text)
+
+    def test_no_render_carries_tier_tags(self):
+        # The labels live in seats/rule-tiers.json. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
+        cases = [(name, profile, template) for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items() for profile in ("personal", "axon-work-computer", "termux")]
+        cases.append(("gemini", "personal", GEMINI))
+        self.assertEqual(len(cases), 16)
+        for name, profile, template in cases:
+            with self.subTest(harness=name, profile=profile):
+                self.assertNotIn("[tier:", render(template, profile))
 
     def test_the_dogfood_rule_is_in_every_render_once(self):
         # Presence and count only: this pins the text, it does not (and cannot) check that a plan obeys it.
@@ -314,7 +322,6 @@ class InstructionProfileTests(unittest.TestCase):
             with self.subTest(harness=name):
                 text = render(template, "personal")
                 self.assertEqual(text.count(MAIN_RULE), 1)
-                self.assertEqual(text.count("id=P-19]"), 1)
                 self.assertNotIn(OLD_MAIN_RULE, text)
                 section = text[text.index(SEAT_HEADING):text.index("## Bar table")]
                 self.assertIn("| Main | Gemini 4 Neon |", section)

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
@@ -38,26 +39,26 @@ class SeatRules(unittest.TestCase):
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
 
     def test_planner_and_lead_inventory_live_workflows_skills_and_commands_before_planning(self):
-        self.need("planner", ('- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`). [tier: actual=4 should=4 id=S-PLANNER-08]',))
+        self.need("planner", ('- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`).',))
         self.need("lead", INVENTORY)
-        self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (`S-LEAD-10`). [tier: actual=4 should=4 id=S-COORDINATOR-10]',))
+        self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (`S-LEAD-10`).',))
 
     def test_lead_and_coordinator_route_audit_swarms_to_scouts_with_hindsight_and_qmd_context(self):
         self.need("lead", SWARM)
         self.need("coordinator", SWARM)
-        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (`S-LEAD-11`). [tier: actual=4 should=4 id=S-COORDINATOR-09]',))
+        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (`S-LEAD-11`).',))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
-        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (`S-LEAD-12`). [tier: actual=4 should=3 id=S-COORDINATOR-11]',))
+        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (`S-LEAD-12`).',))
         self.need("planner", ("vouched",))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
         self.need("reviewer", ("vouch", "never the writer", "file-sha256", "FAIL"))
 
     def test_the_dedupe_pointers_carry_their_rule(self):
-        self.need("lead", ('- Prefer safe parallel work (disjoint slices in isolated worktrees, parallel reviewers; serialize overlaps): canonical rule in `profile-personal.md` (`P-02`). [tier: actual=4 should=4 id=S-LEAD-15]',))
-        self.need("coordinator", ('- Prefer safe parallel work and brief leads to do the same: canonical rule in `profile-personal.md` (`P-02`). [tier: actual=4 should=4 id=S-COORDINATOR-15]', '- Decisions for Michael are cards, not messages to Main (`profile-personal.md` `P-24`).'))
+        self.need("lead", ('- Prefer safe parallel work (disjoint slices in isolated worktrees, parallel reviewers; serialize overlaps): canonical rule in `profile-personal.md` (`P-02`).',))
+        self.need("coordinator", ('- Prefer safe parallel work and brief leads to do the same: canonical rule in `profile-personal.md` (`P-02`).', '- Decisions for Michael are cards, not messages to Main (`profile-personal.md` `P-24`).'))
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.
@@ -78,7 +79,7 @@ class SeatRules(unittest.TestCase):
     def test_the_coordinator_opens_decisions_as_cards_and_keeps_the_way_back(self):
         # S-COORDINATOR-16 (the decision inbox): the Coordinator always starts `decision` (it never reads the switch), a key is unique, a flagged answer is not acted on, only an answer from an allow-listed door (Main, or a client that is not a thread) counts, urgent is one message.
         self.need("coordinator", (
-            "id=S-COORDINATOR-16", "Always start `decision`", "<short-name>-<yyyymmdd>-<n>", "already ended",
+            "Always start `decision`", "<short-name>-<yyyymmdd>-<n>", "already ended",
             "DECISION_INPUT_END", "t3 workflow start decision --key", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
             "coordinator ask open", "t3 workflow signal --run <run id>", "--rawfile r",
             "ONE shell command", '; rc=$?; rm -f "$F"; (exit "$rc")', "Delivered.", "Already delivered.",
@@ -88,16 +89,16 @@ class SeatRules(unittest.TestCase):
         for gone in ("t3 workflow store list", "do not start"):
             self.assertNotIn(gone, rules("coordinator"), "the Coordinator does not read the inbox switch: the workflow sends the off message itself")
         for seat in ("lead", "planner", "builder", "scout", "reviewer", "computer"):
-            self.assertNotIn("id=S-COORDINATOR-16", rules(seat))
+            self.assertNotIn("Always start `decision`", rules(seat))
 
     def test_a_lead_settles_its_own_thread_at_closeout_and_the_coordinator_covers_a_miss(self):
         # The close mark (S-LEAD-16, S-COORDINATOR-17): a lead's T3 thread is the workstream record, unsettled is open and settled is closed. The tool call is the contract: T3's CLI has no settle.
         self.need("lead", (
-            "id=S-LEAD-16", "open while it is unsettled, closed once it is settled", '`t3_thread_organize` with `action: "settle"` and no `threadId`',
+            "open while it is unsettled, closed once it is settled", '`t3_thread_organize` with `action: "settle"` and no `threadId`',
             "Do not settle while you wait on an answer, a run or a helper", "A later message to the thread reopens it by itself", "settle again when that work is done",
         ))
         self.need("coordinator", (
-            "id=S-COORDINATOR-17", '`t3_thread_organize` with `action: "settle"` and the lead\'s `threadId`',
+            '`t3_thread_organize` with `action: "settle"` and the lead\'s `threadId`',
             "Never settle a lead thread that still has an open decision, run, helper or pull request",
         ))
         for seat in ("planner", "builder", "scout", "reviewer", "computer"):
@@ -105,7 +106,7 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):
         # Where the view finds a workstream (S-COORDINATOR-18) and how a run is tied to it (S-LEAD-14): `fleet-view` joins a run to the thread it reports to, so a lead names its own thread, not the Coordinator's.
-        self.need("coordinator", ("id=S-COORDINATOR-18", "Start every lead as a top-level thread on the lead seat in the `personal hq` T3 project", "`leads_outside_hq`"))
+        self.need("coordinator", ("Start every lead as a top-level thread on the lead seat in the `personal hq` T3 project", "`leads_outside_hq`"))
         self.need("lead", ("pass `notifyThreadId`: your own thread id, never the Coordinator's", "the run is listed under your workstream"))
         self.assertNotIn("or the pinned Coordinator thread's", rules("lead"), "a lead no longer hands its runs to the Coordinator's thread")
 
@@ -157,10 +158,14 @@ class RuleTiers(unittest.TestCase):
             rows, _, sidecar = rule_tiers.records(REAL)
             self.assertEqual([(l["total"], l["lag"]) for l in lines], [(len(rows), sidecar["max_lag"])] * 2)
             self.assertIn("4>3", lines[0]["matrix"])
+            for line in lines:
+                self.assertEqual((line["event"], line["tags_in_files"]), ("report", 0))
+                playbook = sum(len((REAL / rule_tiers.BASE / f).read_bytes()) for f in rule_tiers.PLAYBOOK_FILES)
+                self.assertEqual(line["playbook_bytes"], playbook, "computed from the files, not a fixed number")
 
-    def test_agents_md_is_untouched_by_the_labels_so_the_work_render_is_too(self):
-        self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / "canonical/instructions/AGENTS.md").read_text(encoding="utf-8"))
-        self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / "canonical/instructions/profile-work.md").read_text(encoding="utf-8"))
+    def test_no_rule_file_carries_a_tier_tag(self):
+        for name in rule_tiers.NO_TAG_FILES:
+            self.assertNotIn("[tier:", (REAL / rule_tiers.BASE / name).read_text(encoding="utf-8"), name)
 
     def test_the_command_line_check_exits_0_when_whole(self):
         done = inproc.run(Path(rule_tiers.__file__), "check", timeout=60)
@@ -175,13 +180,16 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
         base = self.repo / rule_tiers.BASE
-        for name in rule_tiers.INLINE_FILES + rule_tiers.SIDECAR_FILES + (rule_tiers.SIDECAR, "canonical/instructions/profile-work.md"):
+        for name in rule_tiers.RULE_FILES + (rule_tiers.SIDECAR, "canonical/instructions/profile-work.md"):
             (base / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / rule_tiers.BASE / name, base / name)
         for enforcer in {r["enforcer"].split(":")[0] for r in rule_tiers.records(REAL)[0] if r["enforcer"]}:
             (self.repo / enforcer).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / enforcer, self.repo / enforcer)
         self.base = base
+        log = patch.dict(os.environ, {"RULE_TIERS_LOG": str(self.repo / "rule-tiers.jsonl")})
+        log.start()
+        self.addCleanup(log.stop)
 
     def edit(self, name, old, new, count=1):
         path = self.base / name
@@ -195,6 +203,19 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         change(data)
         path.write_text(json.dumps(data, indent=1), encoding="utf-8")
 
+    def set_rule(self, rule_id, **fields):
+        def change(data):
+            entry = next(e for e in data["rules"] if e["id"] == rule_id)
+            entry.update(fields)
+        self.sidecar(change)
+
+    def unit_of(self, rule_id):
+        entry = next(e for e in json.loads((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"))["rules"] if e["id"] == rule_id)
+        for unit in rule_tiers.units(entry["file"], (self.base / entry["file"]).read_text(encoding="utf-8")):
+            if unit.sha == entry["text_sha256"]:
+                return entry, unit
+        raise AssertionError("no unit holds %s" % rule_id)
+
     def problems(self):
         return rule_tiers.check(self.repo)
 
@@ -207,13 +228,13 @@ class RuleTiersCatchBreaches(unittest.TestCase):
 
     def test_a_new_untagged_rule_in_a_seat_file(self):
         self.edit("seats/builder.md", "- Report exactly what you ran", "- A brand new rule nobody labelled.\n- Report exactly what you ran")
-        self.assertProblem("no tier tag")
+        self.assertProblem("no label")
 
     def test_a_new_untagged_paragraph_and_an_unlabelled_table_row(self):
         self.edit("canonical/instructions/profile-personal.md", "## Bar table", "A new paragraph of rules.\n\n## Bar table")
         self.edit("canonical/instructions/profile-personal.md", "| Scout | Haiku", "| Spy | Haiku 5.5 xhigh |\n| Scout | Haiku")
         found = self.problems()
-        self.assertTrue(any("A new paragraph" in p and "no tier tag" in p for p in found), found)
+        self.assertTrue(any("A new paragraph" in p and "no label" in p for p in found), found)
         self.assertTrue(any("Spy" in p and "no label" in p for p in found), found)
 
     def test_an_edit_anywhere_in_a_sidecar_rule_orphans_it(self):
@@ -222,30 +243,35 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertTrue(any("Voice." in p and "no label" in p for p in found), found)
         self.assertTrue(any("orphaned" in p for p in found), found)
 
-    def test_a_new_rule_in_agents_md_needs_a_sidecar_entry_and_not_an_inline_tag(self):
+    def test_a_new_rule_in_agents_md_needs_a_sidecar_entry(self):
         self.edit("canonical/instructions/AGENTS.md", "## The bar", "A new rule for every harness.\n\n## The bar")
         self.assertProblem("no label")
-        self.edit("canonical/instructions/AGENTS.md", "A new rule for every harness.", "A new rule for every harness. [tier: actual=4 should=4 id=A-99]")
-        self.assertProblem("belongs in the sidecar")
+
+    def test_a_tier_tag_reappearing_in_a_rule_file_fails(self):
+        self.edit("seats/builder.md", "- Report exactly what you ran", "- Report exactly what you ran [tier: actual=4 should=4 id=S-BUILDER-99]")
+        self.assertProblem("a [tier: ...] tag in a rule file")
+        self.edit("seats/builder.md", " [tier: actual=4 should=4 id=S-BUILDER-99]", "")
+        self.edit("canonical/instructions/AGENTS.md", "## The bar", "## The bar [tier: actual=4 should=4 id=A-99]")
+        self.assertProblem("a [tier: ...] tag in a rule file")
 
     def test_a_tier_outside_1_to_5(self):
-        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=6 should=4 id=S-SCOUT-04")
+        self.set_rule("S-SCOUT-04", actual=6)
         self.assertProblem("tiers must be 1-5")
-        self.edit("seats/scout.md", "actual=6 should=4 id=S-SCOUT-04", "actual=four should=4 id=S-SCOUT-04")
-        self.assertProblem("must be numbers")
+        self.set_rule("S-SCOUT-04", actual="four")
+        self.assertProblem("must be an integer 1-5")
 
     def test_a_target_worse_than_today(self):
-        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=4 should=5 id=S-SCOUT-04")
+        self.set_rule("S-SCOUT-04", should_be=5)
         self.assertProblem("the target (should=5) is worse than today (actual=4)")
 
     def test_a_tier_1_to_3_without_a_real_enforcer(self):
-        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=3 should=3 id=S-SCOUT-04")
+        self.set_rule("S-SCOUT-04", actual=3, should_be=3)
         self.assertProblem("needs an enforcer")
-        self.edit("seats/scout.md", "actual=3 should=3 id=S-SCOUT-04", "actual=3 should=3 id=S-SCOUT-04 enf=no/such/file.py:3")
+        self.set_rule("S-SCOUT-04", enforcer="no/such/file.py:3")
         self.assertProblem("no such file")
-        self.edit("seats/scout.md", "enf=no/such/file.py:3", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999")
+        self.set_rule("S-SCOUT-04", enforcer="dot_local/bin/executable_pr-body-check.tmpl:99999")
         self.assertProblem("the file has no such line")
-        self.edit("seats/scout.md", "enf=dot_local/bin/executable_pr-body-check.tmpl:99999", "enf=dot_local/bin/executable_pr-body-check.tmpl:104")
+        self.set_rule("S-SCOUT-04", enforcer="dot_local/bin/executable_pr-body-check.tmpl:104")
         self.assertEqual(self.problems(), [])
 
     def test_a_tier_3_enforcer_file_that_is_removed(self):
@@ -253,14 +279,20 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertProblem("no such file")
 
     def test_a_duplicate_id_and_a_bad_id(self):
-        self.edit("seats/scout.md", "id=S-SCOUT-05", "id=S-SCOUT-04")
+        self.set_rule("S-SCOUT-05", id="S-SCOUT-04")
         self.assertProblem("id S-SCOUT-04 is used 2 times")
-        self.edit("seats/scout.md", "id=S-SCOUT-06", "id=lowercase")
+        self.set_rule("S-SCOUT-06", id="lowercase")
         self.assertProblem("must look like")
 
+    def test_a_stray_or_missing_sidecar_key_fails(self):
+        self.set_rule("S-SCOUT-04", colour="red")
+        self.assertProblem("unknown key(s) colour")
+        self.sidecar(lambda d: next(e for e in d["rules"] if e["id"] == "S-SCOUT-04").pop("should_be"))
+        self.assertProblem("missing key(s) should_be")
+
     def test_the_hydrogen_line_losing_its_audit_label(self):
-        self.edit("seats/scout.md", " audit=R16", "")
-        self.assertProblem("carries audit=R16")
+        self.set_rule("S-SCOUT-01", audit_id=None)
+        self.assertProblem("needs audit_id=R16")
 
     def test_the_audited_text_moving_away_from_its_label(self):
         self.edit("canonical/instructions/AGENTS.md", "Replies to me.", "Replies.")
@@ -269,7 +301,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertTrue(any("orphaned" in p for p in found), found)
 
     def test_lag_above_max_lag(self):
-        self.edit("seats/scout.md", "actual=4 should=4 id=S-SCOUT-04", "actual=4 should=3 id=S-SCOUT-04")
+        self.set_rule("S-SCOUT-04", should_be=3)
         self.assertProblem("lag is %d, above max_lag %d" % (json.loads((self.base / rule_tiers.SIDECAR).read_text())["max_lag"] + 1, json.loads((self.base / rule_tiers.SIDECAR).read_text())["max_lag"]))
 
     def test_a_note_for_an_id_nobody_has(self):
@@ -280,9 +312,40 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.sidecar(lambda d: d["rules"].append({"id": "A-99", "file": "canonical/instructions/AGENTS.md", "kind": "paragraph", "text_sha256": "0" * 64, "actual": 4, "should_be": 4, "enforcer": None, "audit_id": None}))
         self.assertProblem("A-99 is orphaned")
 
-    def test_a_tag_with_a_stray_token(self):
-        self.edit("seats/scout.md", "id=S-SCOUT-04]", "id=S-SCOUT-04 colour=red]")
-        self.assertProblem("is not one of")
+    def test_fault_1_a_deleted_label_fails_the_check(self):
+        self.sidecar(lambda d: d.update(rules=[e for e in d["rules"] if e["id"] != "S-SCOUT-04"]))
+        self.assertProblem("no label")
+
+    def test_fault_3_an_unconfirmed_rekey_writes_nothing_and_the_check_stays_red(self):
+        entry, unit = self.unit_of("S-SCOUT-04")
+        self.edit("seats/scout.md", unit.text, "- Always verify timestamps in UTC.")
+        before = (self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8")
+        code, text = rule_tiers.rekey(self.repo)
+        self.assertEqual(code, 1, text)
+        self.assertIn("S-SCOUT-04", text, "the proposed pair is shown")
+        self.assertEqual((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"), before, "nothing written without --yes or --pair")
+        self.assertProblem("orphaned")
+        record = json.loads((self.repo / "rule-tiers.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((record["event"], record["outcome"], record["exit_code"]), ("rekey", "preview", 1))
+
+    def test_rekey_pair_keeps_the_label_and_the_check_goes_green(self):
+        entry, unit = self.unit_of("S-SCOUT-04")
+        self.edit("seats/scout.md", unit.text, unit.text + " Check it twice.")
+        code, _ = rule_tiers.rekey(self.repo, pair_ids=["S-SCOUT-04"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.problems(), [])
+        after, _ = self.unit_of("S-SCOUT-04")
+        self.assertEqual({k: after[k] for k in ("id", "actual", "should_be", "enforcer", "audit_id")}, {k: entry[k] for k in ("id", "actual", "should_be", "enforcer", "audit_id")})
+        self.assertNotEqual(after["text_sha256"], entry["text_sha256"])
+        record = json.loads((self.repo / "rule-tiers.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((record["outcome"], record["exit_code"], record["requested_ids"]), ("ok", 0, ["S-SCOUT-04"]))
+        self.assertEqual([r["id"] for r in record["rekeyed"]], ["S-SCOUT-04"])
+
+    def test_rekey_refuses_an_id_that_is_not_a_pending_pair(self):
+        before = (self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8")
+        code, _ = rule_tiers.rekey(self.repo, pair_ids=["S-GONE-01"])
+        self.assertEqual(code, 2)
+        self.assertEqual((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"), before)
 
 
 if __name__ == "__main__":

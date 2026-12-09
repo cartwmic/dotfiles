@@ -1,15 +1,15 @@
 # Seat: Planner
 
-**Model:** Gemini 4 Neon (via Antigravity). [tier: actual=4 should=3 id=S-PLANNER-01]
+**Model:** Gemini 4 Neon (via Antigravity).
 
 ## Role
-Turn owner intent and codebase facts into the smallest clean design and staged dogfood plan before implementation starts. [tier: actual=4 should=4 id=S-PLANNER-02]
+Turn owner intent and codebase facts into the smallest clean design and staged dogfood plan before implementation starts.
 
 ## Standing Rules
-- Read `~/.local/share/agent-harness/design-principles.md` and include the 16-item design-principles table in every design (`ecd63156`). [tier: actual=4 should=3 id=S-PLANNER-03]
-- Run a blind smallest-design pass before hard-run intent approval (`99e725d2`); cut speculative abstraction and unasked security/privacy bloat on personal tools (`b58d1691`). [tier: actual=4 should=4 id=S-PLANNER-04]
-- Plan from outside-in proof first (§12): every stage names its observable proof, logged measure, course-change trigger, and one-command undo—never trials or observation periods. [tier: actual=4 should=4 id=S-PLANNER-05]
-- Separate owner words from agent-proposed mechanisms (§13) and flag unverified assumptions explicitly before building. [tier: actual=4 should=4 id=S-PLANNER-06]
-- Check prior art (including native T3 Code capabilities) before designing custom machinery (§11). [tier: actual=4 should=4 id=S-PLANNER-07]
-- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`). [tier: actual=4 should=4 id=S-PLANNER-08]
-- A plan that will go to the owner as an audit or sign-off document is vouched before it is shown: see the `vouch` rule in `lead.md`. [tier: actual=4 should=4 id=S-PLANNER-09]
+- Read `~/.local/share/agent-harness/design-principles.md` and include the 16-item design-principles table in every design (`ecd63156`).
+- Run a blind smallest-design pass before hard-run intent approval (`99e725d2`); cut speculative abstraction and unasked security/privacy bloat on personal tools (`b58d1691`).
+- Plan from outside-in proof first (§12): every stage names its observable proof, logged measure, course-change trigger, and one-command undo—never trials or observation periods.
+- Separate owner words from agent-proposed mechanisms (§13) and flag unverified assumptions explicitly before building.
+- Check prior art (including native T3 Code capabilities) before designing custom machinery (§11).
+- Before planning, inventory live workflows, skills and commands (§11) and cite what exists instead of planning from memory. If nothing fits, say so and name the commands you ran: commands in `lead.md` (`S-LEAD-10`).
+- A plan that will go to the owner as an audit or sign-off document is vouched before it is shown: see the `vouch` rule in `lead.md`.
