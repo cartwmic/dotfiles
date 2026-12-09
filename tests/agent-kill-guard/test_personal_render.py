@@ -3,6 +3,7 @@
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
 """
+import importlib.util
 import os
 import py_compile
 import re
@@ -18,6 +19,20 @@ from old_suite import pruned  # noqa: E402
 import hooks_render  # noqa: E402
 
 DEAD = re.compile(r"bash_engine_rule|BASH_ENGINE|bash-engine|ENGINE_OVERRIDE|ENGINE_WRITES|ENGINE_FIX|ENGINE_NOT_BUILT|_engine_write|loop-engine")
+
+
+def _load_personal_bash_rules():
+    """bash_rules.py as the personal profile renders it, under its own module name, so the work module other tests import as `bash_rules` is left alone."""
+    hooks = hooks_render.hooks_dir("personal")
+    sys.path.insert(0, str(hooks))  # its sibling imports (refuse_pattern_kill, gh_surface) resolve from the same folder
+    try:
+        spec = importlib.util.spec_from_file_location("bash_rules_personal", hooks / "bash_rules.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["bash_rules_personal"] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(hooks))
+    return module
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
@@ -46,10 +61,25 @@ class PersonalRender(unittest.TestCase):
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
         self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
+    # The three lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
+    REWORDED = {
+        "              a table in a Proven section, a Decisions: line, ask/decision/grant or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a":
+            "              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a",
+        "              names kgate and a throwaway namespace on the homelab cluster. Read-only commands (`docker ps`, `images`,":
+            "              names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,",
+        '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster "':
+            '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
+    }
+
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
-        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line)."""
+        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the three REWORDED lines."""
         work = set(self.work.splitlines())
-        self.assertEqual([l for l in self.strip_switch(self.personal).splitlines() if l not in work and not l.startswith(("RULES = (", '"""Fourteen refusals', '"""Thirteen refusals'))], [])
+        personal = set(self.personal.splitlines())
+        for personal_line, work_line in self.REWORDED.items():
+            self.assertIn(personal_line, personal)
+            self.assertIn(work_line, work)
+        lines = [self.REWORDED.get(l, l) for l in self.strip_switch(self.personal).splitlines()]
+        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Fourteen refusals', '"""Thirteen refusals'))], [])
 
     @staticmethod
     def strip_switch(text):
@@ -62,6 +92,69 @@ class PersonalRender(unittest.TestCase):
         self.assertIn("def shartifact_switch_rule", self.personal)
         self.assertNotIn("shartifact_switch_rule", self.work)
         self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
+
+    def test_no_personal_refusal_mentions_ledger(self):
+        """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
+        bash_rules = _load_personal_bash_rules()
+        with tempfile.TemporaryDirectory() as home:
+            stub = Path(home) / "coordinator"  # a coordinator checkout that holds the claims command, so the issue rule is armed
+            (stub / "src" / "claims").mkdir(parents=True)
+            (stub / "src" / "claims" / "cli.ts").write_text("")
+            live = os.path.join(home, "git", "coordinator")
+
+            def ctx(cwd="/work", **kw):
+                return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": home}, cwd=cwd, read_file=lambda path: None,
+                                          origin_of=lambda directory: None, platform="linux", **kw)
+
+            cases = [
+                ("poll", "until test -f /tmp/done; do sleep 2; done", {}),
+                ("heredoc", "cat > /tmp/x.md <<EOF\nnow `date`\nEOF", {}),
+                ("kube", "kubectl --context example-context get pods", {}),
+                ("rollout", "kubectl rollout restart deployment/agent-host -n agent-host", {}),
+                ("merge", "gh pr merge 5 --squash", {}),
+                ("merge", "ci-main-status --merge-gate cartwmic/dotfiles && pr-body-check cartwmic/dotfiles 5 && gh pr merge 6 --match-head-commit abc1234", {}),
+                ("merge", "ci-main-status --merge-gate cartwmic/dotfiles --pr 4 && pr-body-check cartwmic/dotfiles 6 && gh pr merge 6 --match-head-commit abc1234", {}),
+                ("merge", "gh pr merge 5 -R cartwmic/cartwmic-homelab-v2", {}),
+                ("pr_body", "gh pr create --title T --body x", {}),
+                ("pr_body", "gh pr edit 5 --body x", {}),
+                ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/pulls/5 -f body=x", {}),
+                ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/issues/5 -f body=x", {}),
+                ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/pulls/5 -f title=x", {}),
+                ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/issues/5 -f title=x", {}),
+                ("pr_body", "pr-body-check --body-file /tmp/pr-body.md --title T && gh pr create --title T --body-file /tmp/pr-body.md", {}),
+                ("issue_body", "gh issue create --title x --body y", {"container": True, "coordinator_repo": str(stub)}),
+                ("status_write", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
+                ("public_comment", "gh pr comment 5 -R cartwmic/dotfiles --body hello", {"visibility": lambda repo: "public"}),
+                ("docker", "docker run --rm alpine true", {}),
+                ("heavy", "npm test", {"container": True}),
+                ("heavy", "npm test", {"container": False}),
+                ("stash", "git stash push -m x", {}),
+                ("token_refresh", "session-cost --refresh", {}),
+                ("live_git", "git reset --hard origin/main", {"cwd": live, "container": True}),
+                ("credential", "cat ~/.netrc", {}),
+                ("credential", "sed 's/password=.*/password=<hidden>/' notes.txt", {}),
+                ("shartifact_switch", "touch ~/.config/agent-harness/disable-shartifact-vouch", {}),
+                ("apply", "chezmoi apply", {}),
+            ]
+            refused_by = set()
+            for rule, text, kw in cases:
+                with self.subTest(rule=rule, text=text):
+                    found = bash_rules.refusal(text, ctx(**kw))
+                    self.assertIsNotNone(found, "no rule refused it")
+                    name, message, _ = found
+                    self.assertEqual(name, rule)
+                    refused_by.add(name)
+                    self.assertNotIn("ledger", str(message).lower())
+
+            # issue_body and live_git read the coordinator checkout, which a personal desktop does not have: outside the agent host pod they say nothing.
+            for text, kw in (("gh issue create --title x --body y", {"coordinator_repo": str(stub)}), ("git reset --hard origin/main", {"cwd": live})):
+                with self.subTest(text=text, container=False):
+                    self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
+
+            active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
+            self.assertEqual(len(active), 17)
+            self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
+            self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 
 
     # Test files of the rules that are on every profile. Run on the personal render they fail when any of those rules, or a constant they read, is gone from it.
