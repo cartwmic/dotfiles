@@ -2824,6 +2824,93 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+# #1580: a `change` run can adopt an existing branch. These scenarios run the real workflow on real git repos: a bare remote that stands in for
+# origin (CHANGE_ADOPT_REMOTE), a branch with a hand fix in its own worktree. Each case is one design point's refusal, and each fails on origin/main
+# (where `adoptBranch` is not read, so the run is a normal run that calls agents).
+ADOPT_FIXTURE = CHANGE_COMMON + r"""
+const remoteDir = fs.mkdtempSync(path.join(tmpRoot, 'remote-'));
+const remote = path.join(remoteDir, 'remote.git');
+execFileSync('git', ['init', '--bare', '-q', '-b', 'main', remote]);
+gitIn(repo, 'push', '-q', remote, 'main');
+const wtDir = path.join(tmpRoot, 'wt-feat');
+execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'feat', wtDir, 'main']);
+fs.writeFileSync(path.join(wtDir, 'a.txt'), 'hand fix\n');
+gitIn(wtDir, 'add', '-A'); gitIn(wtDir, 'commit', '-q', '-m', 'hand fix');
+process.env.CHANGE_ADOPT_REMOTE = remote;
+// one run; its agents, its end outcome and its adopt rows
+const adoptRun = async (extra) => {
+  const p = changePayload(repo, { ownerIntent: 'ADOPT-INTENT-SENTINEL', ...extra });
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
+};
+"""
+
+ADOPT_TESTS_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+// a dirty worktree of the branch: refused before any agent, with one adopt row
+fs.writeFileSync(path.join(wtDir, 'dirty.txt'), 'x\n');
+let x = await adoptRun({ adoptBranch: 'feat' });
+same([x.r.result.outcome, x.r.calls.length, x.rows.length, x.rows[0].outcome], ['adopt-dirty-worktree', 0, 1, 'adopt-dirty-worktree'], 'dirty worktree: refused, no agent, one adopt row');
+fs.rmSync(path.join(wtDir, 'dirty.txt'));
+// the base moved on: the branch does not descend from current main on the remote
+gitIn(repo, 'commit', '-q', '--allow-empty', '-m', 'advance main');
+gitIn(repo, 'push', '-q', remote, 'main');
+x = await adoptRun({ adoptBranch: 'feat' });
+same([x.r.result.outcome, x.r.calls.length, x.rows.length], ['adopt-not-rebased', 0, 1], 'not rebased: refused, no agent, one adopt row');
+if (!/rebas/i.test(x.r.result.summary) || !/current main/.test(x.r.result.summary) || !/caller/.test(x.r.result.summary)) fail(`not rebased: the message does not name the rebase as the caller's job: ${x.r.result.summary}`);
+if (fs.existsSync(recordFileFor(x.p.name))) fail('not rebased: a record was written');
+process.env.CHANGE_ADOPT_REMOTE = '';
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+ADOPT_PAYLOAD_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+// each refusal ends bad-payload before any agent starts
+const cases = [{ adoptBranch: '  ' }, { adoptBranch: 'main' }, { adoptBranch: 'master' }, { adoptBranch: 'feat', branch: 'x' }, { adoptBranch: 'feat', slices: [{ name: 's', goal: 'g' }, { name: 't', goal: 'h' }] }, { priorRecord: '/x/y.json' }];
+const seen = [];
+for (const extra of cases) {
+  const p = changePayload(repo, { ownerIntent: 'PAYLOAD-INTENT', ...extra });
+  const r = await runAsync('change', p);
+  seen.push([JSON.stringify(extra), r.result.outcome, r.calls.length]);
+  dropWorktree(repo, r.result);
+}
+same(seen.map((s) => s[1]), Array(cases.length).fill('bad-payload'), 'every refusal is bad-payload');
+same(seen.map((s) => s[2]), Array(cases.length).fill(0), 'no agent starts on a refused payload');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+NORMAL_STEPS_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const p = changePayload(repo, { ownerIntent: 'NORMAL-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({ outcome: r.result.outcome, steps: stepNames, calls: names(r.calls), adoptRows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt').length }));
+});
+"""
+# The step names and agent calls of a normal full run on origin/main (captured before the adopt change): the normal path must not change.
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
+
+
+class ChangeAdoptTests(unittest.TestCase):
+    """#1580: a change run adopts an existing branch. Each test is one design point; each fails on origin/main."""
+
+    def test_change_adopt_fails_closed_when_head_does_not_descend_from_current_main(self):
+        run_harness("adopt-not-rebased", ADOPT_TESTS_JS)
+
+    def test_change_adopt_refuses_a_bad_payload_before_any_agent_starts(self):
+        run_harness("adopt-payload", ADOPT_PAYLOAD_JS)
+
+    def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
+        out = run_harness("normal-steps", NORMAL_STEPS_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["steps"], NORMAL_STEPS)
+        self.assertEqual(out["calls"], NORMAL_CALLS)
+        self.assertEqual(out["adoptRows"], 0)
+
+
 class SuiteReceiptTests(unittest.TestCase):
     """AGENT-38: the builder brief tells a builder to run its suites through `suite-receipt` (the brief's text is checked in the change-loop and slices
     scenarios above). These cases run the real helper in a scratch repo, so what the brief promises, a retry that skips what already passed, is shown to hold.
