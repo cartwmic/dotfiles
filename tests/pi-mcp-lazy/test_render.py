@@ -98,7 +98,7 @@ class World:
                "PI_MCP_LAZY_LIST": str(self.list), "PI_MCP_LAZY_BIN": str(self.bin), "FAKE_LOG": str(self.log),
                "FAKE_REFRESH_FAIL": fail,
                # Where this machine keeps compiled Python: without it each of the script's python3 starts compiles json, re and the rest again on a
-               # machine whose stdlib has no bytecode (kgate: about 0.3 s of CPU a start, against 0.03 s with it).
+               # machine whose stdlib has no bytecode (kgate: about 0.28 s of CPU a start, against 0.06 s with it).
                **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ}}
         env.update(extra or {})
         return subprocess.run(["sh", str(self.script), *harnesses], capture_output=True, text=True, env=env, timeout=120)

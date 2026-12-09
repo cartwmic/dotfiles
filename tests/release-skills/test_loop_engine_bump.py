@@ -283,8 +283,8 @@ class BumpTests(Fixture):
                 # Where this machine keeps compiled Python (a read-only stdlib has none): without it each of the ~1000 Python processes a run starts
                 # compiles json, re and subprocess again.
                 **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ},
-                # chezmoi is started about ten times a bump (300 times a run of this suite): its start is mostly the Go collector running over a heap that
-                # a run this small never needs collected (kgate: 59 ms of CPU a start, 48 ms with the collector off).
+                # chezmoi is started about ten times a bump (300 times a run of this suite): about a fifth of its start is the Go collector running over a
+                # heap that a run this small never needs collected (kgate: 59 ms of CPU a start, 48 ms with the collector off).
                 "GOGC": "off"}
 
     def sh(self, *cmd, cwd=None):
