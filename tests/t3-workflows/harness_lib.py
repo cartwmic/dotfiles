@@ -986,6 +986,45 @@ function _asyncReply(cb, fn) {
   });
   return { stdin: { on() {}, end() {} }, kill() { return true; } };
 }
+// The sqlite3 program, answered in this process. The watchdog reads T3's database with `sqlite3 -readonly -json DB` and the query on stdin about ten times a scan, and one scenario
+// scans hundreds of times: a start of the program costs far more than the answer. node:sqlite is SQLite itself, so the rows are the program's rows; only the output format is written here.
+// The first call of each query shape in a scenario (quoted words and digits taken out) runs the real program as well, and its code and parsed rows must equal the in-process answer.
+// Whatever the in-process answer cannot give exactly (a missing or unreadable database, an SQL error, more than one statement, a blob or an unsafe integer, no node:sqlite) runs the real program.
+const _sqliteShapes = new Set();
+function _sqliteInproc(args, stdin) {
+  if (args.length !== 3 || args[0] !== '-readonly' || args[1] !== '-json' || !stdin.startsWith('.timeout 3000\n')) return null;
+  let sql = stdin.slice('.timeout 3000\n'.length).trim();
+  if (sql.endsWith(';')) sql = sql.slice(0, -1);
+  if (sql === '' || sql.includes(';')) return null;
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(args[2], { readOnly: true });
+    const rows = db.prepare(sql).all();
+    for (const r of rows) for (const v of Object.values(r)) if (typeof v === 'bigint' || v instanceof Uint8Array) return null;
+    return { code: 0, stdout: rows.length ? '[' + rows.map((r) => JSON.stringify(r)).join(',\n') + ']\n' : '', stderr: '' };   // the program prints nothing, not [], when there are no rows
+  } catch { return null; } finally { try { if (db) db.close(); } catch {} }
+}
+function _sqliteExecFile(bin, args, opts, cb) {
+  let inp = '';
+  let ended = false;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    const mine = _sqliteInproc(args, inp);
+    const shape = inp.replace(/'[^']*'/g, "''").replace(/\d+/g, '0');
+    if (mine !== null && _sqliteShapes.has(shape)) { setImmediate(() => cb(null, mine.stdout, mine.stderr)); return; }
+    if (mine !== null) _sqliteShapes.add(shape);
+    const child = _realChildProcess.execFile(bin, args, opts, mine === null ? cb : (err, so, se) => {
+      const same = !err && require('node:util').isDeepStrictEqual(JSON.parse(String(so).trim() || '[]'), JSON.parse(mine.stdout.trim() || '[]'));
+      if (same) cb(null, so, se);
+      else cb(Object.assign(new Error(`the in-process sqlite3 answer differs from the real program's (query shape ${shape.slice(0, 160)}): ${err ? 'the real one failed: ' + String(se).slice(0, 200) : 'rows differ'}`), { code: 97 }), '', '');
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(inp);
+  };
+  return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
+}
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
@@ -1008,6 +1047,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
       });
     }
     // The kubectl, op and t3-send stand-ins below answer in this process (the first call of each runs the real script, as for the others): a scan runs them hundreds of times and a start of each costs more than the answer.
+    if (path.basename(String(bin)) === 'sqlite3' && Array.isArray(args) && args[0] === '-readonly') return _sqliteExecFile(bin, args, opts, cb);
     if (bin === kubectlStandIn && Array.isArray(args)) {
       if (!_inprocState.kubectl) { _inprocState.kubectl = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => {
