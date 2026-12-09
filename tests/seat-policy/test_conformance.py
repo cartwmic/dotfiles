@@ -133,6 +133,12 @@ class PolicyDataTest(unittest.TestCase):
         self.assertEqual(seat_policy.validate(POLICY), [])
         self.assertEqual(seat_policy.check(), POLICY)  # check() returns the policy, and raises on a bad one
 
+    def test_empty_or_missing_models_section_is_reported(self):
+        for what, change in {"empty models": lambda p: p.update(models={}),
+                             "missing models": lambda p: p.pop("models")}.items():
+            with self.subTest(what):
+                self.assertIn("models must be a non-empty object", broken(change))
+
     def test_every_playbook_exists_or_says_why_not(self):
         for name, seat in POLICY["seats"].items():
             if "variant_of" in seat:
@@ -454,6 +460,19 @@ class CommandLineAndLogTest(unittest.TestCase):
                 self.assertEqual(seat_policy.main(["--policy"]), 2)
             outcomes = [(r["outcome"], r["exit_code"]) for r in map(json.loads, log.read_text().splitlines())]
             self.assertEqual(outcomes, [("ok", 0), ("refused", 1), ("refused", 1), ("refused", 1), ("refused", 2), ("refused", 2)])
+
+    def test_running_as_a_program_exits_non_zero_on_a_refused_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"version": 1}\n', encoding="utf-8")
+            log = Path(tmp) / "seat-policy.jsonl"
+            env = {**os.environ, "SEAT_POLICY_LOG": str(log)}
+            r = subprocess.run([sys.executable, str(REPO / "scripts/seat_policy.py"), "--policy", str(bad)],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("seat_policy:", r.stderr)
+            record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual((record["outcome"], record["exit_code"]), ("refused", 1))
 
     def test_a_log_that_cannot_be_written_does_not_change_the_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:
