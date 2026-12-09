@@ -45,8 +45,11 @@ def decision_rows(log: Path) -> list[dict]:
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict) and row.get("workflow") == "decision" and row.get("stage") == "decision":
-            rows.append(row)
+        if not (isinstance(row, dict) and row.get("workflow") == "decision" and row.get("stage") == "decision"):
+            continue
+        if str(row.get("key") or "").startswith("proof-"):  # the live proof card (decision-open proof-cli-...), not a real decision
+            continue
+        rows.append(row)
     return rows
 
 
