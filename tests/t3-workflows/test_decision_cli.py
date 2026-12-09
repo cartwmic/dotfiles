@@ -7,6 +7,7 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
 
     python3 tests/t3-workflows/test_decision_cli.py
 """
+import fcntl
 import json
 import os
 import shutil
@@ -14,7 +15,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -371,32 +371,67 @@ class Digest(Base):
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
     def test_a_grandchild_that_left_the_group_cannot_hold_the_digest_past_the_timeout(self):
-        # t3 starts a grandchild in its own session, so the group kill does not reach it. The grandchild holds stdout and stderr open
-        # and blocks on a FIFO nobody writes to. The command must still return at --timeout with 124. The grandchild writes its pid for
-        # cleanup and has an alarm as a backstop; the test kills it by pid.
+        # t3 forks a grandchild and puts it in its own session (os.setsid), so the group kill does not reach it. The grandchild takes an
+        # exclusive fcntl.flock on lock_file, writes its pid to pid_file, and signals readiness by closing a sync pipe. Then it blocks on
+        # a FIFO nobody writes to, with a 60-second alarm as a backstop. The test runs coordinator-digest --timeout 5, then probes
+        # lock_file with LOCK_EX | LOCK_NB before cleanup: a held lock means the grandchild was still alive when the command returned.
+        # The test kills the grandchild by pid in finally.
         fifo = self.tmp / "escaped-never-written.fifo"
         pid_file = self.tmp / "grandchild.pid"
+        pid_tmp = self.tmp / "grandchild.pid.tmp"
+        lock_file = self.tmp / "grandchild.lock"
         os.mkfifo(fifo)
-        grandchild = ("import os, signal\n"
-                      "signal.alarm(60)\n"
-                      "with open(%r, 'w') as f: f.write(str(os.getpid()))\n"
-                      "open(%r).read()\n") % (str(pid_file), str(fifo))
+        grandchild_pid = None
+        pid_present = False
+        alive = False
+        fake_body = "\n".join([
+            "import fcntl, signal",
+            "r_fd, w_fd = os.pipe()",
+            "pid = os.fork()",
+            "if pid == 0:",
+            "    os.close(r_fd)",
+            "    os.setsid()",
+            "    signal.alarm(60)",
+            f"    lock_fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_WRONLY, 0o600)",
+            "    fcntl.flock(lock_fd, fcntl.LOCK_EX)",
+            f"    with open({str(pid_tmp)!r}, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))",
+            f"    os.replace({str(pid_tmp)!r}, {str(pid_file)!r})",
+            "    os.close(w_fd)",
+            f"    open({str(fifo)!r}).read()",
+            "    os._exit(0)",
+            "os.close(w_fd)",
+            "os.read(r_fd, 1)",
+            "os.close(r_fd)",
+            f"open({str(fifo)!r}).read()",
+            "",
+        ])
         try:
-            self.fake_t3("import subprocess\nsubprocess.Popen([sys.executable, '-c', %r], start_new_session=True)\nopen(%r).read()\n"
-                         % (grandchild, str(fifo)))
-            started = time.monotonic()
-            r = self.digest("--timeout", "0.5")
-            elapsed = time.monotonic() - started
+            self.fake_t3(fake_body)
+            r = self.digest("--timeout", "5")
+            pid_present = pid_file.exists()
+            if pid_present:
+                grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+                with open(lock_file, "r+b") as lock_handle:
+                    try:
+                        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        alive = False
+                    except BlockingIOError:
+                        alive = True
         finally:
             fifo.unlink()
-            if pid_file.exists():
+            if grandchild_pid is None and pid_file.exists():
+                grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+            if grandchild_pid is not None:
                 try:
-                    os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+                    os.kill(grandchild_pid, signal.SIGKILL)
                 except ProcessLookupError:
-                    pass  # the alarm already ended it
+                    pass  # the 60-second safety alarm already ended it
         self.assertEqual(r.returncode, 124, r.stderr)
-        # Returning at --timeout takes about half a second. Waiting on the grandchild would take the 60-second alarm.
-        self.assertLess(elapsed, 30, "the command waited for the grandchild instead of returning at --timeout")
+        self.assertTrue(pid_present, "grandchild never started before --timeout")
+        # Returning at --timeout leaves the grandchild blocked on the FIFO while it holds LOCK_EX, so the probe gets BlockingIOError
+        # (alive). Had the command waited for the grandchild, its 60-second alarm would have ended it, and the kernel releases its flock
+        # on exit even if it is an unreaped zombie, so the probe would get the lock (not alive).
+        self.assertTrue(alive, "grandchild already exited; coordinator-digest did not return at --timeout")
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
 
