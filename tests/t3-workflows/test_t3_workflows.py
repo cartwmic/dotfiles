@@ -2886,7 +2886,101 @@ NORMAL_STEPS_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
 const p = changePayload(repo, { ownerIntent: 'NORMAL-INTENT' });
 const r = await done(p);
-console.log(JSON.stringify({ outcome: r.result.outcome, steps: stepNames, calls: names(r.calls), adoptRows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt').length }));
+const rec = recordOf(r.result);
+console.log(JSON.stringify({ outcome: r.result.outcome, steps: stepNames, calls: names(r.calls), adoptRows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt').length, reviewSource: rec.reviewSource, hasIntentText: 'intentText' in rec, approvedIntentText: rec.approvedIntentText }));
+});
+"""
+
+# #1580 adopt, with an earlier record. A full run on the shared bar completes; its branch gets a hand fix in its own worktree; the adopt run inherits the intent and approval.
+ADOPT_PRIOR_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+const full = changePayload(repo, { bar: 'shared', ownerIntent: 'INHERIT-INTENT-SENTINEL' });
+const fr = await runAsync('change', full);
+same(fr.result.outcome, 'completed', 'the full run completes');
+const fullRec = recordOf(fr.result);
+const fwt = fr.result.worktreePath;
+fs.writeFileSync(path.join(fwt, 'hand.txt'), 'hand fix\n');
+gitIn(fwt, 'add', '-A'); gitIn(fwt, 'commit', '-q', '-m', 'hand fix');
+const head = gitIn(fwt, 'rev-parse', 'HEAD').trim();
+const p = changePayload(repo, { bar: 'shared', adoptBranch: fr.result.branch, priorRecord: recordFileFor(full.name), planeItem: full.planeItem });
+const ar = await runAsync('change', p);
+const calls = names(ar.calls);
+same(ar.result.outcome, 'completed', 'the adopt run completes');
+const planned = calls.filter((c) => c === 'explore-and-plan' || c.startsWith('plan-check') || c.startsWith('revise-plan') || c === 'implement' || c.startsWith('fix-'));
+same(planned, [], 'no plan, plan review, build or fix ran');
+same(calls.filter((c) => /^(checkin|diff-review)-/.test(c)).sort(), ['checkin-c1-neon', 'checkin-c1-opus', 'diff-review-neon', 'diff-review-opus'], 'the same check-in and diff reviews ran');
+const brief = ar.calls.find((c) => c.name === 'diff-review-opus').opts.brief;
+if (!brief.includes(`${fullRec.baseSha}..HEAD`)) fail('the diff review does not judge the whole branch against its base');
+const rec = recordOf(ar.result);
+same([rec.head, rec.reviewSource.kind, rec.reviewSource.intentApprovedBy, rec.intentText, rec.approvedIntentText], [head, 'adopt', 'inherited-record', 'INHERIT-INTENT-SENTINEL', 'INHERIT-INTENT-SENTINEL'], 'the adopt record names the new head, the inherited intent and approval');
+if (!String(rec.reviewSource.inheritedRecord).endsWith(`${full.name}.json`)) fail('the adopt record does not name the earlier record');
+const row = logRows().find((x) => x.run === p.name && x.stage === 'adopt');
+same([row.outcome, row.inherited_record, row.owner_wait_ms, row.head, row.reviews.length], ['completed', true, 0, head, 2], 'the adopt stage row');
+// the adopt run works in the full run's worktree: one removal covers both
+dropWorktree(repo, ar.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# #1580 adopt, no earlier record, shared bar: no intent is refused; the owner's stop ends the run with nothing reviewed or written; the owner's approve runs the checks and records the approval.
+ADOPT_GATE_JS = ADOPT_FIXTURE + r"""
+const adoptNoDrop = async (extra) => {
+  const p = changePayload(repo, { bar: 'shared', ...extra });
+  const r = await runAsync('change', p);
+  return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
+};
+runScenario(async () => {
+let x = await adoptNoDrop({ adoptBranch: 'feat' });
+same([x.r.result.outcome, x.r.calls.length], ['bad-payload', 0], 'no intent on the shared bar is refused before any agent');
+script.answer = (name) => (name === 'approve-adopt-intent' ? 'stop' : 'approve');
+x = await adoptNoDrop({ adoptBranch: 'feat', ownerIntent: 'GATE-INTENT-SENTINEL' });
+same([x.r.result.outcome, x.r.calls.length, fs.existsSync(recordFileFor(x.p.name))], ['adopt-rejected', 0, false], 'the owner stops: no reviewer runs and no record is written');
+same(asks.map((a) => a.name).includes('approve-adopt-intent'), true, 'the owner was asked at the adopt gate');
+same([x.rows.length, x.rows[0].outcome, typeof x.rows[0].owner_wait_ms], [1, 'adopt-rejected', 'number'], 'one adopt row, with the owner wait');
+script.answer = () => 'approve';
+x = await adoptNoDrop({ adoptBranch: 'feat', ownerIntent: 'GATE-INTENT-SENTINEL' });
+same(x.r.result.outcome, 'completed', 'the owner approves: the adopt run completes');
+const approvedRec = recordOf(x.r.result);
+same([approvedRec.reviewSource.intentApprovedBy, approvedRec.intentText], ['owner-gate', 'GATE-INTENT-SENTINEL'], 'the record carries the approved intent and who approved it');
+dropWorktree(repo, x.r.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# #1580 adopt: the branch moves while the owner decides, or during the review (both refused, no record); one reviewer fails (review-failed, nothing fixed, nothing recorded).
+ADOPT_HALT_JS = ADOPT_FIXTURE + r"""
+const adoptNoDrop = async (extra) => {
+  const p = changePayload(repo, { bar: 'shared', ownerIntent: 'HALT-INTENT-SENTINEL', ...extra });
+  const r = await runAsync('change', p);
+  return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
+};
+const branchOn = (b) => {
+  const d = path.join(tmpRoot, `wt-${b}`);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', b, d, 'main']);
+  fs.writeFileSync(path.join(d, `${b}.txt`), 'x\n');
+  gitIn(d, 'add', '-A'); gitIn(d, 'commit', '-q', '-m', `hand fix ${b}`);
+  return d;
+};
+runScenario(async () => {
+const d1 = branchOn('movegate');
+script.answer = (name) => { if (name === 'approve-adopt-intent') gitIn(d1, 'commit', '-q', '--allow-empty', '-m', 'moved while the owner decided'); return 'approve'; };
+let x = await adoptNoDrop({ adoptBranch: 'movegate' });
+same([x.r.result.outcome, x.r.calls.length, fs.existsSync(recordFileFor(x.p.name))], ['adopt-head-moved', 0, false], 'a move while the owner decides: refused, no reviewer, no record');
+dropWorktree(repo, x.r.result);
+reset();
+const d2 = branchOn('movereview');
+scripted({ 'diff-review-opus': (name) => { gitIn(d2, 'commit', '-q', '--allow-empty', '-m', 'moved during the review'); return passReply(name); } });
+x = await adoptNoDrop({ adoptBranch: 'movereview' });
+same([x.r.result.outcome, fs.existsSync(recordFileFor(x.p.name))], ['adopt-head-moved', false], 'a move during the review: refused after it, no record');
+dropWorktree(repo, x.r.result);
+reset();
+branchOn('onefails');
+scripted({ 'diff-review-neon': () => 'VERDICT: FAIL\nNEON-FAIL-SENTINEL' });
+x = await adoptNoDrop({ adoptBranch: 'onefails' });
+same([x.r.result.outcome, names(x.r.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(x.p.name))], ['review-failed', 0, false], 'one reviewer fails: review-failed, no fix, no record');
+same(x.rows[0].reviews.map((r) => [r.name, r.verdict]), [['opus', 'pass'], ['neon', 'fail']], 'the adopt stage row carries the verdicts');
+dropWorktree(repo, x.r.result);
+console.log(JSON.stringify({ ok: true }));
 });
 """
 # The step names and agent calls of a normal full run on origin/main (captured before the adopt change): the normal path must not change.
@@ -2903,12 +2997,25 @@ class ChangeAdoptTests(unittest.TestCase):
     def test_change_adopt_refuses_a_bad_payload_before_any_agent_starts(self):
         run_harness("adopt-payload", ADOPT_PAYLOAD_JS)
 
+    def test_change_adopt_with_prior_record_skips_plan_and_build_and_records_the_new_head(self):
+        run_harness("adopt-prior", ADOPT_PRIOR_JS)
+
+    def test_change_adopt_without_prior_record_requires_owner_gate_on_shared_bar(self):
+        run_harness("adopt-gate", ADOPT_GATE_JS)
+
+    def test_change_adopt_fails_closed_when_branch_moves_or_a_reviewer_fails(self):
+        run_harness("adopt-halt", ADOPT_HALT_JS)
+
     def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
         out = run_harness("normal-steps", NORMAL_STEPS_JS)
         self.assertEqual(out["outcome"], "completed")
         self.assertEqual(out["steps"], NORMAL_STEPS)
         self.assertEqual(out["calls"], NORMAL_CALLS)
         self.assertEqual(out["adoptRows"], 0)
+        # a full run's record names its review source and carries no intentText (merge-gate takes its unchanged path)
+        self.assertEqual(out["reviewSource"], {"kind": "full"})
+        self.assertFalse(out["hasIntentText"])
+        self.assertEqual(out["approvedIntentText"], "NORMAL-INTENT")
 
 
 class SuiteReceiptTests(unittest.TestCase):
