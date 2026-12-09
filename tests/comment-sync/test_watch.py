@@ -5,6 +5,7 @@ no network. The older cases are in test_comment_sync.py.
 
 Run directly: python3 tests/comment-sync/test_watch.py
 """
+import contextlib
 import json
 import os
 import subprocess
@@ -13,47 +14,45 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_gh  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 
 SCRIPT = ROOT / "dot_local/bin/executable_comment-sync"
 _WATCH_CONTRACT_RAN = False
+_CHECK_ALL_CONTRACT_RAN = False
 PAGE = "6f1c2a9e-0000-4000-8000-000000000001"
 GONE = "http://127.0.0.1:9/api"  # nothing listens: a shartifacts fetch fails fast
 PR = "octo/repo#7"
 SECRET = "please rename the flag, token-looking-text-ghp_NOTREAL"
 
-FAKE_GH_SLOW_BLOCK = """if os.environ.get("FAKE_GH_SLOW"):
-    import time
-    time.sleep(float(os.environ["FAKE_GH_SLOW"]))
-    with open(os.environ["FAKE_CALLS"], "a") as f:
-        f.write("gh-finished\\n")
-"""
-
-FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys
+# A gh that is slow is a Python program: it sleeps, and a test that kills it checks that it never got to write its finish line (an sh stand-in would leave its `sleep` behind).
+FAKE_GH_SLOW = """#!/usr/bin/env python3
+import os, sys, time
 with open(os.environ["FAKE_CALLS"], "a") as f:
     f.write("gh " + " ".join(sys.argv[1:]) + "\\n")
-if sys.argv[1:3] == ["pr", "view"]:
-    url = os.environ.get("FAKE_GH_PR_URL")
-    if not url:
-        sys.stderr.write("no pull requests found")
-        sys.exit(1)
-    print(url)
-    sys.exit(0)
-data = json.load(open(os.environ["FAKE_GH_DATA"]))
-path = sys.argv[-1]
-if path in data:
-    sys.stdout.write(json.dumps(data[path]))
-else:
-    sys.stderr.write("404 " + path)
-    sys.exit(1)
+time.sleep(float(os.environ["FAKE_GH_SLOW"]))
+with open(os.environ["FAKE_CALLS"], "a") as f:
+    f.write("gh-finished\\n")
 """
 
-FAKE_GH_SLOW = FAKE_GH.replace('if sys.argv[1:3] == ["pr", "view"]:', FAKE_GH_SLOW_BLOCK + 'if sys.argv[1:3] == ["pr", "view"]:', 1)
+
+def _returns_the_exit_code(code):
+    raise SystemExit(code)
+
+
+@contextlib.contextmanager
+def check_all_returns_its_exit():
+    """check-all ends with os._exit, which would end the test process. While open, os._exit raises SystemExit, which inproc turns into the exit code, as a started
+    process's exit gives. What a hard exit adds, abandoning a fetch that is still waiting, only shows in a run that has a slow gh: those tests start the script for real."""
+    with mock.patch.object(os, "_exit", _returns_the_exit_code):
+        yield
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -65,16 +64,15 @@ class Base(unittest.TestCase):
         self.log = self.dir / "log.jsonl"
         self.calls = self.dir / "calls.txt"
         self.calls.write_text("")
-        self.gh_data = self.dir / "gh.json"
-        for name, text in (("gh", FAKE_GH),):
-            (self.dir / name).write_text(text)
-            (self.dir / name).chmod(0o755)
+        self.gh_data = self.dir / "gh-data"
+        (self.dir / "gh").write_text(fake_gh.SCRIPT)
+        (self.dir / "gh").chmod(0o755)
         self.set_gh()
         self.work = self.dir / "work"
         self.work.mkdir()
 
     def set_gh(self, issue=None, review=None):
-        self.gh_data.write_text(json.dumps({"repos/octo/repo/issues/7/comments": issue or [], "repos/octo/repo/pulls/7/comments": review or []}))
+        fake_gh.write_data(self.gh_data, {"repos/octo/repo/issues/7/comments": issue or [], "repos/octo/repo/pulls/7/comments": review or []})
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": self.tmp.name, "COMMENT_SYNC_STATE_PATH": str(self.state), "COMMENT_SYNC_WATCHES_PATH": str(self.watches),
@@ -84,12 +82,17 @@ class Base(unittest.TestCase):
         return env
 
     def run_script(self, *args, stdin=None, cwd=None, **env):
-        global _WATCH_CONTRACT_RAN
+        global _WATCH_CONTRACT_RAN, _CHECK_ALL_CONTRACT_RAN
         run_env = self.env(**env)
-        if old_suite.OLD or not _WATCH_CONTRACT_RAN or (args and args[0] == "check-all"):
+        check_all = bool(args) and args[0] == "check-all"
+        # A real start for the first run of the script, the first check-all, and every check-all with a slow gh (they check the kill and the hard exit).
+        real = old_suite.OLD or not _WATCH_CONTRACT_RAN or (check_all and (not _CHECK_ALL_CONTRACT_RAN or "FAKE_GH_SLOW" in env))
+        if real:
             _WATCH_CONTRACT_RAN = True
+            _CHECK_ALL_CONTRACT_RAN = _CHECK_ALL_CONTRACT_RAN or check_all
             return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=run_env, input=stdin, cwd=cwd or self.work)
-        return inproc.run_script(SCRIPT, *args, input=stdin, env=run_env, cwd=cwd or self.work)
+        with check_all_returns_its_exit() if check_all else contextlib.nullcontext():
+            return inproc.run_script(SCRIPT, *args, input=stdin, env=run_env, cwd=cwd or self.work)
 
     def calls_text(self):
         return self.calls.read_text()
