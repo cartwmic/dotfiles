@@ -380,6 +380,42 @@ class CompleteTest(Base):
         self.assertEqual(len(posts(self.tick)), 1)
         for k in "abc":
             self.assertNotIn("ticktick-filed", self.plane.label_names("TT", k, "ticktick"))
+        lookups = [r for r in self.plane.requests if r[0] == "GET" and "external_id=" in r[1]]
+        self.assertEqual(len(lookups), 1, "after the 403 the phase reads nothing more from Plane: %s" % lookups)
+
+    def test_a_stale_label_left_by_a_failed_take_off_is_taken_off_when_the_retry_fails_too(self):
+        self.tasks([task("a", "A", "p1")])
+        self.tick.world["complete_status"] = 500
+        self.run_sync()
+        label = next(l["id"] for l in self.plane.projects["TT"].labels if l["name"] == "ticktick-filed")
+        self.item("a")["labels"].append(label)   # run 1's take-off PATCH failed: the label is stuck on the item
+        self.run_sync()
+        self.assertEqual(self.results(), {"a": "complete_failed:ticktick-http-500"})
+        self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+        self.tasks([])   # the owner completes it by hand: the close-sync works
+        self.tick.world["tasks"]["p1/a"] = task("a", "A", "p1", status=2)
+        self.tick.world["complete_status"] = None
+        self.run_sync()
+        self.assertEqual(self.group("a"), "completed")
+
+    def test_reopening_a_filed_task_and_giving_it_a_due_date_takes_the_label_off(self):
+        self.tasks([task("a", "A", "p1")])
+        self.run_sync()
+        self.assertIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+        self.tasks([task("a", "A", "p1", dueDate="2026-12-20T00:00:00+0000")])   # reopened, now with a due date
+        self.run_sync()
+        self.assertEqual(self.results(), {"a": "kept_open:due-date"})
+        self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+        self.tasks([])   # the dated task is completed by hand later: the item closes
+        self.tick.world["tasks"]["p1/a"] = task("a", "A", "p1", status=2, dueDate="2026-12-20T00:00:00+0000")
+        self.run_sync()
+        self.assertEqual(self.group("a"), "completed")
+
+    def test_a_kept_open_task_that_was_never_filed_costs_no_label_patch(self):
+        self.tasks([task("d", "D", "p1", dueDate="2026-12-20T00:00:00+0000")])
+        self.run_sync()
+        self.run_sync()
+        self.assertEqual([r for r in self.plane.requests if r[0] == "PATCH"], [])
 
     def test_a_bad_id_leaves_no_label_and_makes_no_label_patch(self):
         self.tasks([task("..", "Odd", "p1")])

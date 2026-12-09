@@ -93,20 +93,20 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
         key_name = plane_key(project, (known or {}).get(key))
         if reason:
             counts["ticktick_kept_open"] += 1
+            unfile(plane, project, (known or {}).get(key))
             log_line(run, tid, key_name, "kept_open:%s" % reason)
             continue
         result = None
         if key in hidden:
             result = "complete_failed:plane-hidden"
+        elif denied:
+            result = "complete_failed:ticktick-write-denied"   # no Plane read, no label, no TickTick call once the token is known unable to write
         else:
             item, result = read_back(plane, project, rec)
             if item is not None:
                 key_name = plane_key(project, item) or key_name
-                if denied:
-                    result = "complete_failed:ticktick-write-denied"
-                else:
-                    result = file_and_complete(plane, project, adapter, rec, item)
-                    denied = result in ("complete_failed:ticktick-http-401", "complete_failed:ticktick-http-403")
+                result = file_and_complete(plane, project, adapter, rec, item)
+                denied = result in ("complete_failed:ticktick-http-401", "complete_failed:ticktick-http-403")
         if result == "completed":
             counts["ticktick_completed"] += 1
         else:
@@ -114,10 +114,29 @@ def run_phase(run, plane, project, adapter, scope, hidden, counts, skip_reason=N
         log_line(run, tid, key_name, result)
 
 
+def unfile(plane, project, item):
+    """Takes `ticktick-filed` off an item whose task is open and now kept open (the owner reopened it and gave it a due date, reminder or repeat), so completing it
+    in TickTick later still closes the item. No call when the item does not carry the label. Best effort: a failure is retried by the next run; a BudgetStop propagates."""
+    if not item:
+        return
+    wanted = project.label_id.get(FILED_LABEL)
+    labels = list(item.get("labels") or [])
+    if wanted is None or wanted not in labels:
+        return
+    try:
+        plane.patch_issue(project.id, item["id"], {"labels": [l for l in labels if l != wanted]})
+    except BudgetStop:
+        raise
+    except Failure:
+        pass
+    else:
+        item["labels"] = [l for l in labels if l != wanted]
+
+
 def file_and_complete(plane, project, adapter, rec, item):
     """Check the ids, label the item `ticktick-filed` (once), then complete the task. Returns the result string.
     The label keeps the engine from closing the item when the task leaves the open list, so it must never outlive a failed completion: any failure after this call
-    added the label takes it off again (best effort; a failed take-off is retried by the next run, which labels nothing new and completes or rolls back again)."""
+    added the label takes it off again (best effort; a failed take-off is retried by the next run, which finds the label already there and completes or takes it off again)."""
     project_id = rec.get("tt_project_id")
     if not project_id:
         return "complete_failed:no-project-id"
@@ -129,7 +148,7 @@ def file_and_complete(plane, project, adapter, rec, item):
     added = False
     try:
         wanted = project.ensure_labels({FILED_LABEL})[0]
-        if wanted not in before:
+        if wanted not in before:   # if it is already there, an earlier run's take-off failed: this run takes it off too on a failure
             plane.patch_issue(project.id, item["id"], {"labels": before + [wanted]})
             added = True
     except BudgetStop:
@@ -144,9 +163,9 @@ def file_and_complete(plane, project, adapter, rec, item):
         result = "complete_failed:%s" % exc.error_class
     else:
         return "completed"
-    if added:
+    if wanted in before or added:
         try:
-            plane.patch_issue(project.id, item["id"], {"labels": before})
+            plane.patch_issue(project.id, item["id"], {"labels": [l for l in before if l != wanted]})
         except BudgetStop:
             raise
         except Failure:
