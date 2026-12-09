@@ -170,6 +170,43 @@ class ThreadUsageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             json.loads(r.stdout)
 
+    def test_without_json_a_null_is_one_plain_line(self):
+        r = run(["G", "--t3-db", self.db, "--projects-root", str(self.projects), "--state-dir", self.state])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "thread G: no usage (provider-not-claude)")
+
+
+def write_t3(path, threads, providers):
+    db = sqlite3.connect(path)
+    db.execute("create table orchestration_v2_projection_threads(thread_id text primary key, payload_json text)")
+    db.execute("create table orchestration_v2_projection_provider_threads(provider_thread_id text primary key, thread_id text, driver text, payload_json text)")
+    db.executemany("insert into orchestration_v2_projection_threads values(?,?)", threads)
+    db.executemany("insert into orchestration_v2_projection_provider_threads values(?,?,?,?)", providers)
+    db.commit()
+    db.close()
+
+
+class LoopAndCrashTest(unittest.TestCase):
+    def test_a_loop_of_child_links_ends(self):
+        with tempfile.TemporaryDirectory() as t:
+            db = os.path.join(t, "t3.sqlite")
+            write_t3(db, [("C1", thread_payload("C2")), ("C2", thread_payload("C1"))], [])
+            u = session_cost.thread_usage("C1", db, os.path.join(t, "projects"))
+        self.assertEqual((u["usage"], u["reason"]), (None, "no-session-file"))
+
+    def test_an_unexpected_crash_exits_one_and_the_action_log_says_why(self):
+        # a NULL payload is not a read error the reader names (those are ValueError and sqlite errors): it is a crash
+        with tempfile.TemporaryDirectory() as t:
+            db = os.path.join(t, "t3.sqlite")
+            write_t3(db, [("J", thread_payload())], [("pt-J", "J", "claudeAgent", None)])
+            state = os.path.join(t, "state")
+            r = run(["J", "--json", "--t3-db", db, "--projects-root", os.path.join(t, "projects"), "--state-dir", state])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("TypeError", r.stderr)
+            last = [json.loads(x) for x in Path(state, "log.jsonl").read_text().splitlines()][-1]
+            self.assertEqual((last["thread"], last["outcome"]), ("J", "failed"))
+            self.assertIn("TypeError", last["error"])
+
 
 class SharedParserTest(unittest.TestCase):
     def test_log_action_makes_a_missing_folder(self):
@@ -202,6 +239,15 @@ class SharedParserTest(unittest.TestCase):
             write(Path(t) / "p" / "s.jsonl", [r])
             q = collect.scan(os.path.join(t, "p", "s.jsonl"), root=t)["reqs"][0]
         self.assertEqual((q["cw1h"], q["cw5m"]), (0, 500))
+
+    def test_scan_puts_an_unexplained_remainder_in_1h_when_the_request_asked_for_1h(self):
+        r = rec("m1", "2026-12-01T10:00:00Z", cw1h=3000)
+        r["message"]["usage"]["cache_creation_input_tokens"] = 4000
+        r["promptCacheRequested"] = "1h"
+        with tempfile.TemporaryDirectory() as t:
+            write(Path(t) / "p" / "s.jsonl", [r])
+            q = collect.scan(os.path.join(t, "p", "s.jsonl"), root=t)["reqs"][0]
+        self.assertEqual((q["cw1h"], q["cw5m"]), (4000, 0))
 
     def test_owners_earliest_timestamp_wins_and_ties_go_to_the_smaller_path(self):
         o = collect.owners([("b", [{"msgid": "m", "ts": "2"}, {"msgid": "n", "ts": "1"}]), ("a", [{"msgid": "m", "ts": "3"}, {"msgid": "n", "ts": "1"}])])

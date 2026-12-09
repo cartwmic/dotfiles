@@ -248,7 +248,7 @@ def main():
         return '467K+'
     order = ['0-50K', '50-100K', '100-150K', '150-200K', '200-300K', '300-467K', '467K+']
     d = agg(lambda r: bucket(r['ctx']))
-    table('By prompt size of the request', H, [x for o in order for x in rows_of({o: d[o]}, T) if o in d])
+    table('By prompt size of the request', H, [x for o in order if o in d for x in rows_of({o: d[o]}, T)])
     out['by_ctx_bucket'] = {k: dict(v) for k, v in d.items()}
     seats = sorted({r['seat'] for r in reqs})
     rows = []
