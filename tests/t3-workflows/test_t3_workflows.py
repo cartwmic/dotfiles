@@ -1199,177 +1199,192 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-CHANGE_PLAN_POINTER = r"""
+CHANGE_PLAN_FILE = r"""
 runScenario(async () => {
 """ + CHANGE_COMMON + r"""
-const INTENT_TEXT = 'OWNER-INTENT-POINTER-SENTINEL';
-const realHome = process.env.HOME;
-const FILE_TEXT = 'FILE-PLAN-SENTINEL the whole plan lives here. ' + 'q'.repeat(7000);
-const POINTER = (where) => { const head = `POINTER-NOTE-SENTINEL The plan is saved at ${where}. Read it there. `; return head + 'z'.repeat(1881 - head.length); };
-// A scratch HOME with ~/.claude/plans in it: os.homedir() follows process.env.HOME.
-async function withHome(fn) {
-  const home = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
-  fs.mkdirSync(path.join(home, '.claude', 'plans'), { recursive: true });
-  process.env.HOME = home;
-  try { return await fn(home, path.join(home, '.claude', 'plans')); } finally { process.env.HOME = realHome; }
-}
+// The plan lives in the run's plan file (#1581). Here the scenario writes it itself (script.manualPlanFile), so the chat reply and the file can differ.
+const INTENT_TEXT = 'OWNER-INTENT-PLAN-FILE-SENTINEL';
+const plans = path.join(process.env.HOME, '.claude', 'plans');
 const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
-const brief = (r, n) => r.calls.find((c) => c.name === n).opts.brief;
-const GLOB_PLAN = 'PLAN-GLOB-SENTINEL a short full plan. Note: a pointer such as ~/.claude/plans/*.md is not a plan.';
+const briefOf = (r, n) => { const c = r.calls.find((x) => x.name === n); return c ? c.opts.brief : ''; };
+const fresh = () => { reset(); script.manualPlanFile = true; };
+const putPlan = (ctx, text) => fs.writeFileSync(ctx.planFile, text, 'utf8');
+const PLAN_V1 = 'PLAN-V1 the first full plan. ' + 'a'.repeat(400);
+const FILE_PLAN = 'FILE-PLAN-SENTINEL a full revised plan. ' + 'f'.repeat(400);
+const LONG_REPLY = 'LONG-REPLY-SENTINEL ' + 'x'.repeat(5500);
 
-// 1. explore: a pointer reply is replaced by the file's text everywhere the plan goes
-await withHome(async (home, plans) => {
-  reset();
-  fs.writeFileSync(path.join(plans, 'foo.md'), FILE_TEXT);
-  scripted({ 'explore-and-plan': POINTER('~/.claude/plans/foo.md') });
-  const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
-  const r = await done(p);
-  same(r.result.outcome, 'completed', 'a pointer reply whose file exists');
-  for (const n of ['plan-check-opus', 'plan-check-neon', 'implement']) {
-    if (!brief(r, n).includes('FILE-PLAN-SENTINEL') || brief(r, n).includes('POINTER-NOTE-SENTINEL')) fail(`${n} did not get the file text and only that`);
-  }
-  const art = fs.readFileSync(artifactOf(p.name), 'utf8');
-  if (!art.includes('FILE-PLAN-SENTINEL') || art.includes('POINTER-NOTE-SENTINEL')) fail('the artifact shows the pointer, not the plan');
-  same(intentCaptured('delivered').includes('FILE-PLAN-SENTINEL'), true, 'agent-check got the file text');
-  same(plannerRows(p.name).map((x) => [x.outcome, x.call, x.reply_chars, x.path, x.file_chars]), [['plan-file', 'explore', 1881, path.join(plans, 'foo.md'), FILE_TEXT.length]], 'the planner-reply row');
+// 1. the revise round leaves the file as it was: one retry under revise-plan-r1-file, then the loud end; no reviewer or builder runs after it
+fresh();
+scripted({
+  'explore-and-plan': (n, o, ctx) => { putPlan(ctx, PLAN_V1); return 'Plan written.'; },
+  'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+  'revise-plan-r1': 'Revised in chat only.',
+  'revise-plan-r1-file': 'Revised in chat only, again.',
 });
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+let r = await done(p);
+same(r.result.outcome, 'plan-file-failed', 'unchanged after the retry: the run ends loudly');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r1-file'], 'exactly one retry');
+same(names(r.calls).filter((n) => /^plan-check-.*-r1$/.test(n) || n === 'implement'), [], 'no review or build after the unchanged file');
+same(plannerRows(p.name).map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', 'failed:unchanged', false], ['revise-r1-file', 'failed:unchanged', true]], 'the planner-reply rows');
+same(plannerRows(p.name)[2].retry_reason, 'failed:unchanged', 'the retry names why it ran');
+same(endRows(p.name), ['plan-file-failed'], 'an end row');
+if (!r.result.summary.includes('could not be used as the plan') || r.result.summary.includes('undefined')) fail(`the end summary: ${r.result.summary}`);
+if (fs.existsSync(artifactOf(p.name))) fail('an artifact was written from an unrevised plan');
 
-// 2. revise: a pointer reply from the planner's revise round is replaced the same way
-await withHome(async (home, plans) => {
-  reset();
-  fs.writeFileSync(path.join(plans, 'rev.md'), FILE_TEXT);
-  scripted({ 'explore-and-plan': 'PLAN-V1', 'plan-check-neon': 'VERDICT: FAIL\nneeds more', 'revise-plan-r1': POINTER('`~/.claude/plans/rev.md`') });
-  const p = changePayload(repo, { ownerIntent: INTENT_TEXT });
-  const r = await done(p);
-  same(r.result.outcome, 'completed', 'a pointer in the revise round');
-  for (const n of ['plan-check-opus-r1', 'plan-check-neon-r1', 'implement']) {
-    if (!brief(r, n).includes('FILE-PLAN-SENTINEL') || brief(r, n).includes('POINTER-NOTE-SENTINEL')) fail(`${n} did not get the file text and only that`);
-  }
-  same(plannerRows(p.name).map((x) => [x.outcome, x.call]), [['inline', 'explore'], ['plan-file', 'revise-r1']], 'a planner-reply row per planner call');
-});
-
-// 3. a pointer that cannot be used ends the run before agent-check, any reviewer or any publish; the pointer is never the plan
-const FAILS = [
-  ['missing', 'failed:missing', () => '~/.claude/plans/nope.md', () => {}],
-  ['empty', 'failed:empty', () => '~/.claude/plans/empty.md', (h, pl) => fs.writeFileSync(path.join(pl, 'empty.md'), '')],
-  ['whitespace only', 'failed:empty', () => '~/.claude/plans/blank.md', (h, pl) => fs.writeFileSync(path.join(pl, 'blank.md'), '  \n\t\n')],
-  ['outside, absolute', 'failed:outside', (h) => path.join(tmpRoot, 'other', '.claude', 'plans', 'x.md'), () => { const d = path.join(tmpRoot, 'other', '.claude', 'plans'); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'x.md'), FILE_TEXT); }],
-  // the real path starts with the plans folder's own text ("...plans-other" begins "...plans"), but its parent is another folder: a prefix check passes it, a parent check does not
-  ['outside, symlink to a sibling with a shared prefix', 'failed:outside', () => '~/.claude/plans/escape.md', (h, pl) => { const o = path.join(h, '.claude', 'plans-other'); fs.mkdirSync(o); fs.writeFileSync(path.join(o, 'x.md'), FILE_TEXT); fs.symlinkSync(path.join(o, 'x.md'), path.join(pl, 'escape.md')); }],
-  ['outside, symlink to a subfolder', 'failed:outside', () => '~/.claude/plans/escape2.md', (h, pl) => { fs.mkdirSync(path.join(pl, 'sub')); fs.writeFileSync(path.join(pl, 'sub', 'x.md'), FILE_TEXT); fs.symlinkSync(path.join(pl, 'sub', 'x.md'), path.join(pl, 'escape2.md')); }],
-  ['unreadable (a folder named like a plan)', 'failed:unreadable', () => '~/.claude/plans/unreadable.md', (h, pl) => fs.mkdirSync(path.join(pl, 'unreadable.md'))],
-  ['ambiguous', 'failed:ambiguous', () => '~/.claude/plans/a.md and ~/.claude/plans/b.md', (h, pl) => { fs.writeFileSync(path.join(pl, 'a.md'), FILE_TEXT); fs.writeFileSync(path.join(pl, 'b.md'), FILE_TEXT + 'b'); }],
-];
-for (const [what, want, named, setup] of FAILS) {
-  await withHome(async (home, plans) => {
-    reset();
-    setup(home, plans);
-    scripted({ 'explore-and-plan': POINTER(named(home)) });
-    const p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
-    const r = await done(p);
-    same(r.result.outcome, 'plan-file-failed', `${what}: the run ends`);
-    same(names(r.calls), ['explore-and-plan'], `${what}: no agent-check, reviewer or builder after the pointer`);
-    same(plannerRows(p.name).map((x) => x.outcome), [want], `${what}: the planner-reply row`);
-    same(endRows(p.name), ['plan-file-failed'], `${what}: an end row`);
-    same(asks.length, 0, `${what}: no question is asked`);
-    if (logRows().some((x) => x.run === p.name && (x.stage === 'check-plan' || x.stage === 'plan-artifact'))) fail(`${what}: the pointer reached agent-check or a publish`);
-    if (fs.existsSync(artifactOf(p.name))) fail(`${what}: an artifact was written from the pointer`);
+// 2. the revise turn leaves the file unchanged, empty or missing: the retry puts the plan back and its revised file is the plan
+for (const how of ['unchanged', 'empty', 'missing']) {
+  fresh();
+  scripted({
+    'explore-and-plan': (n, o, ctx) => { putPlan(ctx, PLAN_V1); return 'Plan written.'; },
+    'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+    'revise-plan-r1': (n, o, ctx) => {
+      if (how === 'empty') fs.writeFileSync(ctx.planFile, '', 'utf8');
+      if (how === 'missing') fs.rmSync(ctx.planFile, { force: true });
+      return 'Revised in chat only.';
+    },
+    'revise-plan-r1-file': (n, o, ctx) => { putPlan(ctx, FILE_PLAN); return 'Revised.'; },
   });
-}
-
-// 4. what is not a pointer
-await withHome(async (home, plans) => {
-  // the glob in the planner brief's own rule, quoted inside a short full plan, is not a path
-  reset();
-  scripted({ 'explore-and-plan': GLOB_PLAN });
-  let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
-  let r = await done(p);
-  same(r.result.outcome, 'completed', 'a short plan that quotes ~/.claude/plans/*.md');
-  same(plannerRows(p.name).map((x) => [x.outcome, x.names_plan_file]), [['inline', undefined]], 'the glob echo is inline and not flagged');
-  if (!brief(r, 'implement').includes('PLAN-GLOB-SENTINEL')) fail('the glob echo plan was not used as the plan');
-  // two spellings of one file are one path
-  reset();
-  fs.writeFileSync(path.join(plans, 'foo.md'), FILE_TEXT);
-  scripted({ 'explore-and-plan': POINTER(`[~/.claude/plans/foo.md](${path.join(plans, 'foo.md')})`) });
   p = changePayload(repo, { ownerIntent: INTENT_TEXT });
   r = await done(p);
-  same(r.result.outcome, 'completed', 'one file spelled two ways');
-  same(plannerRows(p.name).map((x) => x.outcome), ['plan-file'], 'one path, not ambiguous');
-  // a long reply is a plan, whatever it names; it is logged when it names a plan file
-  const LONG = (extra) => 'LONG-PLAN-SENTINEL ' + extra + ' ' + 'L'.repeat(4000);
-  const longCases = [
-    ['one contained path', () => `~/.claude/plans/foo.md`, true],
-    ['two paths', () => `~/.claude/plans/foo.md and ~/.claude/plans/b.md`, false],
-    ['one path outside the plans folder', () => path.join(tmpRoot, 'other', '.claude', 'plans', 'y.md'), false],
-  ];
-  fs.mkdirSync(path.join(tmpRoot, 'other', '.claude', 'plans'), { recursive: true });
-  fs.writeFileSync(path.join(tmpRoot, 'other', '.claude', 'plans', 'y.md'), FILE_TEXT);
-  fs.writeFileSync(path.join(plans, 'b.md'), 'b');
-  for (const [what, named, wantSize] of longCases) {
-    reset();
-    const touched = [];
-    const orig = {};
-    for (const k of ['realpathSync', 'statSync', 'lstatSync', 'readFileSync', 'openSync', 'existsSync', 'accessSync']) {
-      orig[k] = fs[k];
-      fs[k] = function (f, ...rest) { touched.push(String(f)); return orig[k].apply(this, [f, ...rest]); };
-    }
-    try {
-      scripted({ 'explore-and-plan': LONG(named()) });
-      p = changePayload(repo, { ownerIntent: INTENT_TEXT });
-      r = await done(p);
-    } finally { for (const k of Object.keys(orig)) fs[k] = orig[k]; }
-    same(r.result.outcome, 'completed', `a long reply with ${what}`);
-    const row = plannerRows(p.name)[0];
-    same([row.outcome, row.names_plan_file, 'file_chars' in row], ['inline', true, wantSize], `a long reply with ${what}: logged, not used as a pointer`);
-    if (wantSize && row.file_chars !== FILE_TEXT.length) fail(`file_chars ${row.file_chars}`);
-    if (!brief(r, 'implement').includes('LONG-PLAN-SENTINEL') || brief(r, 'implement').includes('FILE-PLAN-SENTINEL')) fail(`a long reply with ${what}: the reply must stay the plan`);
-    if (touched.some((f) => f.includes(`${path.sep}other${path.sep}`))) fail(`a long reply with ${what}: a file outside the plans folder was opened: ${touched.filter((f) => f.includes('other')).join(', ')}`);
-  }
-});
+  same(r.result.outcome, 'completed', `${how}: the retry writes the plan and the run completes`);
+  same(plannerRows(p.name).map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', `failed:${how}`, false], ['revise-r1-file', 'plan-file', true]], `${how}: the planner-reply rows`);
+  const retryBrief = briefOf(r, 'revise-plan-r1-file');
+  if (!retryBrief.includes('does not hold the revised plan') || !retryBrief.includes(PLAN_V1)) fail(`${how}: the retry brief lacks the notice or the plan`);
+  if (!briefOf(r, 'implement').includes('FILE-PLAN-SENTINEL')) fail(`${how}: the builder did not get the file plan`);
+}
 
-// 5. both planner briefs carry the rule
-await withHome(async () => {
-  reset();
-  scripted({ 'explore-and-plan': 'PLAN-V1', 'plan-check-neon': 'VERDICT: FAIL\nneeds more' });
-  const r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-  const RULE = 'Your final message IS the plan: put the whole plan in it. A pointer to a local file (including ~/.claude/plans/*.md) is not a plan and will not be used.';
-  for (const n of ['explore-and-plan', 'revise-plan-r1']) if (!brief(r, n).includes(RULE)) fail(`the ${n} brief lacks the rule`);
-});
+// 3. the explore turn leaves a file that cannot be used: the run ends before agent-check, any reviewer or any publish
+const EXPLORE_FAILS = [
+  ['missing', 'failed:missing', (ctx) => fs.rmSync(ctx.planFile, { force: true })],
+  ['empty', 'failed:empty', (ctx) => fs.writeFileSync(ctx.planFile, '', 'utf8')],
+  ['whitespace only', 'failed:empty', (ctx) => fs.writeFileSync(ctx.planFile, '  \n\t\n', 'utf8')],
+  ['outside, symlink to a sibling with a shared prefix', 'failed:outside', (ctx) => {
+    const o = path.join(process.env.HOME, '.claude', 'plans-other'); fs.mkdirSync(o, { recursive: true }); fs.writeFileSync(path.join(o, 'x.md'), FILE_PLAN);
+    fs.rmSync(ctx.planFile, { force: true }); fs.symlinkSync(path.join(o, 'x.md'), ctx.planFile);
+  }],
+  ['outside, symlink to a subfolder', 'failed:outside', (ctx) => {
+    const sub = path.join(plans, 'sub'); fs.mkdirSync(sub, { recursive: true }); fs.writeFileSync(path.join(sub, 'x.md'), FILE_PLAN);
+    fs.rmSync(ctx.planFile, { force: true }); fs.symlinkSync(path.join(sub, 'x.md'), ctx.planFile);
+  }],
+  ['unreadable (a folder where the plan file is)', 'failed:unreadable', (ctx) => { fs.rmSync(ctx.planFile, { force: true }); fs.mkdirSync(ctx.planFile); }],
+];
+for (const [what, want, spoil] of EXPLORE_FAILS) {
+  fresh();
+  scripted({ 'explore-and-plan': (n, o, ctx) => { spoil(ctx); return 'Plan written.'; } });
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'plan-file-failed', `${what}: the run ends`);
+  same(names(r.calls), ['explore-and-plan'], `${what}: no agent-check, reviewer or builder after the file`);
+  same(plannerRows(p.name).map((x) => [x.call, x.outcome]), [['explore', want]], `${what}: the planner-reply row`);
+  same(endRows(p.name), ['plan-file-failed'], `${what}: an end row`);
+  if (fs.existsSync(artifactOf(p.name))) fail(`${what}: an artifact was written`);
+}
 
-// 6+7. replay: a journaled read is never repeated; a journal from before this step runs it live
-await withHome(async (home, plans) => {
-  reset();
-  const file = path.join(plans, 'rp.md');
-  fs.writeFileSync(file, FILE_TEXT);
-  scripted({ 'explore-and-plan': POINTER('~/.claude/plans/rp.md') });
-  const p = changePayload(repo, { ownerIntent: INTENT_TEXT });
-  script.suspendAt = (n) => n === 'plan-check-opus';
-  let first;
-  try { first = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
-  same(first.suspended, true, 'the run suspends at the first reviewer');
-  const journal = script.journal;
-  if (!journal['read-plan-file-x'] || !journal['read-plan-file-x'].text.includes('FILE-PLAN-SENTINEL')) fail(`the read is not journaled: ${JSON.stringify(journal['read-plan-file-x'])}`);
-  fs.rmSync(file);
-  script.replayJournal = JSON.parse(JSON.stringify(journal));
-  let again;
-  try { again = await runAsync('change', p, first.runId); } finally { script.replayJournal = null; }
-  dropWorktree(repo, again.result);
-  same(again.result.outcome, 'completed', 'replay after the plan file is gone');
-  if (!brief(again, 'implement').includes('FILE-PLAN-SENTINEL')) fail('the replay did not use the journaled plan text');
-  // an old journal (no read-plan-file-x): the step runs live; an inline reply gives the same text
-  reset();
-  scripted({ 'explore-and-plan': 'PLAN-INLINE-SENTINEL' });
-  const p2 = changePayload(repo, { ownerIntent: INTENT_TEXT });
-  script.suspendAt = (n) => n === 'plan-check-opus';
-  try { first = await runUntilSuspended('change', p2); } finally { script.suspendAt = null; }
-  const old = JSON.parse(JSON.stringify(script.journal));
-  delete old['read-plan-file-x'];
-  script.replayJournal = old;
-  try { again = await runAsync('change', p2, first.runId); } finally { script.replayJournal = null; }
-  dropWorktree(repo, again.result);
-  same(again.result.outcome, 'completed', 'replay of a journal from before the read step');
-  if (!brief(again, 'implement').includes('PLAN-INLINE-SENTINEL')) fail('an old journal changed an inline plan');
+// 4. a long chat reply does not replace the file's plan, at explore or at revise; the reply is logged by its length
+fresh();
+scripted({
+  'explore-and-plan': (n, o, ctx) => { putPlan(ctx, PLAN_V1); return LONG_REPLY; },
+  'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+  'revise-plan-r1': (n, o, ctx) => { putPlan(ctx, FILE_PLAN); return LONG_REPLY; },
 });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'long replies: the run completes on the files');
+if (!briefOf(r, 'implement').includes('FILE-PLAN-SENTINEL') || briefOf(r, 'implement').includes('LONG-REPLY-SENTINEL')) fail('the long reply became the plan');
+same(plannerRows(p.name).map((x) => [x.call, x.outcome, x.reply_chars > 5000]), [['explore', 'plan-file', true], ['revise-r1', 'plan-file', true]], 'long replies are logged, not used');
+
+// 5. the planner's briefs name the plan file in the plans folder, say the reply is ignored, and carry no old rule
+for (const n of ['explore-and-plan', 'revise-plan-r1']) {
+  const b = briefOf(r, n);
+  const m = /^Plan file: (.+)$/m.exec(b);
+  if (!m || path.dirname(m[1]) !== plans) fail(`${n}: no Plan file line in the plans folder`);
+  if (!b.includes('ignored as plan text')) fail(`${n}: the brief does not say the reply is ignored`);
+  if (b.includes('Your final message IS the plan') || b.includes('reply with the full revised plan')) fail(`${n}: the brief still says the reply is the plan`);
+}
+
+// 6. replay: the journaled read is not repeated, and a replay does not write the plan file again
+reset();
+let seenFile = '';
+scripted({ 'explore-and-plan': (n, o, ctx) => { seenFile = ctx.planFile; return 'REPLAY-PLAN-SENTINEL ' + 'q'.repeat(300); } });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+script.suspendAt = (n) => n === 'plan-check-opus';
+let first;
+try { first = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(first.suspended, true, 'the run suspends at the first reviewer');
+const journal = script.journal;
+if (!journal['read-plan-file-x'] || !journal['read-plan-file-x'].text.includes('REPLAY-PLAN-SENTINEL')) fail(`the read is not journaled: ${JSON.stringify(journal['read-plan-file-x'])}`);
+fs.rmSync(seenFile);
+script.replayJournal = JSON.parse(JSON.stringify(journal));
+// the planner's turn is journaled by T3: the replay returns its outcome and does not run the planner again
+script.agentReplay = JSON.parse(JSON.stringify(script.agentOutcomes));
+let again;
+try { again = await runAsync('change', p, first.runId); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, again.result);
+same(again.result.outcome, 'completed', 'replay after the plan file is gone');
+if (fs.existsSync(seenFile)) fail('the replay wrote the plan file again');
+if (!briefOf(again, 'implement').includes('REPLAY-PLAN-SENTINEL')) fail('the replay did not use the journaled plan text');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+# The planner's real reply in run readable-docs-recall-r2b (copied verbatim from /tmp/gard-wave1/plan-note-intent.md): a stop hook's answer that replaced the revised plan (#1581).
+R2B_NOTE = r"""The hook flagged the numbers in my last reply, so here is where each one comes from.
+
+- **351 and 470 candidate files:** these are the reviewer's counts under the plan's exclusion rules. I didn't recount them or run `--uncited`. The plan treats them as a rough scale and tells the builder to report the real counts.
+- **1,497 words in `SKILL.md`, cap under 1,500:** these come from the earlier plan and the cap in `test_skill_docs.py:40`. I didn't recount them this turn.
+- **About 120 words for step 5b:** this is my estimate, not a measurement. The builder will see the real count when the cap test runs.
+- **Gap budget, 5,900 of 6,000 words:** the parts are 1,000 (Part 1) + 600 (A3) + 3,900 (A4 and on) + 400 (gap section) = 5,900. This assumes the gap section is carved out of the 6,000-word whole-guide budget, not added to it.
+
+None of this has been tested. No code has been written or run, and the plan still waits for approval."""
+
+
+CHANGE_PLAN_FILE_R2B = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-R2B-SENTINEL';
+const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
+const INITIAL_PLAN = 'INITIAL-PLAN-SENTINEL a full first plan. ' + 'i'.repeat(1800);
+const REVISED_FILE_PLAN = 'REVISED-FILE-PLAN-SENTINEL a full revised plan, every section. ' + 'v'.repeat(1800);
+const R2B_NOTE = """ + json.dumps(R2B_NOTE) + r""";
+let seenExplorePlanFile = '';
+let seenRevisePlanFile = '';
+script.manualPlanFile = true;
+// The planner writes the plan to its plan file and answers in chat. Before #1581 there is no plan file: the plan is the reply.
+scripted({
+  'explore-and-plan': (n, o, ctx) => {
+    seenExplorePlanFile = ctx.planFile;
+    if (!ctx.planFile) return INITIAL_PLAN;
+    fs.writeFileSync(ctx.planFile, INITIAL_PLAN, 'utf8');
+    return 'Wrote initial plan to file.';
+  },
+  'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+  'revise-plan-r1': (n, o, ctx) => {
+    seenRevisePlanFile = ctx.planFile;
+    if (ctx.planFile) fs.writeFileSync(ctx.planFile, REVISED_FILE_PLAN, 'utf8');
+    return R2B_NOTE;
+  },
+});
+const p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+const r = await done(p);
+const briefOf = (n) => { const c = r.calls.find((x) => x.name === n); return c ? c.opts.brief : ''; };
+for (const rev of ['plan-check-opus-r1', 'plan-check-neon-r1']) {
+  const b = briefOf(rev);
+  if (!b.includes('REVISED-FILE-PLAN-SENTINEL') || b.includes('The hook flagged the numbers in my last reply')) fail(`${rev}: reviewers see the r2b note instead of REVISED-FILE-PLAN-SENTINEL`);
+}
+same(Boolean(seenExplorePlanFile && seenRevisePlanFile), true, 'both planner turns were given a plan file');
+same(r.result.outcome, 'completed', 'the run completes on the plan in the file');
+same(intentCaptured('delivered').includes('REVISED-FILE-PLAN-SENTINEL'), true, 'agent-check got the file plan');
+same(intentCaptured('delivered').includes('The hook flagged'), false, 'agent-check never got the note');
+if (!briefOf('implement').includes('REVISED-FILE-PLAN-SENTINEL') || briefOf('implement').includes('The hook flagged')) fail('the builder did not get the file plan');
+const art = fs.readFileSync(artifactOf(p.name), 'utf8');
+if (!art.includes('REVISED-FILE-PLAN-SENTINEL') || art.includes('The hook flagged')) fail('the readable artifact does not show the file plan');
+if (names(r.calls).includes('revise-plan-r1-file')) fail('the file retry ran although the plan file was written');
+const rows = plannerRows(p.name);
+same(rows.map((x) => [x.outcome, x.call]), [['plan-file', 'explore'], ['plan-file', 'revise-r1']], 'a planner-reply row per planner call');
+same(rows[1].reply_chars, R2B_NOTE.trim().length, 'the note is logged by length and not used');
+if (!rows.every((x) => x.run_id && x.path && x.file_bytes > 0)) fail('the planner-reply rows lack run_id, path or file_bytes');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1406,7 +1421,7 @@ same(asks[0].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['ap
   if (b.includes('judged against the Owner Intent and did not pass')) fail('an owner round brief carries the reviewer-fail opening line');
   const sec = b.slice(b.indexOf('## Owner asked for changes'));
   if (!b.includes('## Owner asked for changes\n' + REASON) || b.indexOf('## Owner asked for changes') > b.indexOf('## Current plan') || !sec.includes('## Reviewer findings (from the last review round, for context)')) fail(`the owner section is missing or misplaced: ${b}`);
-  if (!b.includes('Your final message IS the plan')) fail('the owner round brief lacks the plan reply rule');
+  if (!/^Plan file: /m.test(b) || b.includes('Your final message IS the plan') || b.includes('reply with the full revised plan')) fail('the owner round brief does not name the plan file, or still says the reply is the plan');
   if (!b.includes(INTENT_TEXT)) fail('the Owner Intent is not in the owner round brief');
 }
 if (!brief(r, 'implement').includes('PLAN-V2-OWNER') || brief(r, 'implement').includes('PLAN-V1')) fail('the builder must get the plan the owner asked for');
@@ -2294,8 +2309,11 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_change_intent_gate_revises_while_the_churn_judge_sees_progress_asks_the_owner_and_writes_a_readable_artifact(self):
         run_harness("change-gate", CHANGE_GATE)
 
-    def test_change_uses_the_file_a_planner_pointer_reply_names_and_never_publishes_the_pointer(self):
-        run_harness("change-plan-pointer", CHANGE_PLAN_POINTER)
+    def test_change_keeps_the_plan_in_one_per_run_file_and_retries_unedited_revise(self):
+        run_harness("change-plan-file", CHANGE_PLAN_FILE)
+
+    def test_change_r2b_chat_note_cannot_replace_plan_file(self):
+        run_harness("change-plan-file-r2b", CHANGE_PLAN_FILE_R2B)
 
     def test_change_sends_the_owners_revise_back_to_the_planner_and_runs_the_same_gate_again(self):
         run_harness("change-owner-revise", CHANGE_OWNER_REVISE)

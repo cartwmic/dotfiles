@@ -697,7 +697,7 @@ const NEW_THREAD_OPTIONS = ['project', 'environment', 'model', 'title', 'workspa
 // it is made: its `timeout` is the one in this table, and its brief carries exactly one `Time limit:` line, third (after `Seat:` and `Bar:`), with the same minutes and the exact words the module builds for that stage.
 // `limitSeen` holds the stage keys this run has called, so a scenario can say which stages it covers.
 const EXPECTED_STAGE_LIMITS = [
-  [/^explore-and-plan$/, 'explore', 15], [/^plan-check-/, 'planCheck', 10], [/^revise-plan-r\d+$/, 'revise', 15], [/^prepare-run-branch$/, 'prepare', 5], [/^implement$/, 'implement', 30],
+  [/^explore-and-plan$/, 'explore', 15], [/^plan-check-/, 'planCheck', 10], [/^revise-plan-r\d+(?:-file)?$/, 'revise', 15], [/^prepare-run-branch$/, 'prepare', 5], [/^implement$/, 'implement', 30],
   [/^implement-slice-/, 'slice', 30], [/^checkin-c\d+-/, 'checkin', 15], [/^diff-review-/, 'diffReview', 15], [/^closeout-review-/, 'closeoutReview', 15], [/^fix-/, 'fix', 30],
   [/^read-r\d+-/, 'vouchRead', 20], [/^repair-r\d+$/, 'vouchRepair', 20], [/^second-read-r\d+$/, 'vouchSecondRead', 20],
 ];
@@ -836,7 +836,13 @@ function runAgent(name, opts) {
     worktreePath = ws.worktreePath;
   }
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
-  let value = script.reply(name, opts, { worktreePath });
+  // The plan file change.ts names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
+  const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
+  let value = script.reply(name, opts, { worktreePath, planFile });
+  // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
+  if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
+    fs.writeFileSync(planFile, name.startsWith('revise-plan-') && value === 'VERDICT: PASS' ? `plan(${name})` : value, 'utf8');
+  }
   // A scenario may make T3 lose a worktree it just made (script.loseWorktree(name) true): the branch stays, the folder and its `git worktree list` entry go.
   if (ws && ws.type === 'worktree' && script.loseWorktree && script.loseWorktree(name)) execFileSync('git', ['-C', script.repo, 'worktree', 'remove', '--force', worktreePath], { stdio: 'pipe' });
   if (opts.returns !== undefined) {
@@ -1314,6 +1320,10 @@ const changePayload = (repo, extra = {}) => {
 """
 
 CHANGE_COMMON = r"""
+// The planner's plan file is under os.homedir()/.claude/plans (#1581): every change scenario gets a scratch HOME, so no run writes the real ~/.claude/plans.
+const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
+fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
+process.env.HOME = scratchHome;
 const repo = newRepo();
 const gitIn = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
 const names = (calls) => calls.map((c) => c.name);
@@ -1336,7 +1346,7 @@ const writes = (file, text = 'x\n', commit = true) => (name, opts, ctx) => {
 const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
 const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
 const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
-const reset = () => { script.replayJournal = null; script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
+const reset = () => { script.replayJournal = null; script.manualPlanFile = false; script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
 const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
 const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """
