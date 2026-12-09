@@ -2164,7 +2164,7 @@ const envFile = path.join(tmpCfg, 'agent-harness', 'watchdog.env');
 const fresh12 = () => {
   reset();
   fs.rmSync(envFile, { force: true });
-  for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'STEWARD_WATCHDOG_CHURN', 'STEWARD_WATCHDOG_QUIET', 'WATCHDOG_QUIET_MINUTES', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_CHURN_WINDOW_HOURS', 'WATCHDOG_CHURN_NOT_PASSED', 'WATCHDOG_CHURN_MAX_ROUNDS']) delete process.env[k];
+  for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'STEWARD_WATCHDOG_CHURN', 'STEWARD_WATCHDOG_QUIET', 'WATCHDOG_QUIET_MINUTES', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_CHURN_WINDOW_HOURS', 'WATCHDOG_CHURN_NOT_PASSED', 'WATCHDOG_CHURN_MAX_ROUNDS', 'WATCHDOG_SQLITE_TIMEOUT_MS']) delete process.env[k];
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
   makeT3Db(t3DbFile, healthyDbRows());
@@ -2197,6 +2197,7 @@ fresh12();
   if (!/^ok: 1 active non-workflow runs, oldest silent \d+ min; 0 stalled, 0 orphaned, 0 stale \(child idle\) \(limit 30 min\)$/.test(row.threads)) fail(`threads info: ${row.threads}`);
   for (const [name] of K8S_STEWARDS_UNDER_TEST) if (!row.stewards.includes(`${name}=1/1 ok`)) fail(`stewards info lacks ${name}: ${row.stewards}`);
   same([row.stalledThreads, row.orphanSubagents, row.stewardFaults, row.outcome], [0, 0, 0, 'quiet'], 'healthy scan counts');
+  same([row.threadCheckFailures, row.threadCheckStreak], [0, 0], 'a healthy scan has no failed read');
   const kube = calls(k8sCalls);
   same(kube.map((l) => l.split(' ')[0]).sort(), ['budget-steward', 'homelab-steward', 'media-steward', 'spotify-steward'], 'kubectl was asked about the four namespaces');
   for (const l of kube) { const [, mode, file, secret] = l.split(' '); same([mode, secret], ['600', '1'], `the kubeconfig is 0600 and holds the secret while kubectl reads it (${l})`); if (fs.existsSync(file) || fs.existsSync(path.dirname(file))) fail(`the kubeconfig was left behind: ${file}`); }
@@ -2326,27 +2327,62 @@ for (const [what, childRuns, alerts] of [['a child with only completed runs', [{
   same([newestScan().orphanSubagents, / 1 orphaned, 0 stale \(child idle\)/.test(newestScan().threads), / 0 orphaned, 1 stale \(child idle\)/.test(newestScan().threads)], [alerts ? 1 : 0, alerts, !alerts], `${what}: the orphan count and the scan line (${newestScan().threads})`);
 }
 
-// 12d. State that cannot be read is one alert, not a quiet skip, and it clears after a good read.
+// 12d. A state that cannot be read is a failed read, never a stalled thread. One failed read in a row is quiet (the scan row shows it); the second is one alert counted as a check failure; a good read clears it.
 fresh12();
 {
-  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
-  oneAlert('a missing database', await runAsync(WD, {}), 'T3 thread check cannot read its state: no database at');
+  const noDb = path.join(tmpRoot, 'no-such.sqlite');
+  process.env.WATCHDOG_T3_DB = noDb;
+  await stillQuiet('one failed read is quiet');
+  same([newestScan().stalledThreads, newestScan().threadCheckFailures, newestScan().threadCheckStreak], [0, 0, 1], 'one failed read counts no fault');
+  if (!newestScan().threads.startsWith('unavailable (1st failure, no alert yet): no database at')) fail(`the first failure is not on the row: ${newestScan().threads}`);
+  same([alertedNow().threads, alertedNow().threadFailStreak], [{}, 1], 'one failed read is remembered and not alerted');
+  oneAlert('the second failed read in a row', await runAsync(WD, {}), 'T3 thread check failed: no database at');
+  same([newestScan().stalledThreads, newestScan().threadCheckFailures, newestScan().threadCheckStreak], [0, 1, 2], 'the second failure is a check failure, not a stalled thread');
+  const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
+  same([sent.stalledThreads, sent.threadCheckFailures, 'threadCheckStreak' in sent], [0, 1, false], 'triage gets the check failure and not the streak');
   same(Object.keys(alertedNow().threads), ['unavailable'], 'the unreadable state is remembered');
-  await stillQuiet('the same missing database does not alert twice');
-  if (!newestScan().threads.startsWith('unavailable')) fail(`the repeat scan hides it: ${newestScan().threads}`);
+  await stillQuiet('a third failed read in a row does not alert again');
+  same([newestScan().threadCheckFailures, newestScan().threadCheckStreak], [0, 3], 'the third failure counts no second alert');
+  if (!newestScan().threads.startsWith('unavailable: no database at')) fail(`the repeat scan hides it: ${newestScan().threads}`);
   process.env.WATCHDOG_T3_DB = t3DbFile;
   await stillQuiet('the database came back');
-  same(alertedNow().threads, {}, 'a good read re-arms the unavailable alert');
-  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'no-such.sqlite');
-  oneAlert('the database goes away again', await runAsync(WD, {}));
+  same([alertedNow().threads, alertedNow().threadFailStreak], [{}, 0], 'a good read re-arms the alert and ends the streak');
+  process.env.WATCHDOG_T3_DB = noDb;
+  await stillQuiet('a failure after a good read starts a new streak');
+  oneAlert('the second failure after a good read alerts', await runAsync(WD, {}), 'T3 thread check failed: no database at');
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = '/nonexistent/sqlite3';
   fs.rmSync(alertedFile, { force: true });
-  oneAlert('a missing sqlite3', await runAsync(WD, {}), 'no sqlite3');
+  await stillQuiet('a missing sqlite3: one failure is quiet');
+  oneAlert('a missing sqlite3: the second failure alerts', await runAsync(WD, {}), 'T3 thread check failed: no sqlite3');
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
   fs.writeFileSync(t3DbFile, 'this is not a database');
   fs.rmSync(alertedFile, { force: true });
-  oneAlert('a database sqlite3 cannot read', await runAsync(WD, {}), 'sqlite3 exited');
+  await stillQuiet('a database sqlite3 cannot read: one failure is quiet');
+  oneAlert('a database sqlite3 cannot read: the second failure alerts', await runAsync(WD, {}), 'T3 thread check failed: sqlite3 exited');
+  // A read that runs past the limit (the stub sleeps; `exec` so the timeout kills tail itself) is a failed read too, and its reason says so.
+  makeT3Db(t3DbFile, healthyDbRows());
+  process.env.WATCHDOG_SQLITE_BIN = fakeBin('slow-sqlite3', 'exec tail -f /dev/null');
+  process.env.WATCHDOG_SQLITE_TIMEOUT_MS = '200';
+  fs.rmSync(alertedFile, { force: true });
+  await stillQuiet('a timed-out read: one failure is quiet');
+  if (!newestScan().threads.includes('timed out')) fail(`the timeout is not on the row: ${newestScan().threads}`);
+  oneAlert('a timed-out read: the second failure alerts', await runAsync(WD, {}), 'T3 thread check failed: sqlite3 timed out after 0.2 s');
+  same(newestScan().stalledThreads, 0, 'a timeout is not a stalled thread');
+  // Output past the 8 MiB buffer is a failed read with its own reason, not a timeout.
+  process.env.WATCHDOG_SQLITE_BIN = fakeBin('big-sqlite3', "dd if=/dev/zero bs=1048576 count=9 2>/dev/null | tr '\\0' x");
+  delete process.env.WATCHDOG_SQLITE_TIMEOUT_MS;
+  fs.rmSync(alertedFile, { force: true });
+  await stillQuiet('an oversized output: one failure is quiet');
+  if (newestScan().threads.includes('timed out') || !newestScan().threads.includes('maxBuffer')) fail(`an oversized output is not named as one: ${newestScan().threads}`);
+  oneAlert('an oversized output: the second failure alerts', await runAsync(WD, {}), 'T3 thread check failed: sqlite3 exited 1: stdout maxBuffer length exceeded');
+  // An alerted file from before the streak existed reads as streak 0.
+  process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
+  process.env.WATCHDOG_T3_DB = noDb;
+  fs.writeFileSync(alertedFile, '{}');
+  await stillQuiet('an old alerted file: one failure is quiet');
+  oneAlert('an old alerted file: the second failure alerts', await runAsync(WD, {}), 'T3 thread check failed: no database at');
+  process.env.WATCHDOG_T3_DB = t3DbFile;
 }
 
 // 12e. The way back: STEWARD_WATCHDOG_THREADS=0 and STEWARD_WATCHDOG_K8S=0, from the process env or from watchdog.env, read at every scan.

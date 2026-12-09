@@ -173,6 +173,8 @@ class WatchdogCandidates:
     steward_faults: int = 0
     # Added with the workflow churn check (a vouch target that keeps ending without converging). Optional in the input: absent means 0.
     churn_alerts: int = 0
+    # Added with the thread check's failed reads (a read that failed twice in a row; not a stalled thread). Optional in the input: absent means 0.
+    thread_check_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -192,7 +194,7 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
         counts[key] = val
-    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "stalledThreads", "orphanSubagents", "stewardFaults", "churnAlerts"):
+    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "stalledThreads", "threadCheckFailures", "orphanSubagents", "stewardFaults", "churnAlerts"):
         val = obj.get(key, 0)
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
             raise ValueError(f"triage: {key} must be a non-negative integer")
@@ -214,6 +216,7 @@ def parse_candidates(obj: object) -> WatchdogCandidates:
         orphan_subagents=counts["orphanSubagents"],
         steward_faults=counts["stewardFaults"],
         churn_alerts=counts["churnAlerts"],
+        thread_check_failures=counts["threadCheckFailures"],
     )
 
 
@@ -230,7 +233,8 @@ def summarize_candidates(c: WatchdogCandidates) -> str:
             (c.plane_sync_stale, "stale plane-sync logs"),
             (c.links_expiring, "T3 links within 5 days of expiry"),
             (c.missed_wakes, "missed scheduled wakes"),
-            (c.stalled_threads, "stalled T3 threads (or unreadable T3 state)"),
+            (c.stalled_threads, "stalled T3 threads"),
+            (c.thread_check_failures, "T3 thread check failures (the check could not read T3's state; not a stalled thread)"),
             (c.orphan_subagents, "orphaned subagents"),
             (c.steward_faults, "Kubernetes steward faults"),
             (c.churn_alerts, "churning workflow targets"),

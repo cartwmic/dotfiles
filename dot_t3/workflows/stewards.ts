@@ -530,12 +530,16 @@ interface PrecheckResult {
   runId: number;
 }
 
-// Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code.
-function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string }> {
+// Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code. `timedOut` is true only when execFile killed the child at its timeout, not on a
+// maxBuffer overflow (that code is ERR_CHILD_PROCESS_STDIO_MAXBUFFER). A failure with no stderr carries the error's own message, so a caller never gets an empty reason.
+function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, cwd: opts.cwd, env: opts.env }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : 1) : 0;
-      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? err?.message ?? "") });
+      const e = err as { code?: unknown; killed?: unknown; message?: unknown } | null;
+      const timedOut = opts.timeout > 0 && e?.killed === true && e.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      const text = String(stderr ?? "");
+      resolve({ code, stdout: String(stdout ?? ""), stderr: e && !text.trim() ? String(e.message ?? "") : text, timedOut });
     });
     child.stdin?.on("error", () => {});
     child.stdin?.end(opts.input ?? "");
@@ -940,7 +944,7 @@ workflow(
       { returns: Schema.Struct({ failed: Schema.Number, renewed: Schema.Number, summary: Schema.String }) },
       Effect.gen(function* () {
         const bin = linkRenewBin();
-        const r = yield* Effect.promise(() => (fs.existsSync(bin) ? runCommandResult(bin, ["--json"], { timeout: LINK_RENEW_TIMEOUT_MS }) : Promise.resolve({ code: 127, stdout: "", stderr: `${bin} not found` })));
+        const r = yield* Effect.promise(() => (fs.existsSync(bin) ? runCommandResult(bin, ["--json"], { timeout: LINK_RENEW_TIMEOUT_MS }) : Promise.resolve({ code: 127, stdout: "", stderr: `${bin} not found`, timedOut: false })));
         let results: Array<Record<string, unknown>> | undefined;
         try {
           const parsed = JSON.parse(lastLineOf(r.stdout));
@@ -1018,9 +1022,13 @@ interface Candidates {
   missedWakes: number;
   // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
   incompleteApprovals: number;
-  // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait (or the state cannot be read), a subagent still "running" whose parent has no open run,
+  // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait, a subagent still "running" whose parent has no open run,
   // and the Kubernetes Discord stewards (a replica, pod or restart fault, a workload that is gone, or a cluster that cannot be read).
   stalledThreads: number;
+  // A failed read of T3's state (no sqlite3, no database, a timeout or a query error), counted from the second failed read in a row. Never a stalled thread.
+  threadCheckFailures: number;
+  // The failed reads in a row (scan row only: never sent to triage, never journaled).
+  threadCheckStreak: number;
   orphanSubagents: number;
   stewardFaults: number;
   // Churn (see churnTargets): `churnAlerts` is the vouch targets that started to churn on this scan (they count and go to triage); `churnTargets` is every target churning now, new or not (the scan row's measure).
@@ -1041,7 +1049,7 @@ interface Candidates {
 }
 
 function emptyCandidates(): Candidates {
-  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
+  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -1073,7 +1081,7 @@ function watchdogPaths() {
 
 // The number that decides between "healthy" and an alert. It is the only place that decides it.
 function candidateCountOf(c: Candidates): number {
-  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.orphanSubagents + c.stewardFaults + c.churnAlerts;
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.churnAlerts;
 }
 
 function readLines(file: string): string[] {
@@ -1294,6 +1302,8 @@ interface Alerted {
   rows: Record<string, string>;
   agentCheck: string;
   threads: Record<string, string>;
+  // Failed thread-check reads in a row (see scanThreads). Reads as 0 when the file has none.
+  threadFailStreak: number;
   orphans: Record<string, string>;
   stewards: Record<string, string>;
   churn: Record<string, string>;
@@ -1304,7 +1314,7 @@ interface Alerted {
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {} };
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -1313,7 +1323,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1597,9 +1607,16 @@ FROM orchestration_v2_projection_runs r
 JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
 WHERE ${OPEN_RUN_SQL} AND t.thread_id NOT LIKE 'workflow:%' AND t.archived_at IS NULL AND t.deleted_at IS NULL;`;
 const SQLITE_TIMEOUT_MS = 30_000;
+// Test-only override: WATCHDOG_SQLITE_TIMEOUT_MS (whole ms, 50 to 300000) lets a test see a timeout without waiting 30 s. Anything else means the default.
+function sqliteTimeoutMs(): number {
+  const n = Number(process.env.WATCHDOG_SQLITE_TIMEOUT_MS ?? "");
+  return Number.isInteger(n) && n >= 50 && n <= 300_000 ? n : SQLITE_TIMEOUT_MS;
+}
 
 async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<string, unknown>[]> {
-  const r = await runCommandResult(bin, ["-readonly", "-json", db], { timeout: SQLITE_TIMEOUT_MS, input: `.timeout 3000\n${sql}\n`, env: { ...process.env, PATH: checkPath() } });
+  const timeoutMs = sqliteTimeoutMs();
+  const r = await runCommandResult(bin, ["-readonly", "-json", db], { timeout: timeoutMs, input: `.timeout 3000\n${sql}\n`, env: { ...process.env, PATH: checkPath() } });
+  if (r.timedOut) throw new Error(`sqlite3 timed out after ${timeoutMs / 1000} s`);
   if (r.code !== 0) throw new Error(`sqlite3 exited ${r.code}: ${lastLineOf(r.stderr).slice(0, 120)}`);
   const text = r.stdout.trim();
   if (!text) return []; // sqlite3 prints nothing, not `[]`, when a query returns no rows
@@ -1608,14 +1625,21 @@ async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<
   return rows as Record<string, unknown>[];
 }
 
-// Check (a): stalled non-workflow threads and orphaned subagents. Returns the line the scan row carries. A missing sqlite3 or database, or a query that fails, is one deduped alert (key `unavailable`) that clears after a good read.
+// Check (a): stalled non-workflow threads and orphaned subagents. Returns the line the scan row carries. A missing sqlite3 or database, or a query that fails, is a failed read, never a stalled thread.
+// The first failed read in a row is only shown on the scan row (a timeout under load is common). The second in a row is one deduped alert (key `unavailable`, counted in threadCheckFailures)
+// that clears after a good read.
+const THREAD_FAIL_STREAK = 2;
 async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates): Promise<string> {
   const mins = stallMinutes();
   const unavailable = (why: string): string => {
-    const detail = `T3 thread check cannot read its state: ${why}`;
+    const streak = alerted.threadFailStreak + 1;
+    alerted.threadFailStreak = streak;
+    found.threadCheckStreak = streak;
+    if (streak < THREAD_FAIL_STREAK) return `unavailable (1st failure, no alert yet): ${why}`;
+    const detail = `T3 thread check failed: ${why}`;
     if (alerted.threads.unavailable === undefined) {
       alerted.threads.unavailable = detail;
-      found.stalledThreads += 1;
+      found.threadCheckFailures += 1;
       found.details.push(detail);
     }
     return `unavailable: ${why}`;
@@ -1633,6 +1657,7 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
     const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
+    alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak
     found.stalledThreads += stalledFresh.length;
     found.orphanSubagents += orphanFresh.length;
     found.details.push(...stalledFresh, ...orphanFresh);
@@ -2325,7 +2350,8 @@ function summarizeCandidates(c: Candidates): string {
     c.linksExpiring ? `${c.linksExpiring} T3 links within 5 days of expiry` : "",
     c.missedWakes ? `${c.missedWakes} missed scheduled wakes` : "",
     c.incompleteApprovals ? `${c.incompleteApprovals} schedule approvals missing approved_by or approved_at` : "",
-    c.stalledThreads ? `${c.stalledThreads} stalled T3 threads (or unreadable T3 state)` : "",
+    c.stalledThreads ? `${c.stalledThreads} stalled T3 threads` : "",
+    c.threadCheckFailures ? `${c.threadCheckFailures} T3 thread check failures (the check could not read T3's state; not a stalled thread)` : "",
     c.orphanSubagents ? `${c.orphanSubagents} orphaned subagents` : "",
     c.stewardFaults ? `${c.stewardFaults} Kubernetes steward faults` : "",
     c.churnAlerts ? `${c.churnAlerts} churning workflow targets` : "",
@@ -2338,7 +2364,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const { notifyFailures: _notifyFailures, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
+    const { notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
@@ -2381,6 +2407,7 @@ workflow(
           details: Schema.String,
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           stalledThreads: Schema.optionalKey(Schema.Number),
+          threadCheckFailures: Schema.optionalKey(Schema.Number),
           orphanSubagents: Schema.optionalKey(Schema.Number),
           stewardFaults: Schema.optionalKey(Schema.Number),
           churnAlerts: Schema.optionalKey(Schema.Number),
@@ -2403,8 +2430,8 @@ workflow(
         if (payload?.proof) {
           const proofFound = yield* Effect.promise(() => scanThreadsProof(payload.proof!));
           const proofCount = candidateCountOf(proofFound);
-          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
-          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
+          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
+          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
@@ -2422,6 +2449,8 @@ workflow(
           missedWakes: found.missedWakes,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
+          threadCheckFailures: found.threadCheckFailures,
+          threadCheckStreak: found.threadCheckStreak,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           churnTargets: found.churnTargets,
@@ -2447,6 +2476,7 @@ workflow(
           missedWakes: found.missedWakes,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
+          threadCheckFailures: found.threadCheckFailures,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           churnAlerts: found.churnAlerts,
@@ -2508,6 +2538,8 @@ workflow(
       missedWakes: check.missedWakes,
       incompleteApprovals: check.incompleteApprovals,
       stalledThreads: check.stalledThreads ?? 0,
+      threadCheckFailures: check.threadCheckFailures ?? 0,
+      threadCheckStreak: 0,
       orphanSubagents: check.orphanSubagents ?? 0,
       stewardFaults: check.stewardFaults ?? 0,
       churnAlerts: check.churnAlerts ?? 0,
