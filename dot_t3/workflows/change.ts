@@ -1723,7 +1723,7 @@ workflow(
     const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
       `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
       `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
-      `Edit files ONLY inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
+      `Edit files only inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
       `Goal:\n${goal}` +
       ownerIntentBlock +
       `\nApproved plan:\n${planText}\n\n` +
@@ -2001,7 +2001,7 @@ workflow(
           `## Proof (verify command exit ${proof.code}; last output)\n${proof.tail}\n\n` +
           `## Builder's report (do not trust it over the diff)\n${implSummary.slice(0, 1500)}\n\n` +
           `## Intent-gate notes\n${intentNotes.join("\n")}\n\n` +
-          `Audit like this: first list every explicit ask (said outright) and every implicit ask or idea (implied, hinted or assumed) in the Owner Intent. Then, for each one, decide from the real diff and the proof whether it is done, dropped, half-wired or deviated, and cite file:line. Do not edit files.\n` +
+          `Do not edit files.\n` +
           `Reply with the structured result only: \`verdict\` (pass or gaps) and \`rows\`, one per ask, each with \`requirement\` (the ask in your words), \`kind\` (explicit or implicit), \`status\` (done, dropped, half-wired or deviated) and \`evidence\` (file:line). Pass only if there is at least one row and every row is done.`;
         const checkinReplies = yield* runAll<CheckinReviewed>(
           payload,

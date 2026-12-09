@@ -1597,7 +1597,7 @@ for (const rv of seatModels.reviewers) {
   const c = r.calls.find((x) => x.name === `checkin-c1-${rv.name}`);
   same(c.opts.model, modelOf(rv), `${rv.name} check-in runs on its reviewer model`);
   if (c.opts.thread || c.opts.brief.includes('Seat: Builder')) fail('the check-in must be a fresh reader, not the builder');
-  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'Audit like this', 'every explicit ask', 'every implicit ask', 'structured result', 'verdict` (pass or gaps)']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
+  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'structured result', 'verdict` (pass or gaps)']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
   if (/[$\/]auditing-obligations/.test(c.opts.brief) || /(^|\s)[$]\w/.test(c.opts.brief)) fail(`the ${rv.name} check-in brief carries a skill trigger`);
 }
 let rec = recordOf(r.result);
@@ -1836,6 +1836,26 @@ r = await done(p);
 vr = verifyRows(p.name);
 same([vr[0].outcome, vr[0].timeout_ms, 'command' in vr[0]], ['passed', 120000, false], 'no verifyCommand: the passed row has no command');
 expectLimitsSeen(['fix', 'checkin', 'diffReview', 'implement'], 'change-loop');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+# the check-in brief each reviewer gets: the rows contract and the pass rule stay, and the step-by-step audit sentence is gone
+CHANGE_CHECKIN_BRIEF = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+reset();
+scripted({ implement: writes('a.txt', 'a\n', false) });
+const p = changePayload(repo, { ownerIntent: 'CHECKIN-BRIEF-OWNER-INTENT', verifyCommand: 'echo PROOF-SENTINEL' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'a clean run');
+for (const rv of seatModels.reviewers) {
+  const c = r.calls.find((x) => x.name === `checkin-c1-${rv.name}`);
+  if (!c) fail(`the ${rv.name} check-in did not run`);
+  if (c.opts.brief.includes('Audit like this')) fail(`the ${rv.name} check-in brief still carries the step-by-step audit sentence`);
+  for (const want of ['Reply with the structured result only', 'one per ask', 'Pass only if there is at least one row and every row is done.']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
+}
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -2288,6 +2308,15 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_checks_in_on_dropped_asks_and_repairs_while_the_churn_judge_sees_progress_with_unique_names(self):
         run_harness("change-loop", CHANGE_LOOP)
+
+    def test_the_check_in_brief_keeps_the_rows_contract_and_pass_rule_without_the_audit_steps(self):
+        run_harness("change-checkin-brief", CHANGE_CHECKIN_BRIEF)
+
+    def test_change_and_stewards_carry_no_all_caps_emphasis_word(self):
+        for name in ("change.ts", "stewards.ts"):
+            source = workflow_source(name)
+            hits = [f"{name}:{source.count("\n", 0, m.start()) + 1} {m.group(0)}" for m in re.finditer(r"\b(?:MUST|ONLY)\b", source)]
+            self.assertEqual(hits, [], "an all-caps emphasis word: write it in lower case")
 
     def test_workflow_prompts_carry_no_skill_trigger(self):
         # Claude Code's skillOverrides block `$skill` and `/skill` triggers, so a prompt that names one stalls or is refused: prompts spell the method out instead.
