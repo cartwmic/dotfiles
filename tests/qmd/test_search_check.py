@@ -21,6 +21,10 @@ import inproc  # noqa: E402  (a script run in this process after its first real 
 SCRIPT = REPO / "dot_local/bin/executable_qmd-search-check"
 REAL_QUERIES = REPO / "tests/qmd/search-check/queries.json"
 
+# The tests give the script a bare environment (a PATH of one folder, a scratch HOME). The folder Python writes its bytecode to is not a setting of
+# the run's own: left out, every start compiles the standard library again (about 0.2 s of CPU per start in the kgate pod, which has no .pyc of its own).
+BYTECODE = {k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ}
+
 LIST_OK = ("notes (qmd://notes/)\n  Pattern:  */*.md\n\nrecaps (qmd://recaps/)\n  Pattern:  */*.md\n\n"
            "sessions (qmd://sessions/) [excluded]\nclaude-sessions (qmd://claude-sessions/) [excluded]\n"
            "codex-sessions (qmd://codex-sessions/) [excluded]\n")
@@ -109,7 +113,7 @@ class SearchCheckTest(unittest.TestCase):
     def run_check(self, args=(), path_dirs=(), script=SCRIPT, real=False, **env):
         """The script on a stub qmd. In this process (tests/support/inproc.py: the first run of the script, and of the stub, is a real start) unless
         `real`: a test of two searches at once starts a process. A copy of the script is the same command: only its first run is a real start."""
-        e = {"PATH": os.pathsep.join(str(d) for d in path_dirs), "HOME": str(self.home), "XDG_STATE_HOME": str(self.state)}
+        e = {"PATH": os.pathsep.join(str(d) for d in path_dirs), "HOME": str(self.home), "XDG_STATE_HOME": str(self.state), **BYTECODE}
         e.update({k: str(v) for k, v in env.items()})
         if real:
             r = subprocess.run([sys.executable, str(script)] + list(args), env=e, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -284,7 +288,7 @@ class SearchCheckTest(unittest.TestCase):
         probe = REPO / "dot_local/share/agent-harness/bin/executable_log-probe"
         stub = self.stub(self.tmp / "bin")
         # a clean environment: no QMD_BIN, no real PATH, and log-probe's own log lands in a scratch state folder
-        env = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.tmp / "probe-state"), "PATH": str(stub)}
+        env = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.tmp / "probe-state"), "PATH": str(stub), **BYTECODE}
         r = subprocess.run([sys.executable, str(probe), "--expect", '"action": *"qmd-search-check"', "--", sys.executable, str(SCRIPT), "--queries", str(self.qfile)],
                            env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
