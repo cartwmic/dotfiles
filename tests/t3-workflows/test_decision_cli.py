@@ -10,6 +10,7 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -366,6 +367,28 @@ class Digest(Base):
             fifo.unlink()
         self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual(r.stderr.strip(), "Coordinator did not answer; nothing was posted.")
+        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
+
+    def test_a_grandchild_that_left_the_group_cannot_hold_the_digest_past_the_timeout(self):
+        # t3 starts a grandchild in its own session, so the group kill does not reach it. The grandchild holds stdout and stderr open
+        # and blocks on a FIFO nobody writes to. The command must still return at --timeout with 124. The grandchild writes its pid for
+        # cleanup and has an alarm as a backstop; the test kills it by pid.
+        fifo = self.tmp / "escaped-never-written.fifo"
+        pid_file = self.tmp / "grandchild.pid"
+        os.mkfifo(fifo)
+        grandchild = ("import os, signal\n"
+                      "signal.alarm(60)\n"
+                      "with open(%r, 'w') as f: f.write(str(os.getpid()))\n"
+                      "open(%r).read()\n") % (str(pid_file), str(fifo))
+        try:
+            self.fake_t3("import subprocess\nsubprocess.Popen([sys.executable, '-c', %r], start_new_session=True)\nopen(%r).read()\n"
+                         % (grandchild, str(fifo)))
+            r = self.digest("--timeout", "0.5")
+        finally:
+            fifo.unlink()
+            if pid_file.exists():
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+        self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
 
