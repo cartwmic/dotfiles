@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -383,12 +384,19 @@ class Digest(Base):
         try:
             self.fake_t3("import subprocess\nsubprocess.Popen([sys.executable, '-c', %r], start_new_session=True)\nopen(%r).read()\n"
                          % (grandchild, str(fifo)))
+            started = time.monotonic()
             r = self.digest("--timeout", "0.5")
+            elapsed = time.monotonic() - started
         finally:
             fifo.unlink()
             if pid_file.exists():
-                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+                try:
+                    os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # the alarm already ended it
         self.assertEqual(r.returncode, 124, r.stderr)
+        # Returning at --timeout takes about half a second. Waiting on the grandchild would take the 60-second alarm.
+        self.assertLess(elapsed, 30, "the command waited for the grandchild instead of returning at --timeout")
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
 
 
