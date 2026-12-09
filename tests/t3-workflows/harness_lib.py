@@ -180,7 +180,33 @@ function makeT3Db(file, rows = {}) {
     }
   }
   for (const [i, it] of (rows.items || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti${i}', ${sqlq(it.thread)}, ${sqlq(it.type)}, ${sqlq(it.status)}, ${sqlq(minsAgo(it.ago ?? 1))});`);
-  execFileSync('sqlite3', [file], { input: sql.join('\n') });
+  _buildT3Db(file, sql.join('\n'));
+}
+// The scratch database is built in this process with node:sqlite (SQLite itself) rather than a start of the sqlite3 program, which costs far more than the build and runs a few times per scenario.
+// The first build in the worker process also runs the real program into a second file and the schema and every row of the two must be equal; a host with no node:sqlite, or any error, runs the real program.
+function _buildT3Db(file, script) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { DatabaseSync = null; }
+  if (!DatabaseSync) { execFileSync('sqlite3', [file], { input: script }); return; }
+  const dump = (f) => {
+    const db = new DatabaseSync(f, { readOnly: true });
+    try {
+      const objs = db.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY name').all().map((o) => ({ ...o }));
+      return objs.map((o) => ({ ...o, rows: o.type === 'table' ? db.prepare(`SELECT * FROM "${o.name}" ORDER BY rowid`).all().map((r) => ({ ...r })) : [] }));
+    } finally { db.close(); }
+  };
+  const first = !_inprocState.t3db;
+  const db = new DatabaseSync(file);
+  try { db.exec(script); } finally { db.close(); }
+  if (first) {
+    const real = file + '.real';
+    fs.rmSync(real, { force: true });
+    execFileSync('sqlite3', [real], { input: script });
+    const same = require('node:util').isDeepStrictEqual(dump(file), dump(real));
+    fs.rmSync(real, { force: true });
+    if (!same) { const e = new Error('the in-process scratch T3 database differs from the one the sqlite3 program builds'); e.code = 'T3DB_MISMATCH'; throw e; }
+    _inprocState.t3db = true;
+  }
 }
 // What a healthy host holds: a workflow thread open for days (never judged), a chat thread updated a minute ago, and an old idle subagent.
 const healthyDbRows = () => ({
@@ -190,7 +216,7 @@ const healthyDbRows = () => ({
 });
 const t3DbFile = path.join(tmpRoot, 'statev2.sqlite');
 // A host without the sqlite3 program fails the watchdog scenarios that read the database (the thread check then reports `unavailable`), not every scenario of this file.
-try { makeT3Db(t3DbFile, healthyDbRows()); } catch (e) { console.error(`no scratch T3 database: ${e.message}`); }
+try { makeT3Db(t3DbFile, healthyDbRows()); } catch (e) { if (e.code === 'T3DB_MISMATCH') throw e; console.error(`no scratch T3 database: ${e.message}`); }
 process.env.WATCHDOG_T3_DB = t3DbFile;
 
 const K8S_STEWARDS_UNDER_TEST = [['media-steward', 'StatefulSet', 'media-steward-bridge'], ['homelab-steward', 'Deployment', 'homelab-steward'], ['budget-steward', 'Deployment', 'budget-steward'], ['spotify-steward', 'Deployment', 'agent-pod']];
