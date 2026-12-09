@@ -1071,6 +1071,8 @@ workflow(
     let adoptOwnerWaitMs = 0;
     let adoptInherited = false;
     let adoptPriorPath = "";
+    let adoptPriorRun = "";
+    let adoptPriorHead = "";
     let adoptVerdicts: Array<{ name: string; verdict: string }> = [];
     // Who approved the intent an adopt record carries: the earlier record ("inherited-record"), the owner at the adopt gate ("owner-gate"), or no gate on the personal bar ("personal-bar").
     let adoptIntentApprovedBy = "";
@@ -1407,6 +1409,11 @@ workflow(
           const intentSha = s(prior.intentSha);
           if (!intentFile !== !intentSha) return fail("adopt-failed", "priorRecord has an intent file without its digest, or a digest without a file");
           if (prior.intentOverride && !s(prior.intentOverride.reason).trim()) return fail("adopt-failed", "priorRecord has an intent override with no reason");
+          // The check-in must be one merge-gate accepts for that head (validateChangeRecord in merge-gate.ts): a valid state, the same head unless not-applicable, and a reason when signed off.
+          const pc = prior.checkin;
+          if (!pc || typeof pc !== "object" || !["passed", "signed-off", "not-applicable"].includes(pc.state)) return fail("adopt-failed", "priorRecord has no valid check-in state");
+          if (pc.state !== "not-applicable" && s(pc.head).toLowerCase() !== head) return fail("adopt-failed", "priorRecord's check-in covered a different head than the record");
+          if (pc.state === "signed-off" && !s(pc.reason).trim()) return fail("adopt-failed", "priorRecord's check-in was signed off with no reason");
           const storedIntent = intentFile ? "" : (s(prior.approvedIntentText) || s(prior.intentText)).trim();
           // The run's own history, from workflows.jsonl (rows of this run only).
           let rows: Array<Record<string, any>> = [];
@@ -1470,6 +1477,8 @@ workflow(
     if (priorInh && !priorInh.ok) return yield* endWith(priorInh.outcome, priorInh.detail);
     adoptInherited = priorInh !== null && priorInh.name !== "";
     adoptPriorPath = priorInh ? priorInh.path : "";
+    adoptPriorRun = priorInh ? priorInh.name : "";
+    adoptPriorHead = priorInh ? priorInh.head : "";
     inheritedIntentApproval = priorInh ? priorInh.approved : false;
 
     // The vouch lock. When the caller names `ownerIntentFile`, that file must pass `vouch verify` at sign-off, and its text IS the owner intent (a different `ownerIntent` in the payload ends the run).
@@ -2553,13 +2562,47 @@ workflow(
       artifact = { path: "", url: "", id: priorInh?.intentShartifactId ?? "" };
       // The owner approves the intent before any reviewer runs or anything is recorded, unless an earlier record already holds that approval. The personal bar does not ask (its runs never do).
       if (bar === "shared" && !inheritedIntentApproval) {
+        // The readable file the owner approves: the branch, its pinned head and base, the diff stat, and the Owner Intent in full. The question names the file, so nothing is cut short.
+        artifact = yield* step(
+          "write-adopt-intent-artifact",
+          { returns: Schema.Struct({ path: Schema.String, url: Schema.String, id: Schema.String }) },
+          Effect.gen(function* () {
+            const stat = yield* Effect.promise(() => runCommand("git", ["-C", pre.workDir, "diff", "--stat", `${pre.baseSha}..${pre.pinnedHead}`], { timeout: 30_000 }));
+            const statText = stat.code === 0 && stat.stdout.trim() ? stat.stdout.trim() : "(diff stat unavailable)";
+            const file = path.join(os.tmpdir(), `t3-change-${slugify(payload.name)}-adopt-intent.md`);
+            fs.writeFileSync(
+              file,
+              [
+                `# Adopt run ${payload.name}: the Owner Intent to approve`,
+                "",
+                barLine,
+                `Branch: ${adoptBranch} at ${pre.pinnedHead}`,
+                `Base: ${pre.baseRef} ${pre.baseSha} (current main). The reviewers judge the whole branch diff against this base.`,
+                "",
+                "## Diff stat (base..head)",
+                "",
+                "```",
+                statText,
+                "```",
+                "",
+                "## Owner Intent (verbatim)",
+                "",
+                ownerIntentText,
+                "",
+              ].join("\n"),
+              "utf8",
+            );
+            appendStageLog(payload.name, "adopt-intent-artifact", "written", undefined, { path: file });
+            return { path: file, url: "", id: "" };
+          }),
+        );
         const mark = yield* markStageStart("mark-adopt-approval-start");
         const opt = yield* askOwner(
           "approve-adopt-intent",
           {
             title:
-              `Adopt run "${payload.name}" will review branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (base ${pre.baseSha.slice(0, 12)}, current main) against this Owner Intent, with no earlier approved record. ` +
-              `Approve it for the review of the whole branch diff? Nothing is reviewed or recorded unless you approve.\n\n${ownerIntentText.slice(0, 1500)}`,
+              `Adopt run "${payload.name}" will review branch ${adoptBranch} at ${pre.pinnedHead.slice(0, 12)} (base ${pre.baseSha.slice(0, 12)}, current main) with no earlier approved record. ` +
+              `Read the Owner Intent in full at ${artifact.path}. Approve it for the review of the whole branch diff? Nothing is reviewed or recorded unless you approve.`,
             choices: [
               { value: "approve", description: "Run the check-in, verify and both diff reviews on this head, then record it" },
               { value: "stop", description: "Stop: nothing is reviewed or recorded" },
@@ -3184,7 +3227,7 @@ workflow(
             ...(isAdopt && !vouchFile && ownerIntentText ? { intentText: ownerIntentText } : {}),
             // Which review produced this record: a full run, or an adopt run that reviewed an existing branch's head (and the earlier record whose intent it used).
             reviewSource: isAdopt
-              ? { kind: "adopt", inheritedRecord: adoptInherited ? adoptPriorPath : null, intentApprovedBy: adoptIntentApprovedBy }
+              ? { kind: "adopt", inheritedRecord: adoptInherited ? adoptPriorPath : null, inheritedRun: adoptInherited ? adoptPriorRun : null, inheritedHead: adoptInherited ? adoptPriorHead : null, intentApprovedBy: adoptIntentApprovedBy }
               : { kind: "full" },
             intentOverride,
             closeoutFile,
