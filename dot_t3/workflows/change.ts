@@ -108,6 +108,71 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   appendWorkflowRow(row);
 }
 
+/** The planner's brief says this in the explore and the revise round: the reply is the plan. A literal `*` keeps the line itself from reading as a pointer (`planFileRef`'s names have no `*`). */
+const PLAN_REPLY_RULE = "Your final message IS the plan: put the whole plan in it. A pointer to a local file (including ~/.claude/plans/*.md) is not a plan and will not be used.";
+
+/** A reply this short (under 4,000 chars) may be a pointer to a plan file. Observed: 44 pointer replies, the longest 3,990 chars; the nearest full plan that names a plan file is 4,223 chars. A heuristic, not a clean split. */
+const PLAN_POINTER_MAX_CHARS = 4000;
+
+// `<root>/.claude/plans/<name>.md`: root is `~`, `$HOME`, `${HOME}` or an absolute path; the name is `[A-Za-z0-9._-]+` (no `/`, `*`, `<`, `>`, so `~/.claude/plans/*.md` is not a path).
+const PLAN_FILE_RE = /(?<![\w.~$\/-])(~|\$HOME|\$\{HOME\}|\/[^\s`'"()\[\]<>*|]*?)\/\.claude\/plans\/([A-Za-z0-9._-]+\.md)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
+
+/** Pure. Whether the reply is short and which plan files it names: each `<root>/.claude/plans/<name>.md` expanded with `home`, normalized, then de-duplicated in order. Short with one path is a pointer; callers decide the rest. */
+function planFileRef(reply: string, home: string): { short: boolean; paths: string[] } {
+  const text = reply.trim();
+  const paths: string[] = [];
+  for (const m of text.matchAll(PLAN_FILE_RE)) {
+    const root = m[1] === "~" || m[1] === "$HOME" || m[1] === "${HOME}" ? home : m[1];
+    const file = path.normalize(`${root}/.claude/plans/${m[2]}`);
+    if (!paths.includes(file)) paths.push(file);
+  }
+  return { short: text.length < PLAN_POINTER_MAX_CHARS, paths };
+}
+
+/** The one place a named plan file is opened. It must sit directly in `<home>/.claude/plans` (checked by name, then again on the real paths, so a symlink out of the folder fails): `outside`. ENOENT is `missing`; any other error `unreadable`. */
+function openPlanFile(file: string, home: string, wantText: boolean): { ok: true; text: string; chars: number } | { ok: false; outcome: string } {
+  const plansDir = path.join(home, ".claude", "plans");
+  if (path.dirname(file) !== plansDir) return { ok: false, outcome: "failed:outside" };
+  const bad = (e: unknown) => ({ ok: false as const, outcome: (e as NodeJS.ErrnoException)?.code === "ENOENT" ? "failed:missing" : "failed:unreadable" });
+  let real: string;
+  try {
+    const realDir = fs.realpathSync(plansDir);
+    real = fs.realpathSync(file);
+    if (path.dirname(real) !== realDir) return { ok: false, outcome: "failed:outside" };
+  } catch (e) {
+    return bad(e);
+  }
+  try {
+    if (!wantText) return { ok: true, text: "", chars: fs.statSync(real).size };
+    const text = fs.readFileSync(real, "utf8").trim();
+    return text ? { ok: true, text, chars: text.length } : { ok: false, outcome: "failed:empty" };
+  } catch (e) {
+    return bad(e);
+  }
+}
+
+/** What to do with a planner reply, with the one disk read: `inline` (use the reply), `plan-file` (use the file's text), or `failed:<reason>`. Writes the `planner-reply` row. `call` is `explore` or `revise-r<n>`. */
+function resolvePlannerReply(runName: string, call: string, reply: string): { outcome: string; text: string; path: string; replyChars: number; fileChars: number } {
+  const text = reply.trim();
+  const home = os.homedir();
+  const ref = planFileRef(text, home);
+  const row = (outcome: string, extra: Record<string, unknown> = {}) => appendStageLog(runName, "planner-reply", outcome, undefined, { call, reply_chars: text.length, ...extra });
+  const done = (outcome: string, out: string, file: string, fileChars: number, extra: Record<string, unknown> = {}) => {
+    row(outcome, { ...(file ? { path: file } : {}), ...(fileChars ? { file_chars: fileChars } : {}), ...extra });
+    return { outcome, text: out, path: file, replyChars: text.length, fileChars };
+  };
+  if (ref.paths.length === 0) return done("inline", text, "", 0);
+  if (!ref.short) {
+    // A real long plan can cite plan files: keep it, and log that it did. `file_chars` only for one path that is inside the plans folder; nothing outside it is touched.
+    const only = ref.paths.length === 1 ? openPlanFile(ref.paths[0], home, false) : null;
+    return done("inline", text, "", only && only.ok ? only.chars : 0, { names_plan_file: true });
+  }
+  if (ref.paths.length > 1) return done("failed:ambiguous", "", "", 0, { paths: ref.paths });
+  const got = openPlanFile(ref.paths[0], home, true);
+  if (!got.ok) return done(got.outcome, "", ref.paths[0], 0);
+  return done("plan-file", got.text, ref.paths[0], got.chars);
+}
+
 const VERIFY_TIMEOUT_DEFAULT_MS = 120_000;
 const VERIFY_TIMEOUT_MAX_MS = 900_000;
 
@@ -882,7 +947,7 @@ workflow(
         `Seat: Planner — ${seats.planner.label}\n` +
         `${barLine}\n` +
         `Local repo path: ${repoPath}\n\n` +
-        `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}` +
+        `Explore the repository and produce a concise, verifiable plan (goal, constraints, files to edit, executable checks) for:\n${payload.goal}\n\n${PLAN_REPLY_RULE}` +
         ownerIntentBlock,
       interactionMode: "plan",
       timeout: "15 minutes",
@@ -898,6 +963,24 @@ workflow(
       }),
     );
 
+    // The planner's final reply is the plan. In plan mode it is often a short pointer to the file ExitPlanMode wrote (`~/.claude/plans/<name>.md`): then the plan is that file's text, never the pointer.
+    // Any failure to read it ends the run (`plan-file-failed`) before agent-check, any reviewer or any publish. The read is one journaled step, so a replay takes the journaled text.
+    const planReplyStep = (stepName: string, call: string, reply: string) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ outcome: Schema.String, text: Schema.String, path: Schema.String, replyChars: Schema.Number, fileChars: Schema.Number }) },
+        Effect.gen(function* () {
+          return resolvePlannerReply(payload.name, call, reply);
+        }),
+      );
+    const planFileFailed = (r: { outcome: string; path: string; replyChars: number }) =>
+      endWith(
+        "plan-file-failed",
+        `The planner's reply (${r.replyChars} chars) could not be used as the plan (${r.outcome}${r.path ? `, file ${r.path}` : ""}). A pointer to a local file is never published as the plan.`,
+      );
+    const exploreReply = yield* planReplyStep("read-plan-file-x", "explore", String(plan?.value ?? ""));
+    if (exploreReply.outcome.startsWith("failed:")) return yield* planFileFailed(exploreReply);
+
     // The intent gate. `agent-check intent` (one cheap decision-model call, only when there is an owner intent) and every configured reviewer judge the plan against the Owner Intent.
     // A refusal (`blocked`, or a repeat refusal `let-through`) is a plan blocker, as is a reviewer that does not say PASS or `agent-check` in `count` mode flagging a drop. Blockers get auto-revise rounds by the planner
     // (each with a second look) while the churn judge sees progress; blockers that remain are put to the owner (override with a written reason, or stop). Nothing ends the run before the reviewers have looked.
@@ -905,7 +988,7 @@ workflow(
     // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the `plan-gate` rows of `change` in workflows.jsonl with `refusedEarlier: true`
     // (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
     // `refused: false` with `refusedEarlier: true` is a refusal a revise round cleared; it counts in the 10, not as overridden.
-    let planText = String(plan?.value ?? "").trim();
+    let planText = exploreReply.text;
     const intentNotes: string[] = [];
     type IntentReply = Reviewed;
     const intentRounds: Array<{ label: string; agentCheck: string; replies: IntentReply[] }> = [];
@@ -1080,13 +1163,15 @@ workflow(
         title: `Revise plan: ${payload.name}`,
         brief:
           `Seat: Planner — ${seats.planner.label}\n${barLine}\nLocal repo path: ${repoPath}\n\n` +
-          `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n\nGoal:\n${payload.goal}` +
+          `Your plan for the goal below was judged against the Owner Intent and did not pass. Fix every finding and reply with the full revised plan only.\n${PLAN_REPLY_RULE}\n\nGoal:\n${payload.goal}` +
           ownerIntentBlock +
           `\n## Current plan\n${planText}\n\n## Blockers\n${blockers.join("\n")}\n\n## Reviewer findings\n${findings}`,
         interactionMode: "plan",
         timeout: "15 minutes",
       });
-      const revisedText = String(revised?.value ?? "").trim();
+      const revisedReply = yield* planReplyStep(`read-plan-file-r${n}`, `revise-r${n}`, String(revised?.value ?? ""));
+      if (revisedReply.outcome.startsWith("failed:")) return yield* planFileFailed(revisedReply);
+      const revisedText = revisedReply.text;
       const planBefore = planText;
       if (revisedText) planText = revisedText;
       gateHistory.push(`Revise round ${n} ran because: ${blockers.join("; ")}`);
