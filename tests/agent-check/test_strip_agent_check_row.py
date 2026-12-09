@@ -5,13 +5,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402  (the script in this process after one real start)
 SCRIPT = REPO / "scripts/strip-agent-check-row.py"
 
 
@@ -42,7 +43,7 @@ class StripRowTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_cli(self, *args):
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], env=self.env, capture_output=True, text=True, timeout=30)
+        return inproc.run(SCRIPT, *args, env=self.env, timeout=30)   # the first run in the process is a real `python3 -I` start, later ones are calls here
 
     def adapter_rows(self):
         p = self.state / "agent-check-adapter.jsonl"
@@ -60,7 +61,7 @@ class StripRowTests(unittest.TestCase):
     def test_the_default_log_follows_agent_ops_log_when_set(self):
         other = self.root / "other.jsonl"
         other.write_text("".join(self.rows))
-        r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--id", "aaa"], env={**self.env, "AGENT_OPS_LOG": str(other)}, capture_output=True, text=True)
+        r = inproc.run(SCRIPT, "--id", "aaa", env={**self.env, "AGENT_OPS_LOG": str(other)})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('"aaa"', other.read_text())
         self.assertEqual(self.log.read_text(), "".join(self.rows), "the state-dir log was not the target")
