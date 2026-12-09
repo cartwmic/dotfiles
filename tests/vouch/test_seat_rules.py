@@ -79,9 +79,9 @@ class SeatRules(unittest.TestCase):
         # S-COORDINATOR-16 (the decision inbox): the Coordinator always starts `decision` (it never reads the switch), a key is unique, a flagged answer is not acted on, only an answer from an allow-listed door (Main, or a client that is not a thread) counts, urgent is one message.
         self.need("coordinator", (
             "id=S-COORDINATOR-16", "Always start `decision`", "<short-name>-<yyyymmdd>-<n>", "already ended",
-            "DECISION_INPUT_END", "t3 workflow start decision --key", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
-            "coordinator ask open", "t3 workflow signal --run <run id>", "--rawfile r",
-            "ONE shell command", '; rc=$?; rm -f "$F"; (exit "$rc")', "Delivered.", "Already delivered.",
+            "DECISION_INPUT_END", "decision-open", "URGENT:", "REASON MISSING", "NOT A LISTED CHOICE",
+            "coordinator ask open", "decision-answer send --run <run id>", "--reason-stdin",
+            "decision-answer list --has-key <key>", "--reason-stdin <<'DECISION_NOTE_END'", "Delivered.", "Already delivered.",
             "X exactly `Main`", "a client label that is not a thread", "<browser> on <os>", "T3 Code client",
             "Never act on `t3 workflow signal`", "any other thread title", "is not acted on either", "open a new card (next `n`)",
         ))

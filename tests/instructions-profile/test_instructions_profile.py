@@ -104,15 +104,13 @@ PERSONAL_ESCALATION = (
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = (
     "id=P-26", "id=P-27", "id=P-28",
-    "t3 workflow questions --kind decision --json",
-    "jq -nc --arg c", "--rawfile r", "DECISION_NOTE_END",
-    "t3 workflow signal --run <runId> --wait <name> --id ans-<runId>-<n>",
-    "Do not resend the same `--id`", "already answered", "needs a reason",
-    "ONE shell command", "only if it prints `Delivered.` or `Already delivered.`", "`Kept until a run waits for it.`", '; rc=$?; rm -f "$F"; (exit "$rc")',
-    "a non-zero exit is a refusal too",
-    "A choice not on the card: list the cards again and use a listed value. A missing reason: ask me for it, send nothing. Never change my choice and never write a reason for me.",
+    "decision-answer list", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<n>", "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END",
+    "never reuse an `--id`", "already answered", "needs a reason",
+    "ONE Bash call", "counts as sent", "`Kept until a run waits for it.`",
+    "Exit 1 or any other exit",
+    "a choice not on the card means list the cards again and use a listed value", "Never change my choice and never write a reason for me.",
     "Decision needed [", "DECISION_MSG_END", "then the last line `(answered by Main)`",
-    "timeout 300 t3 thread send --wait --json", "cat ~/.local/state/agent-ops/coordinator-thread-id",
+    "coordinator-digest --since", "124 (timeout)", "nothing was posted",
     "t3 workflow store set decision-inbox",
     # P-29: "What's moving?" is one no-model command whose output Main posts as printed
     "id=P-29", "`fleet-view --door main`", "exactly as printed", "do not summarise it",
