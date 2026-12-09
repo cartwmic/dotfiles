@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""coordinator-digest: ask the pinned Coordinator thread for one digest of its FYIs, and print the reply.
+
+    coordinator-digest [--since TEXT] [--timeout SECONDS]
+
+It sends `Digest please: your FYIs since <since>. Reply with one digest.` to `t3 thread send --wait --json <coordinator> -`.
+--since defaults to "24 hours ago". --timeout defaults to 300 seconds and must be a positive number. The Coordinator thread id is
+AGENT_COORDINATOR_THREAD_ID, else the agent-ops coordinator-thread-id file (the order ask-owner.ts uses).
+
+Exit codes: 0 ok (the reply is printed), 1 cli-error (no thread id, t3 failed, or no completed reply), 124 timeout (nothing posted),
+64 usage-error. t3 runs in its own process group; on timeout or interrupt the whole group is killed, so a child that holds the
+pipes open cannot hold this command past --timeout.
+t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
+agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the digest text.
+"""
+import argparse
+import datetime
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_TIMEOUT = 0, 1, 64, 124
+PROG = "coordinator-digest"
+THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+TIMED_OUT = "Coordinator did not answer; nothing was posted."
+
+
+def state_dir():
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+
+
+def log_path():
+    return os.environ.get("DECISION_CLI_LOG") or os.path.join(state_dir(), "decision-cli.jsonl")
+
+
+def t3_bin():
+    return os.environ.get("DECISION_T3_BIN") or os.environ.get("T3CODE_CLI_PATH") or "t3"
+
+
+class Call:
+    """One command call: the log record it writes, and the exit it returns."""
+
+    def __init__(self, cmd):
+        self.started = time.monotonic()
+        self.rec = {
+            "id": uuid.uuid4().hex,
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cmd": cmd, "action": None, "key": None, "run_id": None, "wait": None, "signal_id": None, "choice": None,
+            "has_reason": None, "t3_exit": None, "t3_reply": None,
+        }
+
+    def finish(self, code, outcome):
+        self.rec.update(outcome=outcome, exit=code, duration_ms=int((time.monotonic() - self.started) * 1000))
+        try:
+            path = log_path()
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.rec, sort_keys=True) + "\n")
+        except OSError as error:
+            print("%s: could not write the call log (%s); the exit code is unchanged" % (PROG, error), file=sys.stderr)
+        return code
+
+
+class Usage(Exception):
+    """A wrong call. argparse's refusal comes here through Parser.error, and so does each check this command adds."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def parse_timeout(text):
+    try:
+        seconds = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--timeout must be a number of seconds")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("--timeout must be a positive number of seconds")
+    return seconds
+
+
+def build_parser():
+    top = Parser(prog=PROG, description="Ask the Coordinator for one digest of its FYIs.")
+    top.add_argument("--since", default="24 hours ago", help="the time the digest starts from (default: 24 hours ago)")
+    top.add_argument("--timeout", type=parse_timeout, default=300.0, help="seconds to wait for the reply (default: 300)")
+    return top
+
+
+def usage(call, message):
+    print("%s: %s" % (PROG, message), file=sys.stderr)
+    return call.finish(EXIT_USAGE, "usage-error")
+
+
+def fail(call, message):
+    print("%s: %s" % (PROG, message), file=sys.stderr)
+    return call.finish(EXIT_ERROR, "cli-error")
+
+
+# ---- parse and classify: no t3 call in these ----
+
+def parse_object(text):
+    """The JSON value of the text, or None when it is not JSON."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def digest_reply(code, obj):
+    """The reply, when t3 exited 0 and the thread completed with a non-empty reply. None otherwise."""
+    if code != 0 or not isinstance(obj, dict) or obj.get("status") != "completed":
+        return None
+    reply = obj.get("reply")
+    return reply if isinstance(reply, str) and reply.strip() else None
+
+
+def valid_thread(value):
+    return bool(THREAD_ID.fullmatch(value))
+
+
+def coordinator_thread_id():
+    """The Coordinator's thread id, found as ask-owner.ts finds it: AGENT_COORDINATOR_THREAD_ID, else the agent-ops file. "" when neither is valid."""
+    env = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
+    if valid_thread(env):
+        return env
+    try:
+        with open(os.path.join(state_dir(), "coordinator-thread-id"), encoding="utf-8") as handle:
+            found = handle.read().strip()
+    except OSError:
+        return ""
+    return found if valid_thread(found) else ""
+
+
+def kill_group(proc):
+    """Kill t3's whole process group (t3 and anything it started), reap t3, and close our pipe ends. A group that is already gone is fine.
+    It waits for t3 only, not for the pipes to reach EOF: a grandchild that left the group and still holds the pipes open cannot hold
+    this past --timeout."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    proc.wait()
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        pipe.close()
+
+
+# ---- the command ----
+
+def do_digest(call, args):
+    call.rec["action"] = "digest"
+    thread = coordinator_thread_id()
+    if not thread:
+        return fail(call, "no Coordinator thread id: set AGENT_COORDINATOR_THREAD_ID, or write it to the agent-ops coordinator-thread-id file")
+    message = "Digest please: your FYIs since %s. Reply with one digest.\n" % args.since
+    try:
+        proc = subprocess.Popen([t3_bin(), "thread", "send", "--wait", "--json", thread, "-"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as error:
+        return fail(call, str(error))
+    finished = False
+    try:
+        out, err = proc.communicate(message, timeout=args.timeout)
+        finished = True
+    except subprocess.TimeoutExpired:
+        print(TIMED_OUT, file=sys.stderr)
+        return call.finish(EXIT_TIMEOUT, "timeout")
+    finally:
+        if not finished:
+            kill_group(proc)
+    obj = parse_object(out)
+    status = obj.get("status") if isinstance(obj, dict) else None
+    call.rec.update(t3_exit=proc.returncode, t3_reply=status if isinstance(status, str) else None)
+    reply = digest_reply(proc.returncode, obj)
+    if reply is None:
+        if err.strip():
+            print(err.strip(), file=sys.stderr)
+        print("coordinator-digest: the Coordinator gave no reply; nothing was posted.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    print(reply.rstrip("\n"))
+    return call.finish(EXIT_OK, "ok")
+
+
+def main(argv=None):
+    call = Call(PROG)
+    try:
+        args = build_parser().parse_args(argv)
+    except Usage as error:
+        return usage(call, str(error))
+    return do_digest(call, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
