@@ -525,7 +525,7 @@ jobs:
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k SafetyTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
           python3 -m unittest discover -s tests/agent-browser -p test_login_fill.py -v
           python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
