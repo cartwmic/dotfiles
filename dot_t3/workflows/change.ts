@@ -360,6 +360,17 @@ function parseWorktreeList(stdout: string): { path: string; branch: string }[] {
   }
   return entries;
 }
+// #1580 adopt runs: the pure payload rules. A non-empty string is the refusal; null is a valid payload. Git and record checks are journaled steps in the run.
+export function adoptPayloadError(p: { adoptBranch?: string; priorRecord?: string; branch?: string; slices?: unknown[] }): string | null {
+  if (p.adoptBranch === undefined) return p.priorRecord !== undefined ? "priorRecord needs adoptBranch: an earlier record is only inherited by an adopt run" : null;
+  const branch = p.adoptBranch.trim();
+  if (!branch) return "adoptBranch is blank";
+  if (branch === "main" || branch === "master") return `adoptBranch is ${branch}: an adopt run reviews a branch of its own, never the base`;
+  if (p.branch !== undefined) return "adoptBranch cannot be combined with branch: the adopted branch is the run's branch";
+  if (p.slices !== undefined) return "adoptBranch cannot be combined with slices: an adopt run does not build";
+  if (p.priorRecord !== undefined && !p.priorRecord.trim()) return "priorRecord is blank";
+  return null;
+}
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
 }
@@ -1012,6 +1023,8 @@ workflow(
       bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       parallel: Schema.optionalKey(Schema.Boolean),
       slices: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String, goal: Schema.String }))),
+      adoptBranch: Schema.optionalKey(Schema.String), // #1580: adopt this existing local branch (no plan, no build; the same reviews and record for its head)
+      priorRecord: Schema.optionalKey(Schema.String), // an earlier completed change record whose approved intent an adopt run inherits
     }),
     returns: Schema.Struct({
       name: Schema.String,
@@ -1044,8 +1057,15 @@ workflow(
     notifyThreadId?: string;
     parallel?: boolean;
     slices?: SliceSpec[];
+    adoptBranch?: string;
+    priorRecord?: string;
   }, run?: { id: string }) {
     const repoPath = payload.projectPath || payload.project;
+    // #1580: an adopt run starts from an existing branch and skips explore, plan, plan review and build. A payload without the adopt keys is a normal run, unchanged.
+    const isAdopt = payload.adoptBranch !== undefined || payload.priorRecord !== undefined;
+    let adoptStarted: { startedAtMs: number } | null = null;
+    let adoptSummaryLogged = false;
+    let adoptPre: { ok: boolean; outcome: string; detail: string; baseRef: string; baseSha: string; pinnedHead: string; workDir: string } | null = null;
     // T3's id for this run (the same `end.id` `onEnd` gets): the key of the run's state file. Absent (an engine that passes none), there is no file and `onEnd` has nothing to act on.
     const t3RunId = run?.id ? String(run.id) : undefined;
 
@@ -1108,6 +1128,31 @@ workflow(
             }),
           );
         }
+        if (isAdopt && !adoptSummaryLogged) {
+          adoptSummaryLogged = true;
+          yield* step(
+            "log-adopt-summary",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const endedMs = Date.now();
+              const startedMs = adoptStarted ? adoptStarted.startedAtMs : endedMs;
+              const wallMs = Math.max(0, endedMs - startedMs);
+              appendStageLog(payload.name, "adopt", result.outcome, wallMs, {
+                owner_wait_ms: 0,
+                machine_duration_ms: wallMs,
+                started_at: new Date(startedMs).toISOString(),
+                ended_at: new Date(endedMs).toISOString(),
+                t3_run: t3RunId ?? null,
+                branch: payload.adoptBranch?.trim() ?? null,
+                base_sha: adoptPre?.baseSha || null,
+                inherited_record: false,
+                prior_record: null,
+                reviews: [],
+              });
+              return { ok: true };
+            }),
+          );
+        }
         yield* closePlane(result);
         yield* notifyRunEnd(owner, result);
         removeRunState(t3RunId);
@@ -1128,6 +1173,7 @@ workflow(
           }),
         );
       });
+    adoptStarted = isAdopt ? yield* markStageStart("mark-adopt-start") : null;
     const thread = yield* resolveThread(payload.notifyThreadId);
     owner.threadId = thread.threadId;
     owner.threadSource = thread.source;
@@ -1171,6 +1217,18 @@ workflow(
     }
 
     // The verify timeout is checked before any agent starts. An invalid value fails closed: guessing a default would hide the caller's mistake.
+    const adoptError = adoptPayloadError(payload);
+    if (adoptError) {
+      yield* step(
+        "log-bad-adopt-payload",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendStageLog(payload.name, "end", "bad-payload", undefined, { detail: adoptError });
+          return { ok: true };
+        }),
+      );
+      return yield* finish({ name: payload.name, outcome: "bad-payload", worktreePath: "", branch: "", summary: adoptError });
+    }
     const verifyTimeout = resolveVerifyTimeout(payload.verifyTimeoutMs);
     if (!verifyTimeout.ok) {
       yield* step(
@@ -1353,6 +1411,49 @@ workflow(
       });
 
     // Unread owner comments stop the run before it starts and again before the record: the caller reads them, acks them and reruns.
+    // #1580 adopt: read the base from the live remote and check the branch before any comment check, Plane claim or agent. Read-only: nothing is fetched, moved,
+    // checked out or pushed, and there is no fallback to a local ref or to HEAD. A failure names what the caller must do (rebasing is the caller's job, outside this run).
+    adoptPre = isAdopt
+      ? yield* step(
+        "check-adopt-preconditions",
+        { returns: Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, baseRef: Schema.String, baseSha: Schema.String, pinnedHead: Schema.String, workDir: Schema.String }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const branch = payload.adoptBranch?.trim() ?? "";
+          const no = (outcome: string, detail: string) => {
+            appendStageLog(payload.name, "check-adopt-preconditions", outcome, Date.now() - t0);
+            return { ok: false, outcome, detail, baseRef: "", baseSha: "", pinnedHead: "", workDir: "" };
+          };
+          return yield* Effect.promise(async () => {
+            const remote = process.env.CHANGE_ADOPT_REMOTE?.trim() || "origin";
+            const baseRef = `${remote}/main`;
+            const ls = await runCommand("git", ["-C", repoPath, "ls-remote", "--exit-code", remote, "refs/heads/main"], { timeout: 15_000 });
+            const baseSha = ls.code === 0 ? (ls.stdout.trim().split(/\s+/)[0] ?? "") : "";
+            if (!/^[0-9a-f]{40}$/.test(baseSha)) return no("adopt-failed", `could not read refs/heads/main from ${remote}: an adopt run needs the live base and never falls back to a local ref or HEAD`);
+            const rp = await runCommand("git", ["-C", repoPath, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], { timeout: 30_000 });
+            if (rp.code !== 0) return no("adopt-failed", `branch ${branch} is not a local branch of ${repoPath}. A pull request that exists only on the remote: fetch it and check it out into a clean local worktree outside this run, then rerun.`);
+            const pinnedHead = rp.stdout.trim();
+            if (pinnedHead === baseSha) return no("adopt-failed", `branch ${branch} has no commits ahead of ${baseRef} ${baseSha.slice(0, 12)}: nothing to review`);
+            const has = await runCommand("git", ["-C", repoPath, "cat-file", "-e", `${baseSha}^{commit}`], { timeout: 30_000 });
+            const anc = has.code === 0 ? await runCommand("git", ["-C", repoPath, "merge-base", "--is-ancestor", baseSha, pinnedHead], { timeout: 30_000 }) : has;
+            if (anc.code !== 0) return no("adopt-not-rebased", `branch ${branch} at ${pinnedHead.slice(0, 12)} does not descend from ${baseRef} ${baseSha.slice(0, 12)} (current main). Rebasing the branch onto current main is the caller's job, outside this run: rebase it, then rerun.`);
+            const wl = await runCommand("git", ["-C", repoPath, "worktree", "list", "--porcelain"], { timeout: 30_000 });
+            const found = parseWorktreeList(wl.stdout).find((w) => w.branch === branch);
+            if (wl.code !== 0 || !found) return no("adopt-failed", `branch ${branch} is not checked out in any local worktree. Check it out into a clean local worktree outside this run, then rerun.`);
+            const st = await runCommand("git", ["-C", found.path, "status", "--porcelain"], { timeout: 30_000 });
+            const hd = await runCommand("git", ["-C", found.path, "rev-parse", "HEAD"], { timeout: 30_000 });
+            if (st.code !== 0 || hd.code !== 0) return no("adopt-failed", `could not read the worktree of ${branch} at ${found.path}`);
+            if (st.stdout.trim()) return no("adopt-dirty-worktree", `the worktree of ${branch} has uncommitted changes: commit or discard them, then rerun`);
+            if (hd.stdout.trim() !== pinnedHead) return no("adopt-head-moved", `the worktree of ${branch} is not at the branch head ${pinnedHead.slice(0, 12)}`);
+            appendStageLog(payload.name, "check-adopt-preconditions", "passed", Date.now() - t0, { branch, head: pinnedHead, base_sha: baseSha });
+            return { ok: true, outcome: "passed", detail: "", baseRef, baseSha, pinnedHead, workDir: found.path };
+          });
+        }),
+      )
+      : null;
+    if (adoptPre && !adoptPre.ok) return yield* endWith(adoptPre.outcome, adoptPre.detail);
+    // TEMPORARY stop (this revision): the adopt review path (owner gate, head checks, record) is not built yet, so an adopt run ends here after its checks.
+    if (isAdopt) return yield* endWith("adopt-not-built", "This revision of the change workflow checks an adopt run's branch and stops here: the adopt review path is not built yet. Nothing was run and nothing was written.");
     // Every shartifact this run watches, in order: the caller's own, then the intent review and the closeout this run publishes (a caller's id is never overwritten). A run with no caller
     // `commentSync` still checks the artifacts it published. The array is rebuilt the same way on a replay, because the ids come back from journaled steps.
     const csPr = payload.commentSync?.pr?.trim() ?? "";
@@ -1422,7 +1523,6 @@ workflow(
     let intentOverride: { reason: string } | null = null;
     let artifact: { path: string; url: string; id: string } = { path: "", url: "", id: "" };
     let lastStage: LastStage | null = null;
-    const isAdopt = false; // replaced by the adoptBranch payload check in a later step
     // The owner may have edited the intent file while the approval was open: it must still be the same vouched bytes before anything is built.
     const vouchRecheck = (stepName: string) =>
       Effect.gen(function* () {
