@@ -21,7 +21,9 @@ class RequestCLI(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.env = dict({k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR') if k in os.environ},
+        # The bytecode folder (PYTHONPYCACHEPREFIX) goes along when the run has one: left out, every Python start of the supervisor and of the scripted
+        # backends compiles the standard library again (about 0.5 s of CPU per start in the kgate pod, against 0.13 s).
+        self.env = dict({k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'PYTHONPYCACHEPREFIX') if k in os.environ},
                         HOME=str(self.root), XDG_DATA_HOME=str(self.root / 'data'),
                         XDG_CONFIG_HOME=str(self.root / 'config'))
         self.backend = self.root / 'backend.py'
