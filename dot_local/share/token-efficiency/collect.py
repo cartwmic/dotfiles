@@ -57,6 +57,7 @@ def add_workers_argument(ap):
 def log_action(state_dir, record):
     """One JSON line per run in state_dir/log.jsonl: what ran, how it ended. A failure to write it is ignored."""
     try:
+        os.makedirs(state_dir, exist_ok=True)
         with open(os.path.join(state_dir, 'log.jsonl'), 'a') as fh:
             fh.write(json.dumps(record) + '\n')
     except OSError:
@@ -119,8 +120,22 @@ def bash_head(cmd):
     return '?'
 
 
-def scan(path):
-    rel = os.path.relpath(path, ROOT)
+def owners(per_file_requests):
+    """msgid -> (ts, path) of the file that owns that request: earliest timestamp wins, ties go to the smaller path.
+    `per_file_requests` is an iterable of (path, requests), each request a dict with `msgid` and `ts`."""
+    seen = {}
+    for p, reqs in per_file_requests:
+        for q in reqs:
+            k = q['msgid']
+            cur = seen.get(k)
+            if cur is None or (q['ts'] or '') < cur[0] or ((q['ts'] or '') == cur[0] and p < cur[1]):
+                seen[k] = (q['ts'] or '', p)
+    return seen
+
+
+def scan(path, root=None):
+    root = root or ROOT
+    rel = os.path.relpath(path, root)
     parts = rel.split(os.sep)
     is_sub = 'subagents' in parts
     parent = parts[1] if is_sub and len(parts) > 2 else None
@@ -173,11 +188,18 @@ def scan(path):
             cw = u.get('cache_creation_input_tokens') or 0
             cw1h = cc.get('ephemeral_1h_input_tokens') or 0
             cw5m = cc.get('ephemeral_5m_input_tokens') or 0
-            if cw and not (cw1h or cw5m):
-                if d.get('promptCacheRequested') == '1h':
-                    cw1h = cw
+            if cw > cw1h + cw5m:
+                # The top-level split can cover only part of the lump (the rest sits in a later `message` iteration).
+                # Take the missing split from those iterations when they add up to the lump; otherwise the rest goes where a whole lump goes.
+                its = [i for i in (u.get('iterations') or []) if i.get('type') != 'advisor_message']
+                it1h = sum((i.get('cache_creation') or {}).get('ephemeral_1h_input_tokens') or 0 for i in its)
+                it5m = sum((i.get('cache_creation') or {}).get('ephemeral_5m_input_tokens') or 0 for i in its)
+                if it1h + it5m == cw:
+                    cw1h, cw5m = it1h, it5m
+                elif d.get('promptCacheRequested') == '1h':
+                    cw1h += cw - cw1h - cw5m
                 else:
-                    cw5m = cw
+                    cw5m += cw - cw1h - cw5m
             adv_in = adv_out = adv_n = 0
             adv_model = None
             for it in u.get('iterations') or []:
@@ -387,7 +409,6 @@ def build(out_dir, workers):
     create table dupes(msgid text, path text);
     ''')
     files = sorted(glob.glob(os.path.join(ROOT, '**', '*.jsonl'), recursive=True))
-    seen = {}
     pending = []
     size = pool_size(len(files), workers)
     with Pool(size) as pool:
@@ -396,13 +417,7 @@ def build(out_dir, workers):
                 continue
             pending.append(r)
     # decide the owner file of every message id: earliest timestamp wins
-    for r in pending:
-        p = r['meta']['path']
-        for q in r['reqs']:
-            k = q['msgid']
-            cur = seen.get(k)
-            if cur is None or (q['ts'] or '') < cur[0] or ((q['ts'] or '') == cur[0] and p < cur[1]):
-                seen[k] = (q['ts'] or '', p)
+    seen = owners((r['meta']['path'], r['reqs']) for r in pending)
     for r in pending:
         m = r['meta']
         p = m['path']

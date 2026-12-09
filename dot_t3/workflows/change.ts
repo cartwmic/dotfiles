@@ -29,6 +29,7 @@
 // agent-ops/change-runs/<run id>.json: `{claim: null}` once the Coordinator thread resolves, the claim once `plane-start` holds it, `claim: null` after `plane-close`, removed by `finish`. `onEnd` (a fresh call with the run id, no run context, no steps) does nothing for a run with no file (a historical run, a repeat call), and otherwise rolls the item back (unless Plane shows the run was reclaimed or already ended), posts `ended` and tells the Coordinator once.
 // CHANGE_VOUCH_BIN, CHANGE_COMMENT_SYNC_BIN, CHANGE_AGENT_CHECK_BIN, CHANGE_PLANE_ITEM_BIN and CHANGE_SHARTIFACT_BIN override the binaries.
 // CHANGE_SHARTIFACT_TIMEOUT_MS (default 60000) caps one publish.
+// Stage cost: every agent stage writes one workflows.jsonl row `outcome:"usage"` (tokens of every kind, cost_usd, advisor_cost_usd, cost_total_usd, `usage_reason` when null, keyed by `t3_run`) read by `session-cost thread` (CHANGE_THREAD_USAGE_BIN overrides it, CHANGE_THREAD_USAGE_TIMEOUT_MS its 30 s); `finish` writes one `usage-total` row (`outcome:"total"`) and a completed run's record has `usage`. Null is logged as null with a reason, never 0. See token-efficiency/README.md, "Per-thread usage".
 // `verifyTimeoutMs` (optional, positive integer ms, default 120000, clamped to 900000, anything else ends the run `bad-payload`) is the timeout of `verifyCommand` in the proof capture and the verify step; the verify row of workflows.jsonl shows it as `timeout_ms`.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -108,6 +109,88 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   }
   if (extra) Object.assign(row, extra);
   appendWorkflowRow(row);
+}
+
+/** One agent stage's usage as the run keeps it (and journals it): every number is null when the reader could not say, with `usage_reason` naming why. Null is never shown as 0. */
+type StageUsage = {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_5m_tokens: number | null;
+  cache_write_1h_tokens: number | null;
+  cost_usd: number | null;
+  advisor_cost_usd: number | null;
+  cost_total_usd: number | null;
+  usage_reason: string | null;
+  incomplete: boolean;
+};
+const USAGE_NUMBER_KEYS = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "cost_usd", "advisor_cost_usd", "cost_total_usd"] as const;
+const finiteOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** What `session-cost thread <id> --json` gave: its JSON, or why there is none (`no-thread`, `timeout`, `reader-missing`, `reader-failed`, `reader-bad-json`). Never throws. */
+async function readThreadUsage(threadId: string | undefined): Promise<{ json?: Record<string, unknown>; reason?: string; reader_ms: number }> {
+  if (!threadId) return { reason: "no-thread", reader_ms: 0 };
+  const started = Date.now();
+  const done = (x: { json?: Record<string, unknown>; reason?: string }) => ({ ...x, reader_ms: Date.now() - started });
+  try {
+    const res = await runCommand(threadUsageBin(), ["thread", threadId, "--json"], { timeout: threadUsageTimeoutMs() });
+    if (res.timedOut) return done({ reason: "timeout" });
+    if (res.code === null) return done({ reason: "reader-missing" });
+    if (res.code !== 0) return done({ reason: "reader-failed" });
+    try {
+      const j = JSON.parse(res.stdout) as unknown;
+      if (j && typeof j === "object" && !Array.isArray(j)) return done({ json: j as Record<string, unknown> });
+    } catch {
+      // not JSON
+    }
+    return done({ reason: "reader-bad-json" });
+  } catch {
+    return done({ reason: "reader-failed" });
+  }
+}
+
+/** The stage's usage from what the reader gave. `compact` is what the run keeps and journals; `row` is the whole `usage` row of workflows.jsonl (compact plus the working: requests, models, by_rate, advisor, skipped...). A reader reply of `{usage: null, reason}` keeps its reason. */
+function stageUsageFrom(read: { json?: Record<string, unknown>; reason?: string; reader_ms: number }): { compact: StageUsage; row: Record<string, unknown> } {
+  const j = read.json;
+  const advisor = (j?.advisor ?? null) as Record<string, unknown> | null;
+  const numbers = j && j.usage !== null
+    ? [j.input_tokens, j.output_tokens, j.cache_read_tokens, j.cache_write_5m_tokens, j.cache_write_1h_tokens, j.cost_usd, advisor?.cost_usd, j.cost_total_usd].map(finiteOrNull)
+    : null;
+  let reason: string | null = null;
+  if (!j) reason = read.reason ?? "reader-failed";
+  else if (j.usage === null) reason = typeof j.reason === "string" ? j.reason : "reader-bad-json";
+  else if (!numbers || numbers.some((n) => n === null)) reason = "reader-bad-json";
+  const ok = reason === null && numbers !== null;
+  const compact = { usage_reason: reason, incomplete: ok && j?.incomplete === true } as StageUsage;
+  USAGE_NUMBER_KEYS.forEach((k, i) => {
+    compact[k] = ok ? (numbers as number[])[i] : null;
+  });
+  const row: Record<string, unknown> = {
+    ...compact,
+    requests: ok ? finiteOrNull(j?.requests) : null,
+    models: ok ? (j?.models ?? null) : null,
+    by_rate: ok ? (j?.by_rate ?? null) : null,
+    advisor: ok ? advisor : null,
+    child_threads: ok ? finiteOrNull(j?.child_threads) : null,
+    skipped: j && Array.isArray(j.skipped) ? j.skipped : [],
+    last_write_age_s: ok ? finiteOrNull(j?.last_write_age_s) : null,
+    reader_ms: read.reader_ms,
+  };
+  return { compact, row };
+}
+
+/** The run's total: a plain fold over the stages. A null stage adds nothing to the sums and is counted in `stages_null` and named in `null_reasons`; an incomplete stage adds its numbers and is counted in `stages_incomplete`, so the total never reads as complete when it is not. */
+function foldUsage(stages: StageUsage[]): Record<string, unknown> {
+  const sum = (k: (typeof USAGE_NUMBER_KEYS)[number]) => Math.round(stages.reduce((a, s) => a + (s[k] ?? 0), 0) * 1e6) / 1e6;
+  const nullReasons: Record<string, number> = {};
+  for (const s of stages) if (s.cost_total_usd === null) nullReasons[s.usage_reason ?? "unknown"] = (nullReasons[s.usage_reason ?? "unknown"] ?? 0) + 1;
+  return {
+    stages: stages.length,
+    stages_null: stages.filter((s) => s.cost_total_usd === null).length,
+    stages_incomplete: stages.filter((s) => s.incomplete).length,
+    null_reasons: nullReasons,
+    ...Object.fromEntries(USAGE_NUMBER_KEYS.map((k) => [k, sum(k)])),
+  };
 }
 
 /** The planner's brief says this in the explore and the revise round: the reply is the plan. A literal `*` keeps the line itself from reading as a pointer (`planFileRef`'s names have no `*`). */
@@ -226,6 +309,11 @@ function slugify(name: string): string {
 
 const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
 const vouchBin = () => process.env.CHANGE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
+const threadUsageBin = () => process.env.CHANGE_THREAD_USAGE_BIN || path.join(os.homedir(), ".local/bin/session-cost");
+const threadUsageTimeoutMs = () => {
+  const n = Number(process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 30_000;
+};
 const commentSyncBin = () => process.env.CHANGE_COMMENT_SYNC_BIN || path.join(os.homedir(), ".local/bin/comment-sync");
 // A repair loop has no round cap: the churn judge decides after each round. This is the backstop for a judge that never says churn: past it the next round asks the owner (continue, or stop).
 const repairBudgetMs = () => {
@@ -637,8 +725,42 @@ workflow(
         // outside the step, so a replay that skips the journaled step still clears it
         writeRunState(t3RunId, { claim: null }, payload.name);
       });
+    // Stage cost. The ledger is rebuilt on a replay: each `usage-<stage>` step is journaled, so its result comes back from the journal and is put in the ledger again; nothing is changed from inside a step.
+    const usageLedger = new Map<string, StageUsage>();
+    let usageTotalLogged = false;
+    // One row per agent stage. Warn-and-continue: it never changes the run's outcome and never throws; a reader that cannot say gives null with a reason.
+    const agentUsage = (stage: string, res: unknown) =>
+      Effect.gen(function* () {
+        const threadId = ((res as { thread?: { threadId?: unknown } } | null | undefined)?.thread?.threadId as string | undefined) || undefined;
+        const got = yield* step(
+          `usage-${stage}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean, json: Schema.String }) },
+          Effect.gen(function* () {
+            const read = yield* Effect.promise(() => readThreadUsage(threadId));
+            const u = stageUsageFrom(read);
+            appendStageLog(payload.name, stage, "usage", undefined, { t3_run: t3RunId ?? null, thread: threadId ?? null, ...u.row });
+            return { ok: true, json: JSON.stringify(u.compact) };
+          }),
+        );
+        try {
+          usageLedger.set(stage, JSON.parse(got.json) as StageUsage);
+        } catch {
+          // a journal entry that is not JSON adds nothing to the total
+        }
+      });
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
+        if (!usageTotalLogged) {
+          usageTotalLogged = true;
+          yield* step(
+            "log-usage-total",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "usage-total", "total", undefined, { t3_run: t3RunId ?? null, ...foldUsage([...usageLedger.values()]) });
+              return { ok: true };
+            }),
+          );
+        }
         yield* closePlane(result);
         yield* notifyRunEnd(owner, result);
         removeRunState(t3RunId);
@@ -864,6 +986,7 @@ workflow(
           interactionMode: "plan",
           timeout: lim.timeout,
         });
+        yield* agentUsage(agentName, res);
         const out = reviewedFrom(r.name, res);
         if (out.failed) {
           yield* step(
@@ -955,6 +1078,7 @@ workflow(
       interactionMode: "plan",
       timeout: exploreLim.timeout,
     });
+    yield* agentUsage("explore-and-plan", plan);
     yield* step(
       "log-explore",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -1185,6 +1309,7 @@ workflow(
           interactionMode: "plan",
           timeout: reviseLim.timeout,
         });
+        yield* agentUsage(`revise-plan-r${n}`, revised);
         const revisedReply = yield* planReplyStep(`read-plan-file-r${n}`, `revise-r${n}`, String(revised?.value ?? ""));
         if (revisedReply.outcome.startsWith("failed:")) return yield* planFileFailed(revisedReply);
         const revisedText = revisedReply.text;
@@ -1596,6 +1721,7 @@ workflow(
         brief: builderBrief(implWs.where, wt.branch, payload.goal, "", implLim),
         timeout: implLim.timeout,
       });
+      yield* agentUsage("implement", impl);
       implSummary = String(impl?.value ?? "");
       const where = yield* resolveWorktree("resolve-worktree", [wt.branch]);
       if (!where.ok) {
@@ -1611,7 +1737,7 @@ workflow(
       // The run's branch comes first, from a builder call that changes nothing: T3 makes the worktree and the branch, and every slice branches from it. Each slice then has a worktree of its own, made by T3, in parallel.
       const prepWs = builderWorkspace(yield* ownWorktrees([wt.branch]), wt.branch, wtCheck.baseRef);
       const prepLim = stageLimit("prepare");
-      yield* agent("prepare-run-branch", {
+      const prep = yield* agent("prepare-run-branch", {
         project: payload.project,
         model: modelOf(seats.builder_small),
         title: `Prepare worktree: ${payload.name}`,
@@ -1619,6 +1745,7 @@ workflow(
         brief: `Seat: Builder — ${seats.builder_small.label}\n${barLine}\n${prepLim.line}\nMake no changes. Reply OK.`,
         timeout: prepLim.timeout,
       });
+      yield* agentUsage("prepare-run-branch", prep);
       const runWhere = yield* resolveWorktree("resolve-worktree", [wt.branch]);
       if (!runWhere.ok) {
         yield* step("log-end-worktree-resolve", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {
@@ -1657,6 +1784,7 @@ workflow(
               ),
               timeout: sliceLim.timeout,
             });
+            yield* agentUsage(`implement-slice-${sl.key}`, res);
             return `${sl.name}: ${String(res?.value ?? "").slice(0, 120)}`;
           }),
         ),
@@ -1772,13 +1900,17 @@ workflow(
       );
     const fixLim = stageLimit("fix");
     const fixAgent = (name: string, title: string, goal: string) =>
-      agent(name, {
-        project: payload.project,
-        model: modelOf(seats.builder),
-        title,
-        workspace: { type: "existing_worktree", worktreePath: workDir },
-        brief: builderBrief(workDir, wt.branch, goal, "", fixLim),
-        timeout: fixLim.timeout,
+      Effect.gen(function* () {
+        const res = yield* agent(name, {
+          project: payload.project,
+          model: modelOf(seats.builder),
+          title,
+          workspace: { type: "existing_worktree", worktreePath: workDir },
+          brief: builderBrief(workDir, wt.branch, goal, "", fixLim),
+          timeout: fixLim.timeout,
+        });
+        yield* agentUsage(name, res);
+        return res;
       });
 
     for (;;) {
@@ -1855,6 +1987,7 @@ workflow(
                 interactionMode: "plan",
                 timeout: checkinLim.timeout,
               });
+              yield* agentUsage(`checkin-c${c}-${r.name}`, res);
               const out = checkinFrom(r.name, res);
               if (out.failed) {
                 yield* step(
@@ -2253,6 +2386,7 @@ workflow(
             closeoutOverride,
             intentShartifactId: artifact.id,
             planeItem: planeItem || null,
+            usage: foldUsage([...usageLedger.values()]),
             utc: new Date().toISOString(),
           };
           try {

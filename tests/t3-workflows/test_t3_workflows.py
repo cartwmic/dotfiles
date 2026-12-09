@@ -239,6 +239,115 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+STAGE_COST = r"""
+runScenario(async () => {
+const repo = newRepo();
+script.reply = passReply;
+const near = (a, b, what) => { if (typeof a !== 'number' || Math.abs(a - b) > 1e-9) fail(`${what}: expected ${b}, got ${a}`); };
+const rowsOf = (runId) => logRows().filter((x) => x.workflow === 'change' && x.t3_run === runId);
+const usageOf = (runId) => rowsOf(runId).filter((x) => x.outcome === 'usage');
+const totalOf = (runId) => rowsOf(runId).filter((x) => x.outcome === 'total');
+const recordOf = (name) => JSON.parse(fs.readFileSync(path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`), 'utf8'));
+const oneReviewer = () => { process.env.SEAT_MODELS_PATH = seatFile((m) => { m.reviewers = [m.reviewers[1]]; }); };
+const bothReviewers = () => { process.env.SEAT_MODELS_PATH = modelsPath; };
+const FIXED = [10, 20, 100, 5, 7, 0.5, 0.25, 0.75, null, false];
+const numbers = (x) => [x.input_tokens, x.output_tokens, x.cache_read_tokens, x.cache_write_5m_tokens, x.cache_write_1h_tokens, x.cost_usd, x.advisor_cost_usd, x.cost_total_usd, x.usage_reason, x.incomplete];
+
+// 0. harness self-test: Effect.all waits on an effect that yields a promise and returns the plain array, in order
+const allOut = await runEffectSync(Effect.gen(function* () {
+  return yield* Effect.all([Effect.gen(function* () { return 1; }), Effect.gen(function* () { return yield* Effect.promise(() => Promise.resolve().then(() => 2)); }), Effect.gen(function* () { return 3; })], { concurrency: 'unbounded' });
+}));
+same(allOut, [1, 2, 3], 'Effect.all over [sync, promise, sync] returns the three values in order');
+
+// 1. every agent stage writes one `usage` row keyed by t3_run, the total row is apart from them, and the record carries the same total
+setUsage('ok');
+const ok = await runAsync('change', changePayload(repo));
+dropWorktree(repo, ok.result);
+same(ok.result.outcome, 'completed', 'a run with usage logging completes');
+const u = usageOf(ok.runId);
+same(u.map((x) => x.stage).sort(), ok.calls.map((c) => c.name).sort(), 'one usage row per agent call (explore, plan checks, build, check-ins, diff reviews, closeout reviews)');
+for (const x of u) {
+  same(numbers(x), FIXED, `the usage row of ${x.stage}`);
+  if (!x.thread || !String(x.thread).startsWith('thr-')) fail(`the usage row of ${x.stage} has no thread: ${JSON.stringify(x.thread)}`);
+  if (typeof x.reader_ms !== 'number') fail(`${x.stage}: no reader_ms`);
+  same(x.by_rate[0].rate_key, 'claude-sonnet-5-5', `${x.stage}: by_rate shows its working`);
+  if (x.duration_ms !== undefined) fail(`${x.stage}: a usage row carries no duration_ms`);
+}
+same(usageCallsFor(u), true, 'the reader was asked for each stage thread');
+function usageCallsFor(rows) { const calls = usageCalls(); return rows.every((x) => calls.some((c) => c === `thread ${x.thread} --json`)); }
+const tot = totalOf(ok.runId);
+same(tot.length, 1, 'one usage-total row');
+same([tot[0].stage, tot[0].outcome], ['usage-total', 'total'], 'the total row is not a usage row');
+same([tot[0].stages, tot[0].stages_null, tot[0].stages_incomplete, tot[0].null_reasons], [u.length, 0, 0, {}], 'the total counts every stage and none null');
+near(tot[0].cost_total_usd, 0.75 * u.length, 'total cost_total_usd');
+near(tot[0].cost_usd, 0.5 * u.length, 'total cost_usd');
+near(tot[0].input_tokens, 10 * u.length, 'total input_tokens');
+const rec = recordOf(ok.result.name);
+same([rec.usage.stages, rec.usage.cost_total_usd], [u.length, tot[0].cost_total_usd], 'the change record has the same total');
+
+// 2. two runs with the same name and different t3_run do not mix
+const payload2 = changePayload(repo);
+const rA = await runAsync('change', payload2);
+dropWorktree(repo, rA.result);
+const rB = await runAsync('change', { ...payload2, planeItem: `WORK-${900 + Math.floor(Math.random() * 90)}`, branch: undefined });
+dropWorktree(repo, rB.result);
+for (const r of [rA, rB]) same(usageOf(r.runId).length, r.calls.length, `run ${r.runId}: usage rows equal its agent calls`);
+
+// 3. a reader that says the thread is not Claude's keeps that reason; one that fails, prints junk or hangs gives its own reason; none changes the outcome and every number is null, never 0
+oneReviewer();
+for (const [mode, reason] of [['gemini', 'provider-not-claude'], ['fail', 'reader-failed'], ['junk', 'reader-bad-json'], ['hang', 'timeout']]) {
+  setUsage(mode);
+  if (mode === 'hang') process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '700';
+  const r = await runAsync('change', changePayload(repo));
+  process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '1500';
+  dropWorktree(repo, r.result);
+  same(r.result.outcome, 'completed', `the reader says ${mode}: the run still completes`);
+  const rows = usageOf(r.runId);
+  same(rows.length, r.calls.length, `${mode}: one row per agent call`);
+  for (const x of rows) {
+    same(numbers(x), [null, null, null, null, null, null, null, null, reason, false], `${mode}: ${x.stage} is null with its reason`);
+  }
+  const t = totalOf(r.runId)[0];
+  same([t.stages, t.stages_null, t.null_reasons], [rows.length, rows.length, { [reason]: rows.length }], `${mode}: the total names the nulls`);
+}
+bothReviewers();
+setUsage('ok');
+
+// 4. a run that ends early writes a total with no stages; a failing review still writes the full total
+process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
+const early = await runAsync('change', changePayload(repo));
+same(early.result.outcome, 'config-failed', 'an early end');
+bothReviewers();
+same(totalOf(early.runId).map((x) => [x.stages, x.cost_total_usd]), [[0, 0]], 'an early end writes a zero-stage total');
+script.reply = (name) => (name.startsWith('diff-review-neon') ? 'VERDICT: FAIL\nnope' : passReply(name));
+const failed = await runAsync('change', changePayload(repo));
+dropWorktree(repo, failed.result);
+script.reply = passReply;
+same(failed.result.outcome, 'review-failed', 'a failing review');
+same(totalOf(failed.runId).map((x) => x.stages), [usageOf(failed.runId).length], 'a failing review still writes its total');
+
+// 5. a replay rebuilds the ledger from the journal: the stages run before the stop are counted once, and the total covers both passes
+const rp = changePayload(repo);
+script.suspendAt = (n) => n === 'implement';
+try { await runAsync('change', rp, 'sc-replay'); fail('the run did not suspend'); } catch (e) { if (!e || e.suspended !== true) throw e; }
+script.suspendAt = null;
+const journal = JSON.parse(JSON.stringify(script.journal));
+const outcomes = JSON.parse(JSON.stringify(script.agentOutcomes));
+const before = usageOf('sc-replay').length;
+if (before < 3) fail(`expected usage rows for explore and the plan checks before the stop, got ${before}`);
+script.replayJournal = journal;
+script.agentReplay = outcomes;
+let replayed;
+try { replayed = await runAsync('change', rp, 'sc-replay'); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, replayed.result);
+const stages = usageOf('sc-replay').map((x) => x.stage);
+same(new Set(stages).size, stages.length, 'a replay writes no stage row twice');
+same(totalOf('sc-replay').map((x) => x.stages), [stages.length], 'the total covers the stages of both passes');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 STAGE_LIMITS = r"""
 runScenario(async () => {
 // workflow_clients/stage-limits.ts, loaded by the workflow loader. The 13 values are written here a third time, as plain numbers: a limit changes only when this table says so.
@@ -2113,6 +2222,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_runs_every_configured_reviewer_and_fails_closed_without_a_usable_seat_file(self):
         run_harness("reviewers", REVIEWERS)
+
+    def test_change_logs_tokens_and_cost_for_every_agent_stage_and_a_total_per_run(self):
+        run_harness("stage-cost", STAGE_COST)
 
     def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
         run_harness("slices", SLICES)

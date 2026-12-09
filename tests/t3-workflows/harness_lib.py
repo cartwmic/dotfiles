@@ -544,6 +544,27 @@ function writeRecord(over = {}) {
 // the shartifacts scenarios point CHANGE_SHARTIFACT_BIN at their own stand-ins.
 process.env.CHANGE_SHARTIFACT_BIN = fakeBin('shartifact-publish-off', 'exit 1');
 
+// `session-cost thread` as change calls it for every agent stage (CHANGE_THREAD_USAGE_BIN). The default stand-in answers a fixed usage (so no scenario reads the real ~/.t3 or the real token-efficiency log);
+// `setUsage(mode)` makes it answer as Gemini (`{usage:null, reason:"provider-not-claude"}`, exit 0), fail (exit 1), print junk, or hang. Every call is written to usage-calls.log.
+const usageMode = path.join(tmpRoot, 'usage-mode');
+const usageCallsFile = path.join(tmpRoot, 'usage-calls.log');
+fs.writeFileSync(usageMode, 'ok');
+const setUsage = (mode) => fs.writeFileSync(usageMode, mode);
+const usageCalls = () => (fs.existsSync(usageCallsFile) ? fs.readFileSync(usageCallsFile, 'utf8').trim().split('\n').filter(Boolean) : []);
+const USAGE_FIXED = { input_tokens: 10, output_tokens: 20, cache_read_tokens: 100, cache_write_5m_tokens: 5, cache_write_1h_tokens: 7, cost_usd: 0.5, advisor_cost_usd: 0.25, cost_total_usd: 0.75 };
+process.env.CHANGE_THREAD_USAGE_BIN = fakeBin('session-cost-thread', [
+  `echo "$*" >> '${usageCallsFile}'`, `mode=$(cat '${usageMode}')`,
+  `[ "$1" = thread ] || exit 2`,
+  `case "$mode" in`,
+  `ok) printf '{"schema":1,"thread":"%s","requests":3,"models":["claude-sonnet-5-5"],"input_tokens":10,"output_tokens":20,"cache_read_tokens":100,"cache_write_5m_tokens":5,"cache_write_1h_tokens":7,"cost_usd":0.5,"advisor":{"requests":1,"input_tokens":1,"output_tokens":1,"cost_usd":0.25,"model":"m","priced":"analyze.advisor_cost"},"cost_total_usd":0.75,"by_rate":[{"rate_key":"claude-sonnet-5-5","requests":3,"input":10,"output":20,"cache_read":100,"cache_write_5m":5,"cache_write_1h":7,"cost_usd":0.5}],"child_threads":0,"subagent_files":0,"skipped":[],"incomplete":false,"last_write_age_s":9.5,"rates":"analyze.py RATES, list price"}\\n' "$2"; exit 0;;`,
+  `gemini) printf '{"schema":1,"thread":"%s","usage":null,"reason":"provider-not-claude","skipped":[{"thread":"%s","reason":"provider-not-claude"}]}\\n' "$2" "$2"; exit 0;;`,
+  `fail) echo "boom" >&2; exit 1;;`,
+  `junk) echo "not json"; exit 0;;`,
+  `hang) exec sleep 30;;`,
+  `esac`,
+].join('\n'));
+process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '1500';
+
 // The bar table the workflows read: the repo's real seats/bars.json (BARS_PATH), as SEAT_MODELS_PATH points at the real seat file.
 const repoRoot = path.resolve(path.dirname(process.argv[3]), '../..');
 process.env.BARS_PATH = path.join(repoRoot, 'dot_local/share/agent-harness/seats/bars.json');
@@ -605,7 +626,22 @@ const Effect = {
   tryPromise: (opts) => mkYieldable(() => Promise.resolve().then(() => (typeof opts === 'function' ? opts() : opts.try())).catch((e) => { throw typeof opts === 'function' || !opts.catch ? e : opts.catch(e); })),
   gen: (genFn) => { const eff = { _kind: 'effect', genFn, args: [], [Symbol.iterator]: function* () { return yield () => runEffectSync(eff); } }; return eff; },
   // Effect.all: the stand-in runs the effects one after another, in order, and records how it was asked (a scenario reads allCalls to see the concurrency a workflow requested).
-  all: (effects, opts) => { allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency }); return mkYieldable(() => effects.map((e) => runEffectSync(e))); },
+  // A promise result (an effect that awaits a child process) is waited on before the next effect starts, so the final value is the plain array in order, as on T3. With no promise it stays synchronous.
+  all: (effects, opts) => {
+    allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency });
+    return mkYieldable(() => {
+      const out = [];
+      const step = (i) => {
+        for (; i < effects.length; i++) {
+          const r = runEffectSync(effects[i]);
+          if (r && typeof r.then === 'function') return r.then((v) => { out.push(v); return step(i + 1); });
+          out.push(r);
+        }
+        return out;
+      };
+      return step(0);
+    });
+  },
   // Effect.ensuring: runs finalizer whether self succeeds, throws synchronously, or rejects asynchronously. A suspend (below) is an interrupt of the fiber, so it runs the finalizer too, as T3's runtime does:
   // a workflow that cleans up in `ensuring` therefore cleans up on every suspend, and the scenarios that suspend a run catch it.
   ensuring: (self, finalizer) => mkYieldable(() => {
@@ -672,7 +708,7 @@ function expectLimitsSeen(keys, what) {
 }
 // The logged `limit_ms` of the rows of one stage, from the stage's own limit (minutes x 60000), written here as a plain number.
 const limitRows = (stage, ms, what) => {
-  const rows = logRows().filter((x) => x.workflow === 'change' && x.stage === stage && !['result-keys', 'vouch-failed'].includes(x.outcome)); // a row logged before any agent ran has no limit to carry
+  const rows = logRows().filter((x) => x.workflow === 'change' && x.stage === stage && !['result-keys', 'vouch-failed', 'usage'].includes(x.outcome)); // a row logged before any agent ran has no limit to carry; a usage row carries reader_ms, not limit_ms
   if (!rows.length) throw new Error(`${what}: no ${stage} row to carry limit_ms`);
   const bad = rows.filter((x) => x.limit_ms !== ms);
   if (bad.length) throw new Error(`${what}: ${stage} rows without limit_ms ${ms}: ${JSON.stringify(bad)}`);

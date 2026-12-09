@@ -36,10 +36,21 @@ RATES = {
 }
 
 
-def rate(model, ctx):
+def rate_key(model, ctx):
+    """The RATES key `rate` prices a request with."""
     if model.startswith('claude-haiku'):
-        return RATES['haiku-long' if ctx > 100_000 else 'haiku-short']
-    return RATES.get(model, RATES['claude-sonnet-5-5'])
+        return 'haiku-long' if ctx > 100_000 else 'haiku-short'
+    return model if model in RATES else 'claude-sonnet-5-5'
+
+
+def rate(model, ctx):
+    return RATES[rate_key(model, ctx)]
+
+
+def advisor_cost(r):
+    """List-price dollars of one request's advisor calls: all advisor input at the model's input rate, the output at its output rate. An unknown advisor model is priced as Opus."""
+    ar = RATES.get(r['advisor_model'] or '', RATES['claude-opus-5-5'])
+    return r['adv_in'] * ar[0] / 1e6 + r['adv_out'] * ar[1] / 1e6
 
 
 def seat_of(f):
@@ -237,7 +248,7 @@ def main():
         return '467K+'
     order = ['0-50K', '50-100K', '100-150K', '150-200K', '200-300K', '300-467K', '467K+']
     d = agg(lambda r: bucket(r['ctx']))
-    table('By prompt size of the request', H, [x for o in order for x in rows_of({o: d[o]}, T) if o in d])
+    table('By prompt size of the request', H, [x for o in order if o in d for x in rows_of({o: d[o]}, T)])
     out['by_ctx_bucket'] = {k: dict(v) for k, v in d.items()}
     seats = sorted({r['seat'] for r in reqs})
     rows = []
@@ -542,8 +553,7 @@ def main():
         x['calls'] += r['adv_n']
         x['inp'] += r['adv_in']
         x['out'] += r['adv_out']
-        ar = RATES.get(r['advisor_model'] or '', RATES['claude-opus-5-5'])
-        x['usd'] += r['adv_in'] * ar[0] / 1e6 + r['adv_out'] * ar[1] / 1e6
+        x['usd'] += advisor_cost(r)
     au = sum(x['usd'] for x in am.values())
     table('Advisor tool calls (a second, stronger model is sent the whole transcript; billed outside the totals above)',
           ['seat', 'advisor model', 'calls', 'input (all uncached)', 'avg input per call', 'output', 'list $'],
