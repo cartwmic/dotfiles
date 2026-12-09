@@ -85,6 +85,19 @@ class SeatRules(unittest.TestCase):
         for seat in ("lead", "planner", "builder", "scout", "reviewer", "computer"):
             self.assertNotIn("id=S-COORDINATOR-16", rules(seat))
 
+    def test_a_lead_settles_its_own_thread_at_closeout_and_the_coordinator_covers_a_miss(self):
+        # The close mark (S-LEAD-16, S-COORDINATOR-17): a lead's T3 thread is the workstream record, unsettled is open and settled is closed. The tool call is the contract: T3's CLI has no settle.
+        self.need("lead", (
+            "id=S-LEAD-16", "open while it is unsettled, closed once it is settled", '`t3_thread_organize` with `action: "settle"` and no `threadId`',
+            "Do not settle while you wait on an answer, a run or a helper", "A later message to the thread reopens it by itself", "settle again when that work is done",
+        ))
+        self.need("coordinator", (
+            "id=S-COORDINATOR-17", '`t3_thread_organize` with `action: "settle"` and the lead\'s `threadId`',
+            "Never settle a lead thread that still has an open decision, run, helper or pull request",
+        ))
+        for seat in ("planner", "builder", "scout", "reviewer", "computer"):
+            self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
+
 
 REAL = rule_tiers.REPO
 
