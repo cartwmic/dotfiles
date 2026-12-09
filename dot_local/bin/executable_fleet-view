@@ -13,14 +13,17 @@ It reads T3 through the `t3` command each time it is asked and prints Markdown i
                             report to the thread with their current step, and the start of the lead's last message. A lead idle for
                             over 24 hours gets one line.
   4. Reporting to the Coordinator   active runs that report to the Coordinator thread (and, under their own heading, to any other
-                            thread that is not a lead, or `(thread unknown)` when T3 did not give one), with the Plane key the
-                            run holds.
+                            thread that is not an open lead, a settled lead included, or `(thread unknown)` when T3 did not give
+                            one), with the Plane key the run holds.
   5. Closed, last 24 h      lead threads settled in that time with their closing words, then how many runs merged and ended, with
                             the five newest merges.
 
 A workstream is a lead's T3 thread: open while the thread is unsettled, closed once the lead settles it. A lead thread is a top-level
 thread on the `seat-lead` provider instance. A run is joined to a thread by the thread id in its `resolve-thread` step; nothing is
 matched by title or time. The Plane key of a live `change` run is read from agent-ops/change-runs/<run id>.json, which that run writes.
+
+T3's `workflow list` keeps only the 500 newest starts, but a `--status` filter applies before that cut. So the active runs (running,
+waiting, paused) are also read with one status read each, and merged with the bare list by run id: an old run still active is listed.
 
 `t3 thread list` takes one project and the CLI cannot list projects, so the projects that hold lead threads are named in PROJECTS
 below. A lead thread that a run names but no listed project holds is still shown, and counted in the log as `leads_unscanned`.
@@ -33,7 +36,8 @@ Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/
 waiting, stuck, open, open_idle_48h, coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that would
 say so was not read), projects_unread, closed_24h, merged_24h, and the error for a failure. Never a title or message text. A
 failure to write the log never changes the outcome.
-Exit 0 printed the list, 1 the workflow runs or questions could not be read (nothing but the error is printed), 2 bad arguments.
+Exit 0 printed the list, 1 the workflow runs (the bare list or a status read) or questions could not be read (nothing but the error is
+printed), 2 bad arguments.
 """
 import argparse
 import json
@@ -147,6 +151,14 @@ def run_line(run, keys):
     return "%s%s: %s" % (run_name(run), plane, step)
 
 
+def merged_runs(bare, by_status):
+    """The bare list's runs, then any run only a status read returned. The first row for a run id wins, so the bare list's order holds."""
+    merged = {}
+    for row in list(bare) + [r for rows in by_status for r in rows]:
+        merged.setdefault(row["runId"], row)
+    return list(merged.values())
+
+
 def build(data, now):
     """Turn what T3 holds into the list. `data` keys: threads (every thread of the listed projects), extra_threads (threads a run
     names that no listed project holds), runs, questions, run_threads {run id: thread id}, last_messages {thread id: text},
@@ -156,7 +168,7 @@ def build(data, now):
     by_id = {t["threadId"]: t for t in data["threads"]}
     extra = {t["threadId"]: t for t in data.get("extra_threads", []) if t["threadId"] not in by_id}
     leads = [t for t in list(by_id.values()) + list(extra.values()) if is_lead(t)]
-    lead_ids = {t["threadId"] for t in leads}
+    open_lead_ids = {t["threadId"] for t in leads if not t.get("settled")}
     keys = data.get("plane_keys", {})
     said = data.get("last_messages", {})
     active = [r for r in runs if r.get("status") in ACTIVE and not r.get("endedAt")]
@@ -189,7 +201,8 @@ def build(data, now):
         # a run whose thread T3 did not give is still shown, under the key None
         under.setdefault(data["run_threads"].get(run["runId"]), []).append(run)
     coordinator_runs = under.get(data.get("coordinator"), []) if data.get("coordinator") else []
-    elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == data.get("coordinator")) and tid not in lead_ids]
+    # a run under a settled lead is not under any open lead, so it is listed here with that lead's title, not dropped
+    elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == data.get("coordinator")) and tid not in open_lead_ids]
 
     # 3. open
     def updated(thread):
@@ -352,7 +365,11 @@ def gather(now):
             return found, {t["threadId"]: show_thread(t["threadId"]) for t in found if said_wanted(t)}
 
         def run_chain():
-            found = t3("workflow", "list")
+            # the bare list and one read per active state at once; they have their own small pool, so no chain waits on its own queue
+            with ThreadPoolExecutor(max_workers=len(ACTIVE) + 1) as reads:
+                bare = reads.submit(t3, "workflow", "list")
+                by_status = [reads.submit(t3, "workflow", "list", "--status", state) for state in ACTIVE]
+                found = merged_runs(bare.result(), [job.result() for job in by_status])
             live = [r for r in found if r.get("status") in ACTIVE and not r.get("endedAt") and r.get("workflow") != "decision"]
             return found, live, {r["runId"]: pool.submit(detail, t3, "workflow", "show", r["runId"]) for r in live}
 

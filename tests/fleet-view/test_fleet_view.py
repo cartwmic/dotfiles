@@ -26,6 +26,10 @@ with open(os.environ["FAKE_T3_CALLS"], "a") as calls:
     calls.write(json.dumps(sys.argv[1:]) + "\\n")
 replies = json.load(open(os.environ["FAKE_T3_REPLIES"]))
 key = " ".join(a for a in args if a not in ("--project", "--messages", "1"))
+if " --status " in key and key not in replies and key.split(" --status ")[0] in replies:
+    # T3 filters a list by status: a status read the test did not set is the bare list filtered by that status
+    base, status = key.split(" --status ")
+    replies[key] = [r for r in replies[base] if r.get("status") == status]
 if "--json" not in sys.argv or key not in replies:
     sys.stderr.write("fake t3: no reply for " + key + "\\n")
     sys.exit(1)
@@ -267,6 +271,43 @@ class FleetView(unittest.TestCase):
         self.add_run(run("r1", "change", "no-thread", status="running", detail="agent plan"))
         done = self.view()
         self.assertEqual(self.section(done.stdout, "Reporting to another thread"), ["**Reporting to another thread (1)**", "- no-thread: agent plan → (thread unknown)"])
+
+    def test_an_active_run_that_reports_to_a_settled_lead_is_listed_under_another_thread(self):
+        # a lead settles while its merge-gate run is still going: the run is not under an open lead, so it is listed, not dropped
+        self.add_thread(thread("mcp:lead-done", "Decision inbox", settled=True, settledAt="2026-12-08T10:00:00Z"), "Merged and proven live.")
+        self.add_run(run("r-late", "merge-gate", "mg-late", status="running", detail="merge wait"), "mcp:lead-done")
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.section(done.stdout, "Open"), ["**Open (0 leads, 0 active in the last day)**", "Nothing."])
+        self.assertEqual(self.section(done.stdout, "Reporting to another thread"), [
+            "**Reporting to another thread (1)**",
+            "- mg-late: merge wait → [Decision inbox](https://t3.example/mcp:lead-done)",
+        ])
+
+    def test_active_runs_that_only_a_status_read_returns_are_still_listed(self):
+        # T3 keeps the 500 newest starts of `workflow list` and filters by status before it cuts, so an old run is returned by its status read alone
+        self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
+        self.replies["workflow list --status running"] = [run("r-old-run", "change", "old-build", status="running", detail="agent implement")]
+        self.replies["workflow list --status waiting"] = [run("r-old-dec", "decision", "old-choice")]
+        self.replies["workflow list --status paused"] = [run("r-old-stuck", "change", "old-kernel", status="paused", detail="revise: stopped")]
+        self.replies["workflow show r-old-run"] = steps("mcp:lead-a")
+        self.replies["workflow show r-old-stuck"] = steps(COORDINATOR)
+        self.replies["workflow questions"] = [{"runId": "r-old-dec", "name": "decision", "askedAt": "2026-12-07T10:00:00Z",
+                                               "request": {"title": "t", "kind": "decision", "data": {"decision": "Keep the old one?"}}}]
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), ["**Waiting on an answer (1)**", "1. For you: old-choice: Keep the old one?"])
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- old-kernel: revise: stopped"])
+        self.assertEqual(self.section(done.stdout, "Open"), [
+            "**Open (1 leads, 1 active in the last day)**",
+            "- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago",
+            "  ↳ old-build: agent implement",
+            "  “words”",
+        ])
+        self.assertEqual(self.section(done.stdout, "Reporting to the Coordinator"), ["**Reporting to the Coordinator (1)**", "- old-kernel: revise: stopped"])
+        calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sorted(" ".join(c[2:-1]) or "(bare)" for c in calls if c[:2] == ["workflow", "list"]),
+                         ["(bare)", "--status paused", "--status running", "--status waiting"])
 
     def test_a_project_that_cannot_be_listed_is_named_and_the_rest_is_printed(self):
         self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
