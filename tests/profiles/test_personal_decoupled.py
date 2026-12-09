@@ -75,6 +75,8 @@ ALLOWLIST = {
     "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
+    # T3 project-path lookup only; reads T3 CLI and runs no coordinator code
+    "dot_local/bin/executable_fleet-view": "names the T3 personal hq project path ~/.local/share/coordinator-workspace for t3 thread list --project; reads T3 only and runs no coordinator code",
 }
 SCAN_DIRS = ("dot_local", "dot_claude", "dot_cursor", "dot_codex", "dot_t3", "dot_config", "dot_pi")
 
