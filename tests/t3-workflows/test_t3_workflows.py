@@ -2066,6 +2066,25 @@ same(table(p.name).slice(0, 2), [
   ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'unmapped', false],
 ], 'an unmapped agent-check reply is the prior verdict, and it is not counted as a change');
 
+// 9. Plane goes down after the diff reviews have answered: the deferral check cannot read WORK-9, so the run ends plane-failed. The diff-review rows are logged before that end row, once each
+reset();
+setPlaneMode('ok');
+scripted({ 'diff-review-neon': () => { setPlaneMode('down'); return 'VERDICT: PASS\nDEFER (WORK-9): a later change'; } });
+p = changePayload(repo, {});
+r = await runAsync('change', p);
+setPlaneMode('ok');
+dropWorktree(repo, r.result);
+same(r.result.outcome, 'plane-failed', 'a deferral that cannot be checked ends the run plane-failed');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, null, null, false],
+  ['plan-check', 'neon', 'pass', 0, null, null, false],
+  ['diff-review', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+], 'the diff-review rows are logged once, after the plan-check rows');
+const rowAt = logRows().findIndex((x) => x.run === p.name && x.outcome === 'review-verdict' && x.stage === 'diff-review');
+const endAt = logRows().findIndex((x) => x.run === p.name && x.stage === 'end' && x.outcome === 'plane-failed');
+if (rowAt < 0 || endAt < 0 || rowAt > endAt) fail(`the diff-review rows must come before the plane-failed end row: ${rowAt} vs ${endAt}`);
+
 console.log(JSON.stringify({ ok: true }));
 });
 """
