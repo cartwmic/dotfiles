@@ -9,6 +9,7 @@
 # ~/.local/share/agent-harness/hooks/profile that chezmoi renders; a missing or other value is the work behaviour below.
 # The gh call is made by pr-record.ts, started below, so it inherits these. It is a merge-chain read: GH_URGENT=1 keeps the gh budget guard from
 # refusing it, and GH_CALLER names this command in the gh wrapper's log.
+set -e
 export GH_URGENT=1 GH_CALLER=pr-record
 
 # The profile (the same two sources as the bash hook's load_profile).
@@ -17,6 +18,7 @@ if [ -z "$profile" ] && [ -f "$HOME/.local/share/agent-harness/hooks/profile" ];
   profile="$(tr -d ' \t\r\n' < "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null || true)"
 fi
 if [ "$profile" = personal ]; then
+  # shellcheck disable=SC2016
   usage='usage: pr-record path REF   |   pr-record src-path REF   (REF is OWNER/REPO#N, REPO#N or a PR URL; `import` is not available on this profile)'
   [ "$#" -ge 1 ] || exec agent-refuse pr-record usage 2 "$usage"
   case "$1" in
@@ -31,7 +33,7 @@ if [ "$profile" = personal ]; then
 '*) exec agent-refuse pr-record bad-ref 2 "not a pull request reference (want OWNER/REPO#N or REPO#N)" ;;
   esac
   # OWNER/REPO#N, REPO#N (the owner is cartwmic) or https://github.com/OWNER/REPO/pull/N (then a /, ? or # and anything): the item is REPO#N.
-  item="$(printf '%s\n' "$ref" | sed -nE -e 's|^https?://github\.com/[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#].*)?$|\1#\2|p' -e 't' -e 's|^([A-Za-z0-9_.-]+/)?([A-Za-z0-9_.-]+)#([0-9]+)$|\2#\3|p')"
+  item="$(printf '%s\n' "$ref" | sed -nE -e 's|^https?://github\.com/[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+)/pull/([0-9]+)([/?#].*)?$|\1#\2|p' -e 't' -e 's|^([A-Za-z0-9_.-]+/)?([A-Za-z0-9_.-]+)#([0-9]+)$|\2#\3|p')" || :
   [ -n "$item" ] || exec agent-refuse pr-record bad-ref 2 "not a pull request reference: \"$ref\" (want OWNER/REPO#N or REPO#N)"
   traces="${AGENT_TRACES_DIR:-$HOME/.local/share/agent-traces}"
   while [ "${traces%/}" != "$traces" ]; do traces="${traces%/}"; done
@@ -45,9 +47,9 @@ fi
 instance="$HOME/.local/share/agent-harness/coordinator-instance"
 repo="${COORDINATOR_REPO:-}"
 if [ -z "$repo" ] && [ -f "$instance" ]; then
-  repo="$(sed -n 1p "$instance")"
+  repo="$(sed -n 1p "$instance")" || :
   if [ -z "${COORDINATOR_STATE_DIR:-}" ]; then
-    state="$(sed -n 2p "$instance")"
+    state="$(sed -n 2p "$instance")" || :
     [ -z "$state" ] || [ ! -e "$state/pane-bin/ledger" ] || export COORDINATOR_STATE_DIR="$state"
   fi
 fi

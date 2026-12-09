@@ -1,4 +1,6 @@
 #!/bin/sh
+# errexit: not used because this long-running daemon must keep polling when a probe (ps, memory_pressure, readlink, kill) fails; each failure is handled where it happens.
+# shellcheck disable=SC2030,SC2031,SC2086
 #
 # heavy-gate-watchdog
 #
