@@ -1074,6 +1074,7 @@ function watchdogPaths() {
     alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
     t3Db: process.env.WATCHDOG_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite"),
     sqliteBin: process.env.WATCHDOG_SQLITE_BIN || "sqlite3",
+    ledgerBin: process.env.WATCHDOG_LEDGER_BIN || path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
   };
@@ -1952,9 +1953,66 @@ FROM orchestration_v2_projection_threads t WHERE t.thread_id IN (${valid.map((g)
   });
 }
 
+// Threads waiting on the owner: a quiet thread that an open owner question in the coordinator ledger points at is waiting on the owner, not on another agent, so the quiet check leaves it out.
+const LEDGER_TIMEOUT_MS = 15_000;
+const stripT3Prefix = (v: unknown): string => (typeof v === "string" ? v.trim().replace(/^t3:/, "") : "");
+
+// The thread refs (the t3: prefix stripped) that the open rows point at: each open row's worker, and the pane or conversation of a ledger workstream that an open row names by its worker or workstream.
+function openOwnerWaitRefs(asks: unknown[], workstreams: unknown[]): Set<string> {
+  const refs = new Set<string>();
+  const askNames = new Set<string>();
+  for (const row of asks) {
+    if (typeof row !== "object" || row === null) continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.state === "string" && r.state !== "open") continue;
+    const worker = stripT3Prefix(r.worker);
+    if (worker) refs.add(worker);
+    for (const name of [r.worker, r.workstream]) if (typeof name === "string" && name.trim()) askNames.add(name.trim());
+  }
+  for (const ws of workstreams) {
+    if (typeof ws !== "object" || ws === null) continue;
+    const w = ws as Record<string, unknown>;
+    if (typeof w.name !== "string" || !askNames.has(w.name.trim())) continue;
+    for (const v of [w.pane, w.conversation]) {
+      const ref = stripT3Prefix(v);
+      if (ref) refs.add(ref);
+    }
+  }
+  return refs;
+}
+
+// A thread id matches a ref exactly (`<T>`, `t3:<T>`), or as the last segment after a colon (`t3:mcp:<T>`), so a short id never matches inside a longer one.
+function matchesOwnerWaitRef(threadId: string, openRefs: Set<string>): boolean {
+  const norm = stripT3Prefix(threadId);
+  if (!norm) return false;
+  for (const ref of openRefs) if (ref === norm || ref.endsWith(":" + norm)) return true;
+  return false;
+}
+
+// Reads the ledger's open asks and workstreams. A missing binary changes nothing; a run that fails or prints anything but two JSON arrays is `failed` and skips nothing.
+async function ledgerOpenOwnerRefs(ledgerBin: string): Promise<{ refs: Set<string>; failed: boolean }> {
+  const bin = findOnPath(ledgerBin);
+  if (!bin) return { refs: new Set(), failed: false };
+  const opts = { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } };
+  const [asksRun, workstreamsRun] = await Promise.all([
+    runCommandResult(bin, ["list", "asks", "--state", "open", "--json"], opts),
+    runCommandResult(bin, ["list", "workstreams", "--json"], opts),
+  ]);
+  if (asksRun.timedOut || asksRun.code !== 0 || workstreamsRun.timedOut || workstreamsRun.code !== 0) return { refs: new Set(), failed: true };
+  let parsed: [unknown, unknown];
+  try {
+    parsed = [JSON.parse(asksRun.stdout), JSON.parse(workstreamsRun.stdout)];
+  } catch {
+    return { refs: new Set(), failed: true };
+  }
+  const [asks, workstreams] = parsed;
+  if (!Array.isArray(asks) || !Array.isArray(workstreams)) return { refs: new Set(), failed: true };
+  return { refs: openOwnerWaitRefs(asks, workstreams), failed: false };
+}
+
 // The collector. Read-only against the database; it changes only the in-memory `alerted` it is given (the caller saves it). Off, or a failed query, changes nothing.
-// Order, fixed: select, compute each thread's step, drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
-async function collectQuiet(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates): Promise<void> {
+// Order, fixed: select, compute each thread's step, forget the entries whose thread left or has a new message, drop the threads waiting on the owner (open asks in the ledger), drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
+async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledgerBin: string, alerted: Alerted, found: Candidates): Promise<void> {
   if (watchdogCheckOff("STEWARD_WATCHDOG_QUIET")) {
     found.quietInfo = "off";
     return;
@@ -1997,6 +2055,21 @@ async function collectQuiet(now: number, dbPath: string, sqliteBin: string, aler
     const sel = selected.get(tid);
     if (!sel || sel.msgId !== tr.msgId) delete alerted.quietTries[tid];
   }
+  // Threads waiting on the owner leave the selection after the entries above are read, so an alerted thread keeps its key and is judged again once its open asks close. They are not remembered, so they are never noticed while waiting.
+  let waitingOnOwner = 0;
+  let ledgerFailed = false;
+  if (selected.size > 0) {
+    const ledger = await ledgerOpenOwnerRefs(ledgerBin);
+    ledgerFailed = ledger.failed;
+    if (!ledger.failed && ledger.refs.size > 0) {
+      for (const tid of [...selected.keys()]) {
+        if (matchesOwnerWaitRef(tid, ledger.refs)) {
+          selected.delete(tid);
+          waitingOnOwner += 1;
+        }
+      }
+    }
+  }
   found.quietLeft = [...newMessage, ...(gone.length > 0 ? await quietLeftReasons(bin, dbPath, gone) : [])];
   const fresh = [...selected.values()].filter((i) => alerted.quiet[i.threadId]?.key !== `${i.msgId}|${i.step}`);
   const ready = fresh.filter((i) => (alerted.quietTries[i.threadId]?.retryAfter ?? 0) <= now);
@@ -2005,7 +2078,7 @@ async function collectQuiet(now: number, dbPath: string, sqliteBin: string, aler
   found.quietThreads = selected.size;
   found.quietToJudge = found.quietItems.length;
   const waiting = fresh.length - ready.length;
-  found.quietInfo = `ok: ${selected.size} quiet, ${ready.length} new to judge (first step ${first} min)${ready.length > QUIET_BATCH_MAX ? `, judging ${QUIET_BATCH_MAX} of ${ready.length}` : ""}${waiting > 0 ? `, ${waiting} waiting to retry` : ""}`;
+  found.quietInfo = `ok: ${selected.size} quiet, ${ready.length} new to judge (first step ${first} min)${ready.length > QUIET_BATCH_MAX ? `, judging ${QUIET_BATCH_MAX} of ${ready.length}` : ""}${waiting > 0 ? `, ${waiting} waiting to retry` : ""}${waitingOnOwner > 0 ? `, ${waitingOnOwner} waiting on owner (open ask)` : ""}${ledgerFailed ? ", ledger failed" : ""}`;
 }
 
 // A thread whose own call failed. `counted` is false in a systemic failure (3 or more threads sent and none got a verdict: key, rate limit, outage), which is no thread's fault: no try is counted and the
@@ -2297,7 +2370,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. quiet threads (model-free: the judge step asks the model about the new ones)
-  await collectQuiet(now, p.t3Db, p.sqliteBin, alerted, found).catch((err) => {
+  await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
 
@@ -2331,7 +2404,7 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
   const alerted = readAlerted(proof.alertedPath);
   found.threadsInfo = await scanThreads(proof.t3Db, p.sqliteBin, alerted, found).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
   // The quiet collector runs on the scratch database too; its drops stay in the proof alerted file and write no `left` rows.
-  await collectQuiet(now, proof.t3Db, p.sqliteBin, alerted, found).catch((err) => {
+  await collectQuiet(now, proof.t3Db, p.sqliteBin, p.ledgerBin, alerted, found).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
   const problem = writeAlerted(proof.alertedPath, alerted);
