@@ -8,8 +8,9 @@ folder off sys.path, listens on the Unix socket PATH (the socket file appears on
 ci-pyfork-client.c, the `python3` shim, sends each call: its stdin, stdout and stderr (SCM_RIGHTS), its working directory, argv and
 environment. The server forks a worker that runs the call as real python3 would and exits with its status; the client exits with that status.
 
-Wire format. Client to server: a native u32 payload length, then the payload: native u32 argc, u32 envc, then NUL-terminated items: the
-working directory, argc argv items, envc "NAME=value" items. Server to client: a native i32 (the worker's pid, or -1 when the server declines
+Wire format. Client to server: a native u32 payload length, then the payload: native u32 argc, u32 envc, u32 ignored (bit 1 SIGTERM, bit 2
+SIGHUP, bit 4 SIGINT: set when the client ignores that signal), then NUL-terminated items: the working directory, argc argv items, envc
+"NAME=value" items. Server to client: a native i32 (the worker's pid, or -1 when the server declines
 the call and the client runs real python3 itself), then, when the worker has ended, its raw wait status as a native i32.
 
 The server never imports a repo or user module, and never starts a thread (a fork in a threaded process can deadlock). A call it cannot
@@ -30,17 +31,17 @@ import site
 import socket
 import struct
 import sys
-import traceback
 import types
 
 # The stdlib a CI python3 call uses, imported once here so that a worker has it without importing it. ci-par-suites.py's list, plus json.
-# Not here: tempfile, tomllib and urllib.request. A real python3 has not loaded them at start, and suites probe sys.modules for them
-# (session-cost and kgate-split); a worker that inherited them would fail those probes. A call that needs them imports them itself.
+# Not here: tempfile, tomllib, urllib.request, logging, unittest.mock. A real python3 has not loaded them at start, and suites probe sys.modules
+# for them (session-cost, kgate-split, run-and-wake); a worker that inherited them would fail those probes. logging and unittest.mock also
+# load traceback. A call that needs any of them imports it itself.
 PREIMPORT = (
     "argparse", "base64", "contextlib", "csv", "dataclasses", "datetime", "email", "fnmatch", "functools", "glob", "gzip",
-    "hashlib", "http.server", "importlib.machinery", "importlib.util", "inspect", "io", "json", "logging", "pathlib", "re",
+    "hashlib", "http.server", "importlib.machinery", "importlib.util", "inspect", "io", "json", "pathlib", "re",
     "shutil", "signal", "site", "socket", "sqlite3", "stat", "subprocess", "sysconfig", "tarfile", "textwrap",
-    "threading", "unittest.mock", "xml.etree.ElementTree", "zipfile",
+    "threading", "xml.etree.ElementTree", "zipfile",
 )
 # Environment that changes what a worker's standard streams are. A call is declined unless the client's values equal the server's.
 ENV_MATCH = ("LANG", "LC_ALL", "LC_CTYPE", "PYTHONIOENCODING", "PYTHONUTF8")
@@ -221,10 +222,10 @@ def _fill(conn, buf, n):
 
 
 def _parse_call(payload):
-    if len(payload) < 8:
+    if len(payload) < 12:
         raise ValueError("short call")
-    argc, envc = struct.unpack_from("=II", payload, 0)
-    parts = payload[8:].split(b"\0")
+    argc, envc, ignored = struct.unpack_from("=III", payload, 0)
+    parts = payload[12:].split(b"\0")
     if len(parts) != argc + envc + 2 or parts[-1]:
         raise ValueError("bad call")
     env = {}
@@ -233,7 +234,7 @@ def _parse_call(payload):
         if not eq or not name:
             raise ValueError("bad environment item")
         env[os.fsdecode(name)] = os.fsdecode(value)
-    return {"cwd": os.fsdecode(parts[0]), "argv": [os.fsdecode(p) for p in parts[1:1 + argc]], "env": env}
+    return {"cwd": os.fsdecode(parts[0]), "argv": [os.fsdecode(p) for p in parts[1:1 + argc]], "env": env, "ignored": ignored}
 
 
 def _plain_pythonpath(pp, base):
@@ -277,6 +278,7 @@ def _worker(fds, call, plan, cfg, sockets):
         _finish(rc, interrupted)
     except BaseException:
         with contextlib.suppress(BaseException):
+            import traceback   # imported here: a worker must not have traceback loaded unless the call needs it
             traceback.print_exc()
         os._exit(70)
 
@@ -289,9 +291,10 @@ def _become(fds, call, plan, cfg, sockets):
     for i, fd in enumerate(keep):
         os.dup2(fd, i)
         os.close(fd)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    signal.signal(signal.SIGHUP, signal.SIG_DFL)
-    signal.signal(signal.SIGINT, signal.default_int_handler)
+    # A signal the client ignored (its bit in the call's mask) stays ignored, as real python3 inherits it; the others get python's handlers.
+    for sig, bit, handler in ((signal.SIGTERM, 1, signal.SIG_DFL), (signal.SIGHUP, 2, signal.SIG_DFL),
+                              (signal.SIGINT, 4, signal.default_int_handler)):
+        signal.signal(sig, signal.SIG_IGN if call["ignored"] & bit else handler)
     os.chdir(call["cwd"])
     env = call["env"]
     os.environ.clear()

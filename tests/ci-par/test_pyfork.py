@@ -229,9 +229,20 @@ class PyforkContract(ServerCase):
         self.assertEqual(got.stdout.split(b"\n")[1], str(tmpdir).encode())
 
     def test_a_worker_starts_without_the_modules_real_python3_does_not_load(self):
-        # Real python3 has not loaded these at start, and session-cost and kgate-split probe sys.modules for them.
-        probe = "import sys\nprint([m for m in ('tempfile', 'tomllib', 'urllib.request') if m in sys.modules])\n"
+        # Real python3 has not loaded these at start, and session-cost, kgate-split and run-and-wake probe sys.modules for them.
+        probe = ("import sys\nprint([m for m in ('tempfile', 'tomllib', 'urllib.request', 'logging', 'unittest.mock', 'traceback')"
+                 " if m in sys.modules])\n")
         self.compare([self.script("startup.py", probe)])
+
+    def test_a_signal_the_client_ignores_stays_ignored_in_the_worker_and_one_it_does_not_is_default(self):
+        # Real python3 inherits an ignored SIGHUP; the worker gets the client's dispositions through the call's mask.
+        probe = self.script("ignored.py", "import signal\nprint('SIGHUP ignored', signal.getsignal(signal.SIGHUP) is signal.SIG_IGN)\n")
+        ignore_hup = lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        ignored = subprocess.run([str(self.shim), probe], env=self.env(), cwd=self.work, capture_output=True, timeout=60, preexec_fn=ignore_hup)
+        self.assertEqual(first_line(ignored.stdout), f"ppid {self.server.pid}", "the call was not served")
+        self.assertIn(b"SIGHUP ignored True\n", ignored.stdout)
+        plain = subprocess.run([str(self.shim), probe], env=self.env(), cwd=self.work, capture_output=True, timeout=60)
+        self.assertIn(b"SIGHUP ignored False\n", plain.stdout)
 
     def test_calls_do_not_leak_into_each_other(self):
         leak = self.script("leak_a.py", "import atexit, os, sys\nos.environ['LEAK_A'] = '1'\nsys.path.insert(0, '/nonexistent-pyfork-leak')\n"

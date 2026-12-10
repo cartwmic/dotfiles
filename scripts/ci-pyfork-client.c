@@ -130,6 +130,21 @@ static unsigned char *put(unsigned char *p, const char *s) {
     return p + n;
 }
 
+/* Bit 1 SIGTERM, bit 2 SIGHUP, bit 4 SIGINT: set for each the client ignores. Read before this process installs any handler. */
+static uint32_t ignored_mask(void) {
+    static const struct {
+        int sig;
+        uint32_t bit;
+    } SIGS[] = {{SIGTERM, 1u}, {SIGHUP, 2u}, {SIGINT, 4u}};
+    uint32_t mask = 0;
+    for (size_t i = 0; i < sizeof SIGS / sizeof SIGS[0]; i++) {
+        struct sigaction sa;
+        if (sigaction(SIGS[i].sig, NULL, &sa) == 0 && sa.sa_handler == SIG_IGN)
+            mask |= SIGS[i].bit;
+    }
+    return mask;
+}
+
 int main(int argc, char **argv, char **envp) {
     const char *real = getenv("CI_PY_FORK_REAL_PYTHON");
     if (!real || !*real)
@@ -163,7 +178,7 @@ int main(int argc, char **argv, char **envp) {
     if (connect(s, (struct sockaddr *)&addr, sizeof addr) != 0)
         run_real(real, argv);
 
-    /* The call: u32 payload length, then u32 argc, u32 envc, and NUL-terminated items (cwd, argv, environment). */
+    /* The call: u32 payload length, then u32 argc, u32 envc, u32 ignored signals, and NUL-terminated items (cwd, argv, environment). */
     size_t items = strlen(cwd) + 1;
     for (int i = 0; i < argc; i++)
         items += strlen(argv[i]) + 1;
@@ -172,17 +187,18 @@ int main(int argc, char **argv, char **envp) {
         items += strlen(*e) + 1;
         envc++;
     }
-    if (items + 8 > UINT32_MAX)
+    if (items + 12 > UINT32_MAX)
         run_real(real, argv);
-    size_t payload = 8 + items, total = 4 + payload;
+    size_t payload = 12 + items, total = 4 + payload;
     unsigned char *buf = malloc(total);
     if (!buf)
         run_real(real, argv);
-    uint32_t len = (uint32_t)payload, u_argc = (uint32_t)argc;
+    uint32_t len = (uint32_t)payload, u_argc = (uint32_t)argc, ignored = ignored_mask();
     memcpy(buf, &len, 4);
     memcpy(buf + 4, &u_argc, 4);
     memcpy(buf + 8, &envc, 4);
-    unsigned char *p = put(buf + 12, cwd);
+    memcpy(buf + 12, &ignored, 4);
+    unsigned char *p = put(buf + 16, cwd);
     for (int i = 0; i < argc; i++)
         p = put(p, argv[i]);
     for (char **e = envp; *e; e++)
