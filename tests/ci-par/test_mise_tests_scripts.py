@@ -114,6 +114,31 @@ class CoverTest(unittest.TestCase):
         (self.root / ".github/workflows").mkdir(parents=True, exist_ok=True)
         (self.root / ".github/workflows/ci.yml").write_text(
             "jobs:\n  mise-tests:\n    steps:\n      - run: |\n          python3 scripts/mise-tests-par.py <<'EOF'\n"
+            + "".join("          %s\n" % c for c in pool) + "          EOF\n")
+        return run_once_real([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
+
+    def test_a_pool_that_runs_every_test_once_passes(self):
+        r = self.cover(self.POOL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("tests/mise: 2 tests, every one in the pool once", r.stdout)
+        self.assertIn("tests/agent-browser: 1 tests, every one in the pool once", r.stdout)
+
+    def test_a_dropped_pool_line_fails_naming_the_test(self):
+        r = self.cover([c for c in self.POOL if "BetaTest" not in c])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("NOT RUN by any pool command: tests/mise test_m.BetaTest.test_b", r.stdout)
+
+    def test_a_test_two_lines_select_fails(self):
+        r = self.cover(self.POOL + [DISCOVER + " -s tests/mise -v"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("RUN TWICE by the pool: tests/mise test_m.AlphaTest.test_a", r.stdout)
+
+    def test_a_suite_with_no_pool_line_left_still_fails(self):
+        """The fixed suite list (decision #8704): a suite whose every pool line is deleted is still checked, and its tests are not run."""
+        r = self.cover([c for c in self.POOL if "tests/agent-browser" not in c])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("NOT RUN by any pool command: tests/agent-browser test_page.P.test_p", r.stdout)
+
 
 class GoldenEffectsTest(unittest.TestCase):
     RECS = [{"family": "work-mac", "test": "t.A.test_x", "n": 0, "rc": 0, "stdout": "ok\n", "git": [["git", "status"]]},
