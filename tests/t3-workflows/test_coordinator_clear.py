@@ -300,6 +300,31 @@ runScenario(async () => {
 """
 
 
+# The watchdog's missed-wake rule (stewards.ts scanMissedWakes): a clear row is on time for 18 hours (1.5 periods of 12 hours), is missed after that, and is not checked on another host.
+MISSED_WAKE_JS = r"""
+runScenario(async () => {
+  const H = 3600_000;
+  const now = Date.now();
+  const logPath = path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'workflows.jsonl');
+  const alertedPath = path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'watchdog-alerted.json');
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  const missedFor = async (host, hoursAgo) => {
+    process.env.STEWARD_HOSTNAME = host;
+    fs.rmSync(logPath, { force: true });
+    fs.rmSync(alertedPath, { force: true });
+    fs.writeFileSync(logPath, JSON.stringify({ utc: new Date(now - hoursAgo * H).toISOString(), workflow: 'coordinator-clear', action: 'scheduled-run', outcome: 'coordinator-cleared', run: 'run-1', duration_ms: 1 }) + '\n');
+    const found = await stewardsMod.scanCandidates(now);
+    return found.details.filter((d) => d.startsWith('missed wake: coordinator-clear'));
+  };
+  same((await missedFor('omarchy', 17)).length, 0, 'a clear 17 hours ago is on time');
+  same((await missedFor('omarchy', 19)).length, 1, 'a clear 19 hours ago is a missed wake');
+  same((await missedFor('agent-host', 19)).length, 0, 'on agent-host the clear is not checked');
+  process.env.STEWARD_HOSTNAME = 'agent-host';
+  console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 class CoordinatorClearTests(unittest.TestCase):
     def test_the_checks_that_decide_a_clear(self):
         data = run_harness("coordinator-clear-helpers", HELPERS_JS)
@@ -328,6 +353,10 @@ class CoordinatorClearTests(unittest.TestCase):
         stewards = (REPO / "dot_t3/workflows/stewards.ts").read_text(encoding="utf-8")
         self.assertEqual(stewards.count('SCHEDULE_PERIODS.set("coordinator-clear"'), 1)
         self.assertIn('SCHEDULE_PERIODS.set("coordinator-clear", everyMs(12 * 3_600_000));', stewards)
+
+    def test_the_watchdog_flags_a_clear_that_stops_waking(self):
+        data = run_harness("coordinator-clear-missed-wake", MISSED_WAKE_JS)
+        self.assertTrue(data["ok"])
 
     def test_the_fake_prompt_shape_matches_a_real_capture(self):
         # tests/t3-workflows/fixtures/thread-show-workflow.json is a trimmed `t3 thread show --messages 20 --json` on a workflow-continued thread (read-only)

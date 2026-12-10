@@ -2,7 +2,7 @@
 //
 // The parsing is the same as stewards.ts (scheduleApproval, scheduleHosts, scalarOf), written a second time here so a workflow that is not stewards.ts can read the file without importing
 // stewards.ts. Both copies are held to one answer by tests/support/schedule_approval_cases.json (tests/t3-workflows/test_schedule_approval.py runs every row). Consolidating the two copies
-// is a tracked follow-up (see the PR). Written so tests/t3-workflows/ts_loader.js can load it: only `export function` and `export interface`/`export type`, and only `node:` imports.
+// is a tracked follow-up: Plane AGENT-205 (Agent Coordination). Written so tests/t3-workflows/ts_loader.js can load it: only `export function` and `export interface`/`export type`, and only `node:` imports.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
