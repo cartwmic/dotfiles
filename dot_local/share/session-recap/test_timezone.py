@@ -26,7 +26,7 @@ class TimeZoneCliTests(unittest.TestCase):
             (config / 'config.toml').write_text('command = ' + json.dumps([sys.executable, str(backend)]) + '\n')
             (config / 'single-prompt.md').write_text('[[TEXT]]')
             (config / 'group-prompt.md').write_text('[[MEMBERS]]')
-            env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL') if k in os.environ}
+            env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'PYTHONPYCACHEPREFIX') if k in os.environ}
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / 'config'), XDG_DATA_HOME=str(home / 'data'), SESSION_RECAP_IMPLEMENTATION=str(CLI), SESSION_RECAP_PYTHON=sys.executable, TZ='America/Los_Angeles')
             started = set()
             def run(*args, text=None, success=True):

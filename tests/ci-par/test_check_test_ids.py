@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402  (check-test-ids.py after its first real start runs in this process: tests/support/inproc.py)
 UNITTEST_IDS = REPO / "scripts" / "unittest-ids.py"
 CHECK = REPO / "scripts" / "check-test-ids.py"
 JUNIT = '<testsuites><testsuite name="s"><testcase name="a"/>%s</testsuite></testsuites>'
@@ -19,10 +21,18 @@ def sidecar(folder, unit, ran, discovered=None, name="p1"):
     Path(folder, name + ".json").write_text(json.dumps({"unit": unit, "argv": ["x"], "discovered": ids if discovered is None else discovered, "ran": ran}))
 
 
+_STARTED = []
+
+
 def check(folder, skips="", platform="macos", extra=()):
     path = Path(folder, "skips.txt")
     path.write_text(skips)
-    r = subprocess.run([sys.executable, str(CHECK), "--platform", platform, str(folder), "--skips", str(path), *extra], capture_output=True, text=True)
+    argv = ["--platform", platform, str(folder), "--skips", str(path), *extra]
+    if _STARTED:   # the first call starts the script for real; every later call runs it in this process with the same arguments and output
+        r = inproc.run_script(CHECK, *argv, isolated=False)
+    else:
+        _STARTED.append(1)
+        r = subprocess.run([sys.executable, str(CHECK), *argv], capture_output=True, text=True)
     return r.returncode, r.stdout
 
 

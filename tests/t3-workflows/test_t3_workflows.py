@@ -1792,7 +1792,7 @@ class _InprocFixture(SRF.Fixture):
     def run(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
         handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
         try:
-            return inproc.run(SRF.HELPER, *self.cmd(suite, command, flags, extra=extra)[3:], env=self.env(**env), cwd=str(cwd or self.repo), timeout=120)
+            return inproc.run(SRF.HELPER, *self.cmd_args(suite, command, flags, extra=extra), env=self.env(**env), cwd=str(cwd or self.repo), timeout=120)
         finally:
             for s, h in handlers.items():
                 signal.signal(s, h)
