@@ -6,7 +6,7 @@ It stops before the 12 h card. No live card reaches Michael from this runbook. T
 
 ## Before you start
 
-- Tell the Coordinator first. Send one short message to its thread: a live probe `s1-live-probe-*` is running, one 1 h message and one 4 h message will arrive in its thread, and it should not act on them.
+- Tell the Coordinator first. Send one short message to its thread: a live probe `s1-live-probe-*` is running, one 4 h message will arrive in its thread (the 1 h message goes to the lead thread only), and it should not act on it.
 - Applying the change restarts the watchdog. `budget-steward`'s host is down about 2 minutes on a restart. Tell the lead before `dotfiles-apply`.
 - You need one scratch lead thread, `<scratch-lead>`, in `personal hq`.
 - You need one temporary copy of the probe: `~/.t3/workflows/probe_pause.ts`, from `tests/t3-workflows/probe_pause.ts`. Remove it at the end.

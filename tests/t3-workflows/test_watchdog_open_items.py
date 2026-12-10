@@ -263,7 +263,8 @@ scenarios.settledOwner = async () => {
   return out;
 };
 
-// The card's counts are the deliveries: the Coordinator refused at 4 h is not counted, and a pause that rose is a message to the owner, so it is counted.
+// The card's counts are the ladder in the items file, and the log is never read at card time: five misleading delivered rows for this key are put in the log before the card,
+// and the card must not count them. The Coordinator's 4 h copy failed; it is counted anyway (the ladder says it was sent). A pause that rose is not in the ladder count.
 scenarios.deliveryCounts = async () => {
   fresh('counts');
   pause('r21', { owner: 'lead-21' });
@@ -273,6 +274,8 @@ scenarios.deliveryCounts = async () => {
   W.failSend.delete('coord-1');
   W.runs.r21.pauses = 2;
   out.rose = await scan(T0 + 4 * H + 10 * MIN);
+  const misleading = [1, 2, 3, 4, 5].map(() => JSON.stringify({ utc: new Date(T0).toISOString(), workflow: 'watchdog-hourly', run: 'watchdog-hourly', stage: 'open-items', action: 'open-told', outcome: 'told', key: 'r21:agent-implement', kind: 'paused-run', delivered: true, toRoles: ['owner', 'coordinator'], to: ['x', 'y'], reason: 'ladder', step: '4h' }));
+  fs.appendFileSync(W.logPath, misleading.join('\n') + '\n');
   out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
   W.cards = [{ runId: 'card-21', request: { data: { key: 'stalled-r21:agent-implement', item: 'r21:agent-implement' } } }];
   out.cardOpenLater = await scan(T0 + 13 * H);
@@ -642,7 +645,8 @@ class OpenItemScenarios(unittest.TestCase):
         card = self.out["cardText"]
         self.assertEqual(len(card["starts"]), 1)
         decision = card["starts"][0]["payload"]["decision"]
-        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z", "Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time.", "Counted from the delivery log"]:
+        # What is stopped, since when, how often it paused, who was told and how often, and the basis of the counts.
+        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z (12 h 5 min ago), paused 2 times.", "Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time.", "The counts are the ladder so far, not a delivery count: a repeat for a pause that rose is not in them, and the Coordinator's 4 h copy is counted even if it failed."]:
             self.assertIn(text, decision)
 
     def test_a_card_for_a_run_the_coordinator_owns_counts_the_coordinator_once(self):
@@ -656,10 +660,10 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual([(r["step"], r["to"], r["toRoles"]) for r in told], [("1h", ["coord-1"], ["coordinator"]), ("4h", ["coord-1"], ["coordinator"])], told)
         starts = settled["twelveHours"]["starts"]
         self.assertEqual(len(starts), 1)
-        self.assertIn("Told so far: the Coordinator (thread coord-1) 3 times, as the owner (no lead thread is open).", starts[0]["payload"]["decision"])
+        self.assertIn("Told so far: 3 times in all. The Coordinator (thread coord-1) is the owner now, as no lead thread is open;", starts[0]["payload"]["decision"])
         self.assertEqual(starts[0]["payload"]["replyThreadId"], "coord-1")
 
-    def test_the_card_counts_deliveries_not_steps_a_refused_send_is_not_counted_and_a_pause_rise_is(self):
+    def test_the_card_counts_the_ladder_and_ignores_misleading_log_rows(self):
         counts = self.out["deliveryCounts"]
         self.assertEqual({s["to"]: s["ok"] for s in counts["fourHours"]["sends"]}, {"lead-21": True, "coord-1": False})
         self.assertEqual([(s["to"], s["ok"]) for s in counts["rose"]["sends"]], [("lead-21", True)])
@@ -667,7 +671,10 @@ class OpenItemScenarios(unittest.TestCase):
         delivery_error = [r for r in counts["rows"] if r["action"] == "open-told" and r["outcome"] == "delivery-error"]
         self.assertEqual([r["failedTo"][0]["role"] for r in delivery_error], ["coordinator"])
         start = counts["twelveHours"]["starts"][0]["payload"]["decision"]
-        self.assertIn("Told so far: the owner (thread lead-21) 4 times, the Coordinator (thread coord-1) 0 times.", start)
+        # The ladder: first sight, 1 h and 4 h to the owner (3), and 4 h to the Coordinator (1), whether or not that copy failed. The five misleading log rows are not read.
+        self.assertIn("Told so far: the owner (thread lead-21) 3 times, the Coordinator (thread coord-1) 1 time.", start)
+        self.assertIn("paused 2 times", start)
+        self.assertIn("The counts are the ladder so far, not a delivery count", start)
         self.assertEqual(counts["twelveHours"]["starts"][0]["payload"]["item"], "r21:agent-implement")
         self.assertEqual([counts["cardOpenLater"]["starts"], counts["cardOpenLater"]["sends"]], [[], []], "a second card or a message while the card is open")
         self.assertEqual([counts["cardOpenLater2"]["starts"], counts["cardOpenLater2"]["sends"]], [[], []], "a second card or a message while the card is open")
@@ -726,7 +733,8 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual([s["to"] for s in later["first"]["sends"]], ["lead-60"])
         self.assertEqual([s["to"] for s in later["oneHour"]["sends"]], ["coord-1"], "the 1 h message after the settle went to the lead")
         self.assertEqual(len(later["twelveHours"]["starts"]), 1)
-        self.assertIn("Told so far: the Coordinator (thread coord-1) 1 time, as the owner (no lead thread is open). The lead thread was told 1 time before it settled.", later["twelveHours"]["starts"][0]["payload"]["decision"])
+        # The lead was told at first sight and the Coordinator at 1 h: two messages in all, one total for a run the Coordinator owns now.
+        self.assertIn("Told so far: 2 times in all. The Coordinator (thread coord-1) is the owner now, as no lead thread is open; earlier messages may have gone to the lead thread.", later["twelveHours"]["starts"][0]["payload"]["decision"])
 
     def test_a_settled_owner_thread_falls_back_to_the_coordinator(self):
         settled = self.out["settledOwner"]
@@ -784,6 +792,8 @@ class OpenItemScenarios(unittest.TestCase):
         start = empty["twelveHours"]["starts"][0]["payload"]
         self.assertEqual(start["replyThreadId"], "")
         self.assertIn("No Coordinator thread is known, so the answer is not sent to any thread", start["recommendation"])
+        self.assertIn("The Coordinator (no thread id known)", start["decision"], "the card does not say the Coordinator's thread is unknown")
+        self.assertNotIn("thread ,", start["decision"], "an empty thread id leaked into the card text")
 
     def test_a_card_opened_by_hand_with_an_item_stops_the_ladder(self):
         hand = self.out["handCard"]
@@ -853,8 +863,8 @@ class OpenItemScenarios(unittest.TestCase):
         # A reminder counts what was told before it: the 4 h message follows the first sight and the 1 h message, so the owner has been told twice.
         self.assertIn("Told so far (first sight and ladder steps): the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
         self.assertEqual(len(gone["card"]["starts"]), 1)
-        # The log is gone, so the card's count is the ladder in the items file, and says so.
-        self.assertIn("Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time. The log has no rows for this item, so the count is the ladder in the items file.", gone["card"]["starts"][0]["payload"]["decision"])
+        # The card's count is the ladder in the items file, the same with or without the log.
+        self.assertIn("Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
         self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
 
     def test_recovery_keeps_the_exact_first_sight_time_when_the_writer_clock_differs(self):

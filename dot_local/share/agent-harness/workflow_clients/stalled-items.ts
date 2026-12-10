@@ -232,31 +232,6 @@ export function toldTally(item: { lastStep: string; toldPauseCount: number; owne
   return { owner: toOwner, coordinator: toCoordinator };
 }
 
-// What was delivered for one key, from its log rows: each delivered `open-told` row counts once per recipient role (`toRoles`, in step with `to`). Only the rows after the key's
-// last `open-cleared` count, because a key can come back. `seen` is false when the log has no first sight for the key (then the card uses the items file, and says so).
-export function deliveredTally(rows: Array<Record<string, unknown>>, key: string): { seen: boolean; owner: number; coordinator: number } {
-  let seen = false;
-  let owner = 0;
-  let coordinator = 0;
-  for (const row of rows) {
-    if (row.stage !== "open-items" || row.key !== key) continue;
-    const action = String(row.action ?? "");
-    if (action === "open-cleared") {
-      seen = false;
-      owner = 0;
-      coordinator = 0;
-    } else if (action === "open-seen") {
-      seen = true;
-    } else if (action === "open-told" && row.delivered === true && Array.isArray(row.toRoles)) {
-      for (const role of row.toRoles) {
-        if (role === "owner") owner += 1;
-        else if (role === "coordinator") coordinator += 1;
-      }
-    }
-  }
-  return { seen, owner, coordinator };
-}
-
 // ---- classifiers ----
 
 const firstLine = (text: string): string => String(text ?? "").trim().split("\n")[0].slice(0, 160);
@@ -376,27 +351,31 @@ export function reminderMessage(
 function toldLine(item: { owner: string }, counts: { owner: number; coordinator: number }, ownerThread: string, coordinatorThread: string): string {
   const coord = coordinatorThread === "" ? "the Coordinator (no thread id known)" : `the Coordinator (thread ${coordinatorThread})`;
   if (item.owner === "coordinator") {
-    const lead = counts.owner > 0 ? ` The lead thread was told ${counts.owner} ${times(counts.owner)} before it settled.` : "";
-    return `Told so far: ${coord} ${counts.coordinator} ${times(counts.coordinator)}, as the owner (no lead thread is open).${lead}`;
+    // The items file does not say which thread got each message, so a run the Coordinator owns now gets one total, not a split by thread.
+    const total = counts.owner + counts.coordinator;
+    const who = coordinatorThread === "" ? "The Coordinator (no thread id known)" : `The Coordinator (thread ${coordinatorThread})`;
+    return `Told so far: ${total} ${times(total)} in all. ${who} is the owner now, as no lead thread is open; earlier messages may have gone to the lead thread.`;
   }
   return `Told so far: the owner (thread ${ownerThread}) ${counts.owner} ${times(counts.owner)}, ${coord} ${counts.coordinator} ${times(counts.coordinator)}.`;
 }
 
 // The card for Michael: what is stopped, since when, who was told (by thread) and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
-// No "leave it". The counts are the deliveries in the log (`source: "log"`), or the ladder in the items file when the log has no rows for the item (`source: "items-file"`).
+// No "leave it". The "how often" is the ladder in the items file, read from the item alone: the log is not read at card time. So the count is not a delivery count. It leaves out a
+// repeat for a pause that rose (the card says how many times the run paused), and it counts the Coordinator's copy at 4 h even when that copy failed.
 // An empty `replyThreadId` (no Coordinator thread is known) is said on the card: decision.ts then has no reply thread, and the answer stays in decision-answer list.
 export function stalledCardPayload(
   item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string; owner: string },
   ageMs: number,
-  counts: { owner: number; coordinator: number; source: "log" | "items-file" },
+  counts: { owner: number; coordinator: number },
+  pauses: number,
   threads: { owner: string; coordinator: string },
   replyThreadId: string,
 ): { key: string; item: string; decision: string; recommendation: string; choices: Array<{ value: string; description: string }>; replyThreadId: string; urgent: boolean } {
-  const basis = counts.source === "log" ? "Counted from the delivery log: every message delivered." : "The log has no rows for this item, so the count is the ladder in the items file.";
+  const basis = "The counts are the ladder so far, not a delivery count: a repeat for a pause that rose is not in them, and the Coordinator's 4 h copy is counted even if it failed.";
   return {
     key: stalledCardKey(item.key),
     item: item.key,
-    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). ${toldLine(item, counts, threads.owner, threads.coordinator)} ${basis}`,
+    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago), paused ${pauses} ${times(pauses)}. ${toldLine(item, counts, threads.owner, threads.coordinator)} ${basis}`,
     recommendation:
       replyThreadId === ""
         ? "Resume it once more, or cancel it. No Coordinator thread is known, so the answer is not sent to any thread: it stays in decision-answer list."
@@ -491,9 +470,10 @@ function openRow(deps: OpenDeps, action: string, outcome: string, extra: Record<
   }
 }
 
-// The lock beside open-items.json. A manual start and the 10-minute tick are separate T3 runs, and T3 runs two of one workflow at once (proved on an
-// isolated t3 serve), so two scans can overlap. The lock holds the time it was taken; a lock older than LOCK_STALE_MS is from a scan that died, and is taken over.
-// There is no process check: the T3 server is one long-lived process, so a PID would say nothing about a scan.
+// The lock beside open-items.json. Two scans can overlap: a manual start and the 10-minute tick are separate T3 runs, and watchdog-hourly has no concurrency or singleton
+// option (stewards.ts). Proof on an isolated t3 serve, 2026-12-10 06:56 UTC: two `overlap-probe` runs (keys ov-a and ov-b) were both `running` at 06:56:20. Run ov-a's `hold`
+// step had started at 06:56:15.2, and run ov-b started at 06:56:15.6 while ov-a was still holding. The lock holds the time it was taken; a lock older than LOCK_STALE_MS is
+// from a scan that died, and is taken over. There is no process check: the T3 server is one long-lived process, so a PID would say nothing about a scan.
 const LOCK_STALE_MS = 120_000;
 function lockAgeMs(lockPath: string, nowMs: number): number {
   try {
@@ -723,11 +703,8 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
         const coordinatorTarget = { role: "coordinator", threadId: coordinatorThreadId };
 
         if (stepRank(currentStep) >= stepRank("12h") && !item.carded) {
-          // Branch 1: the 12 h card, opened once. A failed start is retried next scan. The card's counts are the deliveries in the log for this item: the one log read
-          // that a scan makes for an item it already has, made only here, once per card, and nothing is decided from it. With no log rows for the item, the ladder in the file.
-          const delivered = deliveredTally(readKeyRows(deps.logPath, key), key);
-          const counts = delivered.seen ? { owner: delivered.owner, coordinator: delivered.coordinator, source: "log" as const } : { ...toldTally(item), source: "items-file" as const };
-          const payload = stalledCardPayload(item, ageMs, counts, { owner: item.owner, coordinator: coordinatorThreadId }, item.owner === "coordinator" ? coordinatorThreadId : item.owner);
+          // Branch 1: the 12 h card, opened once. A failed start is retried next scan. Its counts are the ladder in the items file (no log read at card time).
+          const payload = stalledCardPayload(item, ageMs, toldTally(item), run.pauses, { owner: item.owner, coordinator: coordinatorThreadId }, item.owner === "coordinator" ? coordinatorThreadId : item.owner);
           const started = classifyDecisionStart(await deps.runCmd(deps.t3Bin, ["workflow", "start", "decision", "--key", stalledCardKey(key), "--json", "--input", JSON.stringify(payload)], { timeout: 15000 }));
           if (started.ok) {
             item.carded = true;
