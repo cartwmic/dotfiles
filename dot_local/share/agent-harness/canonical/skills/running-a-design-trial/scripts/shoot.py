@@ -57,30 +57,51 @@ LEAVE_SETTLE_MS = 250
 BLANK = "data:text/html,"
 
 
+def missing_library(path):
+    """The loader's complaint when `path` cannot start for want of a shared library (a Playwright download on a machine without its system libraries), else None.
+    A browser that cannot start is not a browser: reporting it as found made every caller fail later, one design at a time. Only that one complaint counts; any other
+    answer (a wrapper, a browser that dislikes --version, a slow start) leaves the browser in play."""
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in (r.stderr or "").splitlines():
+        if r.returncode != 0 and "error while loading shared libraries" in line:
+            return line.strip()[-120:]
+    return None
+
+
 def find_browser(explicit=None, environ=None):
-    """Return (path or None, where it looked)."""
+    """Return (path or None, where it looked). A candidate that cannot load its shared libraries is skipped and the reason is added to `where it looked`."""
     environ = os.environ if environ is None else environ
     looked = []
+
+    def usable(path):
+        why = missing_library(path)
+        if why:
+            looked.append(f"{path} cannot start: {why}")
+        return why is None
+
     for label, value in (("--browser", explicit), ("SHOOT_BROWSER", environ.get("SHOOT_BROWSER"))):
         if value:
             looked.append(f"{label}={value}")
-            if os.path.isfile(value) and os.access(value, os.X_OK):
+            if os.path.isfile(value) and os.access(value, os.X_OK) and usable(value):
                 return value, looked
-            return None, looked + [f"{label} is not an executable file"]
+            return None, looked + [f"{label} is not an executable file that starts"]
     looked.append("PATH: " + ", ".join(PATH_NAMES))
     for name in PATH_NAMES:
         found = shutil.which(name, path=environ.get("PATH"))
-        if found:
+        if found and usable(found):
             return found, looked
     home = environ.get("HOME") or os.path.expanduser("~")
     for pattern in HOME_GLOBS:
         looked.append(f"~/{pattern}")
         hits = [h for h in sorted(glob.glob(os.path.join(home, pattern))) if os.access(h, os.X_OK)]
-        if hits:
+        if hits and usable(hits[-1]):
             return hits[-1], looked
     for path in ABSOLUTE_PATHS:
         looked.append(path)
-        if os.access(path, os.X_OK):
+        if os.access(path, os.X_OK) and usable(path):
             return path, looked
     return None, looked
 
