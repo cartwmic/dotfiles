@@ -92,6 +92,7 @@ linux tests/seat-context::test_seat_context.BinaryTest.test_agents_md_loads_unti
 linux tests/seat-context::test_seat_context.BinaryTest.test_an_agents_md_imported_by_claude_md_is_excluded_too no claude binary found (set CLAUDE_BINARY to check one)
 linux tests/seat-context::test_seat_context.BinaryTest.test_denied_tools_are_gone_from_the_tool_list_and_an_added_dir_loads_its_claude_md no claude binary found (set CLAUDE_BINARY to check one)
 linux tests/seat-context::test_seat_context.BinaryTest.test_the_skills_and_agent_types_in_the_home_are_listed_and_a_skill_override_takes_one_off no claude binary found (set CLAUDE_BINARY to check one)
+linux tests/shx::test_agent_access.AgentAccessTest.test_rendered_entry_reaches_the_live_server the homelab host is not reachable from GitHub's runners
 linux tests/shx::test_thread_header.Generated.test_pi_resolves_the_header_from_the_session_environment no Pi install or node: the Pi header form is checked only as generated text
 linux tests/shx::test_thread_header.LiveClaude.test_a_real_claude_session_sends_the_thread_it_runs_in SKIPPED: no claude binary on this machine, so the live Claude Code header check did not run
 linux tests/spotlight-workshop::test_script.SpotlightOffTest.test_already_off_changes_nothing the script exits early off macOS
