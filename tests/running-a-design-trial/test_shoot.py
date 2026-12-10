@@ -160,7 +160,7 @@ class ShootTest(unittest.TestCase):
             r = support.run("shoot.py", "--find", env=env)
             self.assertEqual((r.returncode, r.stdout.strip()), (0, str(good)))
         with self.subTest("an older download that works is tried when the newest cannot start"):
-            newer = download.parent.parent / "chromium-10" / "chrome-linux64"
+            newer = download.parent.parent / "chromium-99" / "chrome-linux64"  # sorts after chromium-9, so it is tried first
             newer.mkdir(parents=True)
             (newer / "chrome").write_text(loader_error)
             os.chmod(newer / "chrome", 0o755)
