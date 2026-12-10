@@ -131,6 +131,13 @@ const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '
 fs.writeFileSync(t3ListFile, '');
 process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
 process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+// S1 open items: the paused-run list and the decision-card list come from these files (an empty list each), never from `t3`, so a scenario with no paused run writes no open-item row.
+const openPausedListFile = path.join(tmpRoot, 't3-paused-list.json');
+fs.writeFileSync(openPausedListFile, '[]');
+process.env.WATCHDOG_T3_PAUSED_LIST_FILE = openPausedListFile;
+const openQuestionsFile = path.join(tmpRoot, 't3-questions.json');
+fs.writeFileSync(openQuestionsFile, '[]');
+process.env.WATCHDOG_T3_QUESTIONS_FILE = openQuestionsFile;
 process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
 process.env.WATCHDOG_TRACE_PATH = tracePath;
 process.env.WATCHDOG_TRIAGE_BIN = triageOk();
@@ -1407,12 +1414,14 @@ const defectFailure = { _tag: 'Failure', cause: 'TypeError: Cannot read properti
 const dieObject = { _tag: 'Failure', cause: { _tag: 'Die', defect: 'boom' } };
 
 function reset() {
-  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl')]) fs.rmSync(f, { force: true });
+  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl'), path.join(opsDir, 'open-items.json')]) fs.rmSync(f, { force: true });
   fs.writeFileSync(t3EnvListFile, '[]');
   process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
   fs.writeFileSync(t3ListFile, '');
   process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
   process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+  fs.writeFileSync(openPausedListFile, '[]');
+  fs.writeFileSync(openQuestionsFile, '[]');
   process.env.WATCHDOG_TRIAGE_BIN = triageOk();
   fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
   timers.all.length = 0;
