@@ -415,16 +415,17 @@ class EditFlags(unittest.TestCase):
             gs.EDIT_FLAGS = original
         self.assertEqual((got.verdict, got.listed), (gs.REFUSE, False))
         self.assertIn("`add-label`", got.reason)
-        self.assertIn("EDIT_FLAGS", got.reason)  # the fix named is the one that works: add the flag to EDIT_FLAGS, not "add a row"
-        self.assertIn("FLAG_ROWS", got.reason)
+        self.assertIn("EDIT_FLAGS", got.reason)  # the one fix shown: add the flag to EDIT_FLAGS, not "add a row"
+        self.assertNotIn("FLAG_ROWS", got.reason)
 
-    def test_a_flag_the_hook_does_not_know_names_both_tables_to_fix(self):
+    def test_a_flag_the_hook_does_not_know_shows_one_fix_the_flag_rows(self):
         for words in (("pr", "edit", "5", "--newflag"), ("issue", "edit", "5", "--newflag"), ("api", "user", "--newflag")):
             with self.subTest(words=words):
                 got = verdict_of(*words)
                 self.assertEqual((got.verdict, got.listed), (gs.REFUSE, False))
                 self.assertIn("`--newflag`", got.reason)
-                self.assertIn("FLAG_ROWS", got.reason)
+                self.assertIn("FLAG_ROWS", got.reason)  # the one fix: a row of FLAG_ROWS
+                self.assertNotIn("EDIT_FLAGS", got.reason)  # never both fixes in one refusal
 
     def test_a_flag_before_the_subcommand_says_where_to_put_it_and_never_shows_its_value(self):
         got = verdict_of("pr", "--title=SECRETVALUE", "edit", "5")

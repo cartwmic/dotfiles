@@ -46,7 +46,8 @@ WHY_UNLISTED = ("`%s` is not on the allow table in dot_local/share/agent-harness
                 "(%s). %s")
 FIX_ROW = "Add a row there for it, then run the command again."
 FIX_FLAG = ("Add the flag to the matching row of FLAG_ROWS in dot_local/share/agent-harness/hooks/bash_rules.py.tmpl (scripts/leak-guard-gh-flags regenerates the gh rows), "
-            "and a flag of `gh pr edit` or `gh issue edit` to EDIT_FLAGS here, then run the command again.")
+            "then run the command again.")  # the one fix for a flag the hook does not read
+FIX_EDIT_FLAG = "Add the flag to EDIT_FLAGS in dot_local/share/agent-harness/hooks/gh_surface.py, then run the command again."  # the one fix for a flag the hook reads but this table does not say
 FIX_BEFORE = "Put the flag after the subcommand (`gh pr edit 5 -t T`); only `-R owner/repo` / `--repo` may come before it."
 
 
@@ -160,7 +161,7 @@ def _edit(gh, route):
         return _unknown_flag(route, gh.argv.unknown[0])
     effects = _edit_effects(gh.argv)
     if effects is None:
-        return _unlisted(route, "a flag that is not in EDIT_FLAGS: `%s`" % sorted({n for n, _, _ in gh.argv.flags} - EDIT_IGNORED - set(EDIT_FLAGS))[0], FIX_FLAG)
+        return _unlisted(route, "a flag that is not in EDIT_FLAGS: `%s`" % sorted({n for n, _, _ in gh.argv.flags} - EDIT_IGNORED - set(EDIT_FLAGS))[0], FIX_EDIT_FLAG)
     if effects & SET_TEXT:
         return _surface(effects, PR_BODY, route) if gh.group == "pr" else _surface(effects, REFUSE, route, WHY_PR_OR_ISSUE)
     return _surface(effects, ALLOW, route)
