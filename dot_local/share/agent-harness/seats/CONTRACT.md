@@ -79,15 +79,18 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
 
 ## Decided in run 3
 
-Every adapter flag is off, so no adapter run has started. These three points are settled for run 3.
+Every adapter flag is off, so no adapter run has started. These two points are settled for run 3.
 
 - **Pi effort `medium` is refused.** The values every cached Pi model accepts are `low` and `high` (the intersection of its `thinking` lists; one model's list has no `medium`). Pi's model slugs carry a provider prefix (for example `cliproxy/gpt-6.1-sol`) that the seat catalog ids do not, so a per-model map cannot match yet. The refusal is accepted. The Pi adapter run builds the map with the prefixed ids.
 - **Cursor is a tested limit.** The `cursor` driver is registered in T3, but no `cursor` instance is installed or lists models, so `hidden_models` cannot be non-empty. Cursor has `driver: null` and no instance. The Cursor adapter run decides whether it gets a driver.
-- **The AGENT-217 catalog ids stay.** The model names in the `seats.json` catalog (`opus-medium` and so on) are unchanged. The AGENT-217 clean-up is prose only: this file points to `seat-models.json`.
+
+## Open for the lead
+
+- **AGENT-217 catalog names are still in `seats.json`.** The plan asked that the hand-copied model names in `seats.json` and in this file become a pointer to `seat-models.json`. Not done. `seat_policy.py` reads the `models` catalog (`policy["models"][key]`, lines 338 and 366), so removing it changes the shape that policy validates, and run 1b edits the same file. The builder kept the catalog and its example names (line 12) without asking the owner, so this is not done. Recommendation: keep the catalog as seat policy's key set, and decide in run 1b whether to move it.
 
 ## Deferred to the adapter runs (AGENT-223)
 
-These two live checks have not been run. Each adapter run runs them before it turns its flag on. They are filed as AGENT-223.
+These three live checks have not been run. Each adapter run runs them before it turns its flag on. They are filed as AGENT-223.
 
 - **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`.
 - **`--name` reaches the Pi session.** Start a scratch Pi instance with `config.launchArgs: "--name probe"` and read the session name. This is Pi's entry in AGENT-223 (its `seat_env` is `--name`). The Antigravity origin of its `environment` value has not been traced.
