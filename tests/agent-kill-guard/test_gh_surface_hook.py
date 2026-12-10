@@ -115,6 +115,18 @@ class Hook(unittest.TestCase):
                 self.assertIn("dotfiles issue 890", done.stderr)
         self.assertEqual(self.hook.run("gh issue edit 5 --add-label bug --add-assignee a").returncode, 0)  # a label is not text
 
+    def test_every_refusal_the_hook_gives_says_refused_in_agent_sessions(self):
+        """The Pi extension blocks a bash call only when the hook exits 2 and its stderr says this (dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts). Each of these
+        is refused by gh_surface, through a different route: a REST merge, a REST PATCH of a PR or an issue, `gh issue edit` text, an unknown flag, a flag before the subcommand, a revert, an issue delete."""
+        commands = ["gh api -X PUT repos/o/r/pulls/5/merge", "gh api -X PATCH repos/o/r/pulls/5 -f body=hi", "gh api -X PATCH repos/o/r/issues/5 -f body=hi",
+                    "gh issue edit 5 --body-file /tmp/b.md", "gh api user --newflag", "gh pr -t T edit 5", "gh pr revert 5", "gh issue delete 5"]
+        commands += [COMMANDS[rid] for rid in FLIPPED + ISSUE_EDIT_TEXT]
+        for command in commands:
+            with self.subTest(command=command):
+                done = self.hook.run(command)
+                self.assertEqual(done.returncode, 2, command)
+                self.assertIn("refused in agent sessions", done.stderr)
+
     def test_no_refusal_cites_a_ledger_id_or_an_owed_number(self):
         for rid in FLIPPED + ISSUE_EDIT_TEXT:
             text = self.hook.run(COMMANDS[rid]).stderr

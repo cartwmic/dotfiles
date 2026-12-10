@@ -33,16 +33,16 @@ NEW_PR = frozenset({PR_CREATE, TITLE, BODY})
 NEW_ISSUE = frozenset({ISSUE_CREATE, TITLE, BODY})
 SET_TEXT = frozenset({TITLE, BODY})
 
-WHY_MERGE = "`%s` merges a pull request without the merge gates. Merge with `gh pr merge` behind both gates, or `merge-pr.sh`."
-WHY_PR_TEXT = ("`%s` sets the title or body of a pull request without the check that `pr-open` runs. "
+WHY_MERGE = "`%s` is refused in agent sessions: it merges a pull request without the merge gates. Merge with `gh pr merge` behind both gates, or `merge-pr.sh`."
+WHY_PR_TEXT = ("`%s` is refused in agent sessions: it sets the title or body of a pull request without the check that `pr-open` runs. "
                "Use `pr-open --title T --body-file F [--draft]` for a new pull request and `pr-open --edit N --body-file F [--title T]` for one that exists. "
                "For a merged or closed pull request, to take a private detail out of its description use `pr-redact --repo OWNER/REPO --pr N --replacements FILE`.")
-WHY_PR_OR_ISSUE = ("`%s` sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
+WHY_PR_OR_ISSUE = ("`%s` is refused in agent sessions: it sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
                   "For a pull request use `pr-open --edit N --body-file F [--title T]`. For an issue there is no checked route yet (follow-up: `issue-open --edit`, dotfiles issue 890).")
-WHY_ISSUE = "`%s` sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, dotfiles issue 890)."
+WHY_ISSUE = "`%s` is refused in agent sessions: it sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, dotfiles issue 890)."
 WHY_STATUS = ("`%s` is refused in agent sessions: it writes a commit status. The merge gate's `merge-gate/passed` status is the proof that a pull request came through `change` and passed review, and only the gate workflow may write it: "
               "an agent that can post a status can forge that proof. A status read (`gh api repos/<o>/<r>/commits/<sha>/status`) is allowed.")
-WHY_UNLISTED = ("`%s` is not on the allow table in dot_local/share/agent-harness/hooks/gh_surface.py, so the hook cannot tell what it does to a pull request or issue and refuses it "
+WHY_UNLISTED = ("`%s` is refused in agent sessions: it is not on the allow table in dot_local/share/agent-harness/hooks/gh_surface.py, so the hook cannot tell what it does to a pull request or issue and refuses it "
                 "(%s). %s")
 FIX_ROW = "Add a row there for it, then run the command again."
 FIX_FLAG = ("Add the flag to the matching row of FLAG_ROWS in dot_local/share/agent-harness/hooks/bash_rules.py.tmpl (scripts/leak-guard-gh-flags regenerates the gh rows), "
@@ -84,18 +84,18 @@ PR_VERBS = {
     **dict.fromkeys(("close", "reopen", "ready", "lock", "unlock", "update-branch"), STATE),
     "create": (NEW_PR, PR_BODY), "new": (NEW_PR, PR_BODY),
     "merge": (frozenset({MERGE}), MERGE_GATE),
-    "revert": (NEW_PR, REFUSE, "`%s` opens a pull request with a title and body nothing checked. Make the revert with git, then open it with `pr-open`."),
+    "revert": (NEW_PR, REFUSE, "`%s` is refused in agent sessions: it opens a pull request with a title and body nothing checked. Make the revert with git, then open it with `pr-open`."),
 }
 ISSUE_VERBS = {
     **dict.fromkeys(("list", "ls", "status", "view"), READ),
     "comment": SAY,
     **dict.fromkeys(("close", "reopen", "lock", "unlock", "pin", "unpin", "develop"), STATE),
     "create": (NEW_ISSUE, ISSUE_OPEN), "new": (NEW_ISSUE, ISSUE_OPEN),
-    "delete": (frozenset({OTHER}), REFUSE, "`%s` deletes an issue for good."),
-    "transfer": (frozenset({OTHER}), REFUSE, "`%s` moves an issue to another repository."),
-    "artifact": (frozenset({BODY}), REFUSE, "`%s` attaches a document to an issue that nothing checked."),
+    "delete": (frozenset({OTHER}), REFUSE, "`%s` is refused in agent sessions: it deletes an issue for good."),
+    "transfer": (frozenset({OTHER}), REFUSE, "`%s` is refused in agent sessions: it moves an issue to another repository."),
+    "artifact": (frozenset({BODY}), REFUSE, "`%s` is refused in agent sessions: it attaches a document to an issue that nothing checked."),
 }
-AGENT_TASK_VERBS = {"list": READ, "view": READ, "create": (frozenset({PR_CREATE}), REFUSE, "`%s` has Copilot open a pull request whose body nothing checked.")}
+AGENT_TASK_VERBS = {"list": READ, "view": READ, "create": (frozenset({PR_CREATE}), REFUSE, "`%s` is refused in agent sessions: it has Copilot open a pull request whose body nothing checked.")}
 GROUP_VERBS = {"pr": PR_VERBS, "issue": ISSUE_VERBS, "agent-task": AGENT_TASK_VERBS}
 GROUP_ALIAS = {"agent-tasks": "agent-task", "agent": "agent-task", "agents": "agent-task"}
 # Every other gh command, named here so that a command gh adds is noticed (tests/agent-kill-guard/test_gh_tree_classified.py): off the PR/issue surface, ALLOW.
@@ -232,7 +232,7 @@ def _rest(gh, method, segments):
     if method in READ_METHODS:
         return _surface((), ALLOW, route)  # a read writes nothing, whatever its path spells
     if any(s in (".", "..") or "%" in s for s in segments):
-        if method not in READ_METHODS and _names_statuses(segments):
+        if _names_statuses(segments):
             return _surface({STATUS}, REFUSE, route, WHY_STATUS)  # a status write spelled so the table cannot match it: refused all the same
         return _unlisted(route, "a path with `.`, `..` or `%` in it")
     if segments[:1] == ["repos"] and len(segments) >= 3:
@@ -241,7 +241,7 @@ def _rest(gh, method, segments):
         rest = segments[2:]
     else:
         return _surface((), ALLOW, route)  # not under a repository: not a pull request or an issue
-    if method in READ_METHODS or not rest or rest[0] not in ("pulls", "issues", "merges", "merge-upstream", "statuses"):
+    if not rest or rest[0] not in ("pulls", "issues", "merges", "merge-upstream", "statuses"):
         return _surface((), ALLOW, route)
     for pattern, effects, verdict, reason in REST:
         if len(pattern) == len(rest) and all(p in ("*", s) for p, s in zip(pattern, rest)):

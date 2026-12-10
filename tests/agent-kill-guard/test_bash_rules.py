@@ -2828,6 +2828,12 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         kw.setdefault("profile", "axon-work-computer")
         return check(text, **kw)
 
+    def rule_of(self, text, **kw):
+        """The name of the rule that refuses the command on the work profile, else None: the test asserts the rule, not only that something refused."""
+        kw.setdefault("profile", "axon-work-computer")
+        found = bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**kw)._asdict(), platform="linux")))
+        return found[0] if found else None
+
     def body_file(self, text):
         path = Path(self.tmp) / "body.md"
         path.write_text(text)
@@ -2838,10 +2844,9 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         cases = [
             ("gh pr create --title t --body 'see %s'" % self.LINK, {}),
             ("gh pr edit 5 --title 'notes at shartifacts.internal.cartwmic.com today'", {}),
-            ("gh issue comment 5 --body 'see %s'" % self.LINK, {}),
-            ("gh issue comment 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", {}),  # any letter case
-            ("gh issue comment 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, {}),  # a heredoc is in the command text
             ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh issue comment 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", self.PRIVATE),  # any letter case
+            ("gh issue comment 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, self.PRIVATE),  # a heredoc is in the command text
             ("gh pr review 5 --comment --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice see %s'" % self.LINK, {}),  # the host in the literal -f text
@@ -2857,7 +2862,9 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         ]
         for text, kw in cases:
             with self.subTest(text=text):
-                self.assertIsNotNone(self.work(text, **kw))
+                # a PR's title or body is refused by pr_body first (it is not checked); every other case is the shartifacts-link rule's
+                expected = "pr_body" if text.startswith(("gh pr create", "gh pr edit")) else "shartifacts_link"
+                self.assertEqual(self.rule_of(text, **kw), expected)
 
     def test_shartifacts_personal_allows(self):
         body = self.body_file("notes\nsee %s\n" % self.LINK)

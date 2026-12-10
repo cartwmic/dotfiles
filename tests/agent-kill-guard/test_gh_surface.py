@@ -447,6 +447,20 @@ class EditFlags(unittest.TestCase):
 class Reasons(unittest.TestCase):
     """A refusal text must not send an agent to a command the module refuses."""
 
+    MARK = "refused in agent sessions"  # the Pi extension blocks a call only when the hook's stderr has this text (dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts)
+
+    def test_every_refusal_text_and_every_refused_row_says_refused_in_agent_sessions(self):
+        for text in self.reasons():
+            self.assertIn(self.MARK, text, text[:80])
+        for row in ROWS:
+            for c in bash_rules.Walk(row[1]).cmds:
+                if bash_rules._base(c.words[0]) != "gh":
+                    continue
+                found = gs.surface(bash_rules.gh_command(c.words[1:]))
+                if found.verdict == gs.REFUSE:
+                    with self.subTest(row=row[0]):
+                        self.assertIn(self.MARK, found.reason, row[1])
+
     @staticmethod
     def reasons():
         texts = [v for k, v in vars(gs).items() if k.startswith("WHY_") and isinstance(v, str)]
