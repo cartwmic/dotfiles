@@ -11,6 +11,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -1077,6 +1078,10 @@ function watchdogPaths() {
     ledgerBin: process.env.WATCHDOG_LEDGER_BIN || path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
+    // Open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
+    openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
+    t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
+    t3QuestionsFile: process.env.WATCHDOG_T3_QUESTIONS_FILE || "",
   };
 }
 
@@ -1178,10 +1183,9 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-function stuckRuns(text: string, pending: Map<string, number> = new Map()): RunRow[] {
-  return parseRuns(text)
-    .filter((r) => r.id && (r.status === "failed" || r.status === "paused"))
-    .filter((r) => !(r.status === "paused" && (pending.get(`${r.name}|${r.detail}`) ?? 0) > 0));
+// Only failed runs are stuck here. A paused run is an open item (stalled-items.ts, processOpenItems): it is told to its owner and laddered there, not counted here.
+function stuckRuns(text: string): RunRow[] {
+  return parseRuns(text).filter((r) => r.id && r.status === "failed");
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
@@ -1530,7 +1534,7 @@ function watchdogEnvFile(): Record<string, string> {
 }
 const watchdogSetting = (name: string): string => (process.env[name] ?? "").trim() !== "" ? String(process.env[name]).trim() : (watchdogEnvFile()[name] ?? "");
 // Off only when the process env or the file says exactly 0: the two are read together, so setting either one is enough.
-const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET" | "STEWARD_WATCHDOG_OPEN"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
 // A whole-number setting from the env or watchdog.env, read at every scan. Unset, empty, not a whole number or out of range (`min` is at least 1) falls back to the default.
 function watchdogInt(name: string, dflt: number, min: number, max: number): number {
   const raw = watchdogSetting(name);
@@ -2312,7 +2316,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
   // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of newStuckRuns(stuckRuns(text, pendingAsks()), alerted)) {
+    for (const detail of newStuckRuns(stuckRuns(text), alerted)) {
       found.crashedRuns += 1;
       found.details.push(detail);
     }
@@ -2451,7 +2455,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
-export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf };
+export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, processOpenItems };
 workflow(
   "watchdog-hourly",
   {
@@ -2586,6 +2590,33 @@ workflow(
 
     // A proof run (see scanThreadsProof) ends here: no triage, no question, and no change to the real alerted file.
     if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount, triage: "skipped" };
+
+    // Open items (S1): paused runs are told to their owner, laddered, and carded at 12 h here, outside the candidate count. Only a complete scan reaches this step (the incomplete-approval
+    // branch above leaves `quietItems` out). processOpenItems never throws; a failure is a row and a result, so this step cannot pause the watchdog.
+    if (check.quietItems !== undefined) {
+      const p = watchdogPaths();
+      yield* step(
+        "process-open-items",
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, tracked: Schema.Number, sent: Schema.Number, carded: Schema.Number, cleared: Schema.Number }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(() =>
+            processOpenItems(Date.now(), {
+              runCmd: runIntentCommand,
+              sendToThread: (threadId: string, message: string) => sendToThread(runIntentCommand, threadId, message),
+              readThreadId: () => readThreadId(),
+              appendWorkflowRow,
+              logPath: LOG_PATH,
+              openItemsPath: p.openItemsPath,
+              t3Bin: p.t3Bin,
+              t3PausedListFile: p.t3PausedListFile,
+              t3QuestionsFile: p.t3QuestionsFile,
+              pendingAsks,
+              openDisabled: watchdogCheckOff("STEWARD_WATCHDOG_OPEN"),
+            }),
+          );
+        }),
+      );
+    }
 
     if (check.candidateCount === 0) {
       yield* step(
