@@ -25,7 +25,7 @@ const { workflow, step, agent, daily } = T3;
 
 const NAME = "coordinator-clear";
 const MAX_STATE_LINES = 60;
-// The update turn. Observed turns on the pinned Coordinator thread, 7 to 10 Dec 2026 (1,496 completed runs in statev2.sqlite, requested_at to completed_at): p50 15 s, p90 53 s, p99 153 s, max 766 s.
+// The update turn. Observed turns on the pinned Coordinator thread (mcp:73124055), read 9 Dec 2026 from statev2.sqlite orchestration_v2_projection_runs (completed_at minus requested_at, 1,508 completed runs): p50 16 s, p90 53 s, p99 153 s, max 766 s, none over 900 s.
 // 15 minutes covers the slowest turn seen, so a normal turn never times out into a skip.
 const UPDATE_TIMEOUT = "15 minutes";
 const SEND_TIMEOUT = "5 minutes";

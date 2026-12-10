@@ -229,8 +229,8 @@ runScenario(async () => {
   same(ok.outcome, 'coordinator-cleared', 'a clear: the outcome');
   same(names(ok), ['update-state', 'send-fresh-context'], 'a clear: an update turn, then one fresh send');
   same(ok.calls[0].opts.thread.threadId, CO, 'a clear: the update turn continues the Coordinator thread');
-  // Observed on the live Coordinator thread (mcp:73124055): 1,496 completed turns read from statev2.sqlite,
-  // p50 15 s, p90 53 s, p99 153 s, max 766 s, none over 900 s (the numbers coordinator-clear.ts quotes). Those turns are all kinds, not only clears,
+  // Observed on the live Coordinator thread (mcp:73124055): 1,508 completed turns read from statev2.sqlite on 9 Dec 2026,
+  // p50 16 s, p90 53 s, p99 153 s, max 766 s, none over 900 s (the numbers coordinator-clear.ts quotes). Those turns are all kinds, not only clears,
   // and no clear has run yet, so 15 minutes is the observed maximum plus margin, not a measured clear.
   same(ok.calls[0].opts.timeout, '15 minutes', 'a clear: the update turn has 15 minutes');
   same(ok.calls[1].opts.project.endsWith('.t3/scratch'), true, 'a clear: the helper runs in the scratch project');
