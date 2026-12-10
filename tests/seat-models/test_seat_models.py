@@ -111,15 +111,31 @@ class CommandTest(ScratchFile):
     def test_set_writes_the_seat_keeps_the_old_file_as_bak_and_keeps_the_mode(self):
         self.file.chmod(0o600)
         original = self.file.read_bytes()
-        r = run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "xhigh"], self.file)
+        r = run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "xhigh", "--label", "Test label"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(self.file.read_text())
         self.assertEqual(got["lead"]["model"], "claude-opus-5-5")
         self.assertEqual(got["lead"]["options"], [{"id": "effort", "value": "xhigh"}])
-        self.assertEqual(got["lead"]["label"], load_fixture()["lead"]["label"])  # omitted --label keeps the label
+        self.assertEqual(got["lead"]["label"], "Test label")
         self.assertEqual(self.file.with_name("seat-models.json.bak").read_bytes(), original)
         self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
         self.assertEqual(run_cli(["check"], self.file).returncode, 0)
+
+    def test_set_without_a_label_is_refused_when_the_model_effort_or_instance_would_change_and_writes_nothing(self):
+        before = self.file.read_bytes()
+        for args in (["--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "high"],    # model changes
+                     ["--model", "claude-sonnet-5-5", "--instance", "seat-lead", "--effort", "xhigh"],  # effort changes
+                     ["--model", "claude-sonnet-5-5", "--instance", "seat-builder", "--effort", "high"]):  # instance changes
+            with self.subTest(args):
+                r = run_cli(["set", "lead"] + args, self.file)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("would be stale: pass --label", r.stderr)
+                self.assertEqual(self.file.read_bytes(), before)
+
+    def test_set_without_a_label_is_fine_when_nothing_changes(self):
+        r = run_cli(["set", "lead", "--model", "claude-sonnet-5-5", "--instance", "seat-lead", "--effort", "high"], self.file)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.file.read_text())["lead"], load_fixture()["lead"])
 
     def test_set_on_an_antigravity_seat_uses_thought_level_and_a_given_label_replaces_the_old_one(self):
         r = run_cli(["set", "main", "--model", "gemini-4-neon", "--instance", "antigravity", "--effort", "high", "--label", "Neon high"], self.file)
@@ -130,7 +146,7 @@ class CommandTest(ScratchFile):
 
     def test_set_refuses_an_effort_that_is_not_a_level_and_writes_nothing(self):
         before = self.file.read_bytes()
-        r = run_cli(["set", "lead", "--model", "m", "--instance", "seat-lead", "--effort", "max"], self.file)
+        r = run_cli(["set", "lead", "--model", "m", "--instance", "seat-lead", "--effort", "max", "--label", "Test label"], self.file)
         self.assertEqual(r.returncode, 1)
         self.assertIn("--effort must be one of low, medium, high, xhigh", r.stderr)
         self.assertEqual(self.file.read_bytes(), before)
@@ -138,7 +154,7 @@ class CommandTest(ScratchFile):
 
     def test_set_refuses_a_change_that_would_leave_the_file_invalid_and_writes_nothing(self):
         before = self.file.read_bytes()
-        r = run_cli(["set", "lead", "--model", "  ", "--instance", "seat-lead", "--effort", "low"], self.file)
+        r = run_cli(["set", "lead", "--model", "  ", "--instance", "seat-lead", "--effort", "low", "--label", "Test label"], self.file)
         self.assertEqual(r.returncode, 1)
         self.assertIn("the change is refused, the file would not be valid: lead needs label, instanceId and model", r.stderr)
         self.assertEqual(self.file.read_bytes(), before)
@@ -146,13 +162,13 @@ class CommandTest(ScratchFile):
 
     def test_set_refuses_to_change_a_file_that_is_already_invalid(self):
         self.edited(lambda o: o.pop("computer"))
-        r = run_cli(["set", "lead", "--model", "m", "--instance", "seat-lead", "--effort", "low"], self.file)
+        r = run_cli(["set", "lead", "--model", "m", "--instance", "seat-lead", "--effort", "low", "--label", "Test label"], self.file)
         self.assertEqual(r.returncode, 1)
         self.assertIn("missing or invalid: computer needs label, instanceId and model", r.stderr)
 
     def test_undo_puts_the_old_file_back_byte_for_byte_and_a_second_undo_goes_forward_again(self):
         original = self.file.read_bytes()
-        self.assertEqual(run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "low"], self.file).returncode, 0)
+        self.assertEqual(run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "low", "--label", "Test label"], self.file).returncode, 0)
         changed = self.file.read_bytes()
         r = run_cli(["undo"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -219,7 +235,7 @@ class LogTest(ScratchFile):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
 
     def test_set_adds_one_record_with_the_seat_its_models_before_and_after_and_the_outcome(self):
-        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"])
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium", "--label", "Test label"])
         self.assertEqual(r.returncode, 0, r.stderr)
         [rec] = self.records()
         self.assertEqual((rec["action"], rec["seat"], rec["outcome"], rec["exit"]), ("set", "lead", "ok", 0))
@@ -228,7 +244,7 @@ class LogTest(ScratchFile):
         self.assertTrue(rec["id"] and rec["utc"] and rec["duration_ms"] is not None)
 
     def test_a_refused_effort_adds_a_refused_record_with_the_reason(self):
-        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "max"])
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "max", "--label", "Test label"])
         self.assertEqual(r.returncode, 1)
         [rec] = self.records()
         self.assertEqual((rec["action"], rec["outcome"], rec["exit"]), ("set", "refused", 1))
@@ -237,7 +253,7 @@ class LogTest(ScratchFile):
         self.assertEqual(rec["to"]["effort"], "max")
 
     def test_a_change_the_file_would_fail_on_is_refused_with_the_seats_models_before_it(self):
-        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "", "--effort", "high"])
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "", "--effort", "high", "--label", "Test label"])
         self.assertEqual(r.returncode, 1)
         [rec] = self.records()
         self.assertEqual(rec["outcome"], "refused")
@@ -245,7 +261,7 @@ class LogTest(ScratchFile):
         self.assertEqual(rec["from"]["model"], "claude-sonnet-5-5")
 
     def test_undo_adds_a_record_naming_the_two_files_it_swapped(self):
-        self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"])
+        self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium", "--label", "Test label"])
         r = self.run_logged(["undo"])
         self.assertEqual(r.returncode, 0, r.stderr)
         rec = self.records()[-1]
@@ -266,7 +282,7 @@ class LogTest(ScratchFile):
         self.assertEqual((rec["action"], rec["outcome"], rec["exit"]), ("usage", "refused", 2))
 
     def test_a_log_that_cannot_be_written_does_not_change_the_change(self):
-        r = run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"], path=self.file,
+        r = run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium", "--label", "Test label"], path=self.file,
                     extra={"SEAT_MODELS_LOG": str(self.dir)})  # a folder cannot be opened as the log
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("claude-opus-5-5", self.file.read_text(encoding="utf-8"))
@@ -282,7 +298,7 @@ class LogTest(ScratchFile):
         before = self.file.read_bytes()
         # the backup is a link into a folder that does not exist, so the copy to it fails and the change stops before the file
         (self.dir / "seat-models.json.bak").symlink_to(self.dir / "missing" / "backup.json")
-        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"])
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium", "--label", "Test label"])
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.file.read_bytes(), before)
         [rec] = self.records()

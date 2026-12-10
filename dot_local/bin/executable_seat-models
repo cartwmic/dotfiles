@@ -6,8 +6,9 @@ with this command. chezmoi creates the file once, when it is missing, and never 
 
     seat-models show                              the table: seat, model, effort, instance, harness
     seat-models get SEAT [--json]                 one seat: key=value lines, or the file's own object with --json
-    seat-models set SEAT --model M --instance I --effort E [--label L]
-                                                  change one seat; the old file is kept as seat-models.json.bak
+    seat-models set SEAT --model M --instance I --effort E --label L
+                                                  change one seat; the old file is kept as seat-models.json.bak.
+                                                  --label may be left out only when nothing changes; briefs print the label as the seat's model
     seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
     seat-models undo                              swap the file with its .bak (run it again to go forward again)
 
@@ -187,6 +188,9 @@ def cmd_set(path, args, rec):
     raw = read_valid(path)
     entry = resolve(raw, args.seat)
     rec["from"] = described(entry)
+    if args.label is None and described(entry) != {"model": args.model, "effort": args.effort, "instance": args.instance}:
+        # the label is what every workflow brief prints as the seat's model, and vouch checks it holds the effort word: a kept label would lie
+        raise ValueError("the label %r would be stale: pass --label with the new model and effort, for example --label 'Opus 5.5 medium (via Claude Code)'" % entry["label"])
     entry["model"] = args.model
     entry["instanceId"] = args.instance
     entry["options"] = [{"id": "thought_level" if args.instance == "antigravity" else "effort", "value": args.effort}]
@@ -245,7 +249,7 @@ def main(argv=None):
     s.add_argument("--model", required=True)
     s.add_argument("--instance", required=True)
     s.add_argument("--effort", required=True, help="low, medium, high or xhigh")
-    s.add_argument("--label", default=None, help="the label for people; omitted keeps the seat's label")
+    s.add_argument("--label", default=None, help="the label that briefs print for the seat; required when the model, effort or instance changes")
     sub.add_parser("check", help="validate the file; exit 1 with the reason")
     sub.add_parser("undo", help="swap the file with its .bak")
     try:
