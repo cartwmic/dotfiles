@@ -347,7 +347,8 @@ export function stalledCardPayload(
     key: stalledCardKey(item.key),
     item: item.key,
     decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). Told ${toldCount} time${toldCount === 1 ? "" : "s"}; last told: ${told}.`,
-    recommendation: "Resume it once more, or cancel it. The answer goes to the thread that owns the run.",
+    // An empty reply thread id is explicit: decision.ts sends the answer to the Coordinator thread then, and the card says so.
+    recommendation: replyThreadId === "" ? "Resume it once more, or cancel it. No owner thread is known, so the answer goes to the Coordinator thread." : "Resume it once more, or cancel it. The answer goes to the thread that owns the run.",
     choices: [
       { value: "resume", description: "Resume the run once more" },
       { value: "cancel", description: "Cancel the run" },
@@ -378,11 +379,13 @@ function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Ope
   })();
 }
 
-function readJsonlRows(file: string): Array<Record<string, unknown>> {
+// The open-item rows of one key, from the whole log (no size cap: a first-sight row can be weeks back). The fast filters are plain substring tests before any JSON parse.
+function readKeyRows(file: string, key: string): Array<Record<string, unknown>> {
   if (!fs.existsSync(file)) return [];
   const rows: Array<Record<string, unknown>> = [];
+  const keyText = JSON.stringify(key);
   for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-    if (!line.includes('"open-')) continue; // the fast filter: only the open-item rows are parsed
+    if (!line.includes('"open-') || !line.includes(keyText)) continue;
     try {
       const row = JSON.parse(line);
       if (row && typeof row === "object") rows.push(row);
@@ -473,10 +476,11 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
       }
 
       const coordinatorThreadId = deps.readThreadId().threadId;
-      let logInfoCache: Map<string, LogInfo> | null = null;
+      // The log is read for one item, and only when a card or a ladder step or a missing file entry needs it. A scan with no such item never reads it.
+      const logCache = new Map<string, LogInfo | undefined>();
       const logFor = (key: string): LogInfo | undefined => {
-        if (logInfoCache === null) logInfoCache = reconstructFromLog(readJsonlRows(deps.logPath));
-        return logInfoCache.get(key);
+        if (!logCache.has(key)) logCache.set(key, reconstructFromLog(readKeyRows(deps.logPath, key)).get(key));
+        return logCache.get(key);
       };
 
       // 3. inspect every paused run first: its key, its failed step and its owner.
@@ -505,11 +509,13 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
         if (!item.runId) continue;
         if (!showCache.has(item.runId)) showCache.set(item.runId, classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", item.runId, "--json"], { timeout: 5000 })));
         const verdict = isPausedItemCleared(showCache.get(item.runId)!, stepPartOfKey(key));
-        if (verdict.cleared) {
+        // A run still paused, at a step other than this key's, has moved on: its new step is a new key with its own first sight, so this one is cleared.
+        const movedOn = !verdict.cleared && !verdict.error && live.some((e) => e.run.id === item.runId);
+        if (verdict.cleared || movedOn) {
           const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
           delete mine[key];
           result.cleared += 1;
-          log("open-cleared", "cleared", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, reason: verdict.reason, ageMs, carded: item.carded });
+          log("open-cleared", "cleared", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, reason: verdict.reason ?? "step-moved", ageMs, carded: item.carded });
         } else if (verdict.error) {
           log("open-show-error", "skipped-transient", { key, runId: item.runId, detail: verdict.error });
         }
@@ -517,6 +523,7 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
 
       // 5. each live paused run: state, ladder, notices, card.
       for (const entry of live) {
+        try {
         const { run, key, attempts, errorLine, resolveThreadId } = entry;
         const owner = await ownerOf(resolveThreadId, coordinatorThreadId, deps);
         const detail = oneLineDetail(entry.stepName, errorLine);
@@ -636,6 +643,10 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
             item.toldPauseCount = run.pauses;
             item.lastStepAt = nowIso;
           }
+        }
+        } catch (err) {
+          // one run's failure does not stop the others; its file entry is kept as it was before this scan
+          log("open-entry-error", "skipped-transient", { key: entry.key, runId: entry.run.id, detail: firstLine(String((err as Error).message ?? err)) });
         }
       }
 

@@ -1120,9 +1120,9 @@ export function runText(bin: string, args: string[], opts: { timeout: number; in
 }
 
 // Which T3 workflow runs are waiting on the owner. `--json` gives an array of runs; the plain-text form ("<id> <status> <name>") is kept for tests and old servers.
-// "failed" counts. "paused" counts too: T3 pauses a run whose step failed (a defect, a bad payload), so it needs a person. "waiting" does not: a run blocked on an ask shows as `waiting` with the ask's name as its
-// `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's wrapper notified and nobody
-// has answered is the same expected wait, so it does not count either (`pending`, see pendingAsks); a paused run with any other detail is a crash and counts.
+// "failed" counts. "paused" does not: a paused run is an open item (stalled-items.ts), told to its owner first and laddered to Michael at 12 h. "waiting" does not: a run blocked on an ask shows as `waiting` with the
+// ask's name as its `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's
+// wrapper notified and nobody has answered is the same expected wait (`pending`, see pendingAsks), and processOpenItems leaves it out too.
 interface RunRow {
   id: string;
   status: string;
