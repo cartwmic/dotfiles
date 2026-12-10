@@ -257,7 +257,8 @@ class GhSurfaceIsInstalledWithTheRules(unittest.TestCase):
         hook = Runs()
         try:
             (hook.hooks / "gh_surface.py").unlink()
-            for command in ("gh api -X PUT repos/o/r/pulls/5/merge", "gh pr merge 5", "gh pr view 5", "cd /tmp && gh issue list", "env gh pr list", "/usr/bin/gh pr list"):
+            for command in ("gh api -X PUT repos/o/r/pulls/5/merge", "gh pr merge 5", "gh pr view 5", "cd /tmp && gh issue list", "env gh pr list", "/usr/bin/gh pr list",
+                            'bash -c "gh pr merge 5"', "sh -c 'gh pr view 5'", "echo $(gh pr list)", 'g""h pr merge 5', "g\\h pr merge 5", '"gh" pr list', "xargs -n1 gh pr view"):
                 with self.subTest(command=command):
                     done = hook.run(command)
                     self.assertEqual(done.returncode, 2, command)
@@ -270,7 +271,7 @@ class GhSurfaceIsInstalledWithTheRules(unittest.TestCase):
         hook = Runs()
         try:
             (hook.hooks / "gh_surface.py").unlink()
-            for command in ("ls -la", "git status", "echo ghost", "python3 --version"):
+            for command in ("ls -la", "git status", "echo ghost", "python3 --version", "echo github", "ls ~/.config/ghostty", "git log --grep=high"):
                 with self.subTest(command=command):
                     self.assertEqual(hook.run(command).returncode, 0, command)
             self.assertEqual(hook.run("pkill -f x").returncode, 2)  # the pkill check does not need the rules

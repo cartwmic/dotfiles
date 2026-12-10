@@ -573,13 +573,14 @@ def log_refusal(rule, tool, env, cwd=None, matched=None, extra=None, action="ref
 
 GH_SURFACE_MISSING = ("refused in agent sessions: gh_surface.py is missing from the hooks folder, so the gh rules cannot tell what this gh command does. "
                       "Restore ~/.local/share/agent-harness/hooks/gh_surface.py (run dotfiles-apply), then run it again. Commands that do not run gh are not affected.")
-MENTIONS_GH = re.compile(r"(?:^|[\s;&|(){}`/])gh(?:\s|$)")
+MENTIONS_GH = re.compile(r"(?<![A-Za-z0-9_-])gh(?![A-Za-z0-9_-])")  # a `gh` word wherever it sits: after a quote, `bash -c "gh ..."`, `$(gh ...)`, a path
+UNQUOTE = re.compile(r"""['"\\]""")  # `g""h`, `'gh'` and `g\h` all run gh
 
 
 def gh_surface_missing(command, raw):
-    """gh_surface.py is not beside bash_rules.py, so no gh rule can run. The hook fails closed for a command that runs gh (a command that only might: any `gh` word counts) and
+    """gh_surface.py is not beside bash_rules.py, so no gh rule can run. The hook fails closed for a command that runs gh (a command that only might: any `gh` word counts, quoted or inside `bash -c`; a name built by a variable or a script file is not seen, as in the rules) and
     leaves every other command alone, so the shell still works to put the file back. Returns the refusal text, else None."""
-    if not MENTIONS_GH.search(command):
+    if not (MENTIONS_GH.search(command) or MENTIONS_GH.search(UNQUOTE.sub("", command))):
         return None
     tool, cwd = hook_fields(raw)
     log_refusal("gh-surface-missing", tool, os.environ, cwd or os.getcwd(), "gh", None)
