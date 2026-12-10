@@ -11,7 +11,9 @@ starts of `python3 -c`, a proof that a suite's python3 calls reach the server, a
 """
 import json
 import os
+import pty
 import re
+import resource
 import select
 import shutil
 import signal
@@ -346,6 +348,50 @@ class PyforkContract(ServerCase):
         got = self.compare([path], env={"PYTHONIOENCODING": "latin-1"}, served=False)
         self.assertIn(b"caf\xe9", got.stdout)
         self.compare(["-I", path], env={"PYTHONIOENCODING": "latin-1"}, served=False)
+
+    # A call under a resource limit the server lacks (a shell's `ulimit -f`), or with a terminal on its stdio, runs real python3. The probe
+    # prints whether json is loaded: the server preloads it into every worker, and real python3 does not load it at start.
+
+    def test_a_call_under_a_limit_the_server_lacks_runs_real_python3(self):
+        code = ("import resource, sys\nprint('fsize', resource.getrlimit(resource.RLIMIT_FSIZE)[0])\n"
+                "print('json loaded', 'json' in sys.modules)\n")
+        args = ["-c", code]
+
+        def limit():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+        got = subprocess.run([str(self.shim), *args], env=self.env(), cwd=self.work, capture_output=True, timeout=60, preexec_fn=limit)
+        want = subprocess.run([REAL, *args], env=BASE, cwd=self.work, capture_output=True, timeout=60, preexec_fn=limit)
+        self.assertEqual((got.returncode, got.stdout, got.stderr), (want.returncode, want.stdout, want.stderr))
+        self.assertIn(b"fsize 16\n", got.stdout, "the call has the caller's limit")
+        self.assertIn(b"json loaded False", got.stdout, "the call ran in real python3")
+        served = self.shim_run(args).stdout
+        self.assertIn(b"json loaded True", served, "without the limit the call is served")
+        self.assertNotIn(b"fsize 16\n", served)
+
+    def test_a_call_with_a_terminal_on_its_stdio_runs_real_python3(self):
+        args = ["-c", "import sys\nprint('json loaded', 'json' in sys.modules)\n"]
+        self.assertIn(b"json loaded True", self.shim_run(args).stdout, "without a terminal the call is served")
+        self.assertIn(b"json loaded False", self.under_a_terminal(args), "with a terminal it runs real python3")
+
+    def under_a_terminal(self, args):
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execve(str(self.shim), [str(self.shim), *args], self.env())
+            finally:
+                os._exit(127)
+        chunks = []
+        while select.select([fd], [], [], 30)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:   # the terminal closes when the child ends
+                break
+            if not data:
+                break
+            chunks.append(data)
+        os.waitpid(pid, 0)
+        os.close(fd)
+        return b"".join(chunks).replace(b"\r", b"")
 
     def test_descriptor_above_2_falls_back_and_stays_open(self):
         path = self.script("fdpass.py", "import os\nprint('fds', sorted(os.listdir('/proc/self/fd')))\n")

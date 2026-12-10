@@ -11,7 +11,9 @@
  *        (without the define, a call with no CI_PY_FORK_REAL_PYTHON fails with a message)
  *
  * The server takes a call only when its options are among -I -s -P -u, it is a script file or -c CODE, the environment's PYTHON*
- * variables are ones a worker reproduces, and no descriptor above 2 is open (a worker has only the three the client passes).
+ * variables are ones a worker reproduces, no descriptor above 2 is open (a worker has only the three the client passes), and
+ * the call's soft resource limits (LIMITS below) are the server's own. A call with a terminal on descriptor 0, 1 or 2 runs real
+ * python3 here: a worker has no session or process group of the job, so it cannot use that terminal as the job does.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -27,9 +29,15 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* The soft limits a call sends (the server declines a call unless they equal its own: a limit like `ulimit -f` set in this process
+ * does not reach a worker). The order is the server's LIMITS in ci-pyfork-server.py. */
+static const int LIMITS[] = {RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_AS, RLIMIT_NPROC};
+#define N_LIMITS (sizeof LIMITS / sizeof LIMITS[0])
 
 #ifndef CI_PY_FORK_REAL_DEFAULT
 #define CI_PY_FORK_REAL_DEFAULT NULL /* the build's real python3 path; ci-linux.sh passes it with -D */
@@ -157,6 +165,8 @@ int main(int argc, char **argv, char **envp) {
     const char *script = NULL;
     if (!sock || !*sock || !takes_call(argc, argv, &script) || !env_allowed(envp) || !only_std_fds())
         run_real(real, argv);
+    if (isatty(0) || isatty(1) || isatty(2))
+        run_real(real, argv); /* a terminal: see the header */
     if (script) {
         struct stat st;
         if (stat(script, &st) != 0 || !S_ISREG(st.st_mode))
@@ -178,7 +188,15 @@ int main(int argc, char **argv, char **envp) {
     if (connect(s, (struct sockaddr *)&addr, sizeof addr) != 0)
         run_real(real, argv);
 
-    /* The call: u32 payload length, then u32 argc, u32 envc, u32 ignored signals, and NUL-terminated items (cwd, argv, environment). */
+    /* The call: u32 payload length, then u32 argc, u32 envc, u32 ignored signals, N_LIMITS u64 soft limits, and NUL-terminated
+     * items (cwd, argv, environment). */
+    uint64_t lim[N_LIMITS];
+    for (size_t i = 0; i < N_LIMITS; i++) {
+        struct rlimit r;
+        if (getrlimit(LIMITS[i], &r) != 0)
+            run_real(real, argv);
+        lim[i] = (uint64_t)r.rlim_cur;
+    }
     size_t items = strlen(cwd) + 1;
     for (int i = 0; i < argc; i++)
         items += strlen(argv[i]) + 1;
@@ -187,9 +205,10 @@ int main(int argc, char **argv, char **envp) {
         items += strlen(*e) + 1;
         envc++;
     }
-    if (items + 12 > UINT32_MAX)
+    size_t head = 12 + sizeof lim;   /* the payload before the items */
+    if (items + head > UINT32_MAX)
         run_real(real, argv);
-    size_t payload = 12 + items, total = 4 + payload;
+    size_t payload = head + items, total = 4 + payload;
     unsigned char *buf = malloc(total);
     if (!buf)
         run_real(real, argv);
@@ -198,7 +217,8 @@ int main(int argc, char **argv, char **envp) {
     memcpy(buf + 4, &u_argc, 4);
     memcpy(buf + 8, &envc, 4);
     memcpy(buf + 12, &ignored, 4);
-    unsigned char *p = put(buf + 16, cwd);
+    memcpy(buf + 16, lim, sizeof lim);
+    unsigned char *p = put(buf + 4 + head, cwd);
     for (int i = 0; i < argc; i++)
         p = put(p, argv[i]);
     for (char **e = envp; *e; e++)

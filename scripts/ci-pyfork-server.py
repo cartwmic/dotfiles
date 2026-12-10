@@ -9,8 +9,8 @@ ci-pyfork-client.c, the `python3` shim, sends each call: its stdin, stdout and s
 environment. The server forks a worker that runs the call as real python3 would and exits with its status; the client exits with that status.
 
 Wire format. Client to server: a native u32 payload length, then the payload: native u32 argc, u32 envc, u32 ignored (bit 1 SIGTERM, bit 2
-SIGHUP, bit 4 SIGINT: set when the client ignores that signal), then NUL-terminated items: the working directory, argc argv items, envc
-"NAME=value" items. Server to client: a native i32 (the worker's pid, or -1 when the server declines
+SIGHUP, bit 4 SIGINT: set when the client ignores that signal), the client's soft limits for LIMITS as native u64 each, then NUL-terminated
+items: the working directory, argc argv items, envc "NAME=value" items. Server to client: a native i32 (the worker's pid, or -1 when the server declines
 the call and the client runs real python3 itself), then, when the worker has ended, its raw wait status as a native i32.
 
 The server never imports a repo or user module, and never starts a thread (a fork in a threaded process can deadlock). A call it cannot
@@ -25,6 +25,7 @@ import importlib
 import io
 import linecache
 import os
+import resource
 import select
 import signal
 import site
@@ -45,6 +46,10 @@ PREIMPORT = (
 )
 # Environment that changes what a worker's standard streams are. A call is declined unless the client's values equal the server's.
 ENV_MATCH = ("LANG", "LC_ALL", "LC_CTYPE", "PYTHONIOENCODING", "PYTHONUTF8")
+# Resource limits a worker does not inherit from the client (a shell's `ulimit -f` is set in the client, not in the server). A call is
+# declined unless the client's soft limit for each equals the server's. The order matches the client's LIMITS (ci-pyfork-client.c).
+LIMITS = (resource.RLIMIT_CPU, resource.RLIMIT_FSIZE, resource.RLIMIT_CORE, resource.RLIMIT_NOFILE, resource.RLIMIT_AS, resource.RLIMIT_NPROC)
+U64 = (1 << 64) - 1   # resource reports RLIM_INFINITY as -1 and the client sends it as 2**64 - 1
 FLAGS = ("-I", "-s", "-P", "-u")
 CALL_TIMEOUT = 10   # seconds a client may take to send its call
 MAX_PAYLOAD = 1 << 24
@@ -222,10 +227,12 @@ def _fill(conn, buf, n):
 
 
 def _parse_call(payload):
-    if len(payload) < 12:
+    head = 12 + 8 * len(LIMITS)
+    if len(payload) < head:
         raise ValueError("short call")
     argc, envc, ignored = struct.unpack_from("=III", payload, 0)
-    parts = payload[12:].split(b"\0")
+    limits = struct.unpack_from("=%dQ" % len(LIMITS), payload, 12)
+    parts = payload[head:].split(b"\0")
     if len(parts) != argc + envc + 2 or parts[-1]:
         raise ValueError("bad call")
     env = {}
@@ -234,7 +241,8 @@ def _parse_call(payload):
         if not eq or not name:
             raise ValueError("bad environment item")
         env[os.fsdecode(name)] = os.fsdecode(value)
-    return {"cwd": os.fsdecode(parts[0]), "argv": [os.fsdecode(p) for p in parts[1:1 + argc]], "env": env, "ignored": ignored}
+    return {"cwd": os.fsdecode(parts[0]), "argv": [os.fsdecode(p) for p in parts[1:1 + argc]], "env": env, "ignored": ignored,
+            "limits": limits}
 
 
 def _plain_pythonpath(pp, base):
@@ -261,6 +269,8 @@ def _plan(call, cfg):
         return None   # no script or command (stdin is the script), or another option: real python3 runs it
     if any((env.get(k) or "") != snap[k] for k in ENV_MATCH):
         return None
+    if any(resource.getrlimit(r)[0] & U64 != v for r, v in zip(LIMITS, call["limits"])):
+        return None   # e.g. `ulimit -f` in the caller: the worker would not have it, so real python3 runs the call
     if "-I" in flags and any(env.get(k) or snap[k] for k in ("PYTHONIOENCODING", "PYTHONUTF8")):
         return None   # -I ignores these; the server's streams were made with them
     if "-I" not in flags and not _plain_pythonpath(env.get("PYTHONPATH", ""), cfg.base):
