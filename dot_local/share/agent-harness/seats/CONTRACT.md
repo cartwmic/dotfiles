@@ -57,3 +57,18 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
 
 - `seats/seat_policy.py` appends one record per run to `$SEAT_POLICY_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy.jsonl`): `ts`, `run_id`, `script`, `action` (`project`), `outcome` (`ok` or `refused`), `exit_code`, `duration_ms`, `policy_path`, `cells_by_state`, `problems`. A log that cannot be written does not change the exit code.
 - The conformance suite appends one record per run to `$SEAT_POLICY_CONFORMANCE_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy-conformance.jsonl`) and prints it on stderr as `seat-policy-conformance: <json>`: `ts`, `run_id`, `action` (`conformance`), `outcome` (`ok` or `failed`), `tests_run`, `failures`, `errors`, `skipped`, `duration_ms`, `total_cells`, `cells_by_state`, `cells_by_harness`, `failed_tests`, `problems`.
+
+## T3 adapters (run 3 probe)
+
+Source-read, not live. The probe read the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.20261210.6017/t3`) and the model caches `~/.t3/caches/<instance>.json`. It did not start a scratch T3 session, so the two live checks below are still open. Nothing here is built into the template yet.
+
+- **Seat name per instance (`environment`).** Codex: the codex client gets `environment: zc(e.environment ?? process.env)`, so the instance environment reaches it. Antigravity: its ACP launcher gets `environment: T` (the origin of `T` was not traced). Claude: `env: {...Pa(e.environment), ...}`. Pi: no environment wiring found; the only Pi branch reads `launchArgs` (a string), which is the fallback candidate. **Live check still open:** a scratch instance with `environment: [{name:"T3_SEAT", value:"probe"}]` per driver, reading `env` in the session.
+- **Cursor.** The driver id `cursor` is registered (its label is "Grok Build", state dir `CURSOR_CONFIG_DIR`). The `cursor` instance is disabled, not installed and lists no models. Recorded as a limit: `driver: null` until a cursor instance is installed and lists models.
+- **Picker hiding.** Hidden models are not a field of a provider instance. They live in the top-level settings key `providerModelPreferences[<instanceId>] = { hiddenModels: [slug, ...], modelOrder: [slug, ...] }`. Exact slugs only; no wildcard. The two reads are the picker (it filters `hiddenModels`) and the `defaultModelSelection` override (a hidden default is skipped). Nothing else in the bundle reads `hiddenModels`, so a hidden model should still dispatch. **Live check still open:** `agent({model:{instanceId,model}})` on a hidden slug. The template would have to write `providerModelPreferences`, a top-level key the personal script does not own today. That is a change beyond `OWNED=`, so it is a stop-and-report.
+- **Full model lists.** `jq '[.models[].slug]' ~/.t3/caches/<instance>.json`, saved as `tests/t3-hub/fixtures/driver-models/{codex,antigravity,pi}.json` (codex 10, antigravity 8, pi 24). The caches may lag the driver.
+- **Effort options and values** (from each model's `optionDescriptors` in the caches):
+  - `claudeAgent`, option `effort`: `low`, `medium`, `high`, `max` on some models; `xhigh` and `ultrathink` on others.
+  - `antigravity`, option `thought_level`: `low`, `medium`, `high` on some models; `xhigh` added on others.
+  - `codex`, option `reasoningEffort` (so `harnesses.codex.effort_option` is `reasoningEffort`): `low`, `medium`, `high`, `xhigh`, `max`, plus `ultra` on some models.
+  - `pi`, option `thinking`: seven different value sets across models, with `off`, `minimal`, `max` among them.
+  - The set depends on the model, so one list per harness is not safe. A value must be checked against the model that runs, or refused. That choice is open for the lead.
