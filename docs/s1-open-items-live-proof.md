@@ -4,9 +4,9 @@ The lead runs this by hand after the S1 change is merged and applied. It proves,
 
 It stops before the 12 h card. No live card reaches Michael from this runbook. Where each part is proved:
 
-- **Outside proof on live T3, test copy, shortened clock** (the lead's record, `docs/s1-open-items-outside-proof/`): the probe pauses; first sight, the 1 h and 4 h steps, a pause rise, and the clear all reach the scratch threads. The clock is a stand-in. The record's 12 h card is a stand-in too: no `decision` run was started.
-- **Logic of the card:** `tests/t3-workflows/test_watchdog_open_items.py` runs the card's scenarios with stand-in `t3` binaries. It is not a proof against real T3.
-- **Not yet proved against real T3:** the 12 h card shown in `decision-answer list`, with the second and third scans leaving one card. That needs an isolated `t3 serve` run and is open.
+- **The 12 h card, on real T3 (isolated `t3 serve`, code `8dfc35071`):** `docs/s1-open-items-outside-proof/README.md`. The real `decision` workflow opened one card at 12 h 5 min; `decision-answer list` showed it; two more scans left it at one; the card's key, its `item` field and the item's clear all went through real T3. No live card was started.
+- **Arrival at real threads, on live T3 (test copy, shortened clock):** the same record's earlier run at `f4ce897`, in commit `4e7c3e9f0`. First sight, the 1 h and 4 h steps, a pause rise and the clear reached scratch threads. That run predates the thread-title change in `4e7c3e9f`. The isolated server has no threads, so the change to thread delivery is not proved on real T3 at `8dfc35071`. The steps below prove it.
+- **Logic:** `tests/t3-workflows/test_watchdog_open_items.py` runs the scenarios with stand-in `t3` binaries. It is not a proof against real T3.
 - **The real watchdog:** the steps below, after the deploy. They stop before the 12 h card.
 
 ## Before you start
@@ -14,6 +14,7 @@ It stops before the 12 h card. No live card reaches Michael from this runbook. W
 - Tell the Coordinator first. Send one short message to its thread: a live probe `s1-live-probe-*` is running, one 4 h message will arrive in its thread (the 1 h message goes to the lead thread only), and it should not act on it.
 - Applying the change restarts the watchdog. `budget-steward`'s host is down about 2 minutes on a restart. Tell the lead before `dotfiles-apply`.
 - You need one scratch lead thread, `<scratch-lead>`, in `personal hq`.
+- T3 retries a paused run on its own. On the isolated server the probe was retried 5 minutes after its pause, then the gap was 20 minutes (`docs/s1-open-items-outside-proof/README.md`, finding 2). So the probe can pause again, and the lead's thread can get a "paused again" message, before step 5. Before you read step 5 as your resume, check the probe's `pauses` and `updatedAt`.
 - You need one temporary copy of the probe: `~/.t3/workflows/probe_pause.ts`, from `tests/t3-workflows/probe_pause.ts`. Remove it at the end.
 - Back-dating `~/.local/state/agent-ops/open-items.json` must not race a scan. Before each edit, check that `t3 workflow list --status running --json` shows no running `watchdog-hourly` and that `~/.local/state/agent-ops/open-items.lock` is absent. Read `updatedAt`. Write the edited file through a temp file and a rename, only if `updatedAt` has not changed. Trigger the next scan straight after.
 
