@@ -154,8 +154,7 @@ class ShootTest(unittest.TestCase):
 
     def test_a_real_browser_reports_a_load_that_a_script_makes_at_run_time(self):
         real = {"HOME": support.REAL_HOME}
-        if support.run("shoot.py", "--find", env=real).returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         folder = support.scratch_dir()
         page = folder / "design.html"
         page.write_text("<!doctype html><p>x</p><script>var i = new Image(); i.src = 'https://' + 'assets.invalid/a.png'; document.body.append(i);</script>", encoding="utf-8")
@@ -169,9 +168,7 @@ class ShootTest(unittest.TestCase):
 
     def test_a_real_browser_makes_pictures_of_the_asked_size_and_the_dark_one_differs(self):
         real = {"HOME": support.REAL_HOME}
-        found = support.run("shoot.py", "--find", env=real)
-        if found.returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         folder = support.scratch_dir()
         page = folder / "design.html"
         page.write_text("<!doctype html><style>body{background:#fff}@media (prefers-color-scheme:dark){body{background:#123}}</style><p>x</p>", encoding="utf-8")

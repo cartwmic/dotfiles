@@ -1,6 +1,8 @@
 # kgate profile for the dotfiles heavy suites (tests/heavy-gate, about 9 minutes, and tests/workstream-rank). Contract: docs/kgate.md.
 # Run: run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'
-image  = "ghcr.io/cartwmic/kgate@sha256:ff66b5b6b445ca05d1173a0de610122b9c7d094669d42933755de0564e23cd56"
+# The browser variant of the kgate image (cartwmic-homelab-v2 images/kgate, target `browser`): the same base layers as the digest this profile pinned before
+# (ff66b5b6..., one build run), plus Playwright Chromium at /usr/bin/chromium. tests/running-a-design-trial runs a real browser and fails where none is found, so every node needs one.
+image  = "ghcr.io/cartwmic/kgate@sha256:f7ea78b1ba79b114d0c0e3ce7ce103aa4a8123c9bafe99dab455d7424a6a613d"
 # CPU 1 (was 2): job average 0.09 core, p95 0.19, max 0.23; the suites mostly wait (the pod's CPU limit is its 4-CPU slot).
 cpu    = 1
 memory = "512Mi"
