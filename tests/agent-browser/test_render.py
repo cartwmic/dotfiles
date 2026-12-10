@@ -1,6 +1,6 @@
 """The agent-browser pieces as chezmoi renders them for both desktop profiles (real chezmoi, scratch config and HOME).
 Both profiles (personal macOS and Linux, work macOS): the `browse` MCP entry (OpenCode Browse), its mise pin, the download helper and the skill.
-browser-harness is on neither. The agent-chrome launcher: macOS on both profiles, Linux on personal only."""
+browser-harness is on neither. The retired helpers are not managed on any profile and are listed in .chezmoiremove."""
 import functools
 import json
 import os
