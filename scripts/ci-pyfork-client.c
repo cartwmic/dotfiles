@@ -3,10 +3,12 @@
  * (ci-pyfork-server.py) and returns that call's exit status. Every other call runs real python3 in this process.
  *
  * Environment:
- *   CI_PY_FORK_REAL_PYTHON  the real python3, which runs every call the server does not take (required)
+ *   CI_PY_FORK_REAL_PYTHON  the real python3, which runs every call the server does not take (optional: a suite may scrub its
+ *                           environment, so the build bakes the real python3 in, see CI_PY_FORK_REAL_DEFAULT)
  *   CI_PY_FORK_SOCK         the server's socket; unset or unreachable: real python3 runs
  *   CI_PY_FORK_BIN          this shim's path; a worker reports it as sys.executable (optional)
- * Build: cc -O2 -Wall -Wextra -o python3 ci-pyfork-client.c
+ * Build: cc -O2 -Wall -Wextra -DCI_PY_FORK_REAL_DEFAULT='"/usr/bin/python3"' -o python3 ci-pyfork-client.c
+ *        (without the define, a call with no CI_PY_FORK_REAL_PYTHON fails with a message)
  *
  * The server takes a call only when its options are among -I -s -P -u, it is a script file or -c CODE, the environment's PYTHON*
  * variables are ones a worker reproduces, and no descriptor above 2 is open (a worker has only the three the client passes).
@@ -28,6 +30,10 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef CI_PY_FORK_REAL_DEFAULT
+#define CI_PY_FORK_REAL_DEFAULT NULL /* the build's real python3 path; ci-linux.sh passes it with -D */
+#endif
 
 static volatile sig_atomic_t worker = 0;
 
@@ -126,8 +132,10 @@ static unsigned char *put(unsigned char *p, const char *s) {
 
 int main(int argc, char **argv, char **envp) {
     const char *real = getenv("CI_PY_FORK_REAL_PYTHON");
+    if (!real || !*real)
+        real = CI_PY_FORK_REAL_DEFAULT;
     if (!real || !*real) {
-        fputs("ci-pyfork-client: CI_PY_FORK_REAL_PYTHON is not set\n", stderr);
+        fputs("ci-pyfork-client: CI_PY_FORK_REAL_PYTHON is not set and no real python3 was built in\n", stderr);
         return 127;
     }
     const char *sock = getenv("CI_PY_FORK_SOCK");

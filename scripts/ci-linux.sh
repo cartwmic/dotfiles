@@ -260,7 +260,7 @@ fi
 if [ -z "${CI_NO_PYFORK:-}" ] && command -v cc >/dev/null 2>&1; then
   pyfork_real=$(command -v python3)
   pyfork_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pyfork.XXXXXX")
-  if cc -O2 -o "$pyfork_dir/python3" scripts/ci-pyfork-client.c; then
+  if cc -O2 -DCI_PY_FORK_REAL_DEFAULT="\"$pyfork_real\"" -o "$pyfork_dir/python3" scripts/ci-pyfork-client.c; then
     "$pyfork_real" scripts/ci-pyfork-server.py --socket "$pyfork_dir/pyfork.sock" --real-python "$pyfork_real" >"$pyfork_dir/server.out" 2>"$pyfork_dir/server.log" &
     pyfork_pid=$!
     pyfork_waited=0

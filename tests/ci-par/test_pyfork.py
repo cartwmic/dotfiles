@@ -228,6 +228,11 @@ class PyforkContract(ServerCase):
         got = self.compare([self.script("tmp.py", "import tempfile\nprint(tempfile.gettempdir())\n")], env={"TMPDIR": str(tmpdir)})
         self.assertEqual(got.stdout.split(b"\n")[1], str(tmpdir).encode())
 
+    def test_a_worker_starts_without_the_modules_real_python3_does_not_load(self):
+        # Real python3 has not loaded these at start, and session-cost and kgate-split probe sys.modules for them.
+        probe = "import sys\nprint([m for m in ('tempfile', 'tomllib', 'urllib.request') if m in sys.modules])\n"
+        self.compare([self.script("startup.py", probe)])
+
     def test_calls_do_not_leak_into_each_other(self):
         leak = self.script("leak_a.py", "import atexit, os, sys\nos.environ['LEAK_A'] = '1'\nsys.path.insert(0, '/nonexistent-pyfork-leak')\n"
                                         "sys.argv.append('leaked')\natexit.register(print, 'A atexit')\n")
@@ -347,6 +352,22 @@ class PyforkContract(ServerCase):
         env = dict(BASE, PATH=f"{self.shim.parent}{os.pathsep}{BASE['PATH']}", CI_PY_FORK_REAL_PYTHON=REAL)
         got = subprocess.run(["python3", "-c", "import sys; print(sys.executable)"], env=env, cwd=self.work, capture_output=True, timeout=60)
         self.assertEqual(got.stdout, (REAL + "\n").encode(), got.stderr)
+
+
+class ShimScrubbedEnvCall(unittest.TestCase):
+    """The CI shape: the shim is first on PATH, and the call's environment has no CI_PY_FORK_* (a suite can scrub its environment). The shim
+    is built with real python3 baked in, as ci-linux.sh builds it, so the call runs real python3 and exits 0."""
+
+    def test_a_scrubbed_environment_call_runs_real_python3(self):
+        with tempfile.TemporaryDirectory(prefix="pf-scrub-", dir="/tmp") as d:
+            shim = Path(d) / "python3"
+            cc = subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f'-DCI_PY_FORK_REAL_DEFAULT="{REAL}"', "-o", str(shim), str(CLIENT)],
+                                capture_output=True, text=True)
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            env = {"PATH": f"{d}{os.pathsep}{BASE['PATH']}"}
+            got = subprocess.run(["python3", "-c", "import sys; print('scrubbed ok', sys.version_info[0])"], env=env, cwd=d,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual((got.returncode, got.stdout, got.stderr), (0, "scrubbed ok 3\n", ""))
 
 
 # Not discovered by unittest (the names start with bench, not test): no test, and so no skip, is recorded for them. --bench runs them.

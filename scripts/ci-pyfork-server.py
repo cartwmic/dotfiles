@@ -30,16 +30,17 @@ import site
 import socket
 import struct
 import sys
-import tempfile
 import traceback
 import types
 
 # The stdlib a CI python3 call uses, imported once here so that a worker has it without importing it. ci-par-suites.py's list, plus json.
+# Not here: tempfile, tomllib and urllib.request. A real python3 has not loaded them at start, and suites probe sys.modules for them
+# (session-cost and kgate-split); a worker that inherited them would fail those probes. A call that needs them imports them itself.
 PREIMPORT = (
     "argparse", "base64", "contextlib", "csv", "dataclasses", "datetime", "email", "fnmatch", "functools", "glob", "gzip",
     "hashlib", "http.server", "importlib.machinery", "importlib.util", "inspect", "io", "json", "logging", "pathlib", "re",
-    "shutil", "signal", "site", "socket", "sqlite3", "stat", "subprocess", "sysconfig", "tarfile", "tempfile", "textwrap",
-    "threading", "tomllib", "unittest.mock", "urllib.request", "xml.etree.ElementTree", "zipfile",
+    "shutil", "signal", "site", "socket", "sqlite3", "stat", "subprocess", "sysconfig", "tarfile", "textwrap",
+    "threading", "unittest.mock", "xml.etree.ElementTree", "zipfile",
 )
 # Environment that changes what a worker's standard streams are. A call is declined unless the client's values equal the server's.
 ENV_MATCH = ("LANG", "LC_ALL", "LC_CTYPE", "PYTHONIOENCODING", "PYTHONUTF8")
@@ -63,8 +64,6 @@ def main(argv):
     del sys.path[:len(pp.split(os.pathsep)) if pp else 0]
     for name in PREIMPORT:
         importlib.import_module(name)
-    if tempfile.tempdir is not None:
-        raise SystemExit("ci-pyfork-server: tempfile.tempdir was set by the pre-import; a worker would keep the wrong TMPDIR")
     stdio = {}
     for name in ("stdin", "stdout", "stderr"):
         stream = getattr(sys, name)
@@ -306,7 +305,6 @@ def _become(fds, call, plan, cfg, sockets):
     sys.stderr = sys.__stderr__ = _std(2, "stderr", cfg.stdio, unbuffered)
     sys.dont_write_bytecode = not isolated and bool(env.get("PYTHONDONTWRITEBYTECODE"))
     sys.pycache_prefix = None if isolated else (env.get("PYTHONPYCACHEPREFIX") or None)
-    tempfile.tempdir = None   # gettempdir() reads TMPDIR again
     sys.executable = env.get("CI_PY_FORK_BIN") or cfg.real
     sys.orig_argv = call["argv"]
     if "script" in plan:
