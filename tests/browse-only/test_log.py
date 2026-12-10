@@ -62,7 +62,9 @@ class LogCases(HookCase):
         deployed = self.home / ".local/share/agent-harness/hooks"
         deployed.mkdir(parents=True)
         shutil.copy(HOOK, deployed / HOOK.name)
-        (deployed / CORE.name).write_text("def decide(*args, **kwargs):\n    raise RuntimeError('x')\n")
+        (deployed / CORE.name).write_text(
+            "def is_profile_count(*args, **kwargs):\n    return False\n\n"
+            "def decide(*args, **kwargs):\n    raise RuntimeError('x')\n")
         result = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "open https://example.com"}},
                                hook=deployed / HOOK.name)
         self.assert_allowed(result, "raising decide fails open")

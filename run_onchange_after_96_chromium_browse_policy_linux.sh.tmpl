@@ -1,0 +1,82 @@
+#!/bin/sh
+# Installs the managed Chromium policy that force-installs the Browse extension in daily Chromium (personal Linux, .chezmoiignore):
+# /etc/chromium/policies/managed/browse-extension.json, a copy of dot_local/share/chromium-policies/browse-extension.json.
+# Work Mac is left out: /etc/chromium is Linux-only, and installing the Browse extension in the work Mac's browser is a hand step that needs Michael's OK.
+# Policy hash: {{ include "dot_local/share/chromium-policies/browse-extension.json" | sha256sum }}
+#
+# What it does, in order. Any failure stops it with a non-zero exit, so the next apply retries:
+#   1. Skips unless this is Linux.
+#   2. If the root-owned copy already matches the repo file, byte for byte, with mode 0644 and readable, it does nothing (no sudo).
+#   3. Otherwise copies the file into place as root (sudo -n: no password prompt). With no passwordless sudo it stops with the manual command to run.
+#   4. Checks the copy after the install (bytes and mode).
+# Every run appends one JSON line to $XDG_STATE_HOME/agent-harness/chromium-browse-policy.jsonl on exit (outcome: installed, unchanged or error).
+# Test hooks: CHROMIUM_POLICY_ROOT (stands in for /). Tests also put a stub sudo and id first on PATH.
+set -eu
+
+log() { printf '[chromium_browse_policy] %s: %s\n' "$1" "$2"; }
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness"
+log_file="$state_dir/chromium-browse-policy.jsonl"
+script=run_onchange_after_96_chromium_browse_policy_linux.sh
+outcome=
+err=
+
+[ "$(uname -s)" = Linux ] || exit 0
+
+ROOT=${CHROMIUM_POLICY_ROOT:-}
+SRC="$HOME/.local/share/chromium-policies/browse-extension.json"
+DEST_DIR="$ROOT/etc/chromium/policies/managed"
+DEST="$DEST_DIR/browse-extension.json"
+
+now_ms() {
+  ms=$(date +%s%3N 2>/dev/null || :)
+  case "$ms" in
+    ''|*[!0-9]*) printf '%s000' "$(date +%s)" ;;
+    *) printf '%s' "$ms" ;;
+  esac
+}
+json_str() { printf '%s' "$1" | tr -d '\n\r' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+start_ms=$(now_ms)
+
+record() {
+  st=$?
+  trap - EXIT
+  if [ -z "$outcome" ]; then
+    if [ "$st" -eq 0 ]; then outcome=unchanged; else outcome=error; err="failed with status $st"; fi
+  fi
+  end_ms=$(now_ms)
+  if (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
+    printf '{"ts":"%s","duration_ms":%s,"event":"chromium-browse-policy","outcome":"%s","script":"%s","error":"%s"}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$((end_ms - start_ms))" "$outcome" "$script" "$(json_str "$err")" \
+      >> "$log_file" 2>/dev/null || :
+  fi
+  exit "$st"
+}
+trap record EXIT
+
+fail() { outcome=error; err="$1"; log ERROR "$1"; exit 1; }
+
+# mode_ok FILE: true when ls shows exactly -rw-r--r-- (0644), with or without an ACL marker.
+mode_ok() {
+  case "$(ls -ld -- "$1" 2>/dev/null || :)" in
+    -rw-r--r--*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+in_place() { [ -f "$DEST" ] && [ -r "$DEST" ] && mode_ok "$DEST" && cmp -s "$SRC" "$DEST"; }
+
+[ -f "$SRC" ] || fail "$SRC is missing; apply the dotfiles first (it is staged from dot_local/share/chromium-policies)"
+
+if in_place; then
+  outcome=unchanged
+  log INFO "$DEST already matches the repo"
+  exit 0
+fi
+
+as_root=""
+[ "$(id -u)" = 0 ] || as_root="sudo -n"
+if ! $as_root install -d -m 755 "$DEST_DIR" || ! $as_root install -m 644 "$SRC" "$DEST"; then
+  fail "could not install $DEST: this needs passwordless sudo (sudo -n). Run by hand: sudo install -d -m 755 /etc/chromium/policies/managed && sudo install -m 644 $SRC $DEST"
+fi
+in_place || fail "verification failed after install: $DEST does not match $SRC"
+outcome=installed
+log INFO "installed $DEST (Browse extension force-installed in daily Chromium)"

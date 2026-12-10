@@ -7,13 +7,17 @@ description: Use for any task in a web page, as Michael: open or read a site, si
 
 # Using Browse
 
-Browse (`browse` MCP server) drives the agent Chrome (the one at 127.0.0.1:9333, profile ~/.local/share/agent-chrome-profile). Use it by default. Do not
+Browse (`browse` MCP server) drives Michael's daily browser, one browser only: Chromium on personal Linux (`chromium-omarchy`), Chrome on the Mac. It
+does this through the Browse extension in that browser; there is no separate agent browser and no debug port. Use it by default. Do not
 start another browser or tool. {{ if $work }}Work Mac. Never use personal accounts, personal 1Password, Beeper or Gmail. If a site needs a sign-in, a code or an approval you do not have, stop and ask your lead.{{ else }}Personal accounts only; never the work Mac.{{ end }}
 
 ## Start
-1. Call the `status` tool. It lists connected browsers, pairing, tabs, and `nextStep` if something is missing. The relay starts on the first Browse call, and the extension reconnects about 1-2 seconds later. So if `status` says the browser is not connected or `paired-offline` right after that first call, wait about 5 seconds and call `status` again, up to 3 times. If no browser is connected after that: {{ if $mac }}run `agent-chrome` (a Mac has no login unit; nothing restarts it){{ else }}check `systemctl --user status agent-chrome`
-   (or run `agent-chrome`){{ end }}. If `status` still shows no connected browser or no pairing (a new machine or a new agent-chrome profile), run `agent-browse-setup` in the background (it waits up to 3 minutes for the steps below, and a shell shows no output until a command ends; read its output when it ends): it starts the agent Chrome, opens the Web Store page if the extension is missing (neither its service worker nor its folder in the agent Chrome profile), opens the extension settings, runs `browse pair` with the code in a 0600 file (never printed) and ends with `browse status`. It prints the click or typing it cannot do (click Add to Chrome; click Pair with a code, type the code with `agent-desktop type "$(cat <the code file it names>)"`, which keeps the code out of the output, and click Connect); do those with the screen tool below, and it exits non-zero until `browse status` shows connected (agent-harness README, "Agent browser" > "Pair Browse"). {{ if $work }}Do not ask your lead until you have tried that.{{ else }}Do not ask Michael until you have tried that.{{ end }}
-2. Open a page: `execute` with `await page.goto("https://...")`. The result starts with `tab: <id>`.
+1. Call the `status` tool. It lists connected browsers, pairing, tabs, and `nextStep` if something is missing. The relay starts on the first Browse call, and the extension reconnects about 1-2 seconds later. So if `status` says the browser is not connected or `paired-offline` right after that first call, wait about 5 seconds and call `status` again, up to 3 times.
+2. If `status` shows no pairing, the browser is not paired yet. Pairing is `browse pair` run in the daily browser (agent-harness README, "Agent browser" > "Pair Browse"). {{ if $work }}Do not ask your lead until you have tried that; if it still fails, stop and ask your lead.{{ else }}Do not ask Michael until you have tried that; if it still fails, stop and tell Michael.{{ end }}
+3. Open a page: `execute` with `await page.goto("https://...")`. The result starts with `tab: <id>`.
+
+## When a call fails with "The paired browser isn't connected right now"
+Wait a few seconds, then retry that call once. The extension reconnects by itself. If the retry fails with the same message, stop and tell your lead. Do not try to work out why the browser disconnected, and do not start another browser.
 
 ## The tab is the handle
 - Pass that id as `tab` to every later `execute` (and `tabs`). Without `tab`, `page.goto` opens a new tab.
@@ -40,28 +44,11 @@ Browse has no download tool. Use `agent-download`{{ if $work }}, the tool for do
 1. `mark=$(agent-download mark)` before the click.
 2. Click the download in the page with Browse. The click can take up to about 15 seconds to return; that is normal.
 3. `path=$(agent-download wait --mark "$mark")` prints the file's path (exit 1 if nothing arrives in 60 s: `--timeout N` changes it). Use that path; do not guess a file name, and `rm` the file when you are done with it.
-{{- if not $work }}
-
-## Sign in: `agent-login`
-Sign in without the 1Password extension. For each field: click it with Browse (so it has focus), then run `agent-login username <part of the page URL>`, and the same with `password` and `otp`. Then submit with Browse.
-It types the value from the `developer` vault login whose URL has exactly that page's host, and prints only what it typed. If it refuses, it says why (no login for that host, several logins: it lists each title with its id; pick one with `--item <id>`, no field has focus: click the field again).
-Use the 1Password popup (next section) only for passkeys, or when `agent-login` says there is no login for that host.
-{{- end }}
 
 ## Outside the page: `agent-desktop`
 Browse cannot see {{ if $work }}browser dialogs{{ else }}the 1Password popup, passkey prompts or browser dialogs{{ end }}. Use the screen tool (docs/agent-desktop.md):
-1. Make the page's tab the active one and the Chrome window the keyboard-active one: `agent-chrome focus <part of the page URL>`, then `agent-desktop focus {{ if $mac }}"Google Chrome"{{ else }}google-chrome{{ end }}`
-{{- if $mac }}.
-   A Mac may run a second Google Chrome (Michael's own), and `focus` can raise that one. Before you send any keys, check that the frontmost app is the agent Chrome:
-   ```
-   front=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier')
-   agent=$(ps -axo pid=,command= | grep -- '--user-data-dir=.*agent-chrome-profile' | grep -v -- '--type=' | grep -v grep | awk '{print $1}' | head -1)
-   [ "$front" = "$agent" ] && echo front-ok || echo wrong-chrome-in-front
-   ```
-   If it says `wrong-chrome-in-front`, send nothing and tell Michael.
-{{- else }}
-   (a floating 1Password desktop window can sit on top; the second command fixes that).
-{{- end }}
+1. Make the page's tab the active one, then the browser window the keyboard-active one: `agent-desktop focus {{ if $mac }}"Google Chrome"{{ else }}chromium{{ end }}`
+   (raises {{ if $mac }}Chrome{{ else }}Chromium{{ end }} over any floating {{ if $work }}window{{ else }}1Password desktop window{{ end }}).
 {{- if $work }}
 2. `agent-desktop shot /tmp/x.png` and read the image. Escape closes a dialog: `agent-desktop key Escape`.
 Keep screen input short: every agent on the desktop shares it. If `agent-desktop` exits 1 and names a permission, stop and tell Michael.

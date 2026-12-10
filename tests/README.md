@@ -45,7 +45,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 
 | Folder | What it covers |
 | --- | --- |
-| `tests/agent-browser/` | The `agent-browse-setup` script and the agent-chrome service. |
+| `tests/agent-browser/` | Browse render, skill and wrapper, `agent-download`, the retirement of agent-chrome (`test_retire_agent_chrome.py`) and the managed Chromium policy installer (`test_chromium_policy.py`). |
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
 | `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |

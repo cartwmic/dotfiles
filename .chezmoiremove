@@ -261,6 +261,18 @@ bin/herdr-jump
 # here, and that line must come out again on any later re-land (tests/t3-hub fails while a canonical skill is also listed in this file).
 .claude/fleet/worker/.claude/skills/hindsight-memory
 
+# Retired 2026-12-10: the agent Chrome (one browser now: the daily browser through Browse). Source deletion alone leaves the deployed files, and
+# .chezmoiremove runs before the run_once_after_78_retire_agent_chrome.sh step that stops and disables agent-chrome.service. The profile
+# ~/.local/share/agent-chrome-profile (sign-ins, cookies) is kept and is never listed here. Prune once every machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/agent-login
+{{   if eq .chezmoi.os "linux" -}}
+.config/systemd/user/agent-chrome.service
+{{   end -}}
+{{ end -}}
+.local/bin/agent-chrome
+.local/bin/agent-browse-setup
+
 # Retired 2026-12-09: the seat table as a rendered file (seats/models.json, built from seats.json). Seat models now live in the unmanaged
 # ~/.config/agent-harness/seat-models.json, which chezmoi creates once and never overwrites. Source deletion alone leaves the deployed copy.
 # Personal only: the work profile's .chezmoiignore already excludes seats/**, so the work Mac never had the file and nothing is removed there.
