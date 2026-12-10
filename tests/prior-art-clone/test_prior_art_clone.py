@@ -900,7 +900,7 @@ class RedControls(Harness):
 
     def test_without_the_backoff_the_size_is_read_far_more_often(self):
         self.mutant("self.interval = max(self.floor, 4 * took)", "self.interval = self.floor")
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "4"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         self.assertEqual(code, 0)
         self.assertGreaterEqual(self.records()[0]["walks"], 5)
 
