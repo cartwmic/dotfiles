@@ -403,6 +403,8 @@ How it works: `browse mcp` is a stdio proxy that starts a relay (`127.0.0.1:1998
 
 <a id="browse-pair"></a>**Pair Browse (once per machine).** Pairing is `browse pair` run in the daily browser. On personal Linux the managed policy force-installs the extension when Chromium starts, so only the pairing is left: check `browse status` (Extension: connected, a browser id) and `browse pair --list`. On the Mac, install the Browse extension in Google Chrome by hand (Web Store), then `browse pair`. Pairing needs a person at the browser. Revoke an old pairing with `browse pair --revoke <id>`.
 
+**Browse options (once per browser, after pairing).** Two options in the Browse extension: agent tabs open in their own window, and close after 10 minutes idle (the `using-browse` skill relies on the idle close). They live in the extension's own settings, not in dotfiles, so an apply does not set them; they are set by hand in the daily browser and the merge report of the change that retired agent Chrome says whether that was done.
+
 **Downloads: `agent-download`.** Browse has no download tool. The daily browser puts a click's download in its download folder, and `agent-download` watches that folder: `mark`, then `wait --mark` returns the new file's path.
 
 **The 1Password popup: `agent-desktop`.** Browse cannot see it. `agent-desktop focus chromium` (Linux) or `agent-desktop focus "Google Chrome"` (Mac) raises the daily browser's window first; then `agent-desktop key x ctrl shift` (Linux) or `agent-desktop key x cmd shift` (Mac) opens the popup. See [agent-desktop](../../../docs/agent-desktop.md).
