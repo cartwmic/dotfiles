@@ -173,6 +173,7 @@ workflow(
       mainThreadId: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
       timeout: Schema.optionalKey(Schema.String),
+      item: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
   },
@@ -188,12 +189,15 @@ workflow(
       mainThreadId?: string;
       notifyThreadId?: string;
       timeout?: string;
+      item?: string;
     },
     run?: { id: string },
   ) {
     const key = String(payload.key);
     const runId = String(run?.id ?? key);
     const urgent = payload.urgent === true;
+    // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
+    const itemKey = String(payload.item ?? "").trim();
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
     const normChoices = normaliseChoices(payload.choices);
     const wantMain = String(payload.mainThreadId ?? "").trim();
@@ -240,7 +244,7 @@ workflow(
       "log-opened",
       { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
       Effect.gen(function* () {
-        row({ outcome: "opened", urgent, ...(droppedLinks > 0 ? { droppedLinks } : {}) });
+        row({ outcome: "opened", urgent, ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });
         return { startedAtMs: Date.now() };
       }),
     );
@@ -248,7 +252,7 @@ workflow(
     const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
       title: `${key}: ${payload.decision} Recommendation: ${payload.recommendation}`,
       kind: "decision",
-      data: { key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, urgent, choices: normChoices },
+      data: { key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, urgent, choices: normChoices, ...(itemKey !== "" ? { item: itemKey } : {}) },
       choices: normChoices,
       notify: false,
     };

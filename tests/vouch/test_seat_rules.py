@@ -123,6 +123,21 @@ class SeatRules(unittest.TestCase):
         self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "decision", "signals the gate's run when Michael answers", "never signal an owner gate yourself"))
         self.need("coordinator", ("lead forwards owner gates here)",))
 
+    def test_a_lead_clears_its_own_paused_run_without_waiting_for_the_coordinator(self):
+        # S1 (open items): the owner is told first, and may resume or cancel its paused run itself (Michael approved this).
+        self.need("lead", ("When you are told your run is paused, resume it (`t3 workflow resume <run id>`), cancel it (`t3 workflow cancel <run id>`), or say in one line why neither.", "Do not wait for the Coordinator: a paused run is yours to restart"))
+
+    def test_a_lead_reads_a_decision_answer_with_the_coordinators_who_answered_text_word_for_word(self):
+        # The lead's copy is the Coordinator's line 22 from "His answer returns" to "real pick.", unchanged: the who-answered rule is one rule in two seats.
+        coordinator = rules("coordinator")
+        start = coordinator.index("His answer returns to your thread as")
+        end = coordinator.index("never treat the flagged choice as a real pick.", start) + len("never treat the flagged choice as a real pick.")
+        self.need("lead", (coordinator[start:end],))
+
+    def test_the_coordinator_puts_the_item_key_in_a_card_it_opens_by_hand(self):
+        # S1: a hand-opened card for a paused run or a gate carries `item`, so the watchdog marks the item carded and opens no second card.
+        self.need("coordinator", ('put `"item":"<item key>"` in its JSON input', "The watchdog then sees the card, marks the item carded and never opens a second card for it."))
+
 
 REAL = rule_tiers.REPO
 

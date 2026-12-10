@@ -132,6 +132,13 @@ const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '
 fs.writeFileSync(t3ListFile, '');
 process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
 process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+// S1 open items: the paused-run list and the decision-card list come from these files (an empty list each), never from `t3`, so a scenario with no paused run writes no open-item row.
+const openPausedListFile = path.join(tmpRoot, 't3-paused-list.json');
+fs.writeFileSync(openPausedListFile, '[]');
+process.env.WATCHDOG_T3_PAUSED_LIST_FILE = openPausedListFile;
+const openQuestionsFile = path.join(tmpRoot, 't3-questions.json');
+fs.writeFileSync(openQuestionsFile, '[]');
+process.env.WATCHDOG_T3_QUESTIONS_FILE = openQuestionsFile;
 process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
 process.env.WATCHDOG_TRACE_PATH = tracePath;
 process.env.WATCHDOG_TRIAGE_BIN = triageOk();
@@ -1412,12 +1419,14 @@ const defectFailure = { _tag: 'Failure', cause: 'TypeError: Cannot read properti
 const dieObject = { _tag: 'Failure', cause: { _tag: 'Die', defect: 'boom' } };
 
 function reset() {
-  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl')]) fs.rmSync(f, { force: true });
+  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl'), path.join(opsDir, 'open-items.json'), path.join(opsDir, 'open-items.lock')]) fs.rmSync(f, { force: true });
   fs.writeFileSync(t3EnvListFile, '[]');
   process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
   fs.writeFileSync(t3ListFile, '');
   process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
   process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
+  fs.writeFileSync(openPausedListFile, '[]');
+  fs.writeFileSync(openQuestionsFile, '[]');
   process.env.WATCHDOG_TRIAGE_BIN = triageOk();
   fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
   timers.all.length = 0;
@@ -1454,8 +1463,8 @@ if (!wdRows().some((r) => r.action === 'scheduled-run' && r.outcome === 'healthy
 // its own rows (the scan and the healthy line) never count as failures on the next run
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'second quiet hour');
 
-// 2. A paused or failed T3 run: the scan is on disk before the question is asked, triage runs once, the outcome is an alert.
-for (const status of ['paused', 'failed']) {
+// 2. A failed T3 run: the scan is on disk before the question is asked, triage runs once, the outcome is an alert. A paused run is an open item, not a crash (2b below).
+for (const status of ['failed']) {
   reset();
   fs.writeFileSync(t3ListFile, `a1b2c3d4e5f6  completed  change  change fine\nf0e1d2c3b4a5  ${status}  change  change f1-3-run  agent implement\n`);
   let seenAtAsk;
@@ -1477,6 +1486,12 @@ for (const status of ['paused', 'failed']) {
   if (!done || done.triageOk !== true || done.candidateCount !== 1) fail(`${status}: alert row: ${JSON.stringify(done)}`);
 }
 
+// 2b. A paused run is not a crash: nothing is counted, triaged or asked here. Its owner is told by processOpenItems (stalled-items.ts), which test_watchdog_open_items.py covers.
+reset();
+fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  paused  change  change f1-3-run  agent implement\n');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a paused run: healthy');
+same([scans()[0].crashedRuns, calls(triageCalls).length, asks.length], [0, 0, 0], 'a paused run: crashedRuns 0, no triage, no question');
+
 // 3. `t3 workflow list` itself failing is a crash: fail closed, never healthy.
 for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', 'echo boom >&2; exit 3'), 'is missing': '/nonexistent/t3' })) {
   reset();
@@ -1491,43 +1506,59 @@ for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', '
 reset();
 process.env.WATCHDOG_T3_LIST_FILE = '';
 const jsonList = (...runs) => JSON.stringify(runs.map(([status, workflow], n) => ({ runId: `aa11bb22cc3${n}ffffffffffffffffff`, workflow, version: 1, title: 'x', status })));
-process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'change'], ['paused', 'vouch'], ['waiting', 'watchdog-hourly'])}'`);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'change'], ['failed', 'vouch'], ['paused', 'change'], ['waiting', 'watchdog-hourly'])}'`);
 const viaBin = await runAsync(WD, {});
 neverHealthy('t3 list via binary', viaBin);
-same(scans()[0].crashedRuns, 1, 't3 list via binary: crashedRuns (paused counts, waiting does not)');
+same(scans()[0].crashedRuns, 1, 't3 list via binary: crashedRuns (failed counts; paused and waiting do not)');
 if (!scans()[0].detail.includes('vouch') || scans()[0].detail.includes('watchdog-hourly')) fail(`t3 list via binary: wrong runs named: ${scans()[0].detail}`);
-// Every ten minutes, one fault is one alert. A run that stays paused is alerted on once, not on every scan; it alerts again after it leaves the list, and a second paused run alerts on its own.
+// A paused run never alerts the watchdog: it stays healthy on every scan, however long it stays paused or however often it pauses (processOpenItems tells the owner; see test_watchdog_open_items.py).
 reset();
+const alertsNow = (what, r) => { if (!String(r.result.outcome).startsWith('alerted:') || r.result.candidateCount <= 0) fail(`${what}: expected an alert, got ${JSON.stringify(r.result)}`); };
 const stuck = (...ids) => JSON.stringify(ids.map((id) => ({ runId: id + 'ffffffffffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status: 'paused' })));
 fs.writeFileSync(t3ListFile, stuck('aa11bb22'));
-neverHealthy('a run paused for the first time', await runAsync(WD, {}));
-const alertsNow = (what, r) => { if (!String(r.result.outcome).startsWith('alerted:') || r.result.candidateCount <= 0) fail(`${what}: expected an alert, got ${JSON.stringify(r.result)}`); };
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a run paused for the first time');
 for (let again = 1; again <= 3; again++) same((await runAsync(WD, {})).result.outcome, 'healthy', `the same run still paused, scan ${again + 1}`);
-same(asks.length, 1, 'one paused run over four scans: questions asked');
-same(scans().map((s) => s.crashedRuns), [1, 0, 0, 0], 'one paused run over four scans: crashedRuns per scan');
+same(asks.length, 0, 'one paused run over four scans: questions asked');
+same(scans().map((s) => s.crashedRuns), [0, 0, 0, 0], 'one paused run over four scans: crashedRuns per scan');
 fs.writeFileSync(t3ListFile, stuck('aa11bb22', 'cc33dd44'));
-alertsNow('a second run paused', await runAsync(WD, {}));
-if (!scans().slice(-1)[0].detail.includes('cc33dd44') || scans().slice(-1)[0].detail.includes('aa11bb22')) fail(`the second alert names only the new run: ${scans().slice(-1)[0].detail}`);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a second run paused');
 fs.writeFileSync(t3ListFile, '[]');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'both runs left the list');
 fs.writeFileSync(t3ListFile, stuck('aa11bb22'));
-alertsNow('the first run paused again after it left the list', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the first run paused again after it left the list');
 // a run that resumes and pauses again between two scans is a new fault: T3 counts its pauses, and the count is part of what the watchdog remembers
 reset();
 const pausedTimes = (n) => JSON.stringify([{ runId: 'ee55ff66ffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status: 'paused', pauses: n }]);
 fs.writeFileSync(t3ListFile, pausedTimes(1));
-neverHealthy('a run paused once', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a run paused once');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same pause on the next scan');
 fs.writeFileSync(t3ListFile, pausedTimes(2));
-alertsNow('the run resumed and paused again (pause count 2)', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the run resumed and paused again (pause count 2)');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the second pause on the next scan');
-// ...and so is a new failure detail, or a paused run that goes on to fail
+// a failed run alerts once per state: a new failure detail is a new state, and a paused run that then fails is a failed run
 const withDetail = (status, detail) => JSON.stringify([{ runId: 'ee55ff66ffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status, pauses: 2, detail }]);
 fs.writeFileSync(t3ListFile, withDetail('paused', 'step-a failed'));
-alertsNow('the same pause with a different failure', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same pause with a different failure: paused, so healthy');
 fs.writeFileSync(t3ListFile, withDetail('failed', 'step-a failed'));
 alertsNow('a paused run that then failed', await runAsync(WD, {}));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the failed run on the next scan');
+// A failed run alerts once per state, and each of these transitions alerts again: a second failed run alerts on its own and names only itself; a failed run
+// alerts again after it has left the list and come back; and a failed run whose failure detail changes is a new state.
+reset();
+const failedList = (...rows) => JSON.stringify(rows.map(([id, detail]) => ({ runId: id + 'ffffffffffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status: 'failed', detail })));
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-a failed']));
+alertsNow('a run failed', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a failed run: the same failure on the next scan');
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-a failed'], ['cc33dd44', 'step-a failed']));
+alertsNow('a second failed run', await runAsync(WD, {}));
+if (!scans().slice(-1)[0].detail.includes('cc33dd44') || scans().slice(-1)[0].detail.includes('aa11bb22')) fail(`the second failed alert names only the new run: ${scans().slice(-1)[0].detail}`);
+fs.writeFileSync(t3ListFile, '[]');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'both failed runs left the list');
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-a failed']));
+alertsNow('the first run failed again after it left the list', await runAsync(WD, {}));
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-b failed']));
+alertsNow('the same run with a different failure detail', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the new failure detail on the next scan');
 // the memory is bounded: an id that leaves the list, and a log row older than the window, are forgotten
 fs.writeFileSync(t3ListFile, '[]');
 await runAsync(WD, {});
@@ -1554,7 +1585,7 @@ same(scans()[0].workflowFailures, 1, 'only the row inside the window counts');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same failure row on the next scan');
 // a JSON list file works like the binary; so does the plain text one
 reset();
-fs.writeFileSync(t3ListFile, jsonList(['paused', 'change']));
+fs.writeFileSync(t3ListFile, jsonList(['failed', 'change']));
 neverHealthy('t3 list JSON file', await runAsync(WD, {}));
 // invalid output from the real command fails closed
 for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'echo "[not json"', 'prints a JSON object': 'echo \'{"runs":[]}\'', 'prints nothing and exits non-zero': 'exit 4' })) {
@@ -1793,7 +1824,7 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
   const server = http.createServer((req, res) => {
     hits += 1;
     res.setHeader('content-type', 'application/json');
-    res.end(req.url === '/triage' ? JSON.stringify(okVerdict) : jsonList(['paused', 'vouch']));
+    res.end(req.url === '/triage' ? JSON.stringify(okVerdict) : jsonList(['failed', 'vouch']));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
@@ -1810,9 +1841,9 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
   server.close();
   same(hits, 2, 'the stand-in t3 and triage helper both reached the server while the watchdog waited on them');
   neverHealthy('t3 list that calls back into the event loop', r);
-  same(scans()[0].crashedRuns, 1, 'the paused run came back from the HTTP answer, not from a timeout');
+  same(scans()[0].crashedRuns, 1, 'the failed run came back from the HTTP answer, not from a timeout');
   same(r.result.triage, 'ok', 'triage answered through the event loop');
-  // No clock check: a blocking call would deadlock the stand-ins until their timeouts killed them, so the paused run and the 'ok' triage above
+  // No clock check: a blocking call would deadlock the stand-ins until their timeouts killed them, so the failed run and the 'ok' triage above
   // could not come back. Those are the condition. A 4000 ms bar failed a correct watchdog at 34486 ms in a loaded CI_OLD_SUITE=1 pod.
 }
 
@@ -2131,10 +2162,10 @@ const infoStop = async (what, rows, prep = () => {}) => {
 // (c) a paused or failed run no longer forces a card when the triage said info and suggested ack: the stop is logged with crashedRuns on the row, nothing is asked
 {
   const { r } = await infoStop('crashed run', routine(), () => pausedList('Missing key\n  at ["value"]["x"]'));
-  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 1], 'info + paused defect: logged, crashedRuns still counted');
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + paused defect: logged, not a crash');
   same(asks.map((a) => a.name), [], 'info + paused defect: no card');
   const row = wdRows().find((x) => x.outcome === 'info-logged');
-  if (!row || row.crashedRuns !== 1 || row.triageAction !== 'ack') fail(`info-logged row must keep crashedRuns for observability: ${JSON.stringify(row)}`);
+  if (!row || row.crashedRuns !== 0 || row.triageAction !== 'ack') fail(`info-logged row must show the paused run as not a crash: ${JSON.stringify(row)}`);
   const f = await infoStop('failed run', routine(), () => pausedList('', 'failed'));
   same([f.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'info + a failed run: logged, no card');
   // an info verdict that suggests more than an ack still asks, crashed runs or not
@@ -2151,13 +2182,13 @@ const infoStop = async (what, rows, prep = () => {}) => {
   const { r } = await infoStop('paused on an ask', [...routine(), asked], () => pausedList('approve-plan'));
   same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + a run paused on an unanswered ask: logged, not alerted');
   same(asks.map((a) => a.name), [], 'info + a run paused on an unanswered ask: no card');
-  // answered: the same paused run is no expected wait any more, so it is counted as a crash; the info stop is still only logged (the count stays on the row for the owner to read)
+  // answered: the same paused run is no longer an expected wait, but it is still a paused run, so it is an open item and not a crash; the info stop is logged, nothing is asked
   const answered = { ...asked, utc: iso(4000), outcome: 'ask-answered', choice: 'approve' };
   const b = await infoStop('paused after the ask was answered', [...routine(), asked, answered], () => pausedList('approve-plan'));
-  same([b.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'paused after the ask was answered: counted as a crash, logged, no card');
-  // another ask's name does not excuse it
+  same([b.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 0, 0], 'paused after the ask was answered: not a crash, logged, no card');
+  // another ask's name does not excuse it, and it is not a crash either: the paused run is an open item
   const c = await infoStop('paused on another ask', [...routine(), asked], () => pausedList('approve-merge'));
-  same([c.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'paused on a different ask than the one notified: counted as a crash, logged, no card');
+  same([c.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 0, 0], 'paused on a different ask than the one notified: not a crash, logged, no card');
   // a run `waiting` on an ask was never counted
   const w = await infoStop('waiting', routine(), () => pausedList('approve-plan', 'waiting'));
   same([w.r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'a waiting run is not a crash');
@@ -3279,6 +3310,121 @@ if (process.env.REAL_WORKFLOWS_LOG) {
   writeJsonl(wfLog, kept);
   await runAsync(WD, {});
   same(churnKeys(), ['vouch|ci-speed-findings|ci-speed-findings.html', 'vouch|dotfiles-gardening-prs|pr-triage.md', 'vouch|dotfiles-gardening-report|report.md', 'vouch|paused-inventory-triage|triage.html', 'vouch|steward-architecture-design|DESIGN.md', 'vouch|steward-architecture-requirements|REQUIREMENTS.md'], 'real log: the six targets that churn at 06:10Z');
+}
+
+// 13. Open items through the real watchdog (S1, stewards.ts, processOpenItems): a paused run is tracked and told to its lead at first sight, in the scan that finds it, and is
+// not counted as a crashed run; `STEWARD_WATCHDOG_OPEN=0` in watchdog.env stops the message and keeps the item, and taking it out sends the first sight; a run that resumes and
+// runs keeps its first sight, and a re-pause on the same step is told to the lead without a second first sight. `t3` is a stand-in that answers `workflow show` from a file per run.
+fresh12();
+{
+  const wdShowDir = path.join(tmpRoot, 'wd-show');
+  fs.mkdirSync(wdShowDir, { recursive: true });
+  process.env.WATCHDOG_T3_LIST_FILE = '';
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-open', [
+    'case "$1 $2" in',
+    `  "workflow show") f='${wdShowDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
+    `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
+    `  "workflow list") echo '${jsonList(['paused', 'change'])}' ;;`,
+    '  *) exit 9 ;;',
+    'esac',
+  ].join('\n'));
+  const pausedFile = path.join(tmpRoot, 'wd-paused.json');
+  process.env.WATCHDOG_T3_PAUSED_LIST_FILE = pausedFile;
+  const setRuns = (rows) => {
+    for (const [id, status] of rows) {
+      const step = { name: 'agent implement', status: status === 'paused' ? 'paused' : 'running', attempts: 3, detail: 'Missing key' };
+      fs.writeFileSync(path.join(wdShowDir, `${id}.json`), JSON.stringify({ run: { id, workflow: 'change', status, endedAt: null }, steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'lead-wd' } }, step] }));
+    }
+    fs.writeFileSync(pausedFile, JSON.stringify(rows.filter((r) => r[1] === 'paused').map(([id, , pauses]) => ({ runId: id, workflow: 'change', status: 'paused', pauses, detail: '' }))));
+  };
+  const leadSends = () => sends().filter((x) => x.args[2] === 'lead-wd');
+  const itemsNow = () => JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
+
+  setRuns([['wd-open-1', 'paused', 1]]);
+  const first = await runAsync(WD, {});
+  same([first.result.outcome, first.result.triage, first.result.candidateCount], ['healthy', 'skipped', 0], 'a paused run is not a watchdog candidate (no crashedRuns, no triage)');
+  const firstSent = leadSends();
+  same(firstSent.length, 1, 'the first sight goes to the lead thread in the same scan');
+  if (!firstSent[0].stdin.includes('Your run is paused.') || !firstSent[0].stdin.includes('t3 workflow resume wd-open-1')) fail(`the first sight lacks its text: ${firstSent[0].stdin}`);
+  same(itemsNow()['wd-open-1:agent-implement'].owner, 'lead-wd', 'the item is tracked for the lead');
+
+  // The way back, read by the real watchdog from watchdog.env: nothing is sent for a new paused run while it is off, and the list still takes the run.
+  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_OPEN=0\n');
+  setRuns([['wd-open-1', 'paused', 1], ['wd-open-2', 'paused', 1]]);
+  const before2 = leadSends().length;
+  const off = await runAsync(WD, {});
+  same([off.result.outcome, off.result.candidateCount], ['healthy', 0], 'the switch does not change the watchdog result');
+  same(leadSends().length - before2, 0, 'watchdog.env STEWARD_WATCHDOG_OPEN=0 still sent a message');
+  same(itemsNow()['wd-open-2:agent-implement'].toldPauseCount, 0, 'the list did not take the new run while the switch was off');
+  fs.rmSync(envFile, { force: true });
+  const on = await runAsync(WD, {});
+  same(on.result.candidateCount, 0, 'the watchdog is healthy with the switch back on');
+  const sentOn = leadSends().slice(before2);
+  same(sentOn.length, 1, 'taking the switch out sends the first sight of the new run, once');
+  if (!sentOn[0].stdin.includes('Run: change wd-open-2')) fail(`the first sight is not for the new run: ${sentOn[0].stdin}`);
+
+  // A resumed run that is running keeps its clock and gets no message; when it pauses again on the same step, the lead is told it paused again, and the first sight is not repeated.
+  const firstSeen = itemsNow()['wd-open-1:agent-implement'].firstSeen;
+  setRuns([['wd-open-1', 'running', 1]]);
+  const beforeRun = leadSends().length;
+  await runAsync(WD, {});
+  same(leadSends().length - beforeRun, 0, 'a resumed run that is running was sent about');
+  same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resumed run that is running lost its first sight');
+  setRuns([['wd-open-1', 'paused', 2]]);
+  await runAsync(WD, {});
+  const again = leadSends().slice(beforeRun);
+  same(again.length, 1, 'a re-pause on the same step is told to the lead once');
+  if (!again[0].stdin.includes('Your paused run paused again (pause 2).')) fail(`the re-pause message lacks its text: ${again[0].stdin}`);
+  same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resume-and-fail reset the clock');
+  fs.rmSync(envFile, { force: true });
+}
+
+
+// 14. The wrapper's ask rows through the real pendingAsks (stewards.ts), read from the real workflows.jsonl. A paused run that waits on an unanswered ask is a gate (S2): it is left out of
+// the open items, nothing is sent about it, and no item is written. Once the ask is answered, the same run is tracked and its first sight goes to its lead. A paused run on another
+// ask name is never left out, whatever the unanswered ask is.
+fresh12();
+{
+  const askShowDir = path.join(tmpRoot, 'ask-show');
+  fs.mkdirSync(askShowDir, { recursive: true });
+  process.env.WATCHDOG_T3_LIST_FILE = '';
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-ask', [
+    'case "$1 $2" in',
+    `  "workflow show") f='${askShowDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
+    `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
+    `  "workflow list") echo '[]' ;;`,
+    '  *) exit 9 ;;',
+    'esac',
+  ].join('\n'));
+  const askPausedFile = path.join(tmpRoot, 'ask-paused.json');
+  process.env.WATCHDOG_T3_PAUSED_LIST_FILE = askPausedFile;
+  // A paused run: its detail is the ask it waits on (T3's list detail), its lead is lead-ask.
+  const setPaused = (...rows) => {
+    for (const [id, ask] of rows) {
+      fs.writeFileSync(path.join(askShowDir, `${id}.json`), JSON.stringify({ run: { id, workflow: 'change', status: 'paused', endedAt: null }, steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'lead-ask' } }, { name: 'agent implement', status: 'paused', attempts: 1, detail: 'Missing key' }] }));
+    }
+    fs.writeFileSync(askPausedFile, JSON.stringify(rows.map(([id, ask]) => ({ runId: id, workflow: 'change', status: 'paused', pauses: 1, detail: ask }))));
+  };
+  const askRow = (outcome, ask) => ({ utc: iso(1000), workflow: 'change', run: 'ask-run', stage: 'ask-owner', outcome, ask, notified: outcome === 'ask-notified' });
+  const itemsAsk = () => JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
+  const leadSendsAsk = (runId) => sends().filter((x) => x.args[2] === 'lead-ask' && x.stdin.includes(`Run: change ${runId}`));
+
+  // 1. ask-p waits on an unanswered approve-plan; ask-m is paused on approve-merge, which nobody asked
+  writeJsonl(wfLog, [askRow('ask-notified', 'approve-plan')]);
+  setPaused(['ask-p', 'approve-plan'], ['ask-m', 'approve-merge']);
+  const s1 = await runAsync(WD, {});
+  same([s1.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'paused runs are never crashed runs');
+  same(Object.keys(itemsAsk()), ['ask-m:agent-implement'], 'the run waiting on an unanswered question is left out; the other paused run is tracked');
+  same(leadSendsAsk('ask-p').length, 0, 'the run waiting on an unanswered question was sent about');
+  same(leadSendsAsk('ask-m').length, 1, 'the run on another question is told at first sight, once');
+
+  // 2. the question is answered: ask-p is no longer excused, so it is tracked and its first sight goes to the lead
+  writeJsonl(wfLog, [askRow('ask-notified', 'approve-plan'), askRow('ask-answered', 'approve-plan')]);
+  const s2 = await runAsync(WD, {});
+  same([s2.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'answered: still no crashed run');
+  same(Object.keys(itemsAsk()).sort(), ['ask-m:agent-implement', 'ask-p:agent-implement'], 'answered: the run is tracked');
+  same(leadSendsAsk('ask-p').length, 1, 'answered: the first sight goes to the lead once');
+  same(leadSendsAsk('ask-m').length, 1, 'answered: the other run is not told again');
 }
 
 console.log(JSON.stringify({ ok: true }));
