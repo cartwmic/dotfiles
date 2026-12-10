@@ -97,6 +97,15 @@ class Hook(unittest.TestCase):
                 self.assertEqual(self.hook.run(command).returncode, 2)
         self.assertEqual(self.hook.run("gh api repos/o/r/pulls/5/merge").returncode, 0)  # a GET asks whether it is merged
 
+    def test_the_last_method_flag_decides_and_a_read_of_a_dotted_path_still_passes(self):
+        """gh keeps the last repeated -X / --method, so `-X GET -X PUT` is a PUT. A GET writes nothing, so a GET whose path has `..` or `%` passes as it did on main; the same
+        path with a write method is refused, because the table cannot read it."""
+        for command in ("gh api -X GET -X PUT repos/o/r/pulls/5/merge", "gh api --method GET --method PUT repos/o/r/pulls/5/merge", "gh api -X PUT repos/o/r/pulls/5/%2e%2e/merge"):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook.run(command).returncode, 2)
+        self.assertEqual(self.hook.run("gh api -X PUT -X GET repos/o/r/pulls/5/merge").returncode, 0)
+        self.assertEqual(self.hook.run("gh api repos/o/r/pulls/5/%2e%2e/merge").returncode, 0)
+
     def test_issue_edit_text_is_refused_and_points_at_issue_890(self):
         """Decision 6868 (leave `gh issue edit` bodies allowed until issue-open can edit) is reversed by decision 7032: the refusal stands until `issue-open --edit` lands."""
         for rid in ISSUE_EDIT_TEXT:
