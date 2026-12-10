@@ -67,22 +67,20 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
   - `driver`: the T3 driver id, or `null` when T3 has no driver for the harness (Claude, Cursor).
   - `prefix`: the instance id is `<prefix><seat>`, for example `codex-seat-builder`.
   - `os`: the `.chezmoi.os` values the instances are made on (`linux`, `darwin`).
-  - `seat_env`: `T3_SEAT` when the seat name reaches the session through the instance environment. `launch_arg` means the carrier is not chosen, so no instance is written.
+  - `seat_env`: how the seat name reaches the session. `T3_SEAT` puts it in the instance `environment`. A value that starts with `--` (Pi: `--name`) is a launch-argument flag: the template writes `<flag> <seat>` into the instance's `config.launchArgs`.
   - `effort_values`: the harness-wide effort set, the intersection of the per-model lists.
   - `effort_values_by_model` (optional, Claude only): the values each model accepts. A model not listed allows nothing.
   - `fast_reader_effort`: the value a fast vouch reader runs at. It is one of `effort_values`.
   - `hidden_models`: the model slugs the picker should hide for the harness. Each driver's full list is in `tests/t3-hub/fixtures/driver-models/`.
 - `withEffort` (`load-seat-models.ts`) checks a value against the seat's own model when the harness has `effort_values_by_model`, and against `effort_values` otherwise. A model or harness it cannot match is refused, never allowed.
-- The template makes `<prefix><seat>` instances only while `enabled` is true and `seat_env` is `T3_SEAT`. It owns every `<prefix><seat>` id whatever the flag, so a flag turned off deletes its instances on the next apply.
+- The template makes `<prefix><seat>` instances only while `enabled` is true (`seat_env` is `T3_SEAT` or a launch-argument flag). It owns every `<prefix><seat>` id whatever the flag, so a flag turned off deletes its instances on the next apply.
 - Claude has no driver and no prefix. Its `seat-<id>` instances stay hand-made.
-- Picker hiding is not written by the template. The hidden list is not in `settings.json` (see "Decided" below).
+- Picker hiding is written by `dot_t3/private_userdata/modify_client-settings.json.tmpl`, not by `settings.json`. It owns `providerModelPreferences[<prefix><seat>]` for the same ids. With the flag on, the entry is `{hiddenModels: hidden_models, modelOrder: []}`. With it off, the entry is deleted. Every other key passes through unchanged. The work profile never gets that file (`.chezmoiignore`).
 
 ## Decided in run 3
 
-Every adapter flag is off, so no adapter run has started. These five points are settled for run 3.
+Every adapter flag is off, so no adapter run has started. These three points are settled for run 3.
 
-- **Picker hiding is deferred to each adapter run.** T3 keeps the hidden list in `~/.t3/userdata/client-settings.json`, under `providerModelPreferences[<instanceId>]` with `hiddenModels` and `modelOrder`. The personal script does not own that file, so run 3 writes none of it. Each adapter run must decide how to own those keys before it turns its flag on. Until then no flag may be turned on, because an enabled instance would show its models in the everyday picker.
-- **The Pi seat-name carrier is not chosen.** Pi has no environment wiring in the T3 bundle. Its `seat_env` is `launch_arg`, so the template writes no `pi-seat-*` instance. The Pi adapter run tests a launch argument on a scratch instance and picks the carrier.
 - **Pi effort `medium` is refused.** The values every cached Pi model accepts are `low` and `high` (the intersection of its `thinking` lists; one model's list has no `medium`). Pi's model slugs carry a provider prefix (for example `cliproxy/gpt-6.1-sol`) that the seat catalog ids do not, so a per-model map cannot match yet. The refusal is accepted. The Pi adapter run builds the map with the prefixed ids.
 - **Cursor is a tested limit.** The `cursor` driver is registered in T3, but no `cursor` instance is installed or lists models, so `hidden_models` cannot be non-empty. Cursor has `driver: null` and no instance. The Cursor adapter run decides whether it gets a driver.
 - **The AGENT-217 catalog ids stay.** The model names in the `seats.json` catalog (`opus-medium` and so on) are unchanged. The AGENT-217 clean-up is prose only: this file points to `seat-models.json`.
@@ -91,15 +89,16 @@ Every adapter flag is off, so no adapter run has started. These five points are 
 
 These two live checks have not been run. Each adapter run runs them before it turns its flag on. They are filed as AGENT-223.
 
-- **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`. The Antigravity origin of its `environment` value has not been traced.
+- **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`.
+- **`--name` reaches the Pi session.** Start a scratch Pi instance with `config.launchArgs: "--name probe"` and read the session name. This is Pi's entry in AGENT-223 (its `seat_env` is `--name`). The Antigravity origin of its `environment` value has not been traced.
 - **A hidden model still dispatches.** Call `agent({model: {instanceId, model}})` on a slug listed in `hidden_models`. The bundle has no read of `hiddenModels` on the dispatch path, so this should pass, but it is not proved.
 
 ## Probe log (source-read, 2026-12-10)
 
 Read from the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.20261210.6017/t3`) and the model caches (`~/.t3/caches/<instance>.json`). No scratch T3 session was started, so every item below is a source read.
 
-- **Seat name per instance.** Codex: its client gets `environment` from the instance. Antigravity: its ACP launcher gets an `environment` value whose origin was not traced. Claude: `env` from `environment`. Pi: none found.
-- **Picker hiding.** Hidden models are not a provider-instance field. Exact slugs only, with no wildcard. Two reads: the picker filters `hiddenModels`, and `defaultModelSelection` skips a hidden default.
+- **Seat name per instance.** Codex: its client gets `environment` from the instance. Antigravity: its ACP launcher gets an `environment` value whose origin was not traced. Claude: `env` from `environment`. Pi: its settings schema has no `environment` field (only `binaryPath`, `launchArgs`, `customModels`). Its `launchArgs` is "passed to pi --mode rpc on session start", and `pi --help` lists `--name, -n <name>` (session display name), so `--name` is the carrier. Source read only: `pi --offline --name probe --list-models x` and `pi --offline --bogus-xyz --list-models x` both exit 0, so that check cannot show the flag parses.
+- **Picker hiding.** Hidden models are per instance, in `~/.t3/userdata/client-settings.json`: `providerModelPreferences[<instanceId>]`. The picker reads that key by instance id. Exact slugs only, with no wildcard. Two reads: the picker filters `hiddenModels`, and `defaultModelSelection` skips a hidden default.
 - **Full model lists.** `jq '[.models[].slug]' ~/.t3/caches/<instance>.json`, saved as `tests/t3-hub/fixtures/driver-models/{codex,antigravity,pi}.json`. The caches may lag the driver.
 - **Effort options.** `claudeAgent`: `effort`. `antigravity`: `thought_level` (`low`, `medium`, `high`, plus `xhigh` on some models). `codex`: `reasoningEffort`. `pi`: `thinking` (seven value sets across models, with `off`, `minimal` and `max`).
 - **Claude effort per model**, from the cache:
@@ -118,7 +117,8 @@ Read from the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.202612
 Run on this branch after `e3e47819d` against origin/main `62ab3eb8c`, by a scratch script kept outside the repo. Each render is `chezmoi --source <tree> --config <scratch> execute-template` with the hub off and an empty home. The live file was only copied, never written.
 
 - **Four modes.** Personal Linux differs from origin/main on one line: `OWNED=`, which gains the `agy-seat-*`, `codex-seat-*` and `pi-seat-*` ids. Personal macOS, container Linux and the `axon-work-computer` work script are byte-identical.
-- **Both personal scripts over every input.** Each runs over the six JSON files under `tests/t3-hub` and a copy of the live `~/.t3/userdata/settings.json`. Stdout, stderr and return code match on all seven.
-- **Flag on, scratch copy.** With `codex.enabled` true, personal Linux renders six `codex-seat-*` instances (lead, builder, planner, reviewer, scout, computer), each with `driver: codex` and `T3_SEAT`. `hiddenModels` and `modelOrder` appear nowhere in the script. That is the picker gap (see "Decided in run 3").
+- **Both personal scripts over every input.** The settings script, base and branch, runs over the three JSON files directly under `tests/t3-hub` and a copy of the live `~/.t3/userdata/settings.json`. Stdout, stderr and return code match on all four.
+- **Client-settings script, all off.** `modify_client-settings.json.tmpl` passes the same inputs through byte for byte, and a copy of the live `~/.t3/userdata/client-settings.json`.
+- **Flag on, scratch copy.** With `codex.enabled` true, personal Linux renders six `codex-seat-*` instances (lead, builder, planner, reviewer, scout, computer), each with `driver: codex` and `T3_SEAT`. The settings script has no `hiddenModels`. The client-settings script writes `providerModelPreferences` for the six `codex-seat-*` ids, each `{hiddenModels: <codex list>, modelOrder: []}`. With `pi.enabled` true, the `pi-seat-*` instances carry `config.launchArgs` `--name <seat>`.
 
 Not run: the live apply diff (a post-merge step), and any live T3 session.

@@ -1,0 +1,43 @@
+{{- /* AGENT-41 run 3: picker hiding for the adapter seat instances. T3 keeps the hidden models in client-settings.json, under providerModelPreferences[<instanceId>] (hiddenModels, modelOrder); the picker reads that key per instance (CONTRACT.md, "T3 adapters"). This script owns exactly the <prefix><seat> ids that modify_settings.json.tmpl owns (same gate: not container, OS in the adapter's list, computer on macOS and Linux only). With a flag on, each owned id gets its harness's hidden_models; with it off, the key is deleted. Every other key in the file passes through unchanged. The work profile never gets this file (.chezmoiignore). */}}
+{{- $adapters := (include "dot_local/share/agent-harness/seats/seats.json" | fromJson).t3_adapters }}
+{{- $adapterSeats := list "lead" "builder" "planner" "reviewer" "scout" "computer" }}
+{{- $owned := list }}
+{{- $prefs := dict }}
+{{- if not (includeTemplate "container" . | fromJson).enabled }}
+{{-   range $harness, $ad := $adapters }}
+{{-     if and (ne $harness "claude") $ad.driver $ad.prefix (has $.chezmoi.os $ad.os) }}
+{{-       range $adapterSeat := $adapterSeats }}
+{{-         if or (ne $adapterSeat "computer") (or (eq $.chezmoi.os "darwin") (eq $.chezmoi.os "linux")) }}
+{{-           $id := printf "%s%s" $ad.prefix $adapterSeat }}
+{{-           $owned = append $owned $id }}
+{{-           if $ad.enabled }}
+{{-             $prefs = set $prefs $id (dict "hiddenModels" $ad.hidden_models "modelOrder" (list)) }}
+{{-           end }}
+{{-         end }}
+{{-       end }}
+{{-     end }}
+{{-   end }}
+{{- end }}
+OWNED_PREFS={{ $owned | toJson | squote }}
+WANT_PREFS={{ $prefs | toJson | squote }}
+
+input=$(cat; printf x)
+input=${input%x}
+# A fresh machine has no client-settings.json until T3 has run once; an empty file is {}.
+[ -n "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
+
+if ! printf %s "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  printf %s "$input"
+  exit 0
+fi
+
+# Nothing to write and nothing owned to remove: the input passes through byte for byte.
+if [ "$WANT_PREFS" = '{}' ] && [ "$(printf %s "$input" | jq --argjson owned "$OWNED_PREFS" '[(.providerModelPreferences // {}) | keys[] | select(. as $k | $owned | index($k))] | length')" = 0 ]; then
+  printf %s "$input"
+  exit 0
+fi
+
+printf %s "$input" | jq --argjson owned "$OWNED_PREFS" --argjson want "$WANT_PREFS" '
+  reduce $owned[] as $id (.;
+    if $want[$id] then .providerModelPreferences[$id] = $want[$id] else del(.providerModelPreferences[$id]?) end)
+  | if (.providerModelPreferences | type) == "object" and (.providerModelPreferences | length) == 0 then del(.providerModelPreferences) else . end'

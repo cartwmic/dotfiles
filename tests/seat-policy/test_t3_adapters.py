@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/seats"))
 import seat_policy  # noqa: E402
 
 SEATS = REPO / "dot_local/share/agent-harness/seats/seats.json"
@@ -99,8 +99,9 @@ def adapter_problems(seats):
             problems.append("%s: prefix must end in -seat-" % h)
         if not e["os"] or not set(e["os"]) <= {"linux", "darwin"}:  # the names chezmoi gives .chezmoi.os, which the template compares against
             problems.append("%s: os must be a non-empty list of linux and darwin" % h)
-        if e["seat_env"] not in ("T3_SEAT", "launch_arg"):
-            problems.append("%s: seat_env must be T3_SEAT or launch_arg" % h)
+        seat_env = e["seat_env"]
+        if not (seat_env == "T3_SEAT" or (isinstance(seat_env, str) and seat_env.startswith("--") and " " not in seat_env)):
+            problems.append("%s: seat_env must be T3_SEAT or a launch-argument flag such as --name" % h)
         if not e["effort_values"] or e["fast_reader_effort"] not in e["effort_values"]:
             problems.append("%s: fast_reader_effort must be one of effort_values" % h)
         if e["fast_reader_effort"] not in PAYLOAD_EFFORTS:

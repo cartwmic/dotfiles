@@ -955,13 +955,12 @@ console.log(JSON.stringify({ ok: true }));
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_a_steward_dispatches_on_each_adapter_scout_instance_named_by_the_seat_file(self):
-        """Stewards level of the dispatch proof. Codex and antigravity: the scout entry names <prefix>scout, and the steward dispatches on it.
-        Pi is left out on purpose: seat_env is launch_arg with no argument chosen, so no pi-seat-* instance is rendered (test_t3_hub). Only the
-        scout seat is checked here; change (the other five seats) is not covered by this test."""
+        """Stewards level of the dispatch proof. Codex, antigravity and Pi: the scout entry names <prefix>scout, and the steward dispatches on it.
+        Only the scout seat is checked here; change (the other five seats) is not covered by this test."""
         repo = Path(__file__).resolve().parents[2]
         policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         base = json.loads(MODELS.read_text(encoding="utf-8"))
-        for harness in ("codex", "antigravity"):
+        for harness in ("codex", "antigravity", "pi"):
             instance = policy["t3_adapters"][harness]["prefix"] + "scout"
             with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
                 models = json.loads(json.dumps(base))

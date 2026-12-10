@@ -412,7 +412,7 @@ fi
 {{-   $want = set $want (printf "seat-%s" $seat.id) $inst }}
 {{-   $owned = append $owned (printf "seat-%s" $seat.id) }}
 {{- end }}
-{{- /* AGENT-41 run 3: one T3 instance per seat for each harness with an adapter in seats.json (t3_adapters; contract: seats/CONTRACT.md, decisions and deferrals: the "Decided in run 3" section). Every <prefix><seat> id is owned whatever its flag, so turning a flag off, or reverting an adapter run, deletes the instance on the next apply; an owned id that T3 does not hold deletes nothing. An instance is written only while its flag is on, and only where seat_env is "T3_SEAT": Pi's seat-name carrier is still open (CONTRACT.md, "Decided in run 3"), so Pi writes nothing yet. Claude is skipped by name (its seat-<id> instances are above). The seats are the Claude seat list above, without homelab-chat (Claude only) and builder_small (a variant). Container mode writes and owns nothing here; the work profile never reaches this block. */}}
+{{- /* AGENT-41 run 3: one T3 instance per seat for each harness with an adapter in seats.json (t3_adapters; contract: seats/CONTRACT.md, "T3 adapters"). Every <prefix><seat> id is owned whatever its flag, so turning a flag off, or reverting an adapter run, deletes the instance on the next apply; an owned id that T3 does not hold deletes nothing. An instance is written only while its flag is on. The seat name is carried either by the instance environment (seat_env "T3_SEAT") or by a launch argument (seat_env "--name", the flag and the seat name as its value). Claude is skipped by name (its seat-<id> instances are above). The seats are the Claude seat list above, without homelab-chat (Claude only) and builder_small (a variant). Container mode writes and owns nothing here; the work profile never reaches this block. Picker hiding for these ids is in client-settings (modify_client-settings.json.tmpl). */}}
 {{- if not (includeTemplate "container" . | fromJson).enabled }}
 {{-   $adapters := (include "dot_local/share/agent-harness/seats/seats.json" | fromJson).t3_adapters }}
 {{-   $adapterSeats := list "lead" "builder" "planner" "reviewer" "scout" "computer" }}
@@ -423,6 +423,8 @@ fi
 {{-           $owned = append $owned (printf "%s%s" $ad.prefix $adapterSeat) }}
 {{-           if and $ad.enabled (eq (toString $ad.seat_env) "T3_SEAT") }}
 {{-             $want = set $want (printf "%s%s" $ad.prefix $adapterSeat) (dict "driver" $ad.driver "displayName" (printf "%s (%s)" (title $harness) $adapterSeat) "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $adapterSeat "sensitive" false))) }}
+{{-           else if and $ad.enabled (hasPrefix "--" (toString $ad.seat_env)) }}
+{{-             $want = set $want (printf "%s%s" $ad.prefix $adapterSeat) (dict "driver" $ad.driver "displayName" (printf "%s (%s)" (title $harness) $adapterSeat) "enabled" true "config" (dict "launchArgs" (printf "%s %s" $ad.seat_env $adapterSeat))) }}
 {{-           end }}
 {{-         end }}
 {{-       end }}

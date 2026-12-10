@@ -177,7 +177,7 @@
       "os": [
         "linux"
       ],
-      "seat_env": "launch_arg",
+      "seat_env": "--name",
       "effort_values": [
         "low",
         "high"
