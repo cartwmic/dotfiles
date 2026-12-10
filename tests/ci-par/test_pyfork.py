@@ -311,6 +311,32 @@ class PyforkContract(ServerCase):
             for f in (proc.stdin, proc.stdout, proc.stderr):
                 f.close()
 
+    def test_client_killed_takes_its_workers_children_too(self):
+        # A served worker that spawns a child holding stdout open must not leave that child alive when the client is killed (e.g. killpg).
+        path = self.script("hang_child.py",
+                           "import subprocess\n"
+                           "subprocess.Popen(['sh', '-c', 'echo child $$; exec cat']).wait()\n")
+        proc = subprocess.Popen([str(self.shim), "-u", path], env=self.env(), cwd=self.work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        lines = Lines(proc.stdout.fileno())
+        try:
+            self.assertEqual(first_line(lines.line()), f"ppid {self.server.pid}")
+            child = int(lines.line().split()[1])
+            proc.kill()
+            proc.wait(timeout=20)
+            self.assertTrue(ended(child), "the worker's child outlived the killed client and would hold the pipe open")
+        finally:
+            proc.kill()
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                f.close()
+
+    def test_new_session_falls_back_to_real_python3(self):
+        path = self.script("pgrp.py", "import os\nprint(os.getppid())\n")
+        r = subprocess.run([str(self.shim), path], env=self.env(), cwd=self.work, capture_output=True, text=True,
+                           start_new_session=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(int(r.stdout.strip().splitlines()[-1]), self.server.pid)
+
     def test_no_descriptor_leaks_into_a_call(self):
         self.compare([self.script("fds.py", "import os\nprint('fds', sorted(os.listdir('/proc/self/fd')))\n")])
 

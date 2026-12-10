@@ -99,6 +99,8 @@ def serve(path, cfg):
     finally:
         for pid in children:
             with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             os.unlink(path)
@@ -169,10 +171,12 @@ def _accept(listener, children, cfg):
 
 
 def _hangup(pid, children):
-    """The client sends nothing after its call, so a readable connection means it has gone: its worker goes too."""
+    """The client sends nothing after its call, so a readable connection means it has gone: its worker (and its process group) goes too."""
     conn, _ = children[pid]
     conn.close()
     children[pid][0] = None
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGKILL)
 
@@ -294,6 +298,8 @@ def _worker(fds, call, plan, cfg, sockets):
 
 
 def _become(fds, call, plan, cfg, sockets):
+    with contextlib.suppress(OSError):
+        os.setpgid(0, 0)   # worker and any grandchildren it spawns share pgid == worker pid, so _hangup kills the whole tree
     for s in sockets:
         s.detach()   # a closed socket object must not close a descriptor number that a later call has reused
     keep = [fcntl.fcntl(fd, fcntl.F_DUPFD, 100) for fd in fds]

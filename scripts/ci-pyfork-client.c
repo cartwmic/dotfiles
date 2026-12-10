@@ -167,6 +167,8 @@ int main(int argc, char **argv, char **envp) {
         run_real(real, argv);
     if (isatty(0) || isatty(1) || isatty(2))
         run_real(real, argv); /* a terminal: see the header */
+    if (getpgrp() == getpid())
+        run_real(real, argv); /* started as its own process group (e.g. start_new_session=True): callers use killpg(pid, ...) */
     if (script) {
         struct stat st;
         if (stat(script, &st) != 0 || !S_ISREG(st.st_mode))
