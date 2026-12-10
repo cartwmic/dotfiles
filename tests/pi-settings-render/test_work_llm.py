@@ -26,7 +26,7 @@ SETTINGS = ROOT / ".chezmoitemplates" / "pi_settings_desired"
 WRAPPER = ROOT / "dot_local" / "bin" / "private_executable_pi.tmpl"
 GATEWAY_MODELS = ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra",
                   "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
-RESPONSES_MODELS = GATEWAY_MODELS[:3]
+RESPONSES_MODELS = GATEWAY_MODELS[:2]
 
 # The local data keys the work profile requires (docs/profiles.md, "Local data keys"); placeholder values.
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
@@ -122,7 +122,7 @@ class WorkLlmKeyFromEnv(unittest.TestCase):
         (scripts / "op_read_cached.sh").chmod(0o755)
         launcher = self.home / ".pi/agent/bin"
         launcher.mkdir(parents=True)
-        (launcher / "pi").write_text("#!/bin/sh\\nprintf \"glm=%s llm=%s\\\\n\" \"${WORK_GLM_API_KEY-unset}\" \"${WORK_LLM_API_KEY-unset}\"\\n")
+        (launcher / "pi").write_text("#!/bin/sh\nprintf \"glm=%s llm=%s\\n\" \"${WORK_GLM_API_KEY-unset}\" \"${WORK_LLM_API_KEY-unset}\"\n")
         (launcher / "pi").chmod(0o755)
         return wrapper
 
