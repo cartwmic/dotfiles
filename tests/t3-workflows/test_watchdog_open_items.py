@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""Open items (S1): processOpenItems in dot_local/share/agent-harness/workflow_clients/stalled-items.ts, run on a fake clock.
+
+A paused T3 run is told to its owner at first sight and at each ladder step, its pause count is told when it rises, and at 12 h exactly one
+decision card opens for Michael. The real module is loaded through tests/t3-workflows/ts_loader.js. A Node driver (written to a temp folder,
+not the repo) runs every scenario once, in one process, and prints what happened: the scans, the messages sent, the decision starts, the
+items file and the log rows. `t3`, the thread sends and the log are stand-ins; the log is a real file, so the recovery path reads real bytes.
+
+    python3 tests/t3-workflows/test_watchdog_open_items.py -v
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+LOADER = REPO / "tests/t3-workflows/ts_loader.js"
+STALLED_ITEMS = REPO / "dot_local/share/agent-harness/workflow_clients/stalled-items.ts"
+
+DRIVER = r"""
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { loadTs } = require(process.env.TS_LOADER);
+const lib = loadTs(process.env.STALLED_ITEMS_TS);
+
+const H = 3600000;
+const MIN = 60000;
+const T0 = Date.parse('2026-12-09T12:00:00.000Z');
+const COORD = 'coord-1';
+let W = null;
+let now = T0;
+
+function fresh(name, coordinator = COORD) {
+  const dir = path.join(process.env.SCRATCH, name);
+  fs.mkdirSync(dir, { recursive: true });
+  W = {
+    logPath: path.join(dir, 'workflows.jsonl'),
+    openItemsPath: path.join(dir, 'open-items.json'),
+    pausedFile: path.join(dir, 'paused.json'),
+    questionsFile: path.join(dir, 'questions.json'),
+    coordinator,
+    runs: {},
+    threads: {},
+    cards: [],
+    starts: [],
+    sends: [],
+    failSend: new Set(),
+    showFail: new Set(),
+    pending: new Map(),
+    startResult: null,
+    runCmdThrows: false,
+  };
+  return W;
+}
+
+// A paused run: its resolve-thread step names the owner, and its last step is the one that paused.
+function pause(runId, o = {}) {
+  W.runs[runId] = {
+    workflow: 'change',
+    status: 'paused',
+    endedAt: null,
+    pauses: o.pauses ?? 1,
+    steps: [
+      { name: 'resolve-thread', status: 'completed', result: { threadId: o.owner ?? 'lead-1' } },
+      { name: o.step ?? 'agent implement', status: 'paused', attempts: 3, detail: o.error ?? 'Missing key' },
+    ],
+  };
+}
+
+function pausedRows() {
+  return Object.entries(W.runs)
+    .filter(([, r]) => r.status === 'paused')
+    .map(([runId, r]) => ({ runId, workflow: r.workflow, status: 'paused', pauses: r.pauses, detail: '', title: 'change x' }));
+}
+
+function items() {
+  return fs.existsSync(W.openItemsPath) ? JSON.parse(fs.readFileSync(W.openItemsPath, 'utf8')).items : {};
+}
+
+function logRows() {
+  if (!fs.existsSync(W.logPath)) return [];
+  return fs.readFileSync(W.logPath, 'utf8').split('\n').filter((l) => l.trim() !== '').map((l) => JSON.parse(l));
+}
+
+function openRows() {
+  return logRows()
+    .filter((r) => r.stage === 'open-items')
+    .map((r) => ({ action: r.action, outcome: r.outcome, reason: r.reason ?? null, step: r.step ?? null, to: r.to ?? null, key: r.key ?? null, failedTo: r.failedTo ?? null, detail: r.detail ?? null, source: r.source ?? null }));
+}
+
+function appendWorkflowRow(row) {
+  fs.appendFileSync(W.logPath, JSON.stringify({ utc: new Date(now).toISOString(), ...row }) + '\n');
+}
+
+function sendToThread(threadId, message) {
+  const ok = !W.failSend.has(threadId);
+  W.sends.push({ to: threadId, message, ok });
+  return Promise.resolve(ok ? { ok: true, detail: '' } : { ok: false, detail: 'send refused' });
+}
+
+// The `t3` stand-in: `workflow show`, `thread show` and `workflow start decision`. Paused lists and cards come from files, as in production tests.
+async function runCmd(bin, args) {
+  if (W.runCmdThrows) throw new Error('runCmd exploded');
+  const [a, b] = args;
+  if (a === 'workflow' && b === 'show') {
+    const id = args[2];
+    if (W.showFail.has(id)) return { code: 1, stdout: '', stderr: 'transient: connection reset' };
+    const run = W.runs[id];
+    if (!run) return { code: 1, stdout: '', stderr: `workflow run ${id} was not found` };
+    return { code: 0, stdout: JSON.stringify({ run: { id, workflow: run.workflow, status: run.status, endedAt: run.endedAt }, steps: run.steps }), stderr: '' };
+  }
+  if (a === 'thread' && b === 'show') {
+    const t = W.threads[args[2]] ?? {};
+    return { code: 0, stdout: JSON.stringify({ thread: { settled: t.settled === true, archived: false } }), stderr: '' };
+  }
+  if (a === 'workflow' && b === 'start') {
+    const key = args[args.indexOf('--key') + 1];
+    const payload = JSON.parse(args[args.indexOf('--input') + 1]);
+    W.starts.push({ key, payload });
+    if (W.startResult) return W.startResult;
+    return { code: 0, stdout: JSON.stringify({ run: { status: 'waiting', endedAt: null, result: { outcome: 'opened' } } }), stderr: '' };
+  }
+  return { code: 2, stdout: '', stderr: `unexpected: ${args.join(' ')}` };
+}
+
+// One scan at a fake time. The paused list and the cards are written to their files first, as the watchdog's test seams read them.
+async function scan(at, o = {}) {
+  now = at;
+  fs.writeFileSync(W.pausedFile, o.listText ?? JSON.stringify(pausedRows()));
+  fs.writeFileSync(W.questionsFile, JSON.stringify(W.cards));
+  W.sends = [];
+  W.starts = [];
+  const result = await lib.processOpenItems(at, {
+    runCmd,
+    sendToThread,
+    readThreadId: () => ({ threadId: W.coordinator, source: 'test' }),
+    appendWorkflowRow,
+    logPath: W.logPath,
+    openItemsPath: W.openItemsPath,
+    t3Bin: 't3',
+    t3PausedListFile: W.pausedFile,
+    t3QuestionsFile: W.questionsFile,
+    pendingAsks: () => new Map(W.pending),
+    openDisabled: o.disabled === true,
+  });
+  return { result, sends: W.sends, starts: W.starts };
+}
+
+const scenarios = {};
+
+scenarios.ladderTable = async () => {
+  const ages = [0, 59 * MIN, H, 3 * H + 59 * MIN, 4 * H, 11 * H + 59 * MIN, 12 * H, 23 * H + 59 * MIN, 24 * H, 36 * H];
+  return { steps: ages.map((a) => lib.ladderStep(a)), ranks: ['seen', '1h', '4h', '12h', 'day-1', 'day-2', 'bogus'].map((s) => lib.stepRank(s)) };
+};
+
+scenarios.lifecycle = async () => {
+  fresh('lifecycle');
+  pause('r1');
+  const out = {};
+  out.first = await scan(T0);
+  out.afterFirst = items();
+  out.oneHour = await scan(T0 + 65 * MIN);
+  out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
+  out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
+  W.cards = [{ runId: 'card-1', request: { data: { key: 'stalled-r1:agent-implement', item: 'r1:agent-implement' } } }];
+  out.cardOpen = await scan(T0 + 12 * H + 35 * MIN);
+  W.cards = [];
+  out.dayOne = await scan(T0 + 24 * H + 5 * MIN);
+  out.dayTwo = await scan(T0 + 36 * H + 5 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.pauseRise = async () => {
+  fresh('rise');
+  pause('r2');
+  const out = { first: await scan(T0) };
+  out.same = await scan(T0 + 10 * MIN);
+  W.runs.r2.pauses = 2;
+  out.rose = await scan(T0 + 20 * MIN);
+  out.sameAgain = await scan(T0 + 30 * MIN);
+  out.items = items();
+  return out;
+};
+
+scenarios.riseWithLadder = async () => {
+  fresh('rise-ladder');
+  pause('r3');
+  await scan(T0);
+  W.runs.r3.pauses = 3;
+  return { oneHour: await scan(T0 + 65 * MIN), items: items() };
+};
+
+scenarios.stepChange = async () => {
+  fresh('step-change');
+  pause('r4');
+  const out = { first: await scan(T0) };
+  W.runs.r4.steps[1] = { name: 'agent review', status: 'paused', attempts: 1, detail: 'Other error' };
+  out.moved = await scan(T0 + 10 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.runEnded = async () => {
+  fresh('ended');
+  pause('r5');
+  const out = { first: await scan(T0) };
+  Object.assign(W.runs.r5, { status: 'completed', endedAt: '2026-12-09T12:05:00.000Z' });
+  out.after = await scan(T0 + 10 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.runMissing = async () => {
+  fresh('missing');
+  pause('r6');
+  const out = { first: await scan(T0) };
+  delete W.runs.r6;
+  out.after = await scan(T0 + 10 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.settledOwner = async () => {
+  fresh('settled');
+  pause('r7', { owner: 'lead-7' });
+  W.threads['lead-7'] = { settled: true };
+  const out = { first: await scan(T0) };
+  out.oneHour = await scan(T0 + 65 * MIN);
+  out.items = items();
+  return out;
+};
+
+scenarios.partialDelivery = async () => {
+  fresh('partial');
+  pause('r8');
+  const out = { first: await scan(T0), oneHour: await scan(T0 + 65 * MIN) };
+  W.failSend.add('lead-1');
+  out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.emptyCoordinator = async () => {
+  fresh('empty-coord', '');
+  pause('r9', { owner: 'lead-9' });
+  W.threads['lead-9'] = { settled: true };
+  const out = { first: await scan(T0) };
+  out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.cardText = async () => {
+  fresh('card-text');
+  pause('r10', { pauses: 2 });
+  await scan(T0);
+  await scan(T0 + 65 * MIN);
+  await scan(T0 + 4 * H + 5 * MIN);
+  const card = await scan(T0 + 12 * H + 5 * MIN);
+  return { starts: card.starts, sends: card.sends };
+};
+
+scenarios.handCard = async () => {
+  fresh('hand-card');
+  pause('r11');
+  const out = { first: await scan(T0) };
+  W.cards = [{ runId: 'hand-1', request: { data: { key: 'manual-card', item: 'r11:agent-implement' } } }];
+  out.fiveHours = await scan(T0 + 5 * H);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.cardStartRejected = async () => {
+  fresh('reject');
+  pause('r12');
+  const out = { first: await scan(T0) };
+  W.startResult = { code: 0, stdout: JSON.stringify({ run: { status: 'paused' } }), stderr: '' };
+  out.rejected = await scan(T0 + 12 * H + 5 * MIN);
+  out.afterRejected = items();
+  W.startResult = null;
+  out.retried = await scan(T0 + 12 * H + 10 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.firstSightRetry = async () => {
+  fresh('retry');
+  pause('r13');
+  W.failSend.add('lead-1');
+  const out = { refused: await scan(T0) };
+  out.afterRefused = items();
+  W.failSend.delete('lead-1');
+  out.retried = await scan(T0 + 5 * MIN);
+  out.items = items();
+  return out;
+};
+
+scenarios.killSwitch = async () => {
+  fresh('kill');
+  pause('r14');
+  const out = { off: await scan(T0, { disabled: true }) };
+  out.itemsWhileOff = items();
+  out.on = await scan(T0 + 10 * MIN);
+  out.offAtTwelve = await scan(T0 + 12 * H + 5 * MIN, { disabled: true });
+  out.onAtTwelve = await scan(T0 + 12 * H + 10 * MIN);
+  out.items = items();
+  return out;
+};
+
+scenarios.transientShow = async () => {
+  fresh('transient');
+  pause('r15');
+  const out = { first: await scan(T0) };
+  W.showFail.add('r15');
+  out.during = await scan(T0 + 10 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.unreadableList = async () => {
+  fresh('bad-list');
+  pause('r16');
+  const out = { first: await scan(T0) };
+  const before = fs.readFileSync(W.openItemsPath, 'utf8');
+  out.bad = await scan(T0 + 10 * MIN, { listText: '[not json' });
+  out.unchanged = fs.readFileSync(W.openItemsPath, 'utf8') === before;
+  out.rows = openRows();
+  return out;
+};
+
+scenarios.neverThrows = async () => {
+  fresh('throws');
+  pause('r17');
+  W.runCmdThrows = true;
+  try {
+    const res = await scan(T0);
+    return { threw: false, ok: res.result.ok, detail: res.result.detail };
+  } catch (err) {
+    return { threw: true, message: String(err) };
+  }
+};
+
+scenarios.pendingQuestion = async () => {
+  fresh('pending');
+  pause('r18');
+  W.pending = new Map([['change|', 1]]);
+  const out = await scan(T0);
+  out.items = items();
+  return out;
+};
+
+// The first-sight row is more than 8 MB back in the log, and the items file is gone: the item is rebuilt from the whole log.
+scenarios.recoverPast8MB = async () => {
+  fresh('recover');
+  pause('r19');
+  const firstSeen = new Date(T0 - 20 * H).toISOString();
+  const seen = { utc: firstSeen, workflow: 'watchdog-hourly', run: 'watchdog-hourly', stage: 'open-items', action: 'open-seen', outcome: 'seen', key: 'r19:agent-implement', kind: 'paused-run', runId: 'r19', itemWorkflow: 'change', owner: 'lead-1', ageMs: 0 };
+  const filler = JSON.stringify({ utc: firstSeen, stage: 'other', pad: 'x'.repeat(1000) });
+  const lines = [JSON.stringify(seen)];
+  for (let i = 0; i < 9000; i += 1) lines.push(filler);
+  fs.writeFileSync(W.logPath, lines.join('\n') + '\n');
+  const out = { logBytes: fs.statSync(W.logPath).size };
+  out.scan = await scan(T0);
+  out.items = items();
+  return out;
+};
+
+(async () => {
+  const out = {};
+  for (const name of Object.keys(scenarios)) out[name] = await scenarios[name]();
+  process.stdout.write(JSON.stringify(out));
+})().catch((err) => {
+  process.stderr.write(String((err && err.stack) || err));
+  process.exit(1);
+});
+"""
+
+
+def sends_to(scan, to):
+    return [s["message"] for s in scan["sends"] if s["to"] == to]
+
+
+def acts(rows, action, reason=None):
+    return [r for r in rows if r["action"] == action and (reason is None or r["reason"] == reason)]
+
+
+class OpenItemScenarios(unittest.TestCase):
+    out = {}
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("node") is None:
+            raise unittest.SkipTest("node is not installed")
+        cls.tmp = Path(tempfile.mkdtemp(prefix="open-items-"))
+        driver = cls.tmp / "driver.js"
+        driver.write_text(DRIVER, encoding="utf-8")
+        env = dict(os.environ, TS_LOADER=str(LOADER), STALLED_ITEMS_TS=str(STALLED_ITEMS), SCRATCH=str(cls.tmp / "scratch"))
+        proc = subprocess.run(["node", str(driver)], capture_output=True, text=True, timeout=240, env=env)
+        if proc.returncode != 0:
+            raise AssertionError(f"the open-items driver failed:\n{proc.stderr}")
+        cls.out = json.loads(proc.stdout)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_ladder_steps_change_at_each_boundary(self):
+        self.assertEqual(self.out["ladderTable"]["steps"], ["seen", "seen", "1h", "1h", "4h", "4h", "12h", "12h", "day-1", "day-2"])
+        self.assertEqual(self.out["ladderTable"]["ranks"], [0, 1, 2, 3, 4, 5, -1])
+
+    def test_first_sight_goes_to_the_owner_only(self):
+        first = self.out["lifecycle"]["first"]
+        self.assertEqual([s["to"] for s in first["sends"]], ["lead-1"])
+        message = first["sends"][0]["message"]
+        for text in ["Your run is paused.", "Run: change r1", "Step: agent implement", "Attempts: 3", "Error: agent implement: Missing key", "t3 workflow resume r1", "t3 workflow cancel r1"]:
+            self.assertIn(text, message)
+        item = self.out["lifecycle"]["afterFirst"]["r1:agent-implement"]
+        self.assertEqual([item["toldPauseCount"], item["lastStep"], item["owner"], item["carded"]], [1, "seen", "lead-1", False])
+
+    def test_one_hour_goes_to_the_owner_and_four_hours_to_both(self):
+        one = self.out["lifecycle"]["oneHour"]
+        self.assertEqual([s["to"] for s in one["sends"]], ["lead-1"])
+        self.assertIn("Still open at 1h", one["sends"][0]["message"])
+        four = self.out["lifecycle"]["fourHours"]
+        self.assertEqual(sorted(s["to"] for s in four["sends"]), ["coord-1", "lead-1"])
+        for s in four["sends"]:
+            self.assertIn("Still open at 4h", s["message"])
+        coordinator_copy = [s["message"] for s in four["sends"] if s["to"] == "coord-1"][0]
+        self.assertIn('"item":"r1:agent-implement"', coordinator_copy)
+
+    def test_twelve_hour_card_opens_once_and_day_n_follows_without_a_second_card(self):
+        life = self.out["lifecycle"]
+        twelve = life["twelveHours"]
+        self.assertEqual(len(twelve["starts"]), 1)
+        start = twelve["starts"][0]
+        self.assertEqual(start["key"], "stalled-r1:agent-implement")
+        self.assertEqual(start["payload"]["item"], "r1:agent-implement")
+        self.assertIs(start["payload"]["urgent"], False)
+        self.assertEqual([c["value"] for c in start["payload"]["choices"]], ["resume", "cancel"])
+        self.assertEqual(twelve["sends"], [], "the card step sends no owner message")
+        self.assertEqual(life["cardOpen"]["starts"], [], "a second card while one is open")
+        self.assertEqual(life["cardOpen"]["sends"], [], "owner or Coordinator told while the card is open")
+        day_one = life["dayOne"]
+        self.assertEqual(day_one["starts"], [], "no second card at day 1")
+        self.assertEqual(sorted(s["to"] for s in day_one["sends"]), ["coord-1", "lead-1"])
+        for s in day_one["sends"]:
+            self.assertIn("Still open at day-1", s["message"])
+        self.assertIn("Still open at day-2", life["dayTwo"]["sends"][0]["message"])
+        self.assertEqual(life["items"]["r1:agent-implement"]["carded"], True)
+
+    def test_card_text_states_what_is_stopped_since_when_who_was_told_and_how_often(self):
+        card = self.out["cardText"]
+        self.assertEqual(len(card["starts"]), 1)
+        decision = card["starts"][0]["payload"]["decision"]
+        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z", "Told 3 times", "last told: lead-1, coord-1"]:
+            self.assertIn(text, decision)
+
+    def test_a_pause_count_that_rises_tells_the_owner_at_once(self):
+        rise = self.out["pauseRise"]
+        self.assertEqual(len(rise["first"]["sends"]), 1)
+        self.assertEqual(rise["same"]["sends"], [])
+        self.assertEqual([s["to"] for s in rise["rose"]["sends"]], ["lead-1"])
+        self.assertIn("Your paused run paused again (pause 2).", rise["rose"]["sends"][0]["message"])
+        self.assertEqual(rise["sameAgain"]["sends"], [])
+        self.assertEqual(rise["items"]["r2:agent-implement"]["toldPauseCount"], 2)
+
+    def test_a_rise_on_a_ladder_step_is_one_message(self):
+        rise = self.out["riseWithLadder"]
+        self.assertEqual(len(rise["oneHour"]["sends"]), 1)
+        message = rise["oneHour"]["sends"][0]["message"]
+        self.assertIn("Still open at 1h", message)
+        self.assertIn("It paused again (pause 3", message)
+
+    def test_a_run_that_moved_to_another_step_clears_the_old_key(self):
+        moved = self.out["stepChange"]["moved"]
+        self.assertEqual([s["to"] for s in moved["sends"]], ["lead-1"])
+        self.assertIn("Step: agent review", moved["sends"][0]["message"])
+        self.assertEqual(sorted(self.out["stepChange"]["items"]), ["r4:agent-review"])
+        cleared = acts(self.out["stepChange"]["rows"], "open-cleared", "step-moved")
+        self.assertEqual([r["key"] for r in cleared], ["r4:agent-implement"])
+
+    def test_an_ended_run_and_a_missing_run_clear_their_items(self):
+        ended = self.out["runEnded"]
+        self.assertEqual(ended["after"]["sends"], [])
+        self.assertEqual(ended["items"], {})
+        self.assertEqual(len(acts(ended["rows"], "open-cleared", "run-ended")), 1)
+        missing = self.out["runMissing"]
+        self.assertEqual(missing["items"], {})
+        self.assertEqual(len(acts(missing["rows"], "open-cleared", "run-missing")), 1)
+
+    def test_a_settled_owner_thread_falls_back_to_the_coordinator(self):
+        settled = self.out["settledOwner"]
+        self.assertEqual([s["to"] for s in settled["first"]["sends"]], ["coord-1"])
+        self.assertEqual(settled["items"]["r7:agent-implement"]["owner"], "coordinator")
+        self.assertEqual([s["to"] for s in settled["oneHour"]["sends"]], ["coord-1"])
+
+    def test_a_refused_owner_copy_is_logged_and_the_coordinator_copy_still_lands(self):
+        partial = self.out["partialDelivery"]
+        sends = {s["to"]: s["ok"] for s in partial["fourHours"]["sends"]}
+        self.assertEqual(sends, {"lead-1": False, "coord-1": True})
+        failed = acts(partial["rows"], "open-told", "ladder")
+        self.assertTrue(any(r["outcome"] == "delivery-error" and r["failedTo"][0]["threadId"] == "lead-1" for r in failed), failed)
+        self.assertEqual(partial["items"]["r8:agent-implement"]["lastStep"], "4h")
+
+    def test_an_empty_coordinator_thread_id_is_an_explicit_failure(self):
+        empty = self.out["emptyCoordinator"]
+        self.assertTrue(empty["first"]["result"]["ok"], "a missing Coordinator thread id does not fail the scan")
+        self.assertEqual(empty["first"]["sends"], [], "nothing is sent to an empty thread id")
+        failed = [r for r in empty["rows"] if r["action"] == "open-told" and r["outcome"] == "delivery-error"]
+        self.assertTrue(failed, empty["rows"])
+        self.assertEqual(failed[0]["failedTo"][0]["detail"], "no Coordinator thread id")
+        start = empty["twelveHours"]["starts"][0]["payload"]
+        self.assertEqual(start["replyThreadId"], "")
+        self.assertIn("goes to the Coordinator thread", start["recommendation"])
+
+    def test_a_card_opened_by_hand_with_an_item_stops_the_ladder(self):
+        hand = self.out["handCard"]
+        self.assertEqual(hand["fiveHours"]["sends"], [])
+        self.assertEqual(hand["fiveHours"]["starts"], [])
+        item = hand["items"]["r11:agent-implement"]
+        self.assertEqual([item["carded"], item["lastStep"]], [True, "4h"])
+        carded = acts(hand["rows"], "open-carded")
+        self.assertEqual([r["source"] for r in carded], ["external"])
+
+    def test_a_rejected_card_start_is_retried_on_the_next_scan(self):
+        rej = self.out["cardStartRejected"]
+        self.assertEqual(len(rej["rejected"]["starts"]), 1)
+        self.assertEqual(rej["rejected"]["result"]["carded"], 0)
+        self.assertEqual(rej["afterRejected"]["r12:agent-implement"]["carded"], False)
+        retries = [r for r in rej["rows"] if r["action"] == "open-card-error" and r["outcome"] == "retry-next-scan"]
+        self.assertEqual(len(retries), 1, rej["rows"])
+        self.assertEqual(len(rej["retried"]["starts"]), 1)
+        self.assertEqual(rej["items"]["r12:agent-implement"]["carded"], True)
+
+    def test_a_refused_first_sight_is_sent_again_on_the_next_scan(self):
+        retry = self.out["firstSightRetry"]
+        self.assertEqual([(s["to"], s["ok"]) for s in retry["refused"]["sends"]], [("lead-1", False)])
+        self.assertEqual(retry["afterRefused"]["r13:agent-implement"]["toldPauseCount"], 0)
+        self.assertEqual([(s["to"], s["ok"]) for s in retry["retried"]["sends"]], [("lead-1", True)])
+        self.assertIn("Your run is paused.", retry["retried"]["sends"][0]["message"])
+        self.assertEqual(retry["items"]["r13:agent-implement"]["toldPauseCount"], 1)
+
+    def test_the_kill_switch_sends_and_opens_nothing_and_is_undone_by_switching_back_on(self):
+        kill = self.out["killSwitch"]
+        self.assertEqual([kill["off"]["sends"], kill["off"]["starts"]], [[], []])
+        self.assertEqual(kill["itemsWhileOff"]["r14:agent-implement"]["toldPauseCount"], 0)
+        self.assertEqual([s["to"] for s in kill["on"]["sends"]], ["lead-1"], "first sight goes once the switch is back on")
+        self.assertEqual([kill["offAtTwelve"]["sends"], kill["offAtTwelve"]["starts"]], [[], []])
+        self.assertEqual([s["key"] for s in kill["onAtTwelve"]["starts"]], ["stalled-r14:agent-implement"])
+
+    def test_a_transient_show_error_keeps_the_item(self):
+        transient = self.out["transientShow"]
+        self.assertIn("r15:agent-implement", transient["items"])
+        self.assertTrue(transient["during"]["result"]["ok"])
+        self.assertEqual(acts(transient["rows"], "open-cleared"), [])
+        self.assertTrue(acts(transient["rows"], "open-show-error"))
+
+    def test_an_unreadable_paused_list_writes_nothing(self):
+        bad = self.out["unreadableList"]
+        self.assertFalse(bad["bad"]["result"]["ok"])
+        self.assertTrue(bad["unchanged"])
+        self.assertTrue(acts(bad["rows"], "open-list-error"))
+
+    def test_a_failing_scan_never_throws(self):
+        never = self.out["neverThrows"]
+        self.assertFalse(never["threw"], never)
+        self.assertFalse(never["ok"])
+
+    def test_a_pending_question_run_is_left_out_and_nothing_is_written(self):
+        pending = self.out["pendingQuestion"]
+        self.assertEqual(pending["sends"], [])
+        self.assertEqual(pending["items"], {})
+
+    def test_recovery_reads_the_whole_log_past_8_mb(self):
+        rec = self.out["recoverPast8MB"]
+        self.assertGreater(rec["logBytes"], 8 * 1024 * 1024)
+        self.assertEqual(len(rec["scan"]["starts"]), 1, "a card opens for the recovered item at 20 h")
+        self.assertIn("Since 2026-12-08T16:00:00.000Z", rec["scan"]["starts"][0]["payload"]["decision"])
+        self.assertEqual(rec["items"]["r19:agent-implement"]["firstSeen"], "2026-12-08T16:00:00.000Z")
+
+
+if __name__ == "__main__":
+    unittest.main()
