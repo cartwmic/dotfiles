@@ -26,6 +26,7 @@ import unittest
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
 import ci_ids  # noqa: E402  (records test ids when CI_IDS_DIR is set)
+import ci_pyfork  # noqa: E402  (which folders run through pyfork)
 sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
 
@@ -76,6 +77,7 @@ def fail(text):
 def main():
     d, pattern, parts, jobs, name = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
     ids_dir = ci_ids.take_dir()   # before any test module is imported: the children (and the tests they run) never see the variable
+    ci_pyfork.enter(d)   # before the imports below: a test module that reads sys.executable at import gets the shim, as the children do (or real python3 for a listed folder)
     os.chdir(d)
     sys.path.insert(0, os.getcwd())
     # find the ids, which imports every test module once: the children inherit them

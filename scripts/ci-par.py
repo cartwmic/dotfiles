@@ -37,6 +37,11 @@ import sys
 import threading
 import time
 
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _here)
+import ci_pyfork  # noqa: E402  (which folders run through pyfork)
+sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
+
 TEST_PROCESSES = 16
 
 
@@ -256,7 +261,8 @@ def main():
                 for k in range(n):
                     part = ids[k::n]
                     if part:   # no ids would make unittest discover everything in DIR
-                        submit(f"{d} [part {k + 1} of {n}]", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "unittest-ids.py"), "-v", *part], d, "suite", d)
+                        exe, shard_env = ci_pyfork.child(d, os.environ)   # pyfork's shim unless scripts/ci-pyfork-real.txt lists d
+                        submit(f"{d} [part {k + 1} of {n}]", [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "unittest-ids.py"), "-v", *part], d, "suite", d, env=shard_env)
         for fut in cf.as_completed(pending):
             rc, out, secs, pool_cpu = fut.result()
             name, group, kind = pending[fut]

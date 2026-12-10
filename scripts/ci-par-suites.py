@@ -4,7 +4,8 @@
 usage: ci-par-suites.py JOBS SUITE[:PATTERN]...
 
 Each SUITE[:PATTERN] runs as `python3 -m unittest discover -s SUITE -v [-p PATTERN]` would, from the current directory, in its own
-forked child: its own process, working directory, environment and exit status, as a new interpreter would give it, without paying the
+forked child: its own process, working directory, environment and exit status, as a new interpreter would give it (with CI_PY_FORK_BIN set,
+its sys.executable is that warm python3: use_pyfork_as_python), without paying the
 interpreter start and unittest's imports once per suite (about 0.1 CPU-s each). Nothing a suite does reaches another suite: every child
 is a copy of this parent, which runs no test code.
 
@@ -36,6 +37,7 @@ import unittest   # with unittest.main and the loader and runner: what `-m unitt
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
 import ci_ids  # noqa: E402  (records test ids when CI_IDS_DIR is set)
+import ci_pyfork  # noqa: E402  (which suites run through pyfork)
 sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
 
@@ -182,6 +184,7 @@ def run_suite(spec, out_path, resultclass=None, ids_dir=None):
         if found:
             sys.stderr.write("a forked suite must start as a new `python3 -m unittest` would:\n  " + "\n  ".join(found) + "\n")
         else:
+            ci_pyfork.enter(spec.partition(":")[0])   # pyfork's shim, or real python3 for a folder on scripts/ci-pyfork-real.txt (see scripts/ci_pyfork.py)
             sys.path[0:1] = [START_CWD]   # `-m` puts the working directory first, where this script's folder was
             sys.argv = child_argv(spec)
             records = None

@@ -44,11 +44,19 @@ bun_dir=
 sdk_dir=
 pwsh_dir=
 warm_dir=
+# The warm python3 for the pool (set up just before it, below): its folder, its server's pid, and 1 once the server listens.
+pyfork_dir=
+pyfork_pid=
+pyfork_on=
+pyfork_stop() {
+  [ -z "$pyfork_pid" ] || kill "$pyfork_pid" 2>/dev/null || :
+  [ -z "$pyfork_dir" ] || rm -rf "$pyfork_dir"
+}
 # One copy of the source tree, and one of each slice, for the whole run: every suite that renders with chezmoi builds them in the shared folder (built once,
 # under a lock, by the first that needs it; tests/support/source_tree.py) instead of once per suite process. Off switch: delete these two lines.
 DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 export DOTFILES_TEST_SOURCE_DIR
-trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+trap 'pyfork_stop; rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
 # download, the checksum and the unzip (about 2 CPU seconds). bun_cache is empty when there is no cache folder or bun is already on PATH.
 bun_cache=
@@ -243,7 +251,35 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   rm -f "$kgate_render"
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+  trap 'pyfork_stop; rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$warm_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+fi
+# pyfork (scripts/ci-pyfork-server.py, scripts/ci-pyfork-client.c): a warm python3 for the pool below. The server forks a worker per python3 call from one process
+# that has the stdlib imported, so a start costs a fork, not an interpreter start (kgate: 200 starts 17x faster). The shim is compiled into this run's folder.
+# Each suite's child puts that folder first on PATH (scripts/ci_pyfork.py), except a folder on scripts/ci-pyfork-real.txt. CI_NO_PYFORK=1 turns this off. Without cc, or when the server does not start, the
+# pool runs on python3 as before, and the log says so.
+if [ -z "${CI_NO_PYFORK:-}" ] && command -v cc >/dev/null 2>&1; then
+  pyfork_real=$(command -v python3)
+  pyfork_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pyfork.XXXXXX")
+  if cc -O2 -DCI_PY_FORK_REAL_DEFAULT="\"$pyfork_real\"" -o "$pyfork_dir/python3" scripts/ci-pyfork-client.c; then
+    "$pyfork_real" scripts/ci-pyfork-server.py --socket "$pyfork_dir/pyfork.sock" --real-python "$pyfork_real" >"$pyfork_dir/server.out" 2>"$pyfork_dir/server.log" &
+    pyfork_pid=$!
+    pyfork_waited=0
+    while [ ! -S "$pyfork_dir/pyfork.sock" ] && kill -0 "$pyfork_pid" 2>/dev/null && [ "$pyfork_waited" -lt 300 ]; do
+      sleep 0.1   # bounded: 30 s, then the server is taken to have failed
+      pyfork_waited=$((pyfork_waited + 1))
+    done
+    if [ -S "$pyfork_dir/pyfork.sock" ]; then
+      pyfork_on=1
+      echo "[ci-linux] pyfork on: $pyfork_dir/pyfork.sock (server pid $pyfork_pid); the pool's python3 calls go through it"
+    else
+      echo "[ci-linux] pyfork did not start; the pool runs on python3. Server log:" >&2
+      cat "$pyfork_dir/server.log" >&2
+    fi
+  else
+    echo "[ci-linux] pyfork did not compile; the pool runs on python3" >&2
+  fi
+else
+  echo "[ci-linux] pyfork off (CI_NO_PYFORK or no cc): the pool runs on python3"
 fi
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
@@ -272,6 +308,15 @@ lint_pid=$!
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 export CI_PAR_HOLD_UNTIL="${ci_par_hold:-}"   # set only around the pool: the node tests and lint started above, and the kgate tail after it, do not see it
+# The suites' python3 calls go through pyfork: each suite's child puts the shim first on its PATH and makes it its sys.executable (scripts/ci_pyfork.py),
+# except a folder listed in scripts/ci-pyfork-real.txt, which runs real python3. This shell's PATH stays real, so ci-par.py itself is real python3.
+pool_path=$PATH
+if [ -n "${pyfork_on:-}" ]; then
+  CI_PY_FORK_SOCK=$pyfork_dir/pyfork.sock
+  CI_PY_FORK_REAL_PYTHON=$pyfork_real
+  CI_PY_FORK_BIN=$pyfork_dir/python3
+  export CI_PY_FORK_SOCK CI_PY_FORK_REAL_PYTHON CI_PY_FORK_BIN
+fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -417,6 +462,8 @@ python3 scripts/ci-par.py \
   tests/reading-review \
   tests/reviewing-prs || status=1
 unset CI_PAR_HOLD_UNTIL
+PATH=$pool_path
+unset CI_PY_FORK_SOCK CI_PY_FORK_REAL_PYTHON CI_PY_FORK_BIN
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
 # which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their
