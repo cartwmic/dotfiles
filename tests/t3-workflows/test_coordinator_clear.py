@@ -22,6 +22,7 @@ WORKFLOW = REPO / "dot_t3/workflows/coordinator-clear.ts"
 # The pure helpers: the busy rule, the prompt and note checks, the scratch bypass, the skip count, the brief and the flag reader.
 HELPERS_JS = r"""
 runScenario(async () => {
+  const { spawn } = require('node:child_process');
   const C = coordinatorClearMod;
   const CO = 'mcp:test-coordinator';
   const M = '[coordinator-clear:t3run-9]';
@@ -56,6 +57,7 @@ runScenario(async () => {
   same(C.freshRunId(landed, fresh, 2), 'run-3', 'the fresh message is found on its run');
   same(C.freshRunId(landed, fresh, 3), undefined, 'a run count that has not gone up is not the fresh turn');
   same(C.freshRunId(stateOf({ runCount: 3 }, [{ role: 'assistant', runId: 'run-3', text: fresh }]), fresh, 2), undefined, 'the assistant echoing it does not count');
+  same(C.freshRunId(stateOf({ runCount: 3 }, [{ role: 'user', runId: '', text: fresh }]), fresh, 2), undefined, 'a matching message with no run id has not landed');
 
   // the note: missing, stale, empty, too long, ok (its mtime set by the test)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-helpers-'));
@@ -115,6 +117,18 @@ runScenario(async () => {
   same(await C.freshFlag('run-4'), '', 'a run without the flag reads empty');
   same(await C.freshFlag('run-9'), '', 'an unknown run reads empty');
   same(await C.freshFlag("run'x"), 'unreadable', 'a run id with a quote is refused');
+  // a write lock that clears half a second later: the read waits it out (the busy timeout), so the flag is read, not "unreadable"
+  const lock = spawn('sqlite3', [db]);
+  let lockOut = '';
+  lock.stdout.on('data', (d) => { lockOut += d; });
+  lock.stdin.write("BEGIN EXCLUSIVE;\nSELECT 'locked';\n");
+  for (let i = 0; i < 500 && !lockOut.includes('locked'); i += 1) await new Promise((r) => setTimeout(r, 10));
+  same(lockOut.includes('locked'), true, 'the test holds a write lock on the database');
+  const closed = new Promise((r) => lock.on('close', r));
+  const pending = C.freshFlag('run-3');
+  setTimeout(() => lock.stdin.end('COMMIT;\n'), 500);
+  same(await pending, '1', 'a read waits out a write lock that clears in half a second');
+  await closed;
   process.env.COORDINATOR_CLEAR_DB = path.join(dir, 'missing.sqlite');
   same(await C.freshFlag('run-3'), 'unreadable', 'a database that cannot be read says so');
   console.log(JSON.stringify({ ok: true }));
@@ -215,11 +229,12 @@ runScenario(async () => {
   same(ok.outcome, 'coordinator-cleared', 'a clear: the outcome');
   same(names(ok), ['update-state', 'send-fresh-context'], 'a clear: an update turn, then one fresh send');
   same(ok.calls[0].opts.thread.threadId, CO, 'a clear: the update turn continues the Coordinator thread');
-  // Observed on the live Coordinator thread (mcp:73124055), its last 400 turns read from statev2.sqlite
-  // projection_runs: median 16 s, p90 56 s, max 766 s, none over 900 s. Those turns are all kinds, not only clears,
+  // Observed on the live Coordinator thread (mcp:73124055): 1,496 completed turns read from statev2.sqlite,
+  // p50 15 s, p90 53 s, p99 153 s, max 766 s, none over 900 s (the numbers coordinator-clear.ts quotes). Those turns are all kinds, not only clears,
   // and no clear has run yet, so 15 minutes is the observed maximum plus margin, not a measured clear.
   same(ok.calls[0].opts.timeout, '15 minutes', 'a clear: the update turn has 15 minutes');
   same(ok.calls[1].opts.project.endsWith('.t3/scratch'), true, 'a clear: the helper runs in the scratch project');
+  same(ok.calls[1].opts.model, { instanceId: seatModels.builder.instanceId, model: seatModels.builder.model, options: seatModels.builder.options }, 'a clear: the helper runs on the builder seat with its options (effort xhigh)');
   same(outcomes(ok), ['coordinator-cleared'], 'a clear: one row');
   const row = ok.rows[0];
   same([row.lines, row.runCount, row.run, row.freshRunId, row.turnsSinceLastClear], [3, 3, ok.runId, 'run-3', null], 'a clear: the row carries lines, run count, run, fresh run and turns since the last clear (none yet)');

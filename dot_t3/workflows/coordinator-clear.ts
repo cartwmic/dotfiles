@@ -25,7 +25,7 @@ const { workflow, step, agent, daily } = T3;
 
 const NAME = "coordinator-clear";
 const MAX_STATE_LINES = 60;
-// The update turn. Observed Coordinator turns, 25 Nov to 9 Dec 2026 (1,451 runs in statev2.sqlite, requested_at to completed_at): p50 15 s, p90 52 s, p99 154 s, max 766 s.
+// The update turn. Observed turns on the pinned Coordinator thread, 7 to 10 Dec 2026 (1,496 completed runs in statev2.sqlite, requested_at to completed_at): p50 15 s, p90 53 s, p99 153 s, max 766 s.
 // 15 minutes covers the slowest turn seen, so a normal turn never times out into a skip.
 const UPDATE_TIMEOUT = "15 minutes";
 const SEND_TIMEOUT = "5 minutes";
@@ -185,7 +185,7 @@ export function noTurnAfterNote(s: ThreadState, marker: string): boolean {
 export function freshRunId(s: ThreadState, freshMessage: string, afterUpdateRunCount: number): string | undefined {
   if (s.runCount <= afterUpdateRunCount) return undefined;
   const hit = [...s.messages].reverse().find((m) => m.role !== "assistant" && m.text.includes(freshMessage));
-  return hit ? hit.runId : undefined;
+  return hit && hit.runId !== "" ? hit.runId : undefined;
 }
 
 // ---- the log: the rows this workflow wrote, for the consecutive-skip count and the turns since the last clear ----
@@ -280,17 +280,18 @@ export function readThreadState(threadId: string, messageLimit: number): Promise
 }
 
 // The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
+// It waits up to 3 s for a write lock to clear, as stewards.ts's live reads of statev2.sqlite do (`.timeout 3000`); the turn has just started, so T3 may be writing.
 export function freshFlag(runId: string): Promise<string> {
   if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return Promise.resolve("unreadable");
   const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
   const sql = `SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`;
-  return runIntentCommand("sqlite3", ["-readonly", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
+  return runIntentCommand("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
 }
 
 // ---- the workflow ----
 
 const GateS = Schema.Struct({ proceed: Schema.Boolean, runKey: Schema.String, startedAtMs: Schema.Number });
-const ModelS = Schema.Struct({ ok: Schema.Boolean, label: Schema.String, instanceId: Schema.String, model: Schema.String, detail: Schema.String });
+const ModelS = Schema.Struct({ ok: Schema.Boolean, label: Schema.String, modelJson: Schema.String, detail: Schema.String });
 const TargetS = Schema.Struct({ ok: Schema.Boolean, threadId: Schema.String, statePath: Schema.String });
 const IdleS = Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, beforeMtimeMs: Schema.Number });
 const CheckS = Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, lines: Schema.Number, runCount: Schema.Number });
@@ -341,12 +342,12 @@ workflow(
     const model = yield* step("load-model", { returns: ModelS }, Effect.gen(function* () {
       try {
         const loaded = loadSeatModels();
-        const m = modelOf(loaded.builder);
-        return { ok: true, label: loaded.builder.label, instanceId: m.instanceId, model: m.model, detail: "" };
+        // The whole model, options included (effort xhigh for the builder), as stewards.ts passes its seat models.
+        return { ok: true, label: loaded.builder.label, modelJson: JSON.stringify(modelOf(loaded.builder)), detail: "" };
       } catch (err) {
         const detail = String((err as Error)?.message ?? err).slice(0, 200);
         logRow("config-failed", { detail });
-        return { ok: false, label: "", instanceId: "", model: "", detail };
+        return { ok: false, label: "", modelJson: "", detail };
       }
     }));
     if (!model.ok) return { outcome: "config-failed" };
@@ -414,7 +415,7 @@ workflow(
 
     const sent = yield* agent.try("send-fresh-context", {
       project: SCRATCH_PROJECT,
-      model: { instanceId: model.instanceId, model: model.model },
+      model: JSON.parse(model.modelJson),
       title: "coordinator-clear-send",
       timeout: SEND_TIMEOUT,
       returns: Schema.Struct({ status: Schema.Literals(["sent", "skipped", "failed"]), detail: Schema.String }),

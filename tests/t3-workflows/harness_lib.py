@@ -1237,7 +1237,7 @@ loadTs(path.join(wfDir, 'decision.ts'), globals);
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
 const coordinatorClearMod = loadTs(path.join(wfDir, 'coordinator-clear.ts'), globals);
-const stageLimitsMod =loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
+const stageLimitsMod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
