@@ -2124,6 +2124,91 @@ class SeatInstanceFlagTest(unittest.TestCase):
         forced = WorkModeTest.owned_ids(WorkModeTest.render_personal(self.scratch_source(claude=True), "linux"))
         self.assertEqual(forced, off)
 
+    SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json"
+
+    def test_pi_flag_on_writes_no_pi_seat_instance_because_its_seat_name_carrier_is_open(self):
+        """Pi's seat_env is the bare string launch_arg (no argument chosen yet), so the template writes no pi-seat-* instance even with the flag on. It still owns every pi-seat-<seat> id, so turning the flag on later and reverting it both stay safe. The lead decides the carrier (seats/CONTRACT.md, "T3 adapters")."""
+        script = WorkModeTest.render_personal(self.scratch_source(pi=True), "linux")
+        self.assertEqual([k for k in self.want_of(script) if k.startswith("pi-seat-")], [])
+        self.assertEqual(sorted(i for i in WorkModeTest.owned_ids(script) if i.startswith("pi-seat-")), sorted(f"pi-seat-{seat}" for seat in self.SEATS))
+
+    def test_the_adapter_seat_map_covers_every_seed_seat_except_main_and_coordinator(self):
+        """Every seed seat's instance (seat-<x>, read from create_seat-models.json, lists included) is one of the adapter seats in the template, and
+        main and coordinator sit outside the map. The only hand-made id in the seed is antigravity (the Neon reviewer, on purpose); a new hand-made id fails here."""
+        seed = json.loads(self.SEED.read_text(encoding="utf-8"))
+        def instance_ids(value):
+            if isinstance(value, list):
+                return [i for v in value for i in instance_ids(v)]
+            if isinstance(value, dict):
+                return [value["instanceId"]] if "instanceId" in value else []
+            return []
+        seeded = {key: instance_ids(seed[key]) for key in seed if key not in ("version", "main", "coordinator")}
+        all_ids = {i for ids in seeded.values() for i in ids}
+        seat_names = {i[len("seat-"):] for i in all_ids if i.startswith("seat-")}
+        hand_made = all_ids - {f"seat-{s}" for s in seat_names}
+        self.assertEqual(seat_names, set(self.SEATS))
+        self.assertEqual(hand_made, {"antigravity"}, "a new hand-made id must be left out of the adapter map on purpose")
+        self.assertEqual((seed["main"]["instanceId"], seed["coordinator"]["instanceId"]), ("antigravity", "coordinator"))
+        want = self.want_of(WorkModeTest.render_personal(self.scratch_source(codex=True), "linux"))
+        owned = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
+        self.assertEqual({k for k in want if k.startswith("codex-seat-")}, {f"codex-seat-{s}" for s in seat_names})
+        self.assertNotIn("codex-seat-main", owned)
+        self.assertNotIn("codex-seat-coordinator", owned)
+
+    @staticmethod
+    def run_script_over(script, text):
+        """A personal script run over `text` on stdin, in an empty home (the same env as WorkModeTest's malformed-input runs)."""
+        return subprocess.run(["sh", "-c", script], input=text, capture_output=True, text=True,
+                              timeout=30, env=dict(os.environ, HOME="/nonexistent-home-for-test"))
+
+    def test_flags_off_the_personal_script_answers_every_fixture_as_the_merge_base_does(self):
+        """With all flags off the settings the personal script writes are the merge base's, for every t3-hub fixture (stdout, stderr and
+        return code). The live file is checked by hand after apply (see the run's proof output), not here: this test is hermetic."""
+        head = WorkModeTest.render_personal(REPO, "linux")
+        base = WorkModeTest.render_personal(WorkModeTest.merge_base_source(self), "linux")
+        fixtures = sorted((REPO / "tests/t3-hub").rglob("*.json"))
+        self.assertGreater(len(fixtures), 0)
+        for path in fixtures:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(fixture=str(path.relative_to(REPO))):
+                self.assertEqual(WorkModeTest.outcome(self.run_script_over(head, text)), WorkModeTest.outcome(self.run_script_over(base, text)))
+
+    POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
+    LOADER = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
+    NODE_HARNESS_OF = ('import { pathToFileURL } from "node:url";\n'
+                       'const mod = await import(pathToFileURL(process.argv[1]).href);\n'
+                       'console.log(JSON.stringify(process.argv.slice(2).map((id) => mod.harnessOfInstance(id))));')
+
+    def harness_of(self, instance_ids):
+        """harnessOfInstance (load-seat-models.ts) for each id, run under node with the repo's seats.json as the policy."""
+        done = subprocess.run(["node", "--input-type=module", "-e", self.NODE_HARNESS_OF, str(self.LOADER), *instance_ids],
+                              env=dict(os.environ, SEATS_POLICY_PATH=str(self.POLICY)), capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return dict(zip(instance_ids, json.loads(done.stdout)))
+
+    def test_dispatch_proof_every_adapter_seat_on_codex_and_antigravity_resolves_and_carries_its_seat_name(self):
+        """Resolution and render level (not a change or stewards run: that is not covered here). Six seats x codex and antigravity: each
+        <prefix><seat> resolves to its harness, and the personal Linux render with that flag on carries it with T3_SEAT=<seat>. Pi is left out
+        on purpose: its seat_env is launch_arg with no argument chosen, so it renders no instance (test_pi_flag_on...). Hand-made ids (antigravity,
+        pi, codex) carry no seat name and are excluded here. Claude: each seat-<seat> instance names seat-<seat>.json in its launchArgs."""
+        policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
+        self.assertEqual(policy["t3_adapters"]["pi"]["seat_env"], "launch_arg")
+        want = self.want_of(WorkModeTest.render_personal(self.scratch_source(codex=True, antigravity=True), "linux"))
+        cases = [(h, policy["t3_adapters"][h]["prefix"] + seat, seat) for h in ("codex", "antigravity") for seat in self.SEATS]
+        self.assertEqual(len(cases), 12)
+        resolved = self.harness_of([iid for _, iid, _ in cases] + [f"seat-{s}" for s in self.SEATS] + ["antigravity", "pi", "codex"])
+        for harness, iid, seat in cases:
+            with self.subTest(instance=iid):
+                self.assertEqual(resolved[iid], harness)
+                self.assertEqual(want[iid]["environment"], [{"name": "T3_SEAT", "value": seat, "sensitive": False}])
+        for seat in self.SEATS:
+            with self.subTest(claude=seat):
+                self.assertEqual(resolved[f"seat-{seat}"], "claude")
+                self.assertIn(f"seat-{seat}.json", want[f"seat-{seat}"]["config"]["launchArgs"])
+        for hand_made in ("antigravity", "pi", "codex"):
+            with self.subTest(hand_made=hand_made):
+                self.assertNotIn("T3_SEAT", json.dumps(want.get(hand_made, {})))
+
 
 if __name__ == "__main__":
     unittest.main()
