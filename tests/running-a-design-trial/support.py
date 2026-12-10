@@ -97,10 +97,18 @@ while True:
 '''
 
 
+PYCACHE = os.path.join(tempfile.gettempdir(), "design-trial-pycache")   # used when the environment names no bytecode cache
+
+
 def run(script, *args, env=None, cwd=None):
-    """A skill script as `python -I` runs it, through tests/support/inproc.py: each script is started for real the first time a run uses it, and later runs
-    of it call the same file in this process. The browser shoot.py starts is a real process in both cases, so its pipes and timeout are still exercised."""
-    return inproc.run(SCRIPTS / script, *args, env={**os.environ, **(env or {})}, cwd=cwd, timeout=120)
+    """A skill script through tests/support/inproc.py: each script is started for real the first time a run uses it, and later runs of it call the same
+    file in this process. The real start is `python script`, not `python -I`: -I ignores PYTHONPYCACHEPREFIX, so every start compiled the modules it
+    imports again. Its imports now come from the bytecode cache. The browser shoot.py starts is a real process in both cases, so its pipes and timeout
+    are still exercised."""
+    wanted = {**os.environ, **(env or {})}
+    wanted.pop("PYTHONDONTWRITEBYTECODE", None)   # set at the top of this file for the test process; the scripts' imports may be cached
+    wanted.setdefault("PYTHONPYCACHEPREFIX", PYCACHE)
+    return inproc.run(SCRIPTS / script, *args, env=wanted, cwd=cwd, timeout=120, isolated=False)
 
 
 def log_lines():
