@@ -54,13 +54,22 @@ class Runs:
         self.coordinator = Path(self.tmp) / "coordinator"
         (self.coordinator / "src/claims").mkdir(parents=True)
         (self.coordinator / "src/claims/cli.ts").write_text("// stub\n")
+        self.guard_log = Path(self.tmp) / "guard.jsonl"
+
+    def set_visibility(self, word):
+        """Make the stub `public-text-check` answer `word` (private, public or unknown) to every call."""
+        (self.bin / "public-text-check").write_text("#!/bin/sh\necho %s\n" % word)
+
+    def logged(self):
+        """The guard-log lines the hook wrote so far, as dicts."""
+        return [json.loads(line) for line in self.guard_log.read_text().splitlines()] if self.guard_log.exists() else []
 
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run(self, command):
         env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
-        env.update(AGENT_HARNESS_GUARD_LOG=os.devnull, AGENT_HARNESS_COORDINATOR_REPO=str(self.coordinator), PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}")
+        env.update(AGENT_HARNESS_GUARD_LOG=str(self.guard_log), AGENT_HARNESS_COORDINATOR_REPO=str(self.coordinator), PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}")
         payload = {"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": command}}
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
 
@@ -174,6 +183,52 @@ class Hook(unittest.TestCase):
                 done = self.hook.run(command)
                 self.assertEqual(done.returncode, 2)
                 self.assertIn("gh_surface.py", done.stderr)
+
+
+class LogAndFixText(unittest.TestCase):
+    """What the guard log records for a merge the table refuses (principle 14: the log replays what ran, so a REST or graphql merge is logged as its route), what a comment
+    on a public repository does against a private one (the comment cases refuse on one side only), and the one fix an unknown flag shows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hook = Runs()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.hook.close()
+
+    def test_a_rest_or_graphql_merge_is_logged_as_the_route_that_ran(self):
+        for command, route in (("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=merge", "pulls/5/merge"),
+                               ("gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'", "mergePullRequest")):
+            with self.subTest(command=command):
+                before = len(self.hook.logged())
+                done = self.hook.run(command)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                written = self.hook.logged()[before:]
+                self.assertEqual(len(written), 1, written)
+                self.assertIn(route, written[0]["matched"])
+                self.assertNotIn("gh pr merge", json.dumps(written[0]))
+
+    def test_the_comment_cases_refuse_on_a_public_repository_and_pass_on_a_private_one(self):
+        command = "gh pr comment 5 --body hi"
+        try:
+            self.hook.set_visibility("public")
+            done = self.hook.run(command)
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("public-text-check --repo", done.stderr)
+            self.hook.set_visibility("private")
+            done = self.hook.run(command)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        finally:
+            self.hook.set_visibility("private")
+
+    def test_an_unknown_flag_shows_its_one_fix_and_never_its_value(self):
+        done = self.hook.run("gh api user --newflag=SECRETVALUE")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("FLAG_ROWS", done.stderr)
+        self.assertNotIn("Add a row there for it", done.stderr)
+        self.assertNotIn("SECRETVALUE", done.stderr)
+        self.assertNotIn("SECRETVALUE", json.dumps(self.hook.logged()))
 
 
 class TheChecksCanFail(unittest.TestCase):

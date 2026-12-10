@@ -906,7 +906,7 @@ class StatusWrite(unittest.TestCase):
             self.assertIsNone(check("gh api -X POST repos/o/r/statuses/0123abc -f state=success", profile=profile))
 
     def test_only_the_status_effect_is_acted_on_so_the_rest_of_the_surface_table_stays_off(self):
-        """gh_surface refuses a merge by `gh api` and a PR-text write too, but that table has no caller and this rule must not become one."""
+        """status_write_rule acts on the STATUS effect of gh_surface's verdict only. The other verdicts (a merge by `gh api`, a PR-text write, an issue delete) belong to the merge, PR-body and issue-body rules, so this rule does not refuse them."""
         for text in ("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=squash", "gh api -X POST repos/o/r/merges -f base=main -f head=t", "gh api -X POST repos/o/r/git/refs -f ref=refs/heads/x -f sha=y",
                      "gh issue delete 5", "gh pr revert 5", "gh api -X PATCH repos/o/r/issues/5 -f state=closed"):
             with self.subTest(text=text):

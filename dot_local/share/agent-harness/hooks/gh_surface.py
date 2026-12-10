@@ -68,10 +68,11 @@ def _unknown_flag(route, flag):
     return _unlisted(route, _unknown_why(flag), FIX_FLAG)
 
 
-def _join(parts, route):
-    """One Surface for several: the union of the effects, the strictest verdict, the first reason of that verdict."""
+def _join(parts):
+    """One Surface for several: the union of the effects, the strictest verdict, and the reason and route of the part that gave it, so the guard log names the
+    mutation that ran (`gh api graphql mutation mergePullRequest`), not only the endpoint."""
     worst = max(parts, key=lambda p: (not p.listed, SEVERITY.index(p.verdict)))
-    return Surface(frozenset().union(*(p.effects for p in parts)), worst.verdict, all(p.listed for p in parts), worst.reason, route)
+    return Surface(frozenset().union(*(p.effects for p in parts)), worst.verdict, all(p.listed for p in parts), worst.reason, worst.route)
 
 
 # --- gh pr, gh issue, gh agent-task: one row per verb. (effects, verdict[, reason]). A verb that is not here is unlisted. `new` and `ls` are gh's own aliases.
@@ -326,7 +327,7 @@ def _graphql(gh):
         for name in fields:
             row = GRAPHQL.get(name)
             parts.append(_surface(*row[:2], "%s mutation %s" % (route, name), row[2]) if row else _unlisted("%s mutation %s" % (route, name), "a mutation the table does not list"))
-    return _join(parts, route) if parts else _surface((), ALLOW, route)
+    return _join(parts) if parts else _surface((), ALLOW, route)
 
 
 def _rest_path(endpoint):
