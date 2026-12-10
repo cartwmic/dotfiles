@@ -122,14 +122,14 @@ class Watcher:
 
     `why` is set only when no design can be run at all (no browser, or --structural-only)."""
 
-    def __init__(self, browser, structural_only, idle_ms, views, step_s):
+    def __init__(self, browser, structural_only, idle_ms, views, step_s, no_browser_why=None):
         self.browser, self.cdp, self.session, self.idle_ms, self.views, self.step_s = browser, None, None, idle_ms, views, step_s
         self.scratch = None
         self.why = None
         if structural_only:
             self.why = "--structural-only was given"
         elif not browser:
-            self.why = "no headless browser found (pass --browser PATH)"
+            self.why = no_browser_why or "no headless browser found (pass --browser PATH)"
 
     def requests(self, page):
         """Return (the outside requests, why this design could not be fully watched or None). Never raises."""
@@ -172,12 +172,14 @@ def cli(argv, stats):
     group.add_argument("--no-notice", action="store_true")
     a = ap.parse_args(argv)
     notice = None if a.no_notice else a.notice
-    browser, _ = shoot.find_browser(a.browser)
+    browser, looked = shoot.find_browser(a.browser)
+    cause = shoot.why_none(looked)
     try:
         sizes = [shoot.parse_size(t) for t in a.size] if a.size else DEFAULT_SIZES
     except ValueError as e:
         ap.error(str(e))
-    watcher = Watcher(browser, a.structural_only, a.idle_ms, [(sz, scheme) for sz in sizes for scheme in ('light', 'dark')], a.load_seconds)
+    watcher = Watcher(browser, a.structural_only, a.idle_ms, [(sz, scheme) for sz in sizes for scheme in ('light', 'dark')], a.load_seconds,
+                      no_browser_why=("no usable headless browser: " + cause) if cause else None)
     failed = unchecked = 0
     try:
         for path in a.designs:

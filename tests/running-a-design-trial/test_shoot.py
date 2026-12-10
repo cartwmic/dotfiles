@@ -4,6 +4,7 @@ The browser is a stand-in that speaks the DevTools pipe and records what it was 
 Run: python3 tests/running-a-design-trial/test_shoot.py
 """
 import support  # first: keeps the run out of the real logs
+import json
 import os
 import struct
 import sys
@@ -142,29 +143,41 @@ class ShootTest(unittest.TestCase):
                 self.assertEqual(r.stdout.strip(), want)
 
     def test_a_browser_that_cannot_load_its_libraries_is_not_found_and_the_next_one_is(self):
-        folder, _, browser, _, _ = setup()
-        broken_dir = folder / "home" / ".cache" / "ms-playwright" / "chromium_headless_shell-9" / "chrome-headless-shell-linux64"
-        broken_dir.mkdir(parents=True)
-        broken = broken_dir / "chrome-headless-shell"
-        broken.write_text("#!/bin/sh\necho \"$0: error while loading shared libraries: libnspr4.so: cannot open shared object file\" >&2\nexit 127\n")
+        folder, page, browser, _, _ = setup()
+        loader_error = "#!/bin/sh\necho \"$0: error while loading shared libraries: libnspr4.so: cannot open shared object file\" >&2\nexit 127\n"
+        path_dir = folder / "bin"
+        path_dir.mkdir()
+        broken = path_dir / "chromium"  # the path is searched before the download folder
+        broken.write_text(loader_error)
         os.chmod(broken, 0o755)
-        env = {"PATH": str(folder / "none"), "HOME": str(folder / "home"), "SHOOT_BROWSER": ""}
-        with self.subTest("alone, it is refused and the reason is shown"):
+        download = folder / "home" / ".cache" / "ms-playwright" / "chromium-9" / "chrome-linux64"
+        download.mkdir(parents=True)
+        good = download / "chrome"
+        good.write_bytes(browser.read_bytes())
+        os.chmod(good, 0o755)
+        env = {"PATH": str(path_dir), "HOME": str(folder / "home"), "SHOOT_BROWSER": ""}
+        with self.subTest("a broken browser early in the search does not hide a working one after it"):
             r = support.run("shoot.py", "--find", env=env)
-            self.assertEqual(r.returncode, 2)
-            self.assertIn("cannot start", r.stderr)
-            self.assertIn("libnspr4.so", r.stderr)
-        with self.subTest("a working browser on the path is found instead"):
-            path_dir = folder / "bin"
-            path_dir.mkdir()
-            good = path_dir / "chromium"
-            good.write_bytes(browser.read_bytes())
-            os.chmod(good, 0o755)
-            r = support.run("shoot.py", "--find", env={**env, "PATH": str(path_dir)})
             self.assertEqual((r.returncode, r.stdout.strip()), (0, str(good)))
+        with self.subTest("an older download that works is tried when the newest cannot start"):
+            newer = download.parent.parent / "chromium-10" / "chrome-linux64"
+            newer.mkdir(parents=True)
+            (newer / "chrome").write_text(loader_error)
+            os.chmod(newer / "chrome", 0o755)
+            r = support.run("shoot.py", "--find", env={**env, "PATH": str(folder / "none")})
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, str(good)))
+        broken_only = {**env, "HOME": str(folder / "nohome")}
+        with self.subTest("alone, it is refused, the reason is shown and the log carries it"):
+            before = len(support.log_lines())
+            r = support.run("shoot.py", page, "--out", folder / "pics", env=broken_only)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("cannot start: error while loading shared libraries: libnspr4.so", r.stderr)
+            self.assertNotIn(str(broken) + ": error", r.stderr)
+            self.assertIn("libnspr4.so", json.dumps(support.log_lines()[before:]))
         with self.subTest("a browser named by hand that cannot start is refused, not run"):
             r = support.run("shoot.py", "--find", "--browser", str(broken), env=env)
             self.assertEqual(r.returncode, 2)
+            self.assertIn("libnspr4.so", r.stderr)
 
     def test_bad_input_is_refused_with_exit_2_and_no_pictures(self):
         folder, page, browser, env, _ = setup()

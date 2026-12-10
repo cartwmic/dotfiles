@@ -67,8 +67,14 @@ def missing_library(path):
         return None
     for line in (r.stderr or "").splitlines():
         if r.returncode != 0 and "error while loading shared libraries" in line:
-            return line.strip()[-120:]
+            return line[line.index("error while loading"):].strip()[:120]
     return None
+
+
+def why_none(looked):
+    """The reason no browser was found, for a person and for the log: the cause of each browser that was found but cannot start, else None."""
+    causes = [entry for entry in looked if " cannot start: " in entry]
+    return "; ".join(causes) if causes else None
 
 
 def find_browser(explicit=None, environ=None):
@@ -96,9 +102,9 @@ def find_browser(explicit=None, environ=None):
     home = environ.get("HOME") or os.path.expanduser("~")
     for pattern in HOME_GLOBS:
         looked.append(f"~/{pattern}")
-        hits = [h for h in sorted(glob.glob(os.path.join(home, pattern))) if os.access(h, os.X_OK)]
-        if hits and usable(hits[-1]):
-            return hits[-1], looked
+        for hit in reversed([h for h in sorted(glob.glob(os.path.join(home, pattern))) if os.access(h, os.X_OK)]):
+            if usable(hit):
+                return hit, looked
     for path in ABSOLUTE_PATHS:
         looked.append(path)
         if os.access(path, os.X_OK) and usable(path):
@@ -333,7 +339,8 @@ def cli(argv, stats):
 
     browser, looked = find_browser(a.browser)
     if not browser:
-        return refuse("no browser", "no headless browser found. Looked at:\n  " + "\n  ".join(looked) + "\nInstall one (for example `npx playwright install chromium`) or pass --browser PATH.")
+        cause = why_none(looked)
+        return refuse("no browser" + (": " + cause if cause else ""), "no headless browser found. Looked at:\n  " + "\n  ".join(looked) + "\nInstall one (for example `npx playwright install chromium`) or pass --browser PATH.")
     stats["browser"] = os.path.basename(browser)
     if a.find:
         print(browser)

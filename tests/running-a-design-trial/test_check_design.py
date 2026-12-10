@@ -6,6 +6,7 @@ pages the earlier fixes wrongly failed.
 Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
+import json
 import unittest
 
 from test_shoot import setup
@@ -192,6 +193,20 @@ class CheckDesignTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("UNCHECKED", r.stdout)
         self.assertIn("cannot start: no display", r.stdout)
+
+    def test_a_browser_that_cannot_load_its_libraries_is_named_in_the_verdict_and_the_log(self):
+        folder = support.scratch_dir()
+        broken = folder / "broken-browser"
+        broken.write_text("#!/bin/sh\necho \"$0: error while loading shared libraries: libnspr4.so: cannot open shared object file\" >&2\nexit 127\n", encoding="utf-8")
+        broken.chmod(0o755)
+        before = len(support.log_lines())
+        r = support.run("check_design.py", self.write(page()), "--browser", broken, env={"PATH": str(folder), "HOME": str(folder), "SHOOT_BROWSER": ""})
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("UNCHECKED", r.stdout)
+        self.assertIn("no usable headless browser", r.stdout)
+        self.assertIn("libnspr4.so", r.stdout)
+        self.assertNotIn("pass --browser PATH", r.stdout)
+        self.assertIn("libnspr4.so", json.dumps(support.log_lines()[before:]))
 
     def test_a_failure_in_structure_is_not_run_in_the_browser_and_one_failure_fails_the_run(self):
         folder, _, browser, env, calls = setup()
