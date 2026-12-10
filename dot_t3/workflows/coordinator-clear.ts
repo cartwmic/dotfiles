@@ -271,20 +271,20 @@ export function buildSendBrief(label: string, threadId: string, runKey: string, 
 
 // ---- the thread and the flag, read by the code ----
 
-export async function readThreadState(threadId: string, messageLimit: number): Promise<{ ok: true; state: ThreadState } | { ok: false; detail: string }> {
-  const res = await runIntentCommand(t3Bin(), ["thread", "show", "--messages", String(messageLimit), "--json", threadId], { timeout: 30_000 });
-  if (res.code !== 0) return { ok: false, detail: `t3 thread show exited ${res.code ?? "without a code"}` };
-  return parseThreadState(res.stdout);
+// (Plain functions returning promises, not `async` ones: ts_loader.js rewrites `export function` only.)
+export function readThreadState(threadId: string, messageLimit: number): Promise<{ ok: true; state: ThreadState } | { ok: false; detail: string }> {
+  return runIntentCommand(t3Bin(), ["thread", "show", "--messages", String(messageLimit), "--json", threadId], { timeout: 30_000 }).then((res: { code: number | null; stdout: string }) => {
+    if (res.code !== 0) return { ok: false as const, detail: `t3 thread show exited ${res.code ?? "without a code"}` };
+    return parseThreadState(res.stdout);
+  });
 }
 
 // The `freshContext` flag T3 wrote on the run: "1" for a fresh-context run, "" for a run without it, "unreadable" when the database cannot be read. Read-only.
-export async function freshFlag(runId: string): Promise<string> {
-  if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return "unreadable";
+export function freshFlag(runId: string): Promise<string> {
+  if (!/^[A-Za-z0-9%:._-]{1,300}$/.test(runId)) return Promise.resolve("unreadable");
   const db = process.env.COORDINATOR_CLEAR_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
   const sql = `SELECT coalesce(json_extract(payload_json,'$.freshContext'),'') FROM orchestration_v2_projection_runs WHERE run_id = '${runId}';`;
-  const res = await runIntentCommand("sqlite3", ["-readonly", db, sql], { timeout: 20_000 });
-  if (res.code !== 0) return "unreadable";
-  return res.stdout.trim();
+  return runIntentCommand("sqlite3", ["-readonly", db, sql], { timeout: 20_000 }).then((res: { code: number | null; stdout: string }) => (res.code !== 0 ? "unreadable" : res.stdout.trim()));
 }
 
 // ---- the workflow ----

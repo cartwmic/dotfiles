@@ -33,6 +33,7 @@ EXPECTED_FILES = (
     "change.ts",
     "vouch.ts",
     "decision.ts",
+    "coordinator-clear.ts",
 )
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
@@ -1229,7 +1230,11 @@ const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
 const changeMod = loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
 loadTs(path.join(wfDir, 'decision.ts'), globals);
-const stageLimitsMod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
+// coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
+process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
+process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
+const coordinatorClearMod = loadTs(path.join(wfDir, 'coordinator-clear.ts'), globals);
+const stageLimitsMod =loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
