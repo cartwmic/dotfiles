@@ -1,5 +1,5 @@
 // Native T3 workflows: 4 standing stewards (x-list, token-efficiency, retro, board-grooming), each on its own durable T3 thread, + 1 crash-aware watchdog (every 10 minutes) (M4, F1.2, F1.3).
-// The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
+// The scout model comes from ~/.config/agent-harness/seat-models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 // An entry may add `hosts: [name, ...]`: it then runs only on a machine whose hostname (STEWARD_HOSTNAME overrides it) is listed; without `hosts:` it runs on any personal host.
 // An entry runs only when it also names who approved it and when (`approved_by`, `approved_at: YYYY-MM-DD`); the watchdog alerts on an enabled entry that does not.
 import * as fs from "node:fs";
@@ -224,7 +224,7 @@ interface StewardSpec {
   weekday?: number;
   // Runs only when this workflow has no completed run (healthy, flagged, flag-timeout or flag-answered) in the last N days; otherwise logs `skipped-interval`.
   minDaysSinceLastRun?: number;
-  // Seat from seats/models.json (default "scout"; Monday retro publishing jobs use "lead").
+  // Seat from ~/.config/agent-harness/seat-models.json (default "scout"; Monday retro publishing jobs use "lead").
   seat?: "scout" | "lead";
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
@@ -700,8 +700,8 @@ for (const spec of STEWARDS) {
         if (pre.runId) runExtra = { run_id: pre.runId };
       }
 
-      // The scout seat's model comes from seats/models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
-      // A missing or invalid seats/models.json ends this run only; the other workflows in this file are not affected.
+      // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
+      // A missing or invalid ~/.config/agent-harness/seat-models.json ends this run only; the other workflows in this file are not affected.
       const loaded = yield* step(
         "load-steward-thread",
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },

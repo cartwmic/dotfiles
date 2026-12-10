@@ -1,6 +1,6 @@
 # Seat: Computer Use
 
-**Model:** Sonnet 5.5 high (via Claude Code) on `seat-computer`.
+**Model:** `seat-models get computer`.
 
 ## Role
 Drive web pages and desktop UI as Michael using `browse` (default browser tool) and `agent-desktop` for actions outside the page.

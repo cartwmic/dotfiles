@@ -36,7 +36,7 @@
 //  - lineage (workflow_clients/vouch-lineage.ts): rounds are counted per real file path across launches, in agent-ops/vouch-lineage.jsonl. At 2 x maxRounds with MATERIAL items still open the run ends `non-converging`
 //    and tells the Coordinator; the next launch on that file is refused until the payload's `resetLineage` gives a reason. Every launch takes a lock on the file (and a default folder `vouch-out-<run name>-<UTC stamp>`), so two
 //    launches on one file are refused while the first is live (heartbeat, no pid).
-// Readers are fresh Haiku builder-seat agents (`builder_small`, because the scout seat denies Write/Edit and readers write verdict files), and the repairer is a builder-seat agent; both models come from seats/models.json
+// Readers are fresh Haiku builder-seat agents (`builder_small`, because the scout seat denies Write/Edit and readers write verdict files), and the repairer is a builder-seat agent; both models come from ~/.config/agent-harness/seat-models.json
 // (no model id is written here). The file's writer and its repairer are never readers.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -508,7 +508,7 @@ workflow(
     owner.threadSource = thread.source;
 
     // 1. Refuse what cannot be vouched, then record the file's bytes (code, never an agent).
-    // The seat models are read here, in the same journaled step; a missing or invalid seats/models.json refuses the run before anything is recorded.
+    // The seat models are read here, in the same journaled step; a missing or invalid ~/.config/agent-harness/seat-models.json refuses the run before anything is recorded.
     const start = yield* step(
       "vouch-start",
       {

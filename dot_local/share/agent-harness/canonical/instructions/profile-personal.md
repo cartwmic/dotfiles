@@ -26,26 +26,15 @@ In Main (the Antigravity chat thread), for any inbox, status or check-in questio
 
 Each agent seat has a model and a per-seat playbook in `~/.local/share/agent-harness/seats/<seat>.md`.
 
-| Seat | Model |
-|---|---|
-| Main | Gemini 4 Neon |
-| Coordinator | Gemini 4 Neon |
-| Lead | Sonnet 5.5 high (via Claude Code) |
-| Planner | Gemini 4 Neon |
-| Reviewer | Both Gemini 4 Neon (via Antigravity) and Opus 5.5 medium (via Claude Code) |
-| Builder | Haiku 5.5 xhigh (via Claude Code) |
-| Computer use | Sonnet 5.5 high (via Claude Code) |
-| Scout | Haiku 5.5 xhigh (via Claude Code) |
-| Swarm workers | Haiku 5.5 xhigh (via Claude Code), or Gemini 4 Hydrogen in Antigravity-only swarms |
-| Swarm synthesis | Gemini 4 Neon |
+The seat models live in `~/.config/agent-harness/seat-models.json`. Read them with `seat-models show` (the table) or `seat-models get <seat>`. Never copy a model id into a rule, a brief or a reply from memory. If the file is missing, ask the lead or coordinator.
 
 - Always prefer Claude Code Anthropic models first before using any Anthropic models via Antigravity.
 - Every brief's first line names the seat and the model.
-- The builder executes a plan on Haiku 5.5 xhigh; there is no larger builder fallback. Opus reviews; it does not build or plan.
+- The builder executes a plan on Haiku 5.5 xhigh; there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build.
 - Computer use runs through my cli proxy, like the other seats.
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
-- The Main row is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; this table does not switch them.
-- If you are unsure of a model ID for a harness, use the human names above. Agents read this table; nothing parses it.
+- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
+- If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>` rather than your memory.
 
 ## Bar table
 

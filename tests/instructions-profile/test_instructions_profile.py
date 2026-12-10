@@ -28,19 +28,8 @@ TEMPLATES = {
 WORK = "Never merge or deploy without my explicit approval for that change."
 PERSONAL = "Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after."
 SEAT_HEADING = "## Agent seats and models"
+SEAT_POINTER = "The seat models live in `~/.config/agent-harness/seat-models.json`."
 SEAT_ROWS = {
-    "personal": (
-        "| Main | Gemini 4 Neon |",
-        "| Coordinator | Gemini 4 Neon |",
-        "| Lead | Sonnet 5.5 high (via Claude Code) |",
-        "| Planner | Gemini 4 Neon |",
-        "| Reviewer | Both Gemini 4 Neon (via Antigravity) and Opus 5.5 medium (via Claude Code) |",
-        "| Builder | Haiku 5.5 xhigh (via Claude Code) |",
-        "| Computer use | Sonnet 5.5 high (via Claude Code) |",
-        "| Scout | Haiku 5.5 xhigh (via Claude Code) |",
-        "| Swarm workers | Haiku 5.5 xhigh (via Claude Code), or Gemini 4 Hydrogen in Antigravity-only swarms |",
-        "| Swarm synthesis | Gemini 4 Neon |",
-    ),
     "axon-work-computer": (
         "| Coordinator | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
         "| Lead | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
@@ -50,9 +39,9 @@ SEAT_ROWS = {
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
-BUILDER_RULE = "- The builder executes a plan on Haiku 5.5 xhigh; there is no larger builder fallback. Opus reviews; it does not build or plan."
-MAIN_RULE = ("- The Main row is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
-             "this table does not switch them.")
+BUILDER_RULE = "- The builder executes a plan on Haiku 5.5 xhigh; there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build."
+MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
+             "the file does not switch them.")
 OLD_MAIN_RULE = "Sessions I open myself are not covered by this table."
 SCOUT_LINE = "- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing."
 ADVISOR_LIMIT = (
@@ -348,44 +337,40 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(DOGFOOD), 1)
                     self.assertEqual(text.count("Dogfood, not trials."), 1)
 
-    def test_personal_seat_table_has_the_computer_use_row(self):
+    def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
             with self.subTest(harness=name):
                 text = render(template, "personal")
                 self.assertEqual(text.count(SEAT_HEADING), 1)
-                for row in SEAT_ROWS["personal"]:
-                    self.assertEqual(text.count(row), 1)
+                self.assertEqual(text.count(SEAT_POINTER), 1)
+                for gone in ("| Main |", "| Coordinator |", "| Computer use |", "| Swarm workers |"):
+                    self.assertNotIn(gone, text)
                 self.assertNotIn("Sonnet 5.5 high for anything long", text)
                 self.assertEqual(text.count(BUILDER_RULE), 1)
                 self.assertNotIn("| Browser work |", text)
                 self.assertNotIn("Terra", text)
                 self.assertEqual(text.count(CLI_PROXY_LINE), 1)
 
-    def test_the_main_row_and_the_rule_after_it_agree(self):
-        # The Main row names the model Michael's own session is meant to run, so the rule after the table must not say such sessions are outside it.
+    def test_the_main_rule_is_in_the_personal_seat_section_only(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
             with self.subTest(harness=name):
                 text = render(template, "personal")
                 self.assertEqual(text.count(MAIN_RULE), 1)
                 self.assertNotIn(OLD_MAIN_RULE, text)
                 section = text[text.index(SEAT_HEADING):text.index("## Bar table")]
-                self.assertIn("| Main | Gemini 4 Neon |", section)
                 self.assertIn(MAIN_RULE, section)
-                self.assertLess(section.index("| Main |"), section.index(MAIN_RULE))
         for name, template in TEMPLATES.items():
             with self.subTest(harness=name, profile="axon-work-computer"):
                 work = render(template, "axon-work-computer")
                 self.assertNotIn("| Main |", work)
                 self.assertNotIn(MAIN_RULE, work)
 
-    def test_personal_seat_table_has_the_scout_row_and_work_does_not(self):
+    def test_personal_seat_section_has_the_scout_rule_and_no_scout_row(self):
         for name, template in TEMPLATES.items():
             with self.subTest(harness=name):
                 personal = render(template, "personal")
-                self.assertEqual(personal.count("| Scout | Haiku 5.5 xhigh (via Claude Code) |"), 1)
                 self.assertEqual(personal.count(SCOUT_LINE), 1)
-                self.assertLess(personal.index("| Computer use |"), personal.index("| Scout |"))
-                self.assertLess(personal.index("| Scout |"), personal.index(SCOUT_LINE))
+                self.assertNotIn("| Scout |", personal)
                 work = render(template, "axon-work-computer")
                 self.assertNotIn("Scout", work)
 

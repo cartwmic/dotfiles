@@ -8,7 +8,7 @@ text; a diff-only round still records all three checks; a reader never has the w
 
     python3 tests/t3-workflows/test_vouch_workflow.py
 
-The reader and repair models come from the repo's real seats/models.json (the builder_small and builder seats), read by the repo's real loader.
+The reader and repair models come from a copy of the live seat model file (tests/seat-models/fixtures/seat-models.json) (the builder_small and builder seats), read by the repo's real loader.
 """
 import atexit
 import json
@@ -31,7 +31,7 @@ WF = REPO / "dot_t3/workflows/vouch.ts"
 VOUCH = REPO / "dot_local/bin/executable_vouch"
 VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py"
 VOUCH_HELPER = Path(__file__).resolve().parent / "vouch_helper.py"
-MODELS = REPO / "dot_local/share/agent-harness/seats/models.json"
+MODELS = REPO / "tests/seat-models/fixtures/seat-models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"

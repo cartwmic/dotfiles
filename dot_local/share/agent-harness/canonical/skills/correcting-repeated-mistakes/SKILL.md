@@ -59,7 +59,7 @@ Before you change a doc, schema or format, find what else reads or quotes it (gr
 
 ## 4. Blind pass
 
-Before you reply, get a reading that has not seen your patterns or fixes. Start a fresh agent on the Reviewer seat (per the seat table in the user instructions). Give it the failure facts and the named class, and nothing else. Ask: "What larger pattern is this an instance of, and what would make the whole pattern impossible?"
+Before you reply, get a reading that has not seen your patterns or fixes. Start a fresh agent on the Reviewer seat (its model: `seat-models get reviewers.opus` on personal, or the seat table in your instructions on work). Give it the failure facts and the named class, and nothing else. Ask: "What larger pattern is this an instance of, and what would make the whole pattern impossible?"
 
 Compare its answer with yours. Record what it found that you missed, and fold that in. If it found nothing new, say so.
 

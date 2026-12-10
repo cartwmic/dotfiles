@@ -6,8 +6,7 @@ One data file says what every seat is, in harness-neutral fields. This suite hol
   - the T3 instance table (dot_t3/private_userdata/modify_settings.json.tmpl) and the coordinator seat file hold the compaction windows, MCP files and advisor
     switches that the policy says (temporary duplication until run 3, pinned here);
   - the Pi adapter (.chezmoitemplates/pi_settings_desired) renders the default model, the subagent model and the thinking levels from it;
-  - the T3 workflows' table (seats/models.json, read by load-seat-models.ts) is generated from it by scripts/render_seat_models.py.
-The loader and validator are scripts/seat_policy.py; the generator is scripts/render_seat_models.py.
+The validator is scripts/seat_policy.py. Which model a seat runs is not in this policy: it is ~/.config/agent-harness/seat-models.json (tests/seat-models).
 
 Every run appends one JSONL record to $SEAT_POLICY_CONFORMANCE_LOG (default ~/.local/state/agent-harness/seat-policy-conformance.jsonl) and prints it on
 stderr as `seat-policy-conformance: <json>`, pass or fail.
@@ -36,7 +35,6 @@ sys.path.insert(0, str(REPO / "tests/support"))
 sys.path.insert(0, str(REPO / "scripts"))
 sys.dont_write_bytecode = True
 import seat_policy  # noqa: E402
-import render_seat_models  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402
 
@@ -148,17 +146,16 @@ class PolicyDataTest(unittest.TestCase):
 
     def test_every_model_reference_is_a_catalog_key_or_says_why_not(self):
         for name, seat in POLICY["seats"].items():
-            self.assertTrue(seat["model"] in POLICY["models"] or seat["model"].startswith("unset: "), name)
-            for extra in seat.get("extra_reviewers", []):
-                self.assertIn(extra["model"], POLICY["models"])
+            if "model" in seat:
+                self.assertTrue(seat["model"] in POLICY["models"] or seat["model"].startswith("unset: "), name)
+            self.assertFalse("extra_reviewers" in seat or "reviewer_name" in seat, name)  # the reviewers are in the seat models file
 
     def test_a_model_and_effort_appear_once(self):
         triples = [(m["harness"], m["model"], m["effort"]) for m in POLICY["models"].values()]
         self.assertEqual(len(triples), len(set(triples)))
         # seats point at one catalog entry, they do not retype it: builder, builder_small and scout share Haiku; coordinator and planner share Neon; lead is Sonnet
         self.assertEqual({POLICY["seats"][s]["model"] for s in ("builder", "builder_small", "scout")}, {"haiku-xhigh"})
-        self.assertEqual({POLICY["seats"][s]["model"] for s in ("coordinator", "planner")}, {"gemini-neon-high"})
-        self.assertEqual(POLICY["seats"]["lead"]["model"], "sonnet-high")
+        self.assertNotIn("model", POLICY["seats"]["lead"])  # the seats that run no model in this file name none
 
     def test_the_validator_refuses_each_kind_of_mistake(self):
         cases = {
@@ -178,11 +175,11 @@ class PolicyDataTest(unittest.TestCase):
             "a wrong version": lambda p: p.update(version=1),
             "a model with no harness": lambda p: p["models"]["opus-medium"].update(harness="vim"),
             "a Pi provider block with no provider": lambda p: p["models"]["opus-medium"].update(pi={"providers": {}}),
-            "an extra reviewer that is not in the catalog": lambda p: p["seats"]["reviewer"]["extra_reviewers"][0].update(model="nope"),
+            "an extra reviewer list, which was removed": lambda p: p["seats"]["reviewer"].update(extra_reviewers=[{"name": "neon", "model": "gemini-neon-high"}]),
+            "a reviewer name on a seat, which was removed": lambda p: p["seats"]["reviewer"].update(reviewer_name="opus"),
+            "a seat that names a model and no instance": lambda p: p["seats"]["lead"].update(model="sonnet-high"),
             "an Antigravity model with no instance": lambda p: p["models"]["gemini-neon-high"].pop("instance"),
             "an instance on a model that is not on Antigravity": lambda p: p["models"]["opus-medium"].update(instance="coordinator"),
-            "an extra reviewer that carries its own instance": lambda p: p["seats"]["reviewer"]["extra_reviewers"][0].update(instance="antigravity"),
-            "an extra reviewer that is not on Antigravity": lambda p: p["seats"]["reviewer"]["extra_reviewers"][0].update(model="sonnet-high"),
             "a model with the v1 option key": lambda p: p["models"]["opus-medium"].update(option={"id": "effort", "value": "medium"}),
             "a model effort that is not a level": lambda p: p["models"]["opus-medium"].update(effort="max"),
             "a harness with no effort option": lambda p: p["harnesses"]["pi"].update(effort_option=None),
@@ -227,30 +224,26 @@ class PolicyDataTest(unittest.TestCase):
             seat_policy.project("claude", "nobody")
         with self.assertRaises(seat_policy.PolicyError):
             seat_policy.project("claude", "lead", profile="mars")
-        self.assertEqual(seat_policy.project("claude", "lead")["model"], "claude-sonnet-5-5")
-        self.assertEqual(seat_policy.project("pi", "lead", "axon-work-computer"), {"model": "anthropic/claude-sonnet-5-5"})
-        self.assertEqual(seat_policy.project("pi", "lead", "personal"), {"model": "claude-compat/claude-sonnet-5-5"})
+        self.assertEqual(seat_policy.project("pi", "builder_small", "axon-work-computer"), {"model": "anthropic/claude-haiku-5-5"})
+        self.assertEqual(seat_policy.project("pi", "builder_small", "personal"), {"model": "claude-compat/claude-haiku-5-5"})
         self.assertEqual(seat_policy.project("claude", "builder_small")["instanceId"], "seat-builder")
         self.assertTrue(seat_policy.project("claude", "computer").startswith("unsupported: "))
-        self.assertTrue(seat_policy.project("antigravity", "lead").startswith("unsupported: the seat runs claude"))
-        self.assertTrue(seat_policy.project("claude", "coordinator").startswith("unsupported: the seat runs antigravity"))
-        self.assertNotIn("cross-review", seat_policy.project("antigravity", "lead"))
+        self.assertTrue(seat_policy.project("claude", "lead").startswith("unsupported: no model in seats.json"))
+        self.assertTrue(seat_policy.project("antigravity", "builder").startswith("unsupported: the seat runs claude"))
+        self.assertTrue(seat_policy.project("claude", "coordinator").startswith("unsupported: no model in seats.json"))
+        self.assertNotIn("cross-review", seat_policy.project("antigravity", "builder"))
 
-    def test_the_coordinator_and_planner_run_on_antigravity_and_the_reviewer_is_unchanged(self):
-        want = {"label": "Gemini 4 Neon high (via Antigravity)", "instanceId": "antigravity", "model": "gemini-4-neon", "options": [{"id": "thought_level", "value": "high"}]}
-        for seat in ("coordinator", "planner", "reviewer"):
-            self.assertEqual(seat_policy.project("antigravity", seat), want, seat)
+    def test_the_coordinator_planner_and_reviewer_name_no_model_here_on_any_harness(self):
+        for seat in ("coordinator", "planner", "reviewer", "lead", "computer", "homelab-chat"):
+            for harness in seat_policy.HARNESSES:
+                got = seat_policy.project(harness, seat)
+                self.assertEqual(got, "unsupported: no model in seats.json (the seat's model is in the seat models file)", (seat, harness))
 
-    def test_a_seat_whose_model_models_json_cannot_launch_is_refused(self):
-        for what, change in {"an unset model": lambda p: p["seats"]["lead"].update(model="unset: nothing launches this seat"),
-                             "a Pi model": lambda p: p["seats"]["lead"].update(model="gpt-sol-high")}.items():
-            with self.subTest(what):
-                p = copy.deepcopy(POLICY)
-                change(p)
-                with self.assertRaises(seat_policy.PolicyError):
-                    seat_policy._run_harness(p, "lead")
-                with self.assertRaises(seat_policy.PolicyError):
-                    seat_policy.seat_models(p)
+    def test_a_seat_with_a_model_but_no_instance_is_unsupported_on_claude_not_a_crash(self):
+        p = copy.deepcopy(POLICY)
+        p["seats"]["scout"].pop("instance")
+        self.assertEqual(seat_policy.project("claude", "scout", policy=p), "unsupported: no instance in seats.json")
+        self.assertEqual(seat_policy.project("claude", "scout", policy=POLICY)["instanceId"], "seat-scout")
 
     def test_a_seat_that_is_not_run_by_a_harness_says_so(self):
         # no empty answer: a harness a seat does not run gets "unsupported: <reason>"
@@ -341,92 +334,42 @@ class ProjectionTest(unittest.TestCase):
     def test_codex_and_cursor_project_their_own_models_without_a_claude_instance(self):
         p = copy.deepcopy(POLICY)
         p["models"]["codex-test"] = {"label": "Codex test", "harness": "codex", "model": "gpt-test", "effort": "high"}
-        p["seats"]["lead"]["model"] = "codex-test"
-        self.assertEqual(seat_policy.project("codex", "lead", policy=p), {"label": "Codex test", "model": "gpt-test", "effort": "high"})
-        self.assertTrue(seat_policy.project("cursor", "lead", policy=p).startswith("unsupported: the seat runs codex"))
-        self.assertTrue(seat_policy.project("claude", "lead", policy=p).startswith("unsupported: the seat runs codex"))
+        p["seats"]["scout"]["model"] = "codex-test"
+        self.assertEqual(seat_policy.project("codex", "scout", policy=p), {"label": "Codex test", "model": "gpt-test", "effort": "high"})
+        self.assertTrue(seat_policy.project("cursor", "scout", policy=p).startswith("unsupported: the seat runs codex"))
+        self.assertTrue(seat_policy.project("claude", "scout", policy=p).startswith("unsupported: the seat runs codex"))
         p["harnesses"]["codex"]["effort_option"] = "reasoning"
-        self.assertEqual(seat_policy.project("codex", "lead", policy=p)["options"], [{"id": "reasoning", "value": "high"}])
+        self.assertEqual(seat_policy.project("codex", "scout", policy=p)["options"], [{"id": "reasoning", "value": "high"}])
         p["models"]["cursor-test"] = {"label": "Cursor test", "harness": "cursor", "model": "cursor-model", "effort": "low"}
-        p["seats"]["lead"]["model"] = "cursor-test"
-        self.assertEqual(seat_policy.project("cursor", "lead", policy=p), {"label": "Cursor test", "model": "cursor-model", "effort": "low"})
+        p["seats"]["scout"]["model"] = "cursor-test"
+        self.assertEqual(seat_policy.project("cursor", "scout", policy=p), {"label": "Cursor test", "model": "cursor-model", "effort": "low"})
         self.assertEqual(seat_policy.validate(p), [])
 
-    def test_the_seat_models_table_is_the_same_with_the_policy_passed_in(self):
-        self.assertEqual(seat_policy.seat_models(POLICY), seat_policy.seat_models())
 
+    def test_the_seat_file_refuses_extra_reviewers_and_no_launch_from_the_deleted_table_survives(self):
+        # The extra reviewers the old seat table fed are refused by the validator, and nothing launches a harness from the models table any more.
+        problems = broken(lambda p: p["seats"]["reviewer"].update(extra_reviewers=[{"name": "neon", "model": "gemini-4-neon"}]))
+        self.assertTrue(any("extra_reviewers" in x for x in problems), problems)
+        self.assertFalse(hasattr(seat_policy, "_run_harness"))
+        self.assertFalse(hasattr(seat_policy, "seat_models"))
 
-class ModelsTableTest(unittest.TestCase):
-    def test_the_table_holds_no_stray_answer_and_no_sonnet_builder(self):
-        text = (SEATS_DIR / "models.json").read_text(encoding="utf-8")
-        self.assertNotIn("unsupported", text)
-        table = json.loads(text)
-        for seat in ("builder", "builder_small"):
-            self.assertEqual((table[seat]["instanceId"], table[seat]["model"]), ("seat-builder", "claude-haiku-5-5"), seat)
-            self.assertNotIn("sonnet", json.dumps(table[seat]))
-        for seat in ("coordinator", "planner"):
-            self.assertEqual((table[seat]["instanceId"], table[seat]["model"]), ("antigravity", "gemini-4-neon"), seat)
-        self.assertEqual(table["lead"]["model"], "claude-sonnet-5-5")
+    def test_an_antigravity_projection_names_no_extra_reviewers(self):
+        # The old projection listed extra reviewers as a cross-review entry. A seat's antigravity entry is its own instance, with or without that list.
+        antigravity = next(k for k, m in POLICY["models"].items() if m["harness"] == "antigravity")
+        plain = copy.deepcopy(POLICY)
+        plain["seats"]["scout"]["model"] = antigravity
+        with_extras = copy.deepcopy(plain)
+        with_extras["seats"]["scout"]["extra_reviewers"] = [{"name": "neon", "model": antigravity, "instance": "x"}]
+        got = seat_policy.project("antigravity", "scout", policy=with_extras)
+        self.assertNotIn("cross-review", got)
+        self.assertEqual(got, seat_policy.project("antigravity", "scout", policy=plain))
 
-    def test_models_json_is_what_the_policy_says(self):
-        self.assertEqual((SEATS_DIR / "models.json").read_text(encoding="utf-8"), render_seat_models.render())
-        self.assertEqual(json.loads((SEATS_DIR / "models.json").read_text()), seat_policy.seat_models())
-
-    def test_the_check_mode_fails_on_a_stale_table_and_the_write_mode_fixes_it(self):
-        saved = render_seat_models.TARGET
-        with tempfile.TemporaryDirectory() as tmp:
-            render_seat_models.TARGET = Path(tmp) / "models.json"
-            try:
-                shutil.copy(saved, render_seat_models.TARGET)
-                self.assertEqual(render_seat_models.main(["--check"]), 0)
-                render_seat_models.TARGET.write_text(render_seat_models.TARGET.read_text().replace("claude-haiku-5-5", "claude-haiku-5-4"))
-                self.assertEqual(render_seat_models.main(["--check"]), 1)
-                self.assertEqual(render_seat_models.main([]), 0)
-                self.assertEqual(render_seat_models.main(["--check"]), 0)
-                self.assertEqual(render_seat_models.main(["--nope"]), 2)
-            finally:
-                render_seat_models.TARGET = saved
-
-    def test_a_policy_that_cannot_render_the_table_is_refused_by_the_generator(self):
-        bad = copy.deepcopy(POLICY)
-        bad["seats"]["lead"]["model"] = "unset: nothing launches this seat"
-        with self.assertRaises(seat_policy.PolicyError):
-            seat_policy.seat_models(bad)
-        with mock.patch.object(render_seat_models.seat_policy, "seat_models", side_effect=seat_policy.PolicyError("no table")):
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertEqual(render_seat_models.main(["--check"]), 1)
-            self.assertIn("no table", err.getvalue())
-
-    def test_the_command_line_check_passes_on_the_real_tree(self):
-        r = subprocess.run([sys.executable, str(REPO / "scripts/render_seat_models.py"), "--check"], capture_output=True, text=True)
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "SEAT_POLICY_LOG": str(Path(tmp) / "seat-policy.jsonl")}
-            r = subprocess.run([sys.executable, str(REPO / "scripts/seat_policy.py")], capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("builder_small", r.stdout)
-        self.assertIn("codex", r.stdout)
-
-    @unittest.skipUnless(shutil.which("node"), "node not installed")
-    def test_the_workflows_loader_reads_what_the_policy_projects(self):
-        """load-seat-models.ts is what the T3 workflows call: its answer for each seat is the policy's projection (Antigravity's reviewer included)."""
-        script = ('import { loadSeatModels, modelOf } from %s; const m = loadSeatModels();'
-                  'console.log(JSON.stringify({ seats: Object.fromEntries(["coordinator","lead","planner","builder","builder_small","scout"].map(s => [s, modelOf(m[s])])), reviewers: m.reviewers.map(r => ({ name: r.name, ...modelOf(r) })) }))'
-                  % json.dumps(str(SEATS_DIR / "load-seat-models.ts")))
-        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], capture_output=True, text=True,
-                           env={**os.environ, "SEAT_MODELS_PATH": str(SEATS_DIR / "models.json")})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        got = json.loads(r.stdout)
-        for seat, model in got["seats"].items():
-            want = seat_policy.project(seat_policy._run_harness(POLICY, seat), seat)
-            self.assertEqual(model, {"instanceId": want["instanceId"], "model": want["model"], "options": want["options"]}, seat)
-        neon = [x for x in got["reviewers"] if x["name"] == "neon"][0]
-        want = seat_policy.project("antigravity", "reviewer")
-        self.assertEqual(neon, {"name": "neon", "instanceId": "antigravity", "model": want["model"], "options": want["options"]})
-        self.assertEqual(neon["options"], [{"id": "thought_level", "value": "high"}])  # Antigravity's effort option is thought_level, not effort
-        self.assertEqual([x["name"] for x in got["reviewers"]], ["opus", "neon"])
-
+    def test_a_seat_on_another_harness_is_not_lent_an_antigravity_extra_reviewer(self):
+        # The old projection let a seat with no antigravity model of its own borrow an extra reviewer on antigravity. Now the seat is unsupported there.
+        antigravity = next(k for k, m in POLICY["models"].items() if m["harness"] == "antigravity")
+        with_extras = copy.deepcopy(POLICY)
+        with_extras["seats"]["scout"]["extra_reviewers"] = [{"name": "neon", "model": antigravity}]
+        self.assertEqual(seat_policy.project("antigravity", "scout", policy=with_extras), "unsupported: the seat runs claude")
 
 class CommandLineAndLogTest(unittest.TestCase):
     """seat_policy.main: each argument shape, the exit code it returns and the record it logs."""

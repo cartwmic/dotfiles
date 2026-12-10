@@ -1,12 +1,12 @@
 # Helpers
 
 If the harness can start subagents, use them to work in parallel. Pick each
-helper's model from the house seat table:
+{{ if eq .profile "personal" }}helper's model from the seat file (`seat-models get <seat>`):{{ else }}helper's model from the house seat table:{{ end }}
 
 | Seat | Model | Use it for |
 | --- | --- | --- |
-{{ if eq .profile "personal" }}| Builder | Haiku 5.5 xhigh | Reading code, finding harnesses, summarizing logs |
-| Planner | Gemini 4 Neon | Proposing next ideas from the profile and the log |
+{{ if eq .profile "personal" }}| Builder | `seat-models get builder` | Reading code, finding harnesses, summarizing logs |
+| Planner | `seat-models get planner` | Proposing next ideas from the profile and the log |
 {{ else }}| Builder | Haiku 5.5 xhigh for small mechanical work; Sonnet 5.5 high for anything long or ambiguous, and on any failure | Reading code, finding harnesses, summarizing logs |
 | Planner | Sonnet 5.5 high | Proposing next ideas from the profile and the log |
 {{ end }}| Reviewer | Opus 5.5 medium | The blocker review and the final review |

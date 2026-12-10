@@ -60,7 +60,7 @@ SIDECAR_PATH = BASE + "/" + SIDECAR
 RULE_PATHS = [BASE + "/" + name for name in RULE_FILES] + [SIDECAR_PATH]  # the window's pathspec: the labelled files and the sidecar
 sys.path.insert(0, str(REPO / "scripts"))
 import commit_range  # noqa: E402  the git helper the other commit-range checks use (scripts/commit_range.py)
-REQUIRED_AUDITS = {"R16": ("Gemini 4 Hydrogen", "Swarm synthesis"), "L22": ("harness's question tool",), "L23": ("about 120 words",)}
+REQUIRED_AUDITS = {"R16": ("**Model:** `seat-models get scout`",), "L22": ("harness's question tool",), "L23": ("about 120 words",)}
 TIERS = (1, 2, 3, 4, 5)
 KINDS = ("paragraph", "item", "table-row")
 TOP_KEYS = {"version", "definition", "max_lag", "notes", "rules"}

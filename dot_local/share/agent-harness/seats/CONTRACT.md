@@ -14,8 +14,8 @@
 - `seats`: one entry per seat.
   - `playbook`: a file in this folder, or `none: <reason>`.
   - `capability`: `read-only`, `worker`, `lead`, `coordinator` or `chat`.
-  - `model`: a catalog key, or `unset: <reason>` for a seat no workflow starts.
-  - `instance`: the T3 provider instance that runs it.
+  - `model` (optional): a catalog key, or `unset: <reason>`. Only seats whose rendered files need one name a model here (see "Seat assignments" below).
+  - `instance` (optional): the T3 provider instance that runs it. A seat that names a model needs one.
   - `instructions`: `full` (the seat reads the user's CLAUDE.md) or `worker` (it does not; the same text comes from the worker folder).
   - `deny_tool_classes`: the tool classes the seat denies, in order (keys of `tool_classes`).
   - `mcp_scope`: a key of `mcp_scopes`.
@@ -24,23 +24,26 @@
   - `advisor`: `{"enabled": true|false}`, with an optional `model` (a catalog key), allowed only when `enabled` is `true`.
   - `harnesses` (optional): per-harness flags for the seat. `claude` takes the booleans `seat_file` (default `true`: the seat has a Claude Code seat file) and `seat_default_model` (the seat file also sets the seat's own model and effort; only `scout`). Other harnesses take no keys yet.
   - `variant_of` (`builder_small`): the seat is another model on a seat's instance and has no seat file.
-  - `reviewer_name` and `extra_reviewers` (reviewer only): the name the workflows know the reviewer by, and the cross-review models, which must be on the `antigravity` harness and carry no `instance` of their own.
+
+## Seat assignments
+
+Which model each seat runs is not in this policy. It is `~/.config/agent-harness/seat-models.json`, which `seat-models` and the workflows read. chezmoi creates that file once, when it is missing, and never overwrites it. Where a template renders from `seats.json` (the builder's `advisor.model`, scout's `harnesses.claude.seat_default_model` and its `model`, and the Pi defaults under `pi`), those values are rendered seat-file defaults, not the seat assignment; the assignment is the file above.
 
 ## Operations
 
-- `scripts/seat_policy.py`: `load`, `validate` (the problems, in plain words), `check` (raises `PolicyError`), `project(harness, seat, profile)` (what the harness runs, or `unsupported: <reason>`; never empty), `seat_models`, `claude_seats`, `claude_deny`, `has_claude_seat_file`, `conformance_summary`, and the command line `python3 scripts/seat_policy.py [--policy FILE]`.
-- `scripts/render_seat_models.py [--check]`: writes `models.json`, the table the T3 workflows read (`load-seat-models.ts`), or checks it is current.
-- Adapters: `.chezmoitemplates/fleet_seat` (Claude Code seat files: reads `tool_classes`, `deny_tool_classes`, `skills`, `instructions`, `advisor`, `harnesses.claude.seat_default_model`), `.chezmoitemplates/pi_settings_desired` (Pi), and `models.json` (the workflows: each seat is projected through the harness its own model runs on).
+- `scripts/seat_policy.py`: `load`, `validate` (the problems, in plain words), `check` (raises `PolicyError`), `project(harness, seat, profile)` (what the harness runs, or `unsupported: <reason>`; never empty), `claude_seats`, `claude_deny`, `has_claude_seat_file`, `conformance_summary`, and the command line `python3 scripts/seat_policy.py [--policy FILE]`.
+- Adapters: `.chezmoitemplates/fleet_seat` (Claude Code seat files: reads `tool_classes`, `deny_tool_classes`, `skills`, `instructions`, `advisor`, `harnesses.claude.seat_default_model`) and `.chezmoitemplates/pi_settings_desired` (Pi).
+- `seat-models` (`dot_local/bin/executable_seat-models`) reads and changes the seat assignments in `~/.config/agent-harness/seat-models.json`. The T3 workflows read the same file through `seats/load-seat-models.ts`.
 
 ## Invariants
 
-- A model and effort appear once in the catalog (`harness`, `model`, `effort`); seats point at the entry (`builder`, `builder_small` and `scout` share Haiku xhigh, `coordinator` and `planner` share Gemini Neon high, and `lead` is Sonnet high, on purpose).
+- A model and effort appear once in the catalog (`harness`, `model`, `effort`); seats point at the entry (`builder`, `builder_small` and `scout` share Haiku xhigh).
 - Every playbook path exists; every model reference is a catalog key or `unset:` with a reason.
 - `conformance` has every harness and every policy item, once each. No cell is missing, stateless, or on an item the policy does not list. A `limit` names a doc and a test: each path is relative, has no `..` part, and exists in the repo.
 - A harness a seat does not run answers `unsupported: <reason>`.
-- `models.json` is exactly what `seat_models()` renders. It lists `coordinator`, `lead`, `planner`, `builder`, `builder_small`, `scout` and `reviewers`; the `computer` and `homelab-chat` seats are not in it.
+- No seat file or Pi setting is rendered from a seat assignment that is not in this policy. Seats with no model here answer `unsupported: no model in seats.json` for every harness.
 - Every Pi model a seat uses is in `enabledModels` (which stays literal in the template, with `packages`, because it is not seat policy).
-- The Claude seat files, the T3 settings, the Pi settings and `models.json` render byte for byte as they did before the schema moved, on `personal` and `axon-work-computer`.
+- The Claude seat files, the T3 settings and the Pi settings render byte for byte as they did before the schema moved, on `personal` and `axon-work-computer`.
 
 ## Temporary duplication (until run 3)
 

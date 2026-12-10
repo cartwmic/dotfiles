@@ -108,7 +108,7 @@ for (const entryName of shippedNames) {
 const stewardRes = await runAsync('steward-token-efficiency', {});
 if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'flagged') fail(`steward-token-efficiency failed under strict mock: ${JSON.stringify(stewardRes.result)}`);
 
-// 4. change: a full shared-bar run, models from seats/models.json, Owner Intent verbatim, isolated worktree
+// 4. change: a full shared-bar run, models from ~/.config/agent-harness/seat-models.json, Owner Intent verbatim, isolated worktree
 const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
@@ -3173,7 +3173,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_no_workflow_writes_a_model_or_instance_id(self):
         for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts", "coordinator-clear.ts"):
             hits = re.findall(r"""["'`](?:claude|gemini|seat)-[\w.-]*""", workflow_source(name))
-            self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from seats/models.json")
+            self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from ~/.config/agent-harness/seat-models.json")
 
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
