@@ -519,6 +519,7 @@ const STEWARDS: StewardSpec[] = [
 ];
 for (const spec of STEWARDS) SCHEDULE_PERIODS.set(spec.name, spec.period);
 SCHEDULE_PERIODS.set("link-renew-daily", DAILY);
+SCHEDULE_PERIODS.set("coordinator-clear", everyMs(12 * 3_600_000));
 
 // ---- model-free prechecks ----
 
