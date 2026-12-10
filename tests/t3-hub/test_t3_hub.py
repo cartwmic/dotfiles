@@ -2133,7 +2133,7 @@ class SeatInstanceFlagTest(unittest.TestCase):
     SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json"
 
     def test_pi_flag_on_writes_no_pi_seat_instance_because_its_seat_name_carrier_is_open(self):
-        """Pi's seat_env is the bare string launch_arg (no argument chosen yet), so the template writes no pi-seat-* instance even with the flag on. It still owns every pi-seat-<seat> id, so turning the flag on later and reverting it both stay safe. The lead decides the carrier (docs/agent-41-run-3.md, stop 2)."""
+        """Pi's seat_env is the bare string launch_arg (no argument chosen yet), so the template writes no pi-seat-* instance even with the flag on. It still owns every pi-seat-<seat> id, so turning the flag on later and reverting it both stay safe. The Pi adapter run picks the carrier (seats/CONTRACT.md, "Decided in run 3")."""
         script = WorkModeTest.render_personal(self.scratch_source(pi=True), "linux")
         self.assertEqual([k for k in self.want_of(script) if k.startswith("pi-seat-")], [])
         self.assertEqual(sorted(i for i in WorkModeTest.owned_ids(script) if i.startswith("pi-seat-")), sorted(f"pi-seat-{seat}" for seat in self.SEATS))

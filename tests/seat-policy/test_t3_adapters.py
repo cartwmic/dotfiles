@@ -139,7 +139,7 @@ class AdapterDataTest(unittest.TestCase):
 
     def test_cursor_has_no_driver_so_it_makes_no_instance_and_names_the_limit(self):
         # The cursor driver is registered, but no installed cursor instance lists models (0 in its cache), so the
-        # non-empty hidden-list rule cannot hold. Recorded in docs/agent-41-run-3.md (stop 4). Cursor waits for its adapter run.
+        # non-empty hidden-list rule cannot hold. Recorded in seats/CONTRACT.md ("Decided in run 3"): Cursor is a tested limit until its adapter run.
         cursor = load_seats()["t3_adapters"]["cursor"]
         self.assertIsNone(cursor["driver"])
         self.assertIsNone(cursor["prefix"])
