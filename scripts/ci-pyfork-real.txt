@@ -1,0 +1,9 @@
+# Folders whose suites run real python3 when pyfork is on (scripts/ci_pyfork.py). One folder per line, then # and why.
+# A folder here runs without the shim: its process tree, process groups or child CPU are the ones its tests check, and a
+# served call has the server as its parent. tests/ci-par/test_pyfork_executable.py fails when a listed folder is missing.
+tests/heavy-gate            # the watchdog stops the largest process tree first: a served call's parent is the server, not the job
+tests/run-and-wake          # job waits, watchers and process-tree checks: a served call's parent is the server
+tests/ci-par                # checks the CPU a job reports for its own children: a served call's CPU is reaped by the server
+tests/leak-guard            # gh's in-process parity test compares the chain of parent processes of each call
+tests/mcp-ticket-lookup     # a timeout must kill the claude process and its own child: a process-tree check
+tests/pi-mcp-lazy           # lifecycle tests walk the server's helper processes and process groups

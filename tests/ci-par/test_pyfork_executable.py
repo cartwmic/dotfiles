@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SUITES = ROOT / "scripts" / "ci-par-suites.py"
 FORK = ROOT / "scripts" / "ci-par-fork.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import ci_pyfork  # noqa: E402  (scripts/ci_pyfork.py: which folders run real python3 when pyfork is on)
 # This test can run inside a CI suite, where sys.executable is the shim: the runners are started with the real python3.
 REAL = os.environ.get("CI_PY_FORK_REAL_PYTHON") or sys.executable
 # The probe is read at import, as some test modules read sys.executable, and again at the test's run.
@@ -81,6 +83,61 @@ class PyforkAsSysExecutable(unittest.TestCase):
         for bin_path in (None, self.plain):
             with self.subTest(bin=bin_path):
                 self.assertEqual(self.run_fork(bin_path), [self.real_exe, self.real_exe])
+
+
+class RealSuiteList(unittest.TestCase):
+    """scripts/ci-pyfork-real.txt and scripts/ci_pyfork.py: a listed folder runs real python3, any other runs the shim (when set)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.shim_dir = Path(self.tmp.name) / "pyfork"
+        self.shim_dir.mkdir()
+        self.shim = str(self.shim_dir / "python3")
+        os.symlink(sys.executable, self.shim)   # an executable at the shim's path; plan() reads only its path and whether it runs
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_every_listed_folder_exists_and_says_why(self):
+        listed = ci_pyfork.real_suites()
+        self.assertTrue(listed, "the list is empty: the file is read from scripts/ci-pyfork-real.txt")
+        for folder, reason in listed.items():
+            with self.subTest(folder=folder):
+                self.assertTrue((ROOT / folder).is_dir(), "a stale entry: this folder is gone; take it off scripts/ci-pyfork-real.txt")
+                self.assertTrue(reason, "say on the line why the folder runs real python3")
+
+    def test_a_listed_folder_runs_real_python3_and_another_runs_the_shim(self):
+        env = {"CI_PY_FORK_BIN": self.shim, "CI_PY_FORK_SOCK": "/x/s", "CI_PY_FORK_REAL_PYTHON": sys.executable, "PATH": f"{self.shim_dir}:/opt/bin:/bin"}
+        listed = next(iter(ci_pyfork.real_suites()))
+        real = ci_pyfork.plan(listed, env)
+        self.assertEqual((real["mode"], real["path"], real["executable"]), ("real", "/opt/bin:/bin", None))
+        self.assertEqual(set(real["pop"]), {"CI_PY_FORK_SOCK", "CI_PY_FORK_BIN", "CI_PY_FORK_REAL_PYTHON"})
+        served = ci_pyfork.plan("tests/not-on-the-list", env)
+        self.assertEqual((served["mode"], served["path"], served["executable"]),
+                         ("pyfork", f"{self.shim_dir}:{self.shim_dir}:/opt/bin:/bin", self.shim))
+        self.assertEqual(served["pop"], ())
+
+    def test_a_listed_folder_is_matched_as_the_runners_name_it(self):
+        listed = next(iter(ci_pyfork.real_suites()))
+        env = {"CI_PY_FORK_BIN": self.shim, "PATH": "/opt/bin"}
+        for name in (listed + "/", "./" + listed):
+            with self.subTest(name=name):
+                self.assertEqual(ci_pyfork.plan(name, env)["mode"], "real")
+
+    def test_with_no_shim_nothing_changes(self):
+        self.assertEqual(ci_pyfork.plan("tests/not-on-the-list", {"PATH": "/opt/bin"}),
+                         {"mode": "off", "path": None, "pop": (), "executable": None})
+        listed = next(iter(ci_pyfork.real_suites()))
+        self.assertEqual(ci_pyfork.plan(listed, {"CI_PY_FORK_BIN": "/no/such/shim"})["mode"], "off")
+
+    def test_a_process_the_pool_starts_gets_the_shim_or_real_python3_by_folder(self):
+        env = {"CI_PY_FORK_BIN": self.shim, "CI_PY_FORK_SOCK": "/x/s", "PATH": "/opt/bin"}
+        exe, child_env = ci_pyfork.child("tests/not-on-the-list", env)
+        self.assertEqual((exe, child_env["PATH"], "CI_PY_FORK_SOCK" in child_env), (self.shim, f"{self.shim_dir}:/opt/bin", True))
+        listed = next(iter(ci_pyfork.real_suites()))
+        exe, child_env = ci_pyfork.child(listed, env)
+        self.assertEqual((exe, child_env["PATH"], "CI_PY_FORK_SOCK" in child_env), (sys.executable, "/opt/bin", False))
+        self.assertEqual(env["PATH"], "/opt/bin", "child() changes a copy, not its argument")
 
 
 if __name__ == "__main__":

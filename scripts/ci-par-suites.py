@@ -37,6 +37,7 @@ import unittest   # with unittest.main and the loader and runner: what `-m unitt
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
 import ci_ids  # noqa: E402  (records test ids when CI_IDS_DIR is set)
+import ci_pyfork  # noqa: E402  (which suites run through pyfork)
 sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
 
@@ -162,14 +163,6 @@ def leaks():
     return found
 
 
-def use_pyfork_as_python():
-    """When CI_PY_FORK_BIN names an executable (scripts/ci-linux.sh's warm python3, built from ci-pyfork-client.c), it becomes sys.executable:
-    a suite's [sys.executable, ...] calls go through the fork server, as its `python3` calls do (the shim is first on PATH). Else nothing changes."""
-    shim = os.environ.get("CI_PY_FORK_BIN", "")
-    if shim and os.access(shim, os.X_OK):
-        sys.executable = shim
-
-
 def child_argv(spec):
     suite, _, pattern = spec.partition(":")
     return [sys.executable + " -m unittest", "discover", "-s", suite, "-v"] + (["-p", pattern] if pattern else [])
@@ -191,7 +184,7 @@ def run_suite(spec, out_path, resultclass=None, ids_dir=None):
         if found:
             sys.stderr.write("a forked suite must start as a new `python3 -m unittest` would:\n  " + "\n  ".join(found) + "\n")
         else:
-            use_pyfork_as_python()
+            ci_pyfork.enter(spec.partition(":")[0])   # pyfork's shim, or real python3 for a folder on scripts/ci-pyfork-real.txt (see scripts/ci_pyfork.py)
             sys.path[0:1] = [START_CWD]   # `-m` puts the working directory first, where this script's folder was
             sys.argv = child_argv(spec)
             records = None

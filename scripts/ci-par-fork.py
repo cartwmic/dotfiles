@@ -26,6 +26,7 @@ import unittest
 _here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _here)
 import ci_ids  # noqa: E402  (records test ids when CI_IDS_DIR is set)
+import ci_pyfork  # noqa: E402  (which folders run through pyfork)
 sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
 
@@ -56,14 +57,6 @@ def run_child(tid, out_path, ids_dir=None, unit=""):
         os._exit(rc)
 
 
-def use_pyfork_as_python():
-    """When CI_PY_FORK_BIN names an executable (scripts/ci-linux.sh's warm python3, built from ci-pyfork-client.c), it becomes sys.executable:
-    a test's [sys.executable, ...] calls go through the fork server, as its `python3` calls do (the shim is first on PATH). Else nothing changes."""
-    shim = os.environ.get("CI_PY_FORK_BIN", "")
-    if shim and os.access(shim, os.X_OK):
-        sys.executable = shim
-
-
 def list_ids(pattern):
     """Every test id `unittest discover` finds from the working directory, in the order it finds them, importing the test modules as it goes."""
     def walk(suite):
@@ -84,7 +77,7 @@ def fail(text):
 def main():
     d, pattern, parts, jobs, name = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
     ids_dir = ci_ids.take_dir()   # before any test module is imported: the children (and the tests they run) never see the variable
-    use_pyfork_as_python()   # before the imports below: a test module that reads sys.executable at import gets the shim, as the children do
+    ci_pyfork.enter(d)   # before the imports below: a test module that reads sys.executable at import gets the shim, as the children do (or real python3 for a listed folder)
     os.chdir(d)
     sys.path.insert(0, os.getcwd())
     # find the ids, which imports every test module once: the children inherit them

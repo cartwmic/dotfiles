@@ -255,7 +255,7 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
 fi
 # pyfork (scripts/ci-pyfork-server.py, scripts/ci-pyfork-client.c): a warm python3 for the pool below. The server forks a worker per python3 call from one process
 # that has the stdlib imported, so a start costs a fork, not an interpreter start (kgate: 200 starts 17x faster). The shim is compiled into this run's folder.
-# The pool block below puts that folder first on PATH, for the pool only. CI_NO_PYFORK=1 turns this off. Without cc, or when the server does not start, the
+# Each suite's child puts that folder first on PATH (scripts/ci_pyfork.py), except a folder on scripts/ci-pyfork-real.txt. CI_NO_PYFORK=1 turns this off. Without cc, or when the server does not start, the
 # pool runs on python3 as before, and the log says so.
 if [ -z "${CI_NO_PYFORK:-}" ] && command -v cc >/dev/null 2>&1; then
   pyfork_real=$(command -v python3)
@@ -308,14 +308,14 @@ lint_pid=$!
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 export CI_PAR_HOLD_UNTIL="${ci_par_hold:-}"   # set only around the pool: the node tests and lint started above, and the kgate tail after it, do not see it
-# The pool's python3 calls (and each suite's sys.executable, see ci-par-suites.py) go through pyfork: its folder first on PATH, and the variables it reads.
+# The suites' python3 calls go through pyfork: each suite's child puts the shim first on its PATH and makes it its sys.executable (scripts/ci_pyfork.py),
+# except a folder listed in scripts/ci-pyfork-real.txt, which runs real python3. This shell's PATH stays real, so ci-par.py itself is real python3.
 pool_path=$PATH
 if [ -n "${pyfork_on:-}" ]; then
-  PATH="$pyfork_dir:$PATH"
   CI_PY_FORK_SOCK=$pyfork_dir/pyfork.sock
   CI_PY_FORK_REAL_PYTHON=$pyfork_real
   CI_PY_FORK_BIN=$pyfork_dir/python3
-  export PATH CI_PY_FORK_SOCK CI_PY_FORK_REAL_PYTHON CI_PY_FORK_BIN
+  export CI_PY_FORK_SOCK CI_PY_FORK_REAL_PYTHON CI_PY_FORK_BIN
 fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
