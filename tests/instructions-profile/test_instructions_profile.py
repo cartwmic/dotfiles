@@ -39,7 +39,7 @@ SEAT_ROWS = {
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
-BUILDER_RULE = "- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. The seats that coordinate, plan, synthesize swarms and review do not build."
+BUILDER_RULE = "- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build."
 MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
              "the file does not switch them.")
 OLD_MAIN_RULE = "Sessions I open myself are not covered by this table."

@@ -30,7 +30,7 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 
 - Always prefer Claude Code Anthropic models first before using any Anthropic models via Antigravity.
 - Every brief's first line names the seat and the model.
-- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. The seats that coordinate, plan, synthesize swarms and review do not build.
+- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build.
 - Computer use runs through my cli proxy, like the other seats.
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
 - The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.

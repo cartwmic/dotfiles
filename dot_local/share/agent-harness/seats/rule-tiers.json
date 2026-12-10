@@ -1312,7 +1312,7 @@
    "id": "P-16",
    "file": "canonical/instructions/profile-personal.md",
    "kind": "item",
-   "text_sha256": "dd134b53061e20473e66ddea77de6ab8a879a458f05bc57eda5c8733bf1e4102",
+   "text_sha256": "adcba0d0f1feacbd9541c048f1f3b078099eecaa69e33e292de62c8283edda79",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,
