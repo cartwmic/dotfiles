@@ -347,35 +347,39 @@ export function reminderMessage(
   return lines.join("\n");
 }
 
-// The card's count line. The owner and the Coordinator are named by thread id (an empty Coordinator id is said as such). A run the Coordinator owns is one entry.
-function toldLine(item: { owner: string }, counts: { owner: number; coordinator: number }, ownerThread: string, coordinatorThread: string): string {
-  const coord = coordinatorThread === "" ? "the Coordinator (no thread id known)" : `the Coordinator (thread ${coordinatorThread})`;
+// The card's count line, in plain words: the lead thread by its title, the Coordinator by name. No thread ids. A run the Coordinator owns is one total, since the items file
+// does not say which thread got each message.
+function toldLine(item: { owner: string }, counts: { owner: number; coordinator: number }, ownerTitle: string): string {
   if (item.owner === "coordinator") {
-    // The items file does not say which thread got each message, so a run the Coordinator owns now gets one total, not a split by thread.
     const total = counts.owner + counts.coordinator;
-    const who = coordinatorThread === "" ? "The Coordinator (no thread id known)" : `The Coordinator (thread ${coordinatorThread})`;
-    return `Told so far: ${total} ${times(total)} in all. ${who} is the owner now, as no lead thread is open; earlier messages may have gone to the lead thread.`;
+    return `Told so far: ${total} ${times(total)} in all. No lead thread is open, so the Coordinator is the owner now; earlier messages may have gone to the lead thread.`;
   }
-  return `Told so far: the owner (thread ${ownerThread}) ${counts.owner} ${times(counts.owner)}, ${coord} ${counts.coordinator} ${times(counts.coordinator)}.`;
+  const lead = ownerTitle === "" ? "the lead thread" : `the lead thread "${ownerTitle}"`;
+  return `Told so far: ${lead} ${counts.owner} ${times(counts.owner)}, the Coordinator ${counts.coordinator} ${times(counts.coordinator)}.`;
 }
 
-// The card for Michael: what is stopped, since when, who was told (by thread) and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
-// No "leave it". The "how often" is the ladder in the items file, read from the item alone: the log is not read at card time. So the count is not a delivery count. It leaves out a
-// repeat for a pause that rose (the card says how many times the run paused), and it counts the Coordinator's copy at 4 h even when that copy failed.
-// An empty `replyThreadId` (no Coordinator thread is known) is said on the card: decision.ts then has no reply thread, and the answer stays in decision-answer list.
+// A card's "since": the first sight in UTC, to the minute, in words a reader scans (2026-12-09 12:00 UTC).
+const sinceText = (iso: string): string => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC` : iso;
+};
+
+// The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
+// No "leave it". The "how often" is the ladder in the items file, read from the item alone (the log is not read at card time), so it counts what the ladder sent, not each delivery.
+// `ownerTitle` is the lead thread's title ("" when it has none, or the Coordinator owns the run). `replyThreadId` is the machine field decision.ts answers to: the owner's thread,
+// or the Coordinator's when the Coordinator owns the run, or "" when no Coordinator thread is known. An empty one is said on the card: the answer stays in decision-answer list.
 export function stalledCardPayload(
   item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string; owner: string },
   ageMs: number,
   counts: { owner: number; coordinator: number },
   pauses: number,
-  threads: { owner: string; coordinator: string },
+  ownerTitle: string,
   replyThreadId: string,
 ): { key: string; item: string; decision: string; recommendation: string; choices: Array<{ value: string; description: string }>; replyThreadId: string; urgent: boolean } {
-  const basis = "The counts are the ladder so far, not a delivery count: a repeat for a pause that rose is not in them, and the Coordinator's 4 h copy is counted even if it failed.";
   return {
     key: stalledCardKey(item.key),
     item: item.key,
-    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago), paused ${pauses} ${times(pauses)}. ${toldLine(item, counts, threads.owner, threads.coordinator)} ${basis}`,
+    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${sinceText(item.firstSeen)} (${hours(ageMs)} ago), it has paused ${pauses} ${times(pauses)}. ${toldLine(item, counts, ownerTitle)}`,
     recommendation:
       replyThreadId === ""
         ? "Resume it once more, or cancel it. No Coordinator thread is known, so the answer is not sent to any thread: it stays in decision-answer list."
@@ -394,13 +398,14 @@ export function stalledCardPayload(
 // Which thread is told about a run. A clear answer is an owner: the run's `resolve-thread` thread when that is open, or "coordinator" when there is no
 // such thread, it is the Coordinator's own, it is settled, archived or deleted, or `t3 thread show` says it is gone. Any other answer (a timeout, a null
 // code, another non-zero exit, bad JSON, or no thread object) is an error: the caller keeps the item's owner and sends nothing for it this scan.
-export type OwnerLookup = { kind: "owner"; owner: string } | { kind: "error"; detail: string };
+// `title` is the owner thread's title, for the card's words ("" when the thread has none, or it is the Coordinator's own).
+export type OwnerLookup = { kind: "owner"; owner: string; title: string } | { kind: "error"; detail: string };
 const THREAD_GONE = /no longer available|not found/i;
 
 function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: OpenDeps): Promise<OwnerLookup> {
   return (async (): Promise<OwnerLookup> => {
     const bare = (id: string) => id.trim().replace(/^mcp:/, "");
-    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator" };
+    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator", title: "" };
     let res: CommandResult;
     try {
       res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
@@ -411,7 +416,7 @@ function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Ope
     if (res.code === null) return { kind: "error", detail: "could not run t3 thread show" };
     if (res.code !== 0) {
       // The gone-thread text is on stderr ("Thread <id> is no longer available."); a transient failure has other text, and is an error.
-      if (THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator" };
+      if (THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator", title: "" };
       return { kind: "error", detail: `t3 thread show exit ${res.code}: ${firstLine(res.stderr)}` };
     }
     let thread: any;
@@ -422,8 +427,8 @@ function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Ope
       return { kind: "error", detail: "t3 thread show did not return JSON" };
     }
     if (!thread) return { kind: "error", detail: "t3 thread show returned no thread" };
-    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator" };
-    return { kind: "owner", owner: resolveThreadId };
+    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator", title: "" };
+    return { kind: "owner", owner: resolveThreadId, title: String(thread.title ?? "").replace(/\s+/g, " ").trim() };
   })();
 }
 
@@ -488,25 +493,37 @@ function lockAgeMs(lockPath: string, nowMs: number): number {
     return 0;
   }
 }
-// Takes the lock: true when this scan holds it, false when a fresh lock is held by another scan. A stale lock is removed once and taken again.
-function takeLock(lockPath: string, nowMs: number): boolean {
+// Takes the lock. Returns the stamp it wrote (this scan's own utc), or null when a fresh lock is held by another scan. A stale lock is removed once and taken again.
+function takeLock(lockPath: string, nowMs: number): string | null {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const stamp = new Date(nowMs).toISOString();
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeSync(fd, JSON.stringify({ utc: new Date(nowMs).toISOString() }) + "\n");
+        fs.writeSync(fd, JSON.stringify({ utc: stamp }) + "\n");
       } finally {
         fs.closeSync(fd);
       }
-      return true;
+      return stamp;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      if (lockAgeMs(lockPath, nowMs) <= LOCK_STALE_MS) return false;
+      if (lockAgeMs(lockPath, nowMs) <= LOCK_STALE_MS) return null;
       fs.rmSync(lockPath, { force: true });
     }
   }
-  return false;
+  return null;
+}
+
+// Removes the lock only while it still holds this scan's stamp. A scan that runs past LOCK_STALE_MS can be taken over by a second scan; the first scan must not remove the
+// second scan's lock when it ends.
+function releaseLock(lockPath: string, stamp: string): void {
+  try {
+    const held = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (held && held.utc === stamp) fs.rmSync(lockPath, { force: true });
+  } catch {
+    // no lock, or one that cannot be read: nothing of this scan's is left to remove
+  }
 }
 
 // One scan of the open items, one at a time (processOpenItems takes the lock). Never throws: every failure is a log row and a result (the watchdog step must not pause).
@@ -704,7 +721,7 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
 
         if (stepRank(currentStep) >= stepRank("12h") && !item.carded) {
           // Branch 1: the 12 h card, opened once. A failed start is retried next scan. Its counts are the ladder in the items file (no log read at card time).
-          const payload = stalledCardPayload(item, ageMs, toldTally(item), run.pauses, { owner: item.owner, coordinator: coordinatorThreadId }, item.owner === "coordinator" ? coordinatorThreadId : item.owner);
+          const payload = stalledCardPayload(item, ageMs, toldTally(item), run.pauses, looked.kind === "owner" ? looked.title : "", item.owner === "coordinator" ? coordinatorThreadId : item.owner);
           const started = classifyDecisionStart(await deps.runCmd(deps.t3Bin, ["workflow", "start", "decision", "--key", stalledCardKey(key), "--json", "--input", JSON.stringify(payload)], { timeout: 15000 }));
           if (started.ok) {
             item.carded = true;
@@ -764,21 +781,22 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
 export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   return (async (): Promise<OpenResult> => {
     const lockPath = path.join(path.dirname(deps.openItemsPath), "open-items.lock");
-    let held = false;
+    let stamp: string | null = null;
     try {
-      held = takeLock(lockPath, now);
+      stamp = takeLock(lockPath, now);
     } catch (err) {
       openRow(deps, "open-lock-error", "skipped-transient", { utc: new Date(now).toISOString(), detail: firstLine(String((err as Error).message ?? err)) });
       return { ok: false, detail: "open items lock unavailable", tracked: 0, sent: 0, carded: 0, cleared: 0 };
     }
-    if (!held) {
+    if (stamp === null) {
       openRow(deps, "open-lock-busy", "skipped-concurrent", { utc: new Date(now).toISOString(), detail: "another scan holds open-items.lock" });
       return { ok: true, detail: "skipped: another scan is running", tracked: 0, sent: 0, carded: 0, cleared: 0 };
     }
+    const ownStamp = stamp;
     try {
       return await scanItems(now, deps);
     } finally {
-      fs.rmSync(lockPath, { force: true });
+      releaseLock(lockPath, ownStamp);
     }
   })();
 }

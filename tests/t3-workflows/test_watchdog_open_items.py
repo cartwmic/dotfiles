@@ -55,6 +55,7 @@ function fresh(name, coordinator = COORD) {
     startResult: null,
     questionsReply: null,
     runCmdThrows: false,
+    onCmd: null,
   };
   return W;
 }
@@ -108,6 +109,7 @@ function sendToThread(threadId, message) {
 // The `t3` stand-in: `workflow show`, `thread show` and `workflow start decision`. Paused lists and cards come from files, as in production tests.
 async function runCmd(bin, args) {
   if (W.runCmdThrows) throw new Error('runCmd exploded');
+  if (W.onCmd) W.onCmd(args);
   const [a, b] = args;
   if (a === 'workflow' && b === 'show') {
     const id = args[2];
@@ -121,8 +123,9 @@ async function runCmd(bin, args) {
     if (mode === 'timeout') return { code: null, stdout: '', stderr: '', timedOut: true };
     if (mode === 'transient') return { code: 1, stdout: '', stderr: 'transient: connection reset' };
     if (mode === 'gone') return { code: 1, stdout: '', stderr: `Thread ${args[2]} is no longer available. Thread ids belong to one environment.` };
+    // The title is what the card names the lead by: a stand-in title, so the card test can see it.
     const t = W.threads[args[2]] ?? {};
-    return { code: 0, stdout: JSON.stringify({ thread: { settled: t.settled === true, archived: false } }), stderr: '' };
+    return { code: 0, stdout: JSON.stringify({ thread: { threadId: args[2], title: t.title ?? 'Scratch lead', settled: t.settled === true, archived: false } }), stderr: '' };
   }
   if (a === 'workflow' && b === 'start') {
     const key = args[args.indexOf('--key') + 1];
@@ -530,6 +533,22 @@ scenarios.lockFresh = async () => {
   return out;
 };
 
+// A scan that runs past the stale age: while it works, a second scan takes its lock over (the lock now holds the second scan's stamp). When the first scan ends it must
+// leave that lock alone, since the second scan still holds it.
+scenarios.lockTakenOver = async () => {
+  fresh('lock-taken');
+  pause('r34');
+  const lockPath = path.join(path.dirname(W.openItemsPath), 'open-items.lock');
+  W.onCmd = () => {
+    fs.writeFileSync(lockPath, JSON.stringify({ utc: 'second-scan-stamp' }) + '\n');
+    W.onCmd = null;
+  };
+  const out = { scan: await scan(T0) };
+  out.lockStillThere = fs.existsSync(lockPath);
+  out.lockText = out.lockStillThere ? fs.readFileSync(lockPath, 'utf8') : '';
+  return out;
+};
+
 // A lock from a scan that died three minutes ago: it is taken over, this scan runs, and the lock is removed at the end.
 scenarios.lockStale = async () => {
   fresh('lock-stale');
@@ -645,9 +664,11 @@ class OpenItemScenarios(unittest.TestCase):
         card = self.out["cardText"]
         self.assertEqual(len(card["starts"]), 1)
         decision = card["starts"][0]["payload"]["decision"]
-        # What is stopped, since when, how often it paused, who was told and how often, and the basis of the counts.
-        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z (12 h 5 min ago), paused 2 times.", "Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time.", "The counts are the ladder so far, not a delivery count: a repeat for a pause that rose is not in them, and the Coordinator's 4 h copy is counted even if it failed."]:
+        # What is stopped, since when, how often it paused, and who was told and how often. The lead is named by its title; no thread id is in the text.
+        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09 12:00 UTC (12 h 5 min ago), it has paused 2 times.", 'Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.']:
             self.assertIn(text, decision)
+        for text in ["mcp:", "lead-1", "coord-1", "(thread ", "delivery count", "The counts are the ladder"]:
+            self.assertNotIn(text, decision, f"the card text shows {text!r}")
 
     def test_a_card_for_a_run_the_coordinator_owns_counts_the_coordinator_once(self):
         settled = self.out["settledOwner"]
@@ -660,7 +681,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual([(r["step"], r["to"], r["toRoles"]) for r in told], [("1h", ["coord-1"], ["coordinator"]), ("4h", ["coord-1"], ["coordinator"])], told)
         starts = settled["twelveHours"]["starts"]
         self.assertEqual(len(starts), 1)
-        self.assertIn("Told so far: 3 times in all. The Coordinator (thread coord-1) is the owner now, as no lead thread is open;", starts[0]["payload"]["decision"])
+        self.assertIn("Told so far: 3 times in all. No lead thread is open, so the Coordinator is the owner now;", starts[0]["payload"]["decision"])
         self.assertEqual(starts[0]["payload"]["replyThreadId"], "coord-1")
 
     def test_the_card_counts_the_ladder_and_ignores_misleading_log_rows(self):
@@ -672,7 +693,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual([r["failedTo"][0]["role"] for r in delivery_error], ["coordinator"])
         start = counts["twelveHours"]["starts"][0]["payload"]["decision"]
         # The ladder: first sight, 1 h and 4 h to the owner (3), and 4 h to the Coordinator (1), whether or not that copy failed. The five misleading log rows are not read.
-        self.assertIn("Told so far: the owner (thread lead-21) 3 times, the Coordinator (thread coord-1) 1 time.", start)
+        self.assertIn('Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.', start)
         self.assertIn("paused 2 times", start)
         self.assertIn("The counts are the ladder so far, not a delivery count", start)
         self.assertEqual(counts["twelveHours"]["starts"][0]["payload"]["item"], "r21:agent-implement")
@@ -734,7 +755,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual([s["to"] for s in later["oneHour"]["sends"]], ["coord-1"], "the 1 h message after the settle went to the lead")
         self.assertEqual(len(later["twelveHours"]["starts"]), 1)
         # The lead was told at first sight and the Coordinator at 1 h: two messages in all, one total for a run the Coordinator owns now.
-        self.assertIn("Told so far: 2 times in all. The Coordinator (thread coord-1) is the owner now, as no lead thread is open; earlier messages may have gone to the lead thread.", later["twelveHours"]["starts"][0]["payload"]["decision"])
+        self.assertIn("Told so far: 2 times in all. No lead thread is open, so the Coordinator is the owner now; earlier messages may have gone to the lead thread.", later["twelveHours"]["starts"][0]["payload"]["decision"])
 
     def test_a_settled_owner_thread_falls_back_to_the_coordinator(self):
         settled = self.out["settledOwner"]
@@ -792,8 +813,8 @@ class OpenItemScenarios(unittest.TestCase):
         start = empty["twelveHours"]["starts"][0]["payload"]
         self.assertEqual(start["replyThreadId"], "")
         self.assertIn("No Coordinator thread is known, so the answer is not sent to any thread", start["recommendation"])
-        self.assertIn("The Coordinator (no thread id known)", start["decision"], "the card does not say the Coordinator's thread is unknown")
         self.assertNotIn("thread ,", start["decision"], "an empty thread id leaked into the card text")
+        self.assertNotIn("mcp:", start["decision"], "a thread id leaked into the card text")
 
     def test_a_card_opened_by_hand_with_an_item_stops_the_ladder(self):
         hand = self.out["handCard"]
@@ -864,7 +885,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertIn("Told so far (first sight and ladder steps): the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
         self.assertEqual(len(gone["card"]["starts"]), 1)
         # The card's count is the ladder in the items file, the same with or without the log.
-        self.assertIn("Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
+        self.assertIn('Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.', gone["card"]["starts"][0]["payload"]["decision"])
         self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
 
     def test_recovery_keeps_the_exact_first_sight_time_when_the_writer_clock_differs(self):
@@ -885,6 +906,11 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertTrue(lock["lockStillThere"], "a scan removed a lock it did not take")
         self.assertEqual([r["action"] for r in lock["rows"]], ["open-lock-busy"])
         self.assertEqual(lock["rows"][0]["outcome"], "skipped-concurrent")
+
+    def test_a_scan_that_ends_after_a_takeover_leaves_the_new_lock_alone(self):
+        taken = self.out["lockTakenOver"]
+        self.assertTrue(taken["lockStillThere"], "the first scan removed the lock a second scan took over")
+        self.assertEqual(json.loads(taken["lockText"])["utc"], "second-scan-stamp", "the first scan changed the second scan's lock")
 
     def test_a_stale_lock_is_taken_over_and_released_at_the_end(self):
         stale = self.out["lockStale"]

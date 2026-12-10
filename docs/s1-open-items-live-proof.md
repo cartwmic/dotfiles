@@ -2,7 +2,12 @@
 
 The lead runs this by hand after the S1 change is merged and applied. It proves, on the real `watchdog-hourly`, that a paused run reaches its lead at first sight, at the 1 h and 4 h steps, and again when its pause count rises, and that it clears.
 
-It stops before the 12 h card. No live card reaches Michael from this runbook. The 12 h card is proved on a shortened clock in `tests/t3-workflows/test_watchdog_open_items.py` (the card scenarios), not on the live watchdog.
+It stops before the 12 h card. No live card reaches Michael from this runbook. Where each part is proved:
+
+- **Outside proof on live T3, test copy, shortened clock** (the lead's record, `docs/s1-open-items-outside-proof/`): the probe pauses; first sight, the 1 h and 4 h steps, a pause rise, and the clear all reach the scratch threads. The clock is a stand-in. The record's 12 h card is a stand-in too: no `decision` run was started.
+- **Logic of the card:** `tests/t3-workflows/test_watchdog_open_items.py` runs the card's scenarios with stand-in `t3` binaries. It is not a proof against real T3.
+- **Not yet proved against real T3:** the 12 h card shown in `decision-answer list`, with the second and third scans leaving one card. That needs an isolated `t3 serve` run and is open.
+- **The real watchdog:** the steps below, after the deploy. They stop before the 12 h card.
 
 ## Before you start
 
