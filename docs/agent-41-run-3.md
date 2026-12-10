@@ -1,6 +1,6 @@
 # AGENT-41 run 3: per-seat T3 instances behind adapter flags (run report)
 
-Status: **not complete.** Every adapter flag is off. Four stops wait for a lead decision (below). Plane AGENT-99 (with AGENT-217 and AGENT-218) stays open until the lead answers.
+Status: **not complete.** Every adapter flag is off. Five stops wait for a lead decision (below); the profiles suite fails until stop 5 is done. Plane AGENT-99 (with AGENT-217 and AGENT-218) stays open until the lead answers.
 
 Bar: cartwmic/dotfiles = shared.
 
@@ -12,6 +12,8 @@ Each stop has a recommendation. Nothing here is decided in code.
 2. **Pi seat-name carrier is open.** Pi has no environment wiring found in the T3 bundle. Its only branch reads `launchArgs`, which is untested and not chosen. `pi-seat-*` ids are owned but no instance is written. **Recommendation:** run a scratch Pi instance with a `launchArgs` seat argument; if it reaches the session, choose it, else keep Pi as a tested limit.
 3. **Pi effort `medium` is refused.** Pi's effort set is `low, high` across the cached models. Pi model slugs carry a provider prefix (`cliproxy/gpt-6.1-sol`, `claude-compat/claude-opus-5-5`) that the seat catalog ids do not, so a per-model map cannot match yet. **Recommendation:** accept the refusal until the Pi adapter run builds the map with the prefixed ids.
 4. **Cursor has no driver.** The `cursor` driver is registered, but no installed `cursor` instance lists models, so `hidden_models` cannot be non-empty. **Recommendation:** `driver: null` stays a tested limit; the Cursor adapter run decides.
+
+5. **Work-Mac golden is stale.** `tests/profiles` fails until `tests/golden-effects/work-mac.jsonl` is refreshed on macOS (see Verification). **Recommendation:** refresh it on a Mac before merge.
 
 ## Live checks not run
 
@@ -48,4 +50,12 @@ Read from the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.202612
 
 ## Verification
 
-Results are added below as they run.
+Run on commit `fa772319f` (tree `9c50cfa7fdd0`) through `suite-receipt` with `kgate`:
+
+- **Passed (20):** `tests/t3-hub`, `tests/t3-workflows`, `tests/seat-policy`, `tests/seat-models`, `tests/vouch`, `tests/hub`, `tests/computer-use-seat`, `tests/support`, `tests/workshop-enabled`, `tests/browse-only`, `tests/comment-sync`, `tests/axon-playbook`, `tests/agent-check`, `tests/ci-par`, `tests/agents-register`, `tests/agent-kill-guard`, `tests/t3-hook`, `tests/lead-turn-end`, `tests/antigravity`, `tests/deriving-readable-docs`.
+- **Failed (1):** `tests/profiles`. One test fails: the work-Mac golden (`tests/golden-effects/work-mac.jsonl`) holds the old `seats.json` digests (seven entries). The golden is captured on macOS. On Linux the 60 work-Mac tests skip, so this run could not refresh it. The fix is the refresh the earlier run did (`scripts/golden-effects.py merge` after a macOS capture). **Stop 5, open.**
+- `python3 scripts/check-test-edits.py origin/main HEAD`: exit 0.
+- Covered by `tests/t3-hub` (passed): the personal, container and work renders against the merge base, the flags-off comparison over every fixture, and the dispatch proof over every Linux adapter.
+- Not run: the manual four-mode render diff and the scratch-copy render outside the suite; the live checks (see above).
+
+The last commit after the suites changed this file only, so the receipts were for the code tree.
