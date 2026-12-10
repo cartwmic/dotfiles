@@ -657,7 +657,6 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
         }
         // An owner that could not be looked up: nothing is sent or carded for this item this scan.
         if (looked.kind === "error") continue;
-        result.tracked += 1;
         const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
         const currentStep = ladderStep(ageMs);
 
