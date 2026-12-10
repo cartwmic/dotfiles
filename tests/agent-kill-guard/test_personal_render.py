@@ -3,6 +3,7 @@
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
 """
+import concurrent.futures
 import os
 import py_compile
 import re
@@ -69,12 +70,17 @@ class PersonalRender(unittest.TestCase):
                          "tests/agent-kill-guard/test_merge_gate_pr_binding.py", "tests/antigravity/test_guard.py", "tests/cursor/test_shell_guard.py"]
 
     def test_every_other_rule_still_passes_its_own_tests_on_the_personal_render(self):
+        """The six test files run side by side (the slowest two, tests/antigravity/test_guard.py and tests/cursor/test_shell_guard.py, take about 12 s each
+        alone): the wall time is the slowest one's, not their sum. Each file keeps its own subTest and its own verdict."""
         root = Path(__file__).resolve().parents[2]
-        for test in self.SHARED_RULE_TESTS:
-            with self.subTest(test=test):
-                run = subprocess.run([sys.executable, str(root / test)], capture_output=True, text=True, cwd=root, timeout=300,
-                                     env={**os.environ, "HOOKS_RENDER_PROFILE": "personal"})
-                self.assertEqual(run.returncode, 0, run.stderr[-1500:])
+        env = {**os.environ, "HOOKS_RENDER_PROFILE": "personal"}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self.SHARED_RULE_TESTS)) as pool:
+            runs = [(test, pool.submit(subprocess.run, [sys.executable, str(root / test)], capture_output=True, text=True, cwd=root, timeout=300, env=env))
+                    for test in self.SHARED_RULE_TESTS]
+            for test, future in runs:
+                with self.subTest(test=test):
+                    run = future.result()
+                    self.assertEqual(run.returncode, 0, run.stderr[-1500:])
 
 
 if __name__ == "__main__":
