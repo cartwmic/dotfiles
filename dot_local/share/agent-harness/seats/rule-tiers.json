@@ -909,6 +909,16 @@
    "audit_id": null
   },
   {
+   "id": "S-LEAD-19",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "13a124d52491b7ca68672cb104aee6bf4d5db0cf264d9900e8fa0d8a645c62e1",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
    "id": "S-PLANNER-01",
    "file": "seats/planner.md",
    "kind": "paragraph",
