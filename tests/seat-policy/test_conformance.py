@@ -344,7 +344,8 @@ class ProjectionTest(unittest.TestCase):
         p = copy.deepcopy(POLICY)
         p["models"]["codex-test"] = {"label": "Codex test", "harness": "codex", "model": "gpt-test", "effort": "high"}
         p["seats"]["scout"]["model"] = "codex-test"
-        self.assertEqual(seat_policy.project("codex", "scout", policy=p), {"label": "Codex test", "model": "gpt-test", "effort": "high"})
+        # codex's option is reasoningEffort (probed, t3_adapters run 3), so its projection carries the option too.
+        self.assertEqual(seat_policy.project("codex", "scout", policy=p), {"label": "Codex test", "model": "gpt-test", "effort": "high", "options": [{"id": "reasoningEffort", "value": "high"}]})
         self.assertTrue(seat_policy.project("cursor", "scout", policy=p).startswith("unsupported: the seat runs codex"))
         self.assertTrue(seat_policy.project("claude", "scout", policy=p).startswith("unsupported: the seat runs codex"))
         p["harnesses"]["codex"]["effort_option"] = "reasoning"

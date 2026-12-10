@@ -5,7 +5,7 @@
 ## Schema
 
 - `policy_items`: the policy items every harness has a cell for: `tool_classes`, `mcp_scope`, `skills`, `compaction_window`, `advisor`, `effort`.
-- `harnesses`: one entry per harness id (`claude`, `antigravity`, `pi`, `codex`, `cursor`) with `effort_option`, the name of the harness's effort option (`effort`, `thought_level`, `thinking`). `codex` and `cursor` are `null`. Codex's option is probed as `reasoningEffort` (see "T3 adapters" below) and stays `null` until the lead decides.
+- `harnesses`: one entry per harness id (`claude`, `antigravity`, `pi`, `codex`, `cursor`) with `effort_option`, the name of the harness's effort option (`effort`, `thought_level`, `thinking`). `cursor` is `null`. Codex's option is `reasoningEffort` (probed; see "T3 adapters" below).
 - `conformance`: the matrix. For each harness, each policy item has a cell: `{"state": "supported"}`, `{"state": "todo"}`, or `{"state": "limit", "doc": "<path>", "test": "<path>"}`. A `limit` names a doc and a test that exist in the repo. Every non-Claude cell starts `todo`; the adapter run for that harness flips it.
 - `tool_classes`: neutral tool classes (`artifact`, `unused_orchestration`, `user_question`, `file_write`, ...), each with a `description` and `harnesses.claude`, the Claude Code tool names it covers.
 - `mcp_scopes`: neutral MCP scopes (`standard`, `computer`, `memory-only`, `none`), each with `servers` and `harnesses.claude.file` (the Claude Code MCP file).
@@ -72,3 +72,17 @@ Source-read, not live. The probe read the installed T3 bundle (`~/.t3/runtime/ve
   - `codex`, option `reasoningEffort` (so `harnesses.codex.effort_option` is `reasoningEffort`): `low`, `medium`, `high`, `xhigh`, `max`, plus `ultra` on some models.
   - `pi`, option `thinking`: seven different value sets across models, with `off`, `minimal`, `max` among them.
   - The set depends on the model, so one list per harness is not safe. A value must be checked against the model that runs, or refused. That choice is open for the lead.
+
+### Run 3 decisions: the `t3_adapters` key in `seats.json`
+
+Data: `t3_adapters`, one entry per harness, all `enabled: false`. Fields: `enabled`, `driver`, `prefix`, `os`, `seat_env`, `effort_values`, `fast_reader_effort`, `hidden_models`. Checked by `tests/seat-policy/test_t3_adapters.py` (`seat_policy.validate()` does not read this key).
+
+- **Effort values.** Per harness, the intersection of the option values each cached model exposes: Claude `low, medium, high, max`; Antigravity `low, medium, high`; Codex `low, medium, high, xhigh, max`; Pi `low, high`. Claude uses haiku-5-5's own set (`low, medium, high, xhigh, max, ultrathink`) because the intersection drops `xhigh`, which the seed `builder_small` needs. Pi's intersection drops `medium`, which the Pi catalog uses, so a Pi seat at `medium` is refused until the Pi adapter run widens it. Where the intersection is wrong, a refusal is the safe outcome.
+- **Fast-reader effort.** `high` for every harness that has effort values. `vouch` takes only `low, medium, high, xhigh` (its payload schema), and `high` is in each set.
+- **Hidden models.** The driver-models fixture plus each seed seat model on that harness. **Not written yet:** T3 keeps the hidden list in `~/.t3/userdata/client-settings.json` (top-level `providerModelPreferences`), and the personal script does not own that file. Writing it is a stop-and-report for the lead.
+- **OS.** `linux` for Antigravity, Pi and Codex. Not probed. This is the narrowest set until an adapter run records macOS.
+- **Seat name.** `T3_SEAT` for Antigravity and Codex (source-read). Pi is `launch_arg` (source-read only: no environment wiring found, and the argument is not chosen).
+- **Cursor.** `driver: null`, so no instance. Limit: the `cursor` driver is registered, but no installed `cursor` instance lists models, so a non-empty hidden list cannot be built. The Cursor adapter run decides; the lead can override.
+- **Catalog model ids in `seats.json`** (the `models` section) stay. `seat_policy`, `fleet_seat` and the Pi renderer read them, and removing them breaks the byte-for-byte invariant above. Only prose names are changed.
+- **Known gap, not fixed here.** `seat-models` shows `-` in the effort column for a Pi `thinking` entry, because it reads only `effort` and `thought_level`. The Pi adapter run fixes it.
+- **Not run (live).** The `T3_SEAT` environment check per driver, and a dispatch of a hidden model with `agent({model:{instanceId,model}})`.

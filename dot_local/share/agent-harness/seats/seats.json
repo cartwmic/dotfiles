@@ -5,7 +5,7 @@
     "claude": { "effort_option": "effort" },
     "antigravity": { "effort_option": "thought_level" },
     "pi": { "effort_option": "thinking" },
-    "codex": { "effort_option": null },
+    "codex": { "effort_option": "reasoningEffort" },
     "cursor": { "effort_option": null }
   },
   "conformance": {
@@ -111,6 +111,129 @@
     "thinkingLevels": {
       "personal": ["gpt-sol-high", "gpt-astra-high", "opus-medium", "sonnet-high", "haiku-xhigh"],
       "work": ["opus-medium"]
+    }
+  },
+  "t3_adapters": {
+    "claude": {
+      "enabled": false,
+      "driver": null,
+      "prefix": null,
+      "os": [],
+      "seat_env": null,
+      "effort_values": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultrathink"
+      ],
+      "fast_reader_effort": "high",
+      "hidden_models": []
+    },
+    "antigravity": {
+      "enabled": false,
+      "driver": "antigravity",
+      "prefix": "agy-seat-",
+      "os": [
+        "linux"
+      ],
+      "seat_env": "T3_SEAT",
+      "effort_values": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "fast_reader_effort": "high",
+      "hidden_models": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5"
+      ]
+    },
+    "pi": {
+      "enabled": false,
+      "driver": "pi",
+      "prefix": "pi-seat-",
+      "os": [
+        "linux"
+      ],
+      "seat_env": "launch_arg",
+      "effort_values": [
+        "low",
+        "high"
+      ],
+      "fast_reader_effort": "high",
+      "hidden_models": [
+        "default",
+        "deepseek/deepseek-flash",
+        "deepseek/deepseek-v4-pro",
+        "deepseek/deepseek-v4-flash",
+        "claude-compat/claude-fable-5",
+        "claude-compat/claude-fable-5-1",
+        "claude-compat/claude-haiku-4-5",
+        "claude-compat/claude-haiku-4-5-20251001",
+        "claude-compat/claude-opus-4-5",
+        "claude-compat/claude-opus-4-5-20251101",
+        "claude-compat/claude-opus-4-6",
+        "claude-compat/claude-opus-4-7",
+        "claude-compat/claude-opus-4-8",
+        "claude-compat/claude-opus-5",
+        "claude-compat/claude-opus-5-5",
+        "claude-compat/claude-sonnet-4-5",
+        "claude-compat/claude-sonnet-4-5-20250929",
+        "claude-compat/claude-sonnet-4-6",
+        "claude-compat/claude-sonnet-5",
+        "claude-compat/claude-sonnet-5-5",
+        "claude-compat/claude-haiku-5-5",
+        "cliproxy/gpt-6.1-terra",
+        "cliproxy/gpt-6.1-sol",
+        "cliproxy/gpt-6-astra"
+      ]
+    },
+    "codex": {
+      "enabled": false,
+      "driver": "codex",
+      "prefix": "codex-seat-",
+      "os": [
+        "linux"
+      ],
+      "seat_env": "T3_SEAT",
+      "effort_values": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "fast_reader_effort": "high",
+      "hidden_models": [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna"
+      ]
+    },
+    "cursor": {
+      "enabled": false,
+      "driver": null,
+      "prefix": null,
+      "os": [],
+      "seat_env": null,
+      "effort_values": [],
+      "fast_reader_effort": null,
+      "hidden_models": []
     }
   },
   "seats": {
