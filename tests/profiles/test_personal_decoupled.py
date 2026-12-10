@@ -47,6 +47,8 @@ ALLOWLIST = {
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
     "dot_t3/workflows/stewards.ts": "the two x-list stewards run tools/x-list from the coordinator checkout on the agent-host pod; the tool has no other home yet",
+    "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
+    "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
     "dot_local/user_scripts/executable_t3_pin_check.py": "an explicit --coordinator-state or COORDINATOR_STATE_DIR only; no default folder",
     # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
     "dot_local/bin/executable_claims": "the claims command is the coordinator's (the issue rule is work-only now)",
