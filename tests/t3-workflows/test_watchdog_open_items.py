@@ -49,6 +49,7 @@ function fresh(name, coordinator = COORD) {
     starts: [],
     sends: [],
     failSend: new Set(),
+    threadFail: new Map(),
     showFail: new Set(),
     pending: new Map(),
     startResult: null,
@@ -116,6 +117,10 @@ async function runCmd(bin, args) {
     return { code: 0, stdout: JSON.stringify({ run: { id, workflow: run.workflow, status: run.status, endedAt: run.endedAt }, steps: run.steps }), stderr: '' };
   }
   if (a === 'thread' && b === 'show') {
+    const mode = W.threadFail.get(args[2]);
+    if (mode === 'timeout') return { code: null, stdout: '', stderr: '', timedOut: true };
+    if (mode === 'transient') return { code: 1, stdout: '', stderr: 'transient: connection reset' };
+    if (mode === 'gone') return { code: 1, stdout: '', stderr: `Thread ${args[2]} is no longer available. Thread ids belong to one environment.` };
     const t = W.threads[args[2]] ?? {};
     return { code: 0, stdout: JSON.stringify({ thread: { settled: t.settled === true, archived: false } }), stderr: '' };
   }
@@ -296,12 +301,58 @@ scenarios.resumeRunning = async () => {
   return out;
 };
 
+// The owner's copy of 4 h fails and the Coordinator's lands: the step is not counted as sent, so the next scan sends 4 h again, to the owner and the Coordinator.
 scenarios.partialDelivery = async () => {
   fresh('partial');
   pause('r8');
   const out = { first: await scan(T0), oneHour: await scan(T0 + 65 * MIN) };
   W.failSend.add('lead-1');
   out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
+  out.itemsAfterFailure = items();
+  W.failSend.delete('lead-1');
+  out.retry = await scan(T0 + 4 * H + 15 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+// A lookup that times out during a blip: the item keeps its owner, nothing is sent or carded for it, and the 1 h step waits for the next clean lookup.
+scenarios.ownerLookupBlip = async () => {
+  fresh('owner-blip');
+  pause('r40', { owner: 'lead-40' });
+  const out = { first: await scan(T0) };
+  W.threadFail.set('lead-40', 'timeout');
+  out.blip = await scan(T0 + 65 * MIN);
+  out.afterBlip = items();
+  out.blipRows = openRows();
+  W.threadFail.delete('lead-40');
+  out.clean = await scan(T0 + 80 * MIN);
+  out.afterClean = items();
+  out.rows = openRows();
+  return out;
+};
+
+// A new item whose first lookup fails: it is created now (firstSeen is the scan time) with the raw resolve-thread id as its owner, and sends nothing.
+// The next clean lookup sets the owner, and first sight goes out with the original firstSeen.
+scenarios.ownerLookupBlipNew = async () => {
+  fresh('owner-blip-new');
+  pause('r41', { owner: 'lead-41' });
+  W.threadFail.set('lead-41', 'transient');
+  const out = { blip: await scan(T0) };
+  out.afterBlip = items();
+  W.threadFail.delete('lead-41');
+  out.clean = await scan(T0 + 10 * MIN);
+  out.afterClean = items();
+  out.rows = openRows();
+  return out;
+};
+
+// `t3 thread show` says the thread is gone: a clear answer, so the Coordinator is the owner (it is not an error).
+scenarios.ownerGone = async () => {
+  fresh('owner-gone');
+  pause('r42', { owner: 'lead-42' });
+  W.threadFail.set('lead-42', 'gone');
+  const out = { first: await scan(T0) };
   out.items = items();
   out.rows = openRows();
   return out;
@@ -689,7 +740,39 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(sends, {"lead-1": False, "coord-1": True})
         failed = acts(partial["rows"], "open-told", "ladder")
         self.assertTrue(any(r["outcome"] == "delivery-error" and r["failedTo"][0]["threadId"] == "lead-1" for r in failed), failed)
+        self.assertEqual(partial["itemsAfterFailure"]["r8:agent-implement"]["lastStep"], "1h", "a 4 h step the owner did not get was counted as sent")
+        self.assertEqual(sorted(s["to"] for s in partial["retry"]["sends"]), ["coord-1", "lead-1"], "the owner's missed 4 h was not sent again")
+        self.assertTrue(all("Still open at 4h" in s["message"] for s in partial["retry"]["sends"]))
         self.assertEqual(partial["items"]["r8:agent-implement"]["lastStep"], "4h")
+
+    def test_an_owner_lookup_error_sends_nothing_and_keeps_the_owner(self):
+        blip = self.out["ownerLookupBlip"]
+        self.assertEqual(blip["blip"]["sends"], [], "a timed-out owner lookup sent a message")
+        self.assertEqual(blip["blip"]["starts"], [])
+        self.assertEqual(blip["afterBlip"]["r40:agent-implement"]["owner"], "lead-40", "the owner was overwritten by a lookup error")
+        self.assertEqual(blip["afterBlip"]["r40:agent-implement"]["lastStep"], "seen", "the 1 h step was counted during a lookup error")
+        self.assertEqual(len(acts(blip["blipRows"], "open-owner-error")), 1)
+        self.assertEqual(acts(blip["blipRows"], "open-owner-error")[0]["outcome"], "skipped-transient")
+        self.assertEqual(len(acts(blip["blipRows"], "open-told")), 1, "only the first sight was sent before the blip")
+        self.assertEqual([s["to"] for s in blip["clean"]["sends"]], ["lead-40"], "the 1 h step did not reach the lead after the lookup recovered")
+        self.assertIn("Still open at 1h", blip["clean"]["sends"][0]["message"])
+        self.assertEqual(blip["afterClean"]["r40:agent-implement"]["owner"], "lead-40")
+
+    def test_a_new_item_during_a_lookup_error_is_created_and_told_on_the_next_clean_scan(self):
+        new = self.out["ownerLookupBlipNew"]
+        self.assertEqual(new["blip"]["sends"], [])
+        item = new["afterBlip"]["r41:agent-implement"]
+        self.assertEqual([item["firstSeen"], item["owner"], item["toldPauseCount"], item["lastStep"]], ["2026-12-09T12:00:00.000Z", "lead-41", 0, "seen"])
+        self.assertEqual([s["to"] for s in new["clean"]["sends"]], ["lead-41"])
+        self.assertIn("Your run is paused.", new["clean"]["sends"][0]["message"])
+        self.assertEqual(new["afterClean"]["r41:agent-implement"]["firstSeen"], "2026-12-09T12:00:00.000Z", "the clock restarted on the clean scan")
+        self.assertEqual(len(acts(new["rows"], "open-seen")), 1)
+
+    def test_a_gone_owner_thread_is_a_clear_answer_and_falls_back_to_the_coordinator(self):
+        gone = self.out["ownerGone"]
+        self.assertEqual([s["to"] for s in gone["first"]["sends"]], ["coord-1"])
+        self.assertEqual(gone["items"]["r42:agent-implement"]["owner"], "coordinator")
+        self.assertEqual(acts(gone["rows"], "open-owner-error"), [], "a gone thread was logged as a lookup error")
 
     def test_an_empty_coordinator_thread_id_is_an_explicit_failure(self):
         empty = self.out["emptyCoordinator"]

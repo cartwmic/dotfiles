@@ -412,22 +412,39 @@ export function stalledCardPayload(
 
 // ---- the thin I/O layer ----
 
-// Which thread is told about a run: its `resolve-thread` thread when that is open, else the Coordinator. Returns "coordinator" for "no thread", settled, archived or missing.
-function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: OpenDeps): Promise<string> {
-  return (async () => {
+// Which thread is told about a run. A clear answer is an owner: the run's `resolve-thread` thread when that is open, or "coordinator" when there is no
+// such thread, it is the Coordinator's own, it is settled, archived or deleted, or `t3 thread show` says it is gone. Any other answer (a timeout, a null
+// code, another non-zero exit, bad JSON, or no thread object) is an error: the caller keeps the item's owner and sends nothing for it this scan.
+export type OwnerLookup = { kind: "owner"; owner: string } | { kind: "error"; detail: string };
+const THREAD_GONE = /no longer available|not found/i;
+
+function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: OpenDeps): Promise<OwnerLookup> {
+  return (async (): Promise<OwnerLookup> => {
     const bare = (id: string) => id.trim().replace(/^mcp:/, "");
-    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return "coordinator";
-    const res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
-    if (res.code !== 0 || res.timedOut) return "coordinator";
+    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator" };
+    let res: CommandResult;
+    try {
+      res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
+    } catch (err) {
+      return { kind: "error", detail: firstLine(String((err as Error).message ?? err)) };
+    }
+    if (res.timedOut) return { kind: "error", detail: "t3 thread show timed out" };
+    if (res.code === null) return { kind: "error", detail: "could not run t3 thread show" };
+    if (res.code !== 0) {
+      // The gone-thread text is on stderr ("Thread <id> is no longer available."); a transient failure has other text, and is an error.
+      if (THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator" };
+      return { kind: "error", detail: `t3 thread show exit ${res.code}: ${firstLine(res.stderr)}` };
+    }
+    let thread: any;
     try {
       const data = JSON.parse(String(res.stdout).trim());
-      const thread = data?.thread ?? data;
-      if (!thread || typeof thread !== "object") return "coordinator";
-      if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return "coordinator";
-      return resolveThreadId;
+      thread = data && typeof data === "object" && data.thread && typeof data.thread === "object" ? data.thread : null;
     } catch {
-      return "coordinator";
+      return { kind: "error", detail: "t3 thread show did not return JSON" };
     }
+    if (!thread) return { kind: "error", detail: "t3 thread show returned no thread" };
+    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator" };
+    return { kind: "owner", owner: resolveThreadId };
   })();
 }
 
@@ -619,12 +636,16 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
       for (const entry of live) {
         try {
         const { run, key, attempts, errorLine, resolveThreadId } = entry;
-        const owner = await ownerOf(resolveThreadId, coordinatorThreadId, deps);
+        const looked = await ownerOf(resolveThreadId, coordinatorThreadId, deps);
         const detail = oneLineDetail(entry.stepName, errorLine);
         let item = mine[key];
+        // A lookup error keeps the item's owner. A new item (no owner yet) takes the raw resolve-thread id, is created so its clock starts now, and is not sent to
+        // this scan: the next clean lookup sets the owner, and first sight then goes out (toldPauseCount is still 0).
+        const owner = looked.kind === "owner" ? looked.owner : item?.owner ?? resolveThreadId;
+        if (looked.kind === "error") log("open-owner-error", "skipped-transient", { key, kind: "paused-run", runId: run.id, itemWorkflow: run.name, owner, detail: looked.detail });
         if (item) {
           item.detail = detail;
-          item.owner = owner;
+          if (looked.kind === "owner") item.owner = owner;
         } else {
           // The items file has no entry for this run: the one place the log is read (II-1), for this key only.
           const info = reconstructFromLog(readKeyRows(deps.logPath, key)).get(key);
@@ -637,6 +658,8 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
           }
           mine[key] = item;
         }
+        // An owner that could not be looked up: nothing is sent or carded for this item this scan.
+        if (looked.kind === "error") continue;
         result.tracked += 1;
         const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
         const currentStep = ladderStep(ageMs);
@@ -729,11 +752,12 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
           const tally = toldTally(item);
           const pauseRose2 = pauseRose ? { attempts, pauses: run.pauses, errorLine } : undefined;
           const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, tally, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep);
-          if (sent.delivered.length > 0) {
+          // The step counts as sent only once the owner has it. When the owner's copy fails, the step is sent again next scan (the Coordinator's copy repeats, and that is the price).
+          if (sent.ownerDelivered) {
             item.lastStep = currentStep;
             item.lastStepAt = nowIso;
+            item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
           }
-          if (sent.ownerDelivered) item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
         } else if (pauseRose) {
           // Branch 4: the pause count rose, with no ladder step: the owner is told at once.
           const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, true, entry.stepName), "pause-count-rose", item.lastStep);
