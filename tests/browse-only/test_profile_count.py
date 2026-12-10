@@ -38,6 +38,7 @@ class ProfileCountAllowTest(unittest.TestCase):
         self.assertEqual(rows[0]["rule"], "profile-count-allow")
         self.assertEqual(rows[0]["outcome"], "allowed")
         self.assertEqual(rows[0]["harness"], "claude")
+        self.assertEqual(rows[0]["fragment"], COMMAND)
 
     def test_outer_whitespace_is_trimmed_and_the_command_is_still_exact(self):
         result = self.run_hook("  " + COMMAND + "\n")

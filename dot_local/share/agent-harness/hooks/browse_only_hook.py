@@ -12,7 +12,8 @@ or unreadable core - exits 0 (fail open) after writing one "error" line to the l
 
 Log: one JSON line per refusal or error, appended to
     ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/browse-only.log
-    {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars; for an error, the exception class name), "outcome": "refused"|"allowed"|"error"}
+    {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars; for an error, the exception class name; for an
+    allowed profile-count row, the whole fixed PROFILE_COUNT_COMMAND), "outcome": "refused"|"allowed"|"error"}
 No full command and no secret is logged. A log write that fails is ignored.
 
 The decision core is browse_only.py beside this file (the one rule table), loaded by path (load_core); this file is the
@@ -66,7 +67,7 @@ def log_path(home):
     return os.path.join(base, LOG_SUBDIR, LOG_NAME)
 
 
-def write_log(home, harness, tool, rule, fragment, outcome):
+def write_log(home, harness, tool, rule, fragment, outcome, limit=80):
     try:
         path = log_path(home)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -75,7 +76,7 @@ def write_log(home, harness, tool, rule, fragment, outcome):
             "harness": harness,
             "tool": tool,
             "rule": rule,
-            "fragment": (fragment or "")[:80],
+            "fragment": (fragment or "")[:limit],
             "outcome": outcome,
         })
         with open(path, "a", encoding="utf-8") as f:
@@ -112,7 +113,8 @@ def main(argv):
             write_log(home, harness, tool, "error", "core unavailable", "error")
             return 0
         if browse_only.is_profile_count(tool_name, tool_input):
-            write_log(home, harness, tool, browse_only.PROFILE_COUNT_RULE, browse_only.PROFILE_COUNT_COMMAND, "allowed")
+            command = browse_only.PROFILE_COUNT_COMMAND
+            write_log(home, harness, tool, browse_only.PROFILE_COUNT_RULE, command, "allowed", limit=len(command))
             return 0
         refusal = browse_only.decide(tool_name, tool_input, read_text, home)
     except Exception as error:
