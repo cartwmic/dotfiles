@@ -406,16 +406,17 @@ def _finish(rc, interrupted):
 
 def _std(fd, name, stdio, unbuffered):
     """A standard stream on descriptor fd, made as real python3 makes it: the encoding the server's stream has (equal to the client's, or the
-    call was declined), line-buffered on a terminal and on stderr, and unbuffered under -u or PYTHONUNBUFFERED."""
+    call was declined), line-buffered on a terminal and on stderr, stderr written through at once, and unbuffered under -u or PYTHONUNBUFFERED."""
     enc, errors = stdio[name]
     writing = name != "stdin"
     raw = io.FileIO(fd, "w" if writing else "r", closefd=False)
-    if writing and unbuffered:
+    through = writing and (unbuffered or name == "stderr")   # real python3's stderr has no binary buffer: each write reaches the descriptor
+    if through:
         buf = raw
     else:
         buf = io.BufferedWriter(raw) if writing else io.BufferedReader(raw)
     line = name == "stderr" or (writing and os.isatty(fd))
-    return io.TextIOWrapper(buf, encoding=enc, errors=errors, line_buffering=line, write_through=writing and unbuffered)
+    return io.TextIOWrapper(buf, encoding=enc, errors=errors, line_buffering=line, write_through=through)
 
 
 def _close_all_but(keep):

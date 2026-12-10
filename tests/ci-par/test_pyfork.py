@@ -342,6 +342,19 @@ class PyforkContract(ServerCase):
     def test_non_allowlisted_python_variable_falls_back(self):
         self.compare([self.script("hs.py", "print('hash')\n")], env={"PYTHONHASHSEED": "0"}, served=False)
 
+    def test_stdout_and_stderr_share_a_pipe_in_the_order_real_python3_writes_them(self):
+        # stderr is written as it is made, stdout when it is flushed: with both on one pipe, real python3's order is the one to match.
+        body = ("import sys\nprint('o1'); print('e1', file=sys.stderr); print('o2')\n"
+                "sys.stderr.write('e2 no newline'); print('o3')\n")
+        path = self.work / "merge.py"
+        path.write_text(body, encoding="utf-8")
+        got = subprocess.run([str(self.shim), str(path)], env=self.env(), cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             timeout=60)
+        want = subprocess.run([REAL, str(path)], env=BASE, cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(got.stdout, want.stdout)
+        self.assertIn(b"json True", self.shim_run(["-c", "import sys\nprint('json', 'json' in sys.modules)\n"]).stdout,
+                      "the call was served (a worker preloads json)")
+
     def test_call_the_server_declines_falls_back(self):
         # PYTHONIOENCODING is allowed, but the server's streams were made without it: it declines, and real python3 runs the call.
         path = self.script("enc.py", "print('café')\n")
