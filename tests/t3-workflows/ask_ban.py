@@ -1,7 +1,7 @@
 """The static ban on a bare T3 `ask`: every workflow reaches the owner through `askOwner` (workflow_clients/ask-owner.ts), which notifies the Coordinator first.
 
 `violations(source)` returns the places in one TypeScript file that name T3's `ask` any way but through that wrapper. Comments and the text of string and template literals are
-blanked first (change.ts has the words "every explicit ask (" inside a prompt), then these are refused:
+blanked first (change.ts has the words "one per ask" inside a prompt), then these are refused:
   a bare call `ask(`, `ask (`, `ask<T>(`; a member `T3.ask`, `T3?.ask`; an index `T3["ask"]`; a destructure `const { ask } = T3` or `{ ask: x }`; an import `{ ask as x }`;
   an alias `const a = ask`; and, to catch the rest, any standalone word `ask` in code.
 `scan_tree(root)` applies it to every workflow and harness helper except ask-owner.ts itself, the one file allowed to read `T3.ask`.

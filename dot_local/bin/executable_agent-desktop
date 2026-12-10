@@ -23,7 +23,7 @@
 # While the record exists, `focus CLASS`
 # adds an agent_window=ADDRESS line (the window that became active) and `move` and `click` write agent_pointer=X,Y (the last
 # one counts); with no record they write nothing. `restore` puts back only what the agent moved: it refocuses the saved window
-# when the active window is the agent's (an agent_window address, or a process of the agent Chrome profile), and moves the
+# when the active window is the agent's (an agent_window address that `focus` recorded), and moves the
 # pointer back when it refocused or the pointer is still at agent_pointer. A window or pointer Michael moved is left alone.
 # After every pointer move, focus is checked once more (follow_mouse may hand it to the window under the pointer) and the
 # window that had focus before the move gets it back.
@@ -52,7 +52,7 @@
 # Agent shells under t3code.service may have no WAYLAND_DISPLAY or HYPRLAND_INSTANCE_SIGNATURE. hyprctl then exits 1
 # ("HYPRLAND_INSTANCE_SIGNATURE not set"). ~/.zshenv sets both in an agent shell; when either is still unset (a bash
 # shell, a service), the script sets it from the newest live Hyprland instance, found by
-# ~/.local/share/agent-desktop/session.sh (the one lookup agent-chrome and ~/.zshenv share).
+# ~/.local/share/agent-desktop/session.sh (the one lookup ~/.zshenv shares with it).
 # A missing tool exits 69 and names its package before any action runs (wlrctl is AUR: yay -S --needed wlrctl).
 #
 # Exit: 0 ok; 1 a tool failed or printed something unexpected; 2 usage; 69 missing tool.
@@ -319,26 +319,9 @@ cmd_save() {
   echo "saved window ${ADDR:-none} pointer $X,$Y"
 }
 
-PID_PY='
-import json, sys
-try:
-    w = json.load(sys.stdin)
-except ValueError:
-    w = {}
-p = w.get("pid", "") if isinstance(w, dict) else ""
-print(p if isinstance(p, int) else "")
-'
-
-is_agent_window() {  # is_agent_window: true when the active window (ADDR, and its json from active_address) is the agent's: its address
-  # is one of the agent_window lines read from the record, or its process belongs to the agent Chrome profile
+is_agent_window() {  # is_agent_window: true when the active window (ADDR) is one that `focus` recorded (an agent_window line in the record)
   [ -n "$ADDR" ] || return 1
   case " $agent_windows " in *" $ADDR "*) return 0 ;; esac
-  pid=$(printf '%s' "$json" | python3 -c "$PID_PY") || return 1
-  [ -n "$pid" ] || return 1
-  # the same pattern agent-chrome uses to find its own processes
-  for p in $(pgrep -f -- "--user-data-dir=$HOME/.local/share/agent-chrome-profile" 2>/dev/null || true); do
-    [ "$p" = "$pid" ] && return 0
-  done
   return 1
 }
 

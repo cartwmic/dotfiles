@@ -45,7 +45,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 
 | Folder | What it covers |
 | --- | --- |
-| `tests/agent-browser/` | The `agent-browse-setup` script and the agent-chrome service. |
+| `tests/agent-browser/` | Browse render, skill and wrapper, `agent-download`, the retirement of agent-chrome (`test_retire_agent_chrome.py`) and the managed Chromium policy installer (`test_chromium_policy.py`). |
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
 | `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
@@ -90,6 +90,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/distilling-requirements/` | The distilling-requirements skill's scripts (`check_truth.py`, `check_shape.py`, `surface_coverage.py`, `history_signals.py`), its output-shape rules, the owner rows and the run log. |
 | `tests/dotfiles-apply/` | `dotfiles-apply`: puts dotfiles on a machine only from a commit the CI gate has approved. |
 | `tests/dotfiles-update/` | `dotfiles-update`: updates a machine from the source with no TTY and a stated policy for local edits. |
+| `tests/fleet-view/` | `fleet-view`, the "What's moving?" list, against a stand-in `t3` command: the five parts in order, the join of runs to lead threads by id, the Plane key, the closed window, the log row, and what a failed read does. |
 | `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
 | `tests/golden-effects/` | Golden effect logs (`work-mac.jsonl`, `work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. |
 | `tests/heavy-gate/` | Black-box tests for dot_local/bin/executable_heavy-gate. |
@@ -140,7 +141,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pr-record/` | The release-bump descriptions carry no agent bookkeeping, `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
 | `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
-| `tests/profiles/` | Profile gating: every one-profile path has a row in docs/profiles.md and docs/gate-coverage.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
+| `tests/profiles/` | Profile gating: the work-Mac golden file matches every checkout file its capture copies (digests, exec bits, short plain-text files, deletions, additions under the copied directories, other/ clones, and the applied instances_reconcile.sh copy), every one-profile path has a row in docs/profiles.md and docs/gate-coverage.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
 | `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
 | `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |

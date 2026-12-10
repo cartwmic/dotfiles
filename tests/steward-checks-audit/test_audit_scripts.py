@@ -256,6 +256,26 @@ class CompleteWindowDefault(unittest.TestCase):
             self.assertEqual(run("--end", "2026-12-08T00:00:00Z"), {"builder": {"hindsight:recall": 1, "refusal:sleep_poll_refused": 1}})  # only the 12-05 refusal
             self.assertEqual(run(), {"builder": {"hindsight:recall": 1, "refusal:sleep_poll_refused": 2}})  # no --end: open-ended, so 12-05 and 12-09, still not 11-30
 
+    def test_compliance_grep_counts_project_tagged_retains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, out = Path(tmp) / "home", Path(tmp) / "out"
+            make_home(home)
+            calls = [("retain", {"content": "a", "tags": ["project:x", "topic:y"]}), ("retain", {"content": "b"}), ("retain", {"content": "c", "tags": ["topic:y"]}),
+                     ("sync_retain", {"content": "d", "tags": ["project:x"]}), ("recall", {"query": "q", "tags": ["project:x"]})]
+            for i, (name, inp) in enumerate(calls):
+                use = assistant("h%d" % i, "msg_t%d" % i, "2026-12-05T10:00:00.000Z", "claude-sonnet-5-5", usage(1, 0, 0, 1),
+                                [{"type": "tool_use", "id": "toolu_t%d" % i, "name": "mcp__hindsight__" + name, "input": inp}])
+                with open(home / ".claude" / "projects" / "-work-example" / "sess-a.jsonl", "a") as f:
+                    f.write(json.dumps(use, separators=(",", ":")) + "\n")
+            (out / "instructions").mkdir(parents=True)
+            (out / "instructions" / "sessions.jsonl").write_text(json.dumps({"path": "-work-example/sess-a.jsonl", "is_sub": False, "seat_label": "lead"}) + "\n")
+            env = dict(os.environ, HOME=str(home), AUDIT_OUT=str(out), PYTHONDONTWRITEBYTECODE="1")
+            p = subprocess.run([sys.executable, "-I", str(AUDIT / "D-instructions/compliance_grep.py"), "--start", START], env=env, cwd=tmp, capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stdout[-1500:] + p.stderr[-1500:])
+            doc = json.loads((out / "instructions" / "compliance.json").read_text())
+            # recall's project: tag is a filter, not a retain tag: it is not counted
+            self.assertEqual(doc, {"lead": {"hindsight:recall": 1, "hindsight:retain": 3, "hindsight:retain_project_tagged": 2, "hindsight:sync_retain": 1}})
+
 
 if __name__ == "__main__":
     unittest.main()

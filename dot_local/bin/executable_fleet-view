@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""fleet-view: one short list of what is moving in T3 Code right now, from the ask to its close. No model, no stored state.
+
+usage: fleet-view [--door NAME]
+
+It reads T3 through the `t3` command each time it is asked and prints Markdown in five parts, in this order (the output contract):
+
+  1. Waiting on an answer   every waiting `decision` run ("For you"), then every other open workflow question ("Run gate"), each
+                            with the links its card carries. A decision raised while the inbox was off went to Main chat and its
+                            run ended at once, so T3 cannot say whether it was answered: those get one notice line and no count.
+                            A gate's "waiting" age is the firstSeen of its gate item in open-items.json; only a gate that file does
+                            not hold falls back to the question's askedAt. A decision's text and a gate's title are printed whole (the cut rule below).
+  2. Stuck                  paused workflow runs, with the step that stopped and, when open-items.json holds a paused-run item for the
+                            run, how long it has been stuck. Then Open items: every item in open-items.json, oldest first, with its
+                            kind, key, age, the step last sent, who was told last, and `carded` once a decision card is open for it.
+  3. Open                   lead threads that are not settled, newest activity first: state, age, open pull requests (linked), the runs that
+                            report to the thread with their current step, and the lead's last words (its last message's first paragraph,
+                            whole; the cut rule below). A lead that stops on purpose ends its last message with an `Idle:` line: its reason is printed after
+                            its idle age, in full, and that line is left out of the quote. An idle lead with no such line for over an hour shows
+                            `no idle reason given`. A working lead, or one waiting on a helper or background task, shows no reason. A lead idle for
+                            over 24 hours gets one line, with the same reason. A lead that open-items.json holds as finished-lead is marked "finished, not closed".
+  4. Reporting to the Coordinator   active runs that report to the Coordinator thread (and, under their own heading, to any other
+                            thread that is not an open lead, a settled lead included, or `(thread unknown)` when T3 did not give
+                            one), with the Plane key the run holds.
+  5. Closed, last 24 h      lead threads settled in that time with their closing words (the first paragraph, cut rule below), then how many runs
+                            merged and ended, with the five newest merges.
+
+The cut rule (parts 1, 3 and 5): a lead's words are the first paragraph of the last message (up to its first blank line), and a decision's text
+and a gate's title are every paragraph, each with its whitespace folded onto one line. ` (more in the thread)` is also added to a lead's words when a
+later paragraph is left out. At most 800 characters is printed whole. Longer: cut after the last full sentence that ends within
+800 characters, then ` (more in the thread)`. With no sentence end inside 800 characters, cut at the last space inside them. A first word
+longer than 800 characters is kept whole and the cut is at the next space after it (nothing is added when no text follows). No cut ever lands inside a link, and none is marked with an ellipsis. The other text the list
+shows (step text, item keys, errors) is still cut short with an ellipsis, and a link is never split there either.
+
+A workstream is a lead's T3 thread: open while the thread is unsettled, closed once the lead settles it. A lead thread is a top-level
+thread on the `seat-lead` provider instance. A run is joined to a thread by the thread id in its `resolve-thread` step; nothing is
+matched by title or time. The Plane key of a live `change` run is read from agent-ops/change-runs/<run id>.json, which that run writes.
+
+T3's `workflow list` keeps only the 500 newest starts, but a `--status` filter applies before that cut. So the active runs (running,
+waiting, paused) are also read with one status read each, and merged with the bare list by run id: an old run still active is listed.
+
+`t3 thread list` takes one project and the CLI cannot list projects, so the projects that hold lead threads are named in PROJECTS
+below. A lead thread that a run names but no listed project holds is still shown, and counted in the log as `leads_unscanned`.
+A listed project whose thread list fails does not stop the list: the rest is printed, and a last line names the project not read.
+
+open-items.json (in the agent-ops folder; written by the watchdog's stall ladder, read here, never written) is joined to T3 by run id: a
+paused run to its paused-run item, a gate to its gate item. A run with several items of that kind takes the one with the oldest firstSeen.
+A lead is joined to its finished-lead item by thread id. An absent or empty file adds nothing. A file that cannot be read, or is not the
+v1 shape, is rejected as a whole: one notice line says so and the rest of the list prints. An item's age is span() of its firstSeen; nothing
+else computes it.
+
+Environment (the tests use these): FLEET_VIEW_T3 (the `t3` command), FLEET_VIEW_PROJECTS (project paths, separated by `:`),
+FLEET_VIEW_STATE (the agent-ops folder), FLEET_VIEW_LOG (the log file), FLEET_VIEW_NOW (the clock, ISO 8601 UTC).
+Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action
+(`fleet-view`), door, outcome (`ok`, `partial` when a detail read, a project's thread list or open-items.json failed, `failed`),
+duration_ms, waiting, stuck, open, open_idle_48h, coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that
+would say so was not read), projects_unread, closed_24h, merged_24h, and the error for a failure. When open-items.json reads cleanly:
+open_items (its item count), open_items_unmatched_paused (paused runs on screen with no paused-run item; a paused decision run is never
+counted), open_items_unmatched_gates (gates on screen with no gate item), open_items_orphan (paused-run and gate items whose run is not on
+screen). When it cannot be read: open_items_error (a short reason) and outcome `partial`. An absent or empty file adds none of these.
+Course-change checks, from these fields and utc: open_items_error on any row; open_items_unmatched_paused or open_items_unmatched_gates at
+1 or more on two rows at least 10 minutes apart; open_items_orphan at 1 or more on two rows at least 10 minutes apart. Never a title or
+message text. A failure to write the log never changes the outcome.
+Exit 0 printed the list, 1 the workflow runs (the bare list or a status read) or questions could not be read (nothing but the error is
+printed), 2 bad arguments.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# The projects that hold lead threads, by a path inside each. The first is the leads' home (`personal hq`).
+PROJECTS = ("~/.local/share/coordinator-workspace", "~/.t3/scratch", "~/.local/share/chezmoi")
+LEAD_INSTANCE = "seat-lead"
+PLANE_ITEM_URL = "https://plane.internal.cartwmic.com/personal/browse/%s/"
+ACTIVE = ("running", "waiting", "paused")
+QUOTE_CHARS = 160
+QUOTE_CAP = 800  # a first paragraph longer than this is cut after its last full sentence inside it
+MORE = " (more in the thread)"
+IDLE_PREFIX = "Idle:"  # the line a lead ends its last message with when it stops on purpose (case sensitive, at the start of the line)
+IDLE_REASON_AFTER = timedelta(hours=1)  # an idle lead with no Idle: line shows NO_REASON after this long
+NO_REASON = "no idle reason given"
+WORKING = ("running", "starting", "preparing", "queued")
+LINK_SPAN = re.compile(r"\[[^\]]*\]\([^)]*\)|\S*://\S*")  # a Markdown link or a bare URL: no cut lands inside one
+SENTENCE_END = re.compile(r"""[.!?]["')\]”’]*(?= )""")  # a sentence ends at its punctuation when a space follows
+IDLE_FOLD = timedelta(hours=24)
+IDLE_FLAG = timedelta(hours=48)
+WINDOW = timedelta(hours=24)
+NEWEST_MERGES = 5
+T3_TIMEOUT_SECONDS = 60
+WORKERS = 8
+
+
+class Failure(Exception):
+    """T3 could not be read: exit 1."""
+
+
+# ---- the pure half: records in, text and counts out -------------------------------------------------------------------------
+
+
+def parse_time(text):
+    return datetime.fromisoformat(str(text).replace("Z", "+00:00")) if text else None
+
+
+def span(delta):
+    seconds = max(0, int(delta.total_seconds()))
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
+
+
+def one_line(text, limit=QUOTE_CHARS):
+    """The text on one line, cut to `limit` characters. A cut never lands inside a link: the list keeps the whole link or none of it."""
+    flat = " ".join(str(text or "").split())
+    if len(flat) <= limit:
+        return flat
+    cut = limit - 1
+    start = flat.rfind(" ", 0, cut) + 1
+    end = flat.find(" ", cut)
+    end = len(flat) if end < 0 else end
+    if start < cut < end and "://" in flat[start:end]:
+        cut = start or end
+    kept = flat[:cut].rstrip()
+    return kept + "…" if len(kept) < len(flat) else kept
+
+
+def first_paragraph(text, all_paragraphs=False):
+    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line; with `all_paragraphs`, every paragraph
+    folded onto one line (a decision's text and a gate's title, where a later paragraph can hold the choices). At most QUOTE_CAP characters is
+    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then MORE. With no sentence end inside that
+    limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
+    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. MORE is added whenever text is
+    left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
+    body = str(text or "").strip()
+    first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
+    flat = " ".join((body if all_paragraphs else first).split())
+    left_out = MORE if rest.strip() and not all_paragraphs else ""
+    if len(flat) <= QUOTE_CAP:
+        return flat + left_out
+    spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
+
+    def inside(at):
+        return any(start < at < end for start, end in spans)
+
+    ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP and not inside(m.start()) and not inside(m.end())]
+    if ends:
+        return flat[: ends[-1]] + MORE
+    spaces = [at for at, char in enumerate(flat) if char == " " and not inside(at)]
+    before = [at for at in spaces if at <= QUOTE_CAP]
+    after = [at for at in spaces if at > QUOTE_CAP]
+    cut = before[-1] if before else (after[0] if after else None)
+    return flat + left_out if cut is None else flat[:cut] + MORE
+
+
+def idle_line(text):
+    """A lead's last message split at its `Idle:` line: (the reason, the text without that line). The line is the last one that starts with
+    `Idle:` at the start of a line (case sensitive). The reason is folded onto one line and never cut; None when the line has none. With no
+    such line: (None, the text as given)."""
+    lines = str(text or "").split("\n")
+    marks = [n for n, line in enumerate(lines) if line.startswith(IDLE_PREFIX)]
+    if not marks:
+        return None, "\n".join(lines)
+    at = marks[-1]
+    reason = " ".join(lines[at][len(IDLE_PREFIX) :].split()) or None
+    return reason, "\n".join(lines[:at] + lines[at + 1 :])
+
+
+def lead_quote(text):
+    """A lead's last words as its quote: the `Idle:` line is left out (the header shows its reason), then the first paragraph."""
+    return first_paragraph(idle_line(text)[1])
+
+
+def idle_state(thread):
+    """The `idle` state of thread_state: not working, not waiting on an answer or a thread wait, and no helper or background task pending."""
+    return not (thread.get("status") in ("waiting",) + WORKING or thread.get("blockedOnThreadWait") or thread.get("pendingBackgroundTasks"))
+
+
+def idle_reason(thread, text, now):
+    """What a lead's line shows after its idle age. `text` None means T3 did not give the last message, so nothing is said about it. A working
+    lead, or one waiting on a helper or background task, shows nothing. Otherwise: its `Idle:` line's reason in full; an idle lead idle for
+    over an hour with no such line shows NO_REASON; anything else shows nothing."""
+    if text is None or thread.get("status") in WORKING or thread.get("pendingBackgroundTasks"):
+        return ""
+    reason = idle_line(text)[0]
+    if reason:
+        return reason
+    updated = parse_time(thread.get("updatedAt"))
+    if idle_state(thread) and updated and now - updated > IDLE_REASON_AFTER:
+        return NO_REASON
+    return ""
+
+
+def link(label, url):
+    safe = str(label).replace("[", "(").replace("]", ")")
+    return "[%s](%s)" % (safe, url) if url else safe
+
+
+def run_name(run):
+    title = str(run.get("title") or run.get("runId") or "")
+    workflow = str(run.get("workflow") or "")
+    return title[len(workflow) + 1 :] if workflow and title.startswith(workflow + " ") else title
+
+
+def is_lead(thread):
+    """A top-level thread on the lead seat that a person or an agent started; a workflow step's own thread (`createdBy: system`) is not a workstream."""
+    return thread.get("providerInstanceId") == LEAD_INSTANCE and not thread.get("parentThreadId") and thread.get("createdBy") != "system"
+
+
+def thread_state(thread, now):
+    status = thread.get("status")
+    pending = thread.get("pendingBackgroundTasks") or []
+    if status == "waiting" or thread.get("blockedOnThreadWait"):
+        return "waiting"
+    if status in WORKING:
+        return "working"
+    if pending:
+        return "waiting on a %s" % ("helper" if pending[0].get("kind") == "agent" else "background " + str(pending[0].get("kind") or "task"))
+    updated = parse_time(thread.get("updatedAt"))
+    idle = "idle %s" % span(now - updated) if updated else "idle"
+    return idle if status == "completed" else "%s, %s" % (status, idle)
+
+
+def links_of(question):
+    """The links a question card carries (`request.links`: label and url), ready to print after its text."""
+    found = [link(l.get("label") or "link", l.get("url")) for l in (question.get("request") or {}).get("links") or [] if l.get("url")]
+    return " · " + " · ".join(found) if found else ""
+
+
+def pull_requests(thread):
+    """A lead's open pull requests as links; the bare count when T3 gives no numbered pull request."""
+    found = [link("#%s" % p["number"], p.get("url")) for p in thread.get("pullRequests") or [] if p.get("state") == "open" and p.get("number")]
+    if found:
+        return "open PR%s %s" % ("" if len(found) == 1 else "s", ", ".join(found))
+    count = thread.get("openPullRequestCount") or 0
+    return "%d open PR%s" % (count, "" if count == 1 else "s") if count else ""
+
+
+def run_line(run, keys):
+    key = keys.get(run.get("runId"))
+    plane = " (%s)" % link(key, PLANE_ITEM_URL % key) if key else ""
+    step = one_line(run.get("detail") or run.get("status"), 80)
+    return "%s%s: %s" % (run_name(run), plane, step)
+
+
+def merged_runs(bare, by_status):
+    """The bare list's runs, then any run only a status read returned. The first row for a run id wins, so the bare list's order holds."""
+    merged = {}
+    for row in list(bare) + [r for rows in by_status for r in rows]:
+        merged.setdefault(row["runId"], row)
+    return list(merged.values())
+
+
+def parse_open_item_time(text):
+    """ISO 8601 for open-items.json timestamps only: None when unreadable; a naive time is read as UTC. T3's times keep parse_time."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def parse_open_items(raw):
+    """Check open-items.json (v1) as a whole. Returns (items, present, error). Empty text is an absent file; a bad part rejects the file.
+    A file with no `items` key holds no items."""
+    if not raw.strip():
+        return {}, False, None
+    try:
+        doc = json.loads(raw)
+    except ValueError as error:
+        return {}, False, "invalid JSON: %s" % one_line(error, 120)
+    if not isinstance(doc, dict):
+        return {}, False, "root is not an object"
+    version = doc.get("version")
+    if version is not None and (isinstance(version, bool) or version != 1):
+        return {}, False, "unsupported version"
+    items = doc.get("items", {})
+    if not isinstance(items, dict):
+        return {}, False, "items is not an object"
+    for key, item in items.items():
+        if not isinstance(item, dict) or not isinstance(item.get("kind"), str) or not item["kind"].strip():
+            return {}, False, "bad item %s" % one_line(key, 40)
+        if item.get("key") not in (None, key):
+            return {}, False, "key mismatch in item %s" % one_line(key, 40)
+        if item.get("runId") is not None and not isinstance(item["runId"], str):
+            return {}, False, "bad runId in item %s" % one_line(key, 40)
+    return items, True, None
+
+
+def item_age(item, now):
+    """The age of an open item from its firstSeen, or None when that does not read."""
+    seen = parse_open_item_time(item.get("firstSeen"))
+    return span(now - seen) if seen is not None else None
+
+
+def open_item_order(pair):
+    """Oldest first-seen first; an item whose firstSeen does not read sorts last; ties by key."""
+    key, item = pair
+    seen = parse_open_item_time(item.get("firstSeen"))
+    return (seen is None, seen if seen is not None else datetime.max.replace(tzinfo=timezone.utc), str(key))
+
+
+def match_open_item(items, kind, run_id):
+    """The item of this kind for this run, joined by run id. Several items for one run: the oldest first-seen wins."""
+    found = [pair for pair in items.items() if pair[1].get("kind") == kind and pair[1].get("runId") == run_id] if run_id else []
+    return min(found, key=open_item_order)[1] if found else None
+
+
+def finished_lead(items, thread_id):
+    """Whether open-items.json holds this lead thread as finished (its key is the thread id)."""
+    item = items.get(thread_id)
+    return item is not None and item.get("kind") == "finished-lead"
+
+
+def owner_label(owner, by_id, extra, coordinator):
+    """An item's owner in words: the Coordinator, a lead's linked title, or the raw id when T3 did not give that thread (no read for it)."""
+    text = one_line(owner, 120)
+    if not text:
+        return "unknown"
+    if text in ("coordinator", coordinator):
+        return "Coordinator"
+    thread = by_id.get(text) or extra.get(text)
+    if thread:
+        return link(thread.get("title") or text, thread.get("link"))
+    return text
+
+
+def open_item_line(key, item, now, by_id, extra, coordinator):
+    kind = one_line(item["kind"], 40)
+    age = item_age(item, now) or "unknown"
+    step = one_line(item.get("lastStep") or "unknown", 40)
+    who = owner_label(item.get("owner"), by_id, extra, coordinator)
+    card = ", carded" if item.get("carded") is True else ""
+    return "%s `%s` — age %s, step %s, told %s%s" % (kind, one_line(key, 120), age, step, who, card)
+
+
+def build(data, now):
+    """Turn what T3 holds into the list. `data` keys: threads (every thread of the listed projects), extra_threads (threads a run
+    names that no listed project holds), runs, questions, run_threads {run id: thread id}, last_messages {thread id: text},
+    plane_keys {run id: key}, coordinator (thread id), hq_threads (the thread ids of the leads' home, or None when it was not
+    read), projects_unread (the listed projects whose thread list failed), open_items (the items of open-items.json, {} when there
+    are none), open_items_present (the file read cleanly and was not blank), open_items_error (why it could not be read, or None)."""
+    runs = data["runs"]
+    by_id = {t["threadId"]: t for t in data["threads"]}
+    extra = {t["threadId"]: t for t in data.get("extra_threads", []) if t["threadId"] not in by_id}
+    leads = [t for t in list(by_id.values()) + list(extra.values()) if is_lead(t)]
+    open_lead_ids = {t["threadId"] for t in leads if not t.get("settled")}
+    keys = data.get("plane_keys", {})
+    open_items = data.get("open_items") or {}
+    said = data.get("last_messages", {})
+    active = [r for r in runs if r.get("status") in ACTIVE and not r.get("endedAt")]
+
+    # 1. waiting on an answer
+    decisions = [r for r in active if r.get("workflow") == "decision" and r.get("status") == "waiting"]
+    decision_ids = {r["runId"] for r in decisions}
+    gates = [q for q in data["questions"] if q.get("runId") not in decision_ids]
+    title_of = {r["runId"]: r for r in runs}
+    waiting = []
+    for run in decisions:
+        asked = [q for q in data["questions"] if q.get("runId") == run["runId"]]
+        text = first_paragraph(((asked[0].get("request") or {}).get("data") or {}).get("decision"), all_paragraphs=True) if asked else ""
+        waiting.append("For you: %s%s%s" % (run_name(run), ": " + text if text else "", links_of(asked[0]) if asked else ""))
+    unmatched_gates = 0
+    for q in gates:
+        run = title_of.get(q.get("runId"), {})
+        item = match_open_item(open_items, "gate", q.get("runId"))
+        if item is None:
+            unmatched_gates += 1
+            asked = parse_time(q.get("askedAt"))
+            since = " (waiting %s)" % span(now - asked) if asked else ""
+        else:
+            # a gate open-items.json holds is aged from its firstSeen alone, never from askedAt
+            age = item_age(item, now)
+            since = " (waiting %s)" % age if age else ""
+        name = run_name(run) or str(q.get("name") or q.get("runId"))
+        waiting.append("Run gate: %s%s. %s%s" % (name, since, first_paragraph((q.get("request") or {}).get("title"), all_paragraphs=True), links_of(q)))
+
+    # 2. stuck. A paused decision run is listed, but it has no item to match and is never counted as unmatched.
+    paused = [r for r in active if r.get("status") == "paused"]
+    unmatched_paused = 0
+    stuck = []
+    for r in paused:
+        item = match_open_item(open_items, "paused-run", r.get("runId"))
+        if item is None and r.get("workflow") != "decision":
+            unmatched_paused += 1
+        age = item_age(item, now) if item is not None else None
+        label = "%s (stuck %s)" % (run_name(r), age) if age else run_name(r)
+        stuck.append("%s: %s" % (label, one_line(r.get("detail") or "paused", 120)))
+
+    # the join: which active runs report where
+    under = {}
+    for run in active:
+        if run.get("workflow") == "decision":
+            continue
+        # a run whose thread T3 did not give is still shown, under the key None
+        under.setdefault(data["run_threads"].get(run["runId"]), []).append(run)
+    coordinator_runs = under.get(data.get("coordinator"), []) if data.get("coordinator") else []
+    # a run under a settled lead is not under any open lead, so it is listed here with that lead's title, not dropped
+    elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == data.get("coordinator")) and tid not in open_lead_ids]
+
+    # 3. open
+    def updated(thread):
+        return parse_time(thread.get("updatedAt")) or now
+
+    open_leads = sorted((t for t in leads if not t.get("settled")), key=updated, reverse=True)
+    fresh = [t for t in open_leads if now - updated(t) <= IDLE_FOLD or under.get(t["threadId"])]
+    folded = [t for t in open_leads if t not in fresh]
+    open_lines = []
+    for thread in fresh:
+        created = parse_time(thread.get("createdAt"))
+        reason = idle_reason(thread, said.get(thread["threadId"]), now)
+        facts = [thread_state(thread, now) + (" — " + reason if reason else "")]
+        if created:
+            facts.append("started %s ago" % span(now - created))
+        if pull_requests(thread):
+            facts.append(pull_requests(thread))
+        if finished_lead(open_items, thread["threadId"]):
+            facts.append("finished, not closed")
+        entry = ["%s — %s" % (link(thread.get("title"), thread.get("link")), ", ".join(facts))]
+        entry += ["↳ " + run_line(r, keys) for r in under.get(thread["threadId"], [])]
+        quote = lead_quote(said.get(thread["threadId"]))
+        if quote:
+            entry.append("“%s”" % quote)
+        open_lines.append(entry)
+    folded_lines = []
+    for t in folded:
+        reason = idle_reason(t, said.get(t["threadId"]), now)
+        mark = ", finished, not closed" if finished_lead(open_items, t["threadId"]) else ""
+        folded_lines.append("%s — idle %s%s%s" % (link(t.get("title"), t.get("link")), span(now - updated(t)), " — " + reason if reason else "", mark))
+
+    # 5. closed in the window
+    def within(text):
+        at = parse_time(text)
+        return bool(at) and now - at <= WINDOW
+
+    closed = sorted((t for t in leads if t.get("settled") and within(t.get("settledAt"))), key=lambda t: t["settledAt"], reverse=True)
+    ended = [r for r in runs if within(r.get("endedAt"))]
+    merged = sorted(
+        (r for r in ended if r.get("workflow") == "merge-gate" and (r.get("result") or {}).get("merged") is True),
+        key=lambda r: r["endedAt"],
+        reverse=True,
+    )
+    changes = [r for r in ended if r.get("workflow") == "change"]
+    built = [r for r in changes if r.get("status") == "completed" and (r.get("result") or {}).get("outcome") == "completed"]
+
+    # a decision raised while the inbox was off went to Main chat as a message and its run ended at once: T3 cannot say whether it
+    # was answered, so it is a notice and never a count
+    sent = [(r.get("result") or {}).get("outcome") for r in ended if r.get("workflow") == "decision"]
+    notices = []
+    for outcome, where in (("off", "went to Main chat"), ("off-undelivered", "could not reach Main")):
+        n = sent.count(outcome)
+        if n:
+            notices.append(
+                "%d decision%s %s in the last 24 h while the inbox was off; check %s."
+                % (n, "" if n == 1 else "s", where, "Main for any still open" if outcome == "off" else "the Coordinator thread")
+            )
+
+    hq = data.get("hq_threads")
+    unread = data.get("projects_unread") or []
+    counts = {
+        "waiting": len(waiting),
+        "stuck": len(stuck),
+        "open": len(open_leads),
+        "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
+        "coordinator_runs": len(coordinator_runs),
+        # null when the project that would say so was not read
+        "leads_outside_hq": None if hq is None else sum(1 for t in open_leads if t["threadId"] not in hq),
+        "leads_unscanned": None if unread else sum(1 for t in extra.values() if is_lead(t)),
+        "projects_unread": len(unread),
+        "closed_24h": len(closed),
+        "merged_24h": len(merged),
+    }
+    if data.get("open_items_present"):
+        on_screen_paused = {r.get("runId") for r in paused}
+        on_screen_gates = {q.get("runId") for q in gates}
+        counts["open_items"] = len(open_items)
+        counts["open_items_unmatched_paused"] = unmatched_paused
+        counts["open_items_unmatched_gates"] = unmatched_gates
+        counts["open_items_orphan"] = sum(
+            1
+            for item in open_items.values()
+            if (item.get("kind") == "paused-run" and item.get("runId") not in on_screen_paused)
+            or (item.get("kind") == "gate" and item.get("runId") not in on_screen_gates)
+        )
+
+    out = ["**What's moving** · %s" % now.astimezone().strftime("%a %-d %b, %H:%M"), ""]
+    out.append("**Waiting on an answer (%d)**" % len(waiting))
+    out += ["%d. %s" % (n, line) for n, line in enumerate(waiting, 1)] or ["Nothing."]
+    out += notices
+    out += ["", "**Stuck (%d)**" % len(stuck)]
+    out += ["- " + line for line in stuck] or ["Nothing."]
+    open_sorted = sorted(open_items.items(), key=open_item_order)
+    if open_sorted:
+        out += ["", "**Open items (%d)**" % len(open_sorted)]
+        out += ["- " + open_item_line(key, item, now, by_id, extra, data.get("coordinator")) for key, item in open_sorted]
+    out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), len(fresh))]
+    for entry in open_lines:
+        out.append("- " + entry[0])
+        out += ["  " + line for line in entry[1:]]
+    out += ["- " + line for line in folded_lines]
+    if not open_leads:
+        out.append("Nothing.")
+    out += ["", "**Reporting to the Coordinator (%d)**" % len(coordinator_runs)]
+    out += ["- " + run_line(r, keys) for r in coordinator_runs] or ["Nothing."]
+    if elsewhere:
+        out += ["", "**Reporting to another thread (%d)**" % sum(len(rs) for _, rs in elsewhere)]
+        for tid, rs in elsewhere:
+            where = by_id.get(tid) or extra.get(tid) or {}
+            out += ["- %s → %s" % (run_line(r, keys), link(where.get("title") or tid or "(thread unknown)", where.get("link"))) for r in rs]
+    out += ["", "**Closed, last 24 h**"]
+    out.append(
+        "%d lead%s closed · %d merged · %d built · %d ended without finishing"
+        % (len(closed), "" if len(closed) == 1 else "s", len(merged), len(built), len(changes) - len(built))
+    )
+    for thread in closed:
+        quote = lead_quote(said.get(thread["threadId"]))
+        out.append("- %s%s" % (link(thread.get("title"), thread.get("link")), ": “%s”" % quote if quote else ""))
+    for run in merged[:NEWEST_MERGES]:
+        url = str((run.get("result") or {}).get("prUrl") or "")
+        number = url.rstrip("/").rsplit("/", 1)[-1]
+        out.append("- merged %s%s" % (run_name(run), " " + link("#" + number, url) if number.isdigit() else ""))
+    for project in unread:
+        out += ["", "(Project %s could not be read; its leads are missing from this list.)" % project]
+    if data.get("open_items_error"):
+        out += ["", "(open-items.json could not be read: %s; ages from it are not shown.)" % one_line(data["open_items_error"], 120)]
+    return "\n".join(out) + "\n", counts
+
+
+# ---- the thin shell: ask T3, write the log --------------------------------------------------------------------------------
+
+
+def t3(*args):
+    command = [os.environ.get("FLEET_VIEW_T3") or "t3", *args, "--json"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=T3_TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failure("%s: %s" % (" ".join(command[:3]), error)) from error
+    if done.returncode != 0:
+        raise Failure("%s: exit %d: %s" % (" ".join(command[:3]), done.returncode, one_line(done.stderr or done.stdout, 200)))
+    try:
+        return json.loads(done.stdout)
+    except ValueError as error:
+        raise Failure("%s: not JSON" % " ".join(command[:3])) from error
+
+
+def state_dir():
+    given = os.environ.get("FLEET_VIEW_STATE")
+    if given:
+        return Path(given)
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
+
+
+def read_open_items(path):
+    """open-items.json read once: (items, present, error). A missing or blank file is absent; one that cannot be read or decoded is an error."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, False, None
+    except (OSError, UnicodeDecodeError) as error:
+        return {}, False, one_line("%s: %s" % (type(error).__name__, error), 120)
+    return parse_open_items(raw)
+
+
+def gather(now):
+    """Every read, the detail reads side by side. Returns (data, how many detail reads failed)."""
+    projects = [str(Path(p).expanduser()) for p in (os.environ.get("FLEET_VIEW_PROJECTS") or ":".join(PROJECTS)).split(":") if p]
+    failed = []
+
+    def detail(call, *args):
+        try:
+            return call(*args)
+        except Failure:
+            failed.append(args)
+            return None
+
+    def said_wanted(thread):
+        """A lead whose last message the list reads: every open lead (its quote, or the reason on its line, folded or not), and a lead closed in the window."""
+        if not is_lead(thread):
+            return False
+        if not thread.get("settled"):
+            return True
+        at = parse_time(thread.get("settledAt"))
+        return bool(at) and now - at <= WINDOW
+
+    # Each chain starts its detail reads as soon as its own list is back, so the slowest list does not hold the others up.
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+
+        def show_thread(thread_id):
+            return pool.submit(detail, t3, "thread", "show", thread_id, "--messages", "1")
+
+        def project_chain(project):
+            """One project's threads and the reads of its quoted leads; None when its list failed (the rest is still printed)."""
+            try:
+                found = t3("thread", "list", "--project", project)
+            except Failure:
+                return None
+            return found, {t["threadId"]: show_thread(t["threadId"]) for t in found if said_wanted(t)}
+
+        def run_chain():
+            # the bare list and one read per active state at once; they have their own small pool, so no chain waits on its own queue
+            with ThreadPoolExecutor(max_workers=len(ACTIVE) + 1) as reads:
+                bare = reads.submit(t3, "workflow", "list")
+                by_status = [reads.submit(t3, "workflow", "list", "--status", state) for state in ACTIVE]
+                found = merged_runs(bare.result(), [job.result() for job in by_status])
+            live = [r for r in found if r.get("status") in ACTIVE and not r.get("endedAt") and r.get("workflow") != "decision"]
+            return found, live, {r["runId"]: pool.submit(detail, t3, "workflow", "show", r["runId"]) for r in live}
+
+        # the chains run on their own threads: a chain waits on its list and must not hold a pool worker its detail reads need
+        with ThreadPoolExecutor(max_workers=len(projects) + 2) as chains:
+            project_jobs = [chains.submit(project_chain, p) for p in projects]
+            runs_job = chains.submit(run_chain)
+            questions_job = chains.submit(t3, "workflow", "questions")
+            listed = [job.result() for job in project_jobs]
+            runs, joined, shows = runs_job.result()
+            questions = questions_job.result()
+        per_project = [found for found in listed if found]
+        unread = [project for project, found in zip(projects, listed) if found is None]
+        threads = [t for found, _ in per_project for t in found]
+        shown_jobs = {tid: job for _, jobs in per_project for tid, job in jobs.items()}
+
+        run_threads = {}
+        for run_id, job in shows.items():
+            steps = (job.result() or {}).get("steps") or []
+            named = [(s.get("result") or {}).get("threadId") for s in steps if s.get("name") == "resolve-thread"]
+            if named and named[0]:
+                run_threads[run_id] = named[0]
+
+        coordinator = None
+        try:
+            coordinator = (state_dir() / "coordinator-thread-id").read_text(encoding="utf-8").strip() or None
+        except OSError:
+            pass
+        # a thread a run names that is not read yet: a thread no listed project holds
+        for thread_id in sorted(set(run_threads.values())):
+            if thread_id != coordinator and thread_id not in shown_jobs:
+                shown_jobs[thread_id] = show_thread(thread_id)
+        known = {t["threadId"] for t in threads}
+        said, extra = {}, []
+        for thread_id, job in shown_jobs.items():
+            shown = job.result()
+            if shown is None:  # the read failed: this lead gets no quote and no reason, rather than a claim that it has none
+                continue
+            if thread_id not in known and shown.get("thread"):
+                extra.append(shown["thread"])
+            messages = shown.get("messages") or []
+            said[thread_id] = (messages[-1].get("text") or "") if messages else ""
+
+    keys = {}
+    for run in joined:
+        try:
+            claim = json.loads((state_dir() / "change-runs" / (run["runId"] + ".json")).read_text(encoding="utf-8")).get("claim") or {}
+        except (OSError, ValueError):
+            continue
+        if claim.get("key"):
+            keys[run["runId"]] = str(claim["key"])
+    open_items, open_items_present, open_items_error = read_open_items(state_dir() / "open-items.json")
+    data = {
+        "threads": threads,
+        "extra_threads": extra,
+        "runs": runs,
+        "questions": questions,
+        "run_threads": run_threads,
+        "last_messages": said,
+        "plane_keys": keys,
+        "coordinator": coordinator,
+        "hq_threads": {t["threadId"] for t in listed[0][0]} if listed and listed[0] else None,
+        "projects_unread": unread,
+        "open_items": open_items,
+        "open_items_present": open_items_present,
+        "open_items_error": open_items_error,
+    }
+    return data, len(failed)
+
+
+def log_row(row):
+    try:
+        path = Path(os.environ.get("FLEET_VIEW_LOG") or state_dir() / "fleet.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="fleet-view", description="One short list of what is moving in T3 Code right now.")
+    parser.add_argument("--door", default="cli", help="who asked, for the log (Main passes `main`); default cli")
+    args = parser.parse_args(argv)
+    started = time.monotonic()
+    fixed = os.environ.get("FLEET_VIEW_NOW")
+    now = parse_time(fixed) if fixed else datetime.now(timezone.utc)
+    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view", "door": args.door}
+    try:
+        data, misses = gather(now)
+        text, counts = build(data, now)
+    except Failure as error:
+        log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300]})
+        print("fleet-view: T3 could not be read: %s" % error, file=sys.stderr)
+        return 1
+    if misses:
+        text += "\n(%d detail read%s failed; some lines are short.)\n" % (misses, "" if misses == 1 else "s")
+    sys.stdout.write(text)
+    open_items_error = data.get("open_items_error")
+    extra_log = {"open_items_error": open_items_error} if open_items_error else {}
+    outcome = "partial" if misses or counts["projects_unread"] or open_items_error else "ok"
+    log_row({**row, "outcome": outcome, "duration_ms": int((time.monotonic() - started) * 1000), **counts, **extra_log})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

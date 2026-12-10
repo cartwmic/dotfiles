@@ -1,4 +1,5 @@
 #!/bin/sh
+# errexit: not used because this file is also Python, and a set -e line would fail when Python runs it; its only shell statement is one exec handoff.
 # Valid sh and valid Python. The system Python (macOS command-line tools) is about 10 MB smaller per process than a current
 # mise Python, and there is one stand-in per server per Pi session; any other host falls back to python3 on PATH.
 "exec" "$( [ -x /usr/bin/python3 ] && [ -d /Library/Developer/CommandLineTools/usr/bin ] && echo /usr/bin/python3 || command -v python3 )" "$0" "$@"

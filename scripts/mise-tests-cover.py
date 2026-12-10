@@ -3,7 +3,7 @@
 
 The pool lists its commands by file (-p) and by class (-k) so they can run at once. A test file or class added later that no command
 names would silently not run on macOS. This loads (does not run) every test id of each suite the pool covers, and every id each pool
-command selects, and fails on an id that no command selects (other than the ones run alone in a later step) or that two select.
+command selects, and fails on an id that no command selects or that two select.
 """
 import contextlib
 import io
@@ -13,8 +13,6 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-ALONE = ("test_no_focus_steal.",)  # run alone after the pool (they read the one frontmost app)
-ALONE_STEP = "-s tests/agent-browser -p test_no_focus_steal.py"  # the arguments of the unittest discover line that runs it alone
 # The suites the macOS job runs. A suite whose every pool line is deleted would otherwise drop out of this check too.
 SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "tests/agent-scratch", "tests/hub", "tests/instances",
           "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub",
@@ -50,13 +48,9 @@ def main():
     cmds = [shlex.split(l.strip()) for l in pool.splitlines()[1:] if l.strip()]
     dirs = sorted(set(SUITES) | {a[a.index("-s") + 1] for a in cmds})
     bad = 0
-    outside = ci.replace(pool, "")
-    if not any(("unittest discover" in l or "unittest-ids.py discover" in l) and ALONE_STEP in l and not l.lstrip().startswith("#") for l in outside.splitlines()):
-        print("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing")
-        bad += 1
     for d in dirs:
         start = str(REPO / d)
-        want = [i for i in ids(start) if not i.startswith(ALONE)]
+        want = ids(start)
         got = []
         for a in cmds:
             if a[a.index("-s") + 1] == d:

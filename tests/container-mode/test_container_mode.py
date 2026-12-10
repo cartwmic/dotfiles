@@ -26,9 +26,9 @@ SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
 LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
-            ".config/mise/config.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-chrome", ".local/bin/agent-desktop", ".local/bin/agent-session-copy",
+            ".config/mise/config.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
             ".local/share/initramfs-ssh-unlock",
-            ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/agent-login", ".local/share/agent-harness/canonical/skills/using-browse"]
+            ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/share/agent-harness/canonical/skills/using-browse"]
 HOOK_PRINT = json.dumps({"schema": 1, "entries": [{"event": "PreToolUse", "matcher": "^AskUserQuestion$", "args": [], "failClosed": False, "t3Only": False}]})
 HOOK = "console.log(process.argv.includes('--print-settings-json') ? %s : '');\n" % json.dumps(HOOK_PRINT)
 IMAGE_TOOLS = ("sh bash cat sed awk grep egrep tr head tail cut sort uniq dirname basename mktemp rm mkdir cp mv chmod ln wc tee uname env date sleep tar gzip find xargs "
@@ -103,7 +103,7 @@ class ContainerHome(Scratch):
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json", ".local/share/steward-checks/audit-1116/README.md", ".local/share/steward-checks/audit-1116/A-spend-map/spend_map.py"}, self.managed)
 
     def test_agent_refuse_is_in_the_pod_beside_the_four_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
-        self.assertLessEqual({".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
+        self.assertLessEqual({".local/bin/agent-report", ".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
 
     def test_the_files_that_stay_verify_clean(self):
         r = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")

@@ -89,7 +89,7 @@
 #               its window. A running session keeps the environment it started with, so this reaches new sessions only.
 #               seat-builder, seat-planner, seat-reviewer, seat-scout and seat-computer also get `--add-dir <home>/.claude/fleet/worker` (before --strict-mcp-config: --add-dir takes several values) and the
 #               environment variable CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. Their seat file excludes ~/.claude/CLAUDE.md; the worker folder holds the same instructions
-#               without the hindsight guide, plus the skill that carries the guide (docs/profiles.md "Agent seat instances"). The lead, coordinator and default instances are unchanged.
+#               without the hindsight guide; the guide's fuller notes are the canonical skill hindsight-memory (docs/profiles.md "Agent seat instances"). The lead, coordinator and default instances are unchanged.
 #               The coordinator instance stays with the coordinator repo (its launchArgs are written there); dot_claude/fleet/seat-coordinator.json
 #               is deployed for it to point at.
 # CLAUDE_CODE_FIZZY_GROVE=1 (every Claude instance: claudeAgent, coordinator, claude-hub and every seat-* instance (lead, builder, planner, reviewer, scout, computer, and homelab-chat on Linux, container mode included); an `environment` entry, merged by name so other entries stay):

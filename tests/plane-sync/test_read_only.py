@@ -78,9 +78,9 @@ class StaticTest(unittest.TestCase):
         text = (LIB / "plane_sync_plane.py").read_text()
         self.assertNotRegex(text, r"HTTPS?Connection")
 
-    def test_only_two_functions_make_http_requests_and_the_ticktick_one_is_a_bare_get(self):
+    def test_three_functions_make_http_requests_the_ticktick_read_is_a_bare_get_and_the_one_ticktick_write_is_a_bodyless_complete_post(self):
         found = call_sites(lambda name: name in ("urllib.request.Request", "urllib.request.urlopen", "urlopen", "Request"))
-        self.assertEqual(found, {("plane_sync_plane", "_http"), ("plane_sync_ticktick", "tt_get")})
+        self.assertEqual(found, {("plane_sync_plane", "_http"), ("plane_sync_ticktick", "tt_get"), ("plane_sync_ticktick_complete", "tt_complete")})
         for node in ast.walk(tree(LIB / "plane_sync_ticktick.py")):
             if isinstance(node, ast.Call) and dotted(node.func) == "urllib.request.Request":
                 keywords = {k.arg: k.value for k in node.keywords}
@@ -88,6 +88,26 @@ class StaticTest(unittest.TestCase):
                 self.assertEqual(len(node.args), 1, "a URL and nothing positional after it")
                 self.assertIsInstance(keywords["method"], ast.Constant)
                 self.assertEqual(keywords["method"].value, "GET")
+        requests = [n for n in ast.walk(tree(LIB / "plane_sync_ticktick_complete.py")) if isinstance(n, ast.Call) and dotted(n.func) == "urllib.request.Request"]
+        self.assertEqual(len(requests), 1)
+        node = requests[0]
+        keywords = {k.arg: k.value for k in node.keywords}
+        self.assertNotIn("data", keywords, "the complete POST has no body")
+        self.assertEqual(len(node.args), 1)
+        self.assertIsInstance(keywords["method"], ast.Constant)
+        self.assertEqual(keywords["method"].value, "POST")
+        url = node.args[0]   # the URL ends in the constant /complete: it can reach no other endpoint
+        self.assertIsInstance(url, ast.BinOp)
+        self.assertIsInstance(url.right, ast.Constant)
+        self.assertEqual(url.right.value, "/complete")
+
+    def test_the_ticktick_complete_module_has_no_delete_put_or_patch_anywhere(self):
+        parsed = tree(LIB / "plane_sync_ticktick_complete.py")
+        for node in ast.walk(parsed):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                self.assertNotIn(node.value, ("DELETE", "PUT", "PATCH"))
+            self.assertFalse(isinstance(node, ast.Attribute) and node.attr in ("put", "delete", "patch"), "no write verb attribute")
+        self.assertEqual([n.value for n in ast.walk(parsed) if isinstance(n, ast.Constant) and n.value == "POST"], ["POST"], "one POST, the complete call")
 
     def test_the_two_gh_call_sites_have_exactly_the_read_shapes(self):
         shapes = {}
@@ -178,6 +198,21 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(self.tick.requests)
         self.assertEqual({r[0] for r in self.tick.requests}, {"GET"})
         self.assertTrue(self.e.plane.writes(), "and plane itself did get written: the writes go there")
+
+    def test_with_completion_on_ticktick_sees_only_reads_and_complete_posts_and_github_only_reads(self):
+        self.tick.world.update(projects=[{"id": "p1", "name": "Home"}], data={"p1": [task("a", "A", "p1"), task("b", "B", "p1")]}, inbox=[task("c", "C", "inbox123")])
+        self.e.gh.world["repos"] = [{"nameWithOwner": "o/r", "issues": [gh_issue(1, "One", repo="o/r")]}]
+        self.e.gh.save()
+        self.assertEqual(self.e.run("all", "--sources", "github,ticktick", PLANE_SYNC_TICKTICK_COMPLETE="1", PLANE_SYNC_TICKTICK_COMPLETE_LISTS="*")[0], 0)
+        seen = {(m, p.split("/task/")[-1] if m == "POST" else "") for m, p, _ in self.tick.requests}
+        self.assertEqual({m for m, _ in seen}, {"GET", "POST"})
+        for method, path, _ in self.tick.requests:
+            if method == "POST":
+                self.assertRegex(path, r"^/open/v1/project/[^/]+/task/[^/]+/complete$")
+        self.assertEqual(len([r for r in self.tick.requests if r[0] == "POST"]), 3)
+        for argv in self.e.gh.calls():
+            self.assertEqual(argv[0], "api")
+            self.assertFalse(any(a in ("-X", "--method", "-f", "-F") and argv[:2] != ["api", "graphql"] for a in argv[1:]), argv)
 
     def test_the_probes_are_reads_too(self):
         self.tick.world.update(projects=[{"id": "p1", "name": "Home"}], data={"p1": []})

@@ -355,6 +355,7 @@ python3 scripts/ci-par.py \
   tests/leak-guard \
   tests/t3-hub \
   tests/seat-policy \
+  tests/seat-models \
   tests/worktree-reap \
   tests/agent-scratch \
   tests/dotfiles-update \
@@ -371,6 +372,7 @@ python3 scripts/ci-par.py \
   tests/profiles \
   tests/known-limits-check \
   tests/plane-page \
+  tests/fleet-view \
   tests/antigravity \
   dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts \
   tests/t3-pin-check \
@@ -403,6 +405,8 @@ python3 scripts/ci-par.py \
   tests/agent-host \
   tests/sync-harness-skills \
   tests/refusal-log \
+  tests/scripts-errexit \
+  tests/agent-report \
   tests/video-rename \
   tests/deriving-readable-docs \
   tests/axon-playbook \

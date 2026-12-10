@@ -1,7 +1,6 @@
 """c3: a call to a Chrome DevTools debugging port is refused: curl, wget, websocat, or a python
 or node script aimed at 127.0.0.1:9333 or localhost:9333; any loopback /json/version|list|new|
-activate URL on any port; --remote-debugging-port and --remote-debugging-pipe. agent-chrome
-focus is allowed, and ordinary loopback work (a health endpoint, a commit message naming the
+activate URL on any port; --remote-debugging-port and --remote-debugging-pipe. Ordinary loopback work (a health endpoint, a commit message naming the
 port) is not refused."""
 import unittest
 
@@ -14,9 +13,6 @@ class DebugPortCases(HookCase):
         for case in cases(rule="debug-port"):
             with self.subTest(case=case["name"]):
                 self.check_case(case)
-
-    def test_agent_chrome_focus_is_allowed(self):
-        self.assert_allowed(self.run_command("agent-chrome focus abc123"), "agent-chrome focus")
 
     def test_a_python_script_aimed_at_the_devtools_port_is_refused(self):
         path = write_script(self.home, "probe.py",

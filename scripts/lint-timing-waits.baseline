@@ -10,15 +10,7 @@
 1 dot_pi/private_agent/extensions/learnings-monitor/memory.test.mjs
 2 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs
 4 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs
-2 tests/agent-browser/test_browse_setup_helper.py
 3 tests/agent-browser/test_download.py
-4 tests/agent-browser/test_focus_handback.py
-3 tests/agent-browser/test_front_sampler.py
-1 tests/agent-browser/test_launch_forms.py
-3 tests/agent-browser/test_launcher.py
-2 tests/agent-browser/test_login_fill.py
-1 tests/agent-browser/test_login_unit.py
-1 tests/agent-browser/test_no_focus_steal.py
 4 tests/agent-check/test_agent_check.py
 5 tests/agent-desktop/live_run.py
 1 tests/agent-desktop/test_macos_input.py

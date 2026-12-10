@@ -1,0 +1,21 @@
+== decision-answer list after scan 4 (the card; isolated t3 serve, code 8dfc35071)
+1. stalled-56a8eab4e4d31c73fba9245b2401fc52:always-fail: Paused run probe-pause 56a8eab4e4d31c73fba9245b2401fc52 is stopped at always-fail: probe-pause: intentional failure. Since 2026-12-09 19:50 UTC (12 h 5 min ago), it has paused 1 time. Told so far: 0 times in all. No lead thread is open, so the Coordinator is the owner now; earlier messages may have gone to the lead thread.
+   Recommendation: Resume it once more, or cancel it. The answer goes to the thread the run is reported to (the Coordinator when no owner is known).
+   Choices:
+     - resume: Resume the run once more
+     - cancel: Cancel the run
+     - other (say what you want, needs a reason)
+   runId: ac28d218a7218940eaaa7cb6fad77f2c   name: decision
+
+== decision-answer list after scans 5 and 6 (one card each)
+scan 5: 1 card
+scan 6: 1 card
+
+== decision-answer list after scan 7 (pause rise while the card was open)
+scan 7: 1 card
+
+== decision-answer list after the item cleared (scan 8), before the card was cancelled by hand
+scan 8: 1 card
+
+== decision-answer list after the card was cancelled by hand
+Nothing is open.

@@ -47,6 +47,8 @@ ALLOWLIST = {
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
     "dot_t3/workflows/stewards.ts": "the two x-list stewards run tools/x-list from the coordinator checkout on the agent-host pod; the tool has no other home yet",
+    "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
+    "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
     "dot_local/user_scripts/executable_t3_pin_check.py": "an explicit --coordinator-state or COORDINATOR_STATE_DIR only; no default folder",
     # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
     "dot_local/bin/executable_claims": "the claims command is the coordinator's (the issue rule is work-only now)",
@@ -75,6 +77,8 @@ ALLOWLIST = {
     "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
+    # T3 project-path lookup and read-only state files; reads the T3 CLI and runs no coordinator code
+    "dot_local/bin/executable_fleet-view": "names the T3 personal hq project path ~/.local/share/coordinator-workspace for t3 thread list --project; reads T3 and the agent-ops state files (open-items.json, the Coordinator thread id) and runs no coordinator code",
 }
 SCAN_DIRS = ("dot_local", "dot_claude", "dot_cursor", "dot_codex", "dot_t3", "dot_config", "dot_pi")
 

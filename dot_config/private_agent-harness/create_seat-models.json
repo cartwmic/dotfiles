@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "main": {
+    "label": "Gemini 4 Neon medium (via Antigravity)",
+    "instanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": [{ "id": "thought_level", "value": "medium" }]
+  },
+  "coordinator": {
+    "label": "Opus 5.5 medium (via Claude Code)",
+    "instanceId": "coordinator",
+    "model": "claude-opus-5-5",
+    "options": [{ "id": "effort", "value": "medium" }]
+  },
+  "lead": {
+    "label": "Sonnet 5.5 high (via Claude Code)",
+    "instanceId": "seat-lead",
+    "model": "claude-sonnet-5-5",
+    "options": [{ "id": "effort", "value": "high" }]
+  },
+  "planner": {
+    "label": "Opus 5.5 medium (via Claude Code)",
+    "instanceId": "seat-planner",
+    "model": "claude-opus-5-5",
+    "options": [{ "id": "effort", "value": "medium" }]
+  },
+  "builder": {
+    "label": "Haiku 5.5 xhigh (via Claude Code)",
+    "instanceId": "seat-builder",
+    "model": "claude-haiku-5-5",
+    "options": [{ "id": "effort", "value": "xhigh" }]
+  },
+  "builder_small": {
+    "label": "Haiku 5.5 xhigh (via Claude Code)",
+    "instanceId": "seat-builder",
+    "model": "claude-haiku-5-5",
+    "options": [{ "id": "effort", "value": "xhigh" }]
+  },
+  "computer": {
+    "label": "Sonnet 5.5 high (via Claude Code)",
+    "instanceId": "seat-computer",
+    "model": "claude-sonnet-5-5",
+    "options": [{ "id": "effort", "value": "high" }]
+  },
+  "scout": {
+    "label": "Haiku 5.5 xhigh (via Claude Code)",
+    "instanceId": "seat-scout",
+    "model": "claude-haiku-5-5",
+    "options": [{ "id": "effort", "value": "xhigh" }]
+  },
+  "swarm_workers": {
+    "label": "Haiku 5.5 xhigh (via Claude Code)",
+    "instanceId": "seat-scout",
+    "model": "claude-haiku-5-5",
+    "options": [{ "id": "effort", "value": "xhigh" }]
+  },
+  "swarm_synthesis": {
+    "label": "Opus 5.5 medium (via Claude Code)",
+    "instanceId": "seat-planner",
+    "model": "claude-opus-5-5",
+    "options": [{ "id": "effort", "value": "medium" }]
+  },
+  "reviewers": [
+    {
+      "name": "opus",
+      "label": "Opus 5.5 medium (via Claude Code)",
+      "instanceId": "seat-reviewer",
+      "model": "claude-opus-5-5",
+      "options": [{ "id": "effort", "value": "medium" }]
+    },
+    {
+      "name": "neon",
+      "label": "Gemini 4 Neon medium (via Antigravity)",
+      "instanceId": "antigravity",
+      "model": "gemini-4-neon",
+      "options": [{ "id": "thought_level", "value": "medium" }]
+    }
+  ]
+}

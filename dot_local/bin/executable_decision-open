@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""decision-open: start one decision card for Michael (the `decision` workflow) and say whether it opened.
+
+    decision-open <<'DECISION_INPUT_END'
+    {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","choices":["yes","no"], ...}
+    DECISION_INPUT_END
+
+stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
+`t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
+
+Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
+1 cli-error (fail closed: t3 failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
+before: bump n and open a new card), 64 usage-error.
+t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
+agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON.
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_USAGE = 0, 1, 2, 64
+PROG = "decision-open"
+ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
+OPEN_STATUSES = ("waiting", "running")
+
+
+def state_dir():
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+
+
+def log_path():
+    return os.environ.get("DECISION_CLI_LOG") or os.path.join(state_dir(), "decision-cli.jsonl")
+
+
+def t3_bin():
+    return os.environ.get("DECISION_T3_BIN") or os.environ.get("T3CODE_CLI_PATH") or "t3"
+
+
+def run_t3(args):
+    """The one place t3 is called: (exit code, stdout, stderr). The code is None when t3 cannot be started."""
+    try:
+        done = subprocess.run([t3_bin()] + args, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return None, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+class Call:
+    """One command call: the log record it writes, and the exit it returns."""
+
+    def __init__(self, cmd):
+        self.started = time.monotonic()
+        self.rec = {
+            "id": uuid.uuid4().hex,
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cmd": cmd, "action": None, "key": None, "run_id": None, "wait": None, "signal_id": None, "choice": None,
+            "has_reason": None, "t3_exit": None, "t3_reply": None,
+        }
+
+    def finish(self, code, outcome):
+        self.rec.update(outcome=outcome, exit=code, duration_ms=int((time.monotonic() - self.started) * 1000))
+        try:
+            path = log_path()
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.rec, sort_keys=True) + "\n")
+        except OSError as error:
+            print("%s: could not write the call log (%s); the exit code is unchanged" % (PROG, error), file=sys.stderr)
+        return code
+
+
+class Usage(Exception):
+    """A wrong call. argparse's refusal comes here through Parser.error, and so does each check this command adds."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def usage(call, message):
+    print("%s: %s" % (PROG, message), file=sys.stderr)
+    return call.finish(EXIT_USAGE, "usage-error")
+
+
+# ---- parse and classify: no t3 call in these ----
+
+def parse_object(text):
+    """The JSON value of the text, or None when it is not JSON."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def run_of(obj):
+    """The run: the `run` of a {run, steps} reply, or the reply itself when it is flat. None when it is not an object."""
+    if not isinstance(obj, dict):
+        return None
+    run = obj.get("run")
+    return run if isinstance(run, dict) else obj
+
+
+def classify_open(run):
+    """(exit code, outcome) for a started decision run. The order is the one the prose relies on."""
+    result = run.get("result")
+    result_outcome = result.get("outcome") if isinstance(result, dict) else None
+    if result_outcome == "off":
+        return EXIT_OK, "off"
+    if result_outcome == "off-undelivered":
+        return EXIT_ERROR, "cli-error"
+    status, ended = run.get("status"), run.get("endedAt")
+    if status in OPEN_STATUSES and ended in (None, ""):
+        return EXIT_OK, "ok"
+    if ended not in (None, "") or status in ENDED_STATUSES:
+        return EXIT_ALREADY_ENDED, "already-ended"
+    return EXIT_ERROR, "cli-error"
+
+
+def read_input():
+    """The start input from stdin: (payload, key). The payload is None when it is not one JSON object with a non-empty string key."""
+    try:
+        payload = json.loads(sys.stdin.read())
+    except ValueError:
+        return None, None
+    key = payload.get("key") if isinstance(payload, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        return None, None
+    return payload, key
+
+
+# ---- the command ----
+
+def do_open(call):
+    payload, key = read_input()
+    if payload is None:
+        return usage(call, "stdin must be one JSON object with a non-empty string key (use a quoted heredoc)")
+    call.rec.update(action="open", key=key)
+    code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
+                             json.dumps(payload, separators=(",", ":"))])
+    call.rec["t3_exit"] = code
+    if code != 0:
+        print((err.strip() or "t3 workflow start failed with exit %s." % code), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    run = run_of(parse_object(out))
+    if run is None:
+        print("decision-open: t3 did not print the run as a JSON object; not opened (fail closed).", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    status = run.get("status")
+    call.rec.update(run_id=run.get("id") or run.get("runId"), t3_reply=status if isinstance(status, str) else None)
+    exit_code, outcome = classify_open(run)
+    if outcome == "ok":
+        print("Card open: run %s." % call.rec["run_id"])
+    elif outcome == "off":
+        print("The decision inbox is off: decision sent the question to Main.")
+    elif outcome == "already-ended":
+        print("Key %s was already used (its run has ended): bump n and open a new card (next n)." % key, file=sys.stderr)
+    else:
+        print("decision-open: run status %r is not one this opens (fail closed); not opened." % (status,), file=sys.stderr)
+    return call.finish(exit_code, outcome)
+
+
+def main(argv=None):
+    call = Call(PROG)
+    parser = Parser(prog=PROG, description="Start one decision card from a JSON object on stdin.")
+    try:
+        parser.parse_args(argv)
+    except Usage as error:
+        return usage(call, str(error))
+    return do_open(call)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -12,6 +12,9 @@
 # (GOMAXPROCS=1). The CI path starts chezmoi about 2,400 times, each a process of a few dozen milliseconds that exits before a collection is worth its CPU;
 # the collector's threads and work were a third of every start (measured: 40% of `managed`, 45% of rendering .chezmoiignore). Peak memory stays small
 # (60 MB at most; `status` and `apply` rise from 42 to 60 MB). The output is not changed. A caller that sets one of the three for itself keeps its value.
+# shellcheck disable=SC1007
+set -e
+
 GOGC=${GOGC:-off}
 GOMEMLIMIT=${GOMEMLIMIT:-256MiB}
 GOMAXPROCS=${GOMAXPROCS:-1}
@@ -22,7 +25,7 @@ if [ -n "${CI_OFFLINE_REAL_CHEZMOI:-}" ] && [ -x "$CI_OFFLINE_REAL_CHEZMOI" ]; t
 fi
 # Without it, the first chezmoi on PATH that is not this folder's.
 case $0 in */*) here=${0%/*} ;; *) here=. ;; esac
-self=$(cd "$here" && pwd -P)   # shell builtins only: a test may give this a PATH with no other tool on it
+self=$(cd "$here" && pwd -P) || :   # shell builtins only: a test may give this a PATH with no other tool on it
 rest=$PATH
 while [ -n "$rest" ]; do
   dir=${rest%%:*}

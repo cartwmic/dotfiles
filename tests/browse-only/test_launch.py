@@ -1,5 +1,5 @@
 """c1: a shell command that launches a browser or opens a web page is refused, and the allowed
-names (agent-chrome, browse, mmdc, shx-note-image, the splunk-search helper) pass. Covers the
+names (browse, mmdc, shx-note-image, the splunk-search helper) pass. Covers the
 open -a/-b routes, http(s)/file:// and .html/.htm/.xhtml/.svg targets, gh browse and --web|-w,
 xdg-open, osascript, python -m webbrowser, the browser binaries, sh -c recursion, and script
 files (via read_text) that call webbrowser.open or run open/xdg-open on a URL or browser app.

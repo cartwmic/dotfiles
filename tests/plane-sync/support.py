@@ -89,6 +89,9 @@ class FakePlane:
         self.rewrite_html, self.hidden_mode, self.throttle, self.retry_after, self.reset = rewrite_html, hidden_mode, throttle, retry_after, reset
         self.requests = []
         self.lock = threading.Lock()
+        # fault hooks: fail_create (set of external ids answered 500 on create), readback (None | "404" | "500" | "marker" | "dict-wrong-id" | "dict-wrong-source" |
+        # "results-wrong-id" | "results-wrong-source" | "archive": how the lookup by external id lies), fail_label_patch (a PATCH holding only `labels` answers 500)
+        self.fail_create, self.readback, self.fail_label_patch = set(), None, False
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -160,8 +163,12 @@ class FakePlane:
             return 200, {"results": project.labels, "next_page_results": False}
         if tail == ["issues"]:
             if method == "POST":
+                if body.get("external_id") in self.fail_create:
+                    return 500, {"error": "boom"}
                 return self.create(project, body)
             if query.get("external_id"):
+                if self.readback:
+                    return self.lying_readback(project, query)
                 # Plane CE 1.5.1 (probed 2026-12-04): the one item with this external source and id, archived ones included (`archived_at` set), else 404.
                 found = next((i for i in project.issues if i.get("external_source") == (query.get("external_source") or [None])[0]
                               and i.get("external_id") == query["external_id"][0]), None)
@@ -173,6 +180,8 @@ class FakePlane:
                 return 404, {}
             if len(tail) == 2:
                 if method == "PATCH":
+                    if self.fail_label_patch and list(body) == ["labels"]:
+                        return 500, {"error": "boom"}
                     for k, v in body.items():
                         issue[k] = self.rewrite(v) if k == "description_html" else v
                     return 200, issue
@@ -184,6 +193,25 @@ class FakePlane:
                 project.comments.append((issue["id"], body))
                 return 201, {"id": "cm-%d" % len(project.comments)}
         return 404, {}
+
+    def lying_readback(self, project, query):
+        """The lookup by external id answers wrongly in the way self.readback names (a test hook)."""
+        mode = self.readback
+        if mode in ("404", "500"):
+            return int(mode), {"error": "x"}
+        found = next((i for i in project.issues if i.get("external_id") == query["external_id"][0]), None)
+        if found is None:
+            return 404, {}
+        found = dict(found)
+        if mode == "marker":
+            found["description_html"] = "<p>plane-sync:v1:%s</p>" % ("f" * 16)
+        elif mode == "archive":
+            found["archived_at"] = "2026-12-08T00:00:00Z"
+        elif mode.endswith("wrong-id"):
+            found["external_id"] = "someone-else"
+        elif mode.endswith("wrong-source"):
+            found["external_source"] = "github"
+        return 200, ({"results": [found]} if mode.startswith("results") else found)
 
     def rewrite(self, text):
         return re.sub(r"<p>", '<p class="editor-paragraph-block">', text) if self.rewrite_html and isinstance(text, str) else text
@@ -239,7 +267,7 @@ class FakeTickTick:
 
     def __init__(self, token="tok-1", accepted_tokens=None):
         self.accepted = set(accepted_tokens or [token])
-        self.world = {"projects": [], "data": {}, "tasks": {}, "inbox": None, "hide_inbox_literal": False}
+        self.world = {"projects": [], "data": {}, "tasks": {}, "inbox": None, "hide_inbox_literal": False, "complete_status": None}
         self.requests = []
         fake = self
 
@@ -263,10 +291,18 @@ class FakeTickTick:
                 self.send(status, body)
 
             def do_POST(self):
-                fake.requests.append(("POST", self.path, None))
+                fake.requests.append(("POST", self.path, self.headers.get("Authorization")))
+                auth = self.headers.get("Authorization", "")
+                if not auth.startswith("Bearer ") or auth[7:] not in fake.accepted:
+                    return self.send(401, {"error": "unauthorized"})
+                status, body = fake.complete(self.path)
+                self.send(status, body)
+
+            def do_PUT(self):
+                fake.requests.append((self.command, self.path, None))
                 self.send(405, {})
 
-            do_PUT = do_DELETE = do_PATCH = do_POST
+            do_DELETE = do_PATCH = do_PUT
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
@@ -275,6 +311,26 @@ class FakeTickTick:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+    def complete(self, path):
+        """POST /open/v1/project/{pid}/task/{tid}/complete: marks the task status 2 and drops it from the undone list. Anything else is 404."""
+        parts = [p for p in path.split("/") if p]
+        if len(parts) != 7 or parts[:3] != ["open", "v1", "project"] or parts[4] != "task" or parts[6] != "complete":
+            return 404, {}
+        return self.complete_task(parts[3], parts[5])
+
+    def complete_task(self, pid, tid):
+        w = self.world
+        if w.get("complete_status"):
+            return w["complete_status"], {}
+        for tasks in [w["data"].get(pid)] + ([w["inbox"]] if pid in ("inbox", "inbox123") else []):
+            for t in list(tasks or []):
+                if t["id"] == tid:
+                    t["status"] = 2
+                    tasks.remove(t)
+                    w["tasks"]["%s/%s" % (pid, tid)] = t
+                    return 200, {}
+        return 404, {}
 
     def handle(self, path):
         parts = [p for p in path.split("/") if p]
@@ -356,7 +412,7 @@ class Env:
         e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.dir / "home"), "XDG_STATE_HOME": str(self.dir / "xdg"), "PLANE_SYNC_LIB": str(LIB),
              "PLANE_BASE_URL": self.plane.url, "PLANE_API_KEY": "test-key", "PLANE_SYNC_LOG": str(self.log), "PLANE_SYNC_LOCK": str(self.dir / "state/plane-sync.lock"),
              "PLANE_SYNC_PACE_RPM": "0", "PLANE_SYNC_APPROVALS": str(self.approvals), "STEWARD_HOSTNAME": "testhost", "PLANE_SYNC_TICKTICK_TOKEN": "",
-             "PLANE_SYNC_OP_HELPER": "/nonexistent-op-helper"}
+             "PLANE_SYNC_OP_HELPER": "/nonexistent-op-helper", "PLANE_SYNC_TICKTICK_COMPLETE": "0"}   # completion is off unless a test turns it on
         if self.gh:
             e.update(self.gh.env())
         if self.tick:

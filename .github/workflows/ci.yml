@@ -83,6 +83,22 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
+      # A commit that re-keys a rule's label (changes the text_sha256 of an existing id in seats/rule-tiers.json) says why: a `Rekey: auto|manual` line. The
+      # run also prints the count of such commits on main since the labels moved into git (advisory). PRs only: it needs the PR's base; the log is an artifact.
+      - name: "Rekey trailers: fail when a commit re-keys a rule label with no Rekey: line (tests/vouch/rule_tiers.py check-trailer)"
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+        run: python3 tests/vouch/rule_tiers.py check-trailer "$BASE_SHA" "$HEAD_SHA"
+      - name: "Rekey trailers: keep the check's record (rule-tiers.jsonl) as a workflow artifact"
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rule-tiers-check-trailer-log
+          path: ${{ runner.temp }}/state/agent-harness/rule-tiers.jsonl
+          if-no-files-found: warn
       # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
       # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
       - name: "Refusal baseline: fail when it gains a line or raises a count since the base (scripts/check-refusal-log.py --base)"
@@ -116,6 +132,8 @@ jobs:
             tests/t3-workflows/test_bars.py \
             tests/t3-workflows/test_merge_gate_kit_run.py \
             tests/t3-workflows/test_ask_owner.py \
+            tests/t3-workflows/test_open_items.py \
+            tests/antigravity/test_parity.py \
             tests/vouch/test_seat_rules.py \
             tests/vouch/test_vouch_bench.py \
             tests/profiles/test_coverage.py \
@@ -581,8 +599,7 @@ jobs:
       - name: Every test of the pooled suites is in the pool once
         if: ${{ steps.reuse.outputs.run == '' }}
         run: python3 scripts/mise-tests-cover.py
-      # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py). The one thing they
-      # share is the frontmost app, so test_no_focus_steal.py runs in the next step, alone.
+      # One step, not thirteen: the suites keep their state in scratch dirs, so they run at once, slowest first (scripts/mise-tests-par.py).
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
       - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         if: ${{ steps.reuse.outputs.run == '' }}
@@ -599,8 +616,7 @@ jobs:
           scripts/mise-tests-par.py <<'EOF'
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SafetyTests -v
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_fill.py -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DataTests -v
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k EnableTests -v
           python3 scripts/unittest-ids.py discover -s tests/instances -v
@@ -609,11 +625,8 @@ jobs:
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SeedTests -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_browse_setup_helper.py -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_launcher.py -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_focus_handback.py -v
           python3 scripts/unittest-ids.py discover -s tests/hub -v
           python3 scripts/unittest-ids.py discover -s tests/profiles -v
           python3 scripts/unittest-ids.py discover -s tests/agent-scratch -v
@@ -622,18 +635,16 @@ jobs:
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
           python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_render.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_retire_agent_chrome.py -v
+          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_chromium_policy.py -v
           python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_skill.py -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_focus.py -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_login_unit.py -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_token_cuts.py -v
           python3 scripts/unittest-ids.py discover -s tests/launchd-reload -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_front_sampler.py -v
           python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_claude_registration.py -v
           python3 scripts/unittest-ids.py discover -s tests/agent-docker -v
           python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_setup.py -v
           python3 scripts/unittest-ids.py discover -s tests/pnpm-store -v
           python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_wrapper.py -v
-          python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_launch_forms.py -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_seat_env_binary.py -v
           python3 scripts/unittest-ids.py discover -s tests/spotlight-workshop -v
@@ -652,12 +663,7 @@ jobs:
         with:
           name: golden-effects-capture
           path: ${{ runner.temp }}/golden-effects
-      # test_no_focus_steal.py reads the machine's one frontmost app; an app or a permission prompt (UserNotificationCenter) that takes the front
-      # while other suites run fails it. Alone it passed 9 runs of 9; inside the pool it failed in 1 to 3 runs of 3.
-      - name: macOS focus test, alone (agent-browser no-focus-steal)
-        if: ${{ !cancelled() && steps.reuse.outputs.run == '' }}
-        run: python3 scripts/unittest-ids.py discover -s tests/agent-browser -p test_no_focus_steal.py -v
-      # Every macOS test process (the pool's lines and the focus test above) recorded its ids in one folder; this fails on an omitted or doubled id and on a skip that
+      # Every macOS test process (the pool's lines) recorded its ids in one folder; this fails on an omitted or doubled id and on a skip that
       # scripts/ci-expected-skips.txt does not list for macos. Only after every suite passed (`success()`), so a failing suite is never joined by a second red step. Not named
       # "Linux checks": ci-main-status names failing suites from steps with that prefix only, and it must not read an unexpected skip as a one-suite failure.
       - name: "Test ids: every macOS test ran once, and every skip is expected (scripts/check-test-ids.py)"

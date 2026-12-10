@@ -835,16 +835,17 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def test_triage_reads_stalled_thread_orphan_and_steward_candidates_and_names_them(self):
         # A scan that found only the new thread and Kubernetes checks must not read as "no signals in the latest watchdog scan".
-        extra = {"agentCheckErrors": 0, "stalledThreads": 2, "orphanSubagents": 1, "stewardFaults": 3}
+        extra = {"agentCheckErrors": 0, "stalledThreads": 2, "threadCheckFailures": 1, "orphanSubagents": 1, "stewardFaults": 3}
         _StubHandler.requests_seen = []
         res = self._triage(["stalled thread chat-x"], extra)
         self.assertEqual(res.returncode, 0, res.stderr)
         summary = json.loads(res.stdout)["summary"]
-        for text in ("2 stalled T3 threads (or unreadable T3 state)", "1 orphaned subagents", "3 Kubernetes steward faults"):
+        for text in ("2 stalled T3 threads", "1 T3 thread check failures (the check could not read T3's state; not a stalled thread)", "1 orphaned subagents", "3 Kubernetes steward faults"):
             self.assertIn(text, summary)
         self.assertNotIn("no signals", summary)
         sent = _StubHandler.requests_seen[0]["state"]["text"]
-        self.assertIn("stalled T3 threads (or unreadable T3 state): 2", sent)
+        self.assertIn("stalled T3 threads: 2", sent)
+        self.assertIn("T3 thread check failures (the check could not read T3's state; not a stalled thread): 1", sent)
         self.assertIn("orphaned subagents: 1", sent)
         self.assertIn("Kubernetes steward faults: 3", sent)
 
@@ -869,7 +870,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertNotIn("churning", summary)
 
     def test_triage_refuses_a_bad_new_count(self):
-        for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "churnAlerts"):
+        for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "threadCheckFailures", "churnAlerts"):
             for bad in (-1, True, "2"):
                 res = self._triage([], {key: bad})
                 self.assertEqual(res.returncode, 2, (key, bad))

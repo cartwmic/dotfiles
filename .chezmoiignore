@@ -136,6 +136,11 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
+# fleet-view: the "What's moving?" list Main prints from the personal T3 coordination stack (lead threads, the change and merge-gate runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
+.local/bin/fleet-view
+{{- end }}
+
+{{- if ne .profile "personal" }}
 # video-rename: a personal media task on Michael's own video files, on whichever personal machine holds them (README.md, "video-rename").
 .local/bin/video-rename
 {{- end }}
@@ -190,9 +195,17 @@ bin/**
 .local/share/agent-harness/workflow_clients
 .local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
+.local/bin/agent-report
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch
+.local/bin/decision-answer
+.local/bin/decision-open
+.local/bin/coordinator-digest
+# open-items: the one Main list of open decision cards and approve gates (personal only). main-inbox: the on-demand skill that tells Main to use it (personal only; test_t3_hub.py).
+.local/bin/open-items
+.local/share/agent-harness/canonical/skills/main-inbox
+.local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/comment-sync
@@ -204,6 +217,10 @@ bin/**
 .local/share/steward-checks
 .local/share/steward-checks/**
 .config/agent-harness/schedule-approvals.yaml
+# The seat model file (agent-harness README, "Seat models"): `seat-models` reads and changes it, and the loader in seats/ reads it. Its seed is created once by
+# dot_config/private_agent-harness/create_seat-models.json (create_: written only when missing, never overwritten). Personal only: the work profile's seats are Pi/GLM and Gemini.
+.config/agent-harness/seat-models.json
+.local/bin/seat-models
 {{- end }}
 
 {{- if and (ne .profile "termux") (ne .profile "personal") }}
@@ -283,11 +300,6 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .local/bin/chromium
 {{- end }}
 
-{{- if not (or (eq .chezmoi.os "darwin") (and (eq .chezmoi.os "linux") (eq .profile "personal"))) }}
-# Agent browser (agent-harness README, "Agent browser"): macOS (both desktop profiles) and personal Linux (Omarchy, Wayland). The Chrome launcher that Browse drives.
-.local/bin/agent-chrome
-{{- end }}
-
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
 # le-verify-clean (header of the script): runs a Loop Engine run's `change verify` in bwrap with a private /tmp. Loop Engine runs are driven from the personal Linux host; macOS has no bwrap.
 .local/bin/le-verify-clean
@@ -305,7 +317,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
-# Agent desktop helper, Linux back end (~/.local/bin/agent-desktop: screenshots, windows, focus, pointer, typing on the Omarchy desktop) and session.sh, the lookup of the live Wayland and Hyprland session that it, agent-chrome and ~/.zshenv share: personal Linux only. It drives Hyprland, and the work profile has no Linux desktop. A Mac gets its own script from the 66 step below, and the G14 from windows/ (docs/agent-desktop.md).
+# Agent desktop helper, Linux back end (~/.local/bin/agent-desktop: screenshots, windows, focus, pointer, typing on the Omarchy desktop) and session.sh, the lookup of the live Wayland and Hyprland session that it and ~/.zshenv share: personal Linux only. It drives Hyprland, and the work profile has no Linux desktop. A Mac gets its own script from the 66 step below, and the G14 from windows/ (docs/agent-desktop.md).
 .local/bin/agent-desktop
 .local/share/agent-desktop
 .local/share/agent-desktop/**
@@ -323,9 +335,12 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
-# The agent Chrome login unit (agent-chrome.service) and the script that loads it: personal Linux only. macOS gets Chrome started by hand.
-.config/systemd/user/agent-chrome.service
-78_agent_chrome_systemd.sh
+# The Chromium managed policy that force-installs the Browse extension (dot_local/share/chromium-policies) and the scripts that retire agent-chrome and install it.
+# Personal Linux only: /etc/chromium is Linux-only, and the work Mac's browser gets the extension by hand (needs Michael's OK). The retire script runs only on personal Linux too.
+.local/share/chromium-policies
+.local/share/chromium-policies/**
+78_retire_agent_chrome.sh
+96_chromium_browse_policy_linux.sh
 {{- end }}
 
 {{- $sessionCost := eq (includeTemplate "session_cost_config" .) "true" }}
@@ -427,11 +442,10 @@ Library/**
 {{- end }}
 
 {{- if and (ne .profile "personal") (ne .profile "axon-work-computer") }}
-# OpenCode Browse (docs/profiles.md; agent-harness README, "Agent browser"): personal and work, not Termux (a phone host with no Chrome to drive). The pin, the download helper, the `browse` PATH wrapper, the pairing helper, the skill that tells agents how to use it, and the script that turns its auto-update off.
+# OpenCode Browse (docs/profiles.md; agent-harness README, "Agent browser"): personal and work, not Termux (a phone host with no Chrome to drive). The pin, the download helper, the `browse` PATH wrapper, the skill that tells agents how to use it, and the script that turns its auto-update off.
 .config/mise/conf.d/browse.toml
 .local/bin/agent-download
 .local/bin/browse
-.local/bin/agent-browse-setup
 .local/share/agent-harness/canonical/skills/using-browse
 .local/share/agent-harness/canonical/skills/using-browse/**
 91_browse_setup.sh
@@ -450,11 +464,6 @@ Library/**
 .local/bin/qmd
 .local/bin/qmd-search-stats
 .local/bin/qmd-search-check
-{{- end }}
-
-{{- if ne .profile "personal" }}
-# agent-login (docs/profiles.md): personal only. It reads logins through the personal profile's op shim and 1Password Connect, which the work profile does not have. OpenCode Browse and agent-download are on the work profile too (block above).
-.local/bin/agent-login
 {{- end }}
 
 {{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}
@@ -701,10 +710,11 @@ Library/Preferences/pnpm/**
 .local/share/instances/**
 .local/user_scripts/configure_rustdesk.sh
 .local/user_scripts/ssh_unlock_check_image.sh
-.local/bin/agent-chrome
 .local/bin/agent-desktop
 .local/share/agent-desktop
 .local/share/agent-desktop/**
+.local/share/chromium-policies
+.local/share/chromium-policies/**
 # Copies desktop agent sessions to the pod, so it has no use inside it (its timer is already left out with .config/systemd).
 .local/bin/agent-session-copy
 .local/bin/heavy-gate-watchdog
@@ -736,9 +746,7 @@ Library/Preferences/pnpm/**
 .config/mise/conf.d/agentsview.toml
 .config/mise/conf.d/browse.toml
 .local/bin/agent-download
-.local/bin/agent-login
 .local/bin/browse
-.local/bin/agent-browse-setup
 .local/share/agent-harness/canonical/skills/using-browse
 .local/share/agent-harness/canonical/skills/using-browse/**
 .local/bin/qmd

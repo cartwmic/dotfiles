@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""seat-models: show, read, change, check and undo the seat model file, ~/.config/agent-harness/seat-models.json.
+
+That file says which model and effort each agent seat runs. The T3 workflows read it through seats/load-seat-models.ts, and agents read it
+with this command. chezmoi creates the file once, when it is missing, and never overwrites it; nothing else is kept for it.
+
+    seat-models show                              the table: seat, model, effort, instance, harness
+    seat-models get SEAT [--json]                 one seat: key=value lines, or the file's own object with --json
+    seat-models set SEAT --model M --instance I --effort E --label L
+                                                  change one seat; the old file is kept as seat-models.json.bak.
+                                                  --label may be left out only when nothing changes; briefs print the label as the seat's model
+    seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
+    seat-models undo                              swap the file with its .bak (run it again to go forward again)
+
+SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME (reviewers.opus, reviewers.neon).
+SEAT_MODELS_PATH points the command at another file (tests do). Exit 0 ok, 1 the file or the change is refused, 2 a bad command line.
+
+Every invocation adds one JSON line to the log (design principle 14): id, utc, action, seat, from, to, outcome, reason, exit, duration_ms.
+from and to are the seat's model, effort and instance before and after a set (to is what was asked for, even when it is refused); undo
+records the file names it swapped. A refusal records its reason, and a bad command line is a refusal with action "usage". A file that cannot be read or written is outcome "error". The log is
+~/.local/state/agent-harness/seat-models.jsonl; XDG_STATE_HOME moves the folder and SEAT_MODELS_LOG names the file. A log that cannot be
+written never changes the result.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+SEATS = (
+    "main", "coordinator", "lead", "planner", "builder", "builder_small", "scout", "computer", "swarm_workers", "swarm_synthesis",
+)
+EFFORTS = ("low", "medium", "high", "xhigh")
+DEFAULT_PATH = "~/.config/agent-harness/seat-models.json"
+LOG_ENV = "SEAT_MODELS_LOG"
+
+
+def seat_path():
+    return Path(os.environ.get("SEAT_MODELS_PATH") or os.path.expanduser(DEFAULT_PATH))
+
+
+def log_path():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(os.environ.get(LOG_ENV) or os.path.join(state, "agent-harness", "seat-models.jsonl"))
+
+
+def write_record(rec):
+    try:
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # a log that cannot be written never changes the result
+
+
+def _text(v):
+    return isinstance(v, str) and v.strip() != ""
+
+
+def _check_seat(where, seat):
+    if not isinstance(seat, dict) or not all(_text(seat.get(k)) for k in ("label", "instanceId", "model")):
+        raise ValueError("%s needs label, instanceId and model" % where)
+    if not isinstance(seat.get("options"), list):
+        raise ValueError("%s.options must be an array of { id, value }" % where)
+    for o in seat["options"]:
+        if not isinstance(o, dict) or not _text(o.get("id")) or not (isinstance(o.get("value"), bool) or _text(o.get("value"))):
+            raise ValueError("%s.options entry must be { id: text, value: text or boolean }, got %s" % (where, json.dumps(o, separators=(",", ":"), ensure_ascii=False)))
+
+
+def validate(raw):
+    """The same rules as seats/load-seat-models.ts. Raises ValueError with the first reason."""
+    if not isinstance(raw, dict):
+        raise ValueError("the top level must be an object")
+    for seat in SEATS:
+        _check_seat(seat, raw.get(seat))
+    reviewers = raw.get("reviewers")
+    if not isinstance(reviewers, list) or not reviewers:
+        raise ValueError("reviewers must list at least one reviewer")
+    seen = set()
+    for i, r in enumerate(reviewers):
+        _check_seat("reviewers[%d]" % i, r)
+        name = r.get("name")
+        if not _text(name) or not re.fullmatch(r"[a-z0-9-]+", name):
+            raise ValueError("reviewers[%d].name must be lowercase letters, digits or dashes" % i)
+        if name in seen:
+            raise ValueError("reviewers[%d].name %s is used twice" % (i, name))
+        seen.add(name)
+
+
+def read_valid(path):
+    """The file's object, or a ValueError naming the file and the reason. A missing or unreadable file is a reason too."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError("seat models file %s is missing or invalid: cannot read or parse it (%s)" % (path, e))
+    try:
+        validate(raw)
+    except ValueError as e:
+        raise ValueError("seat models file %s is missing or invalid: %s" % (path, e))
+    return raw
+
+
+def resolve(raw, seat):
+    """The seat's entry, the reviewer's entry for reviewers.NAME, and a ValueError for a name that is not a seat."""
+    if seat.startswith("reviewers."):
+        name = seat[len("reviewers."):]
+        for r in raw["reviewers"]:
+            if r["name"] == name:
+                return r
+        raise ValueError("no reviewer named %s (reviewers: %s)" % (name, ", ".join(r["name"] for r in raw["reviewers"])))
+    if seat not in SEATS:
+        raise ValueError("no seat named %s (seats: %s, and reviewers.NAME)" % (seat, ", ".join(SEATS)))
+    return raw[seat]
+
+
+def effort_of(entry):
+    for o in entry["options"]:
+        if o["id"] in ("effort", "thought_level"):
+            return str(o["value"])
+    return "-"
+
+
+def harness_of(entry):
+    return "antigravity" if entry["instanceId"] == "antigravity" else "claude-code"
+
+
+def described(entry):
+    return {"model": entry["model"], "effort": effort_of(entry), "instance": entry["instanceId"]}
+
+
+def write_atomic(path, text, mode=None):
+    fd, tmp = tempfile.mkstemp(prefix=".seat-models-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def mode_of(path):
+    return path.stat().st_mode & 0o777 if path.exists() else 0o644
+
+
+def cmd_show(path, args, rec):
+    raw = read_valid(path)
+    rows = [("seat", "model", "effort", "instance", "harness")]
+    seats = [(s, raw[s]) for s in SEATS] + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
+    for name, e in seats:
+        rows.append((name, e["model"], effort_of(e), e["instanceId"], harness_of(e)))
+    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    for r in rows:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(r)).rstrip())
+    return 0
+
+
+def cmd_get(path, args, rec):
+    rec["seat"] = args.seat
+    raw = read_valid(path)
+    e = resolve(raw, args.seat)
+    if args.json:
+        print(json.dumps(e, indent=2, ensure_ascii=False))
+    else:
+        print("model=%s" % e["model"])
+        print("effort=%s" % effort_of(e))
+        print("instance=%s" % e["instanceId"])
+        print("harness=%s" % harness_of(e))
+        print("label=%s" % e["label"])
+    return 0
+
+
+def cmd_set(path, args, rec):
+    rec["seat"] = args.seat
+    rec["to"] = {"model": args.model, "effort": args.effort, "instance": args.instance}
+    if args.effort not in EFFORTS:
+        raise ValueError("--effort must be one of %s, got %s" % (", ".join(EFFORTS), args.effort))
+    raw = read_valid(path)
+    entry = resolve(raw, args.seat)
+    rec["from"] = described(entry)
+    if args.label is None and described(entry) != {"model": args.model, "effort": args.effort, "instance": args.instance}:
+        # the label is what every workflow brief prints as the seat's model, and vouch checks it holds the effort word: a kept label would lie
+        raise ValueError("the label %r would be stale: pass --label with the new model and effort, for example --label 'Opus 5.5 medium (via Claude Code)'" % entry["label"])
+    entry["model"] = args.model
+    entry["instanceId"] = args.instance
+    entry["options"] = [{"id": "thought_level" if args.instance == "antigravity" else "effort", "value": args.effort}]
+    if args.label is not None:
+        entry["label"] = args.label
+    try:
+        validate(raw)  # the change itself must pass the same rules before anything is written
+    except ValueError as e:
+        raise ValueError("the change is refused, the file would not be valid: %s" % e)
+    mode = mode_of(path)
+    shutil.copy2(path, path.with_name(path.name + ".bak"))
+    write_atomic(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n", mode)
+    print("set %s: model=%s effort=%s instance=%s (previous file kept as %s.bak)" % (args.seat, args.model, args.effort, args.instance, path.name))
+    return 0
+
+
+def cmd_check(path, args, rec):
+    read_valid(path)
+    print("ok: %s is a valid seat model file" % path)
+    return 0
+
+
+def cmd_undo(path, args, rec):
+    bak = path.with_name(path.name + ".bak")
+    rec["from"] = path.name
+    rec["to"] = bak.name
+    if not bak.exists():
+        raise ValueError("no backup to undo to: %s does not exist" % bak)
+    read_valid(bak)  # refuse a backup that would not load
+    text = bak.read_text(encoding="utf-8")  # the bytes as they were, not a re-dump
+    mode = mode_of(path)
+    if not path.exists():  # nothing to swap: the backup becomes the file
+        write_atomic(path, text, mode)
+        bak.unlink()
+        print("undo: %s restored from %s (no file was there to swap)" % (path, bak))
+        return 0
+    current_text = path.read_text(encoding="utf-8")
+    write_atomic(path, text, mode)
+    write_atomic(bak, current_text, mode)
+    print("undo: %s restored from %s (the replaced file is now %s)" % (path, bak, bak))
+    return 0
+
+
+def main(argv=None):
+    started = time.monotonic()
+    rec = {"id": uuid.uuid4().hex[:12], "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "action": None, "seat": None,
+           "from": None, "to": None, "outcome": None, "reason": None, "exit": None, "duration_ms": None}
+    ap = argparse.ArgumentParser(prog="seat-models", description="Show, read, change, check and undo the seat model file.")
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("show", help="the table of seats")
+    g = sub.add_parser("get", help="one seat")
+    g.add_argument("seat")
+    g.add_argument("--json", action="store_true", help="print the file's object for the seat")
+    s = sub.add_parser("set", help="change one seat (the old file is kept as .bak)")
+    s.add_argument("seat")
+    s.add_argument("--model", required=True)
+    s.add_argument("--instance", required=True)
+    s.add_argument("--effort", required=True, help="low, medium, high or xhigh")
+    s.add_argument("--label", default=None, help="the label that briefs print for the seat; required when the model, effort or instance changes")
+    sub.add_parser("check", help="validate the file; exit 1 with the reason")
+    sub.add_parser("undo", help="swap the file with its .bak")
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as e:
+        if e.code != 0:  # a bad command line is a refusal; --help is not an action
+            rec.update(action="usage", outcome="refused", reason="bad command line", exit=2, duration_ms=round((time.monotonic() - started) * 1000))
+            write_record(rec)
+        raise
+    rec["action"] = args.command
+    path = seat_path()
+    handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "undo": cmd_undo}
+    try:
+        code = handlers[args.command](path, args, rec)
+        rec["outcome"] = "ok"
+    except ValueError as e:
+        rec["outcome"] = "refused"
+        rec["reason"] = str(e)
+        print("seat-models: %s" % e, file=sys.stderr)
+        code = 1
+    except OSError as e:  # the file could not be read or written: nothing changed, and the log still says so
+        rec["outcome"] = "error"
+        rec["reason"] = str(e)
+        print("seat-models: cannot write or read %s: %s" % (path, e), file=sys.stderr)
+        code = 1
+    rec["exit"] = code
+    rec["duration_ms"] = round((time.monotonic() - started) * 1000)
+    write_record(rec)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Inverted-pyramid tier labels on the standing rules: the parser, the checker and the lag report.
+"""Inverted-pyramid tier labels on the standing rules: the labels, the checker, the rekey tool and the lag report.
 
-Every rule in the seat playbooks (dot_local/share/agent-harness/seats/*.md) and in the canonical instructions (canonical/instructions/AGENTS.md and
-profile-personal.md) carries two tiers: `actual`, the layer that refuses a breach today, and `should_be`, the layer it ought to be at. Tiers are the pyramid in AGENTS.md:
+Every rule in the seat playbooks (dot_local/share/agent-harness/seats/*.md), in the canonical instructions (canonical/instructions/AGENTS.md and
+profile-personal.md) and in the on-demand Main inbox skill (canonical/skills/main-inbox/SKILL.md, whose YAML frontmatter is not a rule) carries two tiers: `actual`, the layer that refuses a breach today, and `should_be`, the layer it ought to be at. Tiers are the pyramid in AGENTS.md:
 1 codebase (API design, architecture), 2 static analysis (lints, types, tests, CI), 3 verification (a runtime hook, formal checks, System One), 4 prose (rules,
 skills, AGENTS.md; a model reading it), 5 human review. A lower number is a stronger layer. `actual` is what refuses today, not what was meant to: a rule that only a model
 reads is 4 however firmly it is worded. A rule tagged 1-3 names its enforcer, `path:line` in this repo, and the check fails when the path or line is not there. The gap
@@ -14,26 +14,37 @@ What a unit is (one parser, `units()`, for every file): a block of text between 
   - each data row of a table, one unit each (the header and the separator row are not rules).
 The `**Model:**` line and the Role paragraph of a seat are paragraphs, so they are units like any other.
 
-Where the label lives:
-  - an inline tag at the end of the unit, `[tier: actual=4 should=3 id=S-LEAD-02 audit=L23 enf=path:line]` (audit and enf optional), in the seat files and in
-    profile-personal.md, which are personal only and so change no work render;
-  - the sidecar `seats/rule-tiers.json`, with the unit's whitespace-normalised full-text sha256, for AGENTS.md (it renders verbatim on the work profile, so an inline
-    tag would change the work render and every harness's text) and for table rows (the table is read by tests that pin its text). Editing a sidecar rule's text anywhere
-    changes its hash, so the entry is orphaned and the unit untagged: the check fails until someone re-labels it.
+Where the label lives: only in the sidecar `seats/rule-tiers.json`. Each rule is keyed by its file and the unit's whitespace-normalised full-text sha256. No rule file
+carries a tag; a `[tier:` anywhere in one fails the check. Editing a rule's text changes its hash, so the entry is orphaned and the unit unlabelled: the check fails
+until the label is moved with `rekey` (which shows the proposed pair and writes only when confirmed) or by hand.
 
-The check fails on: an untagged unit; an orphan sidecar entry; a duplicate or malformed id; a tier outside 1-5; `should_be` worse than `actual`; a tier 1-3 with no enforcer, or an
-enforcer whose path or line is not there; an inline tag in a sidecar file; a note for an id nobody has; a required audit id (R16, L22, L23) missing from the unit that holds its
-phrase; and a lag above `max_lag`.
+The check fails on: an unlabelled unit; an orphan sidecar entry; a `[tier:` tag in a rule file; a sidecar key not in the whitelist (or a missing one, or a wrong type);
+a duplicate or malformed id; a tier outside 1-5; `should_be` worse than `actual`; a tier 1-3 with no enforcer, or an enforcer whose path or line is not there; a note
+for an id nobody has; a required audit id (R16, L22, L23) missing from the unit that holds its phrase; and a lag above `max_lag`.
 
-    python3 tests/vouch/rule_tiers.py check            exit 1 and the problems when the check fails
-    python3 tests/vouch/rule_tiers.py report [--log]   the matrix of actual by should_be, the lag and each lagging rule; --log appends one JSON line to the log below
-Log: ${RULE_TIERS_LOG:-~/.local/state/agent-harness/rule-tiers.jsonl}, one line per `report --log`: {ts, total, lag, matrix}.
+    python3 tests/vouch/rule_tiers.py check                  exit 1 and the problems when the check fails
+    python3 tests/vouch/rule_tiers.py report [--log]         the matrix of actual by should_be, the lag and each lagging rule; every run appends one JSON line (--log is accepted and changes nothing)
+    python3 tests/vouch/rule_tiers.py rekey                  preview: shows each proposed pair and writes nothing (exit 1 when pairs are pending)
+    python3 tests/vouch/rule_tiers.py rekey --yes            confirm and write every proposed pair
+    python3 tests/vouch/rule_tiers.py rekey --pair ID ...    confirm and write only the pairs for those ids
+    python3 tests/vouch/rule_tiers.py check-trailer BASE HEAD  a commit that re-keys a label must say `Rekey: auto` or `Rekey: manual` (PR side); the
+                                                              count of such commits on BASE since the labels moved into git is printed (advisory)
+
+Exit codes: check and rekey: 0 when clean or written, 1 when a problem or a pending pair remains, 2 for bad arguments or an I/O error.
+check-trailer: 0 when every re-key says why, 1 when one does not (refused), 2 for bad arguments or a git error.
+report: 0 when it prints, 2 for bad arguments or a sidecar or playbook that cannot be read.
+Log: log_path() (RULE_TIERS_LOG, else $XDG_STATE_HOME/agent-harness/rule-tiers.jsonl, else ~/.local/state/agent-harness/rule-tiers.jsonl), one JSON line per
+`check`, `report`, `rekey` and `check-trailer` run, and one per bad command line (an unknown or missing subcommand is event `usage`). Each line has ts,
+outcome and the ids; a check line also counts the problems of each rule that fired (tier-tag, sidecar, row, citation) and keeps their first strings. A log write
+that fails never changes the exit code. In CI, check-trailer also appends the record to $GITHUB_STEP_SUMMARY.
 """
 import hashlib
 import json
 import os
 import re
 import sys
+import time
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,24 +52,28 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 BASE = "dot_local/share/agent-harness"
 SIDECAR = "seats/rule-tiers.json"
-INLINE_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md", "seats/lead.md", "seats/planner.md", "seats/reviewer.md", "seats/scout.md",
-                "canonical/instructions/profile-personal.md")
-SIDECAR_FILES = ("canonical/instructions/AGENTS.md",)
-REQUIRED_AUDITS = {"R16": ("Gemini 4 Hydrogen", "Swarm synthesis"), "L22": ("harness's question tool",), "L23": ("about 120 words",)}
+PLAYBOOK_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md", "seats/lead.md", "seats/planner.md", "seats/reviewer.md", "seats/scout.md",
+                  "canonical/instructions/profile-personal.md")
+RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md", "canonical/skills/main-inbox/SKILL.md")
+NO_TAG_FILES = RULE_FILES + ("canonical/instructions/profile-work.md",)
+SIDECAR_PATH = BASE + "/" + SIDECAR
+RULE_PATHS = [BASE + "/" + name for name in RULE_FILES] + [SIDECAR_PATH]  # the window's pathspec: the labelled files and the sidecar
+sys.path.insert(0, str(REPO / "scripts"))
+import commit_range  # noqa: E402  the git helper the other commit-range checks use (scripts/commit_range.py)
+REQUIRED_AUDITS = {"R16": ("**Model:** `seat-models get scout`",), "L22": ("harness's question tool",), "L23": ("about 120 words",)}
 TIERS = (1, 2, 3, 4, 5)
-TAG = re.compile(r"\s*\[tier: ([^\]]*)\]\s*$")
+KINDS = ("paragraph", "item", "table-row")
+TOP_KEYS = {"version", "definition", "max_lag", "notes", "rules"}
+ENTRY_KEYS = {"id", "file", "kind", "text_sha256", "actual", "should_be", "enforcer", "audit_id"}
 ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
+SHA = re.compile(r"[0-9a-f]{64}")
 ITEM = re.compile(r"^(?:- |\d+\. )")
 ENFORCER = re.compile(r"([^\s:]+):([0-9]+)")
-KEYS = {"actual", "should", "id", "audit", "enf"}
 
 
 class Unit:
     def __init__(self, file, kind, text, line, last):
-        self.file, self.kind, self.line, self.last = file, kind, line, last  # line: 1-based first line; last: 0-based index of the last line holding the unit
-        tag = TAG.search(text)
-        self.tag = tag.group(1) if tag else None
-        self.text = text[:tag.start()] if tag else text
+        self.file, self.kind, self.text, self.line, self.last = file, kind, text, line, last  # line: 1-based first line; last: 0-based index of the last line
 
     @property
     def sha(self):
@@ -69,9 +84,13 @@ class Unit:
 
 
 def units(file, text):
-    """Every rule unit of one file's text (see the module docstring)."""
+    """Every rule unit of one file's text (see the module docstring). A leading YAML frontmatter block (`---` ... `---`) is not a rule and is skipped."""
     lines = text.split("\n")
     out, i = [], 0
+    if lines[0] == "---":
+        close = next((k for k in range(1, len(lines)) if lines[k] == "---"), None)
+        if close is not None:
+            i = close + 1
     while i < len(lines):
         line = lines[i]
         if not line.strip() or line.startswith("#"):
@@ -105,69 +124,112 @@ def units(file, text):
     return out
 
 
-def parse_tag(unit):
-    """({key: value}, problem or None) for an inline tag."""
-    found, problem = {}, None
-    for token in unit.tag.split():
-        key, _, value = token.partition("=")
-        if key not in KEYS or not value or key in found:
-            problem = "%s: tag token %r is not one of %s once" % (unit.label(), token, ", ".join(sorted(KEYS)))
-        else:
-            found[key] = value
-    return found, problem
-
-
 def load(repo):
     base = Path(repo) / BASE
-    found = {}
-    for name in INLINE_FILES + SIDECAR_FILES:
-        found[name] = units(name, (base / name).read_text(encoding="utf-8"))
+    found = {name: units(name, (base / name).read_text(encoding="utf-8")) for name in RULE_FILES}
     sidecar = json.loads((base / SIDECAR).read_text(encoding="utf-8"))
     return found, sidecar
 
 
+def schema_problems(sidecar):
+    """The sidecar's keys: a whitelist at each level, so a stray or misspelt key fails (a typo such as `should` for `should_be` is caught here)."""
+    problems = []
+    if set(sidecar) - TOP_KEYS:
+        problems.append("%s: unknown top-level key(s) %s" % (SIDECAR, ", ".join(sorted(set(sidecar) - TOP_KEYS))))
+    if TOP_KEYS - set(sidecar):
+        problems.append("%s: missing top-level key(s) %s" % (SIDECAR, ", ".join(sorted(TOP_KEYS - set(sidecar)))))
+    for entry in sidecar.get("rules", []):
+        name = entry.get("id", "?")
+        if set(entry) - ENTRY_KEYS:
+            problems.append("sidecar rule %s: unknown key(s) %s" % (name, ", ".join(sorted(set(entry) - ENTRY_KEYS))))
+        if ENTRY_KEYS - set(entry):
+            problems.append("sidecar rule %s: missing key(s) %s" % (name, ", ".join(sorted(ENTRY_KEYS - set(entry)))))
+        for key in ("actual", "should_be"):
+            value = entry.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value not in TIERS:
+                problems.append("sidecar rule %s: %s must be an integer 1-5 (got %r)" % (name, key, value))
+        if entry.get("kind") not in KINDS:
+            problems.append("sidecar rule %s: kind must be one of %s (got %r)" % (name, ", ".join(KINDS), entry.get("kind")))
+        if not isinstance(entry.get("text_sha256"), str) or not SHA.fullmatch(entry.get("text_sha256", "")):
+            problems.append("sidecar rule %s: text_sha256 must be 64 lowercase hex digits" % name)
+        for key in ("enforcer", "audit_id"):
+            if entry.get(key) is not None and not isinstance(entry.get(key), str):
+                problems.append("sidecar rule %s: %s must be null or a string" % (name, key))
+    return problems
+
+
 def records(repo):
-    """([(id, file, label, actual, should, enforcer, audit)], [problems], sidecar) for every unit."""
+    """([row per unit: id, file, label, actual, should, enforcer, audit, text], [problems], sidecar)."""
     parsed, sidecar = load(repo)
-    problems, rows = [], []
+    problems = schema_problems(sidecar)
     entries = {}
     for entry in sidecar.get("rules", []):
         key = (entry.get("file"), entry.get("text_sha256"))
         if key in entries:
             problems.append("sidecar has two entries for the same text in %s (%s and %s)" % (key[0], entries[key].get("id"), entry.get("id")))
         entries[key] = entry
-    used = set()
+    used, rows, unlabelled = set(), [], {}
     for name, file_units in parsed.items():
         for unit in file_units:
-            carried_by_sidecar = name in SIDECAR_FILES or unit.kind == "table-row"
-            if carried_by_sidecar:
-                if unit.tag:
-                    problems.append("%s: an inline tag in a file the work profile renders verbatim or on a table row; it belongs in the sidecar" % unit.label())
-                entry = entries.get((name, unit.sha))
-                if entry is None:
-                    problems.append("%s: no label (add a rule with text_sha256 %s to %s)" % (unit.label(), unit.sha, SIDECAR))
-                    continue
-                used.add((name, unit.sha))
-                rows.append(dict(id=entry.get("id"), file=name, label=unit.label(), actual=entry.get("actual"), should=entry.get("should_be"),
-                                 enforcer=entry.get("enforcer"), audit=entry.get("audit_id"), text=unit.text))
-            else:
-                if not unit.tag:
-                    problems.append("%s: no tier tag (end the unit with [tier: actual=N should=N id=X-Y])" % unit.label())
-                    continue
-                fields, bad = parse_tag(unit)
-                if bad:
-                    problems.append(bad)
-                try:
-                    actual, should = int(fields.get("actual", "x")), int(fields.get("should", "x"))
-                except ValueError:
-                    problems.append("%s: actual and should must be numbers" % unit.label())
-                    continue
-                rows.append(dict(id=fields.get("id"), file=name, label=unit.label(), actual=actual, should=should, enforcer=fields.get("enf"),
-                                 audit=fields.get("audit"), text=unit.text))
+            entry = entries.get((name, unit.sha))
+            if entry is None:
+                unlabelled.setdefault(name, []).append(unit)
+                continue
+            used.add((name, unit.sha))
+            rows.append(dict(id=entry.get("id"), file=name, label=unit.label(), actual=entry.get("actual"), should=entry.get("should_be"),
+                             enforcer=entry.get("enforcer"), audit=entry.get("audit_id"), text=unit.text))
+    orphans = {}
     for key, entry in entries.items():
         if key not in used:
+            orphans.setdefault(key[0], []).append(entry)
             problems.append("sidecar rule %s is orphaned: no unit in %s has that text any more (it was edited or removed)" % (entry.get("id"), key[0]))
+    for name, file_units in unlabelled.items():
+        for unit in file_units:
+            problems.append("%s: no label (add a rule with text_sha256 %s to %s)" % (unit.label(), unit.sha, SIDECAR))
+        for entry in orphans.get(name, []):
+            problems.append("  pairing: orphan %s in %s (actual=%s should_be=%s enforcer=%s audit_id=%s): run `python3 tests/vouch/rule_tiers.py rekey` to pair it, or edit %s by hand"
+                            % (entry.get("id"), name, entry.get("actual"), entry.get("should_be"), entry.get("enforcer"), entry.get("audit_id"), SIDECAR))
     return rows, problems, sidecar
+
+
+def tag_problems(repo):
+    """A `[tier:` anywhere in a rule file, heading or body. The labels live in the sidecar only."""
+    problems = []
+    for name in NO_TAG_FILES:
+        text = (Path(repo) / BASE / name).read_text(encoding="utf-8")
+        for number, line in enumerate(text.split("\n"), 1):
+            if "[tier:" in line:
+                problems.append("%s:%d: a [tier: ...] tag in a rule file; the labels are in %s, not in the text" % (name, number, SIDECAR))
+    return problems
+
+
+CITED_ID = re.compile(r"\b(?:P-\d{2,}|A-\d{2,}|T-(?:SEATS|BAR)-\d{2,}|S-(?:BUILDER|COMPUTER|COORDINATOR|LEAD|PLANNER|REVIEWER|SCOUT)-\d{2,})\b")
+SCAN_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", "gold"}
+SCAN_SKIP_PREFIXES = ("tests/auditing-obligations/fixtures/", "dot_local/share/terminal-review-recording/assets/")
+SCAN_SKIP_FILES = ("tests/vouch/test_seat_rules.py",)  # the checker's own fault suite: it cites synthetic ids on purpose
+SCAN_SKIP_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".gz", ".mp4", ".woff", ".woff2", ".ttf", ".ico", ".pyc", ".db", ".sqlite", ".bin")
+
+
+def citation_problems(repo, sidecar):
+    """Every rule id cited anywhere in the repo (a rule's id is a handle others write down) must be an id in the sidecar. A reword that drops or renames a rule fails here."""
+    ids = {e.get("id") for e in sidecar.get("rules", [])}
+    problems = []
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in SCAN_SKIP_DIRS]
+        for name in files:
+            path = Path(root) / name
+            rel = path.relative_to(repo).as_posix()
+            if rel in SCAN_SKIP_FILES or rel.startswith(SCAN_SKIP_PREFIXES) or name.endswith(SCAN_SKIP_SUFFIXES):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for number, line in enumerate(text.split("\n"), 1):
+                for cited in CITED_ID.findall(line):
+                    if cited not in ids:
+                        problems.append("%s:%d cites %s, which no rule has (a rule id must be an id in %s)" % (rel, number, cited, SIDECAR))
+    return problems
 
 
 def check_rows(repo, rows, sidecar):
@@ -186,7 +248,7 @@ def check_rows(repo, rows, sidecar):
             where = ENFORCER.fullmatch(row["enforcer"] or "")
             path = Path(repo) / where.group(1) if where else None
             if not where:
-                problems.append("%s: actual=%d needs an enforcer, enf=path:line (a rule nothing refuses is tier 4)" % (name, row["actual"]))
+                problems.append("%s: actual=%d needs an enforcer (enforcer: path:line in %s; a rule nothing refuses is tier 4)" % (name, row["actual"], SIDECAR))
             elif not path.is_file():
                 problems.append("%s: enforcer %s: no such file" % (name, row["enforcer"]))
             elif not 1 <= int(where.group(2)) <= len(path.read_text(encoding="utf-8", errors="replace").split("\n")):
@@ -201,7 +263,7 @@ def check_rows(repo, rows, sidecar):
                 problems.append("audit %s: no unit holds %r any more (move the label with the text)" % (audit, phrase))
             for r in hits:
                 if r["audit"] != audit:
-                    problems.append("%s: holds %r, so it carries audit=%s" % (r["label"], phrase, audit))
+                    problems.append("%s: holds %r, so it needs audit_id=%s in %s" % (r["label"], phrase, audit, SIDECAR))
     lag = lagging(rows)
     if len(lag) > sidecar.get("max_lag", 0):
         problems.append("lag is %d, above max_lag %d in %s: a rule's target moved away from its tier (or a new rule starts below its target)" % (len(lag), sidecar.get("max_lag", 0), SIDECAR))
@@ -212,10 +274,23 @@ def lagging(rows):
     return [r for r in rows if r["actual"] in TIERS and r["should"] in TIERS and r["actual"] > r["should"]]
 
 
-def check(repo=REPO):
-    """The list of problems (empty when the labels are whole)."""
+CHECK_GROUPS = ("tier-tag", "sidecar", "row", "citation")
+
+
+def check_groups(repo=REPO):
+    """The problems in four groups, in the order check() prints them: a [tier: tag in a rule file; a sidecar or pairing problem; a row problem (tiers,
+    enforcers, notes, required audits, lag); a broken id citation. The group tells the log which refusal rule fired."""
     rows, problems, sidecar = records(repo)
-    return problems + check_rows(repo, rows, sidecar)
+    return {"tier-tag": tag_problems(repo), "sidecar": problems, "row": check_rows(repo, rows, sidecar), "citation": citation_problems(repo, sidecar)}
+
+
+def flat(groups):
+    return [problem for group in CHECK_GROUPS for problem in groups[group]]
+
+
+def check(repo=REPO):
+    """The list of problems (empty when the labels are whole). Writes nothing."""
+    return flat(check_groups(repo))
 
 
 def matrix(rows):
@@ -223,33 +298,352 @@ def matrix(rows):
     return {"%d>%d" % k: v for k, v in sorted(count.items())}
 
 
-def report(repo=REPO, log=False):
-    rows, problems, sidecar = records(repo)
+def log_path():
+    if os.environ.get("RULE_TIERS_LOG"):
+        return Path(os.environ["RULE_TIERS_LOG"])
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state / "agent-harness/rule-tiers.jsonl"
+
+
+def append_log(record):
+    """One JSON line. A write that fails never changes the verdict or the exit code."""
+    try:
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+REPORT_FIELDS = ("total", "lag", "matrix", "tags_in_files", "playbook_bytes")
+
+
+def report_text(rows, sidecar):
     lag = lagging(rows)
     lines = ["rules: %d   lag (actual worse than should_be): %d   max_lag: %s" % (len(rows), len(lag), sidecar.get("max_lag"))]
     lines.append("actual>should_be: " + ", ".join("%s x%d" % kv for kv in matrix(rows).items()))
     lines += ["  lag  %s  actual=%d should=%d  %s" % (r["id"], r["actual"], r["should"], r["label"]) for r in lag]
     if lag and len(lag) < sidecar.get("max_lag", 0):
         lines.append("lag is below max_lag: lower max_lag in %s to %d" % (SIDECAR, len(lag)))
-    if log:
-        path = Path(os.environ.get("RULE_TIERS_LOG") or Path.home() / ".local/state/agent-harness/rule-tiers.jsonl")
-        record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "total": len(rows), "lag": len(lag), "matrix": matrix(rows)}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as handle:
-            handle.write(json.dumps(record) + "\n")
     return "\n".join(lines)
 
 
+def report(repo=REPO):
+    """The report as text. Writes nothing: the command is run_report(), which logs every run."""
+    rows, _, sidecar = records(repo)
+    return report_text(rows, sidecar)
+
+
+def run_report(repo=REPO):
+    """`report` as the command runs it: the text and one log line on every run, with the same fields whether it succeeds or not. A sidecar or
+    playbook that cannot be read is exit 2 and a logged error, not a traceback."""
+    started = time.monotonic()
+    record = new_record("report", **dict.fromkeys(REPORT_FIELDS))
+    try:
+        rows, _, sidecar = records(repo)
+        base = Path(repo) / BASE
+        tags = sum((base / name).read_text(encoding="utf-8").count("[tier:") for name in NO_TAG_FILES)
+        playbook = sum(len((base / name).read_bytes()) for name in PLAYBOOK_FILES)
+    except (OSError, ValueError) as error:
+        return finish(record, started, "error", 2, error=str(error))
+    record.update(total=len(rows), lag=len(lagging(rows)), matrix=matrix(rows), tags_in_files=tags, playbook_bytes=playbook)
+    return finish(record, started, "ok", 0, text=report_text(rows, sidecar))
+
+
+def rekey_candidates(repo):
+    """(sidecar, [(orphan entry, unlabelled unit)] 1:1 pairs, [(file, orphans, unlabelled)] ambiguous files). A file with no mismatch is not listed."""
+    parsed, sidecar = load(repo)
+    entries = sidecar.get("rules", [])
+    keys = {(e.get("file"), e.get("text_sha256")) for e in entries}
+    pairs, ambiguous = [], []
+    for name in RULE_FILES:
+        file_units = parsed[name]
+        unit_keys = {(name, u.sha) for u in file_units}
+        orphans = [e for e in entries if e.get("file") == name and (name, e.get("text_sha256")) not in unit_keys]
+        unlabelled = [u for u in file_units if (name, u.sha) not in keys]
+        if not orphans and not unlabelled:
+            continue
+        if len(orphans) == 1 and len(unlabelled) == 1:
+            pairs.append((orphans[0], unlabelled[0]))
+        else:
+            ambiguous.append((name, orphans, unlabelled))
+    return sidecar, pairs, ambiguous
+
+
+def write_sidecar(repo, sidecar):
+    path = Path(repo) / BASE / SIDECAR
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sidecar, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def rekey(repo=REPO, yes=False, pair_ids=()):
+    """Move a label to its rule's new text, only when confirmed. Returns (exit code, text). Writes nothing unless --yes or --pair names the pair."""
+    started = time.monotonic()
+    mode = "pair" if pair_ids else ("yes" if yes else "preview")
+    record = new_record("rekey", mode=mode, requested_ids=list(pair_ids))
+    try:
+        sidecar, pairs, ambiguous = rekey_candidates(repo)
+    except (OSError, ValueError) as error:
+        return finish(record, started, "error", 2, error=str(error))
+    candidate_ids = {orphan.get("id") for orphan, _ in pairs}
+    unknown = [i for i in pair_ids if i not in candidate_ids]
+    if unknown:
+        return finish(record, started, "error", 2, error="not a pending 1:1 pair: %s (run `rekey` with no flag to list the pairs)" % ", ".join(unknown))
+    lines, proposed = [], []
+    for orphan, unit in pairs:
+        proposed.append({"file": orphan.get("file"), "id": orphan.get("id"), "old_sha": orphan.get("text_sha256"), "new_sha": unit.sha, "line": unit.line})
+        lines.append("pair %s in %s (actual=%s should_be=%s enforcer=%s audit_id=%s)\n  old %s\n  new line %d: %r\n  new %s"
+                     % (orphan.get("id"), orphan.get("file"), orphan.get("actual"), orphan.get("should_be"), orphan.get("enforcer"), orphan.get("audit_id"),
+                        orphan.get("text_sha256")[:12], unit.line, " ".join(unit.text.split())[:70], unit.sha[:12]))
+    for name, orphans, unlabelled in ambiguous:
+        lines.append("ambiguous %s: %d orphan(s) and %d unlabelled unit(s); edit %s by hand" % (name, len(orphans), len(unlabelled), SIDECAR))
+    record["proposed"] = proposed
+    record["ambiguous"] = [name for name, _, _ in ambiguous]
+    if not pairs and not ambiguous:
+        return finish(record, started, "noop", 0, text="rekey: every label is in step with its rule text; nothing to do")
+    selected = pairs if yes else [p for p in pairs if p[0].get("id") in pair_ids]
+    if selected:
+        rekeyed = []
+        for orphan, unit in selected:
+            rekeyed.append({"file": orphan.get("file"), "id": orphan.get("id"), "old_sha": orphan.get("text_sha256"), "new_sha": unit.sha})
+            orphan["text_sha256"], orphan["kind"] = unit.sha, unit.kind
+        try:
+            write_sidecar(repo, sidecar)
+        except OSError as error:
+            return finish(record, started, "error", 2, error="writing %s failed: %s" % (SIDECAR, error))
+        record["rekeyed"] = rekeyed
+        record["auto"] = len(rekeyed)
+        record["manual"] = len(ambiguous)
+        pending = len(pairs) - len(selected) + len(ambiguous)
+        text = "\n\n".join(lines) + "\n\nrekeyed %d label(s) in %s; add the trailer `Rekey: auto` to the commit message" % (len(rekeyed), SIDECAR)
+        if pending:
+            return finish(record, started, "manual-needed", 1, text=text + "\n%d item(s) still pending" % pending)
+        return finish(record, started, "ok", 0, text=text)
+    record["auto"], record["manual"] = 0, len(ambiguous)
+    if ambiguous:
+        return finish(record, started, "manual-needed", 1, text="\n\n".join(lines) + "\n\nnothing written: edit %s by hand for the ambiguous file(s)" % SIDECAR)
+    return finish(record, started, "preview", 1, text="\n\n".join(lines) + "\n\nnothing written. Confirm with `rekey --yes` (all pairs) or `rekey --pair <id>` (only those ids).")
+
+
+def new_record(event, **fields):
+    record = {"ts": now(), "action_id": event + "-" + uuid.uuid4().hex[:12], "event": event}
+    record.update(fields)
+    return record
+
+
+def finish(record, started, outcome, code, text="", error=None):
+    """Stamp the record, append it to the log (and to the CI step summary for check-trailer), and return (exit code, text to print)."""
+    record.update(duration_ms=int((time.monotonic() - started) * 1000), outcome=outcome, exit_code=code, error=error)
+    if record["event"] == "rekey":
+        for key, default in (("rekeyed", []), ("proposed", []), ("ambiguous", []), ("auto", 0), ("manual", 0)):
+            record.setdefault(key, default)
+    append_log(record)
+    if record["event"] == "check-trailer":
+        summarise(record)
+    return code, (text or ("%s error: %s" % (record["event"], error)))
+
+
+def usage_error(event, message, error=None, **fields):
+    """A bad command line is a logged error too (design principle 14): the record says what was passed, and the exit code is 2. `error` is the short
+    reason kept in the record; the message (what the user reads) defaults to it."""
+    return finish(new_record(event, **fields), time.monotonic(), "error", 2, text=message, error=error or message)
+
+
+def run_check(repo=REPO):
+    """`check` as the command runs it: the verdict and one log line. The line counts the problems of each rule that fired and keeps the first 20
+    strings of each, so a citation problem is not hidden behind a pile of labels. A sidecar that cannot be read is an error (exit 2), not a traceback."""
+    started = time.monotonic()
+    record = new_record("check")
+    try:
+        groups = check_groups(repo)
+    except (OSError, ValueError) as error:
+        return finish(record, started, "error", 2, error=str(error))
+    counts = {group: len(groups[group]) for group in CHECK_GROUPS}
+    record.update(problem_count=sum(counts.values()), problem_groups=counts, problems={g: groups[g][:20] for g in CHECK_GROUPS if groups[g]})
+    if record["problem_count"]:
+        return finish(record, started, "refused", 1, text="\n".join(flat(groups)))
+    return finish(record, started, "ok", 0, text="rule-tiers: every rule is labelled")
+
+
+def summarise(record):
+    """The CI job summary gets the record as a fenced block. A write that fails never changes the verdict."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("### rule-tiers check-trailer\n\n```json\n%s\n```\n\n" % json.dumps(record, indent=1))
+    except OSError:
+        pass
+
+
+TRAILER_LINE = re.compile(r"(?mi)^Rekey:[ \t]*(auto|manual)[ \t]*$")
+
+
+def sidecar_at(rev, cwd=None):
+    """The sidecar's rules at a commit, or None when that commit has no sidecar (no parent, or the file was not there yet)."""
+    try:
+        text = commit_range.git("show", "%s:%s" % (rev, SIDECAR_PATH), cwd=cwd)
+    except RuntimeError:
+        return None
+    return json.loads(text).get("rules", [])
+
+
+def moved_ids(before, after):
+    """The ids present on both sides whose text_sha256 changed: a label moved to new text (a re-key). A deleted or new id is not one."""
+    old = {e.get("id"): e.get("text_sha256") for e in before or []}
+    new = {e.get("id"): e.get("text_sha256") for e in after or []}
+    return sorted(i for i in old if i in new and old[i] != new[i])
+
+
+def changed_ids(before, after):
+    """Every id whose entry differs between two sides: its text moved, or the id was deleted or added. Each of those touches the id."""
+    old = {e.get("id"): e.get("text_sha256") for e in before or []}
+    new = {e.get("id"): e.get("text_sha256") for e in after or []}
+    return {i for i in old.keys() | new.keys() if old.get(i) != new.get(i)}
+
+
+def rekey_marks(commit, cwd=None):
+    """The `Rekey: auto` / `Rekey: manual` values in a commit's message, lower case."""
+    message = commit_range.git("log", "-1", "--format=%B", commit, cwd=cwd)
+    return {m.group(1).lower() for m in TRAILER_LINE.finditer(message)}
+
+
+def is_post_migration(before):
+    """A commit is after the migration when its parent's sidecar already has a seat-file label: the seat labels first entered the sidecar in one commit."""
+    return any(str(e.get("file", "")).startswith("seats/") for e in before or [])
+
+
+def trailer_check(base, head, cwd, record):
+    """Fill `record` and return (exit code, text). Refused (1) when a re-key in BASE..HEAD has no Rekey line, per commit or across the range (a
+    delete in one commit and a re-add in the next is one re-key). The window on BASE is printed and logged, never a refusal."""
+    base_sha, head_sha = (commit_range.git("rev-parse", "--verify", "--quiet", rev + "^{commit}", cwd=cwd).strip() for rev in (base, head))
+    commits = commit_range.git("rev-list", "--first-parent", "--no-merges", "--reverse", base_sha + ".." + head_sha, cwd=cwd).split()
+    missing, rekeyed, marked = [], set(), set()  # marked: every id that a commit carrying a Rekey line touched (moved, deleted or added)
+    for commit in commits:
+        before, after = sidecar_at(commit + "^", cwd), sidecar_at(commit, cwd)
+        touched = changed_ids(before, after)
+        marks = rekey_marks(commit, cwd) if touched else set()
+        if marks:
+            marked |= touched
+        moved = moved_ids(before, after)
+        if moved:
+            rekeyed.update(moved)
+            if not marks:
+                missing.append(commit)
+    merge_base = commit_range.git("merge-base", base_sha, head_sha, cwd=cwd).strip()
+    net = moved_ids(sidecar_at(merge_base, cwd), sidecar_at(head_sha, cwd))
+    # An id that is not re-keyed in one commit (a delete in one, a re-add in another) needs a Rekey line on a commit that touched that id: a line on an
+    # unrelated commit in the range does not cover it.
+    net_unmarked = sorted(i for i in net if i not in rekeyed and i not in marked)
+    window = {"commits": 0, "manual": 0, "auto": 0, "unmarked": 0}
+    walked = commit_range.git("log", "--first-parent", "--no-merges", "--format=%H", "-n", "20", base_sha, "--", *[":(top)" + p for p in RULE_PATHS], cwd=cwd).split()
+    for commit in walked:
+        before = sidecar_at(commit + "^", cwd)
+        if not is_post_migration(before):
+            break  # the migration commit and everything before it: not counted
+        window["commits"] += 1
+        if not moved_ids(before, sidecar_at(commit, cwd)):
+            continue
+        marks = rekey_marks(commit, cwd)
+        if "manual" in marks:
+            window["manual"] += 1
+        elif "auto" in marks:
+            window["auto"] += 1
+        else:  # no trailer (a squash merge can drop it): counted as manual, never as less
+            window["manual"] += 1
+            window["unmarked"] += 1
+    record.update(checked_commits=len(commits), missing_commits=missing, rekeyed_ids=sorted(rekeyed), net_rekeyed_ids=net,
+                  window_commits=window["commits"], window_manual=window["manual"], window_auto=window["auto"], window_unmarked=window["unmarked"],
+                  threshold_reached=window["manual"] >= 3)
+    lines = []
+    if missing:
+        lines.append("refused: %d commit(s) re-key a label with no `Rekey: auto` or `Rekey: manual` line: %s" % (len(missing), ", ".join(c[:12] for c in missing)))
+    if net_unmarked:
+        lines.append("refused: %s re-keyed across this range by a delete and a re-add, and no commit that touched it says `Rekey: auto` or `Rekey: manual`"
+                     % ", ".join(net_unmarked))
+    if not lines:
+        lines.append("check-trailer: ok (%d commit(s) checked; re-keyed: %s)" % (len(commits), ", ".join(sorted(rekeyed)) or "none"))
+    lines.append("rekey-window (last %d post-migration commits touching rule files on %s): manual=%d (unmarked=%d) auto=%d"
+                 % (window["commits"], base, window["manual"], window["unmarked"], window["auto"]))
+    if window["manual"] >= 3:
+        lines.append("WARNING: course-change threshold reached (manual=%d >= 3)" % window["manual"])
+    refused = bool(missing or net_unmarked)
+    record["outcome"] = "refused" if refused else "ok"
+    return (1 if refused else 0), "\n".join(lines)
+
+
+def check_trailer(base, head, cwd=None):
+    """The `check-trailer BASE HEAD` verdict as (exit code, text, record). Every run is logged, including a git error (exit 2)."""
+    started = time.monotonic()
+    record = new_record("check-trailer", range="%s..%s" % (base, head))
+    try:
+        code, text = trailer_check(base, head, cwd, record)
+    except (RuntimeError, OSError, ValueError) as error:
+        code, text = finish(record, started, "error", 2, error=str(error))
+        return code, text, record
+    code, text = finish(record, started, record["outcome"], code, text=text)
+    return code, text, record
+
+
 def main(argv):
-    if len(argv) >= 2 and argv[1] == "check":
-        problems = check()
-        print("\n".join(problems) if problems else "rule-tiers: every rule is labelled")
-        return 1 if problems else 0
-    if len(argv) >= 2 and argv[1] == "report":
-        print(report(log="--log" in argv))
-        return 0
-    print(__doc__.split("\n\n")[-1], file=sys.stderr)
-    return 2
+    args = argv[1:]
+    if args[:1] == ["check"]:
+        if len(args) != 1:
+            code, text = usage_error("check", "usage: rule_tiers.py check   (it takes no arguments; got: %s)" % " ".join(args[1:]))
+            print(text, file=sys.stderr)
+            return code
+        code, text = run_check(REPO)
+        print(text, file=sys.stderr if code == 2 else sys.stdout)
+        return code
+    if args[:1] == ["report"]:
+        if args[1:] not in ([], ["--log"]):
+            code, text = usage_error("report", "usage: rule_tiers.py report [--log]   (it takes no other arguments; got: %s)" % " ".join(args[1:]),
+                                     **dict.fromkeys(REPORT_FIELDS), arguments=args[1:])
+            print(text, file=sys.stderr)
+            return code
+        code, text = run_report(REPO)
+        print(text, file=sys.stderr if code == 2 else sys.stdout)
+        return code
+    if args[:1] == ["rekey"]:
+        yes, pair_ids, i, bad = False, [], 1, None
+        while i < len(args):
+            if args[i] == "--yes":
+                yes = True
+            elif args[i] == "--pair" and i + 1 < len(args):
+                pair_ids.append(args[i + 1])
+                i += 1
+            else:
+                bad = args[i]
+            i += 1
+        if bad or (yes and pair_ids):
+            code, text = usage_error("rekey", "usage: rule_tiers.py rekey [--yes | --pair ID ...]   (bad argument: %s)" % (bad or "--yes with --pair"),
+                                     mode="usage", requested_ids=pair_ids)
+            print(text, file=sys.stderr)
+            return code
+        code, text = rekey(REPO, yes=yes, pair_ids=pair_ids)
+        print(text)
+        return code
+    if args[:1] == ["check-trailer"]:
+        if len(args) != 3 or any(a.startswith("-") for a in args[1:]):
+            code, text = usage_error("check-trailer", "usage: rule_tiers.py check-trailer BASE HEAD   (got %d argument(s))" % (len(args) - 1),
+                                     range=" ".join(args[1:]))
+            print(text, file=sys.stderr)
+            return code
+        code, text, _ = check_trailer(args[1], args[2], cwd=REPO)
+        print(text)
+        return code
+    command = args[0] if args else None
+    error = "unknown or missing subcommand: %s" % (command or "(none)")
+    code, text = usage_error("usage", error + "\n" + __doc__.split("\n\n")[-1], error=error, command=command)
+    print(text, file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

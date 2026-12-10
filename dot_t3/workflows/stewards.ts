@@ -1,5 +1,5 @@
 // Native T3 workflows: 4 standing stewards (x-list, token-efficiency, retro, board-grooming), each on its own durable T3 thread, + 1 crash-aware watchdog (every 10 minutes) (M4, F1.2, F1.3).
-// The scout model comes from seats/models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
+// The scout model comes from ~/.config/agent-harness/seat-models.json. Every workflow checks ~/.config/agent-harness/schedule-approvals.yaml inside a journaled step (one-line kill switch).
 // An entry may add `hosts: [name, ...]`: it then runs only on a machine whose hostname (STEWARD_HOSTNAME overrides it) is listed; without `hosts:` it runs on any personal host.
 // An entry runs only when it also names who approved it and when (`approved_by`, `approved_at: YYYY-MM-DD`); the watchdog alerts on an enabled entry that does not.
 import * as fs from "node:fs";
@@ -11,6 +11,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -223,7 +224,7 @@ interface StewardSpec {
   weekday?: number;
   // Runs only when this workflow has no completed run (healthy, flagged, flag-timeout or flag-answered) in the last N days; otherwise logs `skipped-interval`.
   minDaysSinceLastRun?: number;
-  // Seat from seats/models.json (default "scout"; Monday retro publishing jobs use "lead").
+  // Seat from ~/.config/agent-harness/seat-models.json (default "scout"; Monday retro publishing jobs use "lead").
   seat?: "scout" | "lead";
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
@@ -401,7 +402,7 @@ const STEWARDS: StewardSpec[] = [
       "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before) and read ~/.local/state/token-efficiency/log.jsonl. " +
       "Read what is there: never run `session-cost --refresh` or the token-efficiency collect.py (agents are refused them, and they load the host). If the `Data collected:` time in the `session-cost` output is old, say how old in your report and report from the data there is. " +
       "If you start any background command anyway, wait for it in this same turn: note its process id, then run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. You must not end your turn, and must not say you will report later, while a process runs: your reply is the result. " +
-      "Report ONLY a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
+      "Report only a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
       "Read-only: change nothing. Reply HEALTHY if the burn rate is on track and nothing jumped.",
   },
   {
@@ -519,6 +520,7 @@ const STEWARDS: StewardSpec[] = [
 ];
 for (const spec of STEWARDS) SCHEDULE_PERIODS.set(spec.name, spec.period);
 SCHEDULE_PERIODS.set("link-renew-daily", DAILY);
+SCHEDULE_PERIODS.set("coordinator-clear", everyMs(12 * 3_600_000));
 
 // ---- model-free prechecks ----
 
@@ -530,12 +532,16 @@ interface PrecheckResult {
   runId: number;
 }
 
-// Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code.
-function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string }> {
+// Runs a command without ever rejecting: a non-zero exit, a hang and a missing program all come back as a code. `timedOut` is true only when execFile killed the child at its timeout, not on a
+// maxBuffer overflow (that code is ERR_CHILD_PROCESS_STDIO_MAXBUFFER). A failure with no stderr carries the error's own message, so a caller never gets an empty reason.
+function runCommandResult(bin: string, args: string[], opts: { timeout: number; input?: string; cwd?: string; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const child = execFile(bin, args, { timeout: opts.timeout, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, cwd: opts.cwd, env: opts.env }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === "number" ? ((err as { code: number }).code) : 1) : 0;
-      resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? err?.message ?? "") });
+      const e = err as { code?: unknown; killed?: unknown; message?: unknown } | null;
+      const timedOut = opts.timeout > 0 && e?.killed === true && e.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      const text = String(stderr ?? "");
+      resolve({ code, stdout: String(stdout ?? ""), stderr: e && !text.trim() ? String(e.message ?? "") : text, timedOut });
     });
     child.stdin?.on("error", () => {});
     child.stdin?.end(opts.input ?? "");
@@ -694,8 +700,8 @@ for (const spec of STEWARDS) {
         if (pre.runId) runExtra = { run_id: pre.runId };
       }
 
-      // The scout seat's model comes from seats/models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
-      // A missing or invalid seats/models.json ends this run only; the other workflows in this file are not affected.
+      // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
+      // A missing or invalid ~/.config/agent-harness/seat-models.json ends this run only; the other workflows in this file are not affected.
       const loaded = yield* step(
         "load-steward-thread",
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
@@ -719,7 +725,10 @@ for (const spec of STEWARDS) {
       const seatModel = JSON.parse(loaded.scoutJson);
       const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
       const turnTimeout = spec.timeout ?? "10 minutes";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      // One line that lets the steward report a problem it can work around, then carry on (agent-report writes one line to a log; nobody answers it). RUN and STAGE are single-quoted, a `'` inside escaped.
+      const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
+      const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${spec.seat ?? "scout"} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.
@@ -937,7 +946,7 @@ workflow(
       { returns: Schema.Struct({ failed: Schema.Number, renewed: Schema.Number, summary: Schema.String }) },
       Effect.gen(function* () {
         const bin = linkRenewBin();
-        const r = yield* Effect.promise(() => (fs.existsSync(bin) ? runCommandResult(bin, ["--json"], { timeout: LINK_RENEW_TIMEOUT_MS }) : Promise.resolve({ code: 127, stdout: "", stderr: `${bin} not found` })));
+        const r = yield* Effect.promise(() => (fs.existsSync(bin) ? runCommandResult(bin, ["--json"], { timeout: LINK_RENEW_TIMEOUT_MS }) : Promise.resolve({ code: 127, stdout: "", stderr: `${bin} not found`, timedOut: false })));
         let results: Array<Record<string, unknown>> | undefined;
         try {
           const parsed = JSON.parse(lastLineOf(r.stdout));
@@ -1015,9 +1024,13 @@ interface Candidates {
   missedWakes: number;
   // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
   incompleteApprovals: number;
-  // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait (or the state cannot be read), a subagent still "running" whose parent has no open run,
+  // T3's own state: a non-workflow thread whose run is open and silent with nothing explaining the wait, a subagent still "running" whose parent has no open run,
   // and the Kubernetes Discord stewards (a replica, pod or restart fault, a workload that is gone, or a cluster that cannot be read).
   stalledThreads: number;
+  // A failed read of T3's state (no sqlite3, no database, a timeout or a query error), counted from the second failed read in a row. Never a stalled thread.
+  threadCheckFailures: number;
+  // The failed reads in a row (scan row only: never sent to triage, never journaled).
+  threadCheckStreak: number;
   orphanSubagents: number;
   stewardFaults: number;
   // Churn (see churnTargets): `churnAlerts` is the vouch targets that started to churn on this scan (they count and go to triage); `churnTargets` is every target churning now, new or not (the scan row's measure).
@@ -1038,7 +1051,7 @@ interface Candidates {
 }
 
 function emptyCandidates(): Candidates {
-  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
+  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -1063,14 +1076,19 @@ function watchdogPaths() {
     alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
     t3Db: process.env.WATCHDOG_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite"),
     sqliteBin: process.env.WATCHDOG_SQLITE_BIN || "sqlite3",
+    ledgerBin: process.env.WATCHDOG_LEDGER_BIN || path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
+    // Open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
+    openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
+    t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
+    t3QuestionsFile: process.env.WATCHDOG_T3_QUESTIONS_FILE || "",
   };
 }
 
 // The number that decides between "healthy" and an alert. It is the only place that decides it.
 function candidateCountOf(c: Candidates): number {
-  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.orphanSubagents + c.stewardFaults + c.churnAlerts;
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.churnAlerts;
 }
 
 function readLines(file: string): string[] {
@@ -1103,9 +1121,9 @@ export function runText(bin: string, args: string[], opts: { timeout: number; in
 }
 
 // Which T3 workflow runs are waiting on the owner. `--json` gives an array of runs; the plain-text form ("<id> <status> <name>") is kept for tests and old servers.
-// "failed" counts. "paused" counts too: T3 pauses a run whose step failed (a defect, a bad payload), so it needs a person. "waiting" does not: a run blocked on an ask shows as `waiting` with the ask's name as its
-// `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's wrapper notified and nobody
-// has answered is the same expected wait, so it does not count either (`pending`, see pendingAsks); a paused run with any other detail is a crash and counts.
+// "failed" counts. "paused" does not: a paused run is an open item (stalled-items.ts), told to its owner first and laddered to Michael at 12 h. "waiting" does not: a run blocked on an ask shows as `waiting` with the
+// ask's name as its `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's
+// wrapper notified and nobody has answered is the same expected wait (`pending`, see pendingAsks), and processOpenItems leaves it out too.
 interface RunRow {
   id: string;
   status: string;
@@ -1166,15 +1184,14 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-function stuckRuns(text: string, pending: Map<string, number> = new Map()): RunRow[] {
-  return parseRuns(text)
-    .filter((r) => r.id && (r.status === "failed" || r.status === "paused"))
-    .filter((r) => !(r.status === "paused" && (pending.get(`${r.name}|${r.detail}`) ?? 0) > 0));
+// Only failed runs are stuck here. A paused run is an open item (stalled-items.ts, processOpenItems): it is told to its owner and laddered there, not counted here.
+function stuckRuns(text: string): RunRow[] {
+  return parseRuns(text).filter((r) => r.id && r.status === "failed");
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
-// One alert per stuck run: a run already alerted at its current status is not counted again. Its id stays in `alerted.runs` while the run is listed as paused or failed, and is dropped when the run
-// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes (it resumed and paused again between two scans), so the next stuck state alerts again.
+// One alert per stuck run: a run already alerted at its current state is not counted again. Its id stays in `alerted.runs` while the failed run is listed, and is dropped when the run
+// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes, so the next stuck state alerts again.
 function newStuckRuns(rows: RunRow[], alerted: Alerted): string[] {
   const live = new Set(rows.map((r) => r.id));
   for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
@@ -1275,7 +1292,7 @@ function isTraceCrash(row: unknown): boolean {
 
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
 // `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
-// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a run that stays paused or failed is one
+// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a failed run that stays failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted),
 // `threads` (`<thread id>|<run id>` of a stalled thread, or "unavailable" while T3's state cannot be read -> the detail alerted), `orphans` (subagent id -> detail), `stewards` (`<steward>|<fault>`, or "cluster" while the cluster
 // cannot be read -> the detail alerted), `failures` (a repeated workflow failure's key -> when it was last seen, in ms), `churn` (`vouch|<run>|<file>` of a churning target -> the detail alerted).
@@ -1291,6 +1308,8 @@ interface Alerted {
   rows: Record<string, string>;
   agentCheck: string;
   threads: Record<string, string>;
+  // Failed thread-check reads in a row (see scanThreads). Reads as 0 when the file has none.
+  threadFailStreak: number;
   orphans: Record<string, string>;
   stewards: Record<string, string>;
   churn: Record<string, string>;
@@ -1301,7 +1320,7 @@ interface Alerted {
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {} };
+  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -1310,7 +1329,7 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
+    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1516,7 +1535,7 @@ function watchdogEnvFile(): Record<string, string> {
 }
 const watchdogSetting = (name: string): string => (process.env[name] ?? "").trim() !== "" ? String(process.env[name]).trim() : (watchdogEnvFile()[name] ?? "");
 // Off only when the process env or the file says exactly 0: the two are read together, so setting either one is enough.
-const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET" | "STEWARD_WATCHDOG_OPEN"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
 // A whole-number setting from the env or watchdog.env, read at every scan. Unset, empty, not a whole number or out of range (`min` is at least 1) falls back to the default.
 function watchdogInt(name: string, dflt: number, min: number, max: number): number {
   const raw = watchdogSetting(name);
@@ -1594,9 +1613,16 @@ FROM orchestration_v2_projection_runs r
 JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
 WHERE ${OPEN_RUN_SQL} AND t.thread_id NOT LIKE 'workflow:%' AND t.archived_at IS NULL AND t.deleted_at IS NULL;`;
 const SQLITE_TIMEOUT_MS = 30_000;
+// Test-only override: WATCHDOG_SQLITE_TIMEOUT_MS (whole ms, 50 to 300000) lets a test see a timeout without waiting 30 s. Anything else means the default.
+function sqliteTimeoutMs(): number {
+  const n = Number(process.env.WATCHDOG_SQLITE_TIMEOUT_MS ?? "");
+  return Number.isInteger(n) && n >= 50 && n <= 300_000 ? n : SQLITE_TIMEOUT_MS;
+}
 
 async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<string, unknown>[]> {
-  const r = await runCommandResult(bin, ["-readonly", "-json", db], { timeout: SQLITE_TIMEOUT_MS, input: `.timeout 3000\n${sql}\n`, env: { ...process.env, PATH: checkPath() } });
+  const timeoutMs = sqliteTimeoutMs();
+  const r = await runCommandResult(bin, ["-readonly", "-json", db], { timeout: timeoutMs, input: `.timeout 3000\n${sql}\n`, env: { ...process.env, PATH: checkPath() } });
+  if (r.timedOut) throw new Error(`sqlite3 timed out after ${timeoutMs / 1000} s`);
   if (r.code !== 0) throw new Error(`sqlite3 exited ${r.code}: ${lastLineOf(r.stderr).slice(0, 120)}`);
   const text = r.stdout.trim();
   if (!text) return []; // sqlite3 prints nothing, not `[]`, when a query returns no rows
@@ -1605,14 +1631,21 @@ async function sqliteRows(bin: string, db: string, sql: string): Promise<Record<
   return rows as Record<string, unknown>[];
 }
 
-// Check (a): stalled non-workflow threads and orphaned subagents. Returns the line the scan row carries. A missing sqlite3 or database, or a query that fails, is one deduped alert (key `unavailable`) that clears after a good read.
+// Check (a): stalled non-workflow threads and orphaned subagents. Returns the line the scan row carries. A missing sqlite3 or database, or a query that fails, is a failed read, never a stalled thread.
+// The first failed read in a row is only shown on the scan row (a timeout under load is common). The second in a row is one deduped alert (key `unavailable`, counted in threadCheckFailures)
+// that clears after a good read.
+const THREAD_FAIL_STREAK = 2;
 async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates): Promise<string> {
   const mins = stallMinutes();
   const unavailable = (why: string): string => {
-    const detail = `T3 thread check cannot read its state: ${why}`;
+    const streak = alerted.threadFailStreak + 1;
+    alerted.threadFailStreak = streak;
+    found.threadCheckStreak = streak;
+    if (streak < THREAD_FAIL_STREAK) return `unavailable (1st failure, no alert yet): ${why}`;
+    const detail = `T3 thread check failed: ${why}`;
     if (alerted.threads.unavailable === undefined) {
       alerted.threads.unavailable = detail;
-      found.stalledThreads += 1;
+      found.threadCheckFailures += 1;
       found.details.push(detail);
     }
     return `unavailable: ${why}`;
@@ -1630,6 +1663,7 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
     const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
+    alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak
     found.stalledThreads += stalledFresh.length;
     found.orphanSubagents += orphanFresh.length;
     found.details.push(...stalledFresh, ...orphanFresh);
@@ -1924,9 +1958,66 @@ FROM orchestration_v2_projection_threads t WHERE t.thread_id IN (${valid.map((g)
   });
 }
 
+// Threads waiting on the owner: a quiet thread that an open owner question in the coordinator ledger points at is waiting on the owner, not on another agent, so the quiet check leaves it out.
+const LEDGER_TIMEOUT_MS = 15_000;
+const stripT3Prefix = (v: unknown): string => (typeof v === "string" ? v.trim().replace(/^t3:/, "") : "");
+
+// The thread refs (the t3: prefix stripped) that the open rows point at: each open row's worker, and the pane or conversation of a ledger workstream that an open row names by its worker or workstream.
+function openOwnerWaitRefs(asks: unknown[], workstreams: unknown[]): Set<string> {
+  const refs = new Set<string>();
+  const askNames = new Set<string>();
+  for (const row of asks) {
+    if (typeof row !== "object" || row === null) continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.state === "string" && r.state !== "open") continue;
+    const worker = stripT3Prefix(r.worker);
+    if (worker) refs.add(worker);
+    for (const name of [r.worker, r.workstream]) if (typeof name === "string" && name.trim()) askNames.add(name.trim());
+  }
+  for (const ws of workstreams) {
+    if (typeof ws !== "object" || ws === null) continue;
+    const w = ws as Record<string, unknown>;
+    if (typeof w.name !== "string" || !askNames.has(w.name.trim())) continue;
+    for (const v of [w.pane, w.conversation]) {
+      const ref = stripT3Prefix(v);
+      if (ref) refs.add(ref);
+    }
+  }
+  return refs;
+}
+
+// A thread id matches a ref exactly (`<T>`, `t3:<T>`), or as the last segment after a colon (`t3:mcp:<T>`), so a short id never matches inside a longer one.
+function matchesOwnerWaitRef(threadId: string, openRefs: Set<string>): boolean {
+  const norm = stripT3Prefix(threadId);
+  if (!norm) return false;
+  for (const ref of openRefs) if (ref === norm || ref.endsWith(":" + norm)) return true;
+  return false;
+}
+
+// Reads the ledger's open asks and workstreams. A missing binary changes nothing; a run that fails or prints anything but two JSON arrays is `failed` and skips nothing.
+async function ledgerOpenOwnerRefs(ledgerBin: string): Promise<{ refs: Set<string>; failed: boolean }> {
+  const bin = findOnPath(ledgerBin);
+  if (!bin) return { refs: new Set(), failed: false };
+  const opts = { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } };
+  const [asksRun, workstreamsRun] = await Promise.all([
+    runCommandResult(bin, ["list", "asks", "--state", "open", "--json"], opts),
+    runCommandResult(bin, ["list", "workstreams", "--json"], opts),
+  ]);
+  if (asksRun.timedOut || asksRun.code !== 0 || workstreamsRun.timedOut || workstreamsRun.code !== 0) return { refs: new Set(), failed: true };
+  let parsed: [unknown, unknown];
+  try {
+    parsed = [JSON.parse(asksRun.stdout), JSON.parse(workstreamsRun.stdout)];
+  } catch {
+    return { refs: new Set(), failed: true };
+  }
+  const [asks, workstreams] = parsed;
+  if (!Array.isArray(asks) || !Array.isArray(workstreams)) return { refs: new Set(), failed: true };
+  return { refs: openOwnerWaitRefs(asks, workstreams), failed: false };
+}
+
 // The collector. Read-only against the database; it changes only the in-memory `alerted` it is given (the caller saves it). Off, or a failed query, changes nothing.
-// Order, fixed: select, compute each thread's step, drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
-async function collectQuiet(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates): Promise<void> {
+// Order, fixed: select, compute each thread's step, forget the entries whose thread left or has a new message, drop the threads waiting on the owner (open asks in the ledger), drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
+async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledgerBin: string, alerted: Alerted, found: Candidates): Promise<void> {
   if (watchdogCheckOff("STEWARD_WATCHDOG_QUIET")) {
     found.quietInfo = "off";
     return;
@@ -1969,6 +2060,21 @@ async function collectQuiet(now: number, dbPath: string, sqliteBin: string, aler
     const sel = selected.get(tid);
     if (!sel || sel.msgId !== tr.msgId) delete alerted.quietTries[tid];
   }
+  // Threads waiting on the owner leave the selection after the entries above are read, so an alerted thread keeps its key and is judged again once its open asks close. They are not remembered, so they are never noticed while waiting.
+  let waitingOnOwner = 0;
+  let ledgerFailed = false;
+  if (selected.size > 0) {
+    const ledger = await ledgerOpenOwnerRefs(ledgerBin);
+    ledgerFailed = ledger.failed;
+    if (!ledger.failed && ledger.refs.size > 0) {
+      for (const tid of [...selected.keys()]) {
+        if (matchesOwnerWaitRef(tid, ledger.refs)) {
+          selected.delete(tid);
+          waitingOnOwner += 1;
+        }
+      }
+    }
+  }
   found.quietLeft = [...newMessage, ...(gone.length > 0 ? await quietLeftReasons(bin, dbPath, gone) : [])];
   const fresh = [...selected.values()].filter((i) => alerted.quiet[i.threadId]?.key !== `${i.msgId}|${i.step}`);
   const ready = fresh.filter((i) => (alerted.quietTries[i.threadId]?.retryAfter ?? 0) <= now);
@@ -1977,7 +2083,7 @@ async function collectQuiet(now: number, dbPath: string, sqliteBin: string, aler
   found.quietThreads = selected.size;
   found.quietToJudge = found.quietItems.length;
   const waiting = fresh.length - ready.length;
-  found.quietInfo = `ok: ${selected.size} quiet, ${ready.length} new to judge (first step ${first} min)${ready.length > QUIET_BATCH_MAX ? `, judging ${QUIET_BATCH_MAX} of ${ready.length}` : ""}${waiting > 0 ? `, ${waiting} waiting to retry` : ""}`;
+  found.quietInfo = `ok: ${selected.size} quiet, ${ready.length} new to judge (first step ${first} min)${ready.length > QUIET_BATCH_MAX ? `, judging ${QUIET_BATCH_MAX} of ${ready.length}` : ""}${waiting > 0 ? `, ${waiting} waiting to retry` : ""}${waitingOnOwner > 0 ? `, ${waitingOnOwner} waiting on owner (open ask)` : ""}${ledgerFailed ? ", ledger failed" : ""}`;
 }
 
 // A thread whose own call failed. `counted` is false in a systemic failure (3 or more threads sent and none got a verdict: key, rate limit, outage), which is no thread's fault: no try is counted and the
@@ -2208,10 +2314,10 @@ async function scanCandidates(now: number): Promise<Candidates> {
     if (found.churnInfo === "") found.churnInfo = "unavailable";
   }
 
-  // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
+  // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of newStuckRuns(stuckRuns(text, pendingAsks()), alerted)) {
+    for (const detail of newStuckRuns(stuckRuns(text), alerted)) {
       found.crashedRuns += 1;
       found.details.push(detail);
     }
@@ -2269,7 +2375,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. quiet threads (model-free: the judge step asks the model about the new ones)
-  await collectQuiet(now, p.t3Db, p.sqliteBin, alerted, found).catch((err) => {
+  await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
 
@@ -2303,7 +2409,7 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
   const alerted = readAlerted(proof.alertedPath);
   found.threadsInfo = await scanThreads(proof.t3Db, p.sqliteBin, alerted, found).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
   // The quiet collector runs on the scratch database too; its drops stay in the proof alerted file and write no `left` rows.
-  await collectQuiet(now, proof.t3Db, p.sqliteBin, alerted, found).catch((err) => {
+  await collectQuiet(now, proof.t3Db, p.sqliteBin, p.ledgerBin, alerted, found).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
   const problem = writeAlerted(proof.alertedPath, alerted);
@@ -2315,14 +2421,15 @@ function summarizeCandidates(c: Candidates): string {
   const parts = [
     c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
-    c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
+    c.crashedRuns ? `${c.crashedRuns} crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
     c.planeSyncFailures ? `${c.planeSyncFailures} plane-sync sources failing twice in a row` : "",
     c.planeSyncStale ? `${c.planeSyncStale} stale plane-sync logs` : "",
     c.linksExpiring ? `${c.linksExpiring} T3 links within 5 days of expiry` : "",
     c.missedWakes ? `${c.missedWakes} missed scheduled wakes` : "",
     c.incompleteApprovals ? `${c.incompleteApprovals} schedule approvals missing approved_by or approved_at` : "",
-    c.stalledThreads ? `${c.stalledThreads} stalled T3 threads (or unreadable T3 state)` : "",
+    c.stalledThreads ? `${c.stalledThreads} stalled T3 threads` : "",
+    c.threadCheckFailures ? `${c.threadCheckFailures} T3 thread check failures (the check could not read T3's state; not a stalled thread)` : "",
     c.orphanSubagents ? `${c.orphanSubagents} orphaned subagents` : "",
     c.stewardFaults ? `${c.stewardFaults} Kubernetes steward faults` : "",
     c.churnAlerts ? `${c.churnAlerts} churning workflow targets` : "",
@@ -2335,7 +2442,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const { notifyFailures: _notifyFailures, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
+    const { notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
@@ -2349,7 +2456,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
-export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf };
+export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, processOpenItems };
 workflow(
   "watchdog-hourly",
   {
@@ -2378,6 +2485,7 @@ workflow(
           details: Schema.String,
           // Added with the thread and steward checks; optional so a run journaled before them still replays.
           stalledThreads: Schema.optionalKey(Schema.Number),
+          threadCheckFailures: Schema.optionalKey(Schema.Number),
           orphanSubagents: Schema.optionalKey(Schema.Number),
           stewardFaults: Schema.optionalKey(Schema.Number),
           churnAlerts: Schema.optionalKey(Schema.Number),
@@ -2400,8 +2508,8 @@ workflow(
         if (payload?.proof) {
           const proofFound = yield* Effect.promise(() => scanThreadsProof(payload.proof!));
           const proofCount = candidateCountOf(proofFound);
-          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
-          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
+          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
+          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
         }
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
@@ -2419,6 +2527,8 @@ workflow(
           missedWakes: found.missedWakes,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
+          threadCheckFailures: found.threadCheckFailures,
+          threadCheckStreak: found.threadCheckStreak,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           churnTargets: found.churnTargets,
@@ -2444,6 +2554,7 @@ workflow(
           missedWakes: found.missedWakes,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
+          threadCheckFailures: found.threadCheckFailures,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           churnAlerts: found.churnAlerts,
@@ -2481,6 +2592,33 @@ workflow(
     // A proof run (see scanThreadsProof) ends here: no triage, no question, and no change to the real alerted file.
     if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount, triage: "skipped" };
 
+    // Open items (S1): paused runs are told to their owner, laddered, and carded at 12 h here, outside the candidate count. Only a complete scan reaches this step (the incomplete-approval
+    // branch above leaves `quietItems` out). processOpenItems never throws; a failure is a row and a result, so this step cannot pause the watchdog.
+    if (check.quietItems !== undefined) {
+      const p = watchdogPaths();
+      yield* step(
+        "process-open-items",
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, tracked: Schema.Number, sent: Schema.Number, carded: Schema.Number, cleared: Schema.Number }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(() =>
+            processOpenItems(Date.now(), {
+              runCmd: runIntentCommand,
+              sendToThread: (threadId: string, message: string) => sendToThread(runIntentCommand, threadId, message),
+              readThreadId: () => readThreadId(),
+              appendWorkflowRow,
+              logPath: LOG_PATH,
+              openItemsPath: p.openItemsPath,
+              t3Bin: p.t3Bin,
+              t3PausedListFile: p.t3PausedListFile,
+              t3QuestionsFile: p.t3QuestionsFile,
+              pendingAsks,
+              openDisabled: watchdogCheckOff("STEWARD_WATCHDOG_OPEN"),
+            }),
+          );
+        }),
+      );
+    }
+
     if (check.candidateCount === 0) {
       yield* step(
         "log-healthy",
@@ -2505,6 +2643,8 @@ workflow(
       missedWakes: check.missedWakes,
       incompleteApprovals: check.incompleteApprovals,
       stalledThreads: check.stalledThreads ?? 0,
+      threadCheckFailures: check.threadCheckFailures ?? 0,
+      threadCheckStreak: 0,
       orphanSubagents: check.orphanSubagents ?? 0,
       stewardFaults: check.stewardFaults ?? 0,
       churnAlerts: check.churnAlerts ?? 0,
@@ -2534,7 +2674,7 @@ workflow(
     // Four things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, a notice that could not be delivered or a run that had no thread to tell,
     // and a churning workflow target (the scan has already remembered it, so a quiet log here would lose the alert for good).
     // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
-    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
+    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A failed run the triage calls worse than info is not an info stop, so it still asks.
     if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0) {
       yield* step(
         "log-info-stop",

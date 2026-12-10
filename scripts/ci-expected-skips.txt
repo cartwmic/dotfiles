@@ -14,15 +14,6 @@ linux node::node-shared::dot_pi/private_agent/extensions/claude-compat-guard/gua
 linux tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
 linux tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
 linux tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI
-linux tests/agent-browser::test_launch_forms.LaunchForms.test_report_front_changes_per_launch_form macOS only: the frontmost-app steal is a macOS behavior
-linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_a_launches_hidden open is the macOS launch path
-linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_b_is_default_and_creates_first_window_over_cdp open is the macOS launch path
-linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_c_combines_hidden_and_no_startup_window open is the macOS launch path
-linux tests/agent-browser::test_launcher.LauncherTest.test_launch_form_plain_keeps_plain_open_flags open is the macOS launch path
-linux tests/agent-browser::test_launcher.LauncherTest.test_macos_app_bundle_launches_through_open_g_not_a_direct_exec open -g is the macOS launch path
-linux tests/agent-browser::test_no_focus_steal.NoFocusSteal.test_a_steal_at_launch_is_met_with_a_hand_back_attempt macOS only: the frontmost-app steal is a macOS behavior
-linux tests/agent-browser::test_no_focus_steal.NoFocusSteal.test_launch_creates_the_first_window_and_background_tabs_reach_the_agent_chrome macOS only: the frontmost-app steal is a macOS behavior
-linux tests/agent-browser::test_no_focus_steal.NoFocusSteal.test_the_frontmost_app_never_changes_across_launch_and_background_tabs macOS only: the frontmost-app steal is a macOS behavior
 linux tests/agent-docker::test_agent_docker.ApplyTest.test_personal_gets_the_config_and_links_that_resolve needs macOS, chezmoi and zsh
 linux tests/agent-docker::test_agent_docker.ApplyTest.test_work_gets_no_agent_docker_directory needs macOS, chezmoi and zsh
 linux tests/agent-events::test_config.GateTest.test_a_bad_value_stops_chezmoi_before_it_reads_anything_else the agent is managed on macOS only
@@ -138,10 +129,6 @@ linux tests/vouch::test_vouch.KitInterop.test_the_kits_store_conformance_suite_p
 macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
 macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
 macos tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI
-macos tests/agent-browser::test_launch_forms.LaunchForms.test_report_front_changes_per_launch_form opt-in probe: set AGENT_CHROME_PROBE=1 (starts real Chrome; run only while nobody is using the Mac)
-macos tests/agent-browser::test_launcher.LauncherTest.test_linux_without_wayland_display_uses_the_live_hyprland_instances_display session.sh decides liveness from /proc
-macos tests/agent-browser::test_login_unit.LoginUnitTest.test_unit_passes_systemd_analyze_when_available no systemd-analyze
-macos tests/agent-browser::test_login_unit.RestartJourneyTest.test_start_restart_many_times_restart_from_a_hand_started_chrome_and_stop needs a Linux user systemd manager and ss
 macos tests/agent-events::test_systemd.LoaderTest.test_a_timer_that_is_not_active_fails_the_apply_so_it_is_retried the loader runs only on Linux (uname -s gate)
 macos tests/agent-events::test_systemd.LoaderTest.test_a_timer_that_will_not_stop_fails_the_apply_and_keeps_the_units the loader runs only on Linux (uname -s gate)
 macos tests/agent-events::test_systemd.LoaderTest.test_disabled_stops_the_timer_and_removes_the_units the loader runs only on Linux (uname -s gate)

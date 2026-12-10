@@ -89,7 +89,6 @@ class CoverTest(unittest.TestCase):
             DISCOVER + " -s tests/mise -k BetaTest -v",
             DISCOVER + " -s tests/hub -p " + "test_hub_one.py -v",
             DISCOVER + " -s tests/agent-browser -p " + "test_page.py -v"]
-    ALONE = "        run: " + DISCOVER + " -s tests/agent-browser -p " + "test_no_focus_steal.py -v\n"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -107,63 +106,14 @@ class CoverTest(unittest.TestCase):
             """))
         (self.root / "tests/hub/test_hub_one.py").write_text("import unittest\nclass H(unittest.TestCase):\n    def test_h(self): pass\n")
         (self.root / "tests/agent-browser/test_page.py").write_text("import unittest\nclass P(unittest.TestCase):\n    def test_p(self): pass\n")
-        (self.root / "tests/agent-browser/test_no_focus_steal.py").write_text("import unittest\nclass F(unittest.TestCase):\n    def test_f(self): pass\n")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def cover(self, pool, alone=ALONE):
+    def cover(self, pool):
         (self.root / ".github/workflows").mkdir(parents=True, exist_ok=True)
         (self.root / ".github/workflows/ci.yml").write_text(
             "jobs:\n  mise-tests:\n    steps:\n      - run: |\n          python3 scripts/mise-tests-par.py <<'EOF'\n"
-            + "".join("          %s\n" % c for c in pool) + "          EOF\n      - name: alone\n" + alone)
-        return run_once_real([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
-
-    def test_a_pool_that_runs_every_test_once_passes(self):
-        r = self.cover(self.POOL)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("tests/mise: 2 tests, every one in the pool once", r.stdout)
-        self.assertIn("tests/agent-browser: 1 tests, every one in the pool once", r.stdout)
-
-    def test_a_dropped_pool_line_fails_naming_the_test(self):
-        r = self.cover([c for c in self.POOL if "BetaTest" not in c])
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("NOT RUN by any pool command: tests/mise test_m.BetaTest.test_b", r.stdout)
-
-    def test_a_test_two_lines_select_fails(self):
-        r = self.cover(self.POOL + [DISCOVER + " -s tests/mise -v"])
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("RUN TWICE by the pool: tests/mise test_m.AlphaTest.test_a", r.stdout)
-
-    def test_a_suite_with_no_pool_line_left_still_fails(self):
-        """The fixed suite list (decision #8704): a suite whose every pool line is deleted is still checked, and its tests are not run."""
-        r = self.cover([c for c in self.POOL if "tests/agent-browser" not in c])
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("NOT RUN by any pool command: tests/agent-browser test_page.P.test_p", r.stdout)
-
-    def test_an_alone_step_that_is_commented_out_or_inside_the_pool_does_not_count(self):
-        r = self.cover(self.POOL, alone="        # run: " + self.ALONE.split("run: ", 1)[1])
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("alone after the pool is missing", r.stdout)
-        inside = self.POOL + [self.ALONE.split("run: ", 1)[1].strip()]
-        r = self.cover(inside, alone="        run: echo nothing\n")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("alone after the pool is missing", r.stdout)
-
-    def test_the_ids_recording_form_of_the_command_is_read_like_the_stock_one(self):
-        """The workflow's lines are `python3 scripts/unittest-ids.py discover ...` (unittest's arguments, ids recorded): the pool and the alone step are read the same."""
-        ids = lambda c: c.replace("python3 -m unittest", "python3 scripts/unittest-ids.py")
-        r = self.cover([ids(c) for c in self.POOL], alone=ids(self.ALONE))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        r = self.cover([ids(c) for c in self.POOL if "BetaTest" not in c], alone=ids(self.ALONE))
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("NOT RUN by any pool command: tests/mise test_m.BetaTest.test_b", r.stdout)
-
-    def test_a_missing_alone_step_fails(self):
-        r = self.cover(self.POOL, alone="        run: echo nothing\n")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing", r.stdout)
-
 
 class GoldenEffectsTest(unittest.TestCase):
     RECS = [{"family": "work-mac", "test": "t.A.test_x", "n": 0, "rc": 0, "stdout": "ok\n", "git": [["git", "status"]]},

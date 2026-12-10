@@ -36,7 +36,7 @@ const scheduled = JSON.parse(process.argv[6]);
 const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const reminders = JSON.parse(process.argv[10]);
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : reminders.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : reminders.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
 // rows paused on Michael's word: steward-obligations (paused by hand 2026-12-08 until the settle fix is live; remove on 2026-12-10)
 const paused = ['steward-obligations'];
 for (const name of paused) if (!scheduled.includes(name)) fail(`paused row not in the schedule list: ${name}`);
@@ -114,7 +114,7 @@ for (const entryName of shippedNames) {
 const stewardRes = await runAsync('steward-token-efficiency', {});
 if (stewardRes.result.outcome !== 'healthy' && stewardRes.result.outcome !== 'flagged') fail(`steward-token-efficiency failed under strict mock: ${JSON.stringify(stewardRes.result)}`);
 
-// 4. change: a full shared-bar run, models from seats/models.json, Owner Intent verbatim, isolated worktree
+// 4. change: a full shared-bar run, models from ~/.config/agent-harness/seat-models.json, Owner Intent verbatim, isolated worktree
 const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
@@ -128,7 +128,7 @@ dropWorktree(tmpRepo, changeRes);
 if (!stepNames.includes('check-plan')) fail('change with an ownerIntent did not run the journaled check-plan step');
 if (stepNames.indexOf('check-plan') < stepNames.indexOf('log-explore') || stepNames.indexOf('check-plan') > stepNames.indexOf('mark-plan-check-start')) fail('check-plan must run after explore-and-plan and before the reviewers');
 same(intentCaptured('messages'), sentinelIntent, 'agent-check intent was given the owner intent verbatim');
-same(intentCaptured('delivered'), 'VERDICT: PASS', 'agent-check intent was given the proposed plan');
+same(intentCaptured('delivered'), passReply('explore-and-plan'), 'agent-check intent was given the proposed plan');
 same(intentCaptured('asks'), 'test goal', 'agent-check intent was given the goal as the asks');
 if (intentCalls().length !== 1 || !/--turn-key change:f1-test\b/.test(intentCalls()[0]) || /--model/.test(intentCalls()[0])) fail(`unexpected agent-check intent call: ${JSON.stringify(intentCalls())}`);
 if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'check-plan' && r.outcome === 'passed' && typeof r.duration_ms === 'number')) fail('change did not log the check-plan outcome');
@@ -160,7 +160,7 @@ if (!probeRow) fail('change did not log the explore-and-plan result-keys probe r
 else {
   same(probeRow.keys, ['thread', 'value'], 'the result-keys probe row lists the planner result key names');
   same(Object.keys(probeRow).sort(), ['keys', 'outcome', 'run', 'stage', 'utc', 'workflow'], 'the result-keys probe row has only the expected fields');
-  if (JSON.stringify(probeRow).includes('VERDICT: PASS')) fail('the result-keys probe row leaked planner text');
+  if (['What changes', 'planned test change'].some((s) => JSON.stringify(probeRow).includes(s))) fail('the result-keys probe row leaked planner text');
 }
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
@@ -245,6 +245,136 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+STAGE_COST = r"""
+runScenario(async () => {
+const repo = newRepo();
+script.reply = passReply;
+const near = (a, b, what) => { if (typeof a !== 'number' || Math.abs(a - b) > 1e-9) fail(`${what}: expected ${b}, got ${a}`); };
+const rowsOf = (runId) => logRows().filter((x) => x.workflow === 'change' && x.t3_run === runId);
+const usageOf = (runId) => rowsOf(runId).filter((x) => x.outcome === 'usage');
+const totalOf = (runId) => rowsOf(runId).filter((x) => x.outcome === 'total');
+const recordOf = (name) => JSON.parse(fs.readFileSync(path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`), 'utf8'));
+const oneReviewer = () => { process.env.SEAT_MODELS_PATH = seatFile((m) => { m.reviewers = [m.reviewers[1]]; }); };
+const bothReviewers = () => { process.env.SEAT_MODELS_PATH = modelsPath; };
+const FIXED = [10, 20, 100, 5, 7, 0.5, 0.25, 0.75, null, false];
+const numbers = (x) => [x.input_tokens, x.output_tokens, x.cache_read_tokens, x.cache_write_5m_tokens, x.cache_write_1h_tokens, x.cost_usd, x.advisor_cost_usd, x.cost_total_usd, x.usage_reason, x.incomplete];
+
+// 0. harness self-test: Effect.all waits on an effect that yields a promise and returns the plain array, in order
+const allOut = await runEffectSync(Effect.gen(function* () {
+  return yield* Effect.all([Effect.gen(function* () { return 1; }), Effect.gen(function* () { return yield* Effect.promise(() => Promise.resolve().then(() => 2)); }), Effect.gen(function* () { return 3; })], { concurrency: 'unbounded' });
+}));
+same(allOut, [1, 2, 3], 'Effect.all over [sync, promise, sync] returns the three values in order');
+
+// 1. every agent stage writes one `usage` row keyed by t3_run, the total row is apart from them, and the record carries the same total
+setUsage('ok');
+const ok = await runAsync('change', changePayload(repo));
+dropWorktree(repo, ok.result);
+same(ok.result.outcome, 'completed', 'a run with usage logging completes');
+const u = usageOf(ok.runId);
+same(u.map((x) => x.stage).sort(), ok.calls.map((c) => c.name).sort(), 'one usage row per agent call (explore, plan checks, build, check-ins, diff reviews, closeout reviews)');
+for (const x of u) {
+  same(numbers(x), FIXED, `the usage row of ${x.stage}`);
+  if (!x.thread || !String(x.thread).startsWith('thr-')) fail(`the usage row of ${x.stage} has no thread: ${JSON.stringify(x.thread)}`);
+  if (typeof x.reader_ms !== 'number') fail(`${x.stage}: no reader_ms`);
+  same(x.by_rate[0].rate_key, 'claude-sonnet-5-5', `${x.stage}: by_rate shows its working`);
+  if (x.duration_ms !== undefined) fail(`${x.stage}: a usage row carries no duration_ms`);
+}
+same(usageCallsFor(u), true, 'the reader was asked for each stage thread');
+function usageCallsFor(rows) { const calls = usageCalls(); return rows.every((x) => calls.some((c) => c === `thread ${x.thread} --json`)); }
+const tot = totalOf(ok.runId);
+same(tot.length, 1, 'one usage-total row');
+same([tot[0].stage, tot[0].outcome], ['usage-total', 'total'], 'the total row is not a usage row');
+same([tot[0].stages, tot[0].stages_null, tot[0].stages_incomplete, tot[0].null_reasons], [u.length, 0, 0, {}], 'the total counts every stage and none null');
+near(tot[0].cost_total_usd, 0.75 * u.length, 'total cost_total_usd');
+near(tot[0].cost_usd, 0.5 * u.length, 'total cost_usd');
+near(tot[0].input_tokens, 10 * u.length, 'total input_tokens');
+const rec = recordOf(ok.result.name);
+same([rec.usage.stages, rec.usage.cost_total_usd], [u.length, tot[0].cost_total_usd], 'the change record has the same total');
+
+// 2. two runs with the same name and different t3_run do not mix
+const payload2 = changePayload(repo);
+const rA = await runAsync('change', payload2);
+dropWorktree(repo, rA.result);
+const rB = await runAsync('change', { ...payload2, planeItem: `WORK-${900 + Math.floor(Math.random() * 90)}`, branch: undefined });
+dropWorktree(repo, rB.result);
+for (const r of [rA, rB]) same(usageOf(r.runId).length, r.calls.length, `run ${r.runId}: usage rows equal its agent calls`);
+
+// 3. a reader that says the thread is not Claude's keeps that reason; one that fails, prints junk or hangs gives its own reason; none changes the outcome and every number is null, never 0
+oneReviewer();
+for (const [mode, reason] of [['gemini', 'provider-not-claude'], ['fail', 'reader-failed'], ['junk', 'reader-bad-json'], ['hang', 'timeout']]) {
+  setUsage(mode);
+  if (mode === 'hang') process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '700';
+  const r = await runAsync('change', changePayload(repo));
+  process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '1500';
+  dropWorktree(repo, r.result);
+  same(r.result.outcome, 'completed', `the reader says ${mode}: the run still completes`);
+  const rows = usageOf(r.runId);
+  same(rows.length, r.calls.length, `${mode}: one row per agent call`);
+  for (const x of rows) {
+    same(numbers(x), [null, null, null, null, null, null, null, null, reason, false], `${mode}: ${x.stage} is null with its reason`);
+  }
+  const t = totalOf(r.runId)[0];
+  same([t.stages, t.stages_null, t.null_reasons], [rows.length, rows.length, { [reason]: rows.length }], `${mode}: the total names the nulls`);
+}
+bothReviewers();
+setUsage('ok');
+
+// 4. a run that ends early writes a total with no stages; a failing review still writes the full total
+process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
+const early = await runAsync('change', changePayload(repo));
+same(early.result.outcome, 'config-failed', 'an early end');
+bothReviewers();
+same(totalOf(early.runId).map((x) => [x.stages, x.cost_total_usd]), [[0, 0]], 'an early end writes a zero-stage total');
+script.reply = (name) => (name.startsWith('diff-review-neon') ? 'VERDICT: FAIL\nnope' : passReply(name));
+const failed = await runAsync('change', changePayload(repo));
+dropWorktree(repo, failed.result);
+script.reply = passReply;
+same(failed.result.outcome, 'review-failed', 'a failing review');
+same(totalOf(failed.runId).map((x) => x.stages), [usageOf(failed.runId).length], 'a failing review still writes its total');
+
+// 5. a replay rebuilds the ledger from the journal: the stages run before the stop are counted once, and the total covers both passes
+const rp = changePayload(repo);
+script.suspendAt = (n) => n === 'implement';
+try { await runAsync('change', rp, 'sc-replay'); fail('the run did not suspend'); } catch (e) { if (!e || e.suspended !== true) throw e; }
+script.suspendAt = null;
+const journal = JSON.parse(JSON.stringify(script.journal));
+const outcomes = JSON.parse(JSON.stringify(script.agentOutcomes));
+const before = usageOf('sc-replay').length;
+if (before < 3) fail(`expected usage rows for explore and the plan checks before the stop, got ${before}`);
+script.replayJournal = journal;
+script.agentReplay = outcomes;
+let replayed;
+try { replayed = await runAsync('change', rp, 'sc-replay'); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, replayed.result);
+const stages = usageOf('sc-replay').map((x) => x.stage);
+same(new Set(stages).size, stages.length, 'a replay writes no stage row twice');
+same(totalOf('sc-replay').map((x) => x.stages), [stages.length], 'the total covers the stages of both passes');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+STAGE_LIMITS = r"""
+runScenario(async () => {
+// workflow_clients/stage-limits.ts, loaded by the workflow loader. The 13 values are written here a third time, as plain numbers: a limit changes only when this table says so.
+const want = { explore: 15, planCheck: 10, revise: 15, prepare: 5, implement: 30, slice: 30, checkin: 15, diffReview: 15, closeoutReview: 15, fix: 30, vouchRead: 20, vouchRepair: 20, vouchSecondRead: 20 };
+for (const [key, minutes] of Object.entries(want)) {
+  const lim = stageLimitsMod.stageLimit(key);
+  same([lim.minutes, lim.timeout, lim.ms], [minutes, `${minutes} minutes`, minutes * 60000], `stage ${key}`);
+  same(lim.line, `Time limit: ${minutes} minutes for this stage, with no extension. All ${minutes} were left when the stage started. No run-wide deadline shortens it.`, `stage ${key} line`);
+}
+let threw = '';
+try { stageLimitsMod.stageLimit('nope'); } catch (e) { threw = String(e.message); }
+if (!threw.includes('unknown stage nope')) fail(`an unknown stage must throw, got "${threw}"`);
+// a builder is told to start no new suite 5 minutes before its limit: 30 gives 25
+same([stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('implement')), stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('fix'))], [25, 25], 'suite stop minutes');
+// the table in the harness (EXPECTED_STAGE_LIMITS) has the same 13 keys, so no stage escapes the per-call check
+same(EXPECTED_STAGE_LIMITS.map(([, k, m]) => [k, m]).sort(), Object.entries(want).sort(), 'the per-call table and this table agree');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 NOTIFY = r"""
 runScenario(async () => {
 const repo = newRepo();
@@ -265,7 +395,7 @@ dropWorktree(repo, completed.result);
 expectNotice('completed', completed, 'completed');
 if (!completed.result.worktreePath || !endNotices(completed.result.name)[0].stdin.includes(`Worktree: ${completed.result.worktreePath}`)) fail('the completed notice does not name the worktree');
 
-script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : 'VERDICT: PASS');
+script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : passReply(name));
 // a failing review is a churn stop now: the first round fixes, the second judge call (no progress) asks the owner, who aborts
 script.answer = (name) => (name.startsWith('repair-stop') ? 'abort' : 'approve');
 const reviewFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
@@ -281,7 +411,7 @@ const verifyFailed = await runAsync('change', changePayload(repo, { notifyThread
 dropWorktree(repo, verifyFailed.result);
 expectNotice('verify-failed', verifyFailed, 'verify-failed');
 
-script.answer = () => 'revise';
+script.answer = () => 'stop'; // `revise` now sends the plan back to the planner, so a run that always answered it would never end
 expectNotice('rejected', await runAsync('change', changePayload(repo, { notifyThreadId: NOTE, bar: 'shared' })), 'rejected');
 script.answer = () => 'approve';
 
@@ -359,6 +489,7 @@ const allBefore = allCalls.length;
 const ok = await runAsync('change', changePayload(repo, { slices: slicePair, verifyCommand: 'test -f api.txt && test -f ui.txt' }));
 same(names(ok.calls, 'implement'), ['implement-slice-1-api', 'implement-slice-2-ui'], 'one builder per slice, no whole-change builder');
 if (ok.result.outcome !== 'completed') fail(`two clean slices: ${JSON.stringify(ok.result)}`);
+for (const c of ok.calls.filter((x) => x.name.startsWith('implement-slice-'))) if (!c.opts.brief.includes(`agent-report '${c.opts.title.split(': ').pop()}' '${c.name}' builder "one line"`)) fail(`${c.name}: the slice brief carries the report line with the run name and its own stage: ${c.opts.brief}`);
 const dirs = sliceWorktrees(ok.calls);
 if (new Set(dirs).size !== 2 || dirs.includes(ok.result.worktreePath)) fail(`each slice needs its own worktree apart from the run's: ${JSON.stringify(dirs)}`);
 for (const d of dirs) if (!fs.existsSync(d)) fail(`slice worktree ${d} is T3's to clean, not the workflow's: it must still be there`);
@@ -450,6 +581,9 @@ same(lost.result.outcome, 'slice-worktree-failed', 'a slice worktree T3 does not
 if (lost.calls.some((c) => /^(checkin|diff-review|verify)/.test(c.name))) fail('a run with a lost slice worktree was reviewed');
 if (!logRows().some((x) => x.run === lost.result.name && x.stage === 'end' && x.outcome === 'slice-worktree-failed')) fail('no slice-worktree-failed end row');
 script.loseWorktree = null;
+// the stage limits shown to a slice run's agents (check 2 of the plan runs on every call); the slice stage's rows carry its limit
+expectLimitsSeen(['prepare', 'slice'], 'slices');
+limitRows('implement-slices', 1800000, 'slices');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -769,7 +903,7 @@ const neonFixture = `Requested model gemini-4-neon; the provider reported runnin
 
 // a reviewer that fails the plan: one auto-revise by the planner, the same checks again on the revised plan, then the run goes on
 reset();
-scripted({ 'explore-and-plan': 'PLAN-V1', 'revise-plan-r1': 'PLAN-V2-REVISED', 'plan-check-opus': opusFixture, 'plan-check-neon': neonFixture });
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-REVISED'), 'plan-check-opus': opusFixture, 'plan-check-neon': neonFixture });
 let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 let r = await done(p);
 same(r.result.outcome, 'completed', 'a revised plan that then passes');
@@ -814,7 +948,7 @@ for (const answer of [{ choice: 'override', reason: '  ' }, 'override']) {
 
 // the plan loop has no cap of one: while the judge sees progress the planner keeps revising; the first churn (or a judge that cannot tell) asks the owner, naming why the loop stopped
 reset();
-scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => `PLAN-${n}` });
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => validPlan(`PLAN-${n}`) });
 script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
 queueChurn('progress', 'progress');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
@@ -1051,7 +1185,7 @@ for (const [what, edit, wantQuote] of [['the journal as it is', (j) => j, true],
 
 // the shared bar: the approve-plan prompt carries the absolute path of the readable plan and the verdicts, and the file holds the plan
 reset();
-scripted({ 'explore-and-plan': 'PLAN-SHARED-SENTINEL' });
+scripted({ 'explore-and-plan': validPlan('PLAN-SHARED-SENTINEL') });
 p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 r = await done(p);
 same(r.result.outcome, 'completed', 'shared bar');
@@ -1060,6 +1194,385 @@ const title = asks[0].opts.title;
 if (!path.isAbsolute(artifactOf(p.name)) || !title.includes(artifactOf(p.name))) fail(`the approval does not name the artifact path: ${title}`);
 for (const want of ['opus PASS', 'neon PASS', 'blockers: 0']) if (!title.includes(want)) fail(`the approval prompt lacks "${want}": ${title}`);
 if (!fs.readFileSync(artifactOf(p.name), 'utf8').includes('PLAN-SHARED-SENTINEL')) fail('the artifact lacks the plan');
+// the stage limits: every stage this scenario ran showed its limit (checked on each call), and the stage rows carry it
+expectLimitsSeen(['explore', 'planCheck', 'revise', 'implement', 'checkin', 'diffReview'], 'change-gate');
+limitRows('explore-and-plan', 900000, 'change-gate');
+limitRows('plan-check', 600000, 'change-gate');
+limitRows('implement', 1800000, 'change-gate');
+limitRows('diff-review', 900000, 'change-gate');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+CHANGE_PLAN_FILE = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+// The plan lives in the run's plan file (#1581). Here the scenario writes it itself (script.manualPlanFile), so the chat reply and the file can differ.
+const INTENT_TEXT = 'OWNER-INTENT-PLAN-FILE-SENTINEL';
+const plans = path.join(process.env.HOME, '.claude', 'plans');
+const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
+const briefOf = (r, n) => { const c = r.calls.find((x) => x.name === n); return c ? c.opts.brief : ''; };
+const fresh = () => { reset(); script.manualPlanFile = true; };
+// A journaled step decodes against the schema the code registered for it (stepReturns), as a replayed journal would be read. No schema registered is a failure, not a pass.
+const decodes = (step) => { if (!stepReturns[step]) return false; try { decodeReply(stepReturns[step], script.journal[step], step); return true; } catch { return false; } };
+const putPlan = (ctx, text) => fs.writeFileSync(ctx.planFile, text, 'utf8');
+const PLAN_V1 = validPlan('PLAN-V1 the first full plan. ' + 'a'.repeat(400));
+const FILE_PLAN = validPlan('FILE-PLAN-SENTINEL a full revised plan. ' + 'f'.repeat(400));
+const LONG_REPLY = 'LONG-REPLY-SENTINEL ' + 'x'.repeat(5500);
+
+// 1. the revise round leaves the file as it was: one retry under revise-plan-r1-file, then the loud end; no reviewer or builder runs after it
+fresh();
+scripted({
+  'explore-and-plan': (n, o, ctx) => { putPlan(ctx, PLAN_V1); return 'Plan written.'; },
+  'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+  'revise-plan-r1': 'Revised in chat only.',
+  'revise-plan-r1-file': 'Revised in chat only, again.',
+});
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+let r = await done(p);
+same(r.result.outcome, 'plan-file-failed', 'unchanged after the retry: the run ends loudly');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r1-file'], 'exactly one retry');
+same(names(r.calls).filter((n) => /^plan-check-.*-r1$/.test(n) || n === 'implement'), [], 'no review or build after the unchanged file');
+same(plannerRows(p.name).map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', 'failed:unchanged', false], ['revise-r1-file', 'failed:unchanged', true]], 'the planner-reply rows');
+same(plannerRows(p.name)[2].retry_reason, 'failed:unchanged', 'the retry names why it ran');
+same(endRows(p.name), ['plan-file-failed'], 'an end row');
+if (!r.result.summary.includes('could not be used as the plan') || r.result.summary.includes('undefined')) fail(`the end summary: ${r.result.summary}`);
+if (fs.existsSync(artifactOf(p.name))) fail('an artifact was written from an unrevised plan');
+
+// 1b. the journaled plan-file steps decode against their schemas: the writes, the reads, the unchanged read and its retry. A 5-field read from #1654 decodes too, and a read without replyChars is refused.
+for (const step of ['write-plan-file-x', 'read-plan-file-x', 'write-plan-file-r1', 'read-plan-file-r1', 'write-plan-file-r1-file', 'read-plan-file-r1-file']) same(decodes(step), true, `${step}: the journaled return decodes against its schema`);
+same(script.journal['read-plan-file-r1'].outcome, 'failed:unchanged', 'the unchanged revise read is journaled as failed:unchanged');
+same(script.journal['read-plan-file-r1-file'].outcome, 'failed:unchanged', 'the unchanged retry read is journaled as failed:unchanged');
+const oldRead = { outcome: 'plan-file', text: 'PLAN', path: '/x/change-a.md', replyChars: 4, fileChars: 4 };
+let oldThrew = false;
+try { decodeReply(stepReturns['read-plan-file-x'], oldRead, 'old read'); } catch { oldThrew = true; }
+same(oldThrew, false, 'a 5-field read as #1654 wrote it decodes');
+const noReplyChars = { ...oldRead };
+delete noReplyChars.replyChars;
+let guardThrew = false;
+try { decodeReply(stepReturns['read-plan-file-x'], noReplyChars, 'bad read'); } catch { guardThrew = true; }
+same(guardThrew, true, 'the guard: a read without replyChars is refused');
+
+// 2. the revise turn leaves the file unchanged, empty or missing: the retry puts the plan back and its revised file is the plan
+for (const how of ['unchanged', 'empty', 'missing']) {
+  fresh();
+  scripted({
+    'explore-and-plan': (n, o, ctx) => { putPlan(ctx, PLAN_V1); return 'Plan written.'; },
+    'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+    'revise-plan-r1': (n, o, ctx) => {
+      if (how === 'empty') fs.writeFileSync(ctx.planFile, '', 'utf8');
+      if (how === 'missing') fs.rmSync(ctx.planFile, { force: true });
+      return 'Revised in chat only.';
+    },
+    'revise-plan-r1-file': (n, o, ctx) => { putPlan(ctx, FILE_PLAN); return 'Revised.'; },
+  });
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'completed', `${how}: the retry writes the plan and the run completes`);
+  same(plannerRows(p.name).map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', `failed:${how}`, false], ['revise-r1-file', 'plan-file', true]], `${how}: the planner-reply rows`);
+  const retryBrief = briefOf(r, 'revise-plan-r1-file');
+  if (!retryBrief.includes('does not hold the revised plan') || !retryBrief.includes(PLAN_V1)) fail(`${how}: the retry brief lacks the notice or the plan`);
+  if (!briefOf(r, 'implement').includes('FILE-PLAN-SENTINEL')) fail(`${how}: the builder did not get the file plan`);
+}
+
+// 3. the explore turn leaves a file that cannot be used: the run ends before agent-check, any reviewer or any publish
+const EXPLORE_FAILS = [
+  ['missing', 'failed:missing', (ctx) => fs.rmSync(ctx.planFile, { force: true })],
+  ['empty', 'failed:empty', (ctx) => fs.writeFileSync(ctx.planFile, '', 'utf8')],
+  ['whitespace only', 'failed:empty', (ctx) => fs.writeFileSync(ctx.planFile, '  \n\t\n', 'utf8')],
+  ['outside, symlink to a sibling with a shared prefix', 'failed:outside', (ctx) => {
+    const o = path.join(process.env.HOME, '.claude', 'plans-other'); fs.mkdirSync(o, { recursive: true }); fs.writeFileSync(path.join(o, 'x.md'), FILE_PLAN);
+    fs.rmSync(ctx.planFile, { force: true }); fs.symlinkSync(path.join(o, 'x.md'), ctx.planFile);
+  }],
+  ['outside, symlink to a subfolder', 'failed:outside', (ctx) => {
+    const sub = path.join(plans, 'sub'); fs.mkdirSync(sub, { recursive: true }); fs.writeFileSync(path.join(sub, 'x.md'), FILE_PLAN);
+    fs.rmSync(ctx.planFile, { force: true }); fs.symlinkSync(path.join(sub, 'x.md'), ctx.planFile);
+  }],
+  ['unreadable (a folder where the plan file is)', 'failed:unreadable', (ctx) => { fs.rmSync(ctx.planFile, { force: true }); fs.mkdirSync(ctx.planFile); }],
+];
+for (const [what, want, spoil] of EXPLORE_FAILS) {
+  fresh();
+  scripted({ 'explore-and-plan': (n, o, ctx) => { spoil(ctx); return 'Plan written.'; } });
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'plan-file-failed', `${what}: the run ends`);
+  same(names(r.calls), ['explore-and-plan'], `${what}: no agent-check, reviewer or builder after the file`);
+  same(plannerRows(p.name).map((x) => [x.call, x.outcome]), [['explore', want]], `${what}: the planner-reply row`);
+  same(endRows(p.name), ['plan-file-failed'], `${what}: an end row`);
+  if (fs.existsSync(artifactOf(p.name))) fail(`${what}: an artifact was written`);
+  same(decodes('read-plan-file-x'), true, `${what}: the journaled read decodes against its schema`);
+}
+
+// 3b. the plan file cannot be prepared before the explore turn (a file is where the plans folder is): the write names its outcome, no planner runs, and there is no planner-reply row because no turn ran
+fresh();
+fs.rmSync(plans, { recursive: true, force: true });
+fs.writeFileSync(plans, 'a file where the plans folder is', 'utf8');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+fs.rmSync(plans, { force: true });
+fs.mkdirSync(plans, { recursive: true });
+same(r.result.outcome, 'plan-file-failed', 'before explore: the run ends loudly');
+same(names(r.calls), [], 'before explore: no planner call');
+same(plannerRows(p.name), [], 'before explore: no planner-reply row, as no turn ran');
+same(endRows(p.name), ['plan-file-failed'], 'before explore: an end row');
+if (!r.result.summary.includes('could not be prepared before the planner turn') || r.result.summary.includes('undefined')) fail(`before explore: the summary: ${r.result.summary}`);
+same(decodes('write-plan-file-x'), true, 'before explore: the write return decodes against its schema');
+same(script.journal['write-plan-file-x'].outcome, 'failed:unreadable', 'before explore: a file where the folder is cannot be written');
+
+// 3c. the plan file is swapped after the reviewers and before the revise turn: the write refuses a symlink or a folder in its place, so no revise turn runs
+const SWAPS = [
+  ['a symlink to a sibling file', 'failed:outside', (file) => {
+    const o = path.join(process.env.HOME, '.claude', 'plans-other'); fs.mkdirSync(o, { recursive: true }); fs.writeFileSync(path.join(o, 'x.md'), FILE_PLAN);
+    fs.rmSync(file, { force: true }); fs.symlinkSync(path.join(o, 'x.md'), file);
+  }],
+  ['a folder where the plan file is', 'failed:unreadable', (file) => { fs.rmSync(file, { force: true }); fs.mkdirSync(file); }],
+];
+for (const [what, want, swap] of SWAPS) {
+  fresh();
+  let planPath = '';
+  scripted({
+    'explore-and-plan': (n, o, ctx) => { planPath = ctx.planFile; putPlan(ctx, PLAN_V1); return 'Plan written.'; },
+    'plan-check-neon': () => { swap(planPath); return 'VERDICT: FAIL\nneeds more'; },
+  });
+  p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+  r = await done(p);
+  same(r.result.outcome, 'plan-file-failed', `before revise, ${what}: the run ends loudly`);
+  same(names(r.calls).filter((n) => n.startsWith('revise-plan')), [], `before revise, ${what}: the planner is not called to revise`);
+  same(plannerRows(p.name).map((x) => [x.call, x.outcome]), [['explore', 'plan-file']], `before revise, ${what}: no planner-reply row for the revise`);
+  same(endRows(p.name), ['plan-file-failed'], `before revise, ${what}: an end row`);
+  if (!r.result.summary.includes('could not be prepared before the planner turn') || !r.result.summary.includes(want) || r.result.summary.includes('undefined')) fail(`before revise, ${what}: the summary: ${r.result.summary}`);
+  same(decodes('write-plan-file-r1'), true, `before revise, ${what}: the write return decodes against its schema`);
+  same(script.journal['write-plan-file-r1'].outcome, want, `before revise, ${what}: the write is refused as ${want}`);
+  if (what.startsWith('a symlink') && fs.readFileSync(path.join(process.env.HOME, '.claude', 'plans-other', 'x.md'), 'utf8') !== FILE_PLAN) fail('the write followed the symlink out of the plans folder');
+}
+
+// 4. a long chat reply does not replace the file's plan, at explore or at revise; the reply is logged by its length
+fresh();
+scripted({
+  'explore-and-plan': (n, o, ctx) => { putPlan(ctx, PLAN_V1); return LONG_REPLY; },
+  'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+  'revise-plan-r1': (n, o, ctx) => { putPlan(ctx, FILE_PLAN); return LONG_REPLY; },
+});
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'long replies: the run completes on the files');
+if (!briefOf(r, 'implement').includes('FILE-PLAN-SENTINEL') || briefOf(r, 'implement').includes('LONG-REPLY-SENTINEL')) fail('the long reply became the plan');
+same(plannerRows(p.name).map((x) => [x.call, x.outcome, x.reply_chars > 5000]), [['explore', 'plan-file', true], ['revise-r1', 'plan-file', true]], 'long replies are logged, not used');
+
+// 5. the planner's briefs name the plan file in the plans folder, say the reply is ignored, and carry no old rule
+for (const n of ['explore-and-plan', 'revise-plan-r1']) {
+  const b = briefOf(r, n);
+  const m = /^Plan file: (.+)$/m.exec(b);
+  if (!m || path.dirname(m[1]) !== plans) fail(`${n}: no Plan file line in the plans folder`);
+  if (!b.includes('ignored as plan text')) fail(`${n}: the brief does not say the reply is ignored`);
+  if (b.includes('Your final message IS the plan') || b.includes('reply with the full revised plan')) fail(`${n}: the brief still says the reply is the plan`);
+}
+
+// 6. replay: the journaled read is not repeated, and a replay does not write the plan file again
+reset();
+let seenFile = '';
+scripted({ 'explore-and-plan': (n, o, ctx) => { seenFile = ctx.planFile; return validPlan('REPLAY-PLAN-SENTINEL ' + 'q'.repeat(300)); } });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+script.suspendAt = (n) => n === 'plan-check-opus';
+let first;
+try { first = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(first.suspended, true, 'the run suspends at the first reviewer');
+const journal = script.journal;
+if (!journal['read-plan-file-x'] || !journal['read-plan-file-x'].text.includes('REPLAY-PLAN-SENTINEL')) fail(`the read is not journaled: ${JSON.stringify(journal['read-plan-file-x'])}`);
+fs.rmSync(seenFile);
+script.replayJournal = JSON.parse(JSON.stringify(journal));
+// the planner's turn is journaled by T3: the replay returns its outcome and does not run the planner again
+script.agentReplay = JSON.parse(JSON.stringify(script.agentOutcomes));
+let again;
+try { again = await runAsync('change', p, first.runId); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, again.result);
+same(again.result.outcome, 'completed', 'replay after the plan file is gone');
+if (fs.existsSync(seenFile)) fail('the replay wrote the plan file again');
+if (!briefOf(again, 'implement').includes('REPLAY-PLAN-SENTINEL')) fail('the replay did not use the journaled plan text');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+# The planner's real reply in run readable-docs-recall-r2b (copied verbatim from /tmp/gard-wave1/plan-note-intent.md): a stop hook's answer that replaced the revised plan (#1581).
+R2B_NOTE = r"""The hook flagged the numbers in my last reply, so here is where each one comes from.
+
+- **351 and 470 candidate files:** these are the reviewer's counts under the plan's exclusion rules. I didn't recount them or run `--uncited`. The plan treats them as a rough scale and tells the builder to report the real counts.
+- **1,497 words in `SKILL.md`, cap under 1,500:** these come from the earlier plan and the cap in `test_skill_docs.py:40`. I didn't recount them this turn.
+- **About 120 words for step 5b:** this is my estimate, not a measurement. The builder will see the real count when the cap test runs.
+- **Gap budget, 5,900 of 6,000 words:** the parts are 1,000 (Part 1) + 600 (A3) + 3,900 (A4 and on) + 400 (gap section) = 5,900. This assumes the gap section is carved out of the 6,000-word whole-guide budget, not added to it.
+
+None of this has been tested. No code has been written or run, and the plan still waits for approval."""
+
+
+CHANGE_PLAN_FILE_R2B = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-R2B-SENTINEL';
+const plannerRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'planner-reply');
+const INITIAL_PLAN = validPlan('INITIAL-PLAN-SENTINEL a full first plan. ' + 'i'.repeat(1800));
+const REVISED_FILE_PLAN = validPlan('REVISED-FILE-PLAN-SENTINEL a full revised plan, every section. ' + 'v'.repeat(1800));
+const R2B_NOTE = """ + json.dumps(R2B_NOTE) + r""";
+let seenExplorePlanFile = '';
+let seenRevisePlanFile = '';
+script.manualPlanFile = true;
+// The planner writes the plan to its plan file and answers in chat. Before #1581 there is no plan file: the plan is the reply.
+scripted({
+  'explore-and-plan': (n, o, ctx) => {
+    seenExplorePlanFile = ctx.planFile;
+    if (!ctx.planFile) return INITIAL_PLAN;
+    fs.writeFileSync(ctx.planFile, INITIAL_PLAN, 'utf8');
+    return 'Wrote initial plan to file.';
+  },
+  'plan-check-neon': 'VERDICT: FAIL\nneeds more',
+  'revise-plan-r1': (n, o, ctx) => {
+    seenRevisePlanFile = ctx.planFile;
+    if (ctx.planFile) fs.writeFileSync(ctx.planFile, REVISED_FILE_PLAN, 'utf8');
+    return R2B_NOTE;
+  },
+});
+const p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+const r = await done(p);
+const briefOf = (n) => { const c = r.calls.find((x) => x.name === n); return c ? c.opts.brief : ''; };
+for (const rev of ['plan-check-opus-r1', 'plan-check-neon-r1']) {
+  const b = briefOf(rev);
+  if (!b.includes('REVISED-FILE-PLAN-SENTINEL') || b.includes('The hook flagged the numbers in my last reply')) fail(`${rev}: reviewers see the r2b note instead of REVISED-FILE-PLAN-SENTINEL`);
+}
+same(Boolean(seenExplorePlanFile && seenRevisePlanFile), true, 'both planner turns were given a plan file');
+same(r.result.outcome, 'completed', 'the run completes on the plan in the file');
+same(intentCaptured('delivered').includes('REVISED-FILE-PLAN-SENTINEL'), true, 'agent-check got the file plan');
+same(intentCaptured('delivered').includes('The hook flagged'), false, 'agent-check never got the note');
+if (!briefOf('implement').includes('REVISED-FILE-PLAN-SENTINEL') || briefOf('implement').includes('The hook flagged')) fail('the builder did not get the file plan');
+const art = fs.readFileSync(artifactOf(p.name), 'utf8');
+if (!art.includes('REVISED-FILE-PLAN-SENTINEL') || art.includes('The hook flagged')) fail('the readable artifact does not show the file plan');
+if (names(r.calls).includes('revise-plan-r1-file')) fail('the file retry ran although the plan file was written');
+const rows = plannerRows(p.name);
+same(rows.map((x) => [x.outcome, x.call]), [['plan-file', 'explore'], ['plan-file', 'revise-r1']], 'a planner-reply row per planner call');
+same(rows[1].reply_chars, R2B_NOTE.trim().length, 'the note is logged by length and not used');
+if (!rows.every((x) => x.run_id && x.path && x.file_bytes > 0)) fail('the planner-reply rows lack run_id, path or file_bytes');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+CHANGE_OWNER_REVISE = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-REVISE-SENTINEL';
+const REASON = 'OWNER-REASON-SENTINEL make step 2 smaller';
+const ownerAnswers = (...seq) => { const left = [...seq]; script.answer = (n) => (n.startsWith('approve-plan') ? left.shift() ?? 'approve' : n.startsWith('plan-blockers') ? 'stop' : 'approve'); };
+const brief = (r, n) => r.calls.find((c) => c.name === n).opts.brief;
+const gateRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'plan-gate');
+const approvalRows = (name) => logRows().filter((x) => x.run === name && x.stage === 'plan-approval');
+// a publisher that gives each artifact its own id, so the final comment gate can be seen to hold both
+const counter = path.join(tmpRoot, 'pub-counter');
+fs.writeFileSync(counter, '0');
+process.env.CHANGE_SHARTIFACT_BIN = fakeBin('sp-count', `c=$(cat '${counter}'); c=$((c+1)); echo $c > '${counter}'; echo "rev$c"; echo "https://shartifacts.example.com/view/rev$c"`);
+const FIRST = { choice: 'revise', reason: REASON };
+
+// 8. revise, then approve: the owner's reason goes to the planner and the same gate runs again; no run ends
+reset();
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-OWNER') });
+script.answer = (n) => (n === 'approve-plan' ? FIRST : 'approve');
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'revise then approve');
+same(names(r.calls).slice(0, 7), ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'revise-plan-r1', 'plan-check-opus-r1', 'plan-check-neon-r1', 'implement'], 'the owner round: one revise, the same reviewers, then the build');
+same(asks.map((a) => a.name).filter((n) => !n.startsWith('repair')), ['approve-plan', 'approve-plan-o1'], 'asked again after the revise');
+same(asks[0].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['approve', false], ['revise', true], ['stop', false]], 'approve, revise (reason needed), stop');
+{
+  const b = brief(r, 'revise-plan-r1');
+  if (!b.startsWith('Seat: Planner') || !b.includes('The owner read your plan and asked for changes.')) fail('the revise brief does not open as an owner round');
+  if (b.includes('judged against the Owner Intent and did not pass')) fail('an owner round brief carries the reviewer-fail opening line');
+  const sec = b.slice(b.indexOf('## Owner asked for changes'));
+  if (!b.includes('## Owner asked for changes\n' + REASON) || b.indexOf('## Owner asked for changes') > b.indexOf('## Current plan') || !sec.includes('## Reviewer findings (from the last review round, for context)')) fail(`the owner section is missing or misplaced: ${b}`);
+  if (!/^Plan file: /m.test(b) || b.includes('Your final message IS the plan') || b.includes('reply with the full revised plan')) fail('the owner round brief does not name the plan file, or still says the reply is the plan');
+  if (!b.includes(INTENT_TEXT)) fail('the Owner Intent is not in the owner round brief');
+}
+if (!brief(r, 'implement').includes('PLAN-V2-OWNER') || brief(r, 'implement').includes('PLAN-V1')) fail('the builder must get the plan the owner asked for');
+same(churnInputs().length, 0, 'the churn judge is not asked about the owner round');
+const art0 = fs.readFileSync(artifactOf(p.name), 'utf8');
+const art1 = fs.readFileSync(artifactOf(p.name).replace('-intent.md', '-intent-o1.md'), 'utf8');
+if (!art0.includes('PLAN-V1') || art0.includes('PLAN-V2-OWNER') || !art1.includes('PLAN-V2-OWNER') || !art1.includes(`Owner round 0 asked: ${REASON}`)) fail('the second artifact is not the revised plan with the owner round in its history');
+same(approvalRows(p.name).map((x) => [x.outcome, x.round, x.reason, x.owner_rounds]), [['revise', 0, REASON, undefined], ['approved', undefined, undefined, 1]], 'plan-approval rows: the revise, then the approval');
+same(gateRows(p.name).map((x) => [x.outcome, x.owner_round]), [['passed', 0], ['passed-after-revise', 1]], 'plan-gate rows carry the owner round');
+{
+  const checks = csCalls().filter((c) => c.startsWith('check '));
+  for (const id of ['rev1', 'rev2']) if (!checks.includes(`check --shartifact ${id}`)) fail(`the final comment gate does not hold ${id}: ${JSON.stringify(checks)}`);
+}
+same(recordOf(r.result).intentShartifactId, 'rev2', 'the record names the last intent review');
+
+// 9. a reviewer fails the owner's revised plan: one auto-revise first, then the judge sees only the rounds since the owner's revise
+reset();
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-OWNER'), 'revise-plan-r2': validPlan('PLAN-V3-AUTO'), 'plan-check-neon-r*': 'VERDICT: FAIL\nstill wrong' });
+ownerAnswers(FIRST);
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'plan-failed', 'the owner round still fails a reviewer and the owner stops');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r2'], 'one auto-revise after the owner round, then the judge');
+same(churnInputs().map((c) => c.input.rounds.map((x) => x.round)), [[1, 2]], 'the judge sees the owner round and the auto round, not the plan before the owner');
+same(asks.map((a) => a.name), ['approve-plan', 'plan-blockers-o1'], 'the blocker question of owner round 1');
+same(asks[1].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['override', true], ['stop', false]], 'override still needs a reason');
+same(gateRows(p.name).map((x) => [x.outcome, x.owner_round]), [['passed', 0], ['failed:stop', 1]], 'a gate row per owner round; the last one is the run\'s');
+if (brief(r, 'revise-plan-r2').includes('The owner read your plan')) fail('the auto round is briefed as an owner round');
+
+// 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again
+reset();
+setIntentMode('refused-then-error');
+scripted({ 'explore-and-plan': validPlan('PLAN-V1') });
+ownerAnswers(FIRST);
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise');
+{
+  const b = brief(r, 'implement');
+  if (!b.includes('agent-check intent (revised plan): error')) fail('a note from an earlier plan round was lost at the owner revise');
+  if (b.includes(artifactOf(p.name) + ' ') || b.includes(artifactOf(p.name) + '\n') || !b.includes('-intent-o1.md')) fail('the notes name the first artifact, or not the last');
+}
+
+// 11. revise then stop; revise with no reason
+reset();
+ownerAnswers(FIRST, 'stop');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'rejected:stop', 'revise, then stop');
+if (r.calls.some((c) => c.name === 'implement')) fail('the builder started after a stop');
+same(approvalRows(p.name).map((x) => x.outcome), ['revise', 'rejected:stop'], 'both owner answers are logged');
+reset();
+script.answer = (n) => (n === 'approve-plan' ? { choice: 'revise', reason: '  ' } : 'approve');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' }));
+same(r.result.outcome, 'rejected:revise-no-reason', 'revise with no reason');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), [], 'nothing was sent to the planner');
+
+// 12. the personal bar asks no approval and never loops
+reset();
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same([r.result.outcome, asks.length], ['completed', 0], 'personal bar');
+
+// 13. the owner's revise (#1581): the planner does not edit the plan file, so the retry under revise-plan-r1-file carries the owner's reason before the current plan, and its file is the plan
+reset();
+script.manualPlanFile = true;
+const OWNER_PLAN_V1 = validPlan('OWNER-PLAN-V1 the first full plan. ' + 'o'.repeat(400));
+const OWNER_FILE_PLAN = validPlan('OWNER-FILE-PLAN-SENTINEL the revised plan the owner asked for. ' + 'w'.repeat(400));
+scripted({
+  'explore-and-plan': (n, o, ctx) => { fs.writeFileSync(ctx.planFile, OWNER_PLAN_V1, 'utf8'); return 'Plan written.'; },
+  'revise-plan-r1': 'Revised in chat only.',
+  'revise-plan-r1-file': (n, o, ctx) => { fs.writeFileSync(ctx.planFile, OWNER_FILE_PLAN, 'utf8'); return 'Revised.'; },
+});
+script.answer = (n) => (n === 'approve-plan' ? FIRST : 'approve');
+const p13 = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p13);
+same(r.result.outcome, 'completed', 'owner revise, file unchanged: the retry writes the plan and the run completes');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r1-file'], 'owner revise: exactly one retry');
+{
+  const b = brief(r, 'revise-plan-r1-file');
+  const at = b.indexOf('## Owner asked for changes');
+  if (!b.includes('The owner read your plan and asked for changes.') || !b.includes('## Owner asked for changes\n' + REASON) || at < 0 || at > b.indexOf('## Current plan')) fail(`the owner section is missing or misplaced in the retry: ${b}`);
+  if (!b.includes('does not hold the revised plan')) fail('the owner retry brief lacks the notice that the file was not revised');
+}
+if (!brief(r, 'implement').includes('OWNER-FILE-PLAN-SENTINEL') || brief(r, 'implement').includes('Revised in chat only')) fail('the builder must get the revised file plan');
+same(logRows().filter((x) => x.run === p13.name && x.stage === 'planner-reply').map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', 'failed:unchanged', false], ['revise-r1-file', 'plan-file', true]], 'owner revise: the planner-reply rows');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1189,7 +1702,7 @@ for (const rv of seatModels.reviewers) {
   const c = r.calls.find((x) => x.name === `checkin-c1-${rv.name}`);
   same(c.opts.model, modelOf(rv), `${rv.name} check-in runs on its reviewer model`);
   if (c.opts.thread || c.opts.brief.includes('Seat: Builder')) fail('the check-in must be a fresh reader, not the builder');
-  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'Audit like this', 'every explicit ask', 'every implicit ask', 'structured result', 'verdict` (pass or gaps)']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
+  for (const want of [INTENT_TEXT, 'PROOF-SENTINEL', 'a.txt', 'structured result', 'verdict` (pass or gaps)']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
   if (/[$\/]auditing-obligations/.test(c.opts.brief) || /(^|\s)[$]\w/.test(c.opts.brief)) fail(`the ${rv.name} check-in brief carries a skill trigger`);
 }
 let rec = recordOf(r.result);
@@ -1208,6 +1721,7 @@ p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a rowless check-in pass is repaired, then passes');
 if (!names(r.calls).includes('fix-gaps-f1')) fail('a check-in PASS with no rows was taken as a pass');
+if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes(`agent-report '${p.name}' 'fix-gaps-f1' builder "one line"`)) fail('a fix round brief carries the report line with the run name and the fix stage');
 
 // gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
 // The first round of a loop fixes without asking anyone and without the churn judge.
@@ -1237,7 +1751,7 @@ if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped 
 
 // AGENT-38: every builder brief (implement, slice, fix-gaps, fix-review) carries the slow-suites paragraph, built from the run's own name and pinned base
 const slowSuitesWants = (runName) => ['Slow suites.', 'Finish and commit all edits first', 'Run `date` at the start of your turn', 'scripts/test-changed --list', 'exits 2', 'first column, used verbatim',
-  'Never run a whole-repo script such as scripts/ci-linux.sh', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
+  'Never run a whole-repo script such as scripts/ci-linux.sh', 'Your turn is cut off at 30 minutes', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
   'at most 6 at a time', 'run-and-wake --wait <JOB_ID>', 't3_background_wait', 'A bare `run-and-wake --wait` exits 2', 'About 25 minutes', 'start no new suite',
   'arrives after your step has ended, reply in one line and change nothing', '...HEAD'];
 for (const n of ['implement', 'fix-gaps-f1', 'fix-review-f2']) {
@@ -1426,6 +1940,133 @@ p = changePayload(repo, {});
 r = await done(p);
 vr = verifyRows(p.name);
 same([vr[0].outcome, vr[0].timeout_ms, 'command' in vr[0]], ['passed', 120000, false], 'no verifyCommand: the passed row has no command');
+expectLimitsSeen(['fix', 'checkin', 'diffReview', 'implement'], 'change-loop');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# Unit cases for the cut helper and the churn findings cap (new tests; CHANGE_LOOP is not changed).
+CHANGE_CUT_HELPER = r"""
+runScenario(async () => {
+const cut = changeMod.cutText('abcdef', 5);
+same([cut.text, cut.cut, cut.original], ['abcde\n[cut at 5 of 6 characters]', true, 6], 'a head cut keeps the start and marks the limit and the original length');
+same(changeMod.cutText('abcde', 5), { text: 'abcde', cut: false, original: 5 }, 'a text at the limit is returned unchanged');
+same(changeMod.cutText('abc', 5), { text: 'abc', cut: false, original: 3 }, 'a short text is returned unchanged');
+same(changeMod.cutText('abcdef', 5, 'tail').text, '[cut: showing last 5 of 6 characters]\nbcdef', 'a tail cut keeps the end and marks it first');
+const replies = (n) => [{ name: 'opus', text: Array.from({ length: n }, (_, i) => `l${i + 1}`).join('\n') }];
+same(changeMod.findingLines(replies(60)).length, 60, 'sixty findings are all kept, with no mark');
+const capped = changeMod.findingLines(replies(62));
+same([capped.length, capped[60]], [61, '[cut at 60 of 62 lines]'], 'more than sixty findings keep sixty and mark the cut');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The outside-in case: an oversized builder report and proof output reach the check-in marked, and each cut writes one input-cut row.
+CHANGE_CUT = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'CUT-OWNER-INTENT-SENTINEL';
+const TAIL = 'PROOF-TAIL-SENTINEL';
+const REPORT = 'REPORT-SENTINEL ' + 'r'.repeat(2000);
+reset();
+scripted({ implement: (name, opts, ctx) => { writes('a.txt')(name, opts, ctx); return REPORT; } });
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: `node -e "process.stdout.write('p'.repeat(5000) + '${TAIL}')"` });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a run whose inputs are cut still completes');
+let brief = r.calls.find((c) => c.name === 'checkin-c1-opus').opts.brief;
+same([brief.includes('[cut at 1500 of '), brief.includes('[cut: showing last 4000 of '), brief.includes(TAIL)], [true, true, true], 'the check-in brief marks the cut builder report and proof, and keeps the end of the proof');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').map((x) => [x.field, x.limit, x.mode ?? null]), [['proof-tail', 4000, 'tail'], ['builder-report', 1500, null]], 'one input-cut row per cut input, in the order the steps run');
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').length, 0, 'inputs that fit write no input-cut row');
+brief = r.calls.find((c) => c.name === 'checkin-c1-opus').opts.brief;
+same(brief.includes('[cut'), false, 'inputs that fit are not marked');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# Every cut input site a run can reach, in one outside-in run (the plan's 8/8 check). Plan-diff-stat is not in it: a one-file plan diff stat is about 110 characters, so no input can cut it.
+CHANGE_CUT_EVERY_SITE = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'EVERY-CUT-INTENT-SENTINEL';
+const TAIL = 'EVERY-CUT-TAIL-SENTINEL';
+const REPORT = 'EVERY-CUT-REPORT-SENTINEL ' + 'r'.repeat(2000);
+// A fail reply keeps its text as findings (a pass keeps none), so the long note is a FAIL in the last plan round; the owner overrides that round.
+const NOTE_REPLY = 'VERDICT: FAIL\n' + 'EVERY-CUT-NOTE-SENTINEL ' + 'n'.repeat(1600);
+const PLAN_BIG = validPlan('PLAN-V2-SENTINEL\n' + 'p'.repeat(41000));
+const CLOSEOUT = 'EVERY-CUT-CLOSEOUT-SENTINEL\n' + 'c'.repeat(41000);
+// A commit of many files (its stat goes past 2,000 characters), and one big file (its diff goes past 40,000).
+const spread = (tag, big) => (name, opts, ctx) => {
+  const dir = ctx.worktreePath;
+  if (big) fs.writeFileSync(path.join(dir, `${tag}-big.txt`), big);
+  for (let i = 0; i < 100; i++) fs.writeFileSync(path.join(dir, `${tag}-${String(i).padStart(3, '0')}-${'x'.repeat(30)}.txt`), 'y\n');
+  gitIn(dir, 'add', '-A');
+  gitIn(dir, 'commit', '-m', `write ${tag}`);
+  return REPORT;
+};
+const closeoutPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'every-cut-')), 'closeout.md');
+fs.writeFileSync(closeoutPath, CLOSEOUT);
+
+// the plan: round 0 fails, the planner's revise is big (plan-diff), and round 1 fails with the long note; the churn judge (first call) says churn, so the owner overrides.
+// the review: round 1 fails, round 2 fails with a big fix in its delta, and the judge (second call) says progress, so round 3 passes.
+reset();
+scripted({
+  'explore-and-plan': validPlan('PLAN-V1'), 'plan-check-neon': 'VERDICT: FAIL\nneeds more', 'revise-plan-r1': PLAN_BIG, 'plan-check-opus-r1': NOTE_REPLY,
+  implement: spread('impl', null), 'diff-review-neon': 'VERDICT: FAIL\nneeds more', 'diff-review-neon-f1': 'VERDICT: FAIL\nstill wrong',
+  'fix-review-f1': spread('fix1', 'B'.repeat(41000)), 'fix-review-f2': writes('last.txt'),
+});
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'owner accepts the open point' } : 'approve');
+queueChurn('churn', 'progress');
+let p = changePayload(repo, { ownerIntent: INTENT_TEXT, verifyCommand: `node -e "process.stdout.write('p'.repeat(5000) + '${TAIL}')"`, closeoutFile: closeoutPath });
+let r = await done(p);
+same(asks.map((a) => a.name), ['plan-blockers'], 'the one question is the plan blocker, which the owner overrides');
+const rows = logRows().filter((x) => x.run === p.name && x.stage === 'input-cut');
+const cutRows = (field) => rows.filter((x) => x.field === field);
+const brief1 = r.calls.find((c) => c.name === 'checkin-c1-opus')?.opts.brief ?? '';
+const closeoutBrief = r.calls.find((c) => c.name === 'closeout-review-opus')?.opts.brief ?? '';
+const planRound1 = churnInputs().find((c) => c.input.kind === 'plan')?.input.rounds[1] ?? {};
+const reviewRound2 = churnInputs().find((c) => c.input.kind === 'review')?.input.rounds[1] ?? {};
+const marked = {
+  'builder-report': brief1.includes(`[cut at 1500 of ${REPORT.length} characters]`) && cutRows('builder-report').length > 0,
+  'proof-tail': brief1.includes(`[cut: showing last 4000 of `) && brief1.includes(TAIL) && cutRows('proof-tail').some((x) => x.mode === 'tail'),
+  'intent-note': brief1.includes(`opus: ${NOTE_REPLY.slice(0, 1500)}\n[cut at 1500 of ${NOTE_REPLY.length} characters]`) && cutRows('intent-note').some((x) => x.reviewer === 'opus'),
+  'plan-diff': String(planRound1.diff ?? '').includes('[cut at 40000 of ') && cutRows('plan-diff').length > 0,
+  'delta-diff': String(reviewRound2.diff ?? '').includes('[cut at 40000 of ') && cutRows('delta-diff').some((x) => x.step === 'review-delta-f1'),
+  'delta-diff-stat': String(reviewRound2.diffStat ?? '').includes('[cut at 2000 of ') && cutRows('delta-diff-stat').length > 0,
+  closeout: closeoutBrief.includes(`[cut at 40000 of ${CLOSEOUT.length} characters]`) && cutRows('closeout').some((x) => x.original === CLOSEOUT.length),
+};
+same(marked, Object.fromEntries(Object.keys(marked).map((k) => [k, true])), 'every reachable cut input is marked where its reader sees it and logged');
+same([...new Set(rows.map((x) => x.field))].sort(), ['builder-report', 'closeout', 'delta-diff', 'delta-diff-stat', 'intent-note', 'plan-diff', 'proof-tail'], 'the input-cut rows name the seven reachable sites');
+same(rows.every((x) => x.original > x.limit), true, 'every input-cut row records a cut (original longer than its limit)');
+
+// inputs that fit: a plain run writes no input-cut row and marks nothing
+reset();
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').length, 0, 'inputs that fit write no input-cut row');
+same(r.calls.filter((c) => String(c.opts.brief ?? '').includes('[cut')).length, 0, 'inputs that fit are marked nowhere');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+# the check-in brief each reviewer gets: the rows contract and the pass rule stay, and the step-by-step audit sentence is gone
+CHANGE_CHECKIN_BRIEF = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+reset();
+scripted({ implement: writes('a.txt', 'a\n', false) });
+const p = changePayload(repo, { ownerIntent: 'CHECKIN-BRIEF-OWNER-INTENT', verifyCommand: 'echo PROOF-SENTINEL' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'a clean run');
+for (const rv of seatModels.reviewers) {
+  const c = r.calls.find((x) => x.name === `checkin-c1-${rv.name}`);
+  if (!c) fail(`the ${rv.name} check-in did not run`);
+  if (c.opts.brief.includes('Audit like this')) fail(`the ${rv.name} check-in brief still carries the step-by-step audit sentence`);
+  for (const want of ['Reply with the structured result only', 'one per ask', 'Pass only if there is at least one row and every row is done.']) if (!c.opts.brief.includes(want)) fail(`the ${rv.name} check-in brief lacks "${want}"`);
+}
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -1498,6 +2139,293 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+
+CHANGE_VERDICT_ROWS = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT = 'VERDICT-ROWS-INTENT';
+const FINDING = 'FINDING-SENTINEL keep this out of the log';
+const rowsOf = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.outcome === 'review-verdict');
+// the seven fields of a review-verdict row: `stage` and the log's own keys (utc, workflow, run, outcome) are not among them
+const FIELDS = ['blockers', 'changed_prior_verdict', 'prior_stage', 'prior_verdict', 'reviewer', 'verdict'];
+const fieldsOf = (r) => Object.keys(r).filter((k) => !['utc', 'workflow', 'run', 'stage', 'outcome'].includes(k)).sort();
+// [stage, reviewer, verdict, blockers, prior_stage, prior_verdict, changed_prior_verdict], in the order the log has the rows
+const table = (name) => rowsOf(name).map((r) => [r.stage, r.reviewer, r.verdict, r.blockers, r.prior_stage, r.prior_verdict, r.changed_prior_verdict]);
+const closeout = path.join(tmpRoot, `verdict-rows-closeout-${Math.random().toString(36).slice(2, 8)}.md`);
+fs.writeFileSync(closeout, '# Closeout\nall done\n');
+
+// 0. the pure mapping: a refusal is blocked (also a repeat refusal, `warn` with let-through); an outcome not listed is unmapped, never a pass
+const V = changeMod.intentOutcomeVerdict;
+same([V({ outcome: 'passed', detail: 'pass' }), V({ outcome: 'warn', detail: 'counted' }), V({ outcome: 'warn', detail: 'let-through' }), V({ outcome: 'blocked', detail: 'refused' }), V({ outcome: 'error', detail: 'exit 1' }), V({ outcome: 'mystery', detail: '' })],
+  ['pass', 'warn', 'blocked', 'blocked', 'error', 'unmapped'], 'intentOutcomeVerdict');
+
+// 1. every stage that ran with an Owner Intent: one row per reviewer (the agent check has one), all seven fields and no finding text, each prior stage read from the stage before
+reset();
+let p = changePayload(repo, { ownerIntent: INTENT, closeoutFile: closeout });
+let r = await done(p);
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+  ['closeout-review', 'opus', 'pass', 0, 'diff-review', 'pass', false],
+  ['closeout-review', 'neon', 'pass', 0, 'diff-review', 'pass', false],
+], 'the five stages, one row per reviewer, in order');
+for (const row of rowsOf(p.name)) same(fieldsOf(row), FIELDS, 'a review-verdict row has exactly the seven fields');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'closeout-review' && x.outcome === 'passed').map((x) => 'reviewers' in x), [false], 'the closeout summary row does not repeat the verdicts');
+
+// 2. no Owner Intent: no agent-check row, and the plan-check reviewers have no prior stage
+reset();
+p = changePayload(repo, {});
+r = await done(p);
+same(r.result.outcome, 'completed', 'a run with no Owner Intent completes');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, null, null, false],
+  ['plan-check', 'neon', 'pass', 0, null, null, false],
+  ['diff-review', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+], 'no Owner Intent: no agent-check row, plan-check starts with no prior stage');
+
+// 3. repairs: a check-in gap is fixed and the next check-in reads it; a diff review fail is fixed and the check-in after it reads the fail. A finding's text never reaches the log
+reset();
+scripted({
+  'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/a.ts:1',
+  'fix-gaps-f1': writes('gap.txt', 'gap fixed\n'),
+  // the fix counter is shared by the gap and the review fixes, so the first review after the gap fix is round `-f1`
+  'diff-review-neon-f1': `VERDICT: FAIL\n${FINDING}`,
+  'fix-review-f2': writes('review.txt', 'review fixed\n'),
+});
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the repairs');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'gaps', 1, 'plan-check', 'pass', true],
+  ['checkin', 'neon', 'gaps', 1, 'plan-check', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'checkin', 'gaps', false],
+  ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'fail', 1, 'checkin', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'diff-review', 'fail', false],
+  ['checkin', 'neon', 'pass', 0, 'diff-review', 'fail', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'gap, fix, check-in again; review fail, fix, check-in again');
+if (JSON.stringify(rowsOf(p.name)).includes('FINDING-SENTINEL')) fail('a finding text reached the verdict rows');
+
+// 4. a closeout reviewer that fails: its row is logged before the owner is asked, and the summary row does not repeat it
+reset();
+scripted({ 'closeout-review-neon': `VERDICT: FAIL\n${FINDING}` });
+script.answer = (n) => (n === 'closeout-review-failed' ? 'abort' : 'approve');
+p = changePayload(repo, { closeoutFile: closeout });
+r = await done(p);
+same(r.result.outcome, 'closeout-failed', 'an aborted closeout review ends the run');
+same(asks.map((a) => a.name), ['closeout-review-failed'], 'the owner is asked about the closeout review');
+same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
+  ['closeout-review', 'opus', 'pass', 0, 'diff-review', 'pass', false],
+  ['closeout-review', 'neon', 'fail', 1, 'diff-review', 'pass', true],
+], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
+
+// 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage
+for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2], ['exit1', 'error', 0, 1]]) {
+  reset();
+  setIntentMode(mode);
+  script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+  p = changePayload(repo, { ownerIntent: INTENT });
+  r = await done(p);
+  same(table(p.name).filter((x) => x[0] === 'agent-check-intent'), Array.from({ length: rounds }, () => ['agent-check-intent', 'agent-check', verdict, blockers, null, null, false]), `agent-check ${mode}, every round`);
+}
+
+// 6. a run cancelled at the plan-blockers question keeps the rows of the stages that ended
+reset();
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong' });
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT });
+script.suspendAt = (n) => n === 'plan-blockers';
+let cut;
+try { cut = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(cut.suspended, true, 'the run waits at plan-blockers');
+const beforeCancel = table(p.name);
+await endOfRun('change', p, 'cancelled', cut.runId);
+same(table(p.name), beforeCancel, 'a cancel writes no review row and loses none');
+same(beforeCancel, [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
+  // the revise round: its check starts with no prior stage, and neon still fails the plan (`plan-check-neon*`)
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
+], 'both plan rounds are kept after the cancel');
+
+// 7. a shared-bar run stops at approve-plan and resumes from its journal: each reviewer has one row, and the check-in and the diff review read what came before them
+reset();
+p = changePayload(repo, { ownerIntent: INTENT, bar: 'shared' });
+script.suspendAt = (n) => n === 'approve-plan';
+let held;
+try { held = await runUntilSuspended('change', p); } finally { script.suspendAt = null; }
+same(held.suspended, true, 'the shared-bar run waits at approve-plan');
+const journal = JSON.parse(JSON.stringify(script.journal));
+const outcomes = JSON.parse(JSON.stringify(script.agentOutcomes));
+script.replayJournal = journal;
+script.agentReplay = outcomes;
+let resumed;
+try { resumed = await runAsync('change', p, held.runId); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, resumed.result);
+same(resumed.result.outcome, 'completed', 'the resumed run completes');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'the resume writes each stage row once, with the same priors');
+
+// 8. a journaled agent-check reply the mapping does not know: the plan-check rows say so, and it is not a pass
+reset();
+p = changePayload(repo, { ownerIntent: INTENT });
+script.replayJournal = { 'check-plan': { outcome: 'mystery', detail: '', quote: '' } };
+let mystery;
+try { mystery = await runAsync('change', p); } finally { script.replayJournal = null; }
+dropWorktree(repo, mystery.result);
+same(table(p.name).slice(0, 2), [
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'unmapped', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'unmapped', false],
+], 'an unmapped agent-check reply is the prior verdict, and it is not counted as a change');
+
+// 9. Plane goes down after the diff reviews have answered: the deferral check cannot read WORK-9, so the run ends plane-failed. The diff-review rows are logged before that end row, once each
+reset();
+setPlaneMode('ok');
+scripted({ 'diff-review-neon': () => { setPlaneMode('down'); return 'VERDICT: PASS\nDEFER (WORK-9): a later change'; } });
+p = changePayload(repo, {});
+r = await runAsync('change', p);
+setPlaneMode('ok');
+dropWorktree(repo, r.result);
+same(r.result.outcome, 'plane-failed', 'a deferral that cannot be checked ends the run plane-failed');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, null, null, false],
+  ['plan-check', 'neon', 'pass', 0, null, null, false],
+  ['diff-review', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+], 'the diff-review rows are logged once, after the plan-check rows');
+const rowAt = logRows().findIndex((x) => x.run === p.name && x.outcome === 'review-verdict' && x.stage === 'diff-review');
+const endAt = logRows().findIndex((x) => x.run === p.name && x.stage === 'end' && x.outcome === 'plane-failed');
+if (rowAt < 0 || endAt < 0 || rowAt > endAt) fail(`the diff-review rows must come before the plane-failed end row: ${rowAt} vs ${endAt}`);
+
+// 10. a plan revise round: neon fails the plan in round 0, the planner revises once, and the revised plan passes. The revise round's check starts with no prior stage, its reviewers read that check, and the check-in reads the revised plan's pass
+reset();
+scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': validPlan('PLAN-V2-REVISED') });
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'a revised plan that then passes');
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'one revise');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'pass', true],
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'a revise round: its check has no prior stage, its reviewers read it, and the check-in reads the revised pass');
+
+// 11. a non-pass prior verdict is not a change: neon fails the plan after an agent-check reply the mapping does not know (`unmapped`), so that row has changed_prior_verdict false
+reset();
+scripted({ 'plan-check-neon': 'VERDICT: FAIL\nstill wrong', 'revise-plan-r1': validPlan('PLAN-V2-REVISED') });
+p = changePayload(repo, { ownerIntent: INTENT });
+script.replayJournal = { 'check-plan': { outcome: 'mystery', detail: '', quote: '' } };
+try { r = await done(p); } finally { script.replayJournal = null; }
+same(r.result.outcome, 'completed', 'the unmapped run completes after the revise');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'unmapped', false],
+  ['plan-check', 'neon', 'fail', 1, 'agent-check-intent', 'unmapped', false],
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'a fail after an unmapped reply is not a change');
+
+// 12. a check-in gap after a diff-review fail: the check-in reads the fail, which is not a pass, so its changed_prior_verdict is false
+reset();
+scripted({
+  'diff-review-neon': 'VERDICT: FAIL\nnope',
+  'fix-review-f1': writes('review.txt', 'review fixed\n'),
+  'checkin-c2-neon': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/c.ts:1',
+  'fix-gaps-f2': writes('gap.txt', 'gap fixed\n'),
+});
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the review fix and the gap fix');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['checkin', 'neon', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'fail', 1, 'checkin', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'diff-review', 'fail', false],
+  ['checkin', 'neon', 'gaps', 1, 'diff-review', 'fail', false],
+  ['checkin', 'opus', 'pass', 0, 'checkin', 'gaps', false],
+  ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'a gap after a review fail: the check-in does not count the fail as a change');
+
+// 13. a diff reviewer defers to a Plane item that is Done: the deferral check turns its pass into a fail, so the row says fail with one blocker, not the pass the reviewer wrote
+reset();
+setPlaneItem('WORK-77', { state: 'Done', group: 'completed' });
+scripted({ 'diff-review-neon': 'VERDICT: PASS\nDEFER (WORK-77): a later change', 'fix-review-f1': writes('defer.txt', 'deferral fixed\n') });
+p = changePayload(repo, {});
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the fix');
+same(table(p.name), [
+  ['plan-check', 'opus', 'pass', 0, null, null, false],
+  ['plan-check', 'neon', 'pass', 0, null, null, false],
+  ['diff-review', 'opus', 'pass', 0, 'plan-check', 'pass', false],
+  ['diff-review', 'neon', 'fail', 1, 'plan-check', 'pass', true],
+  ['diff-review', 'opus', 'pass', 0, 'diff-review', 'fail', false],
+  ['diff-review', 'neon', 'pass', 0, 'diff-review', 'fail', false],
+], 'a closed deferral is logged as the fail it is');
+
+// 14. check-in blockers: each gap row of a reviewer is one blocker (two rows, two), and a gaps verdict with no rows is one blocker, never zero
+reset();
+scripted({
+  'checkin-c1-opus': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/a.ts:1\nASK 2 | explicit | dropped | src/b.ts:2',
+  'checkin-c1-neon': 'VERDICT: GAPS',
+  'fix-gaps-f1': writes('gap.txt', 'gap fixed\n'),
+});
+p = changePayload(repo, { ownerIntent: INTENT });
+r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes after the gap fix');
+same(table(p.name), [
+  ['agent-check-intent', 'agent-check', 'pass', 0, null, null, false],
+  ['plan-check', 'opus', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['plan-check', 'neon', 'pass', 0, 'agent-check-intent', 'pass', false],
+  ['checkin', 'opus', 'gaps', 2, 'plan-check', 'pass', true],
+  ['checkin', 'neon', 'gaps', 1, 'plan-check', 'pass', true],
+  ['checkin', 'opus', 'pass', 0, 'checkin', 'gaps', false],
+  ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
+  ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
+  ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
+], 'check-in blockers: the gap rows, or one for a gaps verdict with none');
+
+console.log(JSON.stringify({ ok: true }));
+});
+"""
 
 PLANE = r"""
 runScenario(async () => {
@@ -1798,6 +2726,456 @@ class _InprocFixture(SRF.Fixture):
                 signal.signal(s, h)
 
 
+# The intent-review page (plan-page-readability): unit cases for the pure helpers, and the outside-in change runs that write it.
+CHANGE_PAGE_UNIT = r"""
+runScenario(async () => {
+const home = '/custom/root';
+const strip = (t) => changeMod.stripLocalLinks(t, home);
+// stripLocalLinks: each local form becomes its plain label; http(s), images, relative links and code fences are untouched
+same(strip('[change.ts](file:///home/u/repo/change.ts#L10-L20)'), 'change.ts', 'file:// link');
+same(strip('[a](/home/u/a.ts)'), 'a', 'a /home path');
+same(strip('[b](/Users/u/b.ts)'), 'b', 'a /Users path');
+same(strip('[c](~/c.ts)'), 'c', 'a ~/ path');
+same(strip('[d]($HOME/d.ts)'), 'd', 'a $HOME path');
+same(strip('[e](${HOME}/e.ts)'), 'e', 'a ${HOME} path');
+same(strip('[f](/custom/root/f.ts)'), 'f', 'the given home folder');
+same(strip('[`:10-20`](file:///home/u/a.ts#L10-L20)'), '`:10-20`', 'a backticked label keeps its code marks');
+same(strip('[g](file:///home/u/g.ts "t")'), 'g', 'a link with a title');
+same(strip('<file:///home/u/h.ts>'), '/home/u/h.ts', 'a file autolink becomes its path');
+same(strip('[audit](https://shartifacts.internal.cartwmic.com/view/abc)'), '[audit](https://shartifacts.internal.cartwmic.com/view/abc)', 'an https link is kept');
+same(strip('[site](http://example.com)'), '[site](http://example.com)', 'an http link is kept');
+same(strip('![img](/home/u/img.png)'), '![img](/home/u/img.png)', 'an image is kept');
+same(strip('[rel](docs/x.md)'), '[rel](docs/x.md)', 'a relative link is kept');
+same(strip('```\n[x](/home/u/x.ts)\n```'), '```\n[x](/home/u/x.ts)\n```', 'a backtick fence is kept');
+same(strip('~~~\n[y](file:///home/u/y.ts)\n~~~'), '~~~\n[y](file:///home/u/y.ts)\n~~~', 'a tilde fence is kept');
+
+// checkPlanSummary: the four labels, each with text
+const ok = (text) => changeMod.checkPlanSummary(text);
+const std = '## Summary\n\n- **What changes:** a.\n- **What you decide:** b.\n- **Recommendation:** approve.\n- **Risks:** low.';
+same([ok(std).ok, ok(std).missing], [true, []], 'the standard format passes');
+const mock = '## Summary\n\n- **What changes.** a.\n- **You are deciding.** b.\n- **Recommendation: approve.** Both reviewers passed the plan.\n- **Risks.**\n  - low, and tested.\n';
+same([ok(mock).ok, ok(mock).missing], [true, []], 'the approved mock format passes (bold closing after the value, sub-bullets)');
+const h1 = '# Summary\n\n- **What changes:** a.\n- **What you decide:** b.\n- **Recommendation:** approve.\n- **Risks:** low.\n\n## 1. Goal\n\nTHE-GOAL-SENTINEL';
+same(ok(h1).ok, true, 'a # Summary with a ## section after it passes');
+if (ok(h1).section.includes('1. Goal') || ok(h1).section.includes('THE-GOAL-SENTINEL')) fail('a # Summary swallowed the ## 1. Goal section');
+same(ok('# Plan\n\n## 1. Goal\n\nx').missing, ['## Summary section'], 'a plan without a Summary heading is missing it');
+for (const label of ['What changes', 'What you decide', 'Recommendation', 'Risks']) {
+  const lines = std.split('\n').filter((l) => !l.includes(`**${label}`));
+  same(ok(lines.join('\n')).missing, [label], `a plan missing ${label} names it`);
+}
+same(ok('## Summary\n\n- **Risks:**\n- **Recommendation:** approve\n- **What changes:** a\n- **What you decide:** b').missing, ['Risks'], 'a label with no text is missing (the next bullet is not its text)');
+same(ok('## Summary\n\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\n- **Risks:**').missing, ['Risks'], 'a label with no text at the end is missing');
+same(ok('## Summary\n\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\nRisks are low').missing, ['Risks'], 'prose without a label is not a Risks label');
+same(ok('~~~\n## Summary\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\n- **Risks:** low\n~~~').missing, ['## Summary section'], 'a Summary heading inside a code fence does not count');
+
+// renderIntentReview: the page from recorded inputs
+const PLAN = [
+  '# Plan: demo', '',
+  '## Summary', '',
+  '- **What changes:** the page, see [repo file](file:///home/u/repo/change.ts#L1).',
+  '- **What you decide:** approve.',
+  '- **Recommendation:** approve. Read [the audit](https://shartifacts.internal.cartwmic.com/view/abc).',
+  '- **Risks:** low.', '',
+  '## 1. Goal', '', 'Do the thing, see [a](/home/u/a.ts).', '',
+  '## 6. Design Principles Table (§1–§16)', '', 'DP-INTRO-SENTINEL see [x](~/x.md).', '',
+  '| # | Principle | Answer |', '|---|---|---|',
+  '| 1 | Composable | ROW-ONE-SENTINEL [y](file:///home/u/y.ts) |',
+  '| 2 | Kernel | ROW-TWO-SENTINEL |', '',
+  'DP-OUTRO-SENTINEL.', '',
+  '## 7. Next', '', 'PLAN-TAIL-SENTINEL',
+].join('\n');
+const INTENT = 'OWNER-INTENT-SENTINEL the owner text, see [o](file:///home/u/o.md)';
+const rounds = [
+  { label: 'round 0', agentCheck: 'passed', replies: [{ name: 'opus', verdict: 'pass', text: 'OPUS-FINDINGS-SENTINEL one' }, { name: 'neon', verdict: 'fail', text: 'NEON-FINDINGS-SENTINEL two' }] },
+  { label: 'round 1 (revised plan)', agentCheck: 'passed', replies: [{ name: 'opus', verdict: 'pass', text: 'OPUS-R1-SENTINEL' }, { name: 'neon', verdict: 'pass', text: 'NEON-R1-SENTINEL' }] },
+];
+const input = (over = {}) => ({ name: 'demo-run', goal: 'GOAL-SENTINEL the goal', barLine: 'Bar: cartwmic/dotfiles = shared', ownerIntent: INTENT, ownerIntentLabel: 'owner-supplied, not vouched', ownerIntentSha: 'c'.repeat(64), vouchFile: '/home/u/vouch.md', planText: PLAN, blockers: [], gateHistory: ['Revise round 1 ran because: neon: did not pass the plan', 'HISTORY-SENTINEL-2'], rounds, ...over });
+const page = changeMod.renderIntentReview(input());
+const md = page.markdown;
+const count = (s, sub) => s.split(sub).length - 1;
+same([page.summaryPresent, page.collapsedBlocks], [true, 6], 'two rounds and a table: six collapsed blocks');
+if (!md.startsWith('# Intent review: demo-run\n')) fail('the page does not open with its title');
+const at = (s) => md.indexOf(s);
+if (!(at('**Ready for your decision**') > 0 && at('**Ready for your decision**') < at('## Summary') && at('## Summary') < at('## Read more') && at('## Read more') < at('<details>'))) fail('the order is not status line, Summary, Read more, details');
+if (!(page.topScreenChars > 0 && page.topScreenChars < 2000)) fail(`the top screen is ${page.topScreenChars} characters`);
+const top = md.slice(0, page.topScreenChars);
+for (const want of ['reviewers: opus PASS, neon PASS', 'agent-check intent: passed', 'blockers: none', 'bar: cartwmic/dotfiles = shared', '- **What changes:**', 'Risks:']) if (!top.includes(want)) fail(`the top screen lacks ${want}`);
+if (top.includes('## 1. Goal') || top.includes('DP-INTRO') || top.includes('OWNER-INTENT-SENTINEL')) fail('the top screen carries detail');
+const facts = ['demo-run', 'GOAL-SENTINEL', 'Bar: cartwmic/dotfiles = shared', 'c'.repeat(64), '/home/u/vouch.md', 'HISTORY-SENTINEL-2', 'Revise round 1 ran because: neon: did not pass the plan', 'OWNER-INTENT-SENTINEL', '## 1. Goal', 'DP-INTRO-SENTINEL', 'ROW-ONE-SENTINEL', 'ROW-TWO-SENTINEL', 'DP-OUTRO-SENTINEL', 'PLAN-TAIL-SENTINEL', 'round 0', 'round 1 (revised plan)', 'agent-check intent: passed', 'OPUS-FINDINGS-SENTINEL one', 'NEON-FINDINGS-SENTINEL two', 'OPUS-R1-SENTINEL', 'NEON-R1-SENTINEL', '### neon: FAIL', '### opus: PASS', 'owner-supplied, not vouched', '(2 rows)', 'vouched at sign-off'];
+const missing = facts.filter((f) => !md.includes(f));
+same(missing, [], 'every input fact is in the page');
+same(count(md, 'OWNER-INTENT-SENTINEL'), 1, 'the owner intent is shown once');
+same(count(md, '<summary>'), 6, 'the six summaries are collapsible blocks');
+const planLinks = md.split(INTENT).join('').match(/\]\((file:|\/home\/|~\/)/g);
+if (planLinks) fail(`a local link survived in the plan: ${planLinks}`);
+if (!md.includes('[the audit](https://shartifacts.internal.cartwmic.com/view/abc)') || !md.includes('[o](file:///home/u/o.md)')) fail('an https link was changed, or the owner intent was passed through the link strip');
+if (!md.includes('the page, see repo file')) fail('a local link in the summary was not made plain');
+same(page.longestLine, Math.max(...md.split('\n').map((l) => l.length)), 'the longest line is measured');
+// the Summary is never a list of details: the summary's own lines are the four labels, and the plan in full holds the rest
+const withoutDp = changeMod.renderIntentReview(input({ rounds: rounds.slice(0, 1) }));
+same(withoutDp.collapsedBlocks, 5, 'one round and a table: five collapsed blocks');
+const noTable = changeMod.renderIntentReview(input({ planText: '## Summary\n\n- **What changes:** a\n- **What you decide:** b\n- **Recommendation:** approve\n- **Risks:** low\n\n## 1. Goal\n\nx', rounds: rounds.slice(0, 1) }));
+same(noTable.collapsedBlocks, 4, 'one round and no table: four collapsed blocks');
+const blocked = changeMod.renderIntentReview(input({ blockers: ['neon: did not pass the plan', 'plan summary missing required part(s): Risks'] }));
+if (!blocked.markdown.includes('**Blocked (2 blockers left)**') || !blocked.markdown.includes('> **Blockers:** neon: did not pass the plan; plan summary missing required part(s): Risks')) fail('blockers are not on the status line and callout');
+// the goal is the owner intent: shown once, as a pointer
+const same1 = changeMod.renderIntentReview(input({ goal: INTENT }));
+same(count(same1.markdown, 'OWNER-INTENT-SENTINEL'), 1, 'a goal equal to the owner intent does not repeat it');
+if (!same1.markdown.includes('(same as Owner intent as given above)')) fail('the goal is not shown as a pointer to the owner intent');
+const embed = changeMod.renderIntentReview(input({ goal: `Ship it. ${INTENT} Thanks.` }));
+same(count(embed.markdown, 'OWNER-INTENT-SENTINEL'), 1, 'a goal that embeds the owner intent does not repeat it');
+// no owner intent: no hash is invented, no goal is corrupted
+const none = changeMod.renderIntentReview(input({ ownerIntent: '', ownerIntentLabel: '', ownerIntentSha: '', vouchFile: '', goal: 'GOAL-ONLY' }));
+same([none.markdown.includes('Owner intent sha256: (none)'), none.markdown.includes('(no Owner Intent given)'), none.markdown.includes('**Goal as handed to the planner:**\n\nGOAL-ONLY')], [true, true, true], 'no owner intent: sha (none), the owner block says so, and the goal is kept whole');
+// an inline run with the intent but no sha in the record: the sha is computed the way change.ts does
+const inline = changeMod.renderIntentReview(input({ ownerIntentSha: '' }));
+if (!inline.markdown.includes(`Owner intent sha256: ${sha256(INTENT)}`)) fail('an inline intent did not get its sha256 in the record');
+// no summary: the page says so and invents none
+const bare = changeMod.renderIntentReview(input({ planText: '## 1. Goal\n\nPLAIN-PLAN-SENTINEL' }));
+same([bare.summaryPresent, bare.markdown.includes('_No valid four-label summary was provided by the planner (missing: ## Summary section)._'), bare.markdown.includes('- **What changes:**')], [false, true, false], 'a plan without a summary is said so, and no summary is invented');
+if (!bare.markdown.includes('PLAIN-PLAN-SENTINEL')) fail('a plan without a summary lost its text');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The outside-in change runs (the real workflow with scripted planner replies): a missing summary is a blocker the planner revises; a plan still without one stops at the owner gate.
+CHANGE_PAGE_FLOW = CHANGE_COMMON + r"""
+const SUMMARY_NO_RISKS = '## Summary\n\n- **What changes:** the change.\n- **What you decide:** approve.\n- **Recommendation:** approve.\n\n## Details\n\nPLAN-NO-RISKS-V1';
+runScenario(async () => {
+// 1. a planner that leaves out Risks is sent back once; the revise carries the summary and the run completes
+scripted({ 'explore-and-plan': SUMMARY_NO_RISKS, 'revise-plan-r1': validPlan('PLAN-FIXED-R1') });
+let p = changePayload(repo, { ownerIntent: 'OWNER-PAGE-SENTINEL' });
+let r = await done(p);
+same(r.result.outcome, 'completed', 'a plan revised to carry its summary completes');
+const revBrief = r.calls.find((c) => c.name === 'revise-plan-r1').opts.brief;
+if (!revBrief.includes('plan summary missing required part(s): Risks') || !revBrief.includes('Open your plan with a `## Summary` section')) fail('the revise brief lacks the summary blocker or the summary rule');
+let art = logRows().find((x) => x.run === p.name && x.stage === 'plan-artifact');
+same([art.summary_present, art.collapsed_blocks > 0, art.top_screen_chars > 0, art.page_chars > 0, art.longest_line > 0], [true, true, true, true, true], 'the plan-artifact row logs the page measures');
+// 2. a planner that never adds Risks: the owner gate holds the run, and the page says the summary is missing
+scripted({ 'explore-and-plan': SUMMARY_NO_RISKS, 'revise-plan-*': (n) => SUMMARY_NO_RISKS.replace('PLAN-NO-RISKS-V1', `PLAN-NO-RISKS-${n}`) });
+script.answer = () => 'stop';
+p = changePayload(repo, { ownerIntent: 'OWNER-PAGE-SENTINEL' });
+r = await done(p);
+if (names(r.calls).includes('implement')) fail('a plan without its summary reached the builder');
+const gate = logRows().find((x) => x.run === p.name && x.stage === 'plan-gate' && String(x.outcome).startsWith('failed:'));
+same(gate && gate.summary_missing, true, 'the plan-gate stop logs summary_missing');
+art = logRows().find((x) => x.run === p.name && x.stage === 'plan-artifact');
+same(art.summary_present, false, 'the page logs that the summary is missing');
+const page = fs.readFileSync(artifactOf(p.name), 'utf8');
+if (!page.includes('_No valid four-label summary was provided by the planner (missing: Risks)._') || page.includes('- **Risks:**')) fail('the page invented a summary or hid the gap');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+# #1580: a `change` run can adopt an existing branch. These scenarios run the real workflow on real git repos: a bare remote that stands in for
+# origin (CHANGE_ADOPT_REMOTE), a branch with a hand fix in its own worktree. Each case is one design point's refusal, and each fails on origin/main
+# (where `adoptBranch` is not read, so the run is a normal run that calls agents).
+ADOPT_FIXTURE = CHANGE_COMMON + r"""
+const remoteDir = fs.mkdtempSync(path.join(tmpRoot, 'remote-'));
+const remote = path.join(remoteDir, 'remote.git');
+execFileSync('git', ['init', '--bare', '-q', '-b', 'main', remote]);
+gitIn(repo, 'push', '-q', remote, 'main');
+const wtDir = path.join(tmpRoot, 'wt-feat');
+execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'feat', wtDir, 'main']);
+fs.writeFileSync(path.join(wtDir, 'a.txt'), 'hand fix\n');
+gitIn(wtDir, 'add', '-A'); gitIn(wtDir, 'commit', '-q', '-m', 'hand fix');
+process.env.CHANGE_ADOPT_REMOTE = remote;
+// one run; its agents, its end outcome and its adopt rows
+const adoptRun = async (extra) => {
+  const p = changePayload(repo, { ownerIntent: 'ADOPT-INTENT-SENTINEL', ...extra });
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
+};
+"""
+
+ADOPT_TESTS_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+// a dirty worktree of the branch: refused before any agent, with one adopt row
+fs.writeFileSync(path.join(wtDir, 'dirty.txt'), 'x\n');
+let x = await adoptRun({ adoptBranch: 'feat' });
+same([x.r.result.outcome, x.r.calls.length, x.rows.length, x.rows[0].outcome], ['adopt-dirty-worktree', 0, 1, 'adopt-dirty-worktree'], 'dirty worktree: refused, no agent, one adopt row');
+fs.rmSync(path.join(wtDir, 'dirty.txt'));
+// the base moved on: the branch does not descend from current main on the remote
+gitIn(repo, 'commit', '-q', '--allow-empty', '-m', 'advance main');
+gitIn(repo, 'push', '-q', remote, 'main');
+x = await adoptRun({ adoptBranch: 'feat' });
+same([x.r.result.outcome, x.r.calls.length, x.rows.length], ['adopt-not-rebased', 0, 1], 'not rebased: refused, no agent, one adopt row');
+if (!/rebas/i.test(x.r.result.summary) || !/current main/.test(x.r.result.summary) || !/caller/.test(x.r.result.summary)) fail(`not rebased: the message does not name the rebase as the caller's job: ${x.r.result.summary}`);
+if (fs.existsSync(recordFileFor(x.p.name))) fail('not rebased: a record was written');
+process.env.CHANGE_ADOPT_REMOTE = '';
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+ADOPT_PAYLOAD_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+// each refusal ends bad-payload before any agent starts
+const cases = [{ adoptBranch: '  ' }, { adoptBranch: 'main' }, { adoptBranch: 'master' }, { adoptBranch: 'feat', branch: 'x' }, { adoptBranch: 'feat', slices: [{ name: 's', goal: 'g' }, { name: 't', goal: 'h' }] }, { priorRecord: '/x/y.json' }];
+const seen = [];
+for (const extra of cases) {
+  const p = changePayload(repo, { ownerIntent: 'PAYLOAD-INTENT', ...extra });
+  const r = await runAsync('change', p);
+  seen.push([JSON.stringify(extra), r.result.outcome, r.calls.length]);
+  dropWorktree(repo, r.result);
+}
+same(seen.map((s) => s[1]), Array(cases.length).fill('bad-payload'), 'every refusal is bad-payload');
+same(seen.map((s) => s[2]), Array(cases.length).fill(0), 'no agent starts on a refused payload');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+NORMAL_STEPS_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const p = changePayload(repo, { ownerIntent: 'NORMAL-INTENT' });
+const r = await done(p);
+const rec = recordOf(r.result);
+console.log(JSON.stringify({ outcome: r.result.outcome, steps: stepNames, calls: names(r.calls), adoptRows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt').length, reviewSource: rec.reviewSource, hasIntentText: 'intentText' in rec, approvedIntentText: rec.approvedIntentText }));
+});
+"""
+
+# #1580 adopt, with an earlier record. A full run on the shared bar completes; its branch gets a hand fix in its own worktree; the adopt run inherits the intent and approval.
+ADOPT_PRIOR_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+const full = changePayload(repo, { bar: 'shared', ownerIntent: 'INHERIT-INTENT-SENTINEL' });
+const fr = await runAsync('change', full);
+same(fr.result.outcome, 'completed', 'the full run completes');
+const fullRec = recordOf(fr.result);
+const fwt = fr.result.worktreePath;
+fs.writeFileSync(path.join(fwt, 'hand.txt'), 'hand fix\n');
+gitIn(fwt, 'add', '-A'); gitIn(fwt, 'commit', '-q', '-m', 'hand fix');
+const head = gitIn(fwt, 'rev-parse', 'HEAD').trim();
+const p = changePayload(repo, { bar: 'shared', adoptBranch: fr.result.branch, priorRecord: recordFileFor(full.name), planeItem: full.planeItem });
+const ar = await runAsync('change', p);
+const calls = names(ar.calls);
+same(ar.result.outcome, 'completed', 'the adopt run completes');
+const planned = calls.filter((c) => c === 'explore-and-plan' || c.startsWith('plan-check') || c.startsWith('revise-plan') || c === 'implement' || c.startsWith('fix-'));
+same(planned, [], 'no plan, plan review, build or fix ran');
+same(calls.filter((c) => /^(checkin|diff-review)-/.test(c)).sort(), ['checkin-c1-neon', 'checkin-c1-opus', 'diff-review-neon', 'diff-review-opus'], 'the same check-in and diff reviews ran');
+const brief = ar.calls.find((c) => c.name === 'diff-review-opus').opts.brief;
+if (!brief.includes(`${fullRec.baseSha}..HEAD`)) fail('the diff review does not judge the whole branch against its base');
+const rec = recordOf(ar.result);
+same([rec.head, rec.reviewSource.kind, rec.reviewSource.intentApprovedBy, rec.intentText, rec.approvedIntentText], [head, 'adopt', 'inherited-record', 'INHERIT-INTENT-SENTINEL', 'INHERIT-INTENT-SENTINEL'], 'the adopt record names the new head, the inherited intent and approval');
+if (!String(rec.reviewSource.inheritedRecord).endsWith(`${full.name}.json`)) fail('the adopt record does not name the earlier record');
+const row = logRows().find((x) => x.run === p.name && x.stage === 'adopt');
+same([row.outcome, row.inherited_record, row.owner_wait_ms, row.head, row.reviews.length], ['completed', true, 0, head, 2], 'the adopt stage row');
+// the unmodified merge-gate accepts the adopt record for its head, and checks the inherited intent
+const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ pr: { headRefOid: headSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
+const mg = await mergeOn(recordFileFor(p.name), head);
+same([mg.merged, mg.outcome], [true, 'merged'], 'the unmodified merge-gate merges the adopt record');
+same(intentCaptured('messages'), 'INHERIT-INTENT-SENTINEL', 'merge-gate checked the inherited intent');
+// a chained adopt run: a second hand fix on the adopted branch, with the first adopt record as its priorRecord
+fs.writeFileSync(path.join(fwt, 'hand2.txt'), 'hand fix two\n');
+gitIn(fwt, 'add', '-A'); gitIn(fwt, 'commit', '-q', '-m', 'hand fix two');
+const head2 = gitIn(fwt, 'rev-parse', 'HEAD').trim();
+// the first adopt run closed the item: the owner reopens it for the second hand fix (a closed item is refused by plane-guard)
+setPlaneItem(full.planeItem, { state: 'Todo', group: 'unstarted' });
+const cp = changePayload(repo, { bar: 'shared', adoptBranch: fr.result.branch, priorRecord: recordFileFor(p.name), planeItem: full.planeItem });
+const cr = await runAsync('change', cp);
+same([cr.result.outcome, names(cr.calls).filter((c) => /^(explore-and-plan|implement|plan-check|revise-plan|fix-)/.test(c)).length], ['completed', 0], 'the chained adopt run completes with no plan, build or fix');
+const crec = recordOf(cr.result);
+same([crec.head, crec.reviewSource.intentApprovedBy, crec.intentText], [head2, 'inherited-record', 'INHERIT-INTENT-SENTINEL'], 'the chained record names the second head and the inherited intent');
+const cmg = await mergeOn(recordFileFor(cp.name), head2);
+same([cmg.merged, cmg.outcome], [true, 'merged'], 'the unmodified merge-gate merges the chained adopt record');
+// the adopt run works in the full run's worktree: one removal covers both
+dropWorktree(repo, cr.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# #1580 adopt, no earlier record, shared bar: no intent is refused; the owner's stop ends the run with nothing reviewed or written; the owner's approve runs the checks and records the approval.
+ADOPT_GATE_JS = ADOPT_FIXTURE + r"""
+const adoptNoDrop = async (extra) => {
+  const p = changePayload(repo, { bar: 'shared', ...extra });
+  const r = await runAsync('change', p);
+  return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
+};
+runScenario(async () => {
+// a publisher that gives each intent review its own id, so the owner's question, the watch and the final comment check can be seen to name it
+const pubCounter = path.join(tmpRoot, 'adopt-pub-counter');
+fs.writeFileSync(pubCounter, '0');
+process.env.CHANGE_SHARTIFACT_BIN = fakeBin('adopt-publish', `c=$(cat '${pubCounter}'); c=$((c+1)); echo $c > '${pubCounter}'; echo "adopt$c"; echo "https://shartifacts.example.com/view/adopt$c"`);
+let x = await adoptNoDrop({ adoptBranch: 'feat' });
+same([x.r.result.outcome, x.r.calls.length], ['bad-payload', 0], 'no intent on the shared bar is refused before any agent');
+script.answer = (name) => (name === 'approve-adopt-intent' ? 'stop' : 'approve');
+x = await adoptNoDrop({ adoptBranch: 'feat', ownerIntent: 'GATE-INTENT-SENTINEL' });
+same([x.r.result.outcome, x.r.calls.length, fs.existsSync(recordFileFor(x.p.name))], ['adopt-rejected', 0, false], 'the owner stops: no reviewer runs and no record is written');
+same(asks.map((a) => a.name).includes('approve-adopt-intent'), true, 'the owner was asked at the adopt gate');
+same([x.rows.length, x.rows[0].outcome, typeof x.rows[0].owner_wait_ms], [1, 'adopt-rejected', 'number'], 'one adopt row, with the owner wait');
+script.answer = () => 'approve';
+x = await adoptNoDrop({ adoptBranch: 'feat', ownerIntent: 'GATE-INTENT-SENTINEL' });
+same(x.r.result.outcome, 'completed', 'the owner approves: the adopt run completes');
+const approvedRec = recordOf(x.r.result);
+same([approvedRec.reviewSource.intentApprovedBy, approvedRec.intentText], ['owner-gate', 'GATE-INTENT-SENTINEL'], 'the record carries the approved intent and who approved it');
+setIntentMode('pass');
+setGh({ pr: { headRefOid: approvedRec.head, body: `Plane: ${x.p.planeItem}\n` } }); clearMerges();
+const gmg = (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recordFileFor(x.p.name) })).result;
+same([gmg.merged, gmg.outcome, intentCaptured('messages')], [true, 'merged', 'GATE-INTENT-SENTINEL'], 'the unmodified merge-gate merges the owner-gated adopt record and checks its intent');
+// an intent longer than a question shows: the question names the file, and the file holds all of it
+const LONG = `LONG-INTENT ${'x'.repeat(1600)} TAIL-SENTINEL`;
+script.answer = () => 'approve';
+x = await adoptNoDrop({ adoptBranch: 'feat', ownerIntent: LONG });
+same(x.r.result.outcome, 'completed', 'the long intent is approved and the run completes');
+const gateAsk = asks.filter((a) => a.name === 'approve-adopt-intent').pop();
+const files = fs.readdirSync(os.tmpdir()).filter((n) => n.includes(x.p.name) && n.endsWith('-adopt-intent.md'));
+same(files.length, 1, 'one readable adopt-intent file for the run');
+const body = fs.readFileSync(path.join(os.tmpdir(), files[0]), 'utf8');
+same([gateAsk.opts.title.includes(path.join(os.tmpdir(), files[0])), gateAsk.opts.title.includes('TAIL-SENTINEL'), body.includes('TAIL-SENTINEL'), body.includes('Branch: feat at ')], [true, false, true, true], 'the question names the file; the file holds the whole intent and the branch; the question does not cut it');
+// the intent is published on shartifacts like the plan's intent review: the row says so, the question links it, and comment-sync watches it and the final check reads its id
+const pub = logRows().find((r) => r.run === x.p.name && r.stage === 'adopt-intent-artifact');
+same([pub.publish, /^adopt\d+$/.test(pub.shartifact), pub.url === `https://shartifacts.example.com/view/${pub.shartifact}`, gateAsk.opts.links?.[0]?.url === pub.url], ['published', true, true, true], 'the adopt intent review is published, and the approval question links it');
+same([csCalls().includes(`watch --shartifact ${pub.shartifact}`), csCalls().includes(`check --shartifact ${pub.shartifact}`)], [true, true], 'comment-sync watches the adopt intent review, and the final comment check reads its id');
+dropWorktree(repo, x.r.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# #1580 adopt: the branch moves while the owner decides, or during the review (both refused, no record); one reviewer fails (review-failed, nothing fixed, nothing recorded).
+ADOPT_HALT_JS = ADOPT_FIXTURE + r"""
+const adoptNoDrop = async (extra) => {
+  const p = changePayload(repo, { bar: 'shared', ownerIntent: 'HALT-INTENT-SENTINEL', ...extra });
+  const r = await runAsync('change', p);
+  return { r, p, rows: logRows().filter((x) => x.run === p.name && x.stage === 'adopt') };
+};
+const branchOn = (b) => {
+  const d = path.join(tmpRoot, `wt-${b}`);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', b, d, 'main']);
+  fs.writeFileSync(path.join(d, `${b}.txt`), 'x\n');
+  gitIn(d, 'add', '-A'); gitIn(d, 'commit', '-q', '-m', `hand fix ${b}`);
+  return d;
+};
+runScenario(async () => {
+const d1 = branchOn('movegate');
+script.answer = (name) => { if (name === 'approve-adopt-intent') gitIn(d1, 'commit', '-q', '--allow-empty', '-m', 'moved while the owner decided'); return 'approve'; };
+let x = await adoptNoDrop({ adoptBranch: 'movegate' });
+same([x.r.result.outcome, x.r.calls.length, fs.existsSync(recordFileFor(x.p.name))], ['adopt-head-moved', 0, false], 'a move while the owner decides: refused, no reviewer, no record');
+dropWorktree(repo, x.r.result);
+reset();
+const d2 = branchOn('movereview');
+scripted({ 'diff-review-opus': (name) => { gitIn(d2, 'commit', '-q', '--allow-empty', '-m', 'moved during the review'); return passReply(name); } });
+x = await adoptNoDrop({ adoptBranch: 'movereview' });
+same([x.r.result.outcome, fs.existsSync(recordFileFor(x.p.name))], ['adopt-head-moved', false], 'a move during the review: refused after it, no record');
+dropWorktree(repo, x.r.result);
+reset();
+branchOn('onefails');
+scripted({ 'diff-review-neon': () => 'VERDICT: FAIL\nNEON-FAIL-SENTINEL' });
+x = await adoptNoDrop({ adoptBranch: 'onefails' });
+same([x.r.result.outcome, names(x.r.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(x.p.name))], ['review-failed', 0, false], 'one reviewer fails: review-failed, no fix, no record');
+same(x.rows[0].reviews.map((r) => [r.name, r.verdict]), [['opus', 'pass'], ['neon', 'fail']], 'the adopt stage row carries the verdicts');
+dropWorktree(repo, x.r.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+# #1580 adopt: an earlier record is trusted only when it proves itself. Each untrusted record, and a name that is already a record, ends before any agent with no record written.
+ADOPT_REFUSE_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+script.answer = () => 'approve';
+const full = changePayload(repo, { bar: 'shared', ownerIntent: 'REFUSE-INTENT-SENTINEL' });
+const fr = await runAsync('change', full);
+same(fr.result.outcome, 'completed', 'the full run completes');
+const branch = fr.result.branch;
+fs.writeFileSync(path.join(fr.result.worktreePath, 'refuse.txt'), 'hand fix\n');
+gitIn(fr.result.worktreePath, 'add', '-A'); gitIn(fr.result.worktreePath, 'commit', '-q', '-m', 'hand fix');
+const realRecord = recordFileFor(full.name);
+const original = fs.readFileSync(realRecord, 'utf8');
+const rec = JSON.parse(original);
+// one refusal: the adopt run ends before any agent, with one adopt row and no record for its own name
+const refuse = async (what, want, why, priorRecord, extra = {}) => {
+  const p = changePayload(repo, { bar: 'shared', adoptBranch: branch, priorRecord, planeItem: full.planeItem, ...extra });
+  const r = await runAsync('change', p);
+  const rows = logRows().filter((x) => x.run === p.name && x.stage === 'adopt');
+  same([r.result.outcome, r.calls.length, rows.length, rows.length ? rows[0].outcome : null, fs.existsSync(recordFileFor(p.name)), new RegExp(why).test(r.result.summary)], [want, 0, 1, want, false, true], `${what}: refused before any agent, one adopt row, no record`);
+};
+// a copy outside change-records/
+const outsideDir = fs.mkdtempSync(path.join(tmpRoot, 'outside-'));
+const copy = path.join(outsideDir, path.basename(realRecord));
+fs.writeFileSync(copy, original);
+await refuse('a copy outside change-records', 'adopt-failed', 'is not the change record of run', copy);
+// a record in change-records/ that workflows.jsonl has no history for
+const forgedPath = recordFileFor('forgedrun');
+fs.writeFileSync(forgedPath, JSON.stringify({ ...rec, name: 'forgedrun' }));
+await refuse('a forged record with no history', 'adopt-failed', 'is not in this repo', forgedPath);
+// the intent text edited after the run: its digest no longer matches the one the run logged
+fs.writeFileSync(realRecord, JSON.stringify({ ...rec, approvedIntentText: 'TAMPERED-INTENT' }));
+await refuse('an edited intent', 'adopt-failed', 'does not match the digest', realRecord);
+fs.writeFileSync(realRecord, original);
+// a check-in merge-gate would refuse: an unknown state, then a check-in on another head
+fs.writeFileSync(realRecord, JSON.stringify({ ...rec, checkin: { ...rec.checkin, state: 'bogus' } }));
+await refuse('a bogus check-in state', 'adopt-failed', 'no valid check-in state', realRecord);
+fs.writeFileSync(realRecord, JSON.stringify({ ...rec, checkin: { ...rec.checkin, head: 'a'.repeat(40) } }));
+await refuse('a check-in on another head', 'adopt-failed', 'different head', realRecord);
+fs.writeFileSync(realRecord, original);
+// a record from another repo: a personal-bar run logs under cartwmic/scratch, so a shared-bar adopt run refuses it as not this repo's history
+const pfull = changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' });
+const pfr = await runAsync('change', pfull);
+same(pfr.result.outcome, 'completed', 'the personal run completes');
+await refuse('a record from another repo', 'adopt-failed', 'is not in this repo', recordFileFor(pfull.name), { adoptBranch: pfr.result.branch, planeItem: pfull.planeItem });
+// a name that is already a record: refused before any agent, and the record is left as it was
+const clash = changePayload(repo, { bar: 'shared', adoptBranch: branch, priorRecord: realRecord, planeItem: full.planeItem, name: full.name, ownerIntent: 'CLASH-INTENT' });
+const cl = await runAsync('change', clash);
+same([cl.result.outcome, cl.calls.length, fs.readFileSync(realRecord, 'utf8') === original], ['bad-payload', 0, true], 'a taken name: refused before any agent, the record is untouched');
+dropWorktree(repo, pfr.result);
+dropWorktree(repo, fr.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# #1580 adopt: the dropped-asks check-in finds gaps on the adopted head. An adopt run never fixes code: it ends checkin-failed, with no fix and no record.
+ADOPT_GAPS_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+script.answer = () => 'approve';
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+const gp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const gr = await runAsync('change', gp);
+same([gr.result.outcome, names(gr.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(gp.name))], ['checkin-failed', 0, false], 'check-in gaps: checkin-failed, no fix, no record');
+same(logRows().filter((x) => x.run === gp.name && x.stage === 'adopt').map((x) => x.outcome), ['checkin-failed'], 'the adopt row says checkin-failed');
+dropWorktree(repo, gr.result);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The step names and agent calls of a normal full run on origin/main (captured before the adopt change): the normal path must not change.
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
+
+
+class ChangeAdoptTests(unittest.TestCase):
+    """#1580: a change run adopts an existing branch. Each test is one design point; each fails on origin/main."""
+
+    def test_change_adopt_fails_closed_when_head_does_not_descend_from_current_main(self):
+        run_harness("adopt-not-rebased", ADOPT_TESTS_JS)
+
+    def test_change_adopt_refuses_a_bad_payload_before_any_agent_starts(self):
+        run_harness("adopt-payload", ADOPT_PAYLOAD_JS)
+
+    def test_change_adopt_with_prior_record_skips_plan_and_build_and_records_the_new_head(self):
+        run_harness("adopt-prior", ADOPT_PRIOR_JS)
+
+    def test_change_adopt_without_prior_record_requires_owner_gate_on_shared_bar(self):
+        run_harness("adopt-gate", ADOPT_GATE_JS)
+
+    def test_change_adopt_fails_closed_when_branch_moves_or_a_reviewer_fails(self):
+        run_harness("adopt-halt", ADOPT_HALT_JS)
+
+    def test_change_adopt_refuses_an_earlier_record_it_cannot_trust_and_a_name_already_taken(self):
+        run_harness("adopt-refuse", ADOPT_REFUSE_JS)
+
+    def test_change_adopt_ends_checkin_failed_on_gaps_with_no_fix_and_no_record(self):
+        run_harness("adopt-gaps", ADOPT_GAPS_JS)
+
+    def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
+        out = run_harness("normal-steps", NORMAL_STEPS_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["steps"], NORMAL_STEPS)
+        self.assertEqual(out["calls"], NORMAL_CALLS)
+        self.assertEqual(out["adoptRows"], 0)
+        # a full run's record names its review source and carries no intentText (merge-gate takes its unchanged path)
+        self.assertEqual(out["reviewSource"], {"kind": "full"})
+        self.assertFalse(out["hasIntentText"])
+        self.assertEqual(out["approvedIntentText"], "NORMAL-INTENT")
+
+
 class SuiteReceiptTests(unittest.TestCase):
     """AGENT-38: the builder brief tells a builder to run its suites through `suite-receipt` (the brief's text is checked in the change-loop and slices
     scenarios above). These cases run the real helper in a scratch repo, so what the brief promises, a retry that skips what already passed, is shown to hold.
@@ -1837,9 +3215,9 @@ class SuiteReceiptTests(unittest.TestCase):
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_no_workflow_writes_a_model_or_instance_id(self):
-        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts"):
+        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts", "coordinator-clear.ts"):
             hits = re.findall(r"""["'`](?:claude|gemini|seat)-[\w.-]*""", workflow_source(name))
-            self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from seats/models.json")
+            self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from ~/.config/agent-harness/seat-models.json")
 
     def test_workflows_satisfy_t3_runtime_contract_and_js_schedule_parser(self):
         for name in EXPECTED_FILES:
@@ -1853,8 +3231,23 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_change_runs_every_configured_reviewer_and_fails_closed_without_a_usable_seat_file(self):
         run_harness("reviewers", REVIEWERS)
 
+    def test_change_logs_tokens_and_cost_for_every_agent_stage_and_a_total_per_run(self):
+        run_harness("stage-cost", STAGE_COST)
+
+    def test_change_logs_review_stage_verdict_rows(self):
+        run_harness("verdict-rows", CHANGE_VERDICT_ROWS)
+
     def test_change_builds_slices_in_their_own_worktrees_merges_them_and_fails_closed_on_a_conflict(self):
         run_harness("slices", SLICES)
+
+    def test_stage_limits_are_one_table_and_no_call_site_writes_its_own_limit(self):
+        run_harness("stage-limits", STAGE_LIMITS)
+        for name in ("change.ts", "vouch.ts"):
+            code = "\n".join(line for line in workflow_source(name).splitlines() if not line.strip().startswith("//"))
+            # a timeout is `timeout: lim.timeout`, never a quoted literal, and no number of minutes is spelled in the code (the slowSuites text takes it from the stage's limit)
+            self.assertNotRegex(code, r'timeout: "', name)
+            self.assertNotRegex(code, r"[0-9]+ minutes", name)
+            self.assertIn("stage-limits.ts", code, name)
 
     def test_change_resumes_a_run_whose_builder_already_made_its_branch_and_worktree(self):
         run_harness("resume", RESUME)
@@ -1890,6 +3283,15 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_change_intent_gate_revises_while_the_churn_judge_sees_progress_asks_the_owner_and_writes_a_readable_artifact(self):
         run_harness("change-gate", CHANGE_GATE)
 
+    def test_change_keeps_the_plan_in_one_per_run_file_and_retries_unedited_revise(self):
+        run_harness("change-plan-file", CHANGE_PLAN_FILE)
+
+    def test_change_r2b_chat_note_cannot_replace_plan_file(self):
+        run_harness("change-plan-file-r2b", CHANGE_PLAN_FILE_R2B)
+
+    def test_change_sends_the_owners_revise_back_to_the_planner_and_runs_the_same_gate_again(self):
+        run_harness("change-owner-revise", CHANGE_OWNER_REVISE)
+
     def test_change_takes_its_bar_from_the_repo_and_the_bars_file_and_ends_before_any_agent_when_it_cannot(self):
         run_harness("change-bar", CHANGE_BAR)
 
@@ -1898,6 +3300,30 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_checks_in_on_dropped_asks_and_repairs_while_the_churn_judge_sees_progress_with_unique_names(self):
         run_harness("change-loop", CHANGE_LOOP)
+
+    def test_the_check_in_brief_keeps_the_rows_contract_and_pass_rule_without_the_audit_steps(self):
+        run_harness("change-checkin-brief", CHANGE_CHECKIN_BRIEF)
+
+    def test_change_and_stewards_carry_no_all_caps_emphasis_word(self):
+        for name in ("change.ts", "stewards.ts"):
+            source = workflow_source(name)
+            hits = [f"{name}:{source.count("\n", 0, m.start()) + 1} {m.group(0)}" for m in re.finditer(r"\b(?:MUST|ONLY)\b", source)]
+            self.assertEqual(hits, [], "an all-caps emphasis word: write it in lower case")
+
+    def test_cut_text_marks_a_cut_and_caps_churn_findings_with_a_mark(self):
+        run_harness("change-cut-helper", CHANGE_CUT_HELPER)
+
+    def test_change_intent_review_page_summary_and_local_links(self):
+        run_harness("change-page-unit", CHANGE_PAGE_UNIT)
+
+    def test_change_intent_review_page_is_written_with_its_summary_and_a_plan_without_one_stops_at_the_owner(self):
+        run_harness("change-page-flow", CHANGE_PAGE_FLOW)
+
+    def test_change_marks_and_logs_a_cut_builder_report_and_proof_and_writes_nothing_when_inputs_fit(self):
+        run_harness("change-cut", CHANGE_CUT)
+
+    def test_change_marks_and_logs_every_reachable_cut_input_outside_in(self):
+        run_harness("change-cut-every-site", CHANGE_CUT_EVERY_SITE)
 
     def test_workflow_prompts_carry_no_skill_trigger(self):
         # Claude Code's skillOverrides block `$skill` and `/skill` triggers, so a prompt that names one stalls or is refused: prompts spell the method out instead.

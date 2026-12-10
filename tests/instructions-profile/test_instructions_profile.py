@@ -28,31 +28,20 @@ TEMPLATES = {
 WORK = "Never merge or deploy without my explicit approval for that change."
 PERSONAL = "Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after."
 SEAT_HEADING = "## Agent seats and models"
+SEAT_POINTER = "The seat models live in `~/.config/agent-harness/seat-models.json`."
 SEAT_ROWS = {
-    "personal": (
-        "| Main | Gemini 4 Neon |",
-        "| Coordinator | Gemini 4 Neon |",
-        "| Lead | Sonnet 5.5 high (via Claude Code) |",
-        "| Planner | Gemini 4 Neon |",
-        "| Reviewer | Both Gemini 4 Neon (via Antigravity) and Opus 5.5 medium (via Claude Code) |",
-        "| Builder | Haiku 5.5 xhigh (via Claude Code) |",
-        "| Computer use | Sonnet 5.5 high (via Claude Code) |",
-        "| Scout | Haiku 5.5 xhigh (via Claude Code) |",
-        "| Swarm workers | Haiku 5.5 xhigh (via Claude Code), or Gemini 4 Hydrogen in Antigravity-only swarms |",
-        "| Swarm synthesis | Gemini 4 Neon |",
-    ),
     "axon-work-computer": (
         "| Coordinator | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
         "| Lead | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
         "| Planner | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
-        "| Reviewer | Opus 5.5 medium, Claude Code (claude-opus-5-5) |",
+        "| Reviewer | Gemini 4 Neon medium, Cursor (gemini-4-neon) |",
         "| Builder | GLM 5.3 Flash H200 high, Pi (work-glm/test-model) |",
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
-BUILDER_RULE = "- The builder executes a plan on Haiku 5.5 xhigh; there is no larger builder fallback. Opus reviews; it does not build or plan."
-MAIN_RULE = ("- The Main row is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
-             "this table does not switch them.")
+BUILDER_RULE = "- The builder executes a plan on its seat model (`seat-models get builder`); there is no larger builder fallback. Opus coordinates, plans, synthesizes swarms and reviews; it does not build."
+MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
+             "the file does not switch them.")
 OLD_MAIN_RULE = "Sessions I open myself are not covered by this table."
 SCOUT_LINE = "- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing."
 ADVISOR_LIMIT = (
@@ -62,9 +51,8 @@ ADVISOR_LIMIT = (
 )
 CLI_PROXY_LINE = "- Computer use runs through my cli proxy, like the other seats."
 WORK_SEAT_BULLETS = (
-    "- Coordinator and the planner use Cursor (`gemini-4-neon`, `medium` effort). Leads use Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort); T3 provider claudeAgent. Reviewers use Claude Code (Anthropic, `claude-opus-5-5`, `medium` effort); "
-    "T3 provider claudeAgent. Builders use Pi (`work-glm/test-model`, `high` thinking). Computer use uses Claude Code "
-    "(Anthropic, `claude-sonnet-5-5`, `high` effort).",
+    "- Coordinator, the planner and the reviewer use Cursor (`gemini-4-neon`, `medium` effort). Leads use Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort); T3 provider claudeAgent. "
+    "Builders use Pi (`work-glm/test-model`, `high` thinking). Computer use uses Claude Code (Anthropic, `claude-sonnet-5-5`, `high` effort).",
 )
 SUBAGENTS = (
     "Subagents. Prefer to use subagents. In a session I open myself that is not a seat, confirm with me at the start "
@@ -100,20 +88,18 @@ PERSONAL_ESCALATION = (
     '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
 )
-# Personal only (profile-personal.md, P-26 to P-28): Main lists and answers the decision cards from a chat turn. The commands are the contract: a phone has no Workflows page.
+# Personal only. profile-personal.md keeps one pointer (P-30) to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
+# rules (P-26 to P-29 and P-31). The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
-MAIN_INBOX_TOKENS = (
-    "id=P-26", "id=P-27", "id=P-28",
-    "t3 workflow questions --kind decision --json",
-    "jq -nc --arg c", "--rawfile r", "DECISION_NOTE_END",
-    "t3 workflow signal --run <runId> --wait <name> --id ans-<runId>-<n>",
-    "Do not resend the same `--id`", "already answered", "needs a reason",
-    "ONE shell command", "ONLY if it prints `Delivered.` or `Already delivered.`", "`Kept until a run waits for it.`", '; rc=$?; rm -f "$F"; (exit "$rc")',
-    "a non-zero exit is a refusal too",
-    "A choice not on the card: list the cards again and use a listed value. A missing reason: ask me for it, send nothing. Never change my choice and never write a reason for me.",
-    "Decision needed [", "DECISION_MSG_END", "then the last line `(answered by Main)`",
-    "timeout 300 t3 thread send --wait --json", "cat ~/.local/state/agent-ops/coordinator-thread-id",
-    "t3 workflow store set decision-inbox",
+MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")  # the pointer: each personal render carries it
+MAIN_MOVED_TOKENS = ('**"What\'s open?"**', "decision-answer list", "DECISION_NOTE_END", "coordinator-digest --since", "fleet-view --door main")  # moved out: no render carries them
+MAIN_SKILL = INSTR.parent / "skills" / "main-inbox" / "SKILL.md"
+MAIN_SKILL_TOKENS = (
+    "open-items", "approve-plan", "approve-merge", "revise", "hold", "when `other` is listed", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<n>",
+    "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END", "run `open-items` again", "coordinator-digest --since", "fleet-view --door main",
+    "What's currently moving?", "catch me up", "**Any general check-in or status question**", "(answered by Main)", "Decision needed [", "DECISION_MSG_END", "never reuse an `--id`", "already answered",
+    "needs a reason", "Kept until a run waits for it.", "Delivered.", "Already delivered.", "Nothing is open.", "Never change my choice and never write a reason for me.",
+    "124", "nothing was posted", "t3 workflow store set decision-inbox",
 )
 BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
@@ -261,12 +247,13 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(PERSONAL_ESCALATION), int(profile == "personal"))
                     self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
-                    self.assertEqual(text.count("[tier: actual=4 should=4 id=P-24]"), int(profile == "personal"))
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), int(profile == "personal"))
                     for token in MAIN_INBOX_TOKENS:
                         self.assertGreaterEqual(text.count(token), int(profile == "personal"), token)
                         if profile != "personal":
                             self.assertEqual(text.count(token), 0, f"{token} reached {profile}")
+                    for token in MAIN_MOVED_TOKENS:
+                        self.assertEqual(text.count(token), 0, f"{token} is in the instructions; it moved to the main-inbox skill")
                     self.assertEqual(text.count("does not ask me directly"), 1)
                     self.assertNotIn("lead asks", text)
                     if profile != "axon-work-computer":
@@ -279,10 +266,67 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertEqual(text.count(BAR_HAND_UP), 1)
         self.assertEqual(text.count(PERSONAL_ESCALATION), 1)
         self.assertNotIn("ledger", text)
-        # Main reads GEMINI.md: it carries the two chat replies, once each
+        # Main reads GEMINI.md: it carries the pointer to the skill, and none of the moved prose
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
         for token in MAIN_INBOX_TOKENS:
             self.assertIn(token, text)
+        for token in MAIN_MOVED_TOKENS:
+            self.assertNotIn(token, text)
+
+    def test_the_main_inbox_skill_carries_every_rule_token_and_is_personal_only(self):
+        skill = MAIN_SKILL.read_text(encoding="utf-8")
+        self.assertTrue(skill.startswith("---\nname: main-inbox\ndescription: "))
+        for token in MAIN_SKILL_TOKENS:
+            self.assertIn(token, skill)
+        self.assertLess(len(skill.split("\n---\n", 1)[0]), 1500)
+        # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
+        self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
+
+    def test_main_inbox_general_check_in_runs_all_three_in_order_and_keeps_narrow_checks(self):
+        # AGENT-204: a general check-in or status question in Main gets open items, finished FYIs and in-flight work together, in that order.
+        # The combined rule is found by its bold lead; each part is checked inside its own clause, so deleting one part fails the test.
+        skill = MAIN_SKILL.read_text(encoding="utf-8")
+        frontmatter, body = skill.split("\n---\n", 1)
+        for phrase in (
+            "Use only in Main (the Antigravity chat thread) for any inbox, status, or check-in question",
+            "In Main it loads on ANY general check-in or status question (not only listed phrases)",
+            "anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up",
+            "what's open?", "what needs my focus?", "what's happened?", "what's currently moving?", "what's moving?",
+        ):
+            self.assertIn(phrase, frontmatter)
+        paragraphs = [p.strip() for p in body.strip().split("\n\n")]
+        matches = [p for p in paragraphs if p.startswith("**Any general check-in or status question**")]
+        self.assertEqual(len(matches), 1)
+        p31 = matches[0]
+        self.assertNotIn("\n", p31)  # one unbroken paragraph: one rule unit for rule_tiers.py
+        self.assertIn("A narrow ask keeps its single check:", p31)
+        combined, rest = p31.split("A narrow ask keeps its single check:", 1)
+        self.assertIn("If one of the three fails,", rest)
+        narrow, failure = rest.split("If one of the three fails,", 1)
+        # the combined rule: the three commands in order, and the fleet view as the third part, never the whole reply
+        for command in ("open-items", "coordinator-digest", "fleet-view --door main"):
+            self.assertIn(command, combined)
+        self.assertLess(combined.index("open-items"), combined.index("coordinator-digest"))
+        self.assertLess(combined.index("coordinator-digest"), combined.index("fleet-view --door main"))
+        for phrase in ("as the third part", "not as the whole reply", "with the first two parts before it", "in that order as one answer"):
+            self.assertIn(phrase, combined)
+        self.assertNotIn("as its rules above say", p31)  # the old whole-reply wording that P-29 would bring along
+        # the narrow asks keep their single check
+        for phrase in ("runs `open-items` only", "runs `coordinator-digest` only", "runs `fleet-view --door main` only",
+                       "what's open?", "what needs my focus?", "what happened?", "what's moving?", "what's currently moving?"):
+            self.assertIn(phrase, narrow)
+        # a failed part: the other two are posted and one line says which failed
+        for phrase in ("post the other two", "one line", "failed"):
+            self.assertIn(phrase, failure)
+
+    def test_no_render_carries_tier_tags(self):
+        # The labels live in seats/rule-tiers.json. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
+        cases = [(name, profile, template) for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items() for profile in ("personal", "axon-work-computer", "termux")]
+        cases.append(("gemini", "personal", GEMINI))
+        self.assertEqual(len(cases), 16)
+        for name, profile, template in cases:
+            with self.subTest(harness=name, profile=profile):
+                self.assertNotIn("[tier:", render(template, profile))
 
     def test_the_dogfood_rule_is_in_every_render_once(self):
         # Presence and count only: this pins the text, it does not (and cannot) check that a plan obeys it.
@@ -293,45 +337,40 @@ class InstructionProfileTests(unittest.TestCase):
                     self.assertEqual(text.count(DOGFOOD), 1)
                     self.assertEqual(text.count("Dogfood, not trials."), 1)
 
-    def test_personal_seat_table_has_the_computer_use_row(self):
+    def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
             with self.subTest(harness=name):
                 text = render(template, "personal")
                 self.assertEqual(text.count(SEAT_HEADING), 1)
-                for row in SEAT_ROWS["personal"]:
-                    self.assertEqual(text.count(row), 1)
+                self.assertEqual(text.count(SEAT_POINTER), 1)
+                for gone in ("| Main |", "| Coordinator |", "| Computer use |", "| Swarm workers |"):
+                    self.assertNotIn(gone, text)
                 self.assertNotIn("Sonnet 5.5 high for anything long", text)
                 self.assertEqual(text.count(BUILDER_RULE), 1)
                 self.assertNotIn("| Browser work |", text)
                 self.assertNotIn("Terra", text)
                 self.assertEqual(text.count(CLI_PROXY_LINE), 1)
 
-    def test_the_main_row_and_the_rule_after_it_agree(self):
-        # The Main row names the model Michael's own session is meant to run, so the rule after the table must not say such sessions are outside it.
+    def test_the_main_rule_is_in_the_personal_seat_section_only(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
             with self.subTest(harness=name):
                 text = render(template, "personal")
                 self.assertEqual(text.count(MAIN_RULE), 1)
-                self.assertEqual(text.count("id=P-19]"), 1)
                 self.assertNotIn(OLD_MAIN_RULE, text)
                 section = text[text.index(SEAT_HEADING):text.index("## Bar table")]
-                self.assertIn("| Main | Gemini 4 Neon |", section)
                 self.assertIn(MAIN_RULE, section)
-                self.assertLess(section.index("| Main |"), section.index(MAIN_RULE))
         for name, template in TEMPLATES.items():
             with self.subTest(harness=name, profile="axon-work-computer"):
                 work = render(template, "axon-work-computer")
                 self.assertNotIn("| Main |", work)
                 self.assertNotIn(MAIN_RULE, work)
 
-    def test_personal_seat_table_has_the_scout_row_and_work_does_not(self):
+    def test_personal_seat_section_has_the_scout_rule_and_no_scout_row(self):
         for name, template in TEMPLATES.items():
             with self.subTest(harness=name):
                 personal = render(template, "personal")
-                self.assertEqual(personal.count("| Scout | Haiku 5.5 xhigh (via Claude Code) |"), 1)
                 self.assertEqual(personal.count(SCOUT_LINE), 1)
-                self.assertLess(personal.index("| Computer use |"), personal.index("| Scout |"))
-                self.assertLess(personal.index("| Scout |"), personal.index(SCOUT_LINE))
+                self.assertNotIn("| Scout |", personal)
                 work = render(template, "axon-work-computer")
                 self.assertNotIn("Scout", work)
 

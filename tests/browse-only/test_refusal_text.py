@@ -1,13 +1,13 @@
 """c10: every refusal message names Browse and gives the recovery steps: run browse status;
-if it is down run agent-chrome, then browse status; if still down, stop and tell your lead.
+if it is still down after one retry, stop and tell your lead.
 One refusal per rule id is checked, and no refusal echoes the command."""
 import unittest
 
 from _runner import HookCase, cases
 
 
-RECOVERY = ("Run `browse status`; if it is down run `agent-chrome`, then `browse status`; "
-            "if it is still down, stop and tell your lead.")
+RECOVERY = ("Agents use only Browse for web pages. Run `browse status`; if it is still down after one retry, "
+            "stop and tell your lead.")
 
 
 class RefusalTextCases(HookCase):

@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""decision-answer: the open decision cards, and their answers, through `t3 workflow questions` and `t3 workflow signal`.
+
+    decision-answer list [--has-key KEY]
+        Print the open decision cards, one numbered item each: key, question, recommendation, choices, links, runId and name.
+        "Nothing is open." when there are none. With --has-key, say whether a card with that key is open.
+    decision-answer send --run RUN --wait NAME --id ID --choice CHOICE [--reason-stdin]
+        Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
+        and one trailing newline is dropped.
+
+Exit codes: 0 ok (listed, open, or delivered), 1 cli-error or input-refused, 2 not-open (--has-key), 3 kept-not-delivered (T3 kept the
+answer: no run waits on that --wait name), 64 usage-error.
+t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
+agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the reason.
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+EXIT_OK, EXIT_ERROR, EXIT_NOT_OPEN, EXIT_KEPT, EXIT_USAGE = 0, 1, 2, 3, 64
+PROG = "decision-answer"
+DELIVERED = ("Delivered.", "Already delivered.")
+KEPT = "Kept until a run waits for it."
+REFUSALS = ("does not fit what", "needs a reason", "not valid JSON")
+OTHER = "other (say what you want, needs a reason)"
+
+
+def state_dir():
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+
+
+def log_path():
+    return os.environ.get("DECISION_CLI_LOG") or os.path.join(state_dir(), "decision-cli.jsonl")
+
+
+def t3_bin():
+    return os.environ.get("DECISION_T3_BIN") or os.environ.get("T3CODE_CLI_PATH") or "t3"
+
+
+def run_t3(args):
+    """The one place t3 is called: (exit code, stdout, stderr). The code is None when t3 cannot be started."""
+    try:
+        done = subprocess.run([t3_bin()] + args, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return None, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+class Call:
+    """One command call: the log record it writes, and the exit it returns."""
+
+    def __init__(self, cmd):
+        self.started = time.monotonic()
+        self.rec = {
+            "id": uuid.uuid4().hex,
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cmd": cmd, "action": None, "key": None, "run_id": None, "wait": None, "signal_id": None, "choice": None,
+            "has_reason": None, "t3_exit": None, "t3_reply": None,
+        }
+
+    def finish(self, code, outcome):
+        self.rec.update(outcome=outcome, exit=code, duration_ms=int((time.monotonic() - self.started) * 1000))
+        try:
+            path = log_path()
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.rec, sort_keys=True) + "\n")
+        except OSError as error:
+            print("%s: could not write the call log (%s); the exit code is unchanged" % (PROG, error), file=sys.stderr)
+        return code
+
+
+class Usage(Exception):
+    """A wrong call. argparse's refusal comes here through Parser.error, and so does each check this command adds."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def build_parser():
+    top = Parser(prog=PROG, description="List the open decision cards, or answer one.")
+    commands = top.add_subparsers(dest="command", required=True, metavar="{list,send}")
+    listing = commands.add_parser("list", help="print the open decision cards")
+    listing.add_argument("--has-key", dest="has_key", metavar="KEY", help="exit 0 if a card with this key is open, 2 if not")
+    send = commands.add_parser("send", help="answer a card through t3 workflow signal")
+    for flag in ("--run", "--wait", "--id", "--choice"):
+        send.add_argument(flag, required=True)
+    send.add_argument("--reason-stdin", dest="reason_stdin", action="store_true", help="read the reason from stdin")
+    return top
+
+
+def usage(call, message):
+    print("%s: %s" % (PROG, message), file=sys.stderr)
+    return call.finish(EXIT_USAGE, "usage-error")
+
+
+def fail(call, message):
+    print("%s: %s" % (PROG, message), file=sys.stderr)
+    return call.finish(EXIT_ERROR, "cli-error")
+
+
+# ---- parse and classify: no t3 call in these ----
+
+def parse_cards(text):
+    """The cards, when the text is a JSON array. None otherwise, so a bad answer from t3 is never read as an empty list."""
+    try:
+        cards = json.loads(text)
+    except ValueError:
+        return None
+    return cards if isinstance(cards, list) else None
+
+
+def dig(obj, *path):
+    """obj[step][step]...: None as soon as a step is missing or the thing at it is not an object."""
+    for step in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(step)
+    return obj
+
+
+def shown(value):
+    """One field as text, or "(none)" when it is absent, blank or not text."""
+    return value.strip() if isinstance(value, str) and value.strip() else "(none)"
+
+
+def choice_line(choice):
+    if isinstance(choice, dict):
+        value, description, needs_reason = choice.get("value"), choice.get("description"), choice.get("requireReason") is True
+    else:
+        value, description, needs_reason = choice, None, False
+    if value == "other":
+        return OTHER
+    line = shown(value)
+    if isinstance(description, str) and description.strip():
+        line += ": " + description.strip()
+    if needs_reason:
+        line += " (needs a reason)"
+    return line
+
+
+def link_line(link):
+    label, url = dig(link, "label"), dig(link, "url")
+    if isinstance(label, str) and label.strip():
+        return "%s: %s" % (label.strip(), shown(url))
+    return shown(url)
+
+
+def format_card(number, card):
+    data = dig(card, "request", "data")
+    data = data if isinstance(data, dict) else {}
+    lines = ["%d. %s: %s" % (number, shown(data.get("key")), shown(data.get("decision"))),
+             "   Recommendation: %s" % shown(data.get("recommendation")), "   Choices:"]
+    choices = data.get("choices")
+    lines += ["     - %s" % choice_line(choice) for choice in (choices if isinstance(choices, list) else [])]
+    links = dig(card, "request", "links")
+    if isinstance(links, list) and links:
+        lines.append("   Links:")
+        lines += ["     - %s" % link_line(link) for link in links]
+    lines.append("   runId: %s   name: %s" % (shown(dig(card, "runId")), shown(dig(card, "name"))))
+    return "\n".join(lines)
+
+
+def format_cards(cards):
+    return "\n\n".join(format_card(number, card) for number, card in enumerate(cards, 1))
+
+
+def first_line(text):
+    """The first line of t3's output, cut to 200 characters: the only t3 text the log keeps."""
+    lines = text.splitlines()
+    return lines[0][:200] if lines else ""
+
+
+def signal_value(choice, reason):
+    """The JSON that `t3 workflow signal` takes: the choice, and the reason when one is given."""
+    value = {"choice": choice}
+    if reason is not None:
+        value["reason"] = reason
+    return json.dumps(value, separators=(",", ":"))
+
+
+def classify_signal(line):
+    """(exit code, outcome) for the line t3 printed on exit 0. Only the two delivered words count as sent."""
+    if line in DELIVERED:
+        return EXIT_OK, "ok"
+    if line == KEPT:
+        return EXIT_KEPT, "kept-not-delivered"
+    return EXIT_ERROR, "cli-error"
+
+
+def read_reason():
+    """The reason from stdin, without its one trailing newline."""
+    text = sys.stdin.read()
+    return text[:-1] if text.endswith("\n") else text
+
+
+# ---- the commands ----
+
+def do_list(call, args):
+    call.rec.update(action="list", key=args.has_key)
+    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    call.rec["t3_exit"] = code
+    if code != 0:
+        return fail(call, (err or "t3 workflow questions failed").strip())
+    cards = parse_cards(out)
+    if cards is None:
+        return fail(call, "t3 did not print the open cards as a JSON array.")
+    if args.has_key is not None:
+        if any(dig(card, "request", "data", "key") == args.has_key for card in cards):
+            print("Card %s is open." % args.has_key)
+            return call.finish(EXIT_OK, "ok")
+        print("Card %s is not open." % args.has_key)
+        return call.finish(EXIT_NOT_OPEN, "not-open")
+    if not cards:
+        print("Nothing is open.")
+        return call.finish(EXIT_OK, "empty")
+    print(format_cards(cards))
+    return call.finish(EXIT_OK, "ok")
+
+
+def do_send(call, args):
+    reason = read_reason() if args.reason_stdin else None
+    call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None)
+    code, out, err = run_t3(["workflow", "signal", "--run", args.run, "--wait", args.wait, "--id", args.id,
+                             signal_value(args.choice, reason)])
+    call.rec["t3_exit"] = code
+    if code != 0:
+        print((err.strip() or "t3 workflow signal failed with exit %s." % code), file=sys.stderr)
+        outcome = "input-refused" if any(text in err for text in REFUSALS) else "cli-error"
+        return call.finish(EXIT_ERROR, outcome)
+    line = first_line(out)
+    call.rec["t3_reply"] = line
+    print(line)
+    exit_code, outcome = classify_signal(line)
+    return call.finish(exit_code, outcome)
+
+
+def main(argv=None):
+    call = Call(PROG)
+    try:
+        args = build_parser().parse_args(argv)
+    except Usage as error:
+        return usage(call, str(error))
+    call.rec["cmd"] = "%s %s" % (PROG, args.command)
+    if args.command == "list":
+        return do_list(call, args)
+    return do_send(call, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

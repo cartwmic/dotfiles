@@ -8,6 +8,7 @@ the one skills folder agy reads (proven on agy 1.5.20: ~/.agents/skills is not r
 """
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -171,6 +172,108 @@ class AntigravityParity(unittest.TestCase):
 
     def test_every_canonical_instruction_file_is_accounted_for(self):
         self.assertEqual(sorted(p.name for p in INSTRUCTIONS.iterdir()), sorted(INSTRUCTION_FILES))
+
+
+
+# ---- the GEMINI.md size cap ----
+# Antigravity reads at most 24,000 bytes of GEMINI.md, so a rendered file over 23,000 bytes leaves no margin, and a `## Bar table` that ends past
+# 24,000 bytes is cut off for Main and the Gemini seats (the bar table is what they read to pick a bar). Every number here is UTF-8 bytes, not characters.
+GEMINI_CAP, GEMINI_BAR_END = 23_000, 24_000
+BAR_HEADING = "## Bar table"
+BAR_RULE = "The bar table is rendered from `seats/bars.json`"
+
+
+def gemini_sizes(rendered):
+    """UTF-8 byte offsets of a rendered GEMINI.md: total, the end of the bar table's last row, and the end of its section; None if the heading is missing.
+
+    The `## Bar table` section runs from its heading to the next `\n## ` heading or the end of the file, whichever comes first, trimmed of trailing
+    whitespace. Its end is the end of the bar table's rule line (the line after the table), so the rule line counts toward the 24,000-byte limit.
+    """
+    head = re.search(r"^%s$" % re.escape(BAR_HEADING), rendered, re.M)
+    if head is None:
+        return None
+    following = re.search(r"\n## ", rendered[head.end():])
+    stop = head.end() + following.start() if following else len(rendered)
+    section = rendered[head.start():stop].rstrip()
+    stop = head.start() + len(section)
+    rows = list(re.finditer(r"^\|.*\|$", section, re.M))
+    size = lambda chars: len(rendered[:chars].encode("utf-8"))
+    return {
+        "total": len(rendered.encode("utf-8")),
+        "last_row_end": size(head.start() + rows[-1].end()) if rows else 0,
+        "section_end": size(stop),
+        "rows": len(rows),
+        "rule_in_section": BAR_RULE in section,
+    }
+
+
+def gemini_size_problems(rendered, max_bytes=GEMINI_CAP, bar_end_limit=GEMINI_BAR_END):
+    """The reasons a rendered GEMINI.md is over its size limits; an empty list when it is within them. Prints the numbers it measured."""
+    sizes = gemini_sizes(rendered)
+    if sizes is None:
+        return ["%s is missing from the rendered GEMINI.md" % BAR_HEADING]
+    print("GEMINI.md: total_bytes=%d last_bar_row_end=%d bar_section_end=%d (cap %d; the bar table must end by byte %d)"
+          % (sizes["total"], sizes["last_row_end"], sizes["section_end"], max_bytes, bar_end_limit))
+    problems = []
+    if not sizes["rows"]:
+        problems.append("the bar table has no rows")
+    if not sizes["rule_in_section"]:
+        problems.append("the bar table's rule line (%r) is missing from its section" % BAR_RULE)
+    if sizes["total"] > max_bytes:
+        problems.append("GEMINI.md is %d bytes, over the %d-byte cap" % (sizes["total"], max_bytes))
+    if sizes["rows"] and sizes["section_end"] <= sizes["last_row_end"]:
+        problems.append("the bar table's rule line does not follow its last row")
+    if sizes["section_end"] > bar_end_limit:
+        problems.append("the ## Bar table section (rule line included) ends at byte %d, past byte %d" % (sizes["section_end"], bar_end_limit))
+    return problems
+
+
+def bar_doc(table_end_at, rule_len):
+    """A small GEMINI.md-like text: a bar table whose last row ends at byte `table_end_at`, then the rule line, `rule_len` bytes long."""
+    head = "## Bar table\n\n| Remote | Bar |\n|---|---|\n"
+    pad = table_end_at - len(head) - len("| ") - len(" | shared |")
+    row = "| " + "a" * pad + " | shared |"
+    rule = BAR_RULE + " " + "x" * (rule_len - len(BAR_RULE) - 1)
+    text = head + row + "\n\n" + rule + "\n"
+    assert len(text[: len(head) + len(row)].encode("utf-8")) == table_end_at
+    return text
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+class GeminiSize(unittest.TestCase):
+    def test_the_rendered_gemini_md_is_under_the_cap_and_its_bar_table_ends_inside_24000_bytes(self):
+        rendered = access.chezmoi("personal", "execute-template", stdin=GEMINI_TMPL.read_text())
+        self.assertEqual(gemini_size_problems(rendered), [])
+
+    def test_a_file_over_23000_bytes_fails(self):
+        base = access.chezmoi("personal", "execute-template", stdin=GEMINI_TMPL.read_text())
+        padded = base.replace(BAR_HEADING, "x" * (GEMINI_CAP - len(base.encode("utf-8")) + 1) + "\n\n" + BAR_HEADING, 1)
+        self.assertTrue(any("over the 23000-byte cap" in p for p in gemini_size_problems(padded)))
+
+    def test_a_bar_table_whose_rule_line_pushes_the_section_past_24000_fails_even_when_the_last_row_is_inside(self):
+        text = bar_doc(table_end_at=23_990, rule_len=200)
+        sizes = gemini_sizes(text)
+        self.assertLessEqual(sizes["last_row_end"], GEMINI_BAR_END)
+        self.assertGreater(sizes["section_end"], GEMINI_BAR_END)
+        problems = gemini_size_problems(text, max_bytes=10**9)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("past byte 24000", problems[0])
+
+    def test_a_section_followed_by_another_heading_ends_before_that_heading(self):
+        text = bar_doc(table_end_at=1_000, rule_len=80) + "\n## Next section\n\n" + "y" * 30_000 + "\n"
+        sizes = gemini_sizes(text)
+        self.assertLess(sizes["section_end"], 1_200)
+        self.assertEqual(gemini_size_problems(text, max_bytes=10**9), [])
+
+    def test_the_cap_counts_utf8_bytes_not_characters(self):
+        # 11,000 section signs are 22,000 bytes: the text is under 23,000 characters, but over 23,000 bytes, so the byte count must fail it.
+        text = bar_doc(table_end_at=1_000, rule_len=80) + "\u00a7" * 11_000
+        self.assertLess(len(text), GEMINI_CAP)
+        self.assertTrue(any("over the 23000-byte cap" in p for p in gemini_size_problems(text, bar_end_limit=10**9)))
+
+    def test_a_missing_bar_table_or_its_rule_line_fails(self):
+        self.assertEqual(gemini_size_problems("# nothing here\n"), ["## Bar table is missing from the rendered GEMINI.md"])
+        self.assertTrue(any("rule line" in p for p in gemini_size_problems(bar_doc(1_000, 80).replace(BAR_RULE, "other"))))
 
 
 if __name__ == "__main__":
