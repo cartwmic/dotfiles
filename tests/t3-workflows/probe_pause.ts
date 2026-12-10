@@ -2,6 +2,7 @@
 // live proof copies it into a T3 workflows folder by hand and removes the copy afterwards. Start it with
 //   t3 workflow start probe-pause --key <key> --json --input '{"notifyThreadId":"<lead thread id>"}'
 // Its owner is `notifyThreadId` (the resolve-thread step), so a probe started with a lead's thread is told to that lead.
+// The live proof that uses it is docs/s1-open-items-live-proof.md.
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makeAskOwner } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 

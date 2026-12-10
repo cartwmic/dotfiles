@@ -118,8 +118,9 @@ export function pausedRunKey(runId: string, stepName: string): string {
   return `${runId}:${sanitizeStep(stepName)}`;
 }
 
+// The step part is after the last colon: a run id may hold a colon, and sanitizeStep never leaves one in a step name.
 export function stepPartOfKey(key: string): string {
-  const at = key.indexOf(":");
+  const at = key.lastIndexOf(":");
   return at < 0 ? "" : key.slice(at + 1);
 }
 
@@ -374,7 +375,10 @@ export function reminderMessage(
 // The card's count line. The owner and the Coordinator are named by thread id (an empty Coordinator id is said as such). A run the Coordinator owns is one entry.
 function toldLine(item: { owner: string }, counts: { owner: number; coordinator: number }, ownerThread: string, coordinatorThread: string): string {
   const coord = coordinatorThread === "" ? "the Coordinator (no thread id known)" : `the Coordinator (thread ${coordinatorThread})`;
-  if (item.owner === "coordinator") return `Told so far: ${coord} ${counts.coordinator} ${times(counts.coordinator)}, as the owner (no lead thread is open).`;
+  if (item.owner === "coordinator") {
+    const lead = counts.owner > 0 ? ` The lead thread was told ${counts.owner} ${times(counts.owner)} before it settled.` : "";
+    return `Told so far: ${coord} ${counts.coordinator} ${times(counts.coordinator)}, as the owner (no lead thread is open).${lead}`;
+  }
   return `Told so far: the owner (thread ${ownerThread}) ${counts.owner} ${times(counts.owner)}, ${coord} ${counts.coordinator} ${times(counts.coordinator)}.`;
 }
 
@@ -553,10 +557,16 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
       // Nothing paused and nothing tracked: a healthy tick writes nothing and asks nothing more.
       if (paused.length === 0 && Object.keys(mine).length === 0) return result;
 
-      // 2. open decision cards that name an item (a file seam for tests, else the CLI).
+      // 2. open decision cards that name an item (a file seam for tests, else the CLI). A failed or timed-out call is a fail-soft row, as the list is: its empty stdout is never read as "no cards".
       let cards: Map<string, { runId: string; cardKey: string }>;
       try {
-        const text = deps.t3QuestionsFile !== "" ? fs.readFileSync(deps.t3QuestionsFile, "utf8") : (await deps.runCmd(deps.t3Bin, ["workflow", "questions", "--kind", "decision", "--json"], { timeout: 5000 })).stdout;
+        let text = "";
+        if (deps.t3QuestionsFile !== "") text = fs.readFileSync(deps.t3QuestionsFile, "utf8");
+        else {
+          const res = await deps.runCmd(deps.t3Bin, ["workflow", "questions", "--kind", "decision", "--json"], { timeout: 5000 });
+          if (res.code !== 0 || res.timedOut) throw new Error(`t3 workflow questions exit ${res.code}${res.timedOut ? " (timed out)" : `: ${firstLine(res.stderr)}`}`);
+          text = res.stdout;
+        }
         cards = parseDecisionCards(text);
       } catch (err) {
         log("open-questions-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });

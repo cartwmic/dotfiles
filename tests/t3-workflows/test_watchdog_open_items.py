@@ -52,6 +52,7 @@ function fresh(name, coordinator = COORD) {
     showFail: new Set(),
     pending: new Map(),
     startResult: null,
+    questionsReply: null,
     runCmdThrows: false,
   };
   return W;
@@ -125,6 +126,7 @@ async function runCmd(bin, args) {
     if (W.startResult) return W.startResult;
     return { code: 0, stdout: JSON.stringify({ run: { status: 'waiting', endedAt: null, result: { outcome: 'opened' } } }), stderr: '' };
   }
+  if (a === 'workflow' && b === 'questions') return W.questionsReply ?? { code: 0, stdout: JSON.stringify(W.cards), stderr: '' };
   return { code: 2, stdout: '', stderr: `unexpected: ${args.join(' ')}` };
 }
 
@@ -144,7 +146,7 @@ async function scan(at, o = {}) {
     openItemsPath: W.openItemsPath,
     t3Bin: 't3',
     t3PausedListFile: W.pausedFile,
-    t3QuestionsFile: W.questionsFile,
+    t3QuestionsFile: o.viaCli === true ? '' : W.questionsFile,
     pendingAsks: () => new Map(W.pending),
     openDisabled: o.disabled === true,
   });
@@ -152,6 +154,19 @@ async function scan(at, o = {}) {
 }
 
 const scenarios = {};
+
+// The lead is told at first sight, then settles before 1 h: the 1 h message goes to the Coordinator, and the card says the lead was told once before it settled.
+scenarios.leadSettlesLater = async () => {
+  fresh('lead-settles');
+  pause('r60', { owner: 'lead-60' });
+  const out = { first: await scan(T0) };
+  W.threads['lead-60'] = { settled: true };
+  out.oneHour = await scan(T0 + 65 * MIN);
+  out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
 
 scenarios.ladderTable = async () => {
   const ages = [0, 59 * MIN, H, 3 * H + 59 * MIN, 4 * H, 11 * H + 59 * MIN, 12 * H, 23 * H + 59 * MIN, 24 * H, 36 * H];
@@ -474,6 +489,21 @@ scenarios.lockStale = async () => {
   return out;
 };
 
+// `t3 workflow questions` through the CLI (no file seam). A failed or timed-out call is an error row: nothing is sent, started or written, even when stdout is an empty list.
+async function cardsCliFailure(name, reply) {
+  fresh(name);
+  pause('r50');
+  const out = { first: await scan(T0, { viaCli: true }) };
+  const before = fs.readFileSync(W.openItemsPath, 'utf8');
+  W.questionsReply = reply;
+  out.during = await scan(T0 + 10 * MIN, { viaCli: true });
+  out.unchanged = fs.readFileSync(W.openItemsPath, 'utf8') === before;
+  out.rows = openRows();
+  return out;
+}
+scenarios.questionsExit = async () => cardsCliFailure('questions-exit', { code: 1, stdout: '[]', stderr: 'Error: decision store is locked\nmore' });
+scenarios.questionsTimeout = async () => cardsCliFailure('questions-timeout', { code: null, stdout: '[]', stderr: '', timedOut: true });
+
 (async () => {
   const out = {};
   for (const name of Object.keys(scenarios)) out[name] = await scenarios[name]();
@@ -640,6 +670,13 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(missing["items"], {})
         self.assertEqual(len(acts(missing["rows"], "open-cleared", "run-missing")), 1)
 
+    def test_a_card_says_when_the_lead_was_told_before_its_thread_settled(self):
+        later = self.out["leadSettlesLater"]
+        self.assertEqual([s["to"] for s in later["first"]["sends"]], ["lead-60"])
+        self.assertEqual([s["to"] for s in later["oneHour"]["sends"]], ["coord-1"], "the 1 h message after the settle went to the lead")
+        self.assertEqual(len(later["twelveHours"]["starts"]), 1)
+        self.assertIn("Told so far: the Coordinator (thread coord-1) 1 time, as the owner (no lead thread is open). The lead thread was told 1 time before it settled.", later["twelveHours"]["starts"][0]["payload"]["decision"])
+
     def test_a_settled_owner_thread_falls_back_to_the_coordinator(self):
         settled = self.out["settledOwner"]
         self.assertEqual([s["to"] for s in settled["first"]["sends"]], ["coord-1"])
@@ -769,6 +806,20 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(len(rec["scan"]["starts"]), 1, "a card opens for the recovered item at 20 h")
         self.assertIn("Since 2026-12-08T16:00:00.000Z", rec["scan"]["starts"][0]["payload"]["decision"])
         self.assertEqual(rec["items"]["r19:agent-implement"]["firstSeen"], "2026-12-08T16:00:00.000Z")
+
+    def test_a_failed_or_timed_out_questions_call_is_an_error_row_and_changes_nothing(self):
+        for name, text in [("questionsExit", "exit 1: Error: decision store is locked"), ("questionsTimeout", "timed out")]:
+            with self.subTest(name):
+                c = self.out[name]
+                self.assertTrue(c["first"]["result"]["ok"], "the first scan, with cards read fine, should send")
+                self.assertFalse(c["during"]["result"]["ok"])
+                self.assertEqual(c["during"]["sends"], [], "a message went out on a failed cards read")
+                self.assertEqual(c["during"]["starts"], [], "a card opened on a failed cards read")
+                self.assertTrue(c["unchanged"], "the items file changed on a failed cards read")
+                errors = acts(c["rows"], "open-questions-error")
+                self.assertEqual(len(errors), 1, c["rows"])
+                self.assertEqual(errors[0]["outcome"], "skipped-transient")
+                self.assertIn(text, errors[0]["detail"])
 
 
 if __name__ == "__main__":

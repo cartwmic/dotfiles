@@ -1537,6 +1537,23 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same pause with a 
 fs.writeFileSync(t3ListFile, withDetail('failed', 'step-a failed'));
 alertsNow('a paused run that then failed', await runAsync(WD, {}));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the failed run on the next scan');
+// A failed run alerts once per state, and each of these transitions alerts again: a second failed run alerts on its own and names only itself; a failed run
+// alerts again after it has left the list and come back; and a failed run whose failure detail changes is a new state.
+reset();
+const failedList = (...rows) => JSON.stringify(rows.map(([id, detail]) => ({ runId: id + 'ffffffffffffffffffffffff', workflow: 'vouch', version: 1, title: 'x', status: 'failed', detail })));
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-a failed']));
+alertsNow('a run failed', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a failed run: the same failure on the next scan');
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-a failed'], ['cc33dd44', 'step-a failed']));
+alertsNow('a second failed run', await runAsync(WD, {}));
+if (!scans().slice(-1)[0].detail.includes('cc33dd44') || scans().slice(-1)[0].detail.includes('aa11bb22')) fail(`the second failed alert names only the new run: ${scans().slice(-1)[0].detail}`);
+fs.writeFileSync(t3ListFile, '[]');
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'both failed runs left the list');
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-a failed']));
+alertsNow('the first run failed again after it left the list', await runAsync(WD, {}));
+fs.writeFileSync(t3ListFile, failedList(['aa11bb22', 'step-b failed']));
+alertsNow('the same run with a different failure detail', await runAsync(WD, {}));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'the new failure detail on the next scan');
 // the memory is bounded: an id that leaves the list, and a log row older than the window, are forgotten
 fs.writeFileSync(t3ListFile, '[]');
 await runAsync(WD, {});
@@ -3357,6 +3374,53 @@ fresh12();
   fs.rmSync(envFile, { force: true });
 }
 
+
+// 14. The wrapper's ask rows through the real pendingAsks (stewards.ts), read from the real workflows.jsonl. A paused run that waits on an unanswered ask is a gate (S2): it is left out of
+// the open items, nothing is sent about it, and no item is written. Once the ask is answered, the same run is tracked and its first sight goes to its lead. A paused run on another
+// ask name is never left out, whatever the unanswered ask is.
+fresh12();
+{
+  const askShowDir = path.join(tmpRoot, 'ask-show');
+  fs.mkdirSync(askShowDir, { recursive: true });
+  process.env.WATCHDOG_T3_LIST_FILE = '';
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-ask', [
+    'case "$1 $2" in',
+    `  "workflow show") f='${askShowDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
+    `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
+    `  "workflow list") echo '[]' ;;`,
+    '  *) exit 9 ;;',
+    'esac',
+  ].join('\n'));
+  const askPausedFile = path.join(tmpRoot, 'ask-paused.json');
+  process.env.WATCHDOG_T3_PAUSED_LIST_FILE = askPausedFile;
+  // A paused run: its detail is the ask it waits on (T3's list detail), its lead is lead-ask.
+  const setPaused = (...rows) => {
+    for (const [id, ask] of rows) {
+      fs.writeFileSync(path.join(askShowDir, `${id}.json`), JSON.stringify({ run: { id, workflow: 'change', status: 'paused', endedAt: null }, steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'lead-ask' } }, { name: 'agent implement', status: 'paused', attempts: 1, detail: 'Missing key' }] }));
+    }
+    fs.writeFileSync(askPausedFile, JSON.stringify(rows.map(([id, ask]) => ({ runId: id, workflow: 'change', status: 'paused', pauses: 1, detail: ask }))));
+  };
+  const askRow = (outcome, ask) => ({ utc: iso(1000), workflow: 'change', run: 'ask-run', stage: 'ask-owner', outcome, ask, notified: outcome === 'ask-notified' });
+  const itemsAsk = () => JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
+  const leadSendsAsk = (runId) => sends().filter((x) => x.args[2] === 'lead-ask' && x.stdin.includes(`Run: change ${runId}`));
+
+  // 1. ask-p waits on an unanswered approve-plan; ask-m is paused on approve-merge, which nobody asked
+  writeJsonl(wfLog, [askRow('ask-notified', 'approve-plan')]);
+  setPaused(['ask-p', 'approve-plan'], ['ask-m', 'approve-merge']);
+  const s1 = await runAsync(WD, {});
+  same([s1.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'paused runs are never crashed runs');
+  same(Object.keys(itemsAsk()), ['ask-m:agent-implement'], 'the run waiting on an unanswered question is left out; the other paused run is tracked');
+  same(leadSendsAsk('ask-p').length, 0, 'the run waiting on an unanswered question was sent about');
+  same(leadSendsAsk('ask-m').length, 1, 'the run on another question is told at first sight, once');
+
+  // 2. the question is answered: ask-p is no longer excused, so it is tracked and its first sight goes to the lead
+  writeJsonl(wfLog, [askRow('ask-notified', 'approve-plan'), askRow('ask-answered', 'approve-plan')]);
+  const s2 = await runAsync(WD, {});
+  same([s2.result.outcome, scans().slice(-1)[0].crashedRuns], ['healthy', 0], 'answered: still no crashed run');
+  same(Object.keys(itemsAsk()).sort(), ['ask-m:agent-implement', 'ask-p:agent-implement'], 'answered: the run is tracked');
+  same(leadSendsAsk('ask-p').length, 1, 'answered: the first sight goes to the lead once');
+  same(leadSendsAsk('ask-m').length, 1, 'answered: the other run is not told again');
+}
 
 console.log(JSON.stringify({ ok: true }));
 });

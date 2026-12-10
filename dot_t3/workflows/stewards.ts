@@ -1189,8 +1189,8 @@ function stuckRuns(text: string): RunRow[] {
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
-// One alert per stuck run: a run already alerted at its current status is not counted again. Its id stays in `alerted.runs` while the run is listed as paused or failed, and is dropped when the run
-// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes (it resumed and paused again between two scans), so the next stuck state alerts again.
+// One alert per stuck run: a run already alerted at its current state is not counted again. Its id stays in `alerted.runs` while the failed run is listed, and is dropped when the run
+// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes, so the next stuck state alerts again.
 function newStuckRuns(rows: RunRow[], alerted: Alerted): string[] {
   const live = new Set(rows.map((r) => r.id));
   for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
@@ -1291,7 +1291,7 @@ function isTraceCrash(row: unknown): boolean {
 
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
 // `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
-// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a run that stays paused or failed is one
+// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a failed run that stays failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted),
 // `threads` (`<thread id>|<run id>` of a stalled thread, or "unavailable" while T3's state cannot be read -> the detail alerted), `orphans` (subagent id -> detail), `stewards` (`<steward>|<fault>`, or "cluster" while the cluster
 // cannot be read -> the detail alerted), `failures` (a repeated workflow failure's key -> when it was last seen, in ms), `churn` (`vouch|<run>|<file>` of a churning target -> the detail alerted).
@@ -2673,7 +2673,7 @@ workflow(
     // Four things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, a notice that could not be delivered or a run that had no thread to tell,
     // and a churning workflow target (the scan has already remembered it, so a quiet log here would lose the alert for good).
     // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
-    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
+    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A failed run the triage calls worse than info is not an info stop, so it still asks.
     if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0) {
       yield* step(
         "log-info-stop",
