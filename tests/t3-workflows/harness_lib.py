@@ -33,6 +33,7 @@ EXPECTED_FILES = (
     "change.ts",
     "vouch.ts",
     "decision.ts",
+    "coordinator-clear.ts",
 )
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
@@ -51,7 +52,7 @@ EXPECTED_STEWARDS = {
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 # stewards pinned to omarchy (the T3 database and the session records are there), not to agent-host: they have their own scenario under STEWARD_HOSTNAME=omarchy
 OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}}
-EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")
+EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
 EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "session-cost")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
@@ -1236,6 +1237,10 @@ const mergeGateMod = loadTs(path.join(wfDir, 'merge-gate.ts'), globals);
 const changeMod = loadTs(path.join(wfDir, 'change.ts'), globals);
 loadTs(path.join(wfDir, 'vouch.ts'), globals);
 loadTs(path.join(wfDir, 'decision.ts'), globals);
+// coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
+process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
+process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
+const coordinatorClearMod = loadTs(path.join(wfDir, 'coordinator-clear.ts'), globals);
 const stageLimitsMod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness/workflow_clients/stage-limits.ts'), globals);
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
