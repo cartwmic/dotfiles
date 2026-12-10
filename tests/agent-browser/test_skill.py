@@ -38,6 +38,13 @@ class UsingBrowseSkillTest(unittest.TestCase):
                      "Personal accounts only; never the work Mac.", "## 1Password rules", "read it from Gmail or Beeper"):
             self.assertIn(want, text)
 
+    def test_the_agent_harness_readme_popup_command_keeps_its_modifiers(self):
+        # The README's 1Password popup line is a command a person copies; without the modifiers it sends a plain x.
+        readme = ROOT / "dot_local/share/agent-harness/README.md"
+        line = next(each for each in readme.read_text().splitlines() if "The 1Password popup" in each)
+        self.assertIn("agent-desktop key x ctrl shift", line)
+        self.assertIn("agent-desktop key x cmd shift", line)
+
     def test_the_work_mac_has_no_personal_instruction(self):
         text = render("axon-work-computer", "darwin")
         self.assertIn(WORK_INTRO, text)

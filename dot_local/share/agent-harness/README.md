@@ -405,7 +405,7 @@ How it works: `browse mcp` is a stdio proxy that starts a relay (`127.0.0.1:1998
 
 **Downloads: `agent-download`.** Browse has no download tool. The daily browser puts a click's download in its download folder, and `agent-download` watches that folder: `mark`, then `wait --mark` returns the new file's path.
 
-**The 1Password popup: `agent-desktop`.** Browse cannot see it. `agent-desktop focus chromium` (Linux) or `agent-desktop focus "Google Chrome"` (Mac) raises the daily browser's window first; then `agent-desktop key x` opens the popup. See [agent-desktop](../../../docs/agent-desktop.md).
+**The 1Password popup: `agent-desktop`.** Browse cannot see it. `agent-desktop focus chromium` (Linux) or `agent-desktop focus "Google Chrome"` (Mac) raises the daily browser's window first; then `agent-desktop key x ctrl shift` (Linux) or `agent-desktop key x cmd shift` (Mac) opens the popup. See [agent-desktop](../../../docs/agent-desktop.md).
 
 **Managed policy (personal Linux only).** `run_onchange_after_96_chromium_browse_policy_linux.sh.tmpl` copies the policy file to `/etc/chromium/policies/managed/` as root (`sudo -n`), only when it differs, and logs each run to `~/.local/state/agent-harness/chromium-browse-policy.jsonl`. Without passwordless sudo it stops with the command to run by hand. The work Mac is left out: `/etc/chromium` is Linux-only, and installing the extension in the work Mac's browser is a hand step that needs Michael's OK.
 
