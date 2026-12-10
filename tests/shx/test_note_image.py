@@ -390,9 +390,10 @@ class CheckTest(ShxTestCase):
         # The artifact's page loads and then never paints again, so the render waits for its frames until the limit (dotfiles#702).
         server = self.serve()
         server.spin = lambda n: True
-        out = self.shx("check", server.base, ARTIFACT, env={"SHX_RENDER_TIMEOUT_MS": "4000"}, code=3)
+        # 12 s, not 4: in the kgate pod the whole suite runs at once and starting Chromium alone took 2.5 s, so a 4 s limit ran out before the page loaded.
+        out = self.shx("check", server.base, ARTIFACT, env={"SHX_RENDER_TIMEOUT_MS": "12000"}, code=3)
         self.assertEqual(out["code"], "render_failed")
-        self.assertIn("timed out after 4s rendering", out["message"])
+        self.assertIn("timed out after 12s rendering", out["message"])
         self.assertIn('stuck at "waiting for fonts and two painted frames"', out["message"])
         self.assertIn("loading the /view page ", out["message"])  # the steps before it are listed with their times
 
