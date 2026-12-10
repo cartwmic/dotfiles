@@ -67,7 +67,7 @@ WINDOWS_OUT = (
     "Steam\tSteam\t-20,0\t1280x720\tspecial:scratchpad\ttrue\n"
 )
 WIN_A = "0xaaaa1111"   # the window Michael is using
-WIN_CHROME = "0xbbbb2222"   # the agent Chrome
+WIN_CHROME = "0xbbbb2222"   # Chromium, the agent's window once `focus chromium` registers it
 WIN_B = "0xcccc3333"   # another window Michael switches to
 MOVE_CURSORPOS = "hyprctl [dispatch] [hl.dsp.cursor.move({x=961,y=553})]"
 MOVE_737 = "hyprctl [dispatch] [hl.dsp.cursor.move({x=737,y=277})]"
@@ -497,6 +497,8 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(self.calls(), ["hyprctl [activewindow] [-j]", "hyprctl [cursorpos]"])
         self.calls_file.unlink()
         self.set_active(WIN_CHROME)   # the agent's work moved focus
+        self.assertEqual(self.run_script("focus", "chromium").returncode, 0)   # registers the agent's window (agent_window=WIN_CHROME)
+        self.calls_file.unlink()
         r = self.run_script("restore")
         self.assertEqual((r.returncode, r.stdout), (0, f"restored window {WIN_A}, pointer 961,553\n"), r.stderr)
         self.assertEqual(self.calls(), [
@@ -561,6 +563,7 @@ class DesktopTest(unittest.TestCase):
     def test_second_save_keeps_the_first(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.set_active(WIN_CHROME)
+        self.assertEqual(self.run_script("focus", "chromium").returncode, 0)   # registers the agent's window (agent_window=WIN_CHROME)
         r = self.run_script("save")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stdout, r"^already saved \d+s ago; first record kept\n$")
@@ -582,6 +585,7 @@ class DesktopTest(unittest.TestCase):
     def test_save_and_restore_log_one_line_each(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.set_active(WIN_CHROME)
+        self.assertEqual(self.run_script("focus", "chromium").returncode, 0)   # registers the agent's window (agent_window=WIN_CHROME)
         self.assertEqual(self.run_script("restore").returncode, 0)
         lines = self.log_lines()
         saves = [x for x in lines if x.split(" ", 3)[3].startswith("save ")]
@@ -596,7 +600,7 @@ class DesktopTest(unittest.TestCase):
     def test_restore_keeps_a_window_michael_switched_to(self):
         self.assertEqual(self.run_script("save").returncode, 0)
         self.calls_file.unlink()
-        self.set_active(WIN_B)   # not the agent's: not agent Chrome, not focused by the agent
+        self.set_active(WIN_B)   # not the agent's: not focused by the agent
         self.set_cursor(300, 400)   # and the pointer is not where the agent left it
         r = self.run_script("restore")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -623,7 +627,7 @@ class DesktopTest(unittest.TestCase):
     @pruned
     def test_restore_refocuses_a_window_the_agent_focused(self):
         self.assertEqual(self.run_script("save").returncode, 0)
-        self.set_active(WIN_B)   # not agent Chrome; only the focus verb says it is the agent's
+        self.set_active(WIN_B)   # only the focus verb below says it is the agent's
         self.assertEqual(self.run_script("focus", "Steam").returncode, 0)
         self.assertIn(f"agent_window={WIN_B}", self.saved_file().read_text().splitlines())
         self.calls_file.unlink()
@@ -759,6 +763,8 @@ class DesktopTest(unittest.TestCase):
         r = self.as_caller("thread-two", "save")
         self.assertEqual((r.returncode, r.stdout), (0, f"saved window {WIN_B} pointer 961,553\n"), "the second caller's save is its own")
         self.set_active(WIN_CHROME)   # both agents' work moved focus
+        for key in ("thread-one", "thread-two"):   # each caller's focus registers the window in its own record
+            self.assertEqual(self.as_caller(key, "focus", "chromium").returncode, 0)
         self.calls_file.unlink()
         r = self.as_caller("thread-one", "restore")
         self.assertEqual(r.returncode, 0, r.stderr)
