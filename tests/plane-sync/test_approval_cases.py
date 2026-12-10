@@ -41,8 +41,8 @@ class ShippedFileTest(unittest.TestCase):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
         self.assertGreaterEqual(len(names), 14)
-        # only steward-obligations is paused (by hand 2026-12-08, until the settle fix is live; remove on 2026-12-10); every row names who approved it and when
-        PAUSED = {"steward-obligations"}
+        # only steward-obligations (by hand 2026-12-08, until the settle fix is live; remove on 2026-12-10) and coordinator-clear (committed off until the lead flips it) are paused; every row names who approved it and when
+        PAUSED = {"steward-obligations", "coordinator-clear"}
         self.assertLessEqual(PAUSED, set(names))
         for name in names:
             with self.subTest(entry=name):
