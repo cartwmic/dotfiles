@@ -736,6 +736,21 @@ same(decMod.replyText('k1', j), 'Decision k1: pick.\n(answered by unknown)', 'no
 same(decMod.replyText('k1', decMod.judgeAnswer({ choice: 'merge' }, cs), '').split('\n').pop(), '(answered by unknown)', 'a flagged reply has the tail too');
 """)
 
+    def test_an_item_key_is_on_the_card_and_its_opened_row_when_set_and_absent_when_blank(self):
+        # S1: the watchdog reads `item` back from the card (request.data.item) to tell which paused run a card is about; a card with no item has no such field at all.
+        scenario("decision-item", r"""
+fresh();
+const s = await sim.start('stalled-r1:agent-implement', base({ item: 'r1:agent-implement' }));
+const q = sim.questions('decision')[0];
+same(q.request.data.item, 'r1:agent-implement', 'the card carries the item key');
+same(decRows().find((x) => x.outcome === 'opened').item, 'r1:agent-implement', 'the opened row names the item');
+fresh();
+await sim.start('k2', base());
+const plain = sim.questions('decision')[0];
+same('item' in plain.request.data, false, 'a card without an item has no item field');
+same('item' in decRows().find((x) => x.outcome === 'opened'), false, 'and its opened row has none');
+""")
+
     def test_static_checks(self):
         src = workflow_source("decision.ts")
         self.assertNotRegex(src, r"\bagent(\.try)?\(", "decision has no model step")

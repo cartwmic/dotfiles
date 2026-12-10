@@ -821,6 +821,16 @@
    "audit_id": null
   },
   {
+   "id": "S-COORDINATOR-19",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "d2fa027f7a29bf78218ae951d464bc32dda7ba46cbf63c63e237277ba30c9835",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
    "id": "S-LEAD-01",
    "file": "seats/lead.md",
    "kind": "paragraph",
@@ -975,6 +985,26 @@
    "file": "seats/lead.md",
    "kind": "item",
    "text_sha256": "b5d480223211236c35e6d29f3d1e67e196b9c98e6b761595eda23f1cb11b2efa",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-17",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "41c0add4e95304e937b941b92b4094f9c420cf7b76b372a05239948eb12bf4a2",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
+   "id": "S-LEAD-18",
+   "file": "seats/lead.md",
+   "kind": "item",
+   "text_sha256": "a3fc2ca618a1472d5cc8f4a174743b128a5b8aba816207b8fc16cebf370becd1",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,

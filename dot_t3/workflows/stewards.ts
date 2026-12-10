@@ -11,6 +11,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -1077,6 +1078,10 @@ function watchdogPaths() {
     ledgerBin: process.env.WATCHDOG_LEDGER_BIN || path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
+    // Open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
+    openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
+    t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
+    t3QuestionsFile: process.env.WATCHDOG_T3_QUESTIONS_FILE || "",
   };
 }
 
@@ -1115,9 +1120,9 @@ export function runText(bin: string, args: string[], opts: { timeout: number; in
 }
 
 // Which T3 workflow runs are waiting on the owner. `--json` gives an array of runs; the plain-text form ("<id> <status> <name>") is kept for tests and old servers.
-// "failed" counts. "paused" counts too: T3 pauses a run whose step failed (a defect, a bad payload), so it needs a person. "waiting" does not: a run blocked on an ask shows as `waiting` with the ask's name as its
-// `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's wrapper notified and nobody
-// has answered is the same expected wait, so it does not count either (`pending`, see pendingAsks); a paused run with any other detail is a crash and counts.
+// "failed" counts. "paused" does not: a paused run is an open item (stalled-items.ts), told to its owner first and laddered to Michael at 12 h. "waiting" does not: a run blocked on an ask shows as `waiting` with the
+// ask's name as its `detail` (read from `t3 workflow list --json`), and counting it would raise a new alert on every scan while any card sat unanswered. A `paused` run whose `detail` names an ask this workflow's
+// wrapper notified and nobody has answered is the same expected wait (`pending`, see pendingAsks), and processOpenItems leaves it out too.
 interface RunRow {
   id: string;
   status: string;
@@ -1178,15 +1183,14 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-function stuckRuns(text: string, pending: Map<string, number> = new Map()): RunRow[] {
-  return parseRuns(text)
-    .filter((r) => r.id && (r.status === "failed" || r.status === "paused"))
-    .filter((r) => !(r.status === "paused" && (pending.get(`${r.name}|${r.detail}`) ?? 0) > 0));
+// Only failed runs are stuck here. A paused run is an open item (stalled-items.ts, processOpenItems): it is told to its owner and laddered there, not counted here.
+function stuckRuns(text: string): RunRow[] {
+  return parseRuns(text).filter((r) => r.id && r.status === "failed");
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
-// One alert per stuck run: a run already alerted at its current status is not counted again. Its id stays in `alerted.runs` while the run is listed as paused or failed, and is dropped when the run
-// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes (it resumed and paused again between two scans), so the next stuck state alerts again.
+// One alert per stuck run: a run already alerted at its current state is not counted again. Its id stays in `alerted.runs` while the failed run is listed, and is dropped when the run
+// leaves the list (resumed, cancelled, finished) or its status, pause count or failure detail changes, so the next stuck state alerts again.
 function newStuckRuns(rows: RunRow[], alerted: Alerted): string[] {
   const live = new Set(rows.map((r) => r.id));
   for (const id of Object.keys(alerted.runs)) if (!live.has(id)) delete alerted.runs[id];
@@ -1287,7 +1291,7 @@ function isTraceCrash(row: unknown): boolean {
 
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
 // `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
-// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a run that stays paused or failed is one
+// `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a failed run that stays failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted),
 // `threads` (`<thread id>|<run id>` of a stalled thread, or "unavailable" while T3's state cannot be read -> the detail alerted), `orphans` (subagent id -> detail), `stewards` (`<steward>|<fault>`, or "cluster" while the cluster
 // cannot be read -> the detail alerted), `failures` (a repeated workflow failure's key -> when it was last seen, in ms), `churn` (`vouch|<run>|<file>` of a churning target -> the detail alerted).
@@ -1530,7 +1534,7 @@ function watchdogEnvFile(): Record<string, string> {
 }
 const watchdogSetting = (name: string): string => (process.env[name] ?? "").trim() !== "" ? String(process.env[name]).trim() : (watchdogEnvFile()[name] ?? "");
 // Off only when the process env or the file says exactly 0: the two are read together, so setting either one is enough.
-const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET" | "STEWARD_WATCHDOG_OPEN"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
 // A whole-number setting from the env or watchdog.env, read at every scan. Unset, empty, not a whole number or out of range (`min` is at least 1) falls back to the default.
 function watchdogInt(name: string, dflt: number, min: number, max: number): number {
   const raw = watchdogSetting(name);
@@ -2309,10 +2313,10 @@ async function scanCandidates(now: number): Promise<Candidates> {
     if (found.churnInfo === "") found.churnInfo = "unavailable";
   }
 
-  // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
+  // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    for (const detail of newStuckRuns(stuckRuns(text, pendingAsks()), alerted)) {
+    for (const detail of newStuckRuns(stuckRuns(text), alerted)) {
       found.crashedRuns += 1;
       found.details.push(detail);
     }
@@ -2416,7 +2420,7 @@ function summarizeCandidates(c: Candidates): string {
   const parts = [
     c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
-    c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
+    c.crashedRuns ? `${c.crashedRuns} crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
     c.planeSyncFailures ? `${c.planeSyncFailures} plane-sync sources failing twice in a row` : "",
     c.planeSyncStale ? `${c.planeSyncStale} stale plane-sync logs` : "",
@@ -2451,7 +2455,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
 
 // Crash-aware watchdog (every 10 minutes). Zero model calls when the deterministic scan finds nothing; the scan is always logged before anything can pause the run.
 const watchdogHelpers = makeAskOwner(T3, { Effect, Schema, runCommand: runIntentCommand }, { workflow: "watchdog-hourly" });
-export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf };
+export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, processOpenItems };
 workflow(
   "watchdog-hourly",
   {
@@ -2587,6 +2591,33 @@ workflow(
     // A proof run (see scanThreadsProof) ends here: no triage, no question, and no change to the real alerted file.
     if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount, triage: "skipped" };
 
+    // Open items (S1): paused runs are told to their owner, laddered, and carded at 12 h here, outside the candidate count. Only a complete scan reaches this step (the incomplete-approval
+    // branch above leaves `quietItems` out). processOpenItems never throws; a failure is a row and a result, so this step cannot pause the watchdog.
+    if (check.quietItems !== undefined) {
+      const p = watchdogPaths();
+      yield* step(
+        "process-open-items",
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, tracked: Schema.Number, sent: Schema.Number, carded: Schema.Number, cleared: Schema.Number }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(() =>
+            processOpenItems(Date.now(), {
+              runCmd: runIntentCommand,
+              sendToThread: (threadId: string, message: string) => sendToThread(runIntentCommand, threadId, message),
+              readThreadId: () => readThreadId(),
+              appendWorkflowRow,
+              logPath: LOG_PATH,
+              openItemsPath: p.openItemsPath,
+              t3Bin: p.t3Bin,
+              t3PausedListFile: p.t3PausedListFile,
+              t3QuestionsFile: p.t3QuestionsFile,
+              pendingAsks,
+              openDisabled: watchdogCheckOff("STEWARD_WATCHDOG_OPEN"),
+            }),
+          );
+        }),
+      );
+    }
+
     if (check.candidateCount === 0) {
       yield* step(
         "log-healthy",
@@ -2642,7 +2673,7 @@ workflow(
     // Four things are never quiet: a triage that failed (the guard needs its verdict), an info verdict that suggests more than an ack, a notice that could not be delivered or a run that had no thread to tell,
     // and a churning workflow target (the scan has already remembered it, so a quiet log here would lose the alert for good).
     // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
-    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A paused run the triage calls worse than info is not an info stop, so it still asks.
+    // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A failed run the triage calls worse than info is not an info stop, so it still asks.
     if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0) {
       yield* step(
         "log-info-stop",

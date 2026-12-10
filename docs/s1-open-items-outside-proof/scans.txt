@@ -1,0 +1,28 @@
+S1 isolated proof, code commit 8dfc35071. Each scan is one real watchdog-hourly run on the isolated t3 serve.
+Rows are the open-items rows in workflows.jsonl (stage open-items), in order, with the scan that wrote them.
+
+scan 1: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 2: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 3: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 4: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 5: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 6: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 7: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+scan 8: run completed; steps: scan-recent-logs=completed, process-open-items=completed, log-healthy=completed
+
+open-items rows:
+2026-12-10T07:55:00.202Z {"action": "open-seen", "ageMs": 0, "key": "56a8eab4\u2026", "outcome": "seen"} 
+2026-12-10T07:55:00.202Z {"action": "open-told", "ageMs": 0, "key": "56a8eab4\u2026", "outcome": "delivery-error", "reason": "first-sight", "step": "seen"} failed: t3 exit 1: Thread s1-fake-coordinator-thread was not found.
+2026-12-10T07:55:27.173Z {"action": "open-told", "ageMs": 3902173, "key": "56a8eab4\u2026", "outcome": "delivery-error", "reason": "ladder", "step": "1h"} failed: t3 exit 1: Thread s1-fake-coordinator-thread was not found.
+2026-12-10T07:55:36.336Z {"action": "open-told", "ageMs": 14702336, "key": "56a8eab4\u2026", "outcome": "delivery-error", "reason": "ladder", "step": "4h"} failed: t3 exit 1: Thread s1-fake-coordinator-thread was not found.
+2026-12-10T07:55:44.696Z {"action": "open-carded", "ageMs": 43501696, "cardKey": "stalled-56a8eab4e4d31c73fba9245b2401fc52:always-fail", "key": "56a8eab4\u2026", "outcome": "carded", "source": "ladder"} 
+2026-12-10T07:56:54.977Z {"action": "open-told", "ageMs": 43571977, "key": "56a8eab4\u2026", "outcome": "suppressed", "pauses": 2, "reason": "suppressed-card-open-pause-rise", "step": "12h"} 
+2026-12-10T07:57:06.329Z {"action": "open-cleared", "ageMs": 43583329, "key": "56a8eab4\u2026", "outcome": "cleared", "reason": "run-ended"} 
+2026-12-10T07:57:20.611Z {"action": "open-lock-busy", "outcome": "skipped-concurrent"} 
