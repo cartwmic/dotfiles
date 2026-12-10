@@ -41,8 +41,8 @@ def run_calls(calls, policy_path):
         return json.loads(done.stdout)
 
 
-def seat(instance, *pairs):
-    return {"label": "x", "instanceId": instance, "model": "m", "options": [{"id": i, "value": v} for i, v in pairs]}
+def seat(instance, *pairs, model="m"):
+    return {"label": "x", "instanceId": instance, "model": model, "options": [{"id": i, "value": v} for i, v in pairs]}
 
 
 class HelpersWithTheRealPolicyTest(unittest.TestCase):
@@ -78,7 +78,7 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertIsNone(got[2]["ok"])
 
     def test_withEffort_sets_the_harness_option_when_the_value_is_allowed(self):
-        claude = seat("seat-lead", ("effort", "medium"))
+        claude = seat("seat-lead", ("effort", "medium"), model="claude-sonnet-5-5")
         codex = seat("codex-seat-scout")
         got = self.call(("withEffort", claude, "high"), ("withEffort", codex, "xhigh"))
         self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "high"}])
@@ -90,6 +90,18 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         got = self.call(("withEffort", antigravity, "xhigh"), ("withEffort", pi, "medium"))
         self.assertIn("not allowed on antigravity", got[0]["throws"])
         self.assertIn("not allowed on pi", got[1]["throws"])
+
+    def test_withEffort_checks_claude_values_against_the_model_that_runs(self):
+        # Claude's values depend on the model (effort_values_by_model): xhigh runs on haiku 5.5 (builder_small) and is refused on
+        # opus 4.5, whose list has no xhigh; a model not in the map allows nothing.
+        haiku = seat("seat-builder", ("effort", "xhigh"), model="claude-haiku-5-5")
+        opus45 = seat("seat-lead", ("effort", "medium"), model="claude-opus-4-5")
+        unlisted = seat("seat-lead", ("effort", "medium"), model="claude-unlisted-9")
+        got = self.call(("withEffort", haiku, "xhigh"), ("withEffort", opus45, "xhigh"), ("withEffort", opus45, "max"), ("withEffort", unlisted, "low"))
+        self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "xhigh"}])
+        self.assertIn("not allowed on claude model claude-opus-4-5", got[1]["throws"])
+        self.assertEqual(got[2]["ok"]["options"], [{"id": "effort", "value": "max"}])
+        self.assertIn("not allowed on claude model claude-unlisted-9", got[3]["throws"])
 
     def test_withEffort_refuses_a_harness_with_no_effort_option_or_no_known_harness(self):
         got = self.call(("withEffort", seat("cursor-seat-scout"), "low"), ("withEffort", seat("mystery-1"), "low"))

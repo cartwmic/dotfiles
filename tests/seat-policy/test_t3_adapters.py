@@ -19,6 +19,7 @@ SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json"
 FIXTURES = REPO / "tests/t3-hub/fixtures/driver-models"
 HARNESSES = ("claude", "antigravity", "pi", "codex", "cursor")
 ENTRY_KEYS = {"enabled", "driver", "prefix", "os", "seat_env", "effort_values", "fast_reader_effort", "hidden_models"}
+OPTIONAL_KEYS = {"effort_values_by_model"}  # Claude only: its effort values depend on the model that runs
 # The hand-made instance id each non-Claude harness uses in the seed file.
 HAND_MADE = {"antigravity": "antigravity", "pi": "pi", "codex": "codex"}
 PAYLOAD_EFFORTS = {"low", "medium", "high", "xhigh"}  # vouch's readerEffort payload schema
@@ -44,6 +45,31 @@ def harness_of_seed_instance(instance_id):
     return instance_id if instance_id in HAND_MADE else None
 
 
+def by_model_problems(h, e):
+    """effort_values_by_model: model slug -> the effort values the T3 driver lists for it (Claude: from ~/.t3/caches/claudeAgent.json,
+    jq '[.models[] | {key: .slug, value: [.. | objects | select(.id? == "effort") | [.options[].id]][0]}] | from_entries').
+    effort_values must be the intersection of the non-empty lists, so the harness-wide set never allows a value some model refuses."""
+    m = e["effort_values_by_model"]
+    if not isinstance(m, dict) or not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in m.values()):
+        return ["%s: effort_values_by_model must map model slugs to lists of effort values" % h]
+    problems = []
+    nonempty = [set(v) for v in m.values() if v]
+    if not nonempty or set(e["effort_values"]) != set.intersection(*nonempty):
+        problems.append("%s: effort_values must be the intersection of the per-model lists that are not empty" % h)
+    for row in seed_seat_models():
+        if harness_of_seed_instance(row["instanceId"]) == h and row["model"] not in m:
+            problems.append("%s: effort_values_by_model misses seed model %s" % (h, row["model"]))
+    return problems
+
+
+def allowed_efforts(seats, harness, model):
+    """The values withEffort allows for a seat on this harness and model (the per-model map when the harness has one)."""
+    e = seats["t3_adapters"][harness]
+    if "effort_values_by_model" in e:
+        return set(e["effort_values_by_model"].get(model, []))
+    return set(e["effort_values"])
+
+
 def adapter_problems(seats):
     block = seats.get("t3_adapters")
     if not isinstance(block, dict) or set(block) != set(HARNESSES):
@@ -51,9 +77,13 @@ def adapter_problems(seats):
     problems = []
     for h in HARNESSES:
         e = block[h]
-        if not isinstance(e, dict) or set(e) != ENTRY_KEYS:
-            problems.append("%s: entry keys must be exactly %s" % (h, sorted(ENTRY_KEYS)))
+        if not isinstance(e, dict) or not (ENTRY_KEYS <= set(e) <= ENTRY_KEYS | OPTIONAL_KEYS):
+            problems.append("%s: entry keys must be exactly %s, plus any of %s" % (h, sorted(ENTRY_KEYS), sorted(OPTIONAL_KEYS)))
             continue
+        if h == "claude" and "effort_values_by_model" not in e:
+            problems.append("claude: effort_values_by_model is required (Claude's values depend on the model)")
+        if "effort_values_by_model" in e:
+            problems.extend(by_model_problems(h, e))
         if e["enabled"] is not False:
             problems.append("%s: enabled must be false in this run (each adapter run flips its own flag)" % h)
         if e["driver"] is None:
@@ -109,7 +139,7 @@ class AdapterDataTest(unittest.TestCase):
 
     def test_cursor_has_no_driver_so_it_makes_no_instance_and_names_the_limit(self):
         # The cursor driver is registered, but no installed cursor instance lists models (0 in its cache), so the
-        # non-empty hidden-list rule cannot hold. Recorded in CONTRACT.md ("T3 adapters", Cursor). Cursor waits for its adapter run.
+        # non-empty hidden-list rule cannot hold. Recorded in docs/agent-41-run-3.md (stop 4). Cursor waits for its adapter run.
         cursor = load_seats()["t3_adapters"]["cursor"]
         self.assertIsNone(cursor["driver"])
         self.assertIsNone(cursor["prefix"])
@@ -147,20 +177,38 @@ class AdapterDataTest(unittest.TestCase):
 
         self.assertTrue(any("seed model gemini-4-neon" in p for p in broken(drop)))
 
-    def test_every_seed_seat_effort_is_allowed_on_its_harness(self):
-        block = load_seats()["t3_adapters"]
+    def test_every_seed_seat_effort_is_allowed_on_its_seat_model(self):
+        # Every seed seat must map to a known harness: an unmapped instance fails here, it is never skipped.
+        seats = load_seats()
         for row in seed_seat_models():
             h = harness_of_seed_instance(row["instanceId"])
-            if h is None or h == "claude":
-                continue  # Claude seats: checked by seat-models check and the Claude seat files
-            values = [o["value"] for o in row["options"]]
-            for v in values:
-                self.assertIn(v, block[h]["effort_values"], "%s seat %s" % (h, row["model"]))
+            self.assertIsNotNone(h, "seed seat %s names instance %s, which no harness maps" % (row["model"], row["instanceId"]))
+            allowed = allowed_efforts(seats, h, row["model"])
+            for o in row["options"]:
+                if o["id"] == seats["harnesses"][h]["effort_option"]:
+                    self.assertIn(o["value"], allowed, "%s seat %s" % (h, row["model"]))
 
-    def test_claude_effort_values_keep_builder_small_xhigh_and_fast_reader_high(self):
-        claude = load_seats()["t3_adapters"]["claude"]
-        self.assertIn("xhigh", claude["effort_values"])
+    def test_claude_effort_is_checked_per_model_and_builder_small_xhigh_is_allowed(self):
+        seats = load_seats()
+        claude = seats["t3_adapters"]["claude"]
+        self.assertEqual(claude["effort_values"], ["low", "medium", "high", "max"])
+        self.assertIn("xhigh", claude["effort_values_by_model"]["claude-haiku-5-5"])  # builder_small's model
+        self.assertNotIn("xhigh", claude["effort_values_by_model"]["claude-opus-4-5"])  # a model without it refuses xhigh
+        self.assertEqual(allowed_efforts(seats, "claude", "claude-opus-4-5"), {"low", "medium", "high", "max"})
+        self.assertEqual(allowed_efforts(seats, "claude", "claude-unlisted-9"), set())  # unlisted model allows nothing
         self.assertEqual(claude["fast_reader_effort"], "high")
+
+    def test_a_claude_effort_map_that_is_not_the_intersection_is_refused(self):
+        def widen(s):
+            s["t3_adapters"]["claude"]["effort_values"].append("xhigh")
+
+        self.assertTrue(any("intersection" in p for p in broken(widen)))
+
+    def test_a_claude_effort_map_missing_a_seed_model_is_refused(self):
+        self.assertTrue(any("misses seed model claude-haiku-5-5" in p for p in broken(lambda s: s["t3_adapters"]["claude"]["effort_values_by_model"].pop("claude-haiku-5-5"))))
+
+    def test_claude_without_its_effort_map_is_refused(self):
+        self.assertTrue(any("effort_values_by_model is required" in p for p in broken(lambda s: s["t3_adapters"]["claude"].pop("effort_values_by_model"))))
 
 
 if __name__ == "__main__":

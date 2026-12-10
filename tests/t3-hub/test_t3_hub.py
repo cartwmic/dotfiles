@@ -2133,7 +2133,7 @@ class SeatInstanceFlagTest(unittest.TestCase):
     SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json"
 
     def test_pi_flag_on_writes_no_pi_seat_instance_because_its_seat_name_carrier_is_open(self):
-        """Pi's seat_env is the bare string launch_arg (no argument chosen yet), so the template writes no pi-seat-* instance even with the flag on. It still owns every pi-seat-<seat> id, so turning the flag on later and reverting it both stay safe. The lead decides the carrier (seats/CONTRACT.md, "T3 adapters")."""
+        """Pi's seat_env is the bare string launch_arg (no argument chosen yet), so the template writes no pi-seat-* instance even with the flag on. It still owns every pi-seat-<seat> id, so turning the flag on later and reverting it both stay safe. The lead decides the carrier (docs/agent-41-run-3.md, stop 2)."""
         script = WorkModeTest.render_personal(self.scratch_source(pi=True), "linux")
         self.assertEqual([k for k in self.want_of(script) if k.startswith("pi-seat-")], [])
         self.assertEqual(sorted(i for i in WorkModeTest.owned_ids(script) if i.startswith("pi-seat-")), sorted(f"pi-seat-{seat}" for seat in self.SEATS))
@@ -2192,21 +2192,30 @@ class SeatInstanceFlagTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return dict(zip(instance_ids, json.loads(done.stdout)))
 
-    def test_dispatch_proof_every_adapter_seat_on_codex_and_antigravity_resolves_and_carries_its_seat_name(self):
-        """Resolution and render level (not a change or stewards run: that is not covered here). Six seats x codex and antigravity: each
-        <prefix><seat> resolves to its harness, and the personal Linux render with that flag on carries it with T3_SEAT=<seat>. Pi is left out
-        on purpose: its seat_env is launch_arg with no argument chosen, so it renders no instance (test_pi_flag_on...). Hand-made ids (antigravity,
-        pi, codex) carry no seat name and are excluded here. Claude: each seat-<seat> instance names seat-<seat>.json in its launchArgs."""
+    def test_dispatch_proof_every_linux_adapter_seat_resolves_and_carries_its_seat_name(self):
+        """Resolution and render level (not a change or stewards run: that is not covered here). The adapters are read from seats.json:
+        every harness with a non-null driver that lists linux. Each one with seat_env T3_SEAT: each <prefix><seat> resolves to its harness
+        and the personal Linux render (every flag on in a scratch copy) carries it with the seat's T3_SEAT. A harness whose seat-name carrier is
+        still open (seat_env launch_arg, Pi) must render no instance even with its flag on: that is its tested limit. Hand-made ids (antigravity,
+        pi, codex) carry no seat name and are excluded. Claude: each seat-<seat> instance names seat-<seat>.json in its launchArgs."""
         policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
-        self.assertEqual(policy["t3_adapters"]["pi"]["seat_env"], "launch_arg")
-        want = self.want_of(WorkModeTest.render_personal(self.scratch_source(codex=True, antigravity=True), "linux"))
-        cases = [(h, policy["t3_adapters"][h]["prefix"] + seat, seat) for h in ("codex", "antigravity") for seat in self.SEATS]
-        self.assertEqual(len(cases), 12)
+        block = policy["t3_adapters"]
+        adapters = [h for h, e in block.items() if e["driver"] is not None and "linux" in e["os"]]
+        carried = [h for h in adapters if block[h]["seat_env"] == "T3_SEAT"]
+        open_carrier = [h for h in adapters if h not in carried]
+        self.assertTrue(carried, "no linux adapter with a T3_SEAT carrier: the proof would pass vacuously")
+        want = self.want_of(WorkModeTest.render_personal(self.scratch_source(**{h: True for h in adapters}), "linux"))
+        cases = [(h, block[h]["prefix"] + seat, seat) for h in carried for seat in self.SEATS]
+        self.assertEqual(len(cases), len(carried) * len(self.SEATS))
         resolved = self.harness_of([iid for _, iid, _ in cases] + [f"seat-{s}" for s in self.SEATS] + ["antigravity", "pi", "codex"])
         for harness, iid, seat in cases:
             with self.subTest(instance=iid):
                 self.assertEqual(resolved[iid], harness)
-                self.assertEqual(want[iid]["environment"], [{"name": "T3_SEAT", "value": seat, "sensitive": False}])
+                self.assertEqual(want[iid]["environment"], [{"name": block[harness]["seat_env"], "value": seat, "sensitive": False}])
+        for harness in open_carrier:
+            for seat in self.SEATS:
+                with self.subTest(open_carrier=harness, seat=seat):
+                    self.assertNotIn(block[harness]["prefix"] + seat, want)
         for seat in self.SEATS:
             with self.subTest(claude=seat):
                 self.assertEqual(resolved[f"seat-{seat}"], "claude")
