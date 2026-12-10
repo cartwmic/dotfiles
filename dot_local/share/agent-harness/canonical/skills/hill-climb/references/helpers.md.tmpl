@@ -7,10 +7,11 @@ If the harness can start subagents, use them to work in parallel. Pick each
 | --- | --- | --- |
 {{ if eq .profile "personal" }}| Builder | `seat-models get builder` | Reading code, finding harnesses, summarizing logs |
 | Planner | `seat-models get planner` | Proposing next ideas from the profile and the log |
+| Reviewer | `seat-models get reviewers.opus` (Claude Code), `seat-models get reviewers.neon` (Antigravity) | The blocker review and the final review |
 {{ else }}| Builder | Haiku 5.5 xhigh for small mechanical work; Sonnet 5.5 high for anything long or ambiguous, and on any failure | Reading code, finding harnesses, summarizing logs |
 | Planner | Sonnet 5.5 high | Proposing next ideas from the profile and the log |
-{{ end }}| Reviewer | Opus 5.5 medium | The blocker review and the final review |
-
+| Reviewer | Opus 5.5 medium | The blocker review and the final review |
+{{ end }}
 - **Only you write in the climb tree.** `try` resets it, so a helper that
   edits it loses its work. A helper may read, or draft a fix in its own
   worktree and return a patch. You apply the patch and run `try`.

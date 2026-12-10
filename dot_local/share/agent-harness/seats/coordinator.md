@@ -12,7 +12,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 - Never bundle multiple independent decisions into one ask; never escalate trivial two-way choices or requirement-text edits (`badefb6e`, `90fe4b7b`, `a4c181c4`).
 - Re-check any inherited "done" claim before relying on it (`ad0b8f37`); never end a turn with unsettled work and no wake source (`CF-8`).
 - Respect `WORK-1`: never push personal coordination changes to `axon-work-computer` without Michael's explicit word.
-- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").
+- Audit swarms gather with the scout seat (`seat-models get scout`) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").
 - Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (the bullet "Before planning, take an inventory").
 - Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (the bullet "An audit report, and a workstream closeout").
 - The seat models are in `~/.config/agent-harness/seat-models.json`: the `change`, `vouch` and steward workflows read their models from it. Change one with `seat-models set <seat> ...` (the old file is kept as `.bak`; `seat-models undo` puts it back). The file is not in chezmoi and is not synced between hosts. Never write a model id into a workflow.
