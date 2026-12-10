@@ -117,17 +117,17 @@ runScenario(async () => {
   same(await C.freshFlag('run-4'), '', 'a run without the flag reads empty');
   same(await C.freshFlag('run-9'), '', 'an unknown run reads empty');
   same(await C.freshFlag("run'x"), 'unreadable', 'a run id with a quote is refused');
-  // a write lock that clears half a second later: the read waits it out (the busy timeout), so the flag is read, not "unreadable"
+  // a write lock held by another process: the read waits out the busy timeout (3 s), then says "unreadable". No timer here: the lock is held
+  // until the test's own SQL prints, and released by the test after the read has returned.
   const lock = spawn('sqlite3', [db]);
   let lockOut = '';
-  lock.stdout.on('data', (d) => { lockOut += d; });
-  lock.stdin.write("BEGIN EXCLUSIVE;\nSELECT 'locked';\n");
-  for (let i = 0; i < 500 && !lockOut.includes('locked'); i += 1) await new Promise((r) => setTimeout(r, 10));
-  same(lockOut.includes('locked'), true, 'the test holds a write lock on the database');
+  const locked = new Promise((r) => lock.stdout.on('data', (d) => { lockOut += d; if (lockOut.includes('locked')) r(); }));
   const closed = new Promise((r) => lock.on('close', r));
-  const pending = C.freshFlag('run-3');
-  setTimeout(() => lock.stdin.end('COMMIT;\n'), 500);
-  same(await pending, '1', 'a read waits out a write lock that clears in half a second');
+  lock.stdin.write("BEGIN EXCLUSIVE;\nSELECT 'locked';\n");
+  await locked;
+  same(lockOut.includes('locked'), true, 'the test holds a write lock on the database');
+  same(await C.freshFlag('run-3'), 'unreadable', 'a read against a write lock that does not clear says so, after the busy timeout');
+  lock.stdin.end('COMMIT;\n');
   await closed;
   process.env.COORDINATOR_CLEAR_DB = path.join(dir, 'missing.sqlite');
   same(await C.freshFlag('run-3'), 'unreadable', 'a database that cannot be read says so');
