@@ -5,9 +5,11 @@ Each case runs the call through the shim and through real python3 and compares s
 starts by printing its parent's pid: the server's when the call was served, this process's when it fell back to real python3. So a call
 that silently fell back cannot pass the comparison. The fallback cases must have this process as their parent.
 
-PYFORK_BENCH=1 runs the benchmarks (the tests whose names contain "bench"): 200 starts of `python3 -c`, and the two real suites with the
-shim off and on. They run on kgate only (run-and-wake -- kgate -- python3 -m unittest discover -s tests/ci-par -p test_pyfork.py -k bench).
+The benchmarks are not tests: PyforkBench's methods are not discovered by unittest, so no skip is recorded for them. `--bench` runs them: 200
+starts of `python3 -c`, a proof that a suite's python3 calls reach the server, and each real suite with the shim off and on. They run on kgate only
+(run-and-wake -- kgate -- python3 tests/ci-par/test_pyfork.py --bench).
 """
+import json
 import os
 import re
 import select
@@ -23,8 +25,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "scripts" / "ci-pyfork-server.py"
 CLIENT = ROOT / "scripts" / "ci-pyfork-client.c"
-REAL = sys.executable
+# Inside a CI run, sys.executable can be the shim (ci-par-suites.py and ci-par-fork.py set it); CI_PY_FORK_REAL_PYTHON is always real python3.
+REAL = os.environ.get("CI_PY_FORK_REAL_PYTHON") or sys.executable
 PROBE = "import os as _os\nprint('ppid', _os.getppid())\n"
+# The control runs' environment: only these keys, so no CI_PY_FORK_* from a CI run reaches a real python3 run.
 BASE = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE") if k in os.environ}
 SUITE_ENV = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "CI_PY_FORK"))}
 
@@ -345,9 +349,9 @@ class PyforkContract(ServerCase):
         self.assertEqual(got.stdout, (REAL + "\n").encode(), got.stderr)
 
 
-@unittest.skipUnless(os.environ.get("PYFORK_BENCH"), "kgate benchmark: set PYFORK_BENCH=1 (run on kgate only)")
+# Not discovered by unittest (the names start with bench, not test): no test, and so no skip, is recorded for them. --bench runs them.
 class PyforkBench(ServerCase):
-    def test_bench_200_starts_real_and_pyfork(self):
+    def bench_200_starts_real_and_pyfork(self):
         code = "import json, pathlib, argparse; print(1)"
         for label, cmd, env in (("real", [REAL, "-c", code], BASE), ("pyfork", [str(self.shim), "-c", code], self.env())):
             with self.subTest(label=label):
@@ -358,27 +362,62 @@ class PyforkBench(ServerCase):
                 print(f"bench 200 starts {label}: wall {time.perf_counter() - start_wall:.2f} s, "
                       f"cpu {pod_cpu_seconds() - start_cpu:.2f} s", file=sys.stderr)
 
-    def test_bench_real_suites_shim_off_and_on(self):
-        # Both arms start the suite as `python3`, by name, as ci-linux.sh does. The "on" arm puts the shim first on PATH and sets the
-        # server's variables, so the suite's python3 calls go to the server. The "off" arm has no shim on PATH.
-        off_env = dict(SUITE_ENV)
-        on_env = dict(SUITE_ENV, PATH=f"{self.shim.parent}{os.pathsep}{SUITE_ENV['PATH']}", CI_PY_FORK_SOCK=str(self.sock),
-                      CI_PY_FORK_REAL_PYTHON=REAL, CI_PY_FORK_BIN=str(self.shim))
+    def bench_routing_reaches_the_server(self):
+        # Proof that the wiring works, not a timing: a suite that ci-par-suites.py runs with the shim on PATH and CI_PY_FORK_BIN set has the shim as
+        # sys.executable, and its python3 call is answered by the server (the call's parent is the server). The "off" arm has neither.
+        suite = self.work / "probe"
+        suite.mkdir()
+        out = self.work / "routing.out"
+        (suite / "test_probe.py").write_text(
+            "import os, subprocess, sys, unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_probe(self):\n"
+            "        got = subprocess.run(['python3', '-c', 'import os; print(os.getppid())'], capture_output=True, text=True, check=True)\n"
+            f"        open({str(out)!r}, 'w').write(sys.executable + ' ' + got.stdout.strip() + '\\n')\n")
+        for arm, env in (("off", SUITE_ENV), ("on", self.on_env())):
+            with self.subTest(arm=arm):
+                if out.exists():
+                    out.unlink()
+                got = subprocess.run([REAL, str(ROOT / "scripts" / "ci-par-suites.py"), "1", str(suite)], env=env, cwd=ROOT, capture_output=True,
+                                     text=True, timeout=600)
+                self.assertEqual(got.returncode, 0, got.stdout[-2000:])
+                exe, ppid = out.read_text().split()
+                if arm == "on":
+                    self.assertEqual((exe, ppid), (str(self.shim), str(self.server.pid)))
+                else:
+                    self.assertEqual((exe, ppid == str(self.server.pid)), (REAL, False))
+
+    def on_env(self):
+        return dict(SUITE_ENV, PATH=f"{self.shim.parent}{os.pathsep}{SUITE_ENV['PATH']}", CI_PY_FORK_SOCK=str(self.sock),
+                    CI_PY_FORK_REAL_PYTHON=REAL, CI_PY_FORK_BIN=str(self.shim))
+
+    def bench_real_suites_shim_off_and_on(self):
+        # Each suite runs through scripts/ci-par-suites.py, as ci-linux.sh runs it. The "on" arm has what ci-linux.sh sets (see on_env); "off" has
+        # none of it. The arms alternate, and each arm's CPU is the pod's counter (cgroup usage_usec), which counts the server's workers too: the
+        # per-child rusage that ci-par-suites.py reports leaves the server's work out, so it is not used here.
+        off_env, on_env = dict(SUITE_ENV), self.on_env()
         for suite in ("tests/auditing-obligations", "tests/untested-hunks-check"):
-            ran = {}
+            ran = set()
             for arm, env in (("off", off_env), ("on", on_env), ("off", off_env), ("on", on_env)):
-                exe = shutil.which("python3", path=env["PATH"])
-                self.assertEqual(exe == str(self.shim), arm == "on", f"the {arm} arm starts {exe}")
+                self.assertEqual(shutil.which("python3", path=env["PATH"]) == str(self.shim), arm == "on", f"the {arm} arm's python3")
                 start_wall, start_cpu = time.perf_counter(), pod_cpu_seconds()
-                got = subprocess.run(["python3", "-m", "unittest", "discover", "-s", suite, "-v"], env=env, cwd=ROOT, capture_output=True,
+                got = subprocess.run([REAL, str(ROOT / "scripts" / "ci-par-suites.py"), "2", suite], env=env, cwd=ROOT, capture_output=True,
                                      text=True, timeout=3600)
                 wall, cpu = time.perf_counter() - start_wall, pod_cpu_seconds() - start_cpu
                 self.assertEqual(got.returncode, 0, got.stderr[-3000:])
-                count = re.search(r"Ran (\d+) tests?", got.stderr)
-                ran.setdefault(suite, set()).add(count.group(1) if count else None)
-                print(f"bench suite {suite} shim {arm}: wall {wall:.1f} s, cpu {cpu:.1f} s, ran {count and count.group(1)}", file=sys.stderr)
-            self.assertEqual(len(ran[suite]), 1, f"the shim changed how many tests ran: {ran[suite]}")
+                (result,) = json.loads(got.stdout)
+                self.assertEqual(result["rc"], 0, result["out"][-3000:])
+                count = re.search(r"Ran (\d+) tests?", result["out"])
+                ran.add(count.group(1) if count else None)
+                print(f"bench {suite} {arm}: wall {wall:.1f} s, cpu {cpu:.1f} s, ran {count and count.group(1)}", file=sys.stderr)
+            self.assertEqual(len(ran), 1, f"the shim changed how many tests ran in {suite}: {ran}")
 
 
 if __name__ == "__main__":
+    if "--bench" in sys.argv:
+        sys.argv.remove("--bench")
+        loader = unittest.TestLoader()
+        loader.testMethodPrefix = "bench"
+        result = unittest.TextTestRunner(verbosity=2).run(loader.loadTestsFromTestCase(PyforkBench))
+        sys.exit(0 if result.wasSuccessful() else 1)
     unittest.main()

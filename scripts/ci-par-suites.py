@@ -4,7 +4,8 @@
 usage: ci-par-suites.py JOBS SUITE[:PATTERN]...
 
 Each SUITE[:PATTERN] runs as `python3 -m unittest discover -s SUITE -v [-p PATTERN]` would, from the current directory, in its own
-forked child: its own process, working directory, environment and exit status, as a new interpreter would give it, without paying the
+forked child: its own process, working directory, environment and exit status, as a new interpreter would give it (with CI_PY_FORK_BIN set,
+its sys.executable is that warm python3: use_pyfork_as_python), without paying the
 interpreter start and unittest's imports once per suite (about 0.1 CPU-s each). Nothing a suite does reaches another suite: every child
 is a copy of this parent, which runs no test code.
 
@@ -161,6 +162,14 @@ def leaks():
     return found
 
 
+def use_pyfork_as_python():
+    """When CI_PY_FORK_BIN names an executable (scripts/ci-linux.sh's warm python3, built from ci-pyfork-client.c), it becomes sys.executable:
+    a suite's [sys.executable, ...] calls go through the fork server, as its `python3` calls do (the shim is first on PATH). Else nothing changes."""
+    shim = os.environ.get("CI_PY_FORK_BIN", "")
+    if shim and os.access(shim, os.X_OK):
+        sys.executable = shim
+
+
 def child_argv(spec):
     suite, _, pattern = spec.partition(":")
     return [sys.executable + " -m unittest", "discover", "-s", suite, "-v"] + (["-p", pattern] if pattern else [])
@@ -182,6 +191,7 @@ def run_suite(spec, out_path, resultclass=None, ids_dir=None):
         if found:
             sys.stderr.write("a forked suite must start as a new `python3 -m unittest` would:\n  " + "\n  ".join(found) + "\n")
         else:
+            use_pyfork_as_python()
             sys.path[0:1] = [START_CWD]   # `-m` puts the working directory first, where this script's folder was
             sys.argv = child_argv(spec)
             records = None
