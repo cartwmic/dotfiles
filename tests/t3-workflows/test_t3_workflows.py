@@ -3364,7 +3364,7 @@ class ChangeDispatchProofTest(unittest.TestCase):
     full shared-bar change run dispatches its planner (explore-and-plan), builder (implement) and reviewers (plan-check, checkin, diff-review)
     on the instance the seat file names, <prefix><seat>. builder_small (a variant of builder) shares the builder instance here.
     change dispatches no lead, computer or scout seat, so those are not covered by this test. Pi is included because the workflow only
-    passes the id through; no pi-seat-* instance is rendered (test_t3_hub, test_pi_flag_on...)."""
+    passes the id through; with the pi flag on, each pi-seat-<seat> carries `--name <seat>` in its launchArgs (test_t3_hub, test_pi_flag_on...)."""
 
     POLICY = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/seats/seats.json"
     SEED = Path(__file__).resolve().parents[2] / "tests/seat-models/fixtures/seat-models.json"
