@@ -92,8 +92,9 @@ function openRows() {
     .map((r) => ({ action: r.action, outcome: r.outcome, reason: r.reason ?? null, step: r.step ?? null, to: r.to ?? null, key: r.key ?? null, failedTo: r.failedTo ?? null, detail: r.detail ?? null, source: r.source ?? null }));
 }
 
+// The real writer stamps its own clock, a little after the scan's (appendWorkflowRow: `{ utc: new Date().toISOString(), ...row }`). Here it is 1.5 s after the scan.
 function appendWorkflowRow(row) {
-  fs.appendFileSync(W.logPath, JSON.stringify({ utc: new Date(now).toISOString(), ...row }) + '\n');
+  fs.appendFileSync(W.logPath, JSON.stringify({ utc: new Date(now + 1500).toISOString(), ...row }) + '\n');
 }
 
 function sendToThread(threadId, message) {
@@ -393,6 +394,19 @@ scenarios.logGone = async () => {
   return out;
 };
 
+// First sight with a writer whose clock runs 1.5 s ahead, then the items file is lost: the rebuilt firstSeen is the scan's time, to the millisecond.
+scenarios.recoverExact = async () => {
+  fresh('recover-exact');
+  pause('r40');
+  await scan(T0);
+  const before = items();
+  fs.rmSync(W.openItemsPath, { force: true });
+  const out = { before, scan: await scan(T0 + 10 * MIN) };
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
 // A lock taken a minute ago by another scan: this scan does nothing, writes nothing and leaves the lock where it is.
 scenarios.lockFresh = async () => {
   fresh('lock-fresh');
@@ -637,6 +651,14 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(len(gone["card"]["starts"]), 1)
         self.assertIn("the owner 3 times, the Coordinator 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
         self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
+
+    def test_recovery_keeps_the_exact_first_sight_time_when_the_writer_clock_differs(self):
+        rec = self.out["recoverExact"]
+        first = rec["before"]["r40:agent-implement"]["firstSeen"]
+        self.assertEqual(first, "2026-12-09T12:00:00.000Z")
+        self.assertEqual(rec["items"]["r40:agent-implement"]["firstSeen"], first, "recovery moved the first-sight time")
+        self.assertEqual(rec["scan"]["sends"], [], "recovery repeated the first sight")
+        self.assertEqual(len([r for r in rec["rows"] if r["action"] == "open-seen"]), 1, "recovery wrote a second open-seen row")
 
     def test_a_fresh_lock_skips_the_scan_and_writes_nothing(self):
         lock = self.out["lockFresh"]

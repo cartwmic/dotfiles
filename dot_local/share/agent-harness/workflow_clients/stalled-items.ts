@@ -482,7 +482,8 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   return (async (): Promise<OpenResult> => {
     const nowIso = new Date(now).toISOString();
     const result: OpenResult = { ok: true, detail: "", tracked: 0, sent: 0, carded: 0, cleared: 0 };
-    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => openRow(deps, action, outcome, extra);
+    // Every row of this scan carries the scan's time: a first-sight row's utc is the firstSeen that II-1 recovery rebuilds, so it cannot be the writer's clock.
+    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => openRow(deps, action, outcome, { utc: nowIso, ...extra });
     try {
       const { items } = readItems(deps.openItemsPath);
       // Entries of other kinds (gates, finished leads: later steps) are kept as they are.
@@ -717,11 +718,11 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
     try {
       held = takeLock(lockPath, now);
     } catch (err) {
-      openRow(deps, "open-lock-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
+      openRow(deps, "open-lock-error", "skipped-transient", { utc: new Date(now).toISOString(), detail: firstLine(String((err as Error).message ?? err)) });
       return { ok: false, detail: "open items lock unavailable", tracked: 0, sent: 0, carded: 0, cleared: 0 };
     }
     if (!held) {
-      openRow(deps, "open-lock-busy", "skipped-concurrent", { detail: "another scan holds open-items.lock" });
+      openRow(deps, "open-lock-busy", "skipped-concurrent", { utc: new Date(now).toISOString(), detail: "another scan holds open-items.lock" });
       return { ok: true, detail: "skipped: another scan is running", tracked: 0, sent: 0, carded: 0, cleared: 0 };
     }
     try {
