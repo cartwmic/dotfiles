@@ -14,7 +14,7 @@ Log: one JSON line per refusal or error, appended to
     ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/browse-only.log
     {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars; for an error, the exception class name; for an
     allowed profile-count row, the whole fixed PROFILE_COUNT_COMMAND), "outcome": "refused"|"allowed"|"error"}
-No full command and no secret is logged. A log write that fails is ignored.
+No command text is logged except the fixed profile-count constant, and no secret is logged. A log write that fails is ignored.
 
 The decision core is browse_only.py beside this file (the one rule table), loaded by path (load_core); this file is the
 adapter: it reads stdin, supplies the read_text port and HOME, and answers in exit codes.
