@@ -8,10 +8,14 @@ It reads T3 through the `t3` command each time it is asked and prints Markdown i
   1. Waiting on an answer   every waiting `decision` run ("For you"), then every other open workflow question ("Run gate"), each
                             with the links its card carries. A decision raised while the inbox was off went to Main chat and its
                             run ended at once, so T3 cannot say whether it was answered: those get one notice line and no count.
-  2. Stuck                  paused workflow runs, with the step that stopped.
+                            A gate's "waiting" age is the firstSeen of its gate item in open-items.json; only a gate that file does
+                            not hold falls back to the question's askedAt.
+  2. Stuck                  paused workflow runs, with the step that stopped and, when open-items.json holds a paused-run item for the
+                            run, how long it has been stuck. Then Open items: every item in open-items.json, oldest first, with its
+                            kind, key, age, the step last sent, who was told last, and `carded` once a decision card is open for it.
   3. Open                   lead threads that are not settled, newest activity first: state, age, open pull requests (linked), the runs that
                             report to the thread with their current step, and the start of the lead's last message. A lead idle for
-                            over 24 hours gets one line.
+                            over 24 hours gets one line. A lead that open-items.json holds as finished-lead is marked "finished, not closed".
   4. Reporting to the Coordinator   active runs that report to the Coordinator thread (and, under their own heading, to any other
                             thread that is not an open lead, a settled lead included, or `(thread unknown)` when T3 did not give
                             one), with the Plane key the run holds.
@@ -29,13 +33,24 @@ waiting, paused) are also read with one status read each, and merged with the ba
 below. A lead thread that a run names but no listed project holds is still shown, and counted in the log as `leads_unscanned`.
 A listed project whose thread list fails does not stop the list: the rest is printed, and a last line names the project not read.
 
+open-items.json (in the agent-ops folder; written by the watchdog's stall ladder, read here, never written) is joined to T3 by run id: a
+paused run to its paused-run item, a gate to its gate item. A run with several items of that kind takes the one with the oldest firstSeen.
+A lead is joined to its finished-lead item by thread id. An absent or empty file adds nothing. A file that cannot be read, or is not the
+v1 shape, is rejected as a whole: one notice line says so and the rest of the list prints. An item's age is span() of its firstSeen; nothing
+else computes it.
+
 Environment (the tests use these): FLEET_VIEW_T3 (the `t3` command), FLEET_VIEW_PROJECTS (project paths, separated by `:`),
 FLEET_VIEW_STATE (the agent-ops folder), FLEET_VIEW_LOG (the log file), FLEET_VIEW_NOW (the clock, ISO 8601 UTC).
 Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action
-(`fleet-view`), door, outcome (`ok`, `partial` when a detail read or a project's thread list failed, `failed`), duration_ms,
-waiting, stuck, open, open_idle_48h, coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that would
-say so was not read), projects_unread, closed_24h, merged_24h, and the error for a failure. Never a title or message text. A
-failure to write the log never changes the outcome.
+(`fleet-view`), door, outcome (`ok`, `partial` when a detail read, a project's thread list or open-items.json failed, `failed`),
+duration_ms, waiting, stuck, open, open_idle_48h, coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that
+would say so was not read), projects_unread, closed_24h, merged_24h, and the error for a failure. When open-items.json reads cleanly:
+open_items (its item count), open_items_unmatched_paused (paused runs on screen with no paused-run item; a paused decision run is never
+counted), open_items_unmatched_gates (gates on screen with no gate item), open_items_orphan (paused-run and gate items whose run is not on
+screen). When it cannot be read: open_items_error (a short reason) and outcome `partial`. An absent or empty file adds none of these.
+Course-change checks, from these fields and utc: open_items_error on any row; open_items_unmatched_paused or open_items_unmatched_gates at
+1 or more on two rows at least 10 minutes apart; open_items_orphan at 1 or more on two rows at least 10 minutes apart. Never a title or
+message text. A failure to write the log never changes the outcome.
 Exit 0 printed the list, 1 the workflow runs (the bare list or a status read) or questions could not be read (nothing but the error is
 printed), 2 bad arguments.
 """
@@ -159,17 +174,104 @@ def merged_runs(bare, by_status):
     return list(merged.values())
 
 
+def parse_open_item_time(text):
+    """ISO 8601 for open-items.json timestamps only: None when unreadable; a naive time is read as UTC. T3's times keep parse_time."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def parse_open_items(raw):
+    """Check open-items.json (v1) as a whole. Returns (items, present, error). Empty text is an absent file; a bad part rejects the file.
+    A file with no `items` key holds no items."""
+    if not raw.strip():
+        return {}, False, None
+    try:
+        doc = json.loads(raw)
+    except ValueError as error:
+        return {}, False, "invalid JSON: %s" % one_line(error, 120)
+    if not isinstance(doc, dict):
+        return {}, False, "root is not an object"
+    version = doc.get("version")
+    if version is not None and (isinstance(version, bool) or version != 1):
+        return {}, False, "unsupported version"
+    items = doc.get("items", {})
+    if not isinstance(items, dict):
+        return {}, False, "items is not an object"
+    for key, item in items.items():
+        if not isinstance(item, dict) or not isinstance(item.get("kind"), str) or not item["kind"].strip():
+            return {}, False, "bad item %s" % one_line(key, 40)
+        if item.get("key") not in (None, key):
+            return {}, False, "key mismatch in item %s" % one_line(key, 40)
+        if item.get("runId") is not None and not isinstance(item["runId"], str):
+            return {}, False, "bad runId in item %s" % one_line(key, 40)
+    return items, True, None
+
+
+def item_age(item, now):
+    """The age of an open item from its firstSeen, or None when that does not read."""
+    seen = parse_open_item_time(item.get("firstSeen"))
+    return span(now - seen) if seen is not None else None
+
+
+def open_item_order(pair):
+    """Oldest first-seen first; an item whose firstSeen does not read sorts last; ties by key."""
+    key, item = pair
+    seen = parse_open_item_time(item.get("firstSeen"))
+    return (seen is None, seen if seen is not None else datetime.max.replace(tzinfo=timezone.utc), str(key))
+
+
+def match_open_item(items, kind, run_id):
+    """The item of this kind for this run, joined by run id. Several items for one run: the oldest first-seen wins."""
+    found = [pair for pair in items.items() if pair[1].get("kind") == kind and pair[1].get("runId") == run_id] if run_id else []
+    return min(found, key=open_item_order)[1] if found else None
+
+
+def finished_lead(items, thread_id):
+    """Whether open-items.json holds this lead thread as finished (its key is the thread id)."""
+    item = items.get(thread_id)
+    return item is not None and item.get("kind") == "finished-lead"
+
+
+def owner_label(owner, by_id, extra, coordinator):
+    """An item's owner in words: the Coordinator, a lead's linked title, or the raw id when T3 did not give that thread (no read for it)."""
+    text = one_line(owner, 120)
+    if not text:
+        return "unknown"
+    if text in ("coordinator", coordinator):
+        return "Coordinator"
+    thread = by_id.get(text) or extra.get(text)
+    if thread:
+        return link(thread.get("title") or text, thread.get("link"))
+    return text
+
+
+def open_item_line(key, item, now, by_id, extra, coordinator):
+    kind = one_line(item["kind"], 40)
+    age = item_age(item, now) or "unknown"
+    step = one_line(item.get("lastStep") or "unknown", 40)
+    who = owner_label(item.get("owner"), by_id, extra, coordinator)
+    card = ", carded" if item.get("carded") is True else ""
+    return "%s `%s` — age %s, step %s, told %s%s" % (kind, one_line(key, 120), age, step, who, card)
+
+
 def build(data, now):
     """Turn what T3 holds into the list. `data` keys: threads (every thread of the listed projects), extra_threads (threads a run
     names that no listed project holds), runs, questions, run_threads {run id: thread id}, last_messages {thread id: text},
     plane_keys {run id: key}, coordinator (thread id), hq_threads (the thread ids of the leads' home, or None when it was not
-    read), projects_unread (the listed projects whose thread list failed)."""
+    read), projects_unread (the listed projects whose thread list failed), open_items (the items of open-items.json, {} when there
+    are none), open_items_present (the file read cleanly and was not blank), open_items_error (why it could not be read, or None)."""
     runs = data["runs"]
     by_id = {t["threadId"]: t for t in data["threads"]}
     extra = {t["threadId"]: t for t in data.get("extra_threads", []) if t["threadId"] not in by_id}
     leads = [t for t in list(by_id.values()) + list(extra.values()) if is_lead(t)]
     open_lead_ids = {t["threadId"] for t in leads if not t.get("settled")}
     keys = data.get("plane_keys", {})
+    open_items = data.get("open_items") or {}
     said = data.get("last_messages", {})
     active = [r for r in runs if r.get("status") in ACTIVE and not r.get("endedAt")]
 
@@ -183,15 +285,32 @@ def build(data, now):
         asked = [q for q in data["questions"] if q.get("runId") == run["runId"]]
         text = one_line(((asked[0].get("request") or {}).get("data") or {}).get("decision"), 200) if asked else ""
         waiting.append("For you: %s%s%s" % (run_name(run), ": " + text if text else "", links_of(asked[0]) if asked else ""))
+    unmatched_gates = 0
     for q in gates:
         run = title_of.get(q.get("runId"), {})
-        asked = parse_time(q.get("askedAt"))
-        since = " (waiting %s)" % span(now - asked) if asked else ""
+        item = match_open_item(open_items, "gate", q.get("runId"))
+        if item is None:
+            unmatched_gates += 1
+            asked = parse_time(q.get("askedAt"))
+            since = " (waiting %s)" % span(now - asked) if asked else ""
+        else:
+            # a gate open-items.json holds is aged from its firstSeen alone, never from askedAt
+            age = item_age(item, now)
+            since = " (waiting %s)" % age if age else ""
         name = run_name(run) or str(q.get("name") or q.get("runId"))
         waiting.append("Run gate: %s%s. %s%s" % (name, since, one_line((q.get("request") or {}).get("title")), links_of(q)))
 
-    # 2. stuck
-    stuck = ["%s: %s" % (run_name(r), one_line(r.get("detail") or "paused", 120)) for r in active if r.get("status") == "paused"]
+    # 2. stuck. A paused decision run is listed, but it has no item to match and is never counted as unmatched.
+    paused = [r for r in active if r.get("status") == "paused"]
+    unmatched_paused = 0
+    stuck = []
+    for r in paused:
+        item = match_open_item(open_items, "paused-run", r.get("runId"))
+        if item is None and r.get("workflow") != "decision":
+            unmatched_paused += 1
+        age = item_age(item, now) if item is not None else None
+        label = "%s (stuck %s)" % (run_name(r), age) if age else run_name(r)
+        stuck.append("%s: %s" % (label, one_line(r.get("detail") or "paused", 120)))
 
     # the join: which active runs report where
     under = {}
@@ -219,13 +338,18 @@ def build(data, now):
             facts.append("started %s ago" % span(now - created))
         if pull_requests(thread):
             facts.append(pull_requests(thread))
+        if finished_lead(open_items, thread["threadId"]):
+            facts.append("finished, not closed")
         entry = ["%s — %s" % (link(thread.get("title"), thread.get("link")), ", ".join(facts))]
         entry += ["↳ " + run_line(r, keys) for r in under.get(thread["threadId"], [])]
         quote = one_line(said.get(thread["threadId"]))
         if quote:
             entry.append("“%s”" % quote)
         open_lines.append(entry)
-    folded_lines = ["%s — idle %s" % (link(t.get("title"), t.get("link")), span(now - updated(t))) for t in folded]
+    folded_lines = []
+    for t in folded:
+        mark = ", finished, not closed" if finished_lead(open_items, t["threadId"]) else ""
+        folded_lines.append("%s — idle %s%s" % (link(t.get("title"), t.get("link")), span(now - updated(t)), mark))
 
     # 5. closed in the window
     def within(text):
@@ -269,6 +393,18 @@ def build(data, now):
         "closed_24h": len(closed),
         "merged_24h": len(merged),
     }
+    if data.get("open_items_present"):
+        on_screen_paused = {r.get("runId") for r in paused}
+        on_screen_gates = {q.get("runId") for q in gates}
+        counts["open_items"] = len(open_items)
+        counts["open_items_unmatched_paused"] = unmatched_paused
+        counts["open_items_unmatched_gates"] = unmatched_gates
+        counts["open_items_orphan"] = sum(
+            1
+            for item in open_items.values()
+            if (item.get("kind") == "paused-run" and item.get("runId") not in on_screen_paused)
+            or (item.get("kind") == "gate" and item.get("runId") not in on_screen_gates)
+        )
 
     out = ["**What's moving** · %s" % now.astimezone().strftime("%a %-d %b, %H:%M"), ""]
     out.append("**Waiting on an answer (%d)**" % len(waiting))
@@ -276,6 +412,10 @@ def build(data, now):
     out += notices
     out += ["", "**Stuck (%d)**" % len(stuck)]
     out += ["- " + line for line in stuck] or ["Nothing."]
+    open_sorted = sorted(open_items.items(), key=open_item_order)
+    if open_sorted:
+        out += ["", "**Open items (%d)**" % len(open_sorted)]
+        out += ["- " + open_item_line(key, item, now, by_id, extra, data.get("coordinator")) for key, item in open_sorted]
     out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), len(fresh))]
     for entry in open_lines:
         out.append("- " + entry[0])
@@ -304,6 +444,8 @@ def build(data, now):
         out.append("- merged %s%s" % (run_name(run), " " + link("#" + number, url) if number.isdigit() else ""))
     for project in unread:
         out += ["", "(Project %s could not be read; its leads are missing from this list.)" % project]
+    if data.get("open_items_error"):
+        out += ["", "(open-items.json could not be read: %s; ages from it are not shown.)" % one_line(data["open_items_error"], 120)]
     return "\n".join(out) + "\n", counts
 
 
@@ -329,6 +471,17 @@ def state_dir():
     if given:
         return Path(given)
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
+
+
+def read_open_items(path):
+    """open-items.json read once: (items, present, error). A missing or blank file is absent; one that cannot be read or decoded is an error."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, False, None
+    except (OSError, UnicodeDecodeError) as error:
+        return {}, False, one_line("%s: %s" % (type(error).__name__, error), 120)
+    return parse_open_items(raw)
 
 
 def gather(now):
@@ -420,6 +573,7 @@ def gather(now):
             continue
         if claim.get("key"):
             keys[run["runId"]] = str(claim["key"])
+    open_items, open_items_present, open_items_error = read_open_items(state_dir() / "open-items.json")
     data = {
         "threads": threads,
         "extra_threads": extra,
@@ -431,6 +585,9 @@ def gather(now):
         "coordinator": coordinator,
         "hq_threads": {t["threadId"] for t in listed[0][0]} if listed and listed[0] else None,
         "projects_unread": unread,
+        "open_items": open_items,
+        "open_items_present": open_items_present,
+        "open_items_error": open_items_error,
     }
     return data, len(failed)
 
@@ -463,7 +620,10 @@ def main(argv=None):
     if misses:
         text += "\n(%d detail read%s failed; some lines are short.)\n" % (misses, "" if misses == 1 else "s")
     sys.stdout.write(text)
-    log_row({**row, "outcome": "partial" if misses or counts["projects_unread"] else "ok", "duration_ms": int((time.monotonic() - started) * 1000), **counts})
+    open_items_error = data.get("open_items_error")
+    extra_log = {"open_items_error": open_items_error} if open_items_error else {}
+    outcome = "partial" if misses or counts["projects_unread"] or open_items_error else "ok"
+    log_row({**row, "outcome": outcome, "duration_ms": int((time.monotonic() - started) * 1000), **counts, **extra_log})
     return 0
 
 

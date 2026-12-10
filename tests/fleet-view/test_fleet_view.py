@@ -63,6 +63,18 @@ def steps(thread_id):
     return {"run": {}, "steps": [{"name": "resolve-thread", "status": "completed", "result": {"ok": True, "threadId": thread_id, "source": "payload"}}]}
 
 
+def item(kind, key, run_id, first_seen, **over):
+    """An open-items.json item in the v1 shape; `over` sets any field."""
+    row = {"kind": kind, "key": key, "runId": run_id, "workflow": None, "detail": "", "firstSeen": first_seen, "lastStep": "seen",
+           "lastStepAt": first_seen, "toldPauseCount": 0, "owner": "coordinator", "carded": False}
+    row.update(over)
+    return row
+
+
+def keyed(*rows):
+    return {row["key"]: row for row in rows}
+
+
 class FleetView(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -422,6 +434,200 @@ class FleetView(unittest.TestCase):
         calls = [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sorted(c[3] for c in calls if c[:2] == ["thread", "list"]),
                          ["/home/someone/.local/share/chezmoi", "/home/someone/.local/share/coordinator-workspace", "/home/someone/.t3/scratch"])
+
+    def write_items(self, rows=None, raw=None):
+        """open-items.json: the v1 document holding `rows` (items by key), or `raw` (bytes) exactly as given."""
+        if raw is None:
+            raw = json.dumps({"version": 1, "updatedAt": NOW, "items": rows}).encode()
+        (self.state / "open-items.json").write_bytes(raw)
+
+    def test_open_items_show_each_item_with_its_age_owner_and_card_and_mark_finished_leads(self):
+        self.full_picture()
+        self.write_items(keyed(
+            item("paused-run", "r-stuck:revise-plan-r1", "r-stuck", "2026-12-07T19:00:00Z", lastStep="12h", owner=COORDINATOR, carded=True),
+            item("gate", "r-gate:repair-stop-gaps-r5", "r-gate", "2026-12-08T18:00:00Z", lastStep="1h", owner="mcp:lead-a"),
+            item("finished-lead", "mcp:lead-a", None, "2026-12-08T19:00:00Z"),
+            item("finished-lead", "mcp:lead-old", None, "2026-12-05T20:00:00Z", lastStep="day-3", carded=True),
+        ))
+        done = self.view("--door", "main")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        # the gate's age is its firstSeen (2h), not its askedAt (3h)
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
+                         "2. Run gate: ci-under-120 (waiting 2h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c (stuck 1d): revise-plan-r1: the agent's turn was stopped"])
+        # oldest first-seen first; the Coordinator by its thread id or the word, another lead by its link
+        self.assertEqual(self.section(done.stdout, "Open items"), [
+            "**Open items (4)**",
+            "- finished-lead `mcp:lead-old` — age 3d, step day-3, told Coordinator, carded",
+            "- paused-run `r-stuck:revise-plan-r1` — age 1d, step 12h, told Coordinator, carded",
+            "- gate `r-gate:repair-stop-gaps-r5` — age 2h, step 1h, told [Garden dotfiles](https://t3.example/mcp:lead-a)",
+            "- finished-lead `mcp:lead-a` — age 1h, step seen, told Coordinator",
+        ])
+        opened = self.section(done.stdout, "Open (")
+        self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago, open PRs [#1600](https://github.com/o/r/pull/1600), "
+                      "[#1601](https://github.com/o/r/pull/1601), finished, not closed", opened)
+        self.assertEqual(opened[-1], "- [Old upgrade](https://t3.example/mcp:lead-old) — idle 3d, finished, not closed")
+        row = self.rows()[-1]
+        self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]),
+                         ("ok", 4, 0, 0, 0))
+        self.assertNotIn("open_items_error", row)
+
+    def test_with_no_open_items_file_the_list_and_the_log_have_no_open_item_parts(self):
+        self.full_picture()
+        done = self.view()
+        self.assertNotIn("Open items", done.stdout)
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+        self.assertFalse([k for k in self.rows()[0] if k.startswith("open_items")])
+
+    def test_a_blank_open_items_file_adds_nothing_and_logs_no_open_item_fields(self):
+        self.full_picture()
+        for name, raw in (("zero bytes", b""), ("whitespace only", b" \n\t\n")):
+            with self.subTest(name):
+                self.write_items(raw=raw)
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertNotIn("Open items", done.stdout)
+                self.assertNotIn("could not be read", done.stdout)
+                self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+                row = self.rows()[-1]
+                self.assertEqual(row["outcome"], "ok")
+                self.assertFalse([k for k in row if k.startswith("open_items")])
+
+    def test_a_clean_file_with_no_items_adds_no_section_and_counts_what_is_on_screen_unmatched(self):
+        self.full_picture()
+        for name, doc in (("empty items", {"version": 1, "items": {}}), ("no items key", {"version": 1}), ("no version and no items", {})):
+            with self.subTest(name):
+                self.write_items(raw=json.dumps(doc).encode())
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertNotIn("Open items", done.stdout)
+                self.assertNotIn("could not be read", done.stdout)
+                # the paused run and the gate on screen have no item: one unmatched each
+                row = self.rows()[-1]
+                self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]),
+                                 ("ok", 0, 1, 1, 0))
+                self.assertNotIn("open_items_error", row)
+
+    def test_a_malformed_open_items_file_is_rejected_whole_and_the_rest_still_prints(self):
+        self.full_picture()
+        bad = {
+            "not JSON": b'{"version": 1,',
+            "not UTF-8": b"\xff\xfe",
+            "root is a list": b"[]",
+            "version 2": b'{"version": 2, "items": {}}',
+            "version true": b'{"version": true, "items": {}}',
+            "items is a list": b'{"version": 1, "items": []}',
+            "item is not an object": b'{"version": 1, "items": {"k": "x"}}',
+            "blank kind": b'{"version": 1, "items": {"k": {"kind": " ", "key": "k"}}}',
+            "key does not match": b'{"version": 1, "items": {"k": {"kind": "gate", "key": "other"}}}',
+            "run id is a number": b'{"version": 1, "items": {"k": {"kind": "gate", "key": "k", "runId": 5}}}',
+        }
+        for name, raw in bad.items():
+            with self.subTest(name):
+                self.write_items(raw=raw)
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                lines = done.stdout.splitlines()
+                notices = [line for line in lines if line.startswith("(open-items.json could not be read: ")]
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(lines[-1], notices[0])
+                self.assertIn("**What's moving**", done.stdout)
+                self.assertNotIn("Open items", done.stdout)
+                self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+                row = self.rows()[-1]
+                self.assertEqual(row["outcome"], "partial")
+                self.assertTrue(row["open_items_error"])
+                self.assertFalse(set(row) & {"open_items", "open_items_unmatched_paused", "open_items_unmatched_gates", "open_items_orphan"})
+
+    def test_an_open_items_path_that_cannot_be_read_is_reported_and_the_rest_still_prints(self):
+        self.full_picture()
+        (self.state / "open-items.json").mkdir()
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("(open-items.json could not be read: IsADirectoryError"), done.stdout[-200:])
+        self.assertEqual(self.rows()[-1]["outcome"], "partial")
+
+    def test_several_items_for_one_run_give_the_age_of_the_oldest_first_seen(self):
+        self.full_picture()
+        self.write_items(keyed(
+            item("paused-run", "r-stuck:a", "r-stuck", "not a time"),
+            item("paused-run", "r-stuck:b", "r-stuck", "2026-12-08T17:00:00Z"),
+            item("paused-run", "r-stuck:c", "r-stuck", "2026-12-08T10:00:00Z"),
+            item("gate", "r-gate:new", "r-gate", "2026-12-08T19:00:00Z"),
+            item("gate", "r-gate:old", "r-gate", "2026-12-08T15:00:00Z"),
+        ))
+        done = self.view()
+        # the unreadable firstSeen loses to any readable one; the 10:00 item is the oldest readable
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c (stuck 10h): revise-plan-r1: the agent's turn was stopped"])
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
+                         "2. Run gate: ci-under-120 (waiting 5h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
+        self.assertEqual(self.rows()[-1]["open_items_unmatched_paused"], 0)
+        self.assertEqual((self.rows()[-1]["open_items"], self.rows()[-1]["open_items_unmatched_gates"], self.rows()[-1]["open_items_orphan"]), (5, 0, 0))
+
+    def test_a_paused_decision_run_is_listed_as_stuck_with_no_age_and_is_never_counted_unmatched(self):
+        self.full_picture()
+        self.replies["workflow list"].append(run("r-dec-p", "decision", "pick-one", status="paused", detail="answer stopped"))
+        self.write_items({})
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (2)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped", "- pick-one: answer stopped"])
+        row = self.rows()[-1]
+        # kernel-c and the gate have no item; the paused decision run is not counted
+        self.assertEqual((row["open_items_unmatched_paused"], row["open_items_unmatched_gates"]), (1, 1))
+
+    def test_a_gate_or_paused_run_with_no_item_keeps_its_askedAt_and_items_for_no_run_on_screen_are_orphans(self):
+        self.full_picture()
+        self.write_items(keyed(
+            # a gate item on the paused run: the wrong kind for it, and no gate is open on that run
+            item("gate", "r-stuck:step-a", "r-stuck", "2026-12-07T10:00:00Z"),
+            item("paused-run", "r-gone:step-x", "r-gone", "2026-12-07T10:00:00Z"),
+            item("finished-lead", "mcp:lead-done", None, "2026-12-07T10:00:00Z"),
+        ))
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
+                         "2. Run gate: ci-under-120 (waiting 3h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
+        # the settled lead is not open, so it is not marked
+        self.assertNotIn("finished, not closed", done.stdout)
+        row = self.rows()[-1]
+        # the finished lead is never an orphan; the gate item and the paused item each match no run on screen
+        self.assertEqual((row["open_items"], row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]), (3, 1, 1, 2))
+
+    def test_open_item_times_are_read_leniently_and_a_bad_gate_time_never_falls_back_to_askedAt(self):
+        self.full_picture()
+        self.write_items(keyed(
+            item("paused-run", "r-stuck:revise-plan-r1", "r-stuck", "2026-12-07T19:00:00"),  # no zone: read as UTC, 25h
+            item("gate", "r-gate:repair-stop-gaps-r5", "r-gate", "soon", lastStep=None, owner=None, carded="yes"),
+            item("finished-lead", "mcp:lead-b", None, None),
+        ))
+        done = self.view()
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c (stuck 1d): revise-plan-r1: the agent's turn was stopped"])
+        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
+                         "2. Run gate: ci-under-120. The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
+        self.assertEqual(self.section(done.stdout, "Open items"), [
+            "**Open items (3)**",
+            "- paused-run `r-stuck:revise-plan-r1` — age 1d, step seen, told Coordinator",
+            "- finished-lead `mcp:lead-b` — age unknown, step seen, told Coordinator",
+            "- gate `r-gate:repair-stop-gaps-r5` — age unknown, step unknown, told unknown",
+        ])
+        self.assertIn("- [Readarr (leftovers)](https://t3.example/mcp:lead-b) — waiting, started 1d ago, finished, not closed", self.section(done.stdout, "Open ("))
+        row = self.rows()[-1]
+        self.assertEqual((row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]), (0, 0, 0))
+
+    def test_an_owner_is_named_by_its_lead_or_shown_as_its_id_and_never_read_for_it(self):
+        self.full_picture()
+        far = thread("mcp:lead-far", "Lead in another project", project="elsewhere")
+        self.replies["thread show mcp:lead-far"] = shown(far, "Building there.")
+        self.add_run(run("r-far", "change", "far-build", detail="agent implement"), "mcp:lead-far")
+        self.write_items(keyed(
+            item("paused-run", "r-stuck:revise-plan-r1", "r-stuck", "2026-12-08T10:00:00Z", owner="mcp:lead-far"),
+            item("gate", "r-gate:repair-stop-gaps-r5", "r-gate", "2026-12-08T18:00:00Z", owner="mcp:not-scanned"),
+        ))
+        done = self.view()
+        lines = done.stdout.splitlines()
+        self.assertIn("- paused-run `r-stuck:revise-plan-r1` — age 10h, step seen, told [Lead in another project](https://t3.example/mcp:lead-far)", lines)
+        self.assertIn("- gate `r-gate:repair-stop-gaps-r5` — age 2h, step seen, told mcp:not-scanned", lines)
+        reads = [json.loads(line)[2] for line in self.calls.read_text(encoding="utf-8").splitlines() if json.loads(line)[:2] == ["thread", "show"]]
+        self.assertNotIn("mcp:not-scanned", reads)
 
 
 if __name__ == "__main__":
