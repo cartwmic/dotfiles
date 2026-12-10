@@ -250,14 +250,29 @@ class TheChecksCanFail(unittest.TestCase):
 
 
 class GhSurfaceIsInstalledWithTheRules(unittest.TestCase):
-    """bash_rules imports gh_surface, and the hook fails open when an import fails (a hook that cannot run must not stop an agent): a hooks directory without gh_surface.py would turn
-    every rule off, not only the gh ones. So the file must travel with bash_rules.py everywhere that copies the hooks."""
+    """bash_rules imports gh_surface, so a hooks directory without gh_surface.py cannot run any rule from bash_rules. The hook fails open for everything else, but a command that runs gh is
+    refused (fail closed), because the table that decides it is gone. The file must also travel with bash_rules.py everywhere that copies the hooks."""
 
-    def test_a_hooks_directory_with_no_gh_surface_allows_everything_which_is_why_it_must_ship(self):
+    def test_a_hooks_directory_with_no_gh_surface_refuses_gh_commands_and_names_the_file(self):
         hook = Runs()
         try:
             (hook.hooks / "gh_surface.py").unlink()
-            self.assertEqual(hook.run("gh api -X PUT repos/o/r/pulls/5/merge").returncode, 0)
+            for command in ("gh api -X PUT repos/o/r/pulls/5/merge", "gh pr merge 5", "gh pr view 5", "cd /tmp && gh issue list", "env gh pr list", "/usr/bin/gh pr list"):
+                with self.subTest(command=command):
+                    done = hook.run(command)
+                    self.assertEqual(done.returncode, 2, command)
+                    self.assertIn("refused in agent sessions", done.stderr)
+                    self.assertIn("gh_surface.py", done.stderr)
+        finally:
+            hook.close()
+
+    def test_a_hooks_directory_with_no_gh_surface_still_runs_commands_that_do_not_run_gh(self):
+        hook = Runs()
+        try:
+            (hook.hooks / "gh_surface.py").unlink()
+            for command in ("ls -la", "git status", "echo ghost", "python3 --version"):
+                with self.subTest(command=command):
+                    self.assertEqual(hook.run(command).returncode, 0, command)
             self.assertEqual(hook.run("pkill -f x").returncode, 2)  # the pkill check does not need the rules
         finally:
             hook.close()
