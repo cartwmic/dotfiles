@@ -1,25 +1,93 @@
 {
-  "version": 1,
+  "version": 2,
+  "policy_items": ["tool_classes", "mcp_scope", "skills", "compaction_window", "advisor", "effort"],
+  "harnesses": {
+    "claude": { "effort_option": "effort" },
+    "antigravity": { "effort_option": "thought_level" },
+    "pi": { "effort_option": "thinking" },
+    "codex": { "effort_option": null },
+    "cursor": { "effort_option": null }
+  },
+  "conformance": {
+    "claude": {
+      "tool_classes": { "state": "supported" },
+      "mcp_scope": { "state": "supported" },
+      "skills": { "state": "supported" },
+      "compaction_window": { "state": "supported" },
+      "advisor": { "state": "supported" },
+      "effort": { "state": "supported" }
+    },
+    "antigravity": {
+      "tool_classes": { "state": "todo" },
+      "mcp_scope": { "state": "todo" },
+      "skills": { "state": "todo" },
+      "compaction_window": { "state": "todo" },
+      "advisor": { "state": "todo" },
+      "effort": { "state": "todo" }
+    },
+    "pi": {
+      "tool_classes": { "state": "todo" },
+      "mcp_scope": { "state": "todo" },
+      "skills": { "state": "todo" },
+      "compaction_window": { "state": "todo" },
+      "advisor": { "state": "todo" },
+      "effort": { "state": "todo" }
+    },
+    "codex": {
+      "tool_classes": { "state": "todo" },
+      "mcp_scope": { "state": "todo" },
+      "skills": { "state": "todo" },
+      "compaction_window": { "state": "todo" },
+      "advisor": { "state": "todo" },
+      "effort": { "state": "todo" }
+    },
+    "cursor": {
+      "tool_classes": { "state": "todo" },
+      "mcp_scope": { "state": "todo" },
+      "skills": { "state": "todo" },
+      "compaction_window": { "state": "todo" },
+      "advisor": { "state": "todo" },
+      "effort": { "state": "todo" }
+    }
+  },
+  "tool_classes": {
+    "artifact": { "description": "the Artifact tool (shared artifacts)", "harnesses": { "claude": ["Artifact"] } },
+    "unused_orchestration": { "description": "four tools no seat calls: ListAgents, ReportFindings, ScheduleWakeup, Workflow", "harnesses": { "claude": ["ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"] } },
+    "user_question": { "description": "the question tool, which holds the pane", "harnesses": { "claude": ["AskUserQuestion"] } },
+    "file_write": { "description": "tools that change files", "harnesses": { "claude": ["Edit", "Write"] } },
+    "notebook_write": { "description": "the notebook editor", "harnesses": { "claude": ["NotebookEdit"] } },
+    "worktree": { "description": "tools that enter or leave a git worktree", "harnesses": { "claude": ["EnterWorktree", "ExitWorktree"] } },
+    "schedule": { "description": "cron jobs", "harnesses": { "claude": ["CronCreate", "CronDelete"] } },
+    "agent_control": { "description": "messages to and stops of other agents", "harnesses": { "claude": ["SendMessage", "TaskStop"] } },
+    "design_sync": { "description": "design sync", "harnesses": { "claude": ["DesignSync"] } },
+    "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads", "harnesses": { "claude": ["mcp__t3-code"] } }
+  },
+  "mcp_scopes": {
+    "standard": { "servers": ["hindsight", "shartifacts", "plane"], "harnesses": { "claude": { "file": "mcp" } } },
+    "computer": { "servers": ["hindsight", "shartifacts", "browse"], "harnesses": { "claude": { "file": "mcp-computer" } } },
+    "memory-only": { "servers": ["hindsight"], "harnesses": { "claude": { "file": "mcp-homelab-chat" } } },
+    "none": { "servers": [], "harnesses": { "claude": { "file": "mcp-scout" } } }
+  },
   "models": {
     "opus-medium": {
       "label": "Opus 5.5 medium (via Claude Code)",
       "harness": "claude",
       "model": "claude-opus-5-5",
-      "option": { "id": "effort", "value": "medium" },
+      "effort": "medium",
       "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
     },
     "sonnet-high": {
       "label": "Sonnet 5.5 high (via Claude Code)",
       "harness": "claude",
       "model": "claude-sonnet-5-5",
-      "option": { "id": "effort", "value": "high" },
+      "effort": "high",
       "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
     },
     "haiku-xhigh": {
       "label": "Haiku 5.5 xhigh (via Claude Code)",
       "harness": "claude",
       "model": "claude-haiku-5-5",
-      "option": { "id": "effort", "value": "xhigh" },
+      "effort": "xhigh",
       "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
     },
     "gemini-neon-high": {
@@ -27,20 +95,20 @@
       "harness": "antigravity",
       "instance": "antigravity",
       "model": "gemini-4-neon",
-      "option": { "id": "thought_level", "value": "high" }
+      "effort": "high"
     },
     "gpt-sol-high": {
       "label": "GPT 6.1 Sol high (via Pi, openai-codex)",
       "harness": "pi",
       "model": "gpt-6.1-sol",
-      "option": { "id": "thinking", "value": "high" },
+      "effort": "high",
       "pi": { "providers": { "personal": "openai-codex" } }
     },
     "gpt-astra-high": {
       "label": "GPT 6 Astra high (via Pi, openai-codex)",
       "harness": "pi",
       "model": "gpt-6-astra",
-      "option": { "id": "thinking", "value": "high" },
+      "effort": "high",
       "pi": { "providers": { "personal": "openai-codex" } }
     }
   },
@@ -58,43 +126,48 @@
       "capability": "coordinator",
       "model": "gemini-neon-high",
       "instance": "coordinator",
-      "claude": {
-        "skills_keep": ["auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "hindsight-memory", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"],
-        "deny_extra": ["AskUserQuestion", "Edit", "Write"]
-      }
+      "instructions": "full",
+      "deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"],
+      "mcp_scope": "standard",
+      "skills": { "keep": ["auditing-obligations", "correcting-repeated-mistakes", "deriving-readable-docs", "hindsight-memory", "no-ai-slop", "omarchy", "running-a-design-trial", "using-shartifacts"] },
+      "compaction_window": 200000,
+      "advisor": { "enabled": true }
     },
     "lead": {
       "playbook": "lead.md",
       "capability": "lead",
       "model": "sonnet-high",
       "instance": "seat-lead",
-      "claude": {
-        "skills_keep": ["auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "running-a-design-trial", "statechart", "triaging-automated-review", "using-shartifacts"],
-        "deny_extra": []
-      }
+      "instructions": "full",
+      "deny_tool_classes": ["artifact", "unused_orchestration"],
+      "mcp_scope": "standard",
+      "skills": { "keep": ["auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "running-a-design-trial", "statechart", "triaging-automated-review", "using-shartifacts"] },
+      "compaction_window": 200000,
+      "advisor": { "enabled": false }
     },
     "planner": {
       "playbook": "planner.md",
       "capability": "worker",
       "model": "gemini-neon-high",
       "instance": "seat-planner",
-      "claude": {
-        "skills_keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "no-ai-slop", "research-method"],
-        "deny_extra": [],
-        "excludes_user_claude_md": true
-      }
+      "instructions": "worker",
+      "deny_tool_classes": ["artifact", "unused_orchestration"],
+      "mcp_scope": "standard",
+      "skills": { "keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "no-ai-slop", "research-method"] },
+      "compaction_window": 300000,
+      "advisor": { "enabled": true }
     },
     "builder": {
       "playbook": "builder.md",
       "capability": "worker",
       "model": "haiku-xhigh",
       "instance": "seat-builder",
-      "claude": {
-        "skills_keep": ["correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"],
-        "deny_extra": [],
-        "advisor_model": "opus-medium",
-        "excludes_user_claude_md": true
-      }
+      "instructions": "worker",
+      "deny_tool_classes": ["artifact", "unused_orchestration"],
+      "mcp_scope": "standard",
+      "skills": { "keep": ["correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"] },
+      "compaction_window": 300000,
+      "advisor": { "enabled": true, "model": "opus-medium" }
     },
     "builder_small": {
       "variant_of": "builder",
@@ -109,44 +182,49 @@
       "extra_reviewers": [
         { "name": "neon", "model": "gemini-neon-high" }
       ],
-      "claude": {
-        "skills_keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "review-plans", "reviewing-prs"],
-        "deny_extra": [],
-        "excludes_user_claude_md": true
-      }
+      "instructions": "worker",
+      "deny_tool_classes": ["artifact", "unused_orchestration"],
+      "mcp_scope": "standard",
+      "skills": { "keep": ["correcting-repeated-mistakes", "designing-the-smallest-version", "hindsight-memory", "review-plans", "reviewing-prs"] },
+      "compaction_window": 300000,
+      "advisor": { "enabled": false }
     },
     "computer": {
       "playbook": "computer.md",
       "capability": "worker",
       "model": "unset: the computer seat is not in models.json (no workflow starts it); its instance seat-computer picks its own model",
       "instance": "seat-computer",
-      "claude": {
-        "skills_keep": ["correcting-repeated-mistakes", "hindsight-memory", "using-browse", "using-computer"],
-        "deny_extra": [],
-        "excludes_user_claude_md": true
-      }
+      "instructions": "worker",
+      "deny_tool_classes": ["artifact", "unused_orchestration"],
+      "mcp_scope": "computer",
+      "skills": { "keep": ["correcting-repeated-mistakes", "hindsight-memory", "using-browse", "using-computer"] },
+      "compaction_window": 200000,
+      "advisor": { "enabled": false }
     },
     "scout": {
       "playbook": "scout.md",
       "capability": "read-only",
       "model": "haiku-xhigh",
       "instance": "seat-scout",
-      "claude": {
-        "skills_keep": ["correcting-repeated-mistakes", "hindsight-memory"],
-        "deny_extra": ["Edit", "Write", "NotebookEdit", "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "SendMessage", "TaskStop", "DesignSync", "mcp__t3-code"],
-        "seat_default_model": true,
-        "excludes_user_claude_md": true
-      }
+      "instructions": "worker",
+      "deny_tool_classes": ["artifact", "unused_orchestration", "file_write", "notebook_write", "worktree", "schedule", "agent_control", "design_sync", "t3_orchestration"],
+      "mcp_scope": "none",
+      "skills": { "keep": ["correcting-repeated-mistakes", "hindsight-memory"] },
+      "compaction_window": 200000,
+      "advisor": { "enabled": false },
+      "harnesses": { "claude": { "seat_default_model": true } }
     },
     "homelab-chat": {
       "playbook": "none: the homelab chat seat is steered by the homelab repo's bot, not a playbook",
       "capability": "chat",
       "model": "unset: the homelab chat seat is not in models.json (the homelab bot picks it)",
       "instance": "seat-homelab-chat",
-      "claude": {
-        "skills_keep": [],
-        "deny_extra": []
-      }
+      "instructions": "full",
+      "deny_tool_classes": ["artifact"],
+      "mcp_scope": "memory-only",
+      "skills": { "keep": [] },
+      "compaction_window": 200000,
+      "advisor": { "enabled": false }
     }
   }
 }

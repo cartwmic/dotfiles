@@ -35,7 +35,7 @@
   "modelThinkingLevels": {
 {{- range $i, $key := get $policy.pi.thinkingLevels $side }}{{ if $i }},{{ end }}
 {{- $m := get $policy.models $key }}
-    "{{ get $m.pi.providers $side }}/{{ $m.model }}": "{{ $m.option.value }}"
+    "{{ get $m.pi.providers $side }}/{{ $m.model }}": "{{ $m.effort }}"
 {{- end }}
   },
 {{- if ne .profile "personal" }}

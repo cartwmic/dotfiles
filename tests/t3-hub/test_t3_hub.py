@@ -1663,7 +1663,7 @@ class FleetFilesTest(unittest.TestCase):
             """A copy of fleet_seat that reads the data with `extra` ({seat: [skills]}) added to the seats' keep-lists, as a template definition."""
             data = copy.deepcopy(policy)
             for seat, skills in extra.items():
-                data["seats"][seat]["claude"]["skills_keep"] += skills
+                data["seats"][seat]["skills"]["keep"] += skills
             return '{{ define "fleet_seat_clash" }}' + text.replace(include, "`" + json.dumps(data) + "`") + "{{ end }}"
 
         env = fleet_env("personal")
@@ -1797,8 +1797,8 @@ class WorkerInstructionsTest(unittest.TestCase):
             self.assertIn("hindsight-memory", keep, seat)
         policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())
         for seat in KEEP:
-            self.assertIn("hindsight-memory", policy["seats"][seat]["claude"]["skills_keep"], seat)
-        self.assertNotIn("hindsight-memory", policy["seats"]["homelab-chat"]["claude"]["skills_keep"])  # its hook denies the Skill tool
+            self.assertIn("hindsight-memory", policy["seats"][seat]["skills"]["keep"], seat)
+        self.assertNotIn("hindsight-memory", policy["seats"]["homelab-chat"]["skills"]["keep"])  # its hook denies the Skill tool
         self.assertEqual(list((REPO / "dot_claude/fleet/worker").rglob("hindsight-memory")), [])  # the old worker-only copy is gone
 
     def test_no_canonical_skill_is_also_listed_in_chezmoiremove(self):
