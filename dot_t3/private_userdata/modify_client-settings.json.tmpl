@@ -25,8 +25,8 @@ set -eu
 
 input=$(cat; printf x)
 input=${input%x}
-{{- /* A fresh machine has no client-settings.json until T3 has run once; an empty file is {}. */}}
-[ -n "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
+{{- /* A fresh machine has no client-settings.json until T3 has run once. Blank input stays blank when nothing is hidden (so no file is written); with a flag on it starts from {} and gets the hidden models. */}}
+if [ "$WANT_PREFS" != '{}' ] && [ -z "$(printf %s "$input" | tr -d '[:space:]')" ]; then input='{}'; fi
 
 if ! printf %s "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
   printf %s "$input"

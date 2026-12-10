@@ -2287,6 +2287,25 @@ class PickerHidingTest(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertEqual(run_modify(script, text), text)
 
+    def test_all_flags_off_passes_blank_input_through_unchanged(self):
+        """A fresh machine has no client-settings.json. With nothing hidden, zero bytes or whitespace only comes out as it went in (not {})."""
+        script = render_template(REPO, self.CLIENT)
+        for text in ("", " \n\t\n"):
+            with self.subTest(text=repr(text)):
+                self.assertEqual(run_modify(script, text), text)
+
+    def test_a_flag_on_with_blank_input_still_writes_the_hidden_models(self):
+        block = json.loads(self.POLICY.read_text(encoding="utf-8"))["t3_adapters"]
+        drivers = [h for h, e in block.items() if e["driver"] is not None]
+        self.assertTrue(drivers, "no harness with a driver: the test would pass vacuously")
+        for harness in drivers:
+            for text in ("", " \n\t\n"):
+                with self.subTest(harness=harness, text=repr(text)):
+                    script = render_template(scratch_source(**{harness: True}), self.CLIENT)
+                    prefs = json.loads(run_modify(script, text))["providerModelPreferences"]
+                    for seat in self.SEATS:
+                        self.assertEqual(prefs[block[harness]["prefix"] + seat], {"hiddenModels": block[harness]["hidden_models"], "modelOrder": []}, seat)
+
     def test_the_rendered_script_emits_no_comment_lines_but_its_shebang(self):
         """Template notes are Go comments ({{- /* */}}), never emitted # lines: the only # line the script may print is its #!/bin/sh."""
         script = render_template(REPO, self.CLIENT)
