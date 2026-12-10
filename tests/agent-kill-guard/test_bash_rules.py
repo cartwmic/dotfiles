@@ -2862,8 +2862,7 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
     def test_shartifacts_personal_allows(self):
         body = self.body_file("notes\nsee %s\n" % self.LINK)
         cases = [
-            ("gh issue comment 5 --body 'see %s'" % self.LINK, {}),
-            ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),  # PRIVATE: the public-comment rule is not what this test checks
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
             ("gh api -X PATCH repos/acme/app/issues/comments/12 -f body='see %s'" % self.LINK, {}),
@@ -2880,10 +2879,10 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
     def test_shartifacts_work_allows_without_host(self):
         body = self.body_file("notes from the sprint review\n")
         cases = [
-            ("gh issue comment 5 --body 'see the shartifacts page for the result'", {}),  # the word without the host
+            ("gh issue comment 5 --body 'see the shartifacts page for the result'", self.PRIVATE),  # the word without the host
             ("gh issue comment 5 --body 'the shartifacts page has it'", self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='the hindsight-api.internal.cartwmic.com endpoint answered'", {}),  # another internal host
-            ("gh issue comment 5 --body-file %s" % body, {}),
+            ("gh issue comment 5 --body-file %s" % body, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice thanks'", {}),  # -f posts the literal text; @alice is a mention, not a file
