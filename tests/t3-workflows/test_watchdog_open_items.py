@@ -695,7 +695,7 @@ class OpenItemScenarios(unittest.TestCase):
         # The ladder: first sight, 1 h and 4 h to the owner (3), and 4 h to the Coordinator (1), whether or not that copy failed. The five misleading log rows are not read.
         self.assertIn('Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.', start)
         self.assertIn("paused 2 times", start)
-        self.assertIn("The counts are the ladder so far, not a delivery count", start)
+        self.assertNotIn("The counts are the ladder", start, "the card still carries the caveat about its counts")
         self.assertEqual(counts["twelveHours"]["starts"][0]["payload"]["item"], "r21:agent-implement")
         self.assertEqual([counts["cardOpenLater"]["starts"], counts["cardOpenLater"]["sends"]], [[], []], "a second card or a message while the card is open")
         self.assertEqual([counts["cardOpenLater2"]["starts"], counts["cardOpenLater2"]["sends"]], [[], []], "a second card or a message while the card is open")
@@ -923,7 +923,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertGreater(rec["logBytes"], 16 * 1024 * 1024)
         self.assertEqual(len([r for r in rec["rows"] if r["action"] == "open-seen"]), 1, "recovery wrote a second open-seen row (only the seeded one may exist)")
         self.assertEqual(len(rec["scan"]["starts"]), 1, "a card opens for the recovered item at 20 h")
-        self.assertIn("Since 2026-12-08T16:00:00.000Z", rec["scan"]["starts"][0]["payload"]["decision"])
+        self.assertIn("Since 2026-12-08 16:00 UTC", rec["scan"]["starts"][0]["payload"]["decision"])
         self.assertEqual(rec["items"]["r19:agent-implement"]["firstSeen"], "2026-12-08T16:00:00.000Z")
 
     def test_a_failed_or_timed_out_questions_call_is_an_error_row_and_changes_nothing(self):
