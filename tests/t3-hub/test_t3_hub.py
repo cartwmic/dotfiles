@@ -2043,18 +2043,24 @@ class SeatInstanceFlagTest(unittest.TestCase):
 
     SEATS = ["lead", "builder", "planner", "reviewer", "scout", "computer"]
 
+    _scratch = {}  # flags -> the scratch copy (one copy per flag set; the scratch disk is small)
+
     @classmethod
     def scratch_source(cls, **flags):
-        """A scratch copy of this tree with t3_adapters.<harness>.enabled set from flags (the copy is removed at class cleanup)."""
-        tmp = Path(tempfile.mkdtemp()) / "src"
-        cls.addClassCleanup(shutil.rmtree, tmp.parent, ignore_errors=True)
-        shutil.copytree(REPO, tmp, ignore=shutil.ignore_patterns(".git"))
-        policy = tmp / "dot_local/share/agent-harness/seats/seats.json"
-        data = json.loads(policy.read_text(encoding="utf-8"))
-        for harness, on in flags.items():
-            data["t3_adapters"][harness]["enabled"] = on
-        policy.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        return tmp
+        """A scratch copy of this tree with t3_adapters.<harness>.enabled set from flags (one copy per flag set, removed at class cleanup).
+        The copy leaves out .git and tests/ (a render reads only the dot_ folders and the templates they include)."""
+        key = tuple(sorted(flags.items()))
+        if key not in cls._scratch:
+            tmp = Path(tempfile.mkdtemp()) / "src"
+            cls.addClassCleanup(shutil.rmtree, tmp.parent, ignore_errors=True)
+            shutil.copytree(REPO, tmp, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == REPO])
+            policy = tmp / "dot_local/share/agent-harness/seats/seats.json"
+            data = json.loads(policy.read_text(encoding="utf-8"))
+            for harness, on in flags.items():
+                data["t3_adapters"][harness]["enabled"] = on
+            policy.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            cls._scratch[key] = tmp
+        return cls._scratch[key]
 
     @staticmethod
     def want_of(script):
