@@ -30,7 +30,7 @@ const scheduled = JSON.parse(process.argv[6]);
 const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const reminders = JSON.parse(process.argv[10]);
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : reminders.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : reminders.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
 // rows paused on Michael's word: steward-obligations (paused by hand 2026-12-08 until the settle fix is live; remove on 2026-12-10)
 const paused = ['steward-obligations'];
 for (const name of paused) if (!scheduled.includes(name)) fail(`paused row not in the schedule list: ${name}`);
@@ -3171,7 +3171,7 @@ class SuiteReceiptTests(unittest.TestCase):
 
 class T3WorkflowsTests(unittest.TestCase):
     def test_no_workflow_writes_a_model_or_instance_id(self):
-        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts"):
+        for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts", "coordinator-clear.ts"):
             hits = re.findall(r"""["'`](?:claude|gemini|seat)-[\w.-]*""", workflow_source(name))
             self.assertEqual(hits, [], f"{name} hardcodes {hits}: take the model from seats/models.json")
 

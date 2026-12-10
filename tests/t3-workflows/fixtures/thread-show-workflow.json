@@ -1,0 +1,38 @@
+{
+  "_note": "Trimmed read-only capture of t3 thread show --messages 20 --json on a workflow-continued thread (steward-x-list). Message text cut to 80 characters; the shape is the real one.",
+  "thread": {
+    "threadId": "workflow:1cd2a57e85c695d2129b94b72173ed2370a2a7fccd19ed25a6f2e711d5d89aa2",
+    "status": "completed",
+    "latestRunId": "run:thread:workflow%3A1cd2a57e85c695d2129b94b72173ed2370a2a7fccd19ed25a6f2e711d5d89aa2:ordinal:2",
+    "activeRunId": null,
+    "runCount": 2,
+    "pendingRequestCount": 0,
+    "blockedOnThreadWait": false,
+    "pendingBackgroundTasks": [],
+    "providerInstanceId": "seat-scout",
+    "model": "claude-haiku-5-5"
+  },
+  "messages": [
+    {
+      "role": "system",
+      "runId": "run:thread:workflow%3A1cd2a57e85c695d2129b94b72173ed2370a2a7fccd19ed25a6f2e711d5d89aa2:ordinal:1",
+      "text": "Seat: Scout \u2014 Haiku 5.5 xhigh (via Claude Code)\nDaily reading digest from Michae [trimmed]"
+    },
+    {
+      "role": "assistant",
+      "runId": "run:thread:workflow%3A1cd2a57e85c695d2129b94b72173ed2370a2a7fccd19ed25a6f2e711d5d89aa2:ordinal:1",
+      "text": "I cannot reach Michael's X list from this session, so there is no digest.\n\nNothi [trimmed]"
+    },
+    {
+      "role": "system",
+      "runId": "run:thread:workflow%3A1cd2a57e85c695d2129b94b72173ed2370a2a7fccd19ed25a6f2e711d5d89aa2:ordinal:2",
+      "text": "Seat: Scout \u2014 Haiku 5.5 xhigh (via Claude Code)\nDaily scan of Michael's X list f [trimmed]"
+    },
+    {
+      "role": "assistant",
+      "runId": "run:thread:workflow%3A1cd2a57e85c695d2129b94b72173ed2370a2a7fccd19ed25a6f2e711d5d89aa2:ordinal:2",
+      "text": "I cannot reach Michael's X list, so I scanned nothing. This is not a NONE.\n\nNo X [trimmed]"
+    }
+  ],
+  "error": null
+}

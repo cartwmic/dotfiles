@@ -10,6 +10,7 @@ thread the way T3 would.
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 import unittest
@@ -327,6 +328,12 @@ class CoordinatorClearTests(unittest.TestCase):
         stewards = (REPO / "dot_t3/workflows/stewards.ts").read_text(encoding="utf-8")
         self.assertEqual(stewards.count('SCHEDULE_PERIODS.set("coordinator-clear"'), 1)
         self.assertIn('SCHEDULE_PERIODS.set("coordinator-clear", everyMs(12 * 3_600_000));', stewards)
+
+    def test_the_fake_prompt_shape_matches_a_real_capture(self):
+        # tests/t3-workflows/fixtures/thread-show-workflow.json is a trimmed `t3 thread show --messages 20 --json` on a workflow-continued thread (read-only)
+        capture = json.loads((REPO / "tests/t3-workflows/fixtures/thread-show-workflow.json").read_text(encoding="utf-8"))
+        roles = [m["role"] for m in capture["messages"]]
+        self.assertIn("system", roles, "a workflow prompt is captured as role system, not user")
 
 
 if __name__ == "__main__":

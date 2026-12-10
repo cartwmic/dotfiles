@@ -364,6 +364,11 @@
   ],
   "not_agents": [
     {
+      "kind": "approval-row",
+      "id": "coordinator-clear",
+      "reason": "Scheduled 12-hour context clear for the pinned Coordinator thread; not a steward or separate durable brain."
+    },
+    {
       "kind": "k8s-dir",
       "id": "steward-shim",
       "reason": "Shared trigger code mounted by the homelab and spotify pods; no brain of its own."

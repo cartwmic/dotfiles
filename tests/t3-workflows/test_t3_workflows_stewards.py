@@ -1014,7 +1014,10 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 3)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS))
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS) - 1)   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent
+        # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09)
+        clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
+        self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)
         # the shared stewards and the link renewal run on the pod only (one host runs each steward once); the watchdog on both personal machines
         for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
