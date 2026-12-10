@@ -56,8 +56,6 @@ export interface LogInfo {
   lastStepAt: string;
   carded: boolean;
   firstSightState: "untold" | "failed" | "delivered";
-  toldCount: number;
-  toldTo: string[];
 }
 
 export interface OpenDeps {
@@ -177,7 +175,7 @@ export function parseDecisionCards(text: string): Map<string, { runId: string; c
 // owner (a first sight or a later step: a step is only sent after the first sight), "failed" when the first sight's send failed, and "untold" otherwise.
 export function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<string, LogInfo> {
   const out = new Map<string, LogInfo>();
-  const blank = (): LogInfo => ({ firstSeen: "", lastStep: "seen", lastStepAt: "", carded: false, firstSightState: "untold", toldCount: 0, toldTo: [] });
+  const blank = (): LogInfo => ({ firstSeen: "", lastStep: "seen", lastStepAt: "", carded: false, firstSightState: "untold" });
   for (const row of rows) {
     if (row.stage !== "open-items" || typeof row.key !== "string") continue;
     const key = row.key;
@@ -195,9 +193,6 @@ export function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<st
     } else if (action === "open-told") {
       const reason = String(row.reason ?? "");
       if (row.delivered === true) {
-        e.toldCount += 1;
-        const to = Array.isArray(row.to) ? row.to : [];
-        for (const t of to) if (typeof t === "string" && t !== "" && !e.toldTo.includes(t)) e.toldTo.push(t);
         if (stepRank(String(row.step)) > stepRank(e.lastStep)) {
           e.lastStep = String(row.step);
           e.lastStepAt = utc;
@@ -223,6 +218,24 @@ export function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<st
   }
   for (const [key, e] of out) if (e.firstSeen === "") out.delete(key);
   return out;
+}
+
+// What was told so far, counted from the items file alone (no log read): the owner at first sight, at 1 h and at 4 h; the Coordinator at 4 h; both at each day step.
+// Repeat messages for a pause that rose are not counted, because the file does not keep them. The ladder sends one message per step a scan sees.
+export function toldTally(item: { lastStep: string; toldPauseCount: number }): { owner: number; coordinator: number } {
+  const rank = stepRank(item.lastStep);
+  let owner = item.toldPauseCount > 0 ? 1 : 0;
+  let coordinator = 0;
+  if (rank >= 1) owner += 1;
+  if (rank >= 2) {
+    owner += 1;
+    coordinator += 1;
+  }
+  if (rank >= 4) {
+    owner += rank - 3;
+    coordinator += rank - 3;
+  }
+  return { owner, coordinator };
 }
 
 // ---- classifiers ----
@@ -294,6 +307,7 @@ export function classifyDecisionStart(res: CommandResult | null | undefined): { 
 // ---- messages and the card (pure builders) ----
 
 const hours = (ms: number): string => `${Math.floor(ms / HOUR_MS)} h ${Math.floor((ms % HOUR_MS) / 60_000)} min`;
+const times = (n: number): string => (n === 1 ? "time" : "times");
 
 function commandLines(runId: string): string {
   return `  t3 workflow resume ${runId}\n  t3 workflow cancel ${runId}`;
@@ -319,11 +333,13 @@ export function reminderMessage(
   item: { workflow: string | null; runId: string | null; key: string; detail: string },
   step: string,
   ageMs: number,
-  toldCount: number,
+  tally: { owner: number; coordinator: number },
   opts: { forCoordinator: boolean; pauseRose?: { attempts: number; pauses: number; errorLine: string } },
 ): string {
   const runId = item.runId ?? "";
-  const lines = [`Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${hours(ageMs)}. This is reminder ${toldCount + 1}.`];
+  const lines = [
+    `Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${hours(ageMs)}. Told so far: the owner ${tally.owner} ${times(tally.owner)}, the Coordinator ${tally.coordinator} ${times(tally.coordinator)}.`,
+  ];
   if (opts.pauseRose) {
     lines.push(`It paused again (pause ${opts.pauseRose.pauses}, attempts ${opts.pauseRose.attempts}). Error: ${opts.pauseRose.errorLine}`);
   } else {
@@ -334,21 +350,22 @@ export function reminderMessage(
   return lines.join("\n");
 }
 
-// The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason). No "leave it".
+// The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it). No "leave it".
+// An empty `replyThreadId` (no Coordinator thread is known) is said on the card: decision.ts then has no reply thread, and the answer stays in decision-answer list.
 export function stalledCardPayload(
   item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string },
   ageMs: number,
-  toldCount: number,
-  toldTo: string[],
+  tally: { owner: number; coordinator: number },
   replyThreadId: string,
 ): { key: string; item: string; decision: string; recommendation: string; choices: Array<{ value: string; description: string }>; replyThreadId: string; urgent: boolean } {
-  const told = toldTo.length > 0 ? toldTo.join(", ") : "nobody";
   return {
     key: stalledCardKey(item.key),
     item: item.key,
-    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). Told ${toldCount} time${toldCount === 1 ? "" : "s"}; last told: ${told}.`,
-    // An empty reply thread id is explicit: decision.ts sends the answer to the Coordinator thread then, and the card says so.
-    recommendation: replyThreadId === "" ? "Resume it once more, or cancel it. No owner thread is known, so the answer goes to the Coordinator thread." : "Resume it once more, or cancel it. The answer goes to the thread that owns the run.",
+    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). Told so far (first sight and ladder steps): the owner ${tally.owner} ${times(tally.owner)}, the Coordinator ${tally.coordinator} ${times(tally.coordinator)}.`,
+    recommendation:
+      replyThreadId === ""
+        ? "Resume it once more, or cancel it. No Coordinator thread is known, so the answer is not sent to any thread: it stays in decision-answer list."
+        : "Resume it once more, or cancel it. The answer goes to the thread the run is reported to (the Coordinator when no owner is known).",
     choices: [
       { value: "resume", description: "Resume the run once more" },
       { value: "cancel", description: "Cancel the run" },
@@ -476,12 +493,6 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
       }
 
       const coordinatorThreadId = deps.readThreadId().threadId;
-      // The log is read for one item, and only when a card or a ladder step or a missing file entry needs it. A scan with no such item never reads it.
-      const logCache = new Map<string, LogInfo | undefined>();
-      const logFor = (key: string): LogInfo | undefined => {
-        if (!logCache.has(key)) logCache.set(key, reconstructFromLog(readKeyRows(deps.logPath, key)).get(key));
-        return logCache.get(key);
-      };
 
       // 3. inspect every paused run first: its key, its failed step and its owner.
       const showCache = new Map<string, ShowResult>();
@@ -532,7 +543,8 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
           item.detail = detail;
           item.owner = owner;
         } else {
-          const info = logFor(key);
+          // The items file has no entry for this run: the one place the log is read (II-1), for this key only.
+          const info = reconstructFromLog(readKeyRows(deps.logPath, key)).get(key);
           if (info && info.firstSeen !== "") {
             // II-1: the file was lost; the log gives the first sight, the last step and the card mark, and this pause count counts as told.
             item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: info.firstSeen, lastStep: info.lastStep, lastStepAt: info.lastStepAt || info.firstSeen, toldPauseCount: info.firstSightState === "delivered" ? Math.max(1, run.pauses) : 0, owner, carded: info.carded };
@@ -571,10 +583,6 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
         const needsFirstSight = item.toldPauseCount === 0 && item.lastStep === "seen";
         const stepAdvanced = stepRank(currentStep) > stepRank(item.lastStep);
         const pauseRose = !needsFirstSight && run.pauses > item.toldPauseCount;
-        const toldInfo = (): { count: number; to: string[] } => {
-          const info = logFor(key);
-          return { count: info?.toldCount ?? 0, to: info?.toldTo ?? [] };
-        };
 
         // Sends one message to each target (one per thread: an owner that is the Coordinator is one target). Logs the delivered recipients and the failed ones on separate rows.
         // An empty Coordinator thread id is never sent to: it is a failed target with its reason, and the scan goes on.
@@ -605,8 +613,7 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
 
         if (stepRank(currentStep) >= stepRank("12h") && !item.carded) {
           // Branch 1: the 12 h card, opened once. A failed start is retried next scan.
-          const told = toldInfo();
-          const payload = stalledCardPayload(item, ageMs, told.count, told.to, item.owner === "coordinator" ? coordinatorThreadId : item.owner);
+          const payload = stalledCardPayload(item, ageMs, toldTally(item), item.owner === "coordinator" ? coordinatorThreadId : item.owner);
           const started = classifyDecisionStart(await deps.runCmd(deps.t3Bin, ["workflow", "start", "decision", "--key", stalledCardKey(key), "--json", "--input", JSON.stringify(payload)], { timeout: 15000 }));
           if (started.ok) {
             item.carded = true;
@@ -628,9 +635,9 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
         } else if (stepAdvanced) {
           // Branch 3: a ladder step. 1 h to the owner; 4 h, 12 h (card closed) and day-N to the owner and the Coordinator. A pause that rose in the same scan is in the same message.
           const targets = stepRank(currentStep) === 1 ? [ownerTarget] : [ownerTarget, coordinatorTarget];
-          const told = toldInfo();
+          const tally = toldTally(item);
           const pauseRose2 = pauseRose ? { attempts, pauses: run.pauses, errorLine } : undefined;
-          const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, told.count, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep);
+          const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, tally, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep);
           if (sent.delivered.length > 0) {
             item.lastStep = currentStep;
             item.lastStepAt = nowIso;

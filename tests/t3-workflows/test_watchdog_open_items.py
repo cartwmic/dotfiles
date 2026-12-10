@@ -363,18 +363,32 @@ scenarios.pendingQuestion = async () => {
   return out;
 };
 
-// The first-sight row is more than 8 MB back in the log, and the items file is gone: the item is rebuilt from the whole log.
-scenarios.recoverPast8MB = async () => {
+// The first-sight row is at the top of a log over 16 MB, and the items file is gone: the item is rebuilt from the whole log, with no new open-seen row.
+scenarios.recoverPast16MB = async () => {
   fresh('recover');
   pause('r19');
   const firstSeen = new Date(T0 - 20 * H).toISOString();
   const seen = { utc: firstSeen, workflow: 'watchdog-hourly', run: 'watchdog-hourly', stage: 'open-items', action: 'open-seen', outcome: 'seen', key: 'r19:agent-implement', kind: 'paused-run', runId: 'r19', itemWorkflow: 'change', owner: 'lead-1', ageMs: 0 };
   const filler = JSON.stringify({ utc: firstSeen, stage: 'other', pad: 'x'.repeat(1000) });
   const lines = [JSON.stringify(seen)];
-  for (let i = 0; i < 9000; i += 1) lines.push(filler);
+  for (let i = 0; i < 17000; i += 1) lines.push(filler);
   fs.writeFileSync(W.logPath, lines.join('\n') + '\n');
   const out = { logBytes: fs.statSync(W.logPath).size };
   out.scan = await scan(T0);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+// The items file is kept, the log is deleted after first sight: the 1 h and 4 h messages and the card text come from the file alone.
+scenarios.logGone = async () => {
+  fresh('log-gone');
+  pause('r20', { pauses: 2 });
+  const out = { first: await scan(T0) };
+  fs.rmSync(W.logPath, { force: true });
+  out.oneHour = await scan(T0 + 65 * MIN);
+  out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
+  out.card = await scan(T0 + 12 * H + 5 * MIN);
   out.items = items();
   return out;
 };
@@ -466,7 +480,7 @@ class OpenItemScenarios(unittest.TestCase):
         card = self.out["cardText"]
         self.assertEqual(len(card["starts"]), 1)
         decision = card["starts"][0]["payload"]["decision"]
-        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z", "Told 3 times", "last told: lead-1, coord-1"]:
+        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z", "Told so far (first sight and ladder steps): the owner 3 times, the Coordinator 1 time."]:
             self.assertIn(text, decision)
 
     def test_a_pause_count_that_rises_tells_the_owner_at_once(self):
@@ -525,7 +539,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(failed[0]["failedTo"][0]["detail"], "no Coordinator thread id")
         start = empty["twelveHours"]["starts"][0]["payload"]
         self.assertEqual(start["replyThreadId"], "")
-        self.assertIn("goes to the Coordinator thread", start["recommendation"])
+        self.assertIn("No Coordinator thread is known, so the answer is not sent to any thread", start["recommendation"])
 
     def test_a_card_opened_by_hand_with_an_item_stops_the_ladder(self):
         hand = self.out["handCard"]
@@ -585,9 +599,23 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(pending["sends"], [])
         self.assertEqual(pending["items"], {})
 
-    def test_recovery_reads_the_whole_log_past_8_mb(self):
-        rec = self.out["recoverPast8MB"]
-        self.assertGreater(rec["logBytes"], 8 * 1024 * 1024)
+    def test_the_items_file_alone_drives_the_reminders_and_the_card_once_the_log_is_gone(self):
+        gone = self.out["logGone"]
+        self.assertEqual([s["to"] for s in gone["first"]["sends"]], ["lead-1"])
+        self.assertEqual([s["to"] for s in gone["oneHour"]["sends"]], ["lead-1"])
+        self.assertIn("Still open at 1h", gone["oneHour"]["sends"][0]["message"])
+        self.assertEqual(sorted(s["to"] for s in gone["fourHours"]["sends"]), ["coord-1", "lead-1"])
+        self.assertIn("Still open at 4h", gone["fourHours"]["sends"][0]["message"])
+        # A reminder counts what was told before it: the 4 h message follows the first sight and the 1 h message, so the owner has been told twice.
+        self.assertIn("Told so far: the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
+        self.assertEqual(len(gone["card"]["starts"]), 1)
+        self.assertIn("the owner 3 times, the Coordinator 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
+        self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
+
+    def test_recovery_reads_the_whole_log_past_16_mb(self):
+        rec = self.out["recoverPast16MB"]
+        self.assertGreater(rec["logBytes"], 16 * 1024 * 1024)
+        self.assertEqual(len([r for r in rec["rows"] if r["action"] == "open-seen"]), 1, "recovery wrote a second open-seen row (only the seeded one may exist)")
         self.assertEqual(len(rec["scan"]["starts"]), 1, "a card opens for the recovered item at 20 h")
         self.assertIn("Since 2026-12-08T16:00:00.000Z", rec["scan"]["starts"][0]["payload"]["decision"])
         self.assertEqual(rec["items"]["r19:agent-implement"]["firstSeen"], "2026-12-08T16:00:00.000Z")
