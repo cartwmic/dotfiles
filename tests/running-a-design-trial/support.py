@@ -8,7 +8,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -98,17 +97,10 @@ while True:
 '''
 
 
-_started = set()
-
-
 def run(script, *args, env=None, cwd=None):
-    """A skill script as `python -I` runs it. Each script is started for real the first time a run uses it; later runs of it call the same file in this process (tests/support/inproc.py).
-    The browser shoot.py starts is a real process in both cases, so its pipes and timeout are still exercised."""
-    e = {**os.environ, **(env or {})}
-    if script not in _started:
-        _started.add(script)
-        return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True, env=e, cwd=cwd, timeout=120)
-    return inproc.run_script(SCRIPTS / script, *args, env=e, cwd=cwd)
+    """A skill script as `python -I` runs it, through tests/support/inproc.py: each script is started for real the first time a run uses it, and later runs
+    of it call the same file in this process. The browser shoot.py starts is a real process in both cases, so its pipes and timeout are still exercised."""
+    return inproc.run(SCRIPTS / script, *args, env={**os.environ, **(env or {})}, cwd=cwd, timeout=120)
 
 
 def log_lines():
