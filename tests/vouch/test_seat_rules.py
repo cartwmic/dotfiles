@@ -27,7 +27,7 @@ IGNORE = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
 
 INVENTORY = ("~/.t3/workflows/*.ts", "canonical/skills", "~/.local/bin")
 SIGN_OFF = ("vouch verify", "--level sign-off", "claim-check")
-SWARM = ("scout seat", "Haiku 5.5 xhigh", "Hindsight", "qmd")
+SWARM = ("scout seat", "seat-models get scout", "Hindsight", "qmd")
 
 
 def rules(seat):
@@ -48,7 +48,7 @@ class SeatRules(unittest.TestCase):
     def test_lead_and_coordinator_route_audit_swarms_to_scouts_with_hindsight_and_qmd_context(self):
         self.need("lead", ("scout seat", "seat-models get scout", "Hindsight", "qmd"))
         self.need("coordinator", SWARM)
-        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").',))
+        self.need("coordinator", ('- Audit swarms gather with the scout seat (`seat-models get scout`) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").',))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
