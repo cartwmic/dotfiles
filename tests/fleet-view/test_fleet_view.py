@@ -297,13 +297,26 @@ class FleetView(unittest.TestCase):
     def test_a_quote_past_800_characters_never_splits_a_link_or_a_word(self):
         # no sentence end inside 800 characters: cut at the last space inside them, so the link that starts past the cut is left out whole
         self.add_thread(thread("mcp:a", "Link past the cut"), "word " * 150 + "https://example.org/" + "p" * 120 + " and the tail is here.")
-        # one word longer than 800 characters is kept whole
+        # one word longer than 800 characters is kept whole, and nothing is added when no text follows it
         huge = "https://example.org/" + "q" * 900
         self.add_thread(thread("mcp:b", "Huge word", updatedAt="2026-12-08T19:54:00Z"), huge)
         out = self.view().stdout
         self.assertIn("  “" + " ".join(["word"] * 150) + " (more in the thread)”", out)
-        self.assertIn("  “" + huge + " (more in the thread)”", out)
+        self.assertIn("  “" + huge + "”", out)
         self.assertNotIn("https://example.org/" + "p", out)
+
+    def test_a_cut_never_lands_inside_a_markdown_link_label(self):
+        # a sentence end and spaces inside the label of a link that crosses the 800 cut are not cut points: the link is left out whole
+        text = "x " * 385 + "See [the fix. it here and more words](http://a.b) " + "y " * 100
+        self.add_thread(thread("mcp:a", "Link label"), text)
+        quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
+        self.assertEqual(quote, "  “" + "x " * 385 + "See (more in the thread)”")
+
+    def test_a_first_word_over_800_characters_is_cut_at_the_next_space(self):
+        text = "w" * 900 + " " + "tail words " * 50
+        self.add_thread(thread("mcp:a", "Huge first word"), text)
+        quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
+        self.assertEqual(quote, "  “" + "w" * 900 + " (more in the thread)”")
 
     def test_a_long_decision_text_and_a_long_gate_title_print_whole_on_the_waiting_lines(self):
         decision = " ".join(["Pick the option."] * 60)  # 16 characters a sentence: the 47th ends at 798, the 48th at 815
@@ -321,6 +334,27 @@ class FleetView(unittest.TestCase):
             "2. Run gate: ci-gate (waiting 3h). " + title,
         ])
         self.assertNotIn("…", done.stdout)
+
+    def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
+        # a lead's words keep the first paragraph and say when a later one is left out
+        self.add_thread(thread("mcp:a", "Two paragraphs"), "First paragraph.\n\nSecond paragraph with the detail.")
+        self.add_thread(thread("mcp:b", "One paragraph", updatedAt="2026-12-08T19:54:00Z"), "Only paragraph.")
+        out = self.view().stdout
+        self.assertIn("  “First paragraph. (more in the thread)”", out)
+        self.assertIn("  “Only paragraph.”", out)
+        self.assertNotIn("Second paragraph", out)
+        # a decision's text and a gate's title keep every paragraph, folded onto one line
+        self.add_run(run("r-dec", "decision", "pick-one"))
+        self.add_run(run("r-gate", "change", "ci-gate", detail="repair"))
+        self.replies["workflow questions"] = [
+            {"runId": "r-dec", "name": "decision", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "t", "kind": "decision", "data": {"decision": "Merge PR 12 or hold it?\n\nChoices: merge, hold. Recommendation: merge."}}},
+            {"runId": "r-gate", "name": "gate", "askedAt": "2026-12-08T17:00:00Z", "request": {"title": "Approve the plan?\n\nRead the page first."}},
+        ]
+        waiting = self.section(self.view().stdout, "Waiting on an answer")
+        self.assertEqual(waiting[1:], [
+            "1. For you: pick-one: Merge PR 12 or hold it? Choices: merge, hold. Recommendation: merge.",
+            "2. Run gate: ci-gate (waiting 3h). Approve the plan? Read the page first.",
+        ])
 
     def test_an_idle_reason_shows_on_the_header_in_full_and_is_not_printed_twice(self):
         reason = " ".join("step%02d" % n for n in range(40))  # over 160 characters: shown whole

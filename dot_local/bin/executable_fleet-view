@@ -25,10 +25,11 @@ It reads T3 through the `t3` command each time it is asked and prints Markdown i
   5. Closed, last 24 h      lead threads settled in that time with their closing words (the first paragraph, cut rule below), then how many runs
                             merged and ended, with the five newest merges.
 
-The cut rule (parts 1, 3 and 5; a decision's text, a gate's title, a lead's words): the first paragraph of the text (up to its first blank line),
-with its whitespace folded onto one line. At most 800 characters is printed whole. Longer: cut after the last full sentence that ends within
-800 characters, then ` (more in the thread)`. With no sentence end inside 800 characters, cut at the last space inside them. A single word
-longer than 800 characters is kept whole. No cut ever lands inside a link, and none is marked with an ellipsis. The other text the list
+The cut rule (parts 1, 3 and 5): a lead's words are the first paragraph of the last message (up to its first blank line), and a decision's text
+and a gate's title are every paragraph, each with its whitespace folded onto one line. ` (more in the thread)` is also added to a lead's words when a
+later paragraph is left out. At most 800 characters is printed whole. Longer: cut after the last full sentence that ends within
+800 characters, then ` (more in the thread)`. With no sentence end inside 800 characters, cut at the last space inside them. A first word
+longer than 800 characters is kept whole and the cut is at the next space after it (nothing is added when no text follows). No cut ever lands inside a link, and none is marked with an ellipsis. The other text the list
 shows (step text, item keys, errors) is still cut short with an ellipsis, and a link is never split there either.
 
 A workstream is a lead's T3 thread: open while the thread is unsettled, closed once the lead settles it. A lead thread is a top-level
@@ -87,6 +88,7 @@ IDLE_PREFIX = "Idle:"  # the line a lead ends its last message with when it stop
 IDLE_REASON_AFTER = timedelta(hours=1)  # an idle lead with no Idle: line shows NO_REASON after this long
 NO_REASON = "no idle reason given"
 WORKING = ("running", "starting", "preparing", "queued")
+LINK_SPAN = re.compile(r"\[[^\]]*\]\([^)]*\)|\S*://\S*")  # a Markdown link or a bare URL: no cut lands inside one
 SENTENCE_END = re.compile(r"""[.!?]["')\]”’]*(?= )""")  # a sentence ends at its punctuation when a space follows
 IDLE_FOLD = timedelta(hours=24)
 IDLE_FLAG = timedelta(hours=48)
@@ -131,20 +133,32 @@ def one_line(text, limit=QUOTE_CHARS):
     return kept + "…" if len(kept) < len(flat) else kept
 
 
-def first_paragraph(text):
-    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line. At most QUOTE_CAP characters is printed
-    whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then MORE. With no sentence end inside that limit,
-    cut at the last space inside it. A single word longer than the limit is kept whole. Every cut is at a space, so a link is never split,
-    and nothing is cut with an ellipsis."""
+def first_paragraph(text, all_paragraphs=False):
+    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line; with `all_paragraphs`, every paragraph
+    folded onto one line (a decision's text and a gate's title, where a later paragraph can hold the choices). At most QUOTE_CAP characters is
+    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then MORE. With no sentence end inside that
+    limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
+    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. MORE is added whenever text is
+    left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
     body = str(text or "").strip()
-    flat = " ".join(re.split(r"\n\s*\n", body, maxsplit=1)[0].split())
+    first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
+    flat = " ".join((body if all_paragraphs else first).split())
+    left_out = MORE if rest.strip() and not all_paragraphs else ""
     if len(flat) <= QUOTE_CAP:
-        return flat
-    ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP]
+        return flat + left_out
+    spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
+
+    def inside(at):
+        return any(start < at < end for start, end in spans)
+
+    ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP and not inside(m.start()) and not inside(m.end())]
     if ends:
         return flat[: ends[-1]] + MORE
-    space = flat.rfind(" ", 0, QUOTE_CAP + 1)
-    return (flat[:space] if space > 0 else flat) + MORE
+    spaces = [at for at, char in enumerate(flat) if char == " " and not inside(at)]
+    before = [at for at in spaces if at <= QUOTE_CAP]
+    after = [at for at in spaces if at > QUOTE_CAP]
+    cut = before[-1] if before else (after[0] if after else None)
+    return flat + left_out if cut is None else flat[:cut] + MORE
 
 
 def idle_line(text):
@@ -354,7 +368,7 @@ def build(data, now):
     waiting = []
     for run in decisions:
         asked = [q for q in data["questions"] if q.get("runId") == run["runId"]]
-        text = first_paragraph(((asked[0].get("request") or {}).get("data") or {}).get("decision")) if asked else ""
+        text = first_paragraph(((asked[0].get("request") or {}).get("data") or {}).get("decision"), all_paragraphs=True) if asked else ""
         waiting.append("For you: %s%s%s" % (run_name(run), ": " + text if text else "", links_of(asked[0]) if asked else ""))
     unmatched_gates = 0
     for q in gates:
@@ -369,7 +383,7 @@ def build(data, now):
             age = item_age(item, now)
             since = " (waiting %s)" % age if age else ""
         name = run_name(run) or str(q.get("name") or q.get("runId"))
-        waiting.append("Run gate: %s%s. %s%s" % (name, since, first_paragraph((q.get("request") or {}).get("title")), links_of(q)))
+        waiting.append("Run gate: %s%s. %s%s" % (name, since, first_paragraph((q.get("request") or {}).get("title"), all_paragraphs=True), links_of(q)))
 
     # 2. stuck. A paused decision run is listed, but it has no item to match and is never counted as unmatched.
     paused = [r for r in active if r.get("status") == "paused"]
@@ -626,7 +640,7 @@ def gather(now):
             coordinator = (state_dir() / "coordinator-thread-id").read_text(encoding="utf-8").strip() or None
         except OSError:
             pass
-        # a thread a run names that is not read yet: a lead idle for over a day, or a thread no listed project holds
+        # a thread a run names that is not read yet: a thread no listed project holds
         for thread_id in sorted(set(run_threads.values())):
             if thread_id != coordinator and thread_id not in shown_jobs:
                 shown_jobs[thread_id] = show_thread(thread_id)
