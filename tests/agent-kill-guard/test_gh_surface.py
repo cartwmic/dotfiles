@@ -191,7 +191,7 @@ ROWS = [
     ("ST21", "gh api -X POST repos/o/r%2Fstatuses/0123abc -f state=success", "status", gs.REFUSE),
     ("ST22", "gh api -X POST repos/o/r/statuse%2573/0123abc -f state=success", "status", gs.REFUSE),
     ("ST23", "gh api -X POST repositories/1/./statuses/0123abc -f state=success", "status", gs.REFUSE),
-    ("O20", "gh api -X GET repos/o/r/statuses/0123%61bc", UNLISTED, gs.REFUSE),
+    ("O20", "gh api -X GET repos/o/r/statuses/0123%61bc", "", gs.ALLOW),  # a read writes nothing, whatever its path spells (main allowed it)
     ("O15", "gh api repos/o/r/commits/0123abc/statuses", "", gs.ALLOW),
     ("O16", "gh api repos/o/r/statuses/0123abc", "", gs.ALLOW),
     ("O17", "gh api repos/o/r/commits/0123abc/status --jq .state", "", gs.ALLOW),
@@ -210,14 +210,14 @@ ROWS = [
     # gh keeps the LAST value of a repeated `--help`: `--help` then `--help=false` runs the command. A `-h` anywhere is help to gh, so U9e is a help read the module
     # refuses (the safe direction); it stays a row to pin that the module never reads help where gh runs the command.
     ("U9a", "gh pr merge 5 --help --help=false", "merge", gs.MERGE_GATE),
-    ("U9b", "gh pr merge 5 --help=false --help", "", gs.ALLOW),
+    ("U9b", "gh pr merge 5 --help=false --help", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9c", "gh pr merge 5 --help=0", "merge", gs.MERGE_GATE),
-    ("U9d", "gh pr merge 5 --help=true", "", gs.ALLOW),
+    ("U9d", "gh pr merge 5 --help=true", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9e", "gh pr merge 5 -h --help=false", "merge", gs.MERGE_GATE),
-    ("U9f", "gh pr merge 5 --help=false -h", "", gs.ALLOW),
+    ("U9f", "gh pr merge 5 --help=false -h", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9g", "gh pr merge 5 --help --help=0", "merge", gs.MERGE_GATE),
     ("U9h", "gh pr merge 5 --help=maybe", "merge", gs.MERGE_GATE),  # gh rejects a value it cannot read; refuse rather than call it help
-    ("U9i", "gh pr merge 5 --help=false --help=true", "", gs.ALLOW),
+    ("U9i", "gh pr merge 5 --help=false --help=true", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9j", "gh api -X PUT repos/o/r/pulls/5/merge --help --help=false", "merge", gs.REFUSE),
     ("U9k", "gh pr edit 5 -b x --help --help=false", "body", gs.PR_BODY),
     ("U9l", "gh api -X PUT repos/o/r/pulls/5/merge --help=false --help", "", gs.ALLOW),

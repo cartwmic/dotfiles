@@ -35,7 +35,8 @@ SET_TEXT = frozenset({TITLE, BODY})
 
 WHY_MERGE = "`%s` merges a pull request without the merge gates. Merge with `gh pr merge` behind both gates, or `merge-pr.sh`."
 WHY_PR_TEXT = ("`%s` sets the title or body of a pull request without the check that `pr-open` runs. "
-               "Use `pr-open --title T --body-file F [--draft]` for a new pull request and `pr-open --edit N --body-file F [--title T]` for one that exists.")
+               "Use `pr-open --title T --body-file F [--draft]` for a new pull request and `pr-open --edit N --body-file F [--title T]` for one that exists. "
+               "For a merged or closed pull request, to take a private detail out of its description use `pr-redact --repo OWNER/REPO --pr N --replacements FILE`.")
 WHY_PR_OR_ISSUE = ("`%s` sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
                   "For a pull request use `pr-open --edit N --body-file F [--title T]`. For an issue there is no checked route yet (follow-up: `issue-open --edit`, dotfiles issue 890).")
 WHY_ISSUE = "`%s` sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, dotfiles issue 890)."
@@ -126,7 +127,7 @@ def _edit_effects(argv):
 HELP_TRUE = frozenset("1 t T TRUE true True".split())  # what gh's flag parser (Go's ParseBool) reads as true; `--help=false`, `=0`, or an unreadable value runs the command
 
 
-GATED_HELP = ("create", "new", "merge", "edit")  # the verbs whose help read stays refused, as before the table: their rules refuse the command without its gates
+GATED_HELP = {("pr", "create"), ("pr", "new"), ("pr", "merge"), ("pr", "edit"), ("issue", "create"), ("issue", "new")}  # the help reads main refused: a gated create, merge or edit
 
 
 def _helping(argv):
@@ -367,7 +368,7 @@ def surface(gh):
     if gh.before_verb is not None:
         flag = gh.before_verb.partition("=")[0]  # the name only: a value after `=` is not shown
         return _unlisted(route, "a flag before the subcommand (`%s`), which gh may take the next word as the value of, so the hook cannot tell the subcommand" % flag, FIX_BEFORE)
-    if _helping(gh.argv) and not (gh.group in ("pr", "issue") and gh.verb in GATED_HELP):  # a help read of a gated verb is the command as the rules read it (main refused it)
+    if _helping(gh.argv) and (gh.group, gh.verb) not in GATED_HELP:  # a help read of a gated verb is the command as the rules read it (main refused it)
         return _surface((), ALLOW, route)
     if gh.group == "api":
         return _api(gh)

@@ -2838,9 +2838,9 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         cases = [
             ("gh pr create --title t --body 'see %s'" % self.LINK, {}),
             ("gh pr edit 5 --title 'notes at shartifacts.internal.cartwmic.com today'", {}),
-            ("gh issue edit 5 --body 'see %s'" % self.LINK, {}),
-            ("gh issue edit 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", {}),  # any letter case
-            ("gh issue edit 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, {}),  # a heredoc is in the command text
+            ("gh issue comment 5 --body 'see %s'" % self.LINK, {}),
+            ("gh issue comment 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", {}),  # any letter case
+            ("gh issue comment 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, {}),  # a heredoc is in the command text
             ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh pr review 5 --comment --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
@@ -2862,7 +2862,7 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
     def test_shartifacts_personal_allows(self):
         body = self.body_file("notes\nsee %s\n" % self.LINK)
         cases = [
-            ("gh issue edit 5 --body 'see %s'" % self.LINK, {}),
+            ("gh issue comment 5 --body 'see %s'" % self.LINK, {}),
             ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
@@ -2880,10 +2880,10 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
     def test_shartifacts_work_allows_without_host(self):
         body = self.body_file("notes from the sprint review\n")
         cases = [
-            ("gh issue edit 5 --body 'see the shartifacts page for the result'", {}),  # the word without the host
+            ("gh issue comment 5 --body 'see the shartifacts page for the result'", {}),  # the word without the host
             ("gh issue comment 5 --body 'the shartifacts page has it'", self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='the hindsight-api.internal.cartwmic.com endpoint answered'", {}),  # another internal host
-            ("gh issue edit 5 --body-file %s" % body, {}),
+            ("gh issue comment 5 --body-file %s" % body, {}),
             ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice thanks'", {}),  # -f posts the literal text; @alice is a mention, not a file
