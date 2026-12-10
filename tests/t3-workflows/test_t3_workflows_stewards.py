@@ -1097,6 +1097,7 @@ class T3WorkflowsTests(unittest.TestCase):
                 self.assertIn(f".t3/workflows/{name}", personal)
             self.assertIn(".config/agent-harness/schedule-approvals.yaml", personal)
             self.assertIn(".local/share/agent-harness/seats/load-seat-models.ts", personal)
+            self.assertIn(".local/share/agent-harness/seats/seat_policy.py", personal)
             self.assertIn(".config/agent-harness/seat-models.json", personal)
             self.assertIn(".local/bin/seat-models", personal)
 
