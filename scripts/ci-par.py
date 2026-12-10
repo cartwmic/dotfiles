@@ -37,7 +37,10 @@ import sys
 import threading
 import time
 
-import ci_pyfork  # which folders' processes run through pyfork (scripts/ci_pyfork.py)
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _here)
+import ci_pyfork  # noqa: E402  (which folders run through pyfork)
+sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
 TEST_PROCESSES = 16
 
