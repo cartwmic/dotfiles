@@ -15,8 +15,8 @@ with the working directory, as `-m` puts it. A child that finds the state change
 `python3 -m unittest` would", and so does its suite.
 
 JOBS children run at once, in the order given. A suite that mostly waits uses a fraction of its CPU, so a pool of JOBS of them leaves CPUs idle:
-when this pod's own CPU use (its cgroup's cpu.stat) over the last tick is half a CPU or more below JOBS, one more child starts, at most
-one a tick and at most 2 x JOBS at once (class Admission). Where the counter cannot be read there are never more than JOBS.
+when this pod's own CPU use (its cgroup's cpu.stat, else the machine's busy time in /proc/stat) over the last tick is half a CPU or more below JOBS,
+one more child starts, at most one a tick and at most 2 x JOBS at once (class Admission). Where neither counter can be read there are never more than JOBS.
 CI_PAR_HOLD_UNTIL=SPEC=DONEFILE:LOGFILE (an environment variable, so no flag of ci-par.py changes) holds one suite back: SPEC does not start until DONEFILE exists
 (the pool looks at it on every tick, no timer waits on it). DONEFILE holds the exit code of the step it stands for (scripts/ci-linux.sh's Chromium warm-up).
 Code 0: SPEC starts as any other. Any other code, or content that is not a number: SPEC fails without running, with LOGFILE's text as its output, so a warm-up that
@@ -75,13 +75,22 @@ TICK = 0.25   # seconds: how often the pool looks at the CPU use, and the shorte
 IDLE_TO_ADMIT = 0.5   # CPUs below JOBS that the pod must have been using for one more suite to start (1.0 left 9 of 10 busy)
 
 
-def cpu_seconds(cgroup="/sys/fs/cgroup", own="/proc/self/cgroup"):
-    """The CPU seconds this pod's cgroup has used so far (cgroup v2 cpu.stat usage_usec, the counter behind kgate's `cpu` line), or None when it cannot be read."""
+def cpu_seconds(cgroup="/sys/fs/cgroup", own="/proc/self/cgroup", stat="/proc/stat"):
+    """The CPU seconds this pod's cgroup has used so far (cgroup v2 cpu.stat usage_usec, the counter behind kgate's `cpu` line). Where that cannot be
+    read (a hosted VM, a cgroup v1 host), the CPU seconds the machine has been busy: /proc/stat's user, nice, system, irq, softirq and steal ticks,
+    not idle or iowait. None when neither can be read."""
     try:
         with open(own) as f:
             rel = next(line.strip().split(":", 2)[2] for line in f if line.startswith("0::"))
         with open(os.path.join(cgroup, rel.lstrip("/"), "cpu.stat")) as f:
             return int(next(line.split()[1] for line in f if line.startswith("usage_usec "))) / 1e6
+    except (OSError, StopIteration, ValueError, IndexError):
+        pass
+    try:
+        with open(stat) as f:
+            fields = next(line.split() for line in f if line.startswith("cpu "))
+        user, nice, system, _idle, _iowait, irq, softirq, steal = (int(v) for v in fields[1:9])
+        return (user + nice + system + irq + softirq + steal) / os.sysconf("SC_CLK_TCK")
     except (OSError, StopIteration, ValueError, IndexError):
         return None
 

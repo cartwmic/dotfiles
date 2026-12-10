@@ -264,7 +264,9 @@ lint_log=$logs/lint-timing-waits.log
 lint_started=$(date +%s)
 python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline >"$lint_log" 2>&1 &
 lint_pid=$!
-# ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
+# ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job. After the splits come the
+# suites picked from the hosted wall times of run 48401606043 (scripts/ci-runs.jsonl), longest first: tests/running-a-design-trial took 84 s, the longest
+# unit, and sat near the end of the list. Not moved here: tests/session-keepalive (42 s), which is longer than the last eight picked.
 # tests/pi-mcp-lazy and tests/kgate are in this pool and go first: their tests mostly wait (about 1 to 3 busy CPUs between them), so they overlap the CPU-bound
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
@@ -275,11 +277,20 @@ python3 scripts/ci-par.py \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
   --split 4 tests/heavy-gate \
   --split 2 tests/qmd \
-  tests/agent-desktop \
-  tests/release-skills \
+  tests/running-a-design-trial \
   tests/agent-browser \
+  tests/agent-desktop \
   tests/run-and-wake \
   tests/t3-workflows \
+  tests/prior-art-clone \
+  tests/release-skills \
+  tests/untested-hunks-check \
+  tests/shx \
+  tests/agent-check \
+  tests/ci-par \
+  tests/auditing-obligations \
+  tests/agent-kill-guard \
+  tests/ci-main-status \
   tests/session-keepalive \
   tests/comment-sync \
   tests/kgate-split \
@@ -300,20 +311,14 @@ python3 scripts/ci-par.py \
   tests/t3-hub \
   tests/seat-policy \
   tests/worktree-reap \
-  tests/prior-art-clone \
   tests/agent-scratch \
   tests/dotfiles-update \
   tests/pr-open \
-  tests/untested-hunks-check \
   dot_local/share/agent-alert/tests:test_core.py \
   tests/container-mode \
   tests/agent-events \
   tests/release-pins \
   tests/disposition-check \
-  tests/ci-main-status \
-  tests/agent-kill-guard \
-  tests/agent-check \
-  tests/ci-par \
   tests/lead-turn-end \
   tests/hill-climb \
   tests/support \
@@ -329,7 +334,6 @@ python3 scripts/ci-par.py \
   tests/vouch \
   tests/ci-reuse \
   tests/instructions-profile \
-  tests/shx \
   tests/coordinator-pull-main \
   tests/workstream-rank \
   dot_local/share/agent-alert/tests:test_docs.py \
@@ -349,7 +353,6 @@ python3 scripts/ci-par.py \
   tests/agent-kit-switch \
   tests/mcp-ticket-lookup \
   dot_local/share/agent-alert/tests:test_packaging.py \
-  tests/running-a-design-trial \
   tests/main-batch-run \
   tests/skill-scripts \
   tests/agent-host \
@@ -364,7 +367,6 @@ python3 scripts/ci-par.py \
   tests/shartifact-vouch \
   tests/t3-link-renew \
   tests/coordinatord-keeper \
-  tests/auditing-obligations \
   tests/mistakes-report \
   dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests \
   tests/initramfs-ssh-unlock \

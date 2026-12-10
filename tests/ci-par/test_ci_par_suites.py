@@ -103,21 +103,40 @@ class AdmissionTest(unittest.TestCase):
     def test_the_counter_is_the_pods_cgroup_cpu_stat_and_none_when_it_cannot_be_read(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
+            no_stat = str(root / "no-proc-stat")   # the cgroup is the only counter in these cases
             (root / "grp").mkdir()
             (root / "grp" / "cpu.stat").write_text("usage_usec 2500000\nuser_usec 1\n")
             (root / "cpu.stat").write_text("usage_usec 7000000\n")
             own = root / "own"
             own.write_text("0::/grp\n")
-            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own)), 2.5)
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat), 2.5)
             own.write_text("0::/\n")
-            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own)), 7.0, "a pod whose cgroup is the mount's root")
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat), 7.0, "a pod whose cgroup is the mount's root")
             own.write_text("0::/missing\n")
-            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own)))
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat))
             own.write_text("12:cpu:/grp\n")   # cgroup v1: no counter of this kind
-            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own)))
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat))
             (root / "cpu.stat").write_text("user_usec 1\n")
             own.write_text("0::/\n")
-            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own)))
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat))
+
+    def test_where_the_cgroup_counter_cannot_be_read_the_machines_busy_seconds_are_the_counter(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            own, stat = root / "own", root / "stat"
+            own.write_text("12:cpu:/grp\n")   # cgroup v1: no cgroup counter
+            # user nice system idle iowait irq softirq steal guest guest_nice: busy is all but idle and iowait; guest is already in user
+            stat.write_text("cpu  300 20 100 9000 50 30 40 10 5 0\ncpu0 1 2 3 4 5 6 7 8 0 0\nintr 123\n")
+            hz = os.sysconf("SC_CLK_TCK")
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), (300 + 20 + 100 + 30 + 40 + 10) / hz)
+            stat.write_text("intr 123\n")
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), "no cpu line")
+            stat.write_text("cpu  1 2\n")
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), "too few fields")
+            stat.write_text("cpu  300 20 100 9000 50 30 40 10 5 0\n")
+            (root / "cpu.stat").write_text("usage_usec 4000000\n")
+            own.write_text("0::/\n")
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), 4.0, "a readable cgroup counter is used first")
 
 
 class CiParSuitesTest(unittest.TestCase):
