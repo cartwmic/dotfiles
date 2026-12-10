@@ -111,3 +111,14 @@ Read from the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.202612
   The intersection of the non-empty lists is `low, medium, high, max`, which is `effort_values` in `seats.json`. A test pins it.
 - **OS.** `linux` for Antigravity, Pi and Codex. Not probed on macOS.
 - **Known gap, not fixed.** `seat-models` shows `-` in the effort column for a Pi `thinking` entry. The Pi adapter run fixes it.
+- **Antigravity `environment` origin, source read (2026-12-10).** The string `T3_SEAT` appears nowhere in the installed T3 bundle, as expected for data. The bundle has a generic provider `environmentFields` concept and an Antigravity launcher. Tracing which of them passes an instance `environment` into the ACP process was not finished, so the Antigravity carrier is still open.
+
+## All-flags-off check (2026-12-10)
+
+Run on this branch after `e3e47819d` against origin/main `62ab3eb8c`, by a scratch script kept outside the repo. Each render is `chezmoi --source <tree> --config <scratch> execute-template` with the hub off and an empty home. The live file was only copied, never written.
+
+- **Four modes.** Personal Linux differs from origin/main on one line: `OWNED=`, which gains the `agy-seat-*`, `codex-seat-*` and `pi-seat-*` ids. Personal macOS, container Linux and the `axon-work-computer` work script are byte-identical.
+- **Both personal scripts over every input.** Each runs over the six JSON files under `tests/t3-hub` and a copy of the live `~/.t3/userdata/settings.json`. Stdout, stderr and return code match on all seven.
+- **Flag on, scratch copy.** With `codex.enabled` true, personal Linux renders six `codex-seat-*` instances (lead, builder, planner, reviewer, scout, computer), each with `driver: codex` and `T3_SEAT`. `hiddenModels` and `modelOrder` appear nowhere in the script. That is the picker gap (see "Decided in run 3").
+
+Not run: the live apply diff (a post-merge step), and any live T3 session.
