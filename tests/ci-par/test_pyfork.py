@@ -479,18 +479,20 @@ class PyforkBench(ServerCase):
                     self.assertEqual((exe, ppid == str(self.server.pid)), (REAL, False))
 
     def on_env(self):
-        return dict(SUITE_ENV, PATH=f"{self.shim.parent}{os.pathsep}{SUITE_ENV['PATH']}", CI_PY_FORK_SOCK=str(self.sock),
-                    CI_PY_FORK_REAL_PYTHON=REAL, CI_PY_FORK_BIN=str(self.shim))
+        # what ci-linux.sh exports: the variables only. Each suite's child puts the shim first on its PATH (scripts/ci_pyfork.py).
+        return dict(SUITE_ENV, CI_PY_FORK_SOCK=str(self.sock), CI_PY_FORK_REAL_PYTHON=REAL, CI_PY_FORK_BIN=str(self.shim))
 
     def bench_real_suites_shim_off_and_on(self):
         # Each suite runs through scripts/ci-par-suites.py, as ci-linux.sh runs it. The "on" arm has what ci-linux.sh sets (see on_env); "off" has
         # none of it. The arms alternate, and each arm's CPU is the pod's counter (cgroup usage_usec), which counts the server's workers too: the
         # per-child rusage that ci-par-suites.py reports leaves the server's work out, so it is not used here.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import ci_pyfork
         off_env, on_env = dict(SUITE_ENV), self.on_env()
         for suite in ("tests/auditing-obligations", "tests/untested-hunks-check"):
             ran = set()
             for arm, env in (("off", off_env), ("on", on_env), ("off", off_env), ("on", on_env)):
-                self.assertEqual(shutil.which("python3", path=env["PATH"]) == str(self.shim), arm == "on", f"the {arm} arm's python3")
+                self.assertEqual(ci_pyfork.plan(suite, env)["mode"], "pyfork" if arm == "on" else "off", f"the {arm} arm's routing")
                 start_wall, start_cpu = time.perf_counter(), pod_cpu_seconds()
                 got = subprocess.run([REAL, str(ROOT / "scripts" / "ci-par-suites.py"), "2", suite], env=env, cwd=ROOT, capture_output=True,
                                      text=True, timeout=3600)
