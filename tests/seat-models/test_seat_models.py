@@ -23,13 +23,21 @@ SEATS = ("main", "coordinator", "lead", "planner", "builder", "builder_small", "
 HAS_NODE = subprocess.run(["sh", "-c", "command -v node"], capture_output=True).returncode == 0
 
 
-def run_cli(args, path=None, home=None):
-    """Run the command. path sets SEAT_MODELS_PATH; path=None unsets it, so the default ~/.config path under home is used."""
-    env = {k: v for k, v in os.environ.items() if k not in ("SEAT_MODELS_PATH", "HOME")}
+def run_cli(args, path=None, home=None, extra=None):
+    """Run the command. path sets SEAT_MODELS_PATH; path=None unsets it, so the default ~/.config path under home is used.
+    The log goes to /dev/null unless extra names SEAT_MODELS_LOG, so no test writes a real state folder.
+    extra sets more variables; a value of None removes the variable."""
+    env = {k: v for k, v in os.environ.items() if k not in ("SEAT_MODELS_PATH", "SEAT_MODELS_LOG", "HOME", "XDG_STATE_HOME")}
+    env["SEAT_MODELS_LOG"] = os.devnull
     if path is not None:
         env["SEAT_MODELS_PATH"] = str(path)
     if home is not None:
         env["HOME"] = str(home)
+    for k, v in (extra or {}).items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
     return subprocess.run(["python3", str(CLI), *args], capture_output=True, text=True, env=env)
 
 
@@ -192,6 +200,93 @@ class CommandTest(ScratchFile):
         r = run_cli(["check"], path=None, home=self.dir / "empty-home")
         self.assertEqual(r.returncode, 1)
         self.assertIn(str(self.dir / "empty-home/.config/agent-harness/seat-models.json"), r.stderr)
+
+
+class LogTest(ScratchFile):
+    """Every run adds one record to the log (design principle 14): the action, the seat, the models before and after, and the outcome.
+    A test that finds no record fails, so removing the logging fails here."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.dir / "seat-models.jsonl"
+
+    def run_logged(self, args):
+        return run_cli(args, path=self.file, extra={"SEAT_MODELS_LOG": str(self.log)})
+
+    def records(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_set_adds_one_record_with_the_seat_its_models_before_and_after_and_the_outcome(self):
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [rec] = self.records()
+        self.assertEqual((rec["action"], rec["seat"], rec["outcome"], rec["exit"]), ("set", "lead", "ok", 0))
+        self.assertEqual(rec["from"], {"model": "claude-sonnet-5-5", "effort": "high", "instance": "seat-lead"})
+        self.assertEqual(rec["to"], {"model": "claude-opus-5-5", "effort": "medium", "instance": "seat-lead"})
+        self.assertTrue(rec["id"] and rec["utc"] and rec["duration_ms"] is not None)
+
+    def test_a_refused_effort_adds_a_refused_record_with_the_reason(self):
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "max"])
+        self.assertEqual(r.returncode, 1)
+        [rec] = self.records()
+        self.assertEqual((rec["action"], rec["outcome"], rec["exit"]), ("set", "refused", 1))
+        self.assertIn("--effort must be one of", rec["reason"])
+        self.assertIsNone(rec["from"])
+        self.assertEqual(rec["to"]["effort"], "max")
+
+    def test_a_change_the_file_would_fail_on_is_refused_with_the_seats_models_before_it(self):
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "", "--effort", "high"])
+        self.assertEqual(r.returncode, 1)
+        [rec] = self.records()
+        self.assertEqual(rec["outcome"], "refused")
+        self.assertIn("the change is refused", rec["reason"])
+        self.assertEqual(rec["from"]["model"], "claude-sonnet-5-5")
+
+    def test_undo_adds_a_record_naming_the_two_files_it_swapped(self):
+        self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"])
+        r = self.run_logged(["undo"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.records()[-1]
+        self.assertEqual((rec["action"], rec["outcome"], rec["from"], rec["to"]), ("undo", "ok", "seat-models.json", "seat-models.json.bak"))
+
+    def test_show_get_and_check_each_add_a_record(self):
+        for args in (["show"], ["get", "lead"], ["check"]):
+            r = self.run_logged(args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        records = self.records()
+        self.assertEqual([x["action"] for x in records], ["show", "get", "check"])
+        self.assertEqual(records[1]["seat"], "lead")
+
+    def test_a_bad_command_line_adds_a_usage_refusal(self):
+        r = self.run_logged(["set", "lead"])  # no --model, --instance or --effort
+        self.assertEqual(r.returncode, 2)
+        [rec] = self.records()
+        self.assertEqual((rec["action"], rec["outcome"], rec["exit"]), ("usage", "refused", 2))
+
+    def test_a_log_that_cannot_be_written_does_not_change_the_change(self):
+        r = run_cli(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"], path=self.file,
+                    extra={"SEAT_MODELS_LOG": str(self.dir)})  # a folder cannot be opened as the log
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("claude-opus-5-5", self.file.read_text(encoding="utf-8"))
+
+    def test_with_no_log_path_the_record_goes_under_the_state_folder(self):
+        state = self.dir / "state"
+        r = run_cli(["check"], path=self.file, home=self.dir / "home",
+                    extra={"SEAT_MODELS_LOG": None, "XDG_STATE_HOME": str(state)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len((state / "agent-harness/seat-models.jsonl").read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_a_change_that_cannot_be_written_is_refused_with_an_error_record_and_the_file_is_unchanged(self):
+        before = self.file.read_bytes()
+        # the backup is a link into a folder that does not exist, so the copy to it fails and the change stops before the file
+        (self.dir / "seat-models.json.bak").symlink_to(self.dir / "missing" / "backup.json")
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium"])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.file.read_bytes(), before)
+        [rec] = self.records()
+        self.assertEqual((rec["action"], rec["outcome"], rec["exit"]), ("set", "error", 1))
 
 
 class ValidationTest(ScratchFile):
