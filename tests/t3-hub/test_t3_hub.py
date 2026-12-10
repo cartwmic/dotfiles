@@ -456,10 +456,11 @@ class ProfileGateTest(unittest.TestCase):
             # work manages the settings file in the restricted work mode (WorkModeTest); termux gets no .t3 at all
             self.assertEqual(self.hub_paths(profile), set() if profile == "termux" else {".t3", ".t3/userdata", ".t3/userdata/settings.json"}, profile)
         if DARWIN:
-            self.assertEqual(self.hub_paths("personal"), {".t3", ".t3/userdata", ".t3/userdata/settings.json", CLAUDE_FILE})
+            self.assertEqual(self.hub_paths("personal"), {".t3", ".t3/userdata", ".t3/userdata/settings.json", ".t3/userdata/client-settings.json", CLAUDE_FILE})
         elif sys.platform.startswith("linux"):
-            # personal Linux manages the settings file (worktreesDirectory), not the hub's Claude settings file; LinuxSettingsTest runs it
-            self.assertEqual(self.hub_paths("personal"), {".t3", ".t3/userdata", ".t3/userdata/settings.json"}, "personal on Linux")
+            # personal Linux manages the settings file (worktreesDirectory), not the hub's Claude settings file; LinuxSettingsTest runs it.
+            # It also manages client-settings.json, the picker hiding for the adapter seat instances (AGENT-41 run 3).
+            self.assertEqual(self.hub_paths("personal"), {".t3", ".t3/userdata", ".t3/userdata/settings.json", ".t3/userdata/client-settings.json"}, "personal on Linux")
         else:
             self.assertEqual(self.hub_paths("personal"), set())
 
