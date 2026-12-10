@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -252,9 +253,14 @@ class ShxTestCase(unittest.TestCase):
         with open(path) as f:
             return [json.loads(line) for line in f.read().splitlines()]
 
+class RenderTestCase(ShxTestCase):
+    """The tests that render a page in a real browser. They never skip: where node or Chromium is missing they fail (design-principles section 12, fail closed). The kgate image carries both."""
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(RENDER_DEPS, "node and chromium (or SHX_CHROMIUM) are not on PATH, and a render test does not skip. Install them, or run this in the kgate image (kgate.toml).")
 
-@unittest.skipUnless(RENDER_DEPS, "needs node and chromium (or SHX_CHROMIUM) on PATH")
-class NoteImageTest(ShxTestCase):
+
+class NoteImageTest(RenderTestCase):
     def test_picture_of_a_drawn_comment(self):
         server = self.serve()
         png = os.path.join(self.out.name, "s1.png")
@@ -347,8 +353,7 @@ class NoteImageTest(ShxTestCase):
         self.assertEqual(len(self.log_lines()), 7, "one line per run, failures included")
 
 
-@unittest.skipUnless(RENDER_DEPS, "needs node and chromium (or SHX_CHROMIUM) on PATH")
-class CheckTest(ShxTestCase):
+class CheckTest(RenderTestCase):
     def test_reports_found_for_a_present_anchor_and_not_found_for_a_removed_one(self):
         server = self.serve()
         out = self.shx("check", server.base, ARTIFACT)
@@ -466,6 +471,16 @@ class CheckTest(ShxTestCase):
         self.assertEqual(self.shx("check", server.base, ARTIFACT), {"ok": True, "version": 2, "results": []})
         self.assertEqual(server.matches, [])
         self.assertFalse([r for r in server.requests if r.startswith("/view/")], "no browser was needed")
+
+
+class RenderGuardTest(unittest.TestCase):
+    def test_a_render_test_fails_where_node_or_chromium_is_missing_and_never_skips(self):
+        render_test = RenderTestCase("setUp")
+        self.addCleanup(render_test.doCleanups)
+        with mock.patch.object(_sys.modules[__name__], "RENDER_DEPS", False):
+            with self.assertRaises(AssertionError) as caught:
+                render_test.setUp()
+        self.assertIn("a render test does not skip", str(caught.exception))
 
 
 class UsageTest(ShxTestCase):

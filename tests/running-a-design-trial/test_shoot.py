@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 PAGE = "<!doctype html><title>t</title><p>Mock-up: x</p>"
@@ -151,6 +152,13 @@ class ShootTest(unittest.TestCase):
                 r = support.run("shoot.py", *args, env=env)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertFalse((folder / "p").exists())
+
+    def test_a_real_browser_test_fails_where_no_browser_is_found_and_never_skips(self):
+        # SHOOT_BROWSER naming a file that is not there makes --find fail on every machine, whatever browsers it has.
+        with mock.patch.dict(os.environ, {"SHOOT_BROWSER": "/nonexistent/browser"}):
+            with self.assertRaises(AssertionError) as caught:
+                support.require_browser(self)
+        self.assertIn("a real-browser test does not skip", str(caught.exception))
 
     def test_a_real_browser_reports_a_load_that_a_script_makes_at_run_time(self):
         real = {"HOME": support.REAL_HOME}
