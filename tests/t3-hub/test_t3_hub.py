@@ -2248,11 +2248,15 @@ def render_template(source, name, profile="personal", os_name="linux", container
 
 
 def run_modify(script, text):
-    """Run a rendered modify script over `text` (its input) and return what it writes."""
+    """Run a rendered modify script over `text` (its input) and return what it writes.
+
+    The script is executed directly, as chezmoi runs a modify_ template, so a missing `#!/bin/sh` line fails here too
+    (run through bash, it passed and the real apply failed with 'exec format error')."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "modify.sh"
         path.write_text(script, encoding="utf-8")
-        r = subprocess.run(["bash", str(path)], input=text, capture_output=True, text=True, timeout=120)
+        path.chmod(0o755)
+        r = subprocess.run([str(path)], input=text, capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, r.stderr
         return r.stdout
 

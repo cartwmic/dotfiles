@@ -1,4 +1,5 @@
-{{- /* AGENT-41 run 3: picker hiding for the adapter seat instances. T3 keeps the hidden models in client-settings.json, under providerModelPreferences[<instanceId>] (hiddenModels, modelOrder); the picker reads that key per instance (CONTRACT.md, "T3 adapters"). This script owns exactly the <prefix><seat> ids that modify_settings.json.tmpl owns (same gate: not container, OS in the adapter's list, computer on macOS and Linux only). With a flag on, each owned id gets its harness's hidden_models; with it off, the key is deleted. Every other key in the file passes through unchanged. The work profile never gets this file (.chezmoiignore). */}}
+#!/bin/sh
+{{/* AGENT-41 run 3: picker hiding for the adapter seat instances. T3 keeps the hidden models in client-settings.json, under providerModelPreferences[<instanceId>] (hiddenModels, modelOrder); the picker reads that key per instance (CONTRACT.md, "T3 adapters"). This script owns exactly the <prefix><seat> ids that modify_settings.json.tmpl owns (same gate: not container, OS in the adapter's list, computer on macOS and Linux only). With a flag on, each owned id gets its harness's hidden_models; with it off, the key is deleted. Every other key in the file passes through unchanged. The work profile never gets this file (.chezmoiignore). */}}
 {{- $adapters := (include "dot_local/share/agent-harness/seats/seats.json" | fromJson).t3_adapters }}
 {{- $adapterSeats := list "lead" "builder" "planner" "reviewer" "scout" "computer" }}
 {{- $owned := list }}
@@ -17,9 +18,10 @@
 {{-       end }}
 {{-     end }}
 {{-   end }}
-{{- end }}
+{{- end -}}
 OWNED_PREFS={{ $owned | toJson | squote }}
 WANT_PREFS={{ $prefs | toJson | squote }}
+set -eu
 
 input=$(cat; printf x)
 input=${input%x}
