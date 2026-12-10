@@ -3352,7 +3352,7 @@ fresh12();
   await runAsync(WD, {});
   const again = leadSends().slice(beforeRun);
   same(again.length, 1, 'a re-pause on the same step is told to the lead once');
-  if (!again[0].stdin.includes('Your run paused again (pause 2).')) fail(`the re-pause message lacks its text: ${again[0].stdin}`);
+  if (!again[0].stdin.includes('Your paused run paused again (pause 2).')) fail(`the re-pause message lacks its text: ${again[0].stdin}`);
   same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resume-and-fail reset the clock');
   fs.rmSync(envFile, { force: true });
 }
