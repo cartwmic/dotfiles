@@ -90,13 +90,6 @@
       "effort": "xhigh",
       "pi": { "providers": { "personal": "claude-compat", "work": "anthropic" } }
     },
-    "gemini-neon-high": {
-      "label": "Gemini 4 Neon high (via Antigravity)",
-      "harness": "antigravity",
-      "instance": "antigravity",
-      "model": "gemini-4-neon",
-      "effort": "high"
-    },
     "gpt-sol-high": {
       "label": "GPT 6.1 Sol high (via Pi, openai-codex)",
       "harness": "pi",

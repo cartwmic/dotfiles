@@ -45,6 +45,15 @@ FOUR_TOOLS = ["ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"]
 # Read, not checked: a broken policy must still load so the suite can name what is wrong with it (PolicyDataTest checks it).
 POLICY = seat_policy.load()
 HARNESS_NAMES = ("claude", "antigravity", "pi", "codex", "cursor")
+# seats.json no longer carries an Antigravity model (the Neon reviewer lives in seat-models.json). The tests that need one build this scratch model.
+SCRATCH_ANTIGRAVITY = "scratch-antigravity-high"
+
+
+def with_scratch_antigravity(policy):
+    """A copy of the policy with one Antigravity model, under its own instance."""
+    p = copy.deepcopy(policy)
+    p["models"][SCRATCH_ANTIGRAVITY] = {"label": "Scratch Antigravity high", "harness": "antigravity", "instance": "antigravity", "model": "scratch-antigravity", "effort": "high"}
+    return p
 PROFILES = {"personal": "personal", "axon-work-computer": "work"}
 
 
@@ -175,10 +184,10 @@ class PolicyDataTest(unittest.TestCase):
             "a wrong version": lambda p: p.update(version=1),
             "a model with no harness": lambda p: p["models"]["opus-medium"].update(harness="vim"),
             "a Pi provider block with no provider": lambda p: p["models"]["opus-medium"].update(pi={"providers": {}}),
-            "an extra reviewer list, which was removed": lambda p: p["seats"]["reviewer"].update(extra_reviewers=[{"name": "neon", "model": "gemini-neon-high"}]),
+            "an extra reviewer list, which was removed": lambda p: p["seats"]["reviewer"].update(extra_reviewers=[{"name": "neon", "model": SCRATCH_ANTIGRAVITY}]),
             "a reviewer name on a seat, which was removed": lambda p: p["seats"]["reviewer"].update(reviewer_name="opus"),
             "a seat that names a model and no instance": lambda p: p["seats"]["lead"].update(model="sonnet-high"),
-            "an Antigravity model with no instance": lambda p: p["models"]["gemini-neon-high"].pop("instance"),
+            "an Antigravity model with no instance": lambda p: p["models"].update({SCRATCH_ANTIGRAVITY: {"label": "Scratch Antigravity high", "harness": "antigravity", "model": "scratch-antigravity", "effort": "high"}}),
             "an instance on a model that is not on Antigravity": lambda p: p["models"]["opus-medium"].update(instance="coordinator"),
             "a model with the v1 option key": lambda p: p["models"]["opus-medium"].update(option={"id": "effort", "value": "medium"}),
             "a model effort that is not a level": lambda p: p["models"]["opus-medium"].update(effort="max"),
@@ -355,8 +364,8 @@ class ProjectionTest(unittest.TestCase):
 
     def test_an_antigravity_projection_names_no_extra_reviewers(self):
         # The old projection listed extra reviewers as a cross-review entry. A seat's antigravity entry is its own instance, with or without that list.
-        antigravity = next(k for k, m in POLICY["models"].items() if m["harness"] == "antigravity")
-        plain = copy.deepcopy(POLICY)
+        antigravity = SCRATCH_ANTIGRAVITY
+        plain = with_scratch_antigravity(POLICY)
         plain["seats"]["scout"]["model"] = antigravity
         with_extras = copy.deepcopy(plain)
         with_extras["seats"]["scout"]["extra_reviewers"] = [{"name": "neon", "model": antigravity, "instance": "x"}]
@@ -366,8 +375,8 @@ class ProjectionTest(unittest.TestCase):
 
     def test_a_seat_on_another_harness_is_not_lent_an_antigravity_extra_reviewer(self):
         # The old projection let a seat with no antigravity model of its own borrow an extra reviewer on antigravity. Now the seat is unsupported there.
-        antigravity = next(k for k, m in POLICY["models"].items() if m["harness"] == "antigravity")
-        with_extras = copy.deepcopy(POLICY)
+        antigravity = SCRATCH_ANTIGRAVITY
+        with_extras = with_scratch_antigravity(POLICY)
         with_extras["seats"]["scout"]["extra_reviewers"] = [{"name": "neon", "model": antigravity}]
         self.assertEqual(seat_policy.project("antigravity", "scout", policy=with_extras), "unsupported: the seat runs claude")
 
