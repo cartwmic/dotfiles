@@ -2313,7 +2313,7 @@ async function scanCandidates(now: number): Promise<Candidates> {
     if (found.churnInfo === "") found.churnInfo = "unavailable";
   }
 
-  // 3. live T3 workflow runs: a paused or failed run is waiting for the owner. If the list itself cannot be had, that is a crash.
+  // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
     for (const detail of newStuckRuns(stuckRuns(text), alerted)) {
@@ -2420,7 +2420,7 @@ function summarizeCandidates(c: Candidates): string {
   const parts = [
     c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
-    c.crashedRuns ? `${c.crashedRuns} paused or crashed runs` : "",
+    c.crashedRuns ? `${c.crashedRuns} crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
     c.planeSyncFailures ? `${c.planeSyncFailures} plane-sync sources failing twice in a row` : "",
     c.planeSyncStale ? `${c.planeSyncStale} stale plane-sync logs` : "",

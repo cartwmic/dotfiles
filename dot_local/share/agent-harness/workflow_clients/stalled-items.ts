@@ -220,22 +220,40 @@ export function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<st
   return out;
 }
 
-// What was told so far, counted from the items file alone (no log read): the owner at first sight, at 1 h and at 4 h; the Coordinator at 4 h; both at each day step.
-// Repeat messages for a pause that rose are not counted, because the file does not keep them. The ladder sends one message per step a scan sees.
-export function toldTally(item: { lastStep: string; toldPauseCount: number }): { owner: number; coordinator: number } {
+// What the ladder says was told so far, counted from the items file alone (no log read): the owner at first sight, at 1 h and at 4 h; the Coordinator at 4 h; both at each day step.
+// This is the count the reminders use. It is not a count of deliveries: a failed send and a repeat for a pause that rose are not in it. A run the Coordinator owns gets one
+// message per step, all to the Coordinator, so its count is all in `coordinator`, not counted twice.
+export function toldTally(item: { lastStep: string; toldPauseCount: number; owner: string }): { owner: number; coordinator: number } {
   const rank = stepRank(item.lastStep);
-  let owner = item.toldPauseCount > 0 ? 1 : 0;
+  const toOwner = (item.toldPauseCount > 0 ? 1 : 0) + (rank >= 1 ? 1 : 0) + (rank >= 2 ? 1 : 0) + (rank >= 4 ? rank - 3 : 0);
+  const toCoordinator = (rank >= 2 ? 1 : 0) + (rank >= 4 ? rank - 3 : 0);
+  if (item.owner === "coordinator") return { owner: 0, coordinator: toOwner };
+  return { owner: toOwner, coordinator: toCoordinator };
+}
+
+// What was delivered for one key, from its log rows: each delivered `open-told` row counts once per recipient role (`toRoles`, in step with `to`). Only the rows after the key's
+// last `open-cleared` count, because a key can come back. `seen` is false when the log has no first sight for the key (then the card uses the items file, and says so).
+export function deliveredTally(rows: Array<Record<string, unknown>>, key: string): { seen: boolean; owner: number; coordinator: number } {
+  let seen = false;
+  let owner = 0;
   let coordinator = 0;
-  if (rank >= 1) owner += 1;
-  if (rank >= 2) {
-    owner += 1;
-    coordinator += 1;
+  for (const row of rows) {
+    if (row.stage !== "open-items" || row.key !== key) continue;
+    const action = String(row.action ?? "");
+    if (action === "open-cleared") {
+      seen = false;
+      owner = 0;
+      coordinator = 0;
+    } else if (action === "open-seen") {
+      seen = true;
+    } else if (action === "open-told" && row.delivered === true && Array.isArray(row.toRoles)) {
+      for (const role of row.toRoles) {
+        if (role === "owner") owner += 1;
+        else if (role === "coordinator") coordinator += 1;
+      }
+    }
   }
-  if (rank >= 4) {
-    owner += rank - 3;
-    coordinator += rank - 3;
-  }
-  return { owner, coordinator };
+  return { seen, owner, coordinator };
 }
 
 // ---- classifiers ----
@@ -330,7 +348,7 @@ export function firstSightMessage(item: { workflow: string | null; runId: string
 
 // The repeat message at a ladder step, or with a pause that rose. The Coordinator copy carries the item key to paste into a card.
 export function reminderMessage(
-  item: { workflow: string | null; runId: string | null; key: string; detail: string },
+  item: { workflow: string | null; runId: string | null; key: string; detail: string; owner: string },
   step: string,
   ageMs: number,
   tally: { owner: number; coordinator: number },
@@ -346,22 +364,35 @@ export function reminderMessage(
     lines.push(`Error: ${item.detail}`);
   }
   lines.push("What clears it: resume it, cancel it, or say why neither in one line:", commandLines(runId));
-  if (opts.forCoordinator) lines.push(`The owner has been told. Item: ${item.key} (paste this key into the card if you open one by hand: "item":"${item.key}").`);
+  if (opts.forCoordinator) {
+    lines.push(item.owner === "coordinator" ? "This run has no lead thread, so you are its owner." : "The owner has been told.");
+    lines.push(`Item: ${item.key} (paste this key into the card if you open one by hand: "item":"${item.key}").`);
+  }
   return lines.join("\n");
 }
 
-// The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it). No "leave it".
+// The card's count line. The owner and the Coordinator are named by thread id (an empty Coordinator id is said as such). A run the Coordinator owns is one entry.
+function toldLine(item: { owner: string }, counts: { owner: number; coordinator: number }, ownerThread: string, coordinatorThread: string): string {
+  const coord = coordinatorThread === "" ? "the Coordinator (no thread id known)" : `the Coordinator (thread ${coordinatorThread})`;
+  if (item.owner === "coordinator") return `Told so far: ${coord} ${counts.coordinator} ${times(counts.coordinator)}, as the owner (no lead thread is open).`;
+  return `Told so far: the owner (thread ${ownerThread}) ${counts.owner} ${times(counts.owner)}, ${coord} ${counts.coordinator} ${times(counts.coordinator)}.`;
+}
+
+// The card for Michael: what is stopped, since when, who was told (by thread) and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
+// No "leave it". The counts are the deliveries in the log (`source: "log"`), or the ladder in the items file when the log has no rows for the item (`source: "items-file"`).
 // An empty `replyThreadId` (no Coordinator thread is known) is said on the card: decision.ts then has no reply thread, and the answer stays in decision-answer list.
 export function stalledCardPayload(
-  item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string },
+  item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string; owner: string },
   ageMs: number,
-  tally: { owner: number; coordinator: number },
+  counts: { owner: number; coordinator: number; source: "log" | "items-file" },
+  threads: { owner: string; coordinator: string },
   replyThreadId: string,
 ): { key: string; item: string; decision: string; recommendation: string; choices: Array<{ value: string; description: string }>; replyThreadId: string; urgent: boolean } {
+  const basis = counts.source === "log" ? "Counted from the delivery log: every message delivered." : "The log has no rows for this item, so the count is the ladder in the items file.";
   return {
     key: stalledCardKey(item.key),
     item: item.key,
-    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). Told so far (first sight and ladder steps): the owner ${tally.owner} ${times(tally.owner)}, the Coordinator ${tally.coordinator} ${times(tally.coordinator)}.`,
+    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). ${toldLine(item, counts, threads.owner, threads.coordinator)} ${basis}`,
     recommendation:
       replyThreadId === ""
         ? "Resume it once more, or cancel it. No Coordinator thread is known, so the answer is not sent to any thread: it stays in decision-answer list."
@@ -629,23 +660,28 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
         // Sends one message to each target (one per thread: an owner that is the Coordinator is one target). Logs the delivered recipients and the failed ones on separate rows.
         // An empty Coordinator thread id is never sent to: it is a failed target with its reason, and the scan goes on.
         const isOwner = (role: string): boolean => role === "owner" || item.owner === "coordinator";
+        // The recipient's role is "coordinator" for the Coordinator's copy, and for any copy to a run the Coordinator owns (one target, the Coordinator's copy with its Item line).
+        const roleOf = (t: { role: string }): "owner" | "coordinator" => (t.role === "coordinator" || item.owner === "coordinator" ? "coordinator" : "owner");
         const deliver = async (targets: Array<{ role: string; threadId: string }>, build: (forCoordinator: boolean) => string, reason: string, step: string): Promise<{ delivered: string[]; ownerDelivered: boolean }> => {
           const delivered: string[] = [];
+          const deliveredRoles: string[] = [];
           const failed: Array<{ role: string; threadId: string; detail: string }> = [];
           let ownerDelivered = false;
           const unique = targets.filter((t, i) => targets.findIndex((u) => u.threadId === t.threadId) === i);
           for (const t of unique) {
+            const role = roleOf(t);
             if (t.threadId === "") {
-              failed.push({ role: t.role, threadId: "", detail: "no Coordinator thread id" });
+              failed.push({ role, threadId: "", detail: "no Coordinator thread id" });
               continue;
             }
-            const res = await deps.sendToThread(t.threadId, build(t.role === "coordinator"));
+            const res = await deps.sendToThread(t.threadId, build(role === "coordinator"));
             if (res.ok) {
               delivered.push(t.threadId);
+              deliveredRoles.push(role);
               if (isOwner(t.role)) ownerDelivered = true;
-            } else failed.push({ role: t.role, threadId: t.threadId, detail: res.detail });
+            } else failed.push({ role, threadId: t.threadId, detail: res.detail });
           }
-          if (delivered.length > 0) log("open-told", "told", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: delivered, reason, ageMs, delivered: true, pauses: run.pauses });
+          if (delivered.length > 0) log("open-told", "told", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: delivered, toRoles: deliveredRoles, reason, ageMs, delivered: true, pauses: run.pauses });
           if (failed.length > 0) log("open-told", "delivery-error", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: [], failedTo: failed, reason, ageMs, delivered: false });
           if (delivered.length > 0) result.sent += 1;
           return { delivered, ownerDelivered };
@@ -654,8 +690,11 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
         const coordinatorTarget = { role: "coordinator", threadId: coordinatorThreadId };
 
         if (stepRank(currentStep) >= stepRank("12h") && !item.carded) {
-          // Branch 1: the 12 h card, opened once. A failed start is retried next scan.
-          const payload = stalledCardPayload(item, ageMs, toldTally(item), item.owner === "coordinator" ? coordinatorThreadId : item.owner);
+          // Branch 1: the 12 h card, opened once. A failed start is retried next scan. The card's counts are the deliveries in the log for this item: the one log read
+          // that a scan makes for an item it already has, made only here, once per card, and nothing is decided from it. With no log rows for the item, the ladder in the file.
+          const delivered = deliveredTally(readKeyRows(deps.logPath, key), key);
+          const counts = delivered.seen ? { owner: delivered.owner, coordinator: delivered.coordinator, source: "log" as const } : { ...toldTally(item), source: "items-file" as const };
+          const payload = stalledCardPayload(item, ageMs, counts, { owner: item.owner, coordinator: coordinatorThreadId }, item.owner === "coordinator" ? coordinatorThreadId : item.owner);
           const started = classifyDecisionStart(await deps.runCmd(deps.t3Bin, ["workflow", "start", "decision", "--key", stalledCardKey(key), "--json", "--input", JSON.stringify(payload)], { timeout: 15000 }));
           if (started.ok) {
             item.carded = true;

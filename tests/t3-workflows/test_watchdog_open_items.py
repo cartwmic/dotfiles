@@ -89,7 +89,7 @@ function logRows() {
 function openRows() {
   return logRows()
     .filter((r) => r.stage === 'open-items')
-    .map((r) => ({ action: r.action, outcome: r.outcome, reason: r.reason ?? null, step: r.step ?? null, to: r.to ?? null, key: r.key ?? null, failedTo: r.failedTo ?? null, detail: r.detail ?? null, source: r.source ?? null }));
+    .map((r) => ({ action: r.action, outcome: r.outcome, reason: r.reason ?? null, step: r.step ?? null, to: r.to ?? null, toRoles: r.toRoles ?? null, key: r.key ?? null, failedTo: r.failedTo ?? null, detail: r.detail ?? null, source: r.source ?? null }));
 }
 
 // The real writer stamps its own clock, a little after the scan's (appendWorkflowRow: `{ utc: new Date().toISOString(), ...row }`). Here it is 1.5 s after the scan.
@@ -236,7 +236,48 @@ scenarios.settledOwner = async () => {
   W.threads['lead-7'] = { settled: true };
   const out = { first: await scan(T0) };
   out.oneHour = await scan(T0 + 65 * MIN);
+  out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
+  out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
   out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+// The card's counts are the deliveries: the Coordinator refused at 4 h is not counted, and a pause that rose is a message to the owner, so it is counted.
+scenarios.deliveryCounts = async () => {
+  fresh('counts');
+  pause('r21', { owner: 'lead-21' });
+  const out = { first: await scan(T0), oneHour: await scan(T0 + 65 * MIN) };
+  W.failSend.add('coord-1');
+  out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
+  W.failSend.delete('coord-1');
+  W.runs.r21.pauses = 2;
+  out.rose = await scan(T0 + 4 * H + 10 * MIN);
+  out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
+  W.cards = [{ runId: 'card-21', request: { data: { key: 'stalled-r21:agent-implement', item: 'r21:agent-implement' } } }];
+  out.cardOpenLater = await scan(T0 + 13 * H);
+  out.cardOpenLater2 = await scan(T0 + 14 * H);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
+// A resumed run that is still running keeps its first sight and its clock, and sends nothing. When it pauses again on the same step, the owner is told it paused again; no first sight is repeated.
+scenarios.resumeRunning = async () => {
+  fresh('resume-running');
+  pause('r22');
+  const out = { first: await scan(T0) };
+  W.runs.r22.status = 'running';
+  W.runs.r22.steps[1] = { name: 'agent implement', status: 'running', attempts: 4 };
+  out.running = await scan(T0 + 10 * MIN);
+  out.afterRunning = items();
+  out.rowsRunning = openRows();
+  W.runs.r22.status = 'paused';
+  W.runs.r22.pauses = 2;
+  W.runs.r22.steps[1] = { name: 'agent implement', status: 'paused', attempts: 4, detail: 'Missing key' };
+  out.again = await scan(T0 + 20 * MIN);
+  out.items = items();
+  out.rows = openRows();
   return out;
 };
 
@@ -520,8 +561,51 @@ class OpenItemScenarios(unittest.TestCase):
         card = self.out["cardText"]
         self.assertEqual(len(card["starts"]), 1)
         decision = card["starts"][0]["payload"]["decision"]
-        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z", "Told so far (first sight and ladder steps): the owner 3 times, the Coordinator 1 time."]:
+        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09T12:00:00.000Z", "Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time.", "Counted from the delivery log"]:
             self.assertIn(text, decision)
+
+    def test_a_card_for_a_run_the_coordinator_owns_counts_the_coordinator_once(self):
+        settled = self.out["settledOwner"]
+        self.assertEqual([s["to"] for s in settled["fourHours"]["sends"]], ["coord-1"], "the Coordinator was told twice at 4 h")
+        four = settled["fourHours"]["sends"][0]["message"]
+        self.assertIn('"item":"r7:agent-implement"', four, "the Coordinator's copy at 4 h lost its Item line")
+        self.assertIn("Item: r7:agent-implement", four)
+        self.assertIn("This run has no lead thread, so you are its owner.", four)
+        told = acts(settled["rows"], "open-told", "ladder")
+        self.assertEqual([(r["step"], r["to"], r["toRoles"]) for r in told], [("1h", ["coord-1"], ["coordinator"]), ("4h", ["coord-1"], ["coordinator"])], told)
+        starts = settled["twelveHours"]["starts"]
+        self.assertEqual(len(starts), 1)
+        self.assertIn("Told so far: the Coordinator (thread coord-1) 3 times, as the owner (no lead thread is open).", starts[0]["payload"]["decision"])
+        self.assertEqual(starts[0]["payload"]["replyThreadId"], "coord-1")
+
+    def test_the_card_counts_deliveries_not_steps_a_refused_send_is_not_counted_and_a_pause_rise_is(self):
+        counts = self.out["deliveryCounts"]
+        self.assertEqual({s["to"]: s["ok"] for s in counts["fourHours"]["sends"]}, {"lead-21": True, "coord-1": False})
+        self.assertEqual([(s["to"], s["ok"]) for s in counts["rose"]["sends"]], [("lead-21", True)])
+        self.assertIn("Your paused run paused again (pause 2).", counts["rose"]["sends"][0]["message"])
+        delivery_error = [r for r in counts["rows"] if r["action"] == "open-told" and r["outcome"] == "delivery-error"]
+        self.assertEqual([r["failedTo"][0]["role"] for r in delivery_error], ["coordinator"])
+        start = counts["twelveHours"]["starts"][0]["payload"]["decision"]
+        self.assertIn("Told so far: the owner (thread lead-21) 4 times, the Coordinator (thread coord-1) 0 times.", start)
+        self.assertEqual(counts["twelveHours"]["starts"][0]["payload"]["item"], "r21:agent-implement")
+        self.assertEqual([counts["cardOpenLater"]["starts"], counts["cardOpenLater"]["sends"]], [[], []], "a second card or a message while the card is open")
+        self.assertEqual([counts["cardOpenLater2"]["starts"], counts["cardOpenLater2"]["sends"]], [[], []], "a second card or a message while the card is open")
+        self.assertEqual(counts["items"]["r21:agent-implement"]["carded"], True)
+
+    def test_a_run_that_resumes_and_still_runs_keeps_its_first_sight_and_is_not_sent_about(self):
+        resumed = self.out["resumeRunning"]
+        self.assertEqual([s["to"] for s in resumed["first"]["sends"]], ["lead-1"])
+        firstSeen = resumed["afterRunning"]["r22:agent-implement"]["firstSeen"]
+        self.assertEqual(firstSeen, "2026-12-09T12:00:00.000Z")
+        self.assertEqual(resumed["running"]["sends"], [], "a running resumed run was sent about")
+        self.assertEqual(resumed["running"]["starts"], [])
+        self.assertEqual(acts(resumed["rowsRunning"], "open-cleared"), [], "a running resumed run was cleared")
+        self.assertEqual(len(acts(resumed["rowsRunning"], "open-seen")), 1)
+        again = resumed["again"]["sends"]
+        self.assertEqual([s["to"] for s in again], ["lead-1"])
+        self.assertIn("Your paused run paused again (pause 2).", again[0]["message"])
+        self.assertEqual(resumed["items"]["r22:agent-implement"]["firstSeen"], firstSeen, "the clock was reset by a resume-and-fail")
+        self.assertEqual(len(acts(resumed["rows"], "open-seen")), 1, "the first sight was repeated")
 
     def test_a_pause_count_that_rises_tells_the_owner_at_once(self):
         rise = self.out["pauseRise"]
@@ -649,7 +733,8 @@ class OpenItemScenarios(unittest.TestCase):
         # A reminder counts what was told before it: the 4 h message follows the first sight and the 1 h message, so the owner has been told twice.
         self.assertIn("Told so far (first sight and ladder steps): the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
         self.assertEqual(len(gone["card"]["starts"]), 1)
-        self.assertIn("the owner 3 times, the Coordinator 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
+        # The log is gone, so the card's count is the ladder in the items file, and says so.
+        self.assertIn("Told so far: the owner (thread lead-1) 3 times, the Coordinator (thread coord-1) 1 time. The log has no rows for this item, so the count is the ladder in the items file.", gone["card"]["starts"][0]["payload"]["decision"])
         self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
 
     def test_recovery_keeps_the_exact_first_sight_time_when_the_writer_clock_differs(self):

@@ -3290,6 +3290,74 @@ if (process.env.REAL_WORKFLOWS_LOG) {
   same(churnKeys(), ['vouch|ci-speed-findings|ci-speed-findings.html', 'vouch|dotfiles-gardening-prs|pr-triage.md', 'vouch|dotfiles-gardening-report|report.md', 'vouch|paused-inventory-triage|triage.html', 'vouch|steward-architecture-design|DESIGN.md', 'vouch|steward-architecture-requirements|REQUIREMENTS.md'], 'real log: the six targets that churn at 06:10Z');
 }
 
+// 13. Open items through the real watchdog (S1, stewards.ts, processOpenItems): a paused run is tracked and told to its lead at first sight, in the scan that finds it, and is
+// not counted as a crashed run; `STEWARD_WATCHDOG_OPEN=0` in watchdog.env stops the message and keeps the item, and taking it out sends the first sight; a run that resumes and
+// runs keeps its first sight, and a re-pause on the same step is told to the lead without a second first sight. `t3` is a stand-in that answers `workflow show` from a file per run.
+fresh12();
+{
+  const wdShowDir = path.join(tmpRoot, 'wd-show');
+  fs.mkdirSync(wdShowDir, { recursive: true });
+  process.env.WATCHDOG_T3_LIST_FILE = '';
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-open', [
+    'case "$1 $2" in',
+    `  "workflow show") f='${wdShowDir}'/"$3".json; if [ -f "$f" ]; then cat "$f"; else echo "Workflow run $3 was not found." >&2; exit 1; fi ;;`,
+    `  "thread show") echo '{"thread":{"settled":false,"archived":false}}' ;;`,
+    `  "workflow list") echo '${jsonList(['paused', 'change'])}' ;;`,
+    '  *) exit 9 ;;',
+    'esac',
+  ].join('\n'));
+  const pausedFile = path.join(tmpRoot, 'wd-paused.json');
+  process.env.WATCHDOG_T3_PAUSED_LIST_FILE = pausedFile;
+  const setRuns = (rows) => {
+    for (const [id, status] of rows) {
+      const step = { name: 'agent implement', status: status === 'paused' ? 'paused' : 'running', attempts: 3, detail: 'Missing key' };
+      fs.writeFileSync(path.join(wdShowDir, `${id}.json`), JSON.stringify({ run: { id, workflow: 'change', status, endedAt: null }, steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'lead-wd' } }, step] }));
+    }
+    fs.writeFileSync(pausedFile, JSON.stringify(rows.filter((r) => r[1] === 'paused').map(([id, , pauses]) => ({ runId: id, workflow: 'change', status: 'paused', pauses, detail: '' }))));
+  };
+  const leadSends = () => sends().filter((x) => x.args[2] === 'lead-wd');
+  const itemsNow = () => JSON.parse(fs.readFileSync(path.join(opsDir, 'open-items.json'), 'utf8')).items;
+
+  setRuns([['wd-open-1', 'paused', 1]]);
+  const first = await runAsync(WD, {});
+  same([first.result.outcome, first.result.triage, first.result.candidateCount], ['healthy', 'skipped', 0], 'a paused run is not a watchdog candidate (no crashedRuns, no triage)');
+  const firstSent = leadSends();
+  same(firstSent.length, 1, 'the first sight goes to the lead thread in the same scan');
+  if (!firstSent[0].stdin.includes('Your run is paused.') || !firstSent[0].stdin.includes('t3 workflow resume wd-open-1')) fail(`the first sight lacks its text: ${firstSent[0].stdin}`);
+  same(itemsNow()['wd-open-1:agent-implement'].owner, 'lead-wd', 'the item is tracked for the lead');
+
+  // The way back, read by the real watchdog from watchdog.env: nothing is sent for a new paused run while it is off, and the list still takes the run.
+  fs.writeFileSync(envFile, 'STEWARD_WATCHDOG_OPEN=0\n');
+  setRuns([['wd-open-1', 'paused', 1], ['wd-open-2', 'paused', 1]]);
+  const before2 = leadSends().length;
+  const off = await runAsync(WD, {});
+  same([off.result.outcome, off.result.candidateCount], ['healthy', 0], 'the switch does not change the watchdog result');
+  same(leadSends().length - before2, 0, 'watchdog.env STEWARD_WATCHDOG_OPEN=0 still sent a message');
+  same(itemsNow()['wd-open-2:agent-implement'].toldPauseCount, 0, 'the list did not take the new run while the switch was off');
+  fs.rmSync(envFile, { force: true });
+  const on = await runAsync(WD, {});
+  same(on.result.candidateCount, 0, 'the watchdog is healthy with the switch back on');
+  const sentOn = leadSends().slice(before2);
+  same(sentOn.length, 1, 'taking the switch out sends the first sight of the new run, once');
+  if (!sentOn[0].stdin.includes('Run: change wd-open-2')) fail(`the first sight is not for the new run: ${sentOn[0].stdin}`);
+
+  // A resumed run that is running keeps its clock and gets no message; when it pauses again on the same step, the lead is told it paused again, and the first sight is not repeated.
+  const firstSeen = itemsNow()['wd-open-1:agent-implement'].firstSeen;
+  setRuns([['wd-open-1', 'running', 1]]);
+  const beforeRun = leadSends().length;
+  await runAsync(WD, {});
+  same(leadSends().length - beforeRun, 0, 'a resumed run that is running was sent about');
+  same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resumed run that is running lost its first sight');
+  setRuns([['wd-open-1', 'paused', 2]]);
+  await runAsync(WD, {});
+  const again = leadSends().slice(beforeRun);
+  same(again.length, 1, 'a re-pause on the same step is told to the lead once');
+  if (!again[0].stdin.includes('Your run paused again (pause 2).')) fail(`the re-pause message lacks its text: ${again[0].stdin}`);
+  same(itemsNow()['wd-open-1:agent-implement'].firstSeen, firstSeen, 'a resume-and-fail reset the clock');
+  fs.rmSync(envFile, { force: true });
+}
+
+
 console.log(JSON.stringify({ ok: true }));
 });
 """
