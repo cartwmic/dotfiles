@@ -933,6 +933,10 @@ class SeatModelsFile(unittest.TestCase):
         for seat in ("builder", "builder_small", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
         self.assertEqual((m["builder"]["instanceId"], m["builder_small"]["instanceId"]), ("seat-builder", "seat-builder"))
+        self.assertEqual((m["main"]["instanceId"], m["main"]["model"], m["main"]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
+        self.assertEqual((m["computer"]["instanceId"], m["computer"]["model"], m["computer"]["options"]), ("seat-computer", "claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
+        self.assertEqual((m["swarm_workers"]["instanceId"], m["swarm_workers"]["model"], m["swarm_workers"]["options"]), ("seat-scout", "claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]))
+        self.assertEqual((m["swarm_synthesis"]["instanceId"], m["swarm_synthesis"]["model"], m["swarm_synthesis"]["options"]), ("seat-planner", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
 
 
 class T3WorkflowsTests(unittest.TestCase):
