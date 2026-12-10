@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -3341,6 +3342,61 @@ console.log(JSON.stringify({ ok: true }));
             step = step[: step.index(end)]
             self.assertIn("Effect.promise", step, f"{name}: {start} must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: {start} must not block the event loop")
+
+
+# AGENT-41 run 3: a full shared-bar change run; prints [agent name, the instance id it dispatched on] for every agent call.
+CHANGE_DISPATCH = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+reset();
+const tmpRepo = newRepo();
+setBar(tmpRepo, 'shared');
+const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91' });
+if (changeRun.result.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRun.result)}`);
+dropWorktree(tmpRepo, changeRun.result);
+console.log(JSON.stringify(changeRun.calls.map((c) => [c.name, c.opts.model ? c.opts.model.instanceId : null])));
+});
+"""
+
+
+class ChangeDispatchProofTest(unittest.TestCase):
+    """AGENT-41 run 3, change level of the dispatch proof (the steward level is in test_t3_workflows_stewards.py). On each adapter harness a
+    full shared-bar change run dispatches its planner (explore-and-plan), builder (implement) and reviewers (plan-check, checkin, diff-review)
+    on the instance the seat file names, <prefix><seat>. builder_small (a variant of builder) shares the builder instance here.
+    change dispatches no lead, computer or scout seat, so those are not covered by this test. Pi is included because the workflow only
+    passes the id through; no pi-seat-* instance is rendered (test_t3_hub, test_pi_flag_on...)."""
+
+    POLICY = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/seats/seats.json"
+    SEED = Path(__file__).resolve().parents[2] / "tests/seat-models/fixtures/seat-models.json"
+    # agent-name prefix -> the seat it dispatches for; a name not listed here must have no instance id
+    RULES = (("explore-and-plan", "planner"), ("implement", "builder"), ("plan-check-", "reviewer"), ("checkin-c1-", "reviewer"),
+             ("diff-review-", "reviewer"), ("closeout-review-", "reviewer"))
+
+    def test_change_dispatches_each_seat_on_the_instance_the_seat_file_names_for_each_adapter_harness(self):
+        policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
+        base = json.loads(self.SEED.read_text(encoding="utf-8"))
+        for harness in ("codex", "antigravity", "pi"):
+            prefix = policy["t3_adapters"][harness]["prefix"]
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
+                models = json.loads(json.dumps(base))
+                models["planner"]["instanceId"] = prefix + "planner"
+                models["builder"]["instanceId"] = prefix + "builder"
+                models["builder_small"]["instanceId"] = prefix + "builder"
+                for reviewer in models["reviewers"]:
+                    reviewer["instanceId"] = prefix + "reviewer"
+                path = Path(td) / "seat-models.json"
+                path.write_text(json.dumps(models), encoding="utf-8")
+                calls = run_harness("change-dispatch", CHANGE_DISPATCH, models=path)
+                dispatched = [(name, iid) for name, iid in calls if iid is not None]
+                self.assertGreater(len(dispatched), 0)
+                seen = set()
+                for name, iid in dispatched:
+                    seat = next((s for k, s in self.RULES if name == k or (k.endswith("-") and name.startswith(k))), None)
+                    with self.subTest(call=name):
+                        self.assertIsNotNone(seat, f"{name} dispatches on {iid} but no seat is listed for it")
+                        self.assertEqual(iid, prefix + seat)
+                        seen.add(seat)
+                self.assertEqual(seen, {"planner", "builder", "reviewer"})
 
 
 def tearDownModule():
