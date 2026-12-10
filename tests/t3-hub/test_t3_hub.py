@@ -1199,7 +1199,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         if WorkModeTest._base_dir is None:
             base = Path(tempfile.mkdtemp()) / "base"
             base.mkdir()
-            self.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)
+            WorkModeTest.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)  # the cache is WorkModeTest's: any class that asks for it must not delete it early
             subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
             WorkModeTest._base_dir = base
         return WorkModeTest._base_dir
