@@ -60,7 +60,7 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
 
 ## T3 adapters
 
-`t3_adapters` in `seats.json` says how each harness's seat instances are made in T3. The personal T3 template (`dot_t3/private_userdata/modify_settings.json.tmpl`) reads it. Its probe log, open stops and unrun live checks are in `docs/agent-41-run-3.md`, not here.
+`t3_adapters` in `seats.json` says how each harness's seat instances are made in T3. The personal T3 template (`dot_t3/private_userdata/modify_settings.json.tmpl`) reads it. The probe log, what was decided and what is deferred are in the sections below.
 
 - One entry per harness (`claude`, `antigravity`, `pi`, `codex`, `cursor`), with these fields:
   - `enabled`: the flag. Off until that harness's adapter run turns it on.
@@ -75,4 +75,39 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
 - `withEffort` (`load-seat-models.ts`) checks a value against the seat's own model when the harness has `effort_values_by_model`, and against `effort_values` otherwise. A model or harness it cannot match is refused, never allowed.
 - The template makes `<prefix><seat>` instances only while `enabled` is true and `seat_env` is `T3_SEAT`. It owns every `<prefix><seat>` id whatever the flag, so a flag turned off deletes its instances on the next apply.
 - Claude has no driver and no prefix. Its `seat-<id>` instances stay hand-made.
-- Picker hiding is not written by the template yet. T3 keeps the hidden list outside `settings.json`; see the run's report.
+- Picker hiding is not written by the template. The hidden list is not in `settings.json` (see "Decided" below).
+
+## Decided in run 3
+
+Every adapter flag is off, so no adapter run has started. These five points are settled for run 3.
+
+- **Picker hiding is deferred to each adapter run.** T3 keeps the hidden list in `~/.t3/userdata/client-settings.json`, under `providerModelPreferences[<instanceId>]` with `hiddenModels` and `modelOrder`. The personal script does not own that file, so run 3 writes none of it. Each adapter run must decide how to own those keys before it turns its flag on. Until then no flag may be turned on, because an enabled instance would show its models in the everyday picker.
+- **The Pi seat-name carrier is not chosen.** Pi has no environment wiring in the T3 bundle. Its `seat_env` is `launch_arg`, so the template writes no `pi-seat-*` instance. The Pi adapter run tests a launch argument on a scratch instance and picks the carrier.
+- **Pi effort `medium` is refused.** The values every cached Pi model accepts are `low` and `high` (the intersection of its `thinking` lists; one model's list has no `medium`). Pi's model slugs carry a provider prefix (for example `cliproxy/gpt-6.1-sol`) that the seat catalog ids do not, so a per-model map cannot match yet. The refusal is accepted. The Pi adapter run builds the map with the prefixed ids.
+- **Cursor is a tested limit.** The `cursor` driver is registered in T3, but no `cursor` instance is installed or lists models, so `hidden_models` cannot be non-empty. Cursor has `driver: null` and no instance. The Cursor adapter run decides whether it gets a driver.
+- **The AGENT-217 catalog ids stay.** The model names in the `seats.json` catalog (`opus-medium` and so on) are unchanged. The AGENT-217 clean-up is prose only: this file points to `seat-models.json`.
+
+## Deferred to the adapter runs (AGENT-223)
+
+These two live checks have not been run. Each adapter run runs them before it turns its flag on. They are filed as AGENT-223.
+
+- **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`. The Antigravity origin of its `environment` value has not been traced.
+- **A hidden model still dispatches.** Call `agent({model: {instanceId, model}})` on a slug listed in `hidden_models`. The bundle has no read of `hiddenModels` on the dispatch path, so this should pass, but it is not proved.
+
+## Probe log (source-read, 2026-12-10)
+
+Read from the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.20261210.6017/t3`) and the model caches (`~/.t3/caches/<instance>.json`). No scratch T3 session was started, so every item below is a source read.
+
+- **Seat name per instance.** Codex: its client gets `environment` from the instance. Antigravity: its ACP launcher gets an `environment` value whose origin was not traced. Claude: `env` from `environment`. Pi: none found.
+- **Picker hiding.** Hidden models are not a provider-instance field. Exact slugs only, with no wildcard. Two reads: the picker filters `hiddenModels`, and `defaultModelSelection` skips a hidden default.
+- **Full model lists.** `jq '[.models[].slug]' ~/.t3/caches/<instance>.json`, saved as `tests/t3-hub/fixtures/driver-models/{codex,antigravity,pi}.json`. The caches may lag the driver.
+- **Effort options.** `claudeAgent`: `effort`. `antigravity`: `thought_level` (`low`, `medium`, `high`, plus `xhigh` on some models). `codex`: `reasoningEffort`. `pi`: `thinking` (seven value sets across models, with `off`, `minimal` and `max`).
+- **Claude effort per model**, from the cache:
+
+  ```sh
+  jq '[.models[] | {key: .slug, value: [.. | objects | select(.id? == "effort") | [.options[].id]][0]}] | from_entries' ~/.t3/caches/claudeAgent.json
+  ```
+
+  The intersection of the non-empty lists is `low, medium, high, max`, which is `effort_values` in `seats.json`. A test pins it.
+- **OS.** `linux` for Antigravity, Pi and Codex. Not probed on macOS.
+- **Known gap, not fixed.** `seat-models` shows `-` in the effort column for a Pi `thinking` entry. The Pi adapter run fixes it.
