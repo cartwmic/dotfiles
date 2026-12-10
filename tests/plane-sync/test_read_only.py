@@ -203,7 +203,7 @@ class RuntimeTest(unittest.TestCase):
         self.tick.world.update(projects=[{"id": "p1", "name": "Home"}], data={"p1": [task("a", "A", "p1"), task("b", "B", "p1")]}, inbox=[task("c", "C", "inbox123")])
         self.e.gh.world["repos"] = [{"nameWithOwner": "o/r", "issues": [gh_issue(1, "One", repo="o/r")]}]
         self.e.gh.save()
-        self.assertEqual(self.e.run("all", "--sources", "github,ticktick", PLANE_SYNC_TICKTICK_COMPLETE="1")[0], 0)
+        self.assertEqual(self.e.run("all", "--sources", "github,ticktick", PLANE_SYNC_TICKTICK_COMPLETE="1", PLANE_SYNC_TICKTICK_COMPLETE_LISTS="*")[0], 0)
         seen = {(m, p.split("/task/")[-1] if m == "POST" else "") for m, p, _ in self.tick.requests}
         self.assertEqual({m for m, _ in seen}, {"GET", "POST"})
         for method, path, _ in self.tick.requests:

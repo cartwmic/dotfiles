@@ -18,6 +18,7 @@ sys.path.insert(0, str(LIB))
 import plane_sync_model as model  # noqa: E402
 
 P1, P2 = {"id": "p1", "name": "Home"}, {"id": "p2", "name": "Work"}
+P3 = {"id": "p3", "name": "Personal"}   # the one list completion covers by default
 
 
 class Base(unittest.TestCase):
@@ -169,7 +170,7 @@ def posts(tick):
 class CompleteTest(Base):
     """Completing a task in TickTick once its Plane item is read back (plane_sync_ticktick_complete)."""
 
-    ON = {"PLANE_SYNC_TICKTICK_COMPLETE": "1"}
+    ON = {"PLANE_SYNC_TICKTICK_COMPLETE": "1", "PLANE_SYNC_TICKTICK_COMPLETE_LISTS": "*"}   # every list, unless a test sets the scope
 
     def tasks(self, p1=(), p2=(), inbox=()):
         """The Inbox is reachable (empty) unless a test passes inbox=None: completion is held back while the scope is incomplete."""
@@ -453,13 +454,77 @@ class CompleteTest(Base):
         self.assertEqual(len(posts(self.tick)), 1)
 
     def test_the_list_filter_matches_by_name_only(self):
-        for lists, expected in (("Work", ["b"]), ("Inbox", ["c"]), ("p1", []), ("", []), (None, ["a", "b", "c"])):
+        cases = (("Work", ["b"]), ("Inbox", ["c"]), ("Personal", ["d"]), ("personal", []), ("p1", []), ("", []), ("*", ["a", "b", "c", "d"]),
+                 ("Work, Inbox", ["b", "c"]), (None, ["d"]))
+        for lists, expected in cases:
             with self.subTest(lists=lists):
                 self.e.close()
                 Base.setUp(self)
+                self.tick.world["projects"] = [P1, P2, P3]
                 self.tasks([task("a", "A", "p1")], [task("b", "B", "p2")], inbox=[task("c", "C", "inbox123")])
+                self.tick.world["data"]["p3"] = [task("d", "D", "p3")]
                 self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS=lists)
-                self.assertEqual(sorted(self.results()), expected)
+                self.assertEqual(self.results(), {tid: "completed" if tid in expected else "kept_open:list-not-in-scope" for tid in ("a", "b", "c", "d")})
+
+    def test_by_default_only_personal_is_completed_and_the_other_lists_and_the_inbox_are_kept_open(self):
+        self.tick.world["projects"] = [P1, P2, P3]
+        self.tasks([task("a", "A", "p1")], [task("b", "B", "p2")], inbox=[task("c", "C", "inbox123")])
+        self.tick.world["data"]["p3"] = [task("d", "D", "p3")]
+        code, out, _ = self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE=None, PLANE_SYNC_TICKTICK_COMPLETE_LISTS=None)   # the shipped all-unset environment
+        self.assertEqual(code, 0, out)
+        self.assertEqual(posts(self.tick), ["/open/v1/project/p3/task/d/complete"])
+        self.assertEqual(self.results(), {"a": "kept_open:list-not-in-scope", "b": "kept_open:list-not-in-scope", "c": "kept_open:list-not-in-scope", "d": "completed"})
+        self.assertTrue(all(l["plane_key"] and l["plane_key"].startswith("TT-") for l in self.lines()), self.lines())   # every line names its Plane item
+        counts = self.e.last()["counts"]
+        self.assertEqual((counts["ticktick_completed"], counts["ticktick_kept_open"], counts["ticktick_complete_failed"]), (1, 3, 0))
+        self.assertEqual((self.undone("p1"), self.undone("p2"), self.undone("p3")), (["a"], ["b"], []))
+        self.assertEqual([t["id"] for t in self.tick.world["inbox"]], ["c"])
+        self.assertEqual(len(self.plane.issues("TT")), 4, "every open task, in scope or not, reaches Plane")
+        mine = [self.item(k)["id"] for k in "abc"]
+        self.assertEqual([r for r in self.plane.requests if r[0] == "PATCH" and any(i in r[1] for i in mine)], [], "unlabelled out-of-scope items get no PATCH")
+
+    def test_an_out_of_scope_item_that_carries_the_filed_label_loses_it_in_one_patch_and_a_hand_completion_then_closes_it(self):
+        self.tasks([task("a", "A", "p1")])
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS="*")   # completed in TickTick and filed in Plane
+        self.assertIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+        self.tasks([task("a", "A", "p1")])   # reopened: Home is outside the default scope
+        before = len(self.plane.requests)
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS=None)
+        self.assertEqual(self.results()["a"], "kept_open:list-not-in-scope")
+        self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"))
+        patches = [r for r in self.plane.requests[before:] if r[0] == "PATCH" and self.item("a")["id"] in r[1]]
+        self.assertEqual(len(patches), 1, patches)
+        before = len(self.plane.requests)
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS=None)
+        self.assertEqual([r for r in self.plane.requests[before:] if r[0] == "PATCH"], [], "nothing left to take off on the next run")
+        self.tasks([])   # the owner completes it by hand in TickTick
+        self.tick.world["tasks"]["p1/a"] = task("a", "A", "p1", status=2)
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS=None)
+        self.assertEqual(self.group("a"), "completed", "the Plane item closes, because the label is gone")
+
+    def test_the_star_widens_the_scope_to_every_list_after_a_default_run(self):
+        self.tick.world["projects"] = [P1, P2, P3]
+        self.tasks([task("a", "A", "p1")], [task("b", "B", "p2")], inbox=[task("c", "C", "inbox123")])
+        self.tick.world["data"]["p3"] = [task("d", "D", "p3")]
+        self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS=None)
+        self.assertEqual(self.results(), {"a": "kept_open:list-not-in-scope", "b": "kept_open:list-not-in-scope", "c": "kept_open:list-not-in-scope", "d": "completed"})
+        code, out, _ = self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE_LISTS="*")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.results(), {tid: "completed" for tid in "abcd"})
+        counts = self.e.last()["counts"]
+        self.assertEqual((counts["ticktick_completed"], counts["ticktick_kept_open"], counts["ticktick_complete_failed"]), (3, 0, 0))
+        self.assertEqual([self.tick.world["tasks"]["p1/a"]["status"], self.tick.world["tasks"]["p2/b"]["status"]], [2, 2])
+
+    def test_with_the_switch_off_nothing_is_completed_or_logged_whatever_the_list(self):
+        self.tick.world["projects"] = [P1, P2, P3]
+        self.tasks([task("a", "A", "p1")], inbox=[task("c", "C", "inbox123")])
+        self.tick.world["data"]["p3"] = [task("d", "D", "p3")]
+        code, out, _ = self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0", PLANE_SYNC_TICKTICK_COMPLETE_LISTS=None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((posts(self.tick), self.lines()), ([], []))
+        self.assertNotIn("ticktick_completed", self.e.last()["counts"])
+        self.assertEqual(self.undone("p3"), ["d"])
+        self.assertEqual(len(self.plane.issues("TT")), 3)
 
     def test_a_filed_item_stays_open_in_plane_and_a_reopened_edit_still_updates(self):
         self.tasks([task("a", "A", "p1")])
