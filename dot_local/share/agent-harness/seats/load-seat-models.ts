@@ -113,6 +113,9 @@ export interface Adapter {
   os: string[];
   seat_env: string | null;
   effort_values: string[];
+  // Claude's values depend on the model, so a harness with this map is checked per model (withEffort reads the seat's model).
+  // A model not in the map has no allowed values.
+  effort_values_by_model?: Record<string, string[]>;
   fast_reader_effort: string | null;
   hidden_models: string[];
 }
@@ -170,16 +173,22 @@ export function adapterOf(harness: string | null): Adapter | null {
 }
 
 // The seat with its harness's own effort option set to `value`. Throws when the instance has no harness, the harness has
-// no effort option, or the value is not in the harness's effort_values.
+// no effort option, or the value is not allowed for the model that runs: the model's entry in effort_values_by_model when the
+// harness has that map (a model not in it allows nothing), else the harness's effort_values.
 export function withEffort(seat: SeatModel, value: string): SeatModel {
   const harness = harnessOfInstance(seat.instanceId);
   const option = effortOptionOf(harness);
   if (!harness || !option) {
     throw new Error(`${seat.instanceId} runs on ${harness ?? "no known harness"}, which has no effort option`);
   }
-  const allowed = adapterOf(harness)?.effort_values;
+  const adapter = adapterOf(harness);
+  const byModel = adapter?.effort_values_by_model;
+  const perModel = byModel && typeof byModel === "object";
+  const known = perModel && Object.prototype.hasOwnProperty.call(byModel, seat.model);
+  const allowed = perModel ? (known ? byModel[seat.model] : []) : adapter?.effort_values;
   if (!Array.isArray(allowed) || !allowed.includes(value)) {
-    throw new Error(`effort ${value} is not allowed on ${harness} (allowed: ${Array.isArray(allowed) && allowed.length ? allowed.join(", ") : "none"})`);
+    const where = perModel ? `${harness} model ${seat.model}` : harness;
+    throw new Error(`effort ${value} is not allowed on ${where} (allowed: ${Array.isArray(allowed) && allowed.length ? allowed.join(", ") : "none"})`);
   }
   const found = seat.options.some((o) => o.id === option);
   const options = found
