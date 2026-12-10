@@ -233,8 +233,8 @@ schedules:
   coordinator-clear:
     kind: t3-workflow
     schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"
-    enabled: false
+    enabled: true
     hosts: [omarchy]
     approved_by: "michael (ask 1515, reliability design)"
     approved_at: "2026-12-09"
-    notes: "Refreshes the Coordinator's hand-over note STATE.md (at most 60 lines), then sends a fresh-context turn to the pinned Coordinator thread every 12 hours. Committed off: the lead flips enabled to true in dotfiles source after briefing the Coordinator (the ledger is retired, so this row is the approval record). Way back: STEWARD_COORDINATOR_CLEAR=0 in ~/.config/agent-harness/watchdog.env, or enabled: false here."
+    notes: "Refreshes the Coordinator's hand-over note STATE.md (at most 60 lines), then sends a fresh-context turn to the pinned Coordinator thread every 12 hours. This row is added by the PR that adds the workflow; it goes live at the manual dotfiles-apply on omarchy, which the lead runs after briefing the Coordinator. The ledger is retired, so this row is the approval record. Way back: STEWARD_COORDINATOR_CLEAR=0 in ~/.config/agent-harness/watchdog.env, or enabled: false here."
