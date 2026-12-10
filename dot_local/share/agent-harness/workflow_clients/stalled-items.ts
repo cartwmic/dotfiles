@@ -1,0 +1,653 @@
+// Open items (S1): every paused T3 run is listed in ~/.local/state/agent-ops/open-items.json with its age from first sight. Its owner is told at first sight and at each ladder step,
+// a pause count that rises is told at once, and at 12 hours exactly one decision card opens for Michael (key `stalled-<item key>`). The watchdog (`watchdog-hourly`, stewards.ts) runs
+// `processOpenItems` once per scan. Gates and finished leads are later kinds of item on the same file and ladder (S2, S3).
+//
+// Pure functions first (no I/O): the ladder, the key format, the parsers and classifiers, and the message and card builders. `processOpenItems` is the one thin I/O layer, and every
+// effect it needs is passed in (deps), so a test can run it with stand-ins. Written for tests/t3-workflows/ts_loader.js: imports only node:fs and node:path, every export is a plain
+// `export function` (an async one returns its promise from a plain function), and the names are listed at the bottom.
+//
+// Shared state (exact, do not rename): open-items.json `{ version, updatedAt, items: { <key>: { kind, key, runId, workflow, detail, firstSeen, lastStep, lastStepAt, toldPauseCount, owner, carded } } }`.
+// Log rows (workflows.jsonl): outer `workflow: "watchdog-hourly"`, `run`, `stage: "open-items"`, `action` (open-seen, open-told, open-carded, open-cleared, or a diagnostic), `outcome`,
+// and `itemWorkflow` (the paused run's workflow name). The outer workflow is never the paused run's name, so scanMissedWakes never counts an item row as a wake of that workflow.
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const HOUR_MS = 3_600_000;
+const LADDER = { step1h: HOUR_MS, step4h: 4 * HOUR_MS, step12h: 12 * HOUR_MS, repeatAfter12h: 12 * HOUR_MS };
+const ENDED_STATUSES = ["completed", "failed", "cancelled", "stopped", "skipped"];
+const STEP_MAX = 64;
+const DETAIL_MAX = 240;
+const CARD_PREFIX = "stalled-";
+const LOG_ACTIONS = ["open-seen", "open-told", "open-carded", "open-cleared"];
+
+export interface OpenItem {
+  kind: string;
+  key: string;
+  runId: string | null;
+  workflow: string | null;
+  detail: string;
+  firstSeen: string;
+  lastStep: string;
+  lastStepAt: string;
+  toldPauseCount: number;
+  owner: string;
+  carded: boolean;
+}
+
+export interface CommandResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+export type ShowResult = { kind: "ok"; data: any } | { kind: "not-found"; detail: string } | { kind: "error"; detail: string };
+
+export interface PausedRun {
+  id: string;
+  name: string;
+  pauses: number;
+  detail: string;
+}
+
+export interface LogInfo {
+  firstSeen: string;
+  lastStep: string;
+  lastStepAt: string;
+  carded: boolean;
+  firstSightState: "untold" | "failed" | "delivered";
+  toldCount: number;
+  toldTo: string[];
+}
+
+export interface OpenDeps {
+  runCmd: (bin: string, args: string[], opts: { timeout: number; input?: string }) => Promise<CommandResult>;
+  sendToThread: (threadId: string, message: string) => Promise<{ ok: boolean; detail: string }>;
+  readThreadId: () => { threadId: string; source: string };
+  appendWorkflowRow: (row: Record<string, unknown>) => void;
+  logPath: string;
+  openItemsPath: string;
+  t3Bin: string;
+  t3PausedListFile: string;
+  t3QuestionsFile: string;
+  pendingAsks: () => Map<string, number>;
+  openDisabled: boolean;
+}
+
+export interface OpenResult {
+  ok: boolean;
+  detail: string;
+  tracked: number;
+  sent: number;
+  carded: number;
+  cleared: number;
+}
+
+// ---- the ladder: one pure function from age to step ----
+
+export function ladderConstants(): { step1h: number; step4h: number; step12h: number; repeatAfter12h: number } {
+  return { ...LADDER };
+}
+
+// `seen` under 1 h; `1h` under 4 h; `4h` under 12 h; `12h` under 24 h; then `day-N` (day-1 at 24 h, day-2 at 36 h, ...).
+export function ladderStep(ageMs: number): string {
+  if (ageMs < LADDER.step1h) return "seen";
+  if (ageMs < LADDER.step4h) return "1h";
+  if (ageMs < LADDER.step12h) return "4h";
+  if (ageMs < LADDER.step12h + LADDER.repeatAfter12h) return "12h";
+  return `day-${Math.floor((ageMs - LADDER.step12h) / LADDER.repeatAfter12h)}`;
+}
+
+// The order of steps. A higher rank is a later step; an unknown step is -1.
+export function stepRank(step: string): number {
+  if (step === "seen") return 0;
+  if (step === "1h") return 1;
+  if (step === "4h") return 2;
+  if (step === "12h") return 3;
+  const m = /^day-([1-9][0-9]*)$/.exec(String(step));
+  return m ? 3 + Number(m[1]) : -1;
+}
+
+// ---- keys ----
+
+// A step name as it appears in a key: outside [A-Za-z0-9._-] becomes "-", at most 64 characters, "paused" when nothing is left.
+export function sanitizeStep(name: string): string {
+  const s = String(name ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, STEP_MAX).replace(/-+$/g, "");
+  return s === "" ? "paused" : s;
+}
+
+export function pausedRunKey(runId: string, stepName: string): string {
+  return `${runId}:${sanitizeStep(stepName)}`;
+}
+
+export function stepPartOfKey(key: string): string {
+  const at = key.indexOf(":");
+  return at < 0 ? "" : key.slice(at + 1);
+}
+
+export function stalledCardKey(itemKey: string): string {
+  return `${CARD_PREFIX}${itemKey}`;
+}
+
+// One line: the step, then the error line, with every break and tab turned into a space. At most 240 characters.
+export function oneLineDetail(stepName: string, errorLine: string): string {
+  const head = String(stepName ?? "").replace(/\s+/g, " ").trim();
+  const err = String(errorLine ?? "").replace(/\s+/g, " ").trim();
+  const text = err === "" ? head : `${head}: ${err}`;
+  return text.slice(0, DETAIL_MAX);
+}
+
+// ---- parsers (strict JSON: anything else throws, and the caller logs a fail-soft row) ----
+
+function parseJsonArray(text: string, what: string): any[] {
+  const parsed = JSON.parse(String(text).trim());
+  if (!Array.isArray(parsed)) throw new Error(`${what} did not return a JSON array`);
+  return parsed;
+}
+
+export function parsePausedRuns(text: string): PausedRun[] {
+  const out: PausedRun[] = [];
+  for (const r of parseJsonArray(text, "t3 workflow list --json")) {
+    if (!r || typeof r !== "object" || r.status !== "paused") continue;
+    const id = String(r.runId ?? r.id ?? "");
+    if (id === "") continue;
+    const pauses = Number.isInteger(r.pauses) && r.pauses >= 0 ? r.pauses : Number.parseInt(String(r.pauses ?? "0"), 10) || 0;
+    out.push({ id, name: String(r.workflow ?? r.name ?? "?"), pauses, detail: typeof r.detail === "string" ? r.detail : "" });
+  }
+  return out;
+}
+
+// The open decision cards that name an item: by `request.data.item`, or by a `stalled-<item>` key for cards opened before the field existed.
+export function parseDecisionCards(text: string): Map<string, { runId: string; cardKey: string }> {
+  const out = new Map<string, { runId: string; cardKey: string }>();
+  for (const q of parseJsonArray(text, "t3 workflow questions --kind decision --json")) {
+    const data = q?.request?.data ?? {};
+    const cardKey = String(data.key ?? "");
+    let item = typeof data.item === "string" ? data.item.trim() : "";
+    if (item === "" && cardKey.startsWith(CARD_PREFIX)) item = cardKey.slice(CARD_PREFIX.length).trim();
+    if (item === "") continue;
+    out.set(item, { runId: String(q.runId ?? ""), cardKey });
+  }
+  return out;
+}
+
+// ---- II-1: rebuild what the file held, from the log rows of one key ----
+
+// Reads every open-items row, in file order, into one entry per key. An open-cleared row resets its key. `firstSightState` is "delivered" once any owner message reached the
+// owner (a first sight or a later step: a step is only sent after the first sight), "failed" when the first sight's send failed, and "untold" otherwise.
+export function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<string, LogInfo> {
+  const out = new Map<string, LogInfo>();
+  const blank = (): LogInfo => ({ firstSeen: "", lastStep: "seen", lastStepAt: "", carded: false, firstSightState: "untold", toldCount: 0, toldTo: [] });
+  for (const row of rows) {
+    if (row.stage !== "open-items" || typeof row.key !== "string") continue;
+    const key = row.key;
+    const action = String(row.action ?? "");
+    const utc = String(row.utc ?? "");
+    if (action === "open-cleared") {
+      out.delete(key);
+      continue;
+    }
+    if (!LOG_ACTIONS.includes(action)) continue;
+    const e = out.get(key) ?? blank();
+    out.set(key, e);
+    if (action === "open-seen") {
+      if (e.firstSeen === "") e.firstSeen = utc;
+    } else if (action === "open-told") {
+      const reason = String(row.reason ?? "");
+      if (row.delivered === true) {
+        e.toldCount += 1;
+        const to = Array.isArray(row.to) ? row.to : [];
+        for (const t of to) if (typeof t === "string" && t !== "" && !e.toldTo.includes(t)) e.toldTo.push(t);
+        if (stepRank(String(row.step)) > stepRank(e.lastStep)) {
+          e.lastStep = String(row.step);
+          e.lastStepAt = utc;
+        }
+        if (["first-sight", "ladder", "ladder+pause-count-rose", "pause-count-rose"].includes(reason)) e.firstSightState = "delivered";
+      } else if (reason === "first-sight" && e.firstSightState === "untold") {
+        e.firstSightState = "failed";
+      } else if (reason === "suppressed-card-open" && stepRank(String(row.step)) > stepRank(e.lastStep)) {
+        e.lastStep = String(row.step);
+        e.lastStepAt = utc;
+      }
+    } else if (action === "open-carded") {
+      e.carded = true;
+      const ageMs = typeof row.ageMs === "number" ? row.ageMs : 0;
+      if (row.source === "ladder" || ageMs >= LADDER.step12h) {
+        const step = ladderStep(Math.max(LADDER.step12h, ageMs));
+        if (stepRank(step) > stepRank(e.lastStep)) {
+          e.lastStep = step;
+          e.lastStepAt = utc;
+        }
+      }
+    }
+  }
+  for (const [key, e] of out) if (e.firstSeen === "") out.delete(key);
+  return out;
+}
+
+// ---- classifiers ----
+
+const firstLine = (text: string): string => String(text ?? "").trim().split("\n")[0].slice(0, 160);
+
+// `t3 workflow show <id> --json`: ok (a JSON object), not-found (the run is gone), or an error (a timeout, a missing binary, any other exit or bad JSON).
+export function classifyShowResult(res: CommandResult | null | undefined): ShowResult {
+  if (!res) return { kind: "error", detail: "no result from t3 workflow show" };
+  const stdout = String(res.stdout ?? "");
+  const stderr = String(res.stderr ?? "");
+  if (res.code === 0 && !res.timedOut) {
+    try {
+      const data = JSON.parse(stdout.trim());
+      if (data && typeof data === "object" && !Array.isArray(data)) return { kind: "ok", data };
+    } catch {
+      // not JSON: an error below
+    }
+    return { kind: "error", detail: "t3 workflow show did not return a JSON object" };
+  }
+  if (res.code !== null && !res.timedOut && /was not found|not found/i.test(`${stderr}\n${stdout}`)) return { kind: "not-found", detail: firstLine(stderr || stdout) };
+  if (res.timedOut) return { kind: "error", detail: "t3 workflow show timed out" };
+  if (res.code === null) return { kind: "error", detail: "could not run t3" };
+  return { kind: "error", detail: `t3 workflow show exit ${res.code}: ${firstLine(stderr)}` };
+}
+
+// Whether a tracked paused-run item has cleared. An error keeps it (fail closed). A missing run, an ended run or a passed step clears it.
+export function isPausedItemCleared(showRes: ShowResult, stepPart: string): { cleared: boolean; keepUnchanged?: boolean; reason?: string; error?: string } {
+  if (showRes.kind === "error") return { cleared: false, keepUnchanged: true, error: showRes.detail };
+  if (showRes.kind === "not-found") return { cleared: true, reason: "run-missing" };
+  const run = showRes.data.run ?? showRes.data;
+  const steps = Array.isArray(showRes.data.steps) ? showRes.data.steps : [];
+  if (String(run?.endedAt ?? "") !== "" || ENDED_STATUSES.includes(String(run?.status ?? ""))) return { cleared: true, reason: "run-ended" };
+  if (steps.some((s: any) => s && sanitizeStep(String(s.name ?? "")) === stepPart && s.status === "completed")) return { cleared: true, reason: "step-completed" };
+  return { cleared: false, keepUnchanged: true };
+}
+
+// The failed step of a paused run (the last step that failed or paused), its attempts, its error line, and the thread the run reports to (the `resolve-thread` step result).
+export function extractPausedStep(showData: any, listDetail: string): { stepName: string; attempts: number; errorLine: string; resolveThreadId: string } {
+  const steps = Array.isArray(showData?.steps) ? showData.steps : [];
+  let failed: any = undefined;
+  for (const s of steps) if (s && (s.status === "failed" || s.status === "paused")) failed = s;
+  const stepName = String(failed?.name ?? "") || String(listDetail ?? "") || "paused";
+  const attempts = Number(failed?.attempts ?? 0) || 0;
+  const errorLine = String(failed?.detail ?? "") || String(listDetail ?? "");
+  const resolve = steps.find((s: any) => s && s.name === "resolve-thread");
+  const resolveThreadId = String(resolve?.result?.threadId ?? "").trim();
+  return { stepName, attempts, errorLine, resolveThreadId };
+}
+
+// Whether `t3 workflow start decision` opened (or is already holding) a card. Failures are rejected first: exit 0 with status paused, status failed or outcome off-undelivered is not a card.
+export function classifyDecisionStart(res: CommandResult | null | undefined): { ok: boolean; detail: string } {
+  if (!res || res.code !== 0 || res.timedOut) return { ok: false, detail: firstLine(res?.stderr ?? "") || "t3 workflow start decision failed" };
+  let obj: any;
+  try {
+    obj = JSON.parse(String(res.stdout ?? "").trim());
+  } catch {
+    return { ok: false, detail: "t3 workflow start decision did not return JSON" };
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { ok: false, detail: "t3 workflow start decision did not return a JSON object" };
+  const run = obj.run ?? obj;
+  const status = String(run.status ?? "");
+  const outcome = String(run.result?.outcome ?? "");
+  if (status === "paused" || status === "failed" || outcome === "off-undelivered") return { ok: false, detail: `decision run ${status || outcome}` };
+  const accepted = outcome === "off" || ((status === "running" || status === "waiting") && !run.endedAt) || ["completed", "cancelled", "stopped", "skipped"].includes(status);
+  return accepted ? { ok: true, detail: "" } : { ok: false, detail: `decision run status ${status || "unknown"}` };
+}
+
+// ---- messages and the card (pure builders) ----
+
+const hours = (ms: number): string => `${Math.floor(ms / HOUR_MS)} h ${Math.floor((ms % HOUR_MS) / 60_000)} min`;
+
+function commandLines(runId: string): string {
+  return `  t3 workflow resume ${runId}\n  t3 workflow cancel ${runId}`;
+}
+
+// The first message: the run, the step, the attempts, the pause count, the error line, and the two commands that clear it.
+export function firstSightMessage(item: { workflow: string | null; runId: string | null; key: string; detail: string }, attempts: number, pauses: number, pausedAgain: boolean, step: string): string {
+  const runId = item.runId ?? "";
+  const head = pausedAgain ? `Your paused run paused again (pause ${pauses}).` : "Your run is paused.";
+  return [
+    head,
+    `Run: ${item.workflow ?? "?"} ${runId}`,
+    `Step: ${step}`,
+    `Attempts: ${attempts}`,
+    `Error: ${item.detail}`,
+    "Resume it, cancel it, or say in one line why neither. Do not wait for the Coordinator:",
+    commandLines(runId),
+  ].join("\n");
+}
+
+// The repeat message at a ladder step, or with a pause that rose. The Coordinator copy carries the item key to paste into a card.
+export function reminderMessage(
+  item: { workflow: string | null; runId: string | null; key: string; detail: string },
+  step: string,
+  ageMs: number,
+  toldCount: number,
+  opts: { forCoordinator: boolean; pauseRose?: { attempts: number; pauses: number; errorLine: string } },
+): string {
+  const runId = item.runId ?? "";
+  const lines = [`Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${hours(ageMs)}. This is reminder ${toldCount + 1}.`];
+  if (opts.pauseRose) {
+    lines.push(`It paused again (pause ${opts.pauseRose.pauses}, attempts ${opts.pauseRose.attempts}). Error: ${opts.pauseRose.errorLine}`);
+  } else {
+    lines.push(`Error: ${item.detail}`);
+  }
+  lines.push("What clears it: resume it, cancel it, or say why neither in one line:", commandLines(runId));
+  if (opts.forCoordinator) lines.push(`The owner has been told. Item: ${item.key} (paste this key into the card if you open one by hand: "item":"${item.key}").`);
+  return lines.join("\n");
+}
+
+// The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason). No "leave it".
+export function stalledCardPayload(
+  item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string },
+  ageMs: number,
+  toldCount: number,
+  toldTo: string[],
+  replyThreadId: string,
+): { key: string; item: string; decision: string; recommendation: string; choices: Array<{ value: string; description: string }>; replyThreadId: string; urgent: boolean } {
+  const told = toldTo.length > 0 ? toldTo.join(", ") : "nobody";
+  return {
+    key: stalledCardKey(item.key),
+    item: item.key,
+    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${item.firstSeen} (${hours(ageMs)} ago). Told ${toldCount} time${toldCount === 1 ? "" : "s"}; last told: ${told}.`,
+    recommendation: "Resume it once more, or cancel it. The answer goes to the thread that owns the run.",
+    choices: [
+      { value: "resume", description: "Resume the run once more" },
+      { value: "cancel", description: "Cancel the run" },
+    ],
+    replyThreadId,
+    urgent: false,
+  };
+}
+
+// ---- the thin I/O layer ----
+
+// Which thread is told about a run: its `resolve-thread` thread when that is open, else the Coordinator. Returns "coordinator" for "no thread", settled, archived or missing.
+function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: OpenDeps): Promise<string> {
+  return (async () => {
+    const bare = (id: string) => id.trim().replace(/^mcp:/, "");
+    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return "coordinator";
+    const res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
+    if (res.code !== 0 || res.timedOut) return "coordinator";
+    try {
+      const data = JSON.parse(String(res.stdout).trim());
+      const thread = data?.thread ?? data;
+      if (!thread || typeof thread !== "object") return "coordinator";
+      if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return "coordinator";
+      return resolveThreadId;
+    } catch {
+      return "coordinator";
+    }
+  })();
+}
+
+function readJsonlRows(file: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  const rows: Array<Record<string, unknown>> = [];
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes('"open-')) continue; // the fast filter: only the open-item rows are parsed
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === "object") rows.push(row);
+    } catch {
+      // a damaged line is skipped
+    }
+  }
+  return rows;
+}
+
+function readItems(file: string): { items: Record<string, OpenItem> } {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (raw && typeof raw === "object" && raw.items && typeof raw.items === "object" && !Array.isArray(raw.items)) return { items: raw.items as Record<string, OpenItem> };
+  } catch {
+    // no file, or a damaged one: the log rebuilds what it held
+  }
+  return { items: {} };
+}
+
+function writeItems(file: string, nowIso: string, items: Record<string, OpenItem>): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: nowIso, items }, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
+// One scan of the open items. Never throws: every failure is a log row and a result (the watchdog step must not pause).
+export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
+  return (async (): Promise<OpenResult> => {
+    const nowIso = new Date(now).toISOString();
+    const result: OpenResult = { ok: true, detail: "", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => {
+      try {
+        deps.appendWorkflowRow({ workflow: "watchdog-hourly", run: "watchdog-hourly", stage: "open-items", action, outcome, ...extra });
+      } catch {
+        // a log that cannot be written never changes the scan
+      }
+    };
+    try {
+      const { items } = readItems(deps.openItemsPath);
+      // Entries of other kinds (gates, finished leads: later steps) are kept as they are.
+      const others: Record<string, OpenItem> = {};
+      const mine: Record<string, OpenItem> = {};
+      for (const [k, v] of Object.entries(items)) (v && v.kind === "paused-run" ? (mine[k] = v) : (others[k] = v));
+
+      // 1. paused runs as T3 reports them (a file seam for tests, else the CLI); the strict JSON read fails soft.
+      let pausedText = "";
+      try {
+        if (deps.t3PausedListFile !== "") pausedText = fs.readFileSync(deps.t3PausedListFile, "utf8");
+        else {
+          const res = await deps.runCmd(deps.t3Bin, ["workflow", "list", "--status", "paused", "--json"], { timeout: 5000 });
+          if (res.code !== 0 || res.timedOut) throw new Error(`t3 workflow list exit ${res.code}${res.timedOut ? " (timed out)" : ""}`);
+          pausedText = res.stdout;
+        }
+      } catch (err) {
+        log("open-list-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "paused list unavailable";
+        return result;
+      }
+      let paused: PausedRun[];
+      try {
+        paused = parsePausedRuns(pausedText);
+      } catch (err) {
+        log("open-list-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "paused list is not JSON";
+        return result;
+      }
+      // A run waiting on an unanswered wrapper question is a gate (S2), not a paused run: it is left out here, as the watchdog always did.
+      const pending = deps.pendingAsks();
+      paused = paused.filter((r) => (pending.get(`${r.name}|${r.detail}`) ?? 0) <= 0);
+
+      // Nothing paused and nothing tracked: a healthy tick writes nothing and asks nothing more.
+      if (paused.length === 0 && Object.keys(mine).length === 0) return result;
+
+      // 2. open decision cards that name an item (a file seam for tests, else the CLI).
+      let cards: Map<string, { runId: string; cardKey: string }>;
+      try {
+        const text = deps.t3QuestionsFile !== "" ? fs.readFileSync(deps.t3QuestionsFile, "utf8") : (await deps.runCmd(deps.t3Bin, ["workflow", "questions", "--kind", "decision", "--json"], { timeout: 5000 })).stdout;
+        cards = parseDecisionCards(text);
+      } catch (err) {
+        log("open-questions-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
+        result.ok = false;
+        result.detail = "cards unavailable";
+        return result;
+      }
+
+      const coordinatorThreadId = deps.readThreadId().threadId;
+      let logInfoCache: Map<string, LogInfo> | null = null;
+      const logFor = (key: string): LogInfo | undefined => {
+        if (logInfoCache === null) logInfoCache = reconstructFromLog(readJsonlRows(deps.logPath));
+        return logInfoCache.get(key);
+      };
+
+      // 3. inspect every paused run first: its key, its failed step and its owner.
+      const showCache = new Map<string, ShowResult>();
+      const erroredRunIds = new Set<string>();
+      const live: Array<{ run: PausedRun; stepName: string; attempts: number; errorLine: string; resolveThreadId: string; key: string; showData: any }> = [];
+      const liveKeys = new Set<string>();
+      for (const run of paused) {
+        const show = classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", run.id, "--json"], { timeout: 5000 }));
+        showCache.set(run.id, show);
+        if (show.kind !== "ok") {
+          erroredRunIds.add(run.id);
+          log("open-show-error", "skipped-transient", { runId: run.id, detail: show.detail });
+          continue;
+        }
+        const step = extractPausedStep(show.data, run.detail);
+        const key = pausedRunKey(run.id, step.stepName);
+        liveKeys.add(key);
+        live.push({ run, ...step, key, showData: show.data });
+      }
+
+      // 4. tracked items that are no longer paused: cleared only when T3 shows it (run ended, run gone, step passed); an error keeps them.
+      for (const [key, item] of Object.entries(mine)) {
+        if (liveKeys.has(key)) continue;
+        if (item.runId && erroredRunIds.has(item.runId)) continue;
+        if (!item.runId) continue;
+        if (!showCache.has(item.runId)) showCache.set(item.runId, classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", item.runId, "--json"], { timeout: 5000 })));
+        const verdict = isPausedItemCleared(showCache.get(item.runId)!, stepPartOfKey(key));
+        if (verdict.cleared) {
+          const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
+          delete mine[key];
+          result.cleared += 1;
+          log("open-cleared", "cleared", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, reason: verdict.reason, ageMs, carded: item.carded });
+        } else if (verdict.error) {
+          log("open-show-error", "skipped-transient", { key, runId: item.runId, detail: verdict.error });
+        }
+      }
+
+      // 5. each live paused run: state, ladder, notices, card.
+      for (const entry of live) {
+        const { run, key, attempts, errorLine, resolveThreadId } = entry;
+        const owner = await ownerOf(resolveThreadId, coordinatorThreadId, deps);
+        const detail = oneLineDetail(entry.stepName, errorLine);
+        let item = mine[key];
+        if (item) {
+          item.detail = detail;
+          item.owner = owner;
+        } else {
+          const info = logFor(key);
+          if (info && info.firstSeen !== "") {
+            // II-1: the file was lost; the log gives the first sight, the last step and the card mark, and this pause count counts as told.
+            item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: info.firstSeen, lastStep: info.lastStep, lastStepAt: info.lastStepAt || info.firstSeen, toldPauseCount: info.firstSightState === "delivered" ? Math.max(1, run.pauses) : 0, owner, carded: info.carded };
+          } else {
+            item = { kind: "paused-run", key, runId: run.id, workflow: run.name, detail, firstSeen: nowIso, lastStep: "seen", lastStepAt: nowIso, toldPauseCount: 0, owner, carded: false };
+            log("open-seen", "seen", { key, kind: "paused-run", runId: run.id, itemWorkflow: run.name, owner, ageMs: 0 });
+          }
+          mine[key] = item;
+        }
+        result.tracked += 1;
+        const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
+        const currentStep = ladderStep(ageMs);
+
+        // A card naming this item is open: nothing is sent about it, and steps that pass meanwhile count as sent.
+        const card = cards.get(key);
+        if (card) {
+          if (!item.carded) {
+            item.carded = true;
+            result.carded += 1;
+            log("open-carded", "carded", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, source: "external", cardKey: card.cardKey, ageMs });
+          }
+          if (stepRank(currentStep) > stepRank(item.lastStep)) {
+            log("open-told", "suppressed", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step: currentStep, to: [], reason: "suppressed-card-open", ageMs, delivered: false });
+            item.lastStep = currentStep;
+            item.lastStepAt = nowIso;
+          }
+          if (run.pauses > item.toldPauseCount) {
+            log("open-told", "suppressed", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step: item.lastStep, to: [], reason: "suppressed-card-open-pause-rise", pauses: run.pauses, ageMs, delivered: false });
+            item.toldPauseCount = run.pauses;
+          }
+          continue;
+        }
+        // The switch: STEWARD_WATCHDOG_OPEN=0 sends nothing and opens nothing; the list and the rows go on, and first sight stays untold for when it is switched back on.
+        if (deps.openDisabled) continue;
+
+        const needsFirstSight = item.toldPauseCount === 0 && item.lastStep === "seen";
+        const stepAdvanced = stepRank(currentStep) > stepRank(item.lastStep);
+        const pauseRose = !needsFirstSight && run.pauses > item.toldPauseCount;
+        const toldInfo = (): { count: number; to: string[] } => {
+          const info = logFor(key);
+          return { count: info?.toldCount ?? 0, to: info?.toldTo ?? [] };
+        };
+
+        // Sends one message to each target (one per thread: an owner that is the Coordinator is one target). Logs the delivered recipients and the failed ones on separate rows.
+        // An empty Coordinator thread id is never sent to: it is a failed target with its reason, and the scan goes on.
+        const isOwner = (role: string): boolean => role === "owner" || item.owner === "coordinator";
+        const deliver = async (targets: Array<{ role: string; threadId: string }>, build: (forCoordinator: boolean) => string, reason: string, step: string): Promise<{ delivered: string[]; ownerDelivered: boolean }> => {
+          const delivered: string[] = [];
+          const failed: Array<{ role: string; threadId: string; detail: string }> = [];
+          let ownerDelivered = false;
+          const unique = targets.filter((t, i) => targets.findIndex((u) => u.threadId === t.threadId) === i);
+          for (const t of unique) {
+            if (t.threadId === "") {
+              failed.push({ role: t.role, threadId: "", detail: "no Coordinator thread id" });
+              continue;
+            }
+            const res = await deps.sendToThread(t.threadId, build(t.role === "coordinator"));
+            if (res.ok) {
+              delivered.push(t.threadId);
+              if (isOwner(t.role)) ownerDelivered = true;
+            } else failed.push({ role: t.role, threadId: t.threadId, detail: res.detail });
+          }
+          if (delivered.length > 0) log("open-told", "told", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: delivered, reason, ageMs, delivered: true, pauses: run.pauses });
+          if (failed.length > 0) log("open-told", "delivery-error", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: [], failedTo: failed, reason, ageMs, delivered: false });
+          if (delivered.length > 0) result.sent += 1;
+          return { delivered, ownerDelivered };
+        };
+        const ownerTarget = { role: "owner", threadId: item.owner === "coordinator" ? coordinatorThreadId : item.owner };
+        const coordinatorTarget = { role: "coordinator", threadId: coordinatorThreadId };
+
+        if (stepRank(currentStep) >= stepRank("12h") && !item.carded) {
+          // Branch 1: the 12 h card, opened once. A failed start is retried next scan.
+          const told = toldInfo();
+          const payload = stalledCardPayload(item, ageMs, told.count, told.to, item.owner === "coordinator" ? coordinatorThreadId : item.owner);
+          const started = classifyDecisionStart(await deps.runCmd(deps.t3Bin, ["workflow", "start", "decision", "--key", stalledCardKey(key), "--json", "--input", JSON.stringify(payload)], { timeout: 15000 }));
+          if (started.ok) {
+            item.carded = true;
+            item.lastStep = currentStep;
+            item.lastStepAt = nowIso;
+            item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
+            result.carded += 1;
+            log("open-carded", "carded", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, source: "ladder", cardKey: stalledCardKey(key), ageMs });
+          } else {
+            log("open-card-error", "retry-next-scan", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, detail: started.detail, ageMs });
+          }
+        } else if (needsFirstSight && currentStep === "seen") {
+          // Branch 2: first sight, to the owner only.
+          const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, false, entry.stepName), "first-sight", "seen");
+          if (sent.ownerDelivered) {
+            item.toldPauseCount = Math.max(1, run.pauses);
+            item.lastStepAt = nowIso;
+          }
+        } else if (stepAdvanced) {
+          // Branch 3: a ladder step. 1 h to the owner; 4 h, 12 h (card closed) and day-N to the owner and the Coordinator. A pause that rose in the same scan is in the same message.
+          const targets = stepRank(currentStep) === 1 ? [ownerTarget] : [ownerTarget, coordinatorTarget];
+          const told = toldInfo();
+          const pauseRose2 = pauseRose ? { attempts, pauses: run.pauses, errorLine } : undefined;
+          const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, told.count, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep);
+          if (sent.delivered.length > 0) {
+            item.lastStep = currentStep;
+            item.lastStepAt = nowIso;
+          }
+          if (sent.ownerDelivered) item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
+        } else if (pauseRose) {
+          // Branch 4: the pause count rose, with no ladder step: the owner is told at once.
+          const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, true, entry.stepName), "pause-count-rose", item.lastStep);
+          if (sent.ownerDelivered) {
+            item.toldPauseCount = run.pauses;
+            item.lastStepAt = nowIso;
+          }
+        }
+      }
+
+      // 6. the file: every paused-run item, and the other kinds unchanged.
+      writeItems(deps.openItemsPath, nowIso, { ...others, ...mine });
+      result.tracked = Object.keys(mine).length;
+      return result;
+    } catch (err) {
+      log("open-list-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
+      return { ok: false, detail: firstLine(String((err as Error).message ?? err)), tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+  })();
+}
+
+export { LADDER as LADDER_MS };
