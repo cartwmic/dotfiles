@@ -82,6 +82,11 @@ data:
   # workGlmModelId: "<model-id>"
   # workAwsProfile: "<aws-profile>"
   # workDevportalMcpUrlRef: "op://<vault>/<item>/credential"
+  # Optional (docs/profiles.md, "Work LLM gateway in Pi"): set all three to enable the work-llm Pi provider.
+  # The key lives in 1Password; its op:// reference stays in this file, never in the repo.
+  # workLlmBaseUrl: "https://llm-gateway.example/v1"
+  # workLlmClaudeBaseUrl: "https://llm-gateway.example"
+  # workLlmKeyRef: "op://<vault>/<item>/credential"
   # personal profile (required; a missing key fails the render and names it):
   # rustdesk: {server: "192.0.2.1"}
   # sshHosts:

@@ -23,6 +23,21 @@
 {{-   $workGlmModel := dict "id" .workGlmModelId "name" "Work GLM 5.3 Flash" "contextWindow" 1048576 "maxTokens" 131072 "input" (list "text") "reasoning" true "cost" $workGlmCost -}}
 {{-   $workGlm = dict "baseUrl" .workGlmBaseUrl "api" "anthropic-messages" "authHeader" true "compat" (dict "allowEmptySignature" true) "apiKey" "$WORK_GLM_API_KEY" "models" (list $workGlmModel) -}}
 {{- end -}}
+{{- /* The work LLM gateway, work profile only, and only when all three local data keys are set: the Responses API base (workLlmBaseUrl, ends in /v1), the Anthropic Messages base (workLlmClaudeBaseUrl) and the key's 1Password reference (workLlmKeyRef). One provider; each model carries its own api and baseUrl (and compat for the Claude ones), the layout the claude-compat provider above already uses. The key is read once at pi's launch (dot_local/bin/private_executable_pi.tmpl) and handed over as WORK_LLM_API_KEY, which models.json names as "$WORK_LLM_API_KEY": pi resolves a per-request !command apiKey under a hard 10 s timeout, so a machine stall would kill the read mid-turn (docs/profiles.md, "Work LLM gateway in Pi"). Hostnames and the key reference are machine data and come from local data, never this repo. */ -}}
+{{- $workLlm := dict -}}
+{{- if and (eq .profile "axon-work-computer") (hasKey . "workLlmBaseUrl") (hasKey . "workLlmClaudeBaseUrl") (hasKey . "workLlmKeyRef") -}}
+{{-   $gptTlm := dict "off" nil "minimal" nil "xhigh" "xhigh" -}}
+{{-   $claudeTlm := dict "off" nil "minimal" nil "xhigh" "xhigh" "max" "max" -}}
+{{-   $haikuTlm := dict "minimal" nil "xhigh" "xhigh" "max" "max" -}}
+{{-   $claudeCompat := dict "supportsTemperature" false "forceAdaptiveThinking" true -}}
+{{-   $workLlmModels := list
+        (dict "id" "openai/gpt-6.2-sol" "name" "GPT-6.2 Sol (work gateway)" "reasoning" true "input" (list "text" "image") "contextWindow" 272000 "maxTokens" 128000 "thinkingLevelMap" $gptTlm "cost" (dict "input" 2 "output" 10 "cacheRead" 0.1 "cacheWrite" 2.5) "api" "openai-responses" "baseUrl" .workLlmBaseUrl)
+        (dict "id" "openai/gpt-6.2-astra" "name" "GPT-6.2 Astra (work gateway)" "reasoning" true "input" (list "text" "image") "contextWindow" 272000 "maxTokens" 128000 "thinkingLevelMap" $gptTlm "cost" (dict "input" 8 "output" 40 "cacheRead" 0.4 "cacheWrite" 10) "api" "openai-responses" "baseUrl" .workLlmBaseUrl)
+        (dict "id" "claude-sonnet-5-5" "name" "Claude Sonnet 5.5 (work gateway)" "reasoning" true "input" (list "text" "image") "contextWindow" 1000000 "maxTokens" 128000 "thinkingLevelMap" $claudeTlm "cost" (dict "input" 2.2 "output" 11 "cacheRead" 0.11 "cacheWrite" 2.75) "api" "anthropic-messages" "baseUrl" .workLlmClaudeBaseUrl "compat" $claudeCompat)
+        (dict "id" "claude-opus-5-5" "name" "Claude Opus 5.5 (work gateway)" "reasoning" true "input" (list "text" "image") "contextWindow" 1000000 "maxTokens" 128000 "thinkingLevelMap" $claudeTlm "cost" (dict "input" 4.4 "output" 22 "cacheRead" 0.22 "cacheWrite" 5.5) "api" "anthropic-messages" "baseUrl" .workLlmClaudeBaseUrl "compat" $claudeCompat)
+        (dict "id" "claude-haiku-5-5" "name" "Claude Haiku 5.5 (work gateway)" "reasoning" true "input" (list "text" "image") "contextWindow" 1000000 "maxTokens" 128000 "thinkingLevelMap" $haikuTlm "cost" (dict "input" 0.11 "output" 0.55 "cacheRead" 0.011 "cacheWrite" 0.1375) "api" "anthropic-messages" "baseUrl" .workLlmClaudeBaseUrl "compat" $claudeCompat) -}}
+{{-   $workLlm = dict "name" "Work LLM" "baseUrl" .workLlmBaseUrl "api" "openai-responses" "apiKey" "$WORK_LLM_API_KEY" "models" $workLlmModels -}}
+{{- end -}}
 {
   "providers": {
     "deepseek": {
@@ -219,6 +234,9 @@
 {{- end }}
 {{- if $workGlm }},
     "work-glm": {{ $workGlm | toPrettyJson }}
+{{- end }}
+{{- if $workLlm }},
+    "work-llm": {{ $workLlm | toPrettyJson }}
 {{- end }}
   }
 }
