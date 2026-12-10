@@ -1414,7 +1414,7 @@ const defectFailure = { _tag: 'Failure', cause: 'TypeError: Cannot read properti
 const dieObject = { _tag: 'Failure', cause: { _tag: 'Die', defect: 'boom' } };
 
 function reset() {
-  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl'), path.join(opsDir, 'open-items.json')]) fs.rmSync(f, { force: true });
+  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl'), path.join(opsDir, 'open-items.json'), path.join(opsDir, 'open-items.lock')]) fs.rmSync(f, { force: true });
   fs.writeFileSync(t3EnvListFile, '[]');
   process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
   fs.writeFileSync(t3ListFile, '');

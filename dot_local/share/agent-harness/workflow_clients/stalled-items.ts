@@ -430,18 +430,59 @@ function writeItems(file: string, nowIso: string, items: Record<string, OpenItem
   fs.renameSync(tmp, file);
 }
 
-// One scan of the open items. Never throws: every failure is a log row and a result (the watchdog step must not pause).
-export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
+// One row in the workflow log, under the watchdog's envelope. A log that cannot be written never changes the scan.
+function openRow(deps: OpenDeps, action: string, outcome: string, extra: Record<string, unknown> = {}): void {
+  try {
+    deps.appendWorkflowRow({ workflow: "watchdog-hourly", run: "watchdog-hourly", stage: "open-items", action, outcome, ...extra });
+  } catch {
+    // a log that cannot be written never changes the scan
+  }
+}
+
+// The lock beside open-items.json. A manual start and the 10-minute tick are separate T3 runs, and T3 runs two of one workflow at once (proved on an
+// isolated t3 serve), so two scans can overlap. The lock holds the time it was taken; a lock older than LOCK_STALE_MS is from a scan that died, and is taken over.
+// There is no process check: the T3 server is one long-lived process, so a PID would say nothing about a scan.
+const LOCK_STALE_MS = 120_000;
+function lockAgeMs(lockPath: string, nowMs: number): number {
+  try {
+    const utc = Date.parse(JSON.parse(fs.readFileSync(lockPath, "utf8")).utc);
+    if (Number.isFinite(utc)) return nowMs - utc;
+  } catch {
+    // an unreadable lock is aged by its file time below
+  }
+  try {
+    return nowMs - fs.statSync(lockPath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+// Takes the lock: true when this scan holds it, false when a fresh lock is held by another scan. A stale lock is removed once and taken again.
+function takeLock(lockPath: string, nowMs: number): boolean {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, JSON.stringify({ utc: new Date(nowMs).toISOString() }) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (lockAgeMs(lockPath, nowMs) <= LOCK_STALE_MS) return false;
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  return false;
+}
+
+// One scan of the open items, one at a time (processOpenItems takes the lock). Never throws: every failure is a log row and a result (the watchdog step must not pause).
+function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
   return (async (): Promise<OpenResult> => {
     const nowIso = new Date(now).toISOString();
     const result: OpenResult = { ok: true, detail: "", tracked: 0, sent: 0, carded: 0, cleared: 0 };
-    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => {
-      try {
-        deps.appendWorkflowRow({ workflow: "watchdog-hourly", run: "watchdog-hourly", stage: "open-items", action, outcome, ...extra });
-      } catch {
-        // a log that cannot be written never changes the scan
-      }
-    };
+    const log = (action: string, outcome: string, extra: Record<string, unknown> = {}) => openRow(deps, action, outcome, extra);
     try {
       const { items } = readItems(deps.openItemsPath);
       // Entries of other kinds (gates, finished leads: later steps) are kept as they are.
@@ -664,6 +705,29 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
     } catch (err) {
       log("open-list-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
       return { ok: false, detail: firstLine(String((err as Error).message ?? err)), tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+  })();
+}
+
+// The one entry point: take the lock, run one scan, release the lock. A second scan while one runs logs `open-lock-busy` and changes nothing.
+export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResult> {
+  return (async (): Promise<OpenResult> => {
+    const lockPath = path.join(path.dirname(deps.openItemsPath), "open-items.lock");
+    let held = false;
+    try {
+      held = takeLock(lockPath, now);
+    } catch (err) {
+      openRow(deps, "open-lock-error", "skipped-transient", { detail: firstLine(String((err as Error).message ?? err)) });
+      return { ok: false, detail: "open items lock unavailable", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+    if (!held) {
+      openRow(deps, "open-lock-busy", "skipped-concurrent", { detail: "another scan holds open-items.lock" });
+      return { ok: true, detail: "skipped: another scan is running", tracked: 0, sent: 0, carded: 0, cleared: 0 };
+    }
+    try {
+      return await scanItems(now, deps);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
     }
   })();
 }

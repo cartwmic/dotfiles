@@ -393,6 +393,32 @@ scenarios.logGone = async () => {
   return out;
 };
 
+// A lock taken a minute ago by another scan: this scan does nothing, writes nothing and leaves the lock where it is.
+scenarios.lockFresh = async () => {
+  fresh('lock-fresh');
+  pause('r30');
+  const lockPath = path.join(path.dirname(W.openItemsPath), 'open-items.lock');
+  fs.writeFileSync(lockPath, JSON.stringify({ utc: new Date(T0 - MIN).toISOString() }) + '\n');
+  const out = await scan(T0);
+  out.lockStillThere = fs.existsSync(lockPath);
+  out.itemsFileWritten = fs.existsSync(W.openItemsPath);
+  out.rows = openRows();
+  return out;
+};
+
+// A lock from a scan that died three minutes ago: it is taken over, this scan runs, and the lock is removed at the end.
+scenarios.lockStale = async () => {
+  fresh('lock-stale');
+  pause('r31');
+  const lockPath = path.join(path.dirname(W.openItemsPath), 'open-items.lock');
+  fs.writeFileSync(lockPath, JSON.stringify({ utc: new Date(T0 - 3 * MIN).toISOString() }) + '\n');
+  const out = await scan(T0);
+  out.lockStillThere = fs.existsSync(lockPath);
+  out.items = items();
+  out.rows = openRows();
+  return out;
+};
+
 (async () => {
   const out = {};
   for (const name of Object.keys(scenarios)) out[name] = await scenarios[name]();
@@ -611,6 +637,23 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(len(gone["card"]["starts"]), 1)
         self.assertIn("the owner 3 times, the Coordinator 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
         self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
+
+    def test_a_fresh_lock_skips_the_scan_and_writes_nothing(self):
+        lock = self.out["lockFresh"]
+        self.assertTrue(lock["result"]["ok"], "a busy scan is not a failure of the watchdog step")
+        self.assertIn("skipped", lock["result"]["detail"])
+        self.assertEqual(lock["sends"], [])
+        self.assertEqual(lock["starts"], [])
+        self.assertFalse(lock["itemsFileWritten"], "a scan that holds no lock wrote open-items.json")
+        self.assertTrue(lock["lockStillThere"], "a scan removed a lock it did not take")
+        self.assertEqual([r["action"] for r in lock["rows"]], ["open-lock-busy"])
+        self.assertEqual(lock["rows"][0]["outcome"], "skipped-concurrent")
+
+    def test_a_stale_lock_is_taken_over_and_released_at_the_end(self):
+        stale = self.out["lockStale"]
+        self.assertEqual([s["to"] for s in stale["sends"]], ["lead-1"], "a stale lock blocked the scan")
+        self.assertFalse(stale["lockStillThere"], "the scan left its lock behind")
+        self.assertIn("r31:agent-implement", stale["items"])
 
     def test_recovery_reads_the_whole_log_past_16_mb(self):
         rec = self.out["recoverPast16MB"]
