@@ -1,0 +1,21 @@
+{{- /* AGENT-41 run 3: the personal T3 adapter seat instances. Read by modify_settings.json.tmpl (the instances, and the ids it owns) and by modify_client-settings.json.tmpl (picker hiding for the same ids), so the gate and the seat list live here once. Seats come from seats.json: every seat that is not a variant and has a lead, worker or read-only capability (coordinator and homelab-chat are out). A harness counts when it is not claude, has a driver and a prefix, and lists the OS. computer needs macOS or Linux. Container mode owns and wants nothing. Output is JSON: {"owned": [ids], "wanted": {id: {driver, displayName, seat, seat_env, hidden_models}}}, where "wanted" holds only ids whose flag is on and whose seat_env is T3_SEAT or a launch-argument flag (starts with --). Claude is not here: its seat-<id> instances are hand-made in modify_settings.json.tmpl. */ -}}
+{{- $seatsFile := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
+{{- $owned := list }}
+{{- $wanted := dict }}
+{{- if not (includeTemplate "container" . | fromJson).enabled }}
+{{-   range $harness, $ad := $seatsFile.t3_adapters }}
+{{-     if and (ne $harness "claude") $ad.driver $ad.prefix (has $.chezmoi.os $ad.os) }}
+{{-       range $seatName, $seat := $seatsFile.seats }}
+{{-         if and (not (hasKey $seat "variant_of")) (has $seat.capability (list "lead" "worker" "read-only")) }}
+{{-           if or (ne $seatName "computer") (or (eq $.chezmoi.os "darwin") (eq $.chezmoi.os "linux")) }}
+{{-             $owned = append $owned (printf "%s%s" $ad.prefix $seatName) }}
+{{-             if and $ad.enabled (or (eq (toString $ad.seat_env) "T3_SEAT") (hasPrefix "--" (toString $ad.seat_env))) }}
+{{-               $wanted = set $wanted (printf "%s%s" $ad.prefix $seatName) (dict "driver" $ad.driver "displayName" (printf "%s (%s)" (title $harness) $seatName) "seat" $seatName "seat_env" $ad.seat_env "hidden_models" $ad.hidden_models) }}
+{{-             end }}
+{{-           end }}
+{{-         end }}
+{{-       end }}
+{{-     end }}
+{{-   end }}
+{{- end }}
+{{- dict "owned" $owned "wanted" $wanted | toJson }}

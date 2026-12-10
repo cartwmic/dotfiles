@@ -2261,6 +2261,12 @@ class PickerHidingTest(unittest.TestCase):
     CLIENT = "modify_client-settings.json.tmpl"
     SEATS = ["lead", "builder", "planner", "reviewer", "scout", "computer"]
 
+    def test_the_seat_list_is_the_seats_json_seats_that_run_on_a_harness(self):
+        """The templates derive the adapter seats from seats.json (.chezmoitemplates/t3_adapter_seats); SEATS must match that rule."""
+        seats = json.loads(self.POLICY.read_text(encoding="utf-8"))["seats"]
+        derived = sorted(name for name, seat in seats.items() if "variant_of" not in seat and seat["capability"] in ("lead", "worker", "read-only"))
+        self.assertEqual(sorted(self.SEATS), derived)
+
     def test_a_flag_on_hides_each_seat_instances_models_per_instance(self):
         block = json.loads(self.POLICY.read_text(encoding="utf-8"))["t3_adapters"]
         drivers = [h for h, e in block.items() if e["driver"] is not None]
