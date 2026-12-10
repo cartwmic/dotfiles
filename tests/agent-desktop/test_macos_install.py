@@ -401,7 +401,14 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(plistlib.loads(self.plist.read_bytes())["Label"], LABEL)
 
     def test_a_helper_that_cannot_start_or_a_login_item_that_cannot_load_is_a_warning_not_a_failed_apply(self):
-        for extra in ({"FAKE_OPEN_NOOP": "1", "AGENT_DESKTOP_RELAY_START_WAIT": "1"}, {"FAKE_BOOTSTRAP_FAIL": "1"}):
+        # With no helper, the start only waits out its ticks (START_WAIT x 10). The first case puts a `sleep` that returns at once first on
+        # PATH, so that wait costs no clock time; the tick loop still runs to its limit, and the WARN still decides the result.
+        instant = self.tmp / "instant"
+        instant.mkdir()
+        (instant / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (instant / "sleep").chmod(0o755)
+        no_wait = {"FAKE_OPEN_NOOP": "1", "AGENT_DESKTOP_RELAY_START_WAIT": "1", "PATH": "%s:%s" % (instant, self.bin)}
+        for extra in (no_wait, {"FAKE_BOOTSTRAP_FAIL": "1"}):
             with self.subTest(extra=extra):
                 self.fresh_home()
                 r = self.run_step(**extra)
