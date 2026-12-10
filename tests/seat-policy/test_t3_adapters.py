@@ -67,8 +67,8 @@ def adapter_problems(seats):
             continue
         if not (isinstance(e["prefix"], str) and e["prefix"].endswith("-seat-")):
             problems.append("%s: prefix must end in -seat-" % h)
-        if not e["os"] or not set(e["os"]) <= {"linux", "macos"}:
-            problems.append("%s: os must be a non-empty list of linux and macos" % h)
+        if not e["os"] or not set(e["os"]) <= {"linux", "darwin"}:  # the names chezmoi gives .chezmoi.os, which the template compares against
+            problems.append("%s: os must be a non-empty list of linux and darwin" % h)
         if e["seat_env"] not in ("T3_SEAT", "launch_arg"):
             problems.append("%s: seat_env must be T3_SEAT or launch_arg" % h)
         if not e["effort_values"] or e["fast_reader_effort"] not in e["effort_values"]:
@@ -121,6 +121,10 @@ class AdapterDataTest(unittest.TestCase):
 
     def test_an_unknown_key_inside_an_entry_is_refused(self):
         self.assertTrue(broken(lambda s: s["t3_adapters"]["pi"].update(extra=1)))
+
+    def test_an_os_name_chezmoi_never_sets_is_refused(self):
+        # chezmoi reports macOS as "darwin"; "macos" would never match the template's gate
+        self.assertTrue(broken(lambda s: s["t3_adapters"]["pi"].update(os=["macos"])))
 
     def test_an_entry_missing_a_key_is_refused(self):
         self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].pop("hidden_models")))

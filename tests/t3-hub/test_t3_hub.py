@@ -2079,6 +2079,51 @@ class SeatInstanceFlagTest(unittest.TestCase):
         forced = set(self.want_of(WorkModeTest.render_personal(self.scratch_source(claude=True), "linux")))
         self.assertEqual(forced, off)
 
+    @staticmethod
+    def render_mode(source, profile="personal", os_name="linux", container=False):
+        """The modify_settings template from `source` for one profile, OS and container switch. The scratch config holds only the
+        data each mode needs, and every render shares one fixed home, so a render depends on the source alone (the home path is in the script)."""
+        home = Path(tempfile.gettempdir()) / "run3-gate-home"
+        home.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "c.yaml"
+            extra = "  container:\n    enabled: true\n" if container else ""
+            cfg.write_text("data:\n  profile: %s\n%s  hub:\n    enabled: false\n" % (profile, extra))
+            tpl = (Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
+            r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+                                "--destination", str(home), "execute-template", "--override-data",
+                                json.dumps({"chezmoi": {"os": os_name}})],
+                               input=tpl, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
+            assert r.returncode == 0, r.stderr
+            return r.stdout
+
+    ADAPTER_PREFIXES = ("codex-seat-", "agy-seat-", "pi-seat-", "cursor-seat-")
+
+    def test_container_mode_with_every_flag_on_renders_the_same_as_all_off(self):
+        """Container mode (the pod has only Claude) owns and writes nothing for the adapter harnesses, whatever the flags say."""
+        flagged = self.scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
+        off = self.render_mode(REPO, container=True)
+        self.assertEqual(self.render_mode(flagged, container=True), off)
+        self.assertEqual([i for i in WorkModeTest.owned_ids(off) if i.startswith(self.ADAPTER_PREFIXES)], [])
+
+    def test_work_mode_with_every_flag_on_is_byte_identical(self):
+        """The work profile gets no seat instances: its render is the same script whatever the adapter flags are."""
+        flagged = self.scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
+        self.assertEqual(self.render_mode(flagged, profile="axon-work-computer"), self.render_mode(REPO, profile="axon-work-computer"))
+
+    def test_macos_with_every_flag_on_writes_and_owns_no_adapter_instance(self):
+        """Every adapter lists linux only, so on macOS a flag changes nothing: no pi-seat-*, no codex-seat-*, no agy-seat-*."""
+        flagged = self.scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
+        script = self.render_mode(flagged, os_name="darwin")
+        self.assertEqual([k for k in self.want_of(script) if k.startswith(self.ADAPTER_PREFIXES)], [])
+        self.assertEqual([i for i in WorkModeTest.owned_ids(script) if i.startswith(self.ADAPTER_PREFIXES)], [])
+        self.assertEqual(script, self.render_mode(REPO, os_name="darwin"))
+
+    def test_the_claude_entry_forced_on_owns_nothing_either(self):
+        off = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
+        forced = WorkModeTest.owned_ids(WorkModeTest.render_personal(self.scratch_source(claude=True), "linux"))
+        self.assertEqual(forced, off)
+
 
 if __name__ == "__main__":
     unittest.main()

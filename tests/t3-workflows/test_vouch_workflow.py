@@ -1985,5 +1985,67 @@ class VouchSecondRead(unittest.TestCase):
         self.assertIn("2 lines not checked", out["result"]["summary"])
 
 
+# AGENT-41 run 3: builder_small on each harness, fast on and off. Each case names the harness's own effort option and a seat value it allows.
+# Cursor has no instance id yet (its t3_adapters prefix is null), so its builder_small instance maps to no harness and carries no effort option.
+MATRIX = [
+    ("claude", "seat-builder", "effort", "xhigh", "Haiku 5.5 xhigh (via Claude Code)"),
+    ("antigravity", "antigravity", "thought_level", "medium", "Gemini 4 medium (via Antigravity)"),
+    ("pi", "pi", "thinking", "low", "DeepSeek low (via Pi)"),
+    ("codex", "codex", "reasoningEffort", "medium", "GPT medium (via Codex)"),
+    ("cursor", "cursor-seat-builder", None, None, "Cursor (via Cursor)"),
+]
+
+
+def _models_for(td, instance_id, option, value, label):
+    options = [{"id": option, "value": value}] if option else []
+    path = Path(td) / "models.json"
+    path.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": instance_id, "options": options, "label": label}}), encoding="utf-8")
+    return str(path)
+
+
+def _policy_effort(harness):
+    return json.loads(SEATS_POLICY.read_text(encoding="utf-8"))["t3_adapters"][harness]["fast_reader_effort"]
+
+
+class VouchHarnessMatrixTest(unittest.TestCase):
+    def test_fast_off_starts_on_every_harness_and_logs_the_seats_own_effort(self):
+        for harness, instance_id, option, value, label in MATRIX:
+            with tempfile.TemporaryDirectory() as td:
+                out = run_scenario(scenario("m-off-" + harness, {"fast": False}, seat_models=_models_for(td, instance_id, option, value, label)))
+            self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models", harness)
+            start = next(r for r in out["rows"] if r["stage"] == "start")
+            self.assertEqual(start["reader_effort"], value, harness)  # None for cursor: no effort option, and fast: false still starts
+
+    def test_fast_on_starts_at_the_harness_fast_reader_effort_and_cursor_refuses(self):
+        for harness, instance_id, option, value, label in MATRIX:
+            with tempfile.TemporaryDirectory() as td:
+                out = run_scenario(scenario("m-on-" + harness, {"fast": True}, seat_models=_models_for(td, instance_id, option, value, label)))
+            if option is None:
+                self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []), harness)
+                self.assertIn("no effort option", json.dumps(out), harness)
+            else:
+                self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models", harness)
+                start = next(r for r in out["rows"] if r["stage"] == "start")
+                self.assertEqual(start["reader_effort"], _policy_effort(harness), harness)
+
+    def test_a_reader_effort_the_harness_does_not_allow_refuses_before_anything_runs(self):
+        # Pi's effort values are low and high (seats.json t3_adapters.pi), so medium is refused by withEffort
+        with tempfile.TemporaryDirectory() as td:
+            out = run_scenario(scenario("m-pi-medium", {"fast": True, "readerEffort": "medium"}, seat_models=_models_for(td, "pi", "thinking", "low", "DeepSeek low (via Pi)")))
+        self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
+
+    def test_a_missing_policy_file_starts_with_fast_off_and_refuses_with_fast_on(self):
+        for fast in (False, True):
+            sc = scenario("m-nopolicy-%s" % fast, {"fast": fast})
+            sc["seatsPolicy"] = "/nonexistent/seats.json"  # loading never throws; only the fast reader needs the policy
+            out = run_scenario(sc)
+            if fast:
+                self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
+                self.assertIn("no effort option", json.dumps(out))
+            else:
+                self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models")
+                self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
+
+
 if __name__ == "__main__":
     unittest.main()
