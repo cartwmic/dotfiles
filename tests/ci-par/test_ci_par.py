@@ -215,6 +215,20 @@ class CiParTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(ran, sorted(ids))
 
+    def test_each_shard_is_started_through_the_pyfork_shim_when_pyfork_is_on(self):
+        ids = self.marking_dir()
+        shim = self.root / "shim" / "python3"   # a stand-in for scripts/ci-pyfork-client: records each start, then runs real python
+        shim.parent.mkdir()
+        shim.write_text('#!/bin/sh\necho started >> "$SHIM_LOG"\nexec "%s" "$@"\n' % sys.executable)
+        shim.chmod(0o755)
+        log = self.root / "shim.log"
+        env = {**os.environ, "MARKS": str(self.marks), "CI_PY_FORK_BIN": str(shim), "SHIM_LOG": str(log)}
+        r = subprocess.run([sys.executable, str(RUNNER), "--shards", "2", "five"], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.marks.read_text().split()), sorted(ids))
+        started = log.read_text().splitlines() if log.exists() else []
+        self.assertEqual(started, ["started", "started"], "one start through the shim per shard, and none outside it")
+
     def test_a_held_id_is_left_out_of_every_shard_and_a_stale_one_fails_closed(self):
         ids = self.marking_dir()
         rc, out, ran = self.run_marking("--shards", "2", "five", "--hold", ids[2])
