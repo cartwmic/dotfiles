@@ -102,13 +102,13 @@ PERSONAL_ESCALATION = (
 # Personal only. profile-personal.md keeps one pointer (P-30) to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
 # rules (P-26 to P-29 and P-31). The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
-MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions")  # the pointer: each personal render carries it
+MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")  # the pointer: each personal render carries it
 MAIN_MOVED_TOKENS = ('**"What\'s open?"**', "decision-answer list", "DECISION_NOTE_END", "coordinator-digest --since", "fleet-view --door main")  # moved out: no render carries them
 MAIN_SKILL = INSTR.parent / "skills" / "main-inbox" / "SKILL.md"
 MAIN_SKILL_TOKENS = (
     "open-items", "approve-plan", "approve-merge", "revise", "hold", "when `other` is listed", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<n>",
     "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END", "run `open-items` again", "coordinator-digest --since", "fleet-view --door main",
-    "What's currently moving?", "Catch me up", "(answered by Main)", "Decision needed [", "DECISION_MSG_END", "never reuse an `--id`", "already answered",
+    "What's currently moving?", "catch me up", "**Any general check-in or status question**", "(answered by Main)", "Decision needed [", "DECISION_MSG_END", "never reuse an `--id`", "already answered",
     "needs a reason", "Kept until a run waits for it.", "Delivered.", "Already delivered.", "Nothing is open.", "Never change my choice and never write a reason for me.",
     "124", "nothing was posted", "t3 workflow store set decision-inbox",
 )
@@ -292,6 +292,43 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertLess(len(skill.split("\n---\n", 1)[0]), 1500)
         # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
+
+    def test_main_inbox_general_check_in_runs_all_three_in_order_and_keeps_narrow_checks(self):
+        # AGENT-204: a general check-in or status question in Main gets open items, finished FYIs and in-flight work together, in that order.
+        # The combined rule is found by its bold lead; each part is checked inside its own clause, so deleting one part fails the test.
+        skill = MAIN_SKILL.read_text(encoding="utf-8")
+        frontmatter, body = skill.split("\n---\n", 1)
+        for phrase in (
+            "Use only in Main (the Antigravity chat thread) for any inbox, status, or check-in question",
+            "In Main it loads on ANY general check-in or status question (not only listed phrases)",
+            "anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up",
+            "what's open?", "what needs my focus?", "what's happened?", "what's currently moving?", "what's moving?",
+        ):
+            self.assertIn(phrase, frontmatter)
+        paragraphs = [p.strip() for p in body.strip().split("\n\n")]
+        matches = [p for p in paragraphs if p.startswith("**Any general check-in or status question**")]
+        self.assertEqual(len(matches), 1)
+        p31 = matches[0]
+        self.assertNotIn("\n", p31)  # one unbroken paragraph: one rule unit for rule_tiers.py
+        self.assertIn("A narrow ask keeps its single check:", p31)
+        combined, rest = p31.split("A narrow ask keeps its single check:", 1)
+        self.assertIn("If one of the three fails,", rest)
+        narrow, failure = rest.split("If one of the three fails,", 1)
+        # the combined rule: the three commands in order, and the fleet view as the third part, never the whole reply
+        for command in ("open-items", "coordinator-digest", "fleet-view --door main"):
+            self.assertIn(command, combined)
+        self.assertLess(combined.index("open-items"), combined.index("coordinator-digest"))
+        self.assertLess(combined.index("coordinator-digest"), combined.index("fleet-view --door main"))
+        for phrase in ("as the third part", "not as the whole reply", "with the first two parts before it", "in that order as one answer"):
+            self.assertIn(phrase, combined)
+        self.assertNotIn("as its rules above say", p31)  # the old whole-reply wording that P-29 would bring along
+        # the narrow asks keep their single check
+        for phrase in ("runs `open-items` only", "runs `coordinator-digest` only", "runs `fleet-view --door main` only",
+                       "what's open?", "what needs my focus?", "what happened?", "what's moving?", "what's currently moving?"):
+            self.assertIn(phrase, narrow)
+        # a failed part: the other two are posted and one line says which failed
+        for phrase in ("post the other two", "one line", "failed"):
+            self.assertIn(phrase, failure)
 
     def test_no_render_carries_tier_tags(self):
         # The labels live in seats/rule-tiers.json. 16 renders: 5 harnesses x 3 profiles, and gemini on personal.
