@@ -96,7 +96,7 @@ class PwshHostContractTest(unittest.TestCase):
         first = wt.PwshHost.get()
         r = wt.Sandbox.run(types_box(self), self.d / "h.ps1", env=self.base, cwd=self.d)
         self.assertEqual((r.returncode, r.stdout), (0, "1\n"), r.stderr)
-        self.assertIsNot(wt.PwshHost.get(), first, "a host that compiled a type must not run the next call")
+        self.assertIsNotNone(first.proc.poll(), "a host that compiled a type must be ended, not kept to run the next call")
 
     def test_a_call_past_its_timeout_raises_as_subprocess_run_does_and_the_next_call_gets_a_new_host(self):
         (self.d / "slow.ps1").write_text('Write-Output "started"\n[Console]::Out.Flush()\nStart-Sleep -Seconds 30\n')
