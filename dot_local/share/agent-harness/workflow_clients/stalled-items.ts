@@ -338,7 +338,7 @@ export function reminderMessage(
 ): string {
   const runId = item.runId ?? "";
   const lines = [
-    `Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${hours(ageMs)}. Told so far: the owner ${tally.owner} ${times(tally.owner)}, the Coordinator ${tally.coordinator} ${times(tally.coordinator)}.`,
+    `Still open at ${step}: ${item.workflow ?? "?"} ${runId} has been paused for ${hours(ageMs)}. Told so far (first sight and ladder steps): the owner ${tally.owner} ${times(tally.owner)}, the Coordinator ${tally.coordinator} ${times(tally.coordinator)}.`,
   ];
   if (opts.pauseRose) {
     lines.push(`It paused again (pause ${opts.pauseRose.pauses}, attempts ${opts.pauseRose.attempts}). Error: ${opts.pauseRose.errorLine}`);

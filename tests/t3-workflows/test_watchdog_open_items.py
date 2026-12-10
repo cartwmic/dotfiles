@@ -633,7 +633,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(sorted(s["to"] for s in gone["fourHours"]["sends"]), ["coord-1", "lead-1"])
         self.assertIn("Still open at 4h", gone["fourHours"]["sends"][0]["message"])
         # A reminder counts what was told before it: the 4 h message follows the first sight and the 1 h message, so the owner has been told twice.
-        self.assertIn("Told so far: the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
+        self.assertIn("Told so far (first sight and ladder steps): the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
         self.assertEqual(len(gone["card"]["starts"]), 1)
         self.assertIn("the owner 3 times, the Coordinator 1 time.", gone["card"]["starts"][0]["payload"]["decision"])
         self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
