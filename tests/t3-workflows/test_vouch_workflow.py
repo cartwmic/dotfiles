@@ -32,6 +32,7 @@ VOUCH = REPO / "dot_local/bin/executable_vouch"
 VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py"
 VOUCH_HELPER = Path(__file__).resolve().parent / "vouch_helper.py"
 MODELS = REPO / "tests/seat-models/fixtures/seat-models.json"
+SEATS_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"  # t3_adapters: the fast reader's effort per harness (AGENT-41 run 3)
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
@@ -94,6 +95,7 @@ if (sc.clock) { const realNow = globalThis.__realNow; Date.now = () => realNow()
 process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
 process.env.SEAT_MODELS_PATH = sc.seatModels;
+process.env.SEATS_POLICY_PATH = sc.seatsPolicy;
 fs.mkdirSync(process.env.HOME, { recursive: true });
 // `t3 thread send <id> -` as the run-end notice calls it: a recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends { args, stdin } to t3-sends.jsonl and exits 0 (or 1 when sc.sendFails).
 const t3SendLog = path.join(root, 't3-sends.jsonl');
@@ -134,7 +136,7 @@ if (sc.noAll) delete Effect.all;
 // `Schema.String` is a String object ('string' once printed) so `.check(filter)` exists, as in Effect; `check` and `makeFilter` keep the filter, and encoding with it fails with { issue: { message } }.
 const SchemaString = Object.assign(new String('string'), { check: (filter) => ({ _filter: filter }) });
 const Schema = {
-  Struct: (x) => x, String: SchemaString, Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x,
+  Struct: (x) => x, String: SchemaString, Boolean: 'boolean', Number: 'number', Literals: (x) => x, NullOr: (x) => x, optionalKey: (x) => x,
   makeFilter: (fn) => fn,
   encodeUnknownEffect: (schema) => (value) => ({ _eff: async () => ({ err: { issue: { message: schema._filter(value) } } }) }),
   // curried and encode-only, as in Effect: the encode of the wrapped schema runs the function against an effect that holds Some(value)
@@ -380,7 +382,7 @@ def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False,
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
         "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **({"repair": repair} if repair else {}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
-        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": verdict_script or str(VERDICT), "seatModels": seat_models or str(MODELS),
+        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": verdict_script or str(VERDICT), "seatModels": seat_models or str(MODELS), "seatsPolicy": str(SEATS_POLICY),
     }
 
 
@@ -474,6 +476,19 @@ class VouchWorkflow(unittest.TestCase):
                 self.assertEqual((out["result"]["outcome"], out["result"]["passed"], out["agentCalls"], out["records"]), ("refused-no-seat-models", False, [], []), what)
                 end = next(r for r in out["rows"] if r["stage"] == "end")
                 self.assertEqual((end["outcome"], end["passed"]), ("refused-no-seat-models", False), what)
+
+    def test_an_unknown_harness_starts_at_its_own_effort_and_a_fast_reader_there_refuses(self):
+        """AGENT-41 run 3: loading never throws. builder_small on an instance no t3_adapters rule maps (mystery-1) starts with fast: false (no effort is logged,
+        nothing is refused), and with fast: true it refuses before anything is recorded or any agent runs."""
+        with tempfile.TemporaryDirectory() as td:
+            unknown = Path(td) / "models.json"
+            unknown.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": "mystery-1"}}), encoding="utf-8")
+            out = run_scenario(scenario("s16u", {"fast": False}, seat_models=str(unknown)))
+            self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models")
+            self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
+            out = run_scenario(scenario("s16f", {"fast": True}, seat_models=str(unknown)))
+            self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
+            self.assertIn("no effort option", json.dumps(out))
 
     @pruned
     def test_parallel_false_runs_the_readers_one_after_another_with_the_same_result(self):

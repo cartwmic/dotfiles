@@ -2036,5 +2036,49 @@ class HomelabChatSeatTest(unittest.TestCase):
             env.close()
 
 
+class SeatInstanceFlagTest(unittest.TestCase):
+    """AGENT-41 run 3: the T3 seat instances for the adapter harnesses (t3_adapters in seats.json) are written only while their flag is on.
+    Each render is of a scratch copy of the source with one flag changed, so the live tree is never touched. Personal Linux only (every
+    adapter here lists linux, and the gate is the same in every OS)."""
+
+    SEATS = ["lead", "builder", "planner", "reviewer", "scout", "computer"]
+
+    @classmethod
+    def scratch_source(cls, **flags):
+        """A scratch copy of this tree with t3_adapters.<harness>.enabled set from flags (the copy is removed at class cleanup)."""
+        tmp = Path(tempfile.mkdtemp()) / "src"
+        cls.addClassCleanup(shutil.rmtree, tmp.parent, ignore_errors=True)
+        shutil.copytree(REPO, tmp, ignore=shutil.ignore_patterns(".git"))
+        policy = tmp / "dot_local/share/agent-harness/seats/seats.json"
+        data = json.loads(policy.read_text(encoding="utf-8"))
+        for harness, on in flags.items():
+            data["t3_adapters"][harness]["enabled"] = on
+        policy.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return tmp
+
+    @staticmethod
+    def want_of(script):
+        return json.loads(re.search(r"(?m)^WANT='(.*)'$", script).group(1))
+
+    def test_a_flag_on_writes_one_instance_per_seat_carrying_the_seat_name(self):
+        want = self.want_of(WorkModeTest.render_personal(self.scratch_source(codex=True), "linux"))
+        codex = {f"codex-seat-{seat}": want.get(f"codex-seat-{seat}") for seat in self.SEATS}
+        for seat in self.SEATS:
+            entry = codex[f"codex-seat-{seat}"]
+            self.assertIsNotNone(entry, seat)
+            self.assertEqual((entry["driver"], entry["enabled"]), ("codex", True), seat)
+            self.assertEqual(entry["environment"], [{"name": "T3_SEAT", "value": seat, "sensitive": False}], seat)
+        self.assertEqual([k for k in want if k.startswith(("agy-seat-", "pi-seat-"))], [], "only the flagged harness writes")
+
+    def test_all_flags_off_writes_no_adapter_instance(self):
+        want = self.want_of(WorkModeTest.render_personal(REPO, "linux"))
+        self.assertEqual([k for k in want if k.startswith(("codex-seat-", "agy-seat-", "pi-seat-"))], [])
+
+    def test_the_claude_entry_forced_on_generates_nothing(self):
+        off = set(self.want_of(WorkModeTest.render_personal(REPO, "linux")))
+        forced = set(self.want_of(WorkModeTest.render_personal(self.scratch_source(claude=True), "linux")))
+        self.assertEqual(forced, off)
+
+
 if __name__ == "__main__":
     unittest.main()
