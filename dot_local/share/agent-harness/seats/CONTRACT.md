@@ -9,7 +9,7 @@
 - `conformance`: the matrix. For each harness, each policy item has a cell: `{"state": "supported"}`, `{"state": "todo"}`, or `{"state": "limit", "doc": "<path>", "test": "<path>"}`. A `limit` names a doc and a test that exist in the repo. Every non-Claude cell starts `todo`; the adapter run for that harness flips it.
 - `tool_classes`: neutral tool classes (`artifact`, `unused_orchestration`, `user_question`, `file_write`, ...), each with a `description` and `harnesses.claude`, the Claude Code tool names it covers.
 - `mcp_scopes`: neutral MCP scopes (`standard`, `computer`, `memory-only`, `none`), each with `servers` and `harnesses.claude.file` (the Claude Code MCP file).
-- `models`: a catalog keyed by name (`opus-medium`, `sonnet-high`, `haiku-xhigh`, ...; the Neon reviewer's model is not here, it lives in `~/.config/agent-harness/seat-models.json`, read with `seat-models show`). Each entry has `label`, `harness` (where the model runs), `model` (the id that harness takes), `effort` (`low`, `medium`, `high` or `xhigh`), `instance` (an `antigravity` model only: the T3 Antigravity instance it runs under), and `pi.providers` (the Pi provider per side, `personal` and/or `work`) when Pi can reach the model. The harness's effort option name comes from `harnesses`.
+- `models`: a catalog keyed by name (the keys are in `seats.json`; the seat-to-model assignments are not here: they live in `~/.config/agent-harness/seat-models.json`, read with `seat-models show`, and the Neon reviewer's model is there too). Each entry has `label`, `harness` (where the model runs), `model` (the id that harness takes), `effort` (`low`, `medium`, `high` or `xhigh`), `instance` (an `antigravity` model only: the T3 Antigravity instance it runs under), and `pi.providers` (the Pi provider per side, `personal` and/or `work`) when Pi can reach the model. The harness's effort option name comes from `harnesses`.
 - `pi`: what the Pi adapter renders. `defaultModel` (a catalog key), `subagentModel` (per side; the work side is machine data, `work-glm/<workGlmModelId>`, and stays in the template) and `thinkingLevels` (an ordered list of catalog keys per side: the order is the order of the file).
 - `seats`: one entry per seat.
   - `playbook`: a file in this folder, or `none: <reason>`.
@@ -37,7 +37,7 @@ Which model each seat runs is not in this policy. It is `~/.config/agent-harness
 
 ## Invariants
 
-- A model and effort appear once in the catalog (`harness`, `model`, `effort`); seats point at the entry (`builder`, `builder_small` and `scout` share Haiku xhigh).
+- A model and effort appear once in the catalog (`harness`, `model`, `effort`); seats point at the entry. Which seat runs which entry is in `seat-models.json`, not here.
 - Every playbook path exists; every model reference is a catalog key or `unset:` with a reason.
 - `conformance` has every harness and every policy item, once each. No cell is missing, stateless, or on an item the policy does not list. A `limit` names a doc and a test: each path is relative, has no `..` part, and exists in the repo.
 - A harness a seat does not run answers `unsupported: <reason>`.
@@ -86,7 +86,7 @@ Every adapter flag is off, so no adapter run has started. These two points are s
 
 ## Open for the lead
 
-- **AGENT-217 catalog names are still in `seats.json`.** The plan asked that the hand-copied model names in `seats.json` and in this file become a pointer to `seat-models.json`. Not done. `seat_policy.py` reads the `models` catalog (`policy["models"][key]`, lines 338 and 366), so removing it changes the shape that policy validates, and run 1b edits the same file. The builder kept the catalog and its example names (line 12) without asking the owner, so this is not done. Recommendation: keep the catalog as seat policy's key set, and decide in run 1b whether to move it.
+- **AGENT-217 model ids are still in `seats.json`.** This file's prose no longer names models (it points to `seat-models.json`). The `models` catalog in `seats.json` still holds the model ids, and it cannot go yet: `seat_policy.py` reads it (`policy["models"][key]`, around lines 338 and 366) to render the Claude seat files and the Pi settings, and this run may not edit `seat_policy.py`. Blocked on a lead decision: keep the catalog as seat policy's data, or move seat policy onto `seat-models.json` in run 1b, which edits the same file.
 
 ## Deferred to the adapter runs (AGENT-223)
 

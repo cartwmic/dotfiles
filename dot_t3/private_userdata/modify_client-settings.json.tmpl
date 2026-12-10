@@ -25,7 +25,7 @@ set -eu
 
 input=$(cat; printf x)
 input=${input%x}
-# A fresh machine has no client-settings.json until T3 has run once; an empty file is {}.
+{{- /* A fresh machine has no client-settings.json until T3 has run once; an empty file is {}. */}}
 [ -n "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
 
 if ! printf %s "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
@@ -33,7 +33,7 @@ if ! printf %s "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
   exit 0
 fi
 
-# Nothing to write and nothing owned to remove: the input passes through byte for byte.
+{{- /* Nothing to write and nothing owned to remove: the input passes through byte for byte. */}}
 if [ "$WANT_PREFS" = '{}' ] && [ "$(printf %s "$input" | jq --argjson owned "$OWNED_PREFS" '[(.providerModelPreferences // {}) | keys[] | select(. as $k | $owned | index($k))] | length')" = 0 ]; then
   printf %s "$input"
   exit 0

@@ -2294,6 +2294,12 @@ class PickerHidingTest(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertEqual(run_modify(script, text), text)
 
+    def test_the_rendered_script_emits_no_comment_lines_but_its_shebang(self):
+        """Template notes are Go comments ({{- /* */}}), never emitted # lines: the only # line the script may print is its #!/bin/sh."""
+        script = render_template(REPO, self.CLIENT)
+        comments = [line for line in script.splitlines() if line.lstrip().startswith("#")]
+        self.assertEqual(comments, ["#!/bin/sh"])
+
     def test_turning_a_flag_off_again_removes_its_instances_hiding_and_keeps_the_rest(self):
         script = render_template(REPO, self.CLIENT)
         text = json.dumps({"providerModelPreferences": {"codex-seat-builder": {"hiddenModels": ["gpt-6.2-sol"], "modelOrder": []}, "claude-hub": {"hiddenModels": [], "modelOrder": []}}})
