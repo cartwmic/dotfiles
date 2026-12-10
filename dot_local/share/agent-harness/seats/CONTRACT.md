@@ -100,7 +100,7 @@ These three live checks have not been run. Each adapter run runs them before it 
 
 - **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`. The Antigravity origin of its `environment` value has not been traced, so `antigravity`'s `seat_env: T3_SEAT` is unproved until this runs. No `agy-seat-*` instance is proved to carry its seat name before AGENT-223.
 - **`--name` reaches the Pi session.** Start a scratch Pi instance with `config.launchArgs: "--name probe"` and read the session name. This is Pi's entry in AGENT-223 (its `seat_env` is `--name`).
-- **A hidden model still dispatches.** Call `agent({model: {instanceId, model}})` on a slug listed in `hidden_models`. The bundle has no read of `hiddenModels` on the dispatch path, so this should pass, but it is not proved.
+- **A hidden model still dispatches.** Call `agent({model: {instanceId, model}})` on a slug listed in `hidden_models`. No read of `hiddenModels` is named on the dispatch path, but the ACP-registry discovery read (see the probe log) could drop a hidden slug for a registry-backed driver such as Pi. Not proved; run it on Pi first.
 
 ## Probe log (source-read, 2026-12-10)
 
@@ -119,7 +119,8 @@ Read from the installed T3 bundle (`~/.t3/runtime/versions/0.1.16-nightly.202612
   The intersection of the non-empty lists is `low, medium, high, max`, which is `effort_values` in `seats.json`. A test pins it.
 - **OS.** `linux` for Antigravity, Pi and Codex. Not probed on macOS.
 - **Known gap, not fixed.** `seat-models` shows `-` in the effort column for a Pi `thinking` entry. The Pi adapter run fixes it.
-- **Antigravity `environment` origin, source read (2026-12-10).** The string `T3_SEAT` appears nowhere in the installed T3 bundle, as expected for data. The bundle has a generic provider `environmentFields` concept and an Antigravity launcher. Tracing which of them passes an instance `environment` into the ACP process was not finished, so the Antigravity carrier is still open.
+- **Antigravity `environment` origin, source read (2026-12-10).** The string `T3_SEAT` appears nowhere in the installed T3 bundle, as expected for data. The generic ACP-registry driver builds its runtime `environment` from the instance `environment`. The Antigravity adapter is built on that generic path (`makeAntigravityAdapterV2`, which passes its runtime arguments on to the ACP runtime), but the step from those arguments to the process environment was not traced, and no Antigravity-specific `create` was found by name. The Antigravity carrier is still open, so `seat_env: T3_SEAT` for `antigravity` is unproved.
+- **Hidden-model reads, source read (2026-12-10).** The installed bundle has eight `hiddenModels` occurrences: the schema, the preference update, the `defaultModelSelection` skip, the picker list filter, and `acpRegistryModelsToDiscover`, which builds a set of hidden slugs from the instance's preferences. None is named on an explicit `agent({model})` path. The discovery read is the risk: if a hidden slug is dropped during ACP-registry discovery, an explicit dispatch could fail for a registry-backed driver. Pi is one (`acpRegistryAgentIds: pi-acp`). The AGENT-223 dispatch probe must cover Pi.
 
 ## All-flags-off check (2026-12-10)
 
