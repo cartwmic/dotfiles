@@ -1,7 +1,7 @@
 """Browse-only guard core: the one rule table that decides allow or refuse.
 
 Michael's rule (ask #1536): agents on this Mac open or act on a web page only through Browse
-(the browse MCP server and extension, which drive the agent Chrome). This module is the pure
+(the browse MCP server and extension, which drive the daily browser). This module is the pure
 decision core every harness adapter shares; browse_only_hook.py beside it is the CLI adapter
 that feeds it a PreToolUse payload and writes the refusal log.
 
@@ -58,8 +58,13 @@ The refusal is (rule_id, fragment<=80 chars, message). Rule ids, one row per rou
                   them or their parent directories, with cd/pushd inside the command tracked.
                   The chezmoi source and the repo clone are not live and stay allowed.
 
-Allowed by exact executable name, per the owner's picks: agent-chrome, browse, shx-note-image,
-mmdc and the splunk-search helper. No allowlist mechanism is needed: no rule matches them.
+Allowed by exact executable name, per the owner's picks: browse, shx-note-image, mmdc and the
+splunk-search helper. No allowlist mechanism is needed: no rule matches them.
+
+One exact-match allow (Michael's ask #1528): the whole Bash command PROFILE_COUNT_COMMAND, the read-only
+count of the files and bytes in the agent Chrome profile folder, which the lead runs before and after an
+apply. It is matched after trimming outer whitespace, by string equality only; any other text that
+names the profile is refused as before. The hook logs each use as outcome "allowed".
 
 Limits, stated on the approved page: a text hook is not a hard wall. A command built at run time
 ($cmd), a wrapper this file does not know, a script generated on the fly, or a tool reached
@@ -75,9 +80,15 @@ import re
 QUOTES = chr(34) + chr(39)  # both quote characters, without quoting either in source
 
 MESSAGE = (
-    "Agents use only Browse for web pages. Run `browse status`; if it is down run `agent-chrome`, "
-    "then `browse status`; if it is still down, stop and tell your lead."
+    "Agents use only Browse for web pages. Run `browse status`; if it is still down after one retry, "
+    "stop and tell your lead."
 )
+
+# The one exact Bash command allowed to name the agent Chrome profile folder (Michael's ask #1528): a read-only
+# file count and byte size, no contents. Matched as the whole command, after trimming outer whitespace.
+PROFILE_COUNT_RULE = "profile-count-allow"
+PROFILE_COUNT_COMMAND = ("find ~/.local/share/agent-chrome-profile -type f | wc -l && "
+                         "du -sb ~/.local/share/agent-chrome-profile")
 
 REASONS = {
     "launch": "Launching a browser or opening a web page outside Browse is refused.",
@@ -1346,6 +1357,14 @@ def _decide_mcp(tool_name):
     return None
 
 
+def is_profile_count(tool_name, tool_input):
+    """True only for the one exact Bash command PROFILE_COUNT_COMMAND (whole text, outer whitespace trimmed)."""
+    if tool_name != "Bash" or not isinstance(tool_input, dict):
+        return False
+    command = tool_input.get("command")
+    return isinstance(command, str) and command.strip() == PROFILE_COUNT_COMMAND
+
+
 def decide(tool_name, tool_input, read_text, home):
     """The one rule table. Returns (rule_id, fragment<=80, message) to refuse, else None.
 
@@ -1360,6 +1379,8 @@ def decide(tool_name, tool_input, read_text, home):
     if tool_name in ("Bash", "Monitor"):
         command = tool_input.get("command")
         if isinstance(command, str) and command.strip():
+            if is_profile_count(tool_name, tool_input):
+                return None
             return _decide_shell(command, read_text, home)
         return None
     if tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):

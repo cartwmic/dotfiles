@@ -4,7 +4,7 @@
 #   mark=$(agent-download mark [--dir DIR])
 #       Remember which files are in the download folder now. Prints the handle: the path of a small file under
 #       ${XDG_STATE_HOME:-~/.local/state}/agent-download/marks (outside the download folder). Each call makes its own handle, so
-#       agents that share this Chrome never overwrite each other's. Handles older than a day are deleted.
+#       agents sharing the browser never overwrite each other's. Handles older than a day are deleted.
 #   path=$(agent-download wait --mark HANDLE [--timeout SECONDS] [--dir DIR])
 #       Wait for a completed file that was not in the folder at the mark (or whose size differs from the marked one) and print its
 #       absolute path. Exit 0 with the path. Exit 1 if none appears within SECONDS (default 60). Exit 2 with no readable --mark.

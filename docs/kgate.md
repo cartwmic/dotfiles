@@ -82,16 +82,6 @@ run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/c
 
 `CI_PAR_JOBS` is the width of `scripts/ci-par.py`'s suite pool. A homelab pod's CPU limit is a cgroup quota, not a CPU count the tool can see, so the pool cannot read its size from it and would use the node's CPU count; kgate sets it to the pod's CPUs (the `--cpu` value, rounded up to a slot; see "Pod environment"). `ci-par` prints `suite counts (ran, skipped)` at the end. Compare it with the same block in the GitHub `tests` log at the same commit: a pass that skips tests GitHub runs is not the same check. Only the exception below may differ. When you merge on kgate's green run, say so in the PR: the two failed GitHub runs, the kgate job id and log path, the head it ran, and the counts comparison; then merge with `--admin`.
 
-**The one exception (CI-plan lead's decision under #849=A).** kgate runs the same `tests` check except `RestartJourneyTest` in `tests/agent-browser/test_login_unit.py`. It starts the real `agent-chrome.service` unit under the user systemd manager and restarts it ten times, and a pod has no user manager (and no `ss`). It skips there: one extra skipped test in `tests/agent-browser`.
-
-**The guard.** The fallback does not apply to a PR that changes any of the code that test runs:
-
-- `dot_config/systemd/user/agent-chrome.service`
-- `dot_local/bin/executable_agent-chrome`
-- `tests/agent-browser/test_login_unit.py`
-
-For such a PR, wait for GitHub's run, or run that one test on the host desktop machine (`python3 tests/agent-browser/test_login_unit.py`, where a user systemd manager runs), and say which in the PR.
-
 ## No fallback; exit codes
 
 | Exit | Meaning |

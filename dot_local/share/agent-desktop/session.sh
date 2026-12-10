@@ -2,7 +2,7 @@
 # environment. Source it; do not run it. POSIX sh and zsh. Source: dot_local/share/agent-desktop/session.sh, personal Linux
 # only (docs/profiles.md). Docs: README "Linux on Arch (Omarchy)".
 #
-# One place for the lookup. Three callers source it: dot_zshenv (every agent shell), agent-desktop and agent-chrome.
+# One place for the lookup. Two callers source it: dot_zshenv (every agent shell) and agent-desktop.
 #
 # Why: t3code.service starts before Hyprland, so an agent shell inherits neither variable and `grim` ("failed to create
 # display") and `hyprctl` ("HYPRLAND_INSTANCE_SIGNATURE not set!") fail. The signature changes on every Hyprland start, so a

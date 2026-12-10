@@ -75,7 +75,6 @@ class CoverTest(unittest.TestCase):
             DISCOVER + " -s tests/mise -k BetaTest -v",
             DISCOVER + " -s tests/hub -p " + "test_hub_one.py -v",
             DISCOVER + " -s tests/agent-browser -p " + "test_page.py -v"]
-    ALONE = "        run: " + DISCOVER + " -s tests/agent-browser -p " + "test_no_focus_steal.py -v\n"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -93,16 +92,15 @@ class CoverTest(unittest.TestCase):
             """))
         (self.root / "tests/hub/test_hub_one.py").write_text("import unittest\nclass H(unittest.TestCase):\n    def test_h(self): pass\n")
         (self.root / "tests/agent-browser/test_page.py").write_text("import unittest\nclass P(unittest.TestCase):\n    def test_p(self): pass\n")
-        (self.root / "tests/agent-browser/test_no_focus_steal.py").write_text("import unittest\nclass F(unittest.TestCase):\n    def test_f(self): pass\n")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def cover(self, pool, alone=ALONE):
+    def cover(self, pool):
         (self.root / ".github/workflows").mkdir(parents=True, exist_ok=True)
         (self.root / ".github/workflows/ci.yml").write_text(
             "jobs:\n  mise-tests:\n    steps:\n      - run: |\n          python3 scripts/mise-tests-par.py <<'EOF'\n"
-            + "".join("          %s\n" % c for c in pool) + "          EOF\n      - name: alone\n" + alone)
+            + "".join("          %s\n" % c for c in pool) + "          EOF\n")
         return run([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
 
     def test_a_pool_that_runs_every_test_once_passes(self):
@@ -126,20 +124,6 @@ class CoverTest(unittest.TestCase):
         r = self.cover([c for c in self.POOL if "tests/agent-browser" not in c])
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("NOT RUN by any pool command: tests/agent-browser test_page.P.test_p", r.stdout)
-
-    def test_an_alone_step_that_is_commented_out_or_inside_the_pool_does_not_count(self):
-        r = self.cover(self.POOL, alone="        # run: " + self.ALONE.split("run: ", 1)[1])
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("alone after the pool is missing", r.stdout)
-        inside = self.POOL + [self.ALONE.split("run: ", 1)[1].strip()]
-        r = self.cover(inside, alone="        run: echo nothing\n")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("alone after the pool is missing", r.stdout)
-
-    def test_a_missing_alone_step_fails(self):
-        r = self.cover(self.POOL, alone="        run: echo nothing\n")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("NOT RUN: the step that runs test_no_focus_steal.py alone after the pool is missing", r.stdout)
 
 
 class GoldenEffectsTest(unittest.TestCase):

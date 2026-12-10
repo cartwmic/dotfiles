@@ -73,12 +73,11 @@ class SetupCases:   # every case runs for each profile below
         self.shim()
         gone = [self.put(".local/share/browser-harness-mcp/server.py"), self.put(".local/share/pi-mcp-lazy/seed/browser-harness.json"),
                 self.put(".local/state/pi-mcp-lazy/browser-harness.json")]
-        kept = [self.put(".local/share/pi-mcp-lazy/seed/rea.json"), self.put(".local/state/pi-mcp-lazy/rea.json"), self.put(".local/bin/agent-chrome"),
-                self.put(".local/share/agent-chrome-profile/Default/Cookies")]
+        kept = [self.put(".local/share/pi-mcp-lazy/seed/rea.json"), self.put(".local/state/pi-mcp-lazy/rea.json"), self.put(".local/share/agent-chrome-profile/Default/Cookies")]
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([p.exists() for p in gone], [False] * 3)
-        self.assertEqual([p.exists() for p in kept], [True] * 4)
+        self.assertEqual([p.exists() for p in kept], [True] * 3)
         self.assertFalse((self.home / ".local/share/browser-harness-mcp").exists())   # the whole folder
 
     def test_a_clean_home_is_a_no_op_that_still_succeeds(self):

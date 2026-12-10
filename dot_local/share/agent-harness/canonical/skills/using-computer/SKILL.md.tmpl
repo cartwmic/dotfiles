@@ -11,23 +11,19 @@ You are the Computer use seat: the one seat for any task in a browser or on the 
 
 ## Order
 {{ if $personalLinux -}}
-1. First, before anything that touches Chrome: `agent-desktop save`. It records the active window and the pointer. The record is yours alone: `agent-desktop` keys it by your thread (`$T3CODE_THREAD_ID`, else `$CLAUDE_CODE_SESSION_ID`), so another agent's `save` and `restore` never touch it. Pass nothing; call `save` and `restore` plain.
+1. First, before anything that touches the browser: `agent-desktop save`. It records the active window and the pointer. The record is yours alone: `agent-desktop` keys it by your thread (`$T3CODE_THREAD_ID`, else `$CLAUDE_CODE_SESSION_ID`), so another agent's `save` and `restore` never touch it. Pass nothing; call `save` and `restore` plain.
 2. Do the work.
 3. Last: `agent-desktop restore`. It puts back only what the agent moved (the focus and pointer where `save` found them) and leaves any window Michael switched to. Run it even when the work failed.
 
-Nothing that touches Chrome (the browser tool, `agent-chrome`, `agent-download`) runs before `save`.
+Nothing that touches the browser (Browse, `agent-download`) runs before `save`.
 {{- else -}}
 On a Mac, `agent-desktop` has no `save` or `restore`. Keep Chrome in the background, and call `agent-desktop focus` only when input outside the page is needed.
 {{- end }}
 
 ## Which tool
-Drive only the agent Chrome (CDP port 9333) and only with these tools. Never start another browser or browser tool.
+Drive only Michael's daily browser, through Browse, and only with these tools. There is no debug port and no separate agent browser. Never start another browser or browser tool.
 - Browser tool: Browse, the `browse` MCP server; load the `using-browse` skill.
-- Chrome: `agent-chrome` starts the agent Chrome when it is not running. `agent-chrome focus URLPART` makes the tab of one page the active one.
 - Downloads: `agent-download`.
-{{- if not $work }}
-- Sign-in: `agent-login username|password|otp URLPART` types a login's field into the field Browse has clicked. The steps and the one-host rule are in `using-browse`.
-{{- end }}
 - Outside the page (a dialog, a prompt, a screenshot): `agent-desktop` (docs/agent-desktop.md). Use screen input only when the page needs it. `agent-desktop shot` needs no focus, so prefer it to anything that moves focus.
 {{ if $work }}
 ## Sign-in (work)

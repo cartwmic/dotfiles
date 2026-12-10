@@ -18,13 +18,11 @@ TMPL = ROOT / "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 PROFILES = ("personal", "axon-work-computer")
 DARWIN = sys.platform == "darwin"
 LINUX = sys.platform.startswith("linux")
-LAUNCHER = ".local/bin/agent-chrome"
 BROWSE = {"command": "/Users/test/.local/share/mise/shims/browse", "args": ["mcp"]}
-BROWSE_FILES = [".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/browse", ".local/bin/agent-browse-setup",
+BROWSE_FILES = [".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/browse",
                 ".local/share/agent-harness/canonical/skills/using-browse/SKILL.md"]
-BROWSE_IGNORED = [".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/browse", ".local/bin/agent-browse-setup",
+BROWSE_IGNORED = [".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/browse",
                   ".local/share/agent-harness/canonical/skills/using-browse", "91_browse_setup.sh"]
-LOGIN = ".local/bin/agent-login"   # personal only: it reads logins through the personal profile's op shim
 HARNESS_PATHS = [".local/share/browser-harness-mcp", ".local/share/browser-harness-mcp/server.py", ".local/share/pi-mcp-lazy/seed/browser-harness.json"]
 
 
@@ -80,18 +78,18 @@ class AgentBrowserRenderTest(unittest.TestCase):
                 for path in HARNESS_PATHS:
                     self.assertNotIn(path, managed, path)
 
-    def test_agent_login_is_personal_only_and_agent_download_is_on_both(self):
+    def test_agent_download_is_on_both_and_the_retired_helpers_are_on_neither(self):
         for profile in PROFILES:
             with self.subTest(profile=profile):
                 managed = set(chezmoi(profile, "managed").split())
-                self.assertEqual(LOGIN in managed, profile == "personal")
                 self.assertIn(".local/bin/agent-download", managed)
-
-    def test_launcher_deploys_where_expected(self):
-        for profile in PROFILES:
-            with self.subTest(profile=profile):
-                managed = set(chezmoi(profile, "managed").split())
-                self.assertEqual(LAUNCHER in managed, expected(profile))
+                for gone in (".local/bin/agent-chrome", ".local/bin/agent-login", ".local/bin/agent-browse-setup", ".config/systemd/user/agent-chrome.service"):
+                    self.assertNotIn(gone, managed, gone)
+                listed = set(chezmoi(profile, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": "linux"}}),
+                                     stdin=(ROOT / ".chezmoiremove").read_text()).split())
+                self.assertIn(".local/bin/agent-chrome", listed)
+                self.assertIn(".local/bin/agent-browse-setup", listed)
+                self.assertEqual(".local/bin/agent-login" in listed, profile == "personal")
 
     def servers_as(self, profile, os_name, home=None):
         data = json.dumps({"chezmoi": {"os": os_name, **({"homeDir": home} if home else {})}})
@@ -124,14 +122,19 @@ class AgentBrowserRenderTest(unittest.TestCase):
         def ignored(profile, os_name, container=False):
             data = json.dumps({"chezmoi": {"os": os_name}, **({"container": {"enabled": True}} if container else {})})
             return chezmoi(profile, "execute-template", "--override-data", data, stdin=(ROOT / ".chezmoiignore").read_text()).splitlines()
-        for profile, os_name, launcher in (("personal", "darwin", True), ("axon-work-computer", "darwin", True),
-                                           ("personal", "linux", True), ("axon-work-computer", "linux", False)):
+        for profile, os_name in (("personal", "darwin"), ("axon-work-computer", "darwin"), ("personal", "linux"), ("axon-work-computer", "linux")):
             with self.subTest(profile=profile, os=os_name):
                 lines = ignored(profile, os_name)
-                self.assertEqual(".local/bin/agent-chrome" in lines, not launcher)
                 for path in BROWSE_IGNORED + HARNESS_PATHS:   # Browse and its helpers are on both profiles; browser-harness has no path left to ignore
                     self.assertNotIn(path, lines, path)
-                self.assertEqual(LOGIN in lines, profile != "personal")   # agent-login stays personal only
+                # One browser (2026-12-10): the agent Chrome launcher, its login helpers and the retired pairing helper are gone everywhere.
+                for gone in (".local/bin/agent-chrome", ".local/bin/agent-login", ".local/bin/agent-browse-setup"):
+                    self.assertNotIn(gone, lines, gone)
+                # The managed Chromium policy and its install script are personal Linux only (/etc/chromium is Linux-only).
+                personal_linux = profile == "personal" and os_name == "linux"
+                self.assertEqual(".local/share/chromium-policies/browse-extension.json" in lines or ".local/share/chromium-policies" in lines, not personal_linux)
+                self.assertEqual("96_chromium_browse_policy_linux.sh" in lines, not personal_linux)
+                self.assertEqual("78_retire_agent_chrome.sh" in lines, not personal_linux)
         with self.subTest(profile="termux"):   # the phone host has no Chrome to drive, as before
             lines = ignored("termux", "linux")
             for path in BROWSE_IGNORED:

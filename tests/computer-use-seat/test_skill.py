@@ -1,7 +1,7 @@
 """Render the using-computer skill with the real chezmoi for each profile and OS, and check what each reader gets.
 
 The skill is one template for both profiles. Browse is the browser tool on both (browser-harness is retired); `agent-download`
-is on both profiles and `agent-login` is personal only (.chezmoiignore). Fails (does not skip) when chezmoi is not installed.
+is on both profiles. There is one browser (the daily browser through Browse): no agent-chrome, no agent-login. Fails (does not skip) when chezmoi is not installed.
 
     python3 tests/computer-use-seat/test_skill.py -v
 """
@@ -55,7 +55,7 @@ class UsingComputerSkillTests(unittest.TestCase):
         self.assertIn("the `browse` MCP server", text)
         self.assertNotIn("browser-harness", text)
         save = text.index("agent-desktop save")
-        self.assertLess(save, text.index("agent-chrome"))
+        self.assertLess(save, text.index("Browser tool:"))
         self.assertLess(save, text.index("Browser tool:"))
         self.assertIn("agent-desktop restore", text)
         self.assertLess(save, text.index("agent-desktop restore"))
@@ -79,20 +79,18 @@ class UsingComputerSkillTests(unittest.TestCase):
         self.assertNotIn("agent-desktop restore", text)
         self.assertNotIn("1Password", text)
 
-    def test_personal_tool_list_names_every_tool_it_has(self):  # personal has agent-login and agent-download
+    def test_personal_tool_list_names_every_tool_it_has(self):  # personal has agent-download and agent-desktop
         for chezmoi_os in ("linux", "darwin"):
             with self.subTest(os=chezmoi_os):
                 section = tool_section(render("personal", chezmoi_os))
-                for name in ("agent-chrome", "agent-download", "agent-login", "agent-desktop"):
+                for name in ("agent-download", "agent-desktop"):
                     self.assertIn(name, section)
 
     def test_work_tool_list_names_only_tools_the_work_profile_installs(self):
         section = tool_section(render("axon-work-computer", "darwin"))
         self.assertIn("the `browse` MCP server", section)
-        self.assertIn("agent-chrome", section)
         self.assertIn("agent-desktop", section)
         self.assertIn("agent-download", section)     # PR 545 ships it on work too (.chezmoiignore)
-        self.assertNotIn("agent-login", section)     # .chezmoiignore leaves it out on work
         self.assertNotIn("browser-harness", section)
 
     def test_the_template_does_not_name_browser_harness(self):
@@ -114,6 +112,9 @@ class UsingComputerSkillTests(unittest.TestCase):
                 for helper in ("agent-download", "agent-login", "agent-chrome"):
                     if ".local/bin/%s" % helper in ignored:
                         self.assertNotIn(helper, section, "%s is ignored on %s but the skill names it" % (helper, profile))
+                for retired in ("agent-login", "agent-chrome"):
+                    self.assertNotIn(retired, section, "%s is retired: the skill must not name it on %s" % (retired, profile))
+                self.assertNotIn("9333", section)
 
     def test_every_render_has_the_seat_sections(self):
         for profile, chezmoi_os in (("personal", "linux"), ("personal", "darwin"), ("axon-work-computer", "darwin")):

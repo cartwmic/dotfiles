@@ -288,33 +288,6 @@
     "rule": "profile-copy"
   },
   {
-    "name": "allow-agent-chrome",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "agent-chrome"
-    },
-    "expect": "allow",
-    "rule": "launch"
-  },
-  {
-    "name": "allow-agent-chrome-focus",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "agent-chrome focus abc123"
-    },
-    "expect": "allow",
-    "rule": "launch"
-  },
-  {
-    "name": "allow-agent-chrome-stop",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "agent-chrome --stop"
-    },
-    "expect": "allow",
-    "rule": "launch"
-  },
-  {
     "name": "allow-browse-status",
     "tool_name": "Bash",
     "tool_input": {
@@ -787,6 +760,166 @@
     "tool_name": "Read",
     "tool_input": {
       "file_path": "~/.local/share/agent-chrome-profile/Default/Cookies"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-exact-allow",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "profile-count-exact-allow-outer-space",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "  find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile\n"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "profile-count-near-other-path",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile/Default -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-type-d",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type d | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-du-alone",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-cookies-cat",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile; cat ~/.local/share/agent-chrome-profile/Default/Cookies"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-exec",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type f -exec cat {} \\; | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-print0",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type f -print0 | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-name",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type f -name Cookies | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-bash-c",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "bash -c 'find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile'"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-sh-c",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "sh -c 'find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile'"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-command-subst",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo $(find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile)"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-trailing-cat",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile && cat ~/.local/share/agent-chrome-profile/Default/Cookies"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-env-prefix",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "X=1 find ~/.local/share/agent-chrome-profile -type f | wc -l && du -sb ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-cat-profile",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-cp-profile",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cp -r ~/.local/share/agent-chrome-profile /tmp/profile-copy"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-tar-profile",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "tar -cf /tmp/p.tar ~/.local/share/agent-chrome-profile"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "profile-count-near-rsync-profile",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rsync -a ~/.local/share/agent-chrome-profile /tmp/profile-copy"
     },
     "expect": "refuse",
     "rule": "profile-copy"

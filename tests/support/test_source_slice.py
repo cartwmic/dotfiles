@@ -38,7 +38,7 @@ RENDERED = [
     "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl",
     "dot_local/share/agent-harness/canonical/skills/using-browse/SKILL.md.tmpl",
     "run_onchange_after_91_browse_setup.sh.tmpl",
-    "run_onchange_after_78_agent_chrome_systemd.sh.tmpl",
+    "run_onchange_after_96_chromium_browse_policy_linux.sh.tmpl",
     # tests/cursor (and tests/shx, through tests/shx/test_agent_access.py)
     "dot_cursor/rules/agent-harness.mdc.tmpl",
     "dot_local/share/agent-harness/adapters/claude/mcp-secrets.json.tmpl",

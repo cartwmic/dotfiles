@@ -2,8 +2,6 @@
 # These are the ones that were there when scripts/check-refusal-log.py was written. The list only shrinks: move a refusal onto `exec agent-refuse COMMAND RULE CODE MESSAGE...`
 # and lower the number (delete the line at 0). A command not listed here may have none; adding a line, or raising a number, defeats the check.
 # Format: FILE: COUNT, FILE as named in the source tree.
-executable_agent-browse-setup: 3
-executable_agent-chrome: 13
 executable_agent-desktop: 2
 executable_agent-session-copy: 4
 executable_agent-traces.tmpl: 4

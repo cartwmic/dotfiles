@@ -713,7 +713,7 @@ esac
 '''
 
 [tasks."install-google-chrome"]
-description = "Install Google Chrome on macOS (the agent browser's Chrome; launch with agent-chrome)"
+description = "Install Google Chrome on macOS (the daily browser Browse pairs with)"
 run = '''
 OS="$(uname -s)"
 case "$OS" in

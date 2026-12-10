@@ -524,6 +524,8 @@ class DesktopTest(unittest.TestCase):
 
     def test_restore_refocuses_when_the_pointer_move_hands_focus_away(self):
         self.assertEqual(self.run_script("save").returncode, 0)
+        self.set_active(WIN_CHROME)
+        self.assertEqual(self.run_script("focus", "chromium").returncode, 0)   # registers the agent's window (agent_window=WIN_CHROME)
         self.calls_file.unlink()
         self.set_active(WIN_CHROME)
         r = self.run_script("restore", FAKE_MOVE_FOCUS=WIN_CHROME)   # follow_mouse: the window under the pointer takes focus
@@ -540,6 +542,8 @@ class DesktopTest(unittest.TestCase):
 
     def test_restore_when_the_window_is_gone_exits_1(self):
         self.assertEqual(self.run_script("save").returncode, 0)
+        self.set_active(WIN_CHROME)
+        self.assertEqual(self.run_script("focus", "chromium").returncode, 0)   # registers the agent's window (agent_window=WIN_CHROME)
         self.calls_file.unlink()
         self.set_active(WIN_CHROME)
         r = self.run_script("restore", FAKE_FOCUS_OUT="warning: =[C]:-1: hl.focus: window not found")   # hyprctl exits 0
