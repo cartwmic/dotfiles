@@ -3,7 +3,7 @@
 The workflows run against a stand-in that follows the rules T3's own loader enforces:
 step() takes an Effect, not a function; agent() takes only the options T3 knows; an agent that continues a `thread` may not also name
 `project`, `model`, `title` or `workspace`; agent.try() returns { outcome: "failed" } instead of pausing the run; step and agent names
-are unique within a run. Only the agents' replies are scripted; the seat models are read from the repo's real seats/models.json by the
+are unique within a run. Only the agents' replies are scripted; the seat models are read from a copy of the live seat model file (tests/seat-models/fixtures) by the
 repo's real loader. The scenarios that two files share (CHANGE_COMMON, WATCHDOG) are here; each other scenario is in the file that runs it.
 
 Not a test file: it has no test_ prefix, so nothing collects it.
@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 WF_DIR = REPO / "dot_t3/workflows"
 APPROVALS = REPO / "dot_config/private_agent-harness/schedule-approvals.yaml"
 SEATS = REPO / "dot_local/share/agent-harness/seats"
-MODELS = SEATS / "models.json"
+MODELS = REPO / "tests/seat-models/fixtures/seat-models.json"
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 AGENT_CHECK_DIR = REPO / "dot_local/share/agent-harness/agent_check"
 PLANE_CLIENT = REPO / "dot_local/share/agent-harness/workflow_clients/plane-item.ts"

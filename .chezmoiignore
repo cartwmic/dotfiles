@@ -217,6 +217,10 @@ bin/**
 .local/share/steward-checks
 .local/share/steward-checks/**
 .config/agent-harness/schedule-approvals.yaml
+# The seat model file (agent-harness README, "Seat models"): `seat-models` reads and changes it, and the loader in seats/ reads it. Its seed is created once by
+# dot_config/private_agent-harness/create_seat-models.json (create_: written only when missing, never overwritten). Personal only: the work profile's seats are Pi/GLM and Gemini.
+.config/agent-harness/seat-models.json
+.local/bin/seat-models
 {{- end }}
 
 {{- if and (ne .profile "termux") (ne .profile "personal") }}

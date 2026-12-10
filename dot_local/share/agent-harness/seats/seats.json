@@ -124,8 +124,6 @@
     "coordinator": {
       "playbook": "coordinator.md",
       "capability": "coordinator",
-      "model": "gemini-neon-high",
-      "instance": "coordinator",
       "instructions": "full",
       "deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"],
       "mcp_scope": "standard",
@@ -136,8 +134,6 @@
     "lead": {
       "playbook": "lead.md",
       "capability": "lead",
-      "model": "sonnet-high",
-      "instance": "seat-lead",
       "instructions": "full",
       "deny_tool_classes": ["artifact", "unused_orchestration"],
       "mcp_scope": "standard",
@@ -148,8 +144,6 @@
     "planner": {
       "playbook": "planner.md",
       "capability": "worker",
-      "model": "gemini-neon-high",
-      "instance": "seat-planner",
       "instructions": "worker",
       "deny_tool_classes": ["artifact", "unused_orchestration"],
       "mcp_scope": "standard",
@@ -176,12 +170,6 @@
     "reviewer": {
       "playbook": "reviewer.md",
       "capability": "worker",
-      "model": "opus-medium",
-      "instance": "seat-reviewer",
-      "reviewer_name": "opus",
-      "extra_reviewers": [
-        { "name": "neon", "model": "gemini-neon-high" }
-      ],
       "instructions": "worker",
       "deny_tool_classes": ["artifact", "unused_orchestration"],
       "mcp_scope": "standard",
@@ -192,8 +180,6 @@
     "computer": {
       "playbook": "computer.md",
       "capability": "worker",
-      "model": "unset: the computer seat is not in models.json (no workflow starts it); its instance seat-computer picks its own model",
-      "instance": "seat-computer",
       "instructions": "worker",
       "deny_tool_classes": ["artifact", "unused_orchestration"],
       "mcp_scope": "computer",
@@ -217,7 +203,6 @@
     "homelab-chat": {
       "playbook": "none: the homelab chat seat is steered by the homelab repo's bot, not a playbook",
       "capability": "chat",
-      "model": "unset: the homelab chat seat is not in models.json (the homelab bot picks it)",
       "instance": "seat-homelab-chat",
       "instructions": "full",
       "deny_tool_classes": ["artifact"],

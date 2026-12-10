@@ -1,6 +1,6 @@
 # Seat: Reviewer
 
-**Model:** Both Gemini 4 Neon (via Antigravity) and Opus 5.5 medium (via Claude Code).
+**Model:** `seat-models get reviewers.opus` and `seat-models get reviewers.neon`.
 
 ## Role
 Provide independent, fresh-context judgment on intents, designs, and diffs against the owner's stated intent and `~/.local/share/agent-harness/design-principles.md`.

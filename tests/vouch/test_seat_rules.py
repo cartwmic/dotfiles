@@ -27,7 +27,7 @@ IGNORE = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
 
 INVENTORY = ("~/.t3/workflows/*.ts", "canonical/skills", "~/.local/bin")
 SIGN_OFF = ("vouch verify", "--level sign-off", "claim-check")
-SWARM = ("scout seat", "Haiku 5.5 xhigh", "Hindsight", "qmd")
+SWARM = ("scout seat", "seat-models get scout", "Hindsight", "qmd")
 
 
 def rules(seat):
@@ -46,9 +46,9 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ('- Inventory live workflows, skills and commands before briefing a plan, and put what exists in the brief: commands in `lead.md` (the bullet "Before planning, take an inventory").',))
 
     def test_lead_and_coordinator_route_audit_swarms_to_scouts_with_hindsight_and_qmd_context(self):
-        self.need("lead", SWARM)
+        self.need("lead", ("scout seat", "seat-models get scout", "Hindsight", "qmd"))
         self.need("coordinator", SWARM)
-        self.need("coordinator", ('- Audit swarms gather with the scout seat (Haiku 5.5 xhigh) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").',))
+        self.need("coordinator", ('- Audit swarms gather with the scout seat (`seat-models get scout`) briefed with Hindsight recall and `qmd`: full rule in `lead.md` (the bullet "Audit swarms gather with the scout seat").',))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
@@ -167,7 +167,7 @@ class RuleTiers(unittest.TestCase):
         for audit, found in by_audit.items():
             for row in found:
                 self.assertEqual((row["actual"], row["should"]), (4, 3), "%s %s" % (audit, row["id"]))
-        self.assertEqual(len(by_audit["R16"]), 3, "the scout model line and the two swarm rows of the seat table")
+        self.assertEqual(len(by_audit["R16"]), 1, "the scout model line: the swarm rows left the seat table, and the file names the swarm seats now")
         self.assertEqual([r["file"] for r in by_audit["L22"] + by_audit["L23"]], ["canonical/instructions/AGENTS.md"] * 2)
 
     def test_the_log_gets_one_line_per_report(self):
@@ -294,7 +294,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
 
     def test_a_new_untagged_paragraph_and_an_unlabelled_table_row(self):
         self.edit("canonical/instructions/profile-personal.md", "## Bar table", "A new paragraph of rules.\n\n## Bar table")
-        self.edit("canonical/instructions/profile-personal.md", "| Scout | Haiku", "| Spy | Haiku 5.5 xhigh |\n| Scout | Haiku")
+        self.edit("canonical/instructions/profile-personal.md", "| `github.com/cartwmic/pi-response-visibility`", "| Spy | Haiku 5.5 xhigh |\n| `github.com/cartwmic/pi-response-visibility`")
         found = self.problems()
         self.assertTrue(any("A new paragraph" in p and "no label" in p for p in found), found)
         self.assertTrue(any("Spy" in p and "no label" in p for p in found), found)
@@ -352,7 +352,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.sidecar(lambda d: next(e for e in d["rules"] if e["id"] == "S-SCOUT-04").pop("should_be"))
         self.assertProblem("missing key(s) should_be")
 
-    def test_the_hydrogen_line_losing_its_audit_label(self):
+    def test_the_scout_model_line_losing_its_audit_label(self):
         self.set_rule("S-SCOUT-01", audit_id=None)
         self.assertProblem("needs audit_id=R16")
 

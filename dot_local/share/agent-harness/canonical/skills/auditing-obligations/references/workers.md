@@ -1,6 +1,6 @@
 # Worker prompts
 
-Three kinds of worker, all read-only, all started with the cheapest agent that can read (Claude Code: `subagent_type: reader` for files, `general-purpose` with `model: haiku` where a command must run; the `scout` seat, Haiku 5.5 xhigh, or Gemini 4 Hydrogen in an Antigravity-only swarm). Every prompt starts with the seat line (`Seat: scout, <model>.`) and the shell rules. A worker writes only the one file it is told to, calls no tool that asks the user anything, and changes nothing it reads. At most ten at once; save each worker's file before the next wave.
+Three kinds of worker, all read-only, all started with the cheapest agent that can read (Claude Code: `subagent_type: reader` for files, `general-purpose` with `model: haiku` where a command must run; the `scout` seat, Haiku 5.5 xhigh). Every prompt starts with the seat line (`Seat: scout, <model>.`) and the shell rules. A worker writes only the one file it is told to, calls no tool that asks the user anything, and changes nothing it reads. At most ten at once; save each worker's file before the next wave.
 
 ## Extract (one worker per `sources/*.md` file)
 

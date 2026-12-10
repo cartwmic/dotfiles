@@ -1,6 +1,8 @@
-// Reads seats/models.json, the machine-readable seat table that the T3 workflows in ~/.t3/workflows take their models from.
-// The prose seat table in ~/.claude/CLAUDE.md is for people; this file is what code reads. Change a seat's model here, not in a workflow.
+// Reads ~/.config/agent-harness/seat-models.json, the one file that says which model each agent seat runs.
+// The T3 workflows in ~/.t3/workflows take their models from it. Change a seat with `seat-models set <seat> ...`, or by hand; never here.
+// chezmoi creates that file once, when it is missing, and never overwrites it. There is no fallback: a missing or invalid file fails closed.
 // Personal profile only, like the workflows that import it. SEAT_MODELS_PATH points the reader at another file (tests do).
+// `seat-models check` applies the same rules and prints the reason.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,19 +23,34 @@ export interface Reviewer extends SeatModel {
 }
 export interface SeatModels {
   version: number;
+  main: SeatModel;
   coordinator: SeatModel;
   lead: SeatModel;
   planner: SeatModel;
   builder: SeatModel;
   builder_small: SeatModel;
   scout: SeatModel;
+  computer: SeatModel;
+  swarm_workers: SeatModel;
+  swarm_synthesis: SeatModel;
   reviewers: Reviewer[];
 }
 
-const SEATS = ["coordinator", "lead", "planner", "builder", "builder_small", "scout"] as const;
+const SEATS = [
+  "main",
+  "coordinator",
+  "lead",
+  "planner",
+  "builder",
+  "builder_small",
+  "scout",
+  "computer",
+  "swarm_workers",
+  "swarm_synthesis",
+] as const;
 
 export function seatModelsPath(): string {
-  return process.env.SEAT_MODELS_PATH || path.join(os.homedir(), ".local/share/agent-harness/seats/models.json");
+  return process.env.SEAT_MODELS_PATH || path.join(os.homedir(), ".config/agent-harness/seat-models.json");
 }
 
 function text(v: unknown): boolean {
@@ -52,24 +69,30 @@ function checkSeat(where: string, seat: any): void {
   }
 }
 
-// Throws with a plain reason when the file is missing or wrong. Callers fail closed on it.
+// Throws with the file, the reason and the command that checks it. Callers fail closed on it.
 export function loadSeatModels(): SeatModels {
   const file = seatModelsPath();
+  const fail = (reason: string) => new Error(`seat models file ${file} is missing or invalid: ${reason}. Run: seat-models check`);
   let raw: any;
   try {
     raw = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (err) {
-    throw new Error(`cannot read seat models ${file}: ${String((err as Error).message ?? err)}`);
+    throw fail(`cannot read or parse it (${String((err as Error).message ?? err)})`);
   }
-  for (const seat of SEATS) checkSeat(seat, raw?.[seat]);
-  if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) throw new Error("reviewers must list at least one reviewer");
-  const seen = new Set<string>();
-  raw.reviewers.forEach((r: any, i: number) => {
-    checkSeat(`reviewers[${i}]`, r);
-    if (!text(r.name) || !/^[a-z0-9-]+$/.test(r.name)) throw new Error(`reviewers[${i}].name must be lowercase letters, digits or dashes`);
-    if (seen.has(r.name)) throw new Error(`reviewers[${i}].name ${r.name} is used twice`);
-    seen.add(r.name);
-  });
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail("the top level must be an object");
+  try {
+    for (const seat of SEATS) checkSeat(seat, raw[seat]);
+    if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) throw new Error("reviewers must list at least one reviewer");
+    const seen = new Set<string>();
+    raw.reviewers.forEach((r: any, i: number) => {
+      checkSeat(`reviewers[${i}]`, r);
+      if (!text(r.name) || !/^[a-z0-9-]+$/.test(r.name)) throw new Error(`reviewers[${i}].name must be lowercase letters, digits or dashes`);
+      if (seen.has(r.name)) throw new Error(`reviewers[${i}].name ${r.name} is used twice`);
+      seen.add(r.name);
+    });
+  } catch (err) {
+    throw fail(String((err as Error).message));
+  }
   return raw as SeatModels;
 }
 

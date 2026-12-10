@@ -260,3 +260,11 @@ bin/herdr-jump
 # so chezmoi removes the folder on apply. The canonical skill path is NOT listed here: a revert of that change adds .local/share/agent-harness/canonical/skills/hindsight-memory
 # here, and that line must come out again on any later re-land (tests/t3-hub fails while a canonical skill is also listed in this file).
 .claude/fleet/worker/.claude/skills/hindsight-memory
+
+# Retired 2026-12-09: the seat table as a rendered file (seats/models.json, built from seats.json). Seat models now live in the unmanaged
+# ~/.config/agent-harness/seat-models.json, which chezmoi creates once and never overwrites. Source deletion alone leaves the deployed copy.
+# Personal only: the work profile's .chezmoiignore already excludes seats/**, so the work Mac never had the file and nothing is removed there.
+# Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/share/agent-harness/seats/models.json
+{{ end -}}

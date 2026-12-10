@@ -1,7 +1,7 @@
-// Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from seats/models.json in F1.2, locks added in Phase 3 slice 1a).
+// Native T3 workflow: change lifecycle (M6, hardened in F1.0, seat models from ~/.config/agent-harness/seat-models.json in F1.2, locks added in Phase 3 slice 1a).
 // Order: Coordinator thread -> seat models -> the repo's bar -> vouch lock -> comment-sync -> Plane start (guard and claim) -> explore -> intent gate (agent-check, every configured reviewer, a repair loop the churn judge governs, then the owner) -> readable intent artifact -> approval (shared; revise sends the owner's reason back to the planner for another round) -> isolated worktree -> implement
 //        -> loop { commit -> proof -> dropped-asks check-in by fresh readers -> verify -> dual diff review -> repair loop the churn judge governs } -> change record.
-// Models come from ~/.local/share/agent-harness/seats/models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
+// Models come from ~/.config/agent-harness/seat-models.json: no model id is written in this file. A missing or invalid file fails the run closed before any agent starts.
 // The bar comes from ~/.local/share/agent-harness/seats/bars.json by the repo's `origin` remote, never from the caller (a `bar` in the payload is ignored); an unknown repo ends the run `bar-unknown` before any agent starts.
 // Every ask goes through `askOwner` (workflow_clients/ask-owner.ts), which sends a notice to the Coordinator thread first, and so does the run's end. The thread is `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID,
 // else the file agent-ops/coordinator-thread-id; none ends the run `notify-thread-failed`. A failed notice never changes the run's outcome.
@@ -1264,7 +1264,7 @@ workflow(
     const verifyTimeoutMs = verifyTimeout.ms;
     const verifyClamped = verifyTimeout.clamped;
 
-    // Seat models come from seats/models.json, read once in a journaled step. A missing or invalid file ends the run before any agent starts.
+    // Seat models come from ~/.config/agent-harness/seat-models.json, read once in a journaled step. A missing or invalid file ends the run before any agent starts.
     const cfg = yield* step(
       "load-seat-models",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, json: Schema.String }) },

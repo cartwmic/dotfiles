@@ -35,7 +35,7 @@ const first = await runAsync('steward-x-list', {});
 same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
 same(c1.timeout, '30 minutes', 'the x-list scan turn gets 30 minutes (the scan takes about 12)');
-same(c1.model, scoutModel, 'steward runs on the scout seat model from seats/models.json');
+same(c1.model, scoutModel, 'steward runs on the scout seat model from ~/.config/agent-harness/seat-models.json');
 if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-x-list') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
 if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
 const id1 = saved()['steward-x-list'];
@@ -81,7 +81,7 @@ same(saved()['steward-x-list'], id2, 'timeout on live thread must keep the saved
 const liveFail = logRows().filter((r) => r.workflow === 'steward-x-list' && r.outcome === 'turn-failed');
 same(liveFail.map((r) => [r.threadKey, r.threadId]), [['steward-x-list', id2]], 'the turn-failed row names the key and the thread, so a stuck key can be told from a fixed one');
 
-// non-array options in models.json are rejected by loadSeatModels()
+// non-array options in the seat model file are rejected by loadSeatModels()
 const badModels = path.join(path.dirname(threadsFile), 'bad-options-models.json');
 const badData = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
 badData.scout.options = { effort: 'xhigh' };
@@ -917,22 +917,26 @@ class SeatModelsFile(unittest.TestCase):
         for seat in SEAT_NAMES:
             self.assert_selection(seat, self.models[seat])
 
-    def test_reviewers_default_to_opus_medium_and_gemini_neon_high(self):
+    def test_reviewers_default_to_opus_medium_and_gemini_neon_medium(self):
         reviewers = self.models["reviewers"]
         self.assertEqual([r["name"] for r in reviewers], ["opus", "neon"])
         for r in reviewers:
             self.assert_selection(f"reviewers.{r['name']}", r)
         self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
-        self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "high"}]))
+        self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        for seat in ("coordinator", "planner"):
-            self.assertEqual((m[seat]["instanceId"], m[seat]["model"], m[seat]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "high"}]), seat)
+        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("coordinator", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((m["planner"]["instanceId"], m["planner"]["model"], m["planner"]["options"]), ("seat-planner", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         for seat in ("builder", "builder_small", "scout"):
             self.assertEqual((m[seat]["model"], m[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
         self.assertEqual((m["builder"]["instanceId"], m["builder_small"]["instanceId"]), ("seat-builder", "seat-builder"))
+        self.assertEqual((m["main"]["instanceId"], m["main"]["model"], m["main"]["options"]), ("antigravity", "gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
+        self.assertEqual((m["computer"]["instanceId"], m["computer"]["model"], m["computer"]["options"]), ("seat-computer", "claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
+        self.assertEqual((m["swarm_workers"]["instanceId"], m["swarm_workers"]["model"], m["swarm_workers"]["options"]), ("seat-scout", "claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]))
+        self.assertEqual((m["swarm_synthesis"]["instanceId"], m["swarm_synthesis"]["model"], m["swarm_synthesis"]["options"]), ("seat-planner", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
 
 
 class T3WorkflowsTests(unittest.TestCase):
@@ -1092,8 +1096,9 @@ class T3WorkflowsTests(unittest.TestCase):
             for name in EXPECTED_FILES:
                 self.assertIn(f".t3/workflows/{name}", personal)
             self.assertIn(".config/agent-harness/schedule-approvals.yaml", personal)
-            for name in ("models.json", "load-seat-models.ts"):
-                self.assertIn(f".local/share/agent-harness/seats/{name}", personal)
+            self.assertIn(".local/share/agent-harness/seats/load-seat-models.ts", personal)
+            self.assertIn(".config/agent-harness/seat-models.json", personal)
+            self.assertIn(".local/bin/seat-models", personal)
 
             # termux gets no workflows (tests/t3-hub checks the rest of .t3 there and leaves the workflows to this test)
             self.assertEqual([p for p in managed("termux") if p == ".t3/workflows" or p.startswith(".t3/workflows/")], [])

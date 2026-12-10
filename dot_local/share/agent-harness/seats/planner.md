@@ -1,6 +1,6 @@
 # Seat: Planner
 
-**Model:** Gemini 4 Neon (via Antigravity).
+**Model:** `seat-models get planner`.
 
 ## Role
 Turn owner intent and codebase facts into the smallest clean design and staged dogfood plan before implementation starts.

@@ -4,8 +4,8 @@ dot_local/share/agent-harness/seats/seats.json holds every seat's contract once,
 window, advisor and effort. Per-harness mapping hangs off those fields (the `harnesses` maps, `tool_classes.<k>.harnesses`, `mcp_scopes.<k>.harnesses`).
 This module is the kernel: it reads that file, refuses a malformed one, answers `project(harness, seat)`, and holds the conformance matrix (every policy
 item x every harness: supported, limit with a doc and test on disk, or todo).
-The adapters are thin: .chezmoitemplates/fleet_seat (Claude Code seat files), .chezmoitemplates/pi_settings_desired (Pi), and
-scripts/render_seat_models.py (seats/models.json, which the T3 workflows read). Contract: seats/CONTRACT.md. Conformance: tests/seat-policy.
+The adapters are thin: .chezmoitemplates/fleet_seat (Claude Code seat files) and .chezmoitemplates/pi_settings_desired (Pi). Which model
+a seat runs is not in this file: it is ~/.config/agent-harness/seat-models.json (`seat-models show`). Contract: seats/CONTRACT.md. Conformance: tests/seat-policy.
 
     python3 scripts/seat_policy.py [--policy FILE]   # check the file, print each seat's projection, log the run
 """
@@ -196,14 +196,14 @@ def _pi(policy, models, problems):
                 problems.append("pi.thinkingLevels.%s: %s has no Pi provider for that side" % (side, key))
 
 
-def _seat_harnesses(where, block, claude_seat_model_unset, problems):
+def _seat_harnesses(where, block, no_model, problems):
     if not isinstance(block, dict) or not set(block) <= set(HARNESSES):
         problems.append("%s.harnesses must be an object keyed by harness (only %s)" % (where, ", ".join(HARNESSES)))
         return
     for harness, keys in block.items():
         if not isinstance(keys, dict) or not set(keys) <= SEAT_HARNESS_KEYS[harness] or not all(isinstance(v, bool) for v in keys.values()):
             problems.append("%s.harnesses.%s takes only %s, as booleans" % (where, harness, ", ".join(sorted(SEAT_HARNESS_KEYS[harness])) or "no keys"))
-        elif keys.get("seat_default_model") and claude_seat_model_unset:
+        elif keys.get("seat_default_model") and no_model:
             problems.append("%s.harnesses.claude.seat_default_model needs a model" % where)
 
 
@@ -222,19 +222,19 @@ def _seat(where, s, seats_dir, seats, models, policy, problems):
         problems.append("%s needs a playbook (a path, or none: and the reason)" % where)
     elif not playbook.startswith("none:") and not (Path(seats_dir) / playbook).is_file():
         problems.append("%s.playbook %s does not exist" % (where, playbook))
-    if _unset(s.get("model")):
-        if len(s["model"].split(":", 1)[1].strip()) < 5:
-            problems.append("%s.model: unset: needs a reason" % where)
-    else:
-        _ref(problems, where + ".model", s.get("model"), models)
-    if not _text(s.get("instance")):
-        problems.append("%s needs an instance" % where)
-    for extra in s.get("extra_reviewers", []):
-        _ref(problems, where + ".extra_reviewers", extra.get("model"), models)
-        if "instance" in extra:
-            problems.append("%s.extra_reviewers %r must not carry an instance: it comes from the model's catalog entry" % (where, extra.get("name")))
-        if extra.get("model") in models and models[extra["model"]].get("harness") != "antigravity":
-            problems.append("%s.extra_reviewers %r must be a model on the antigravity harness" % (where, extra.get("name")))
+    # The model a seat runs is in the seat models file, not here. A seat names a model in this file only when a template renders from it.
+    if "model" in s:
+        if _unset(s["model"]):
+            if len(s["model"].split(":", 1)[1].strip()) < 5:
+                problems.append("%s.model: unset: needs a reason" % where)
+        else:
+            _ref(problems, where + ".model", s["model"], models)
+    if "instance" in s and not _text(s["instance"]):
+        problems.append("%s.instance must be text" % where)
+    if "model" in s and not _unset(s["model"]) and not _text(s.get("instance")):
+        problems.append("%s names a model, so it needs an instance" % where)
+    if "extra_reviewers" in s or "reviewer_name" in s:
+        problems.append("%s: extra_reviewers and reviewer_name were removed; the reviewers are in the seat models file" % where)
     if s.get("instructions") not in INSTRUCTIONS:
         problems.append("%s.instructions must be one of %s" % (where, ", ".join(INSTRUCTIONS)))
     classes = policy.get("tool_classes") if isinstance(policy.get("tool_classes"), dict) else {}
@@ -258,7 +258,7 @@ def _seat(where, s, seats_dir, seats, models, policy, problems):
         if advisor["enabled"] is not True:
             problems.append("%s.advisor.model needs enabled: true" % where)
     if "harnesses" in s:
-        _seat_harnesses(where, s["harnesses"], _unset(s.get("model")), problems)
+        _seat_harnesses(where, s["harnesses"], "model" not in s or _unset(s["model"]), problems)
 
 
 def validate(policy, seats_dir=SEATS_DIR, repo_root=REPO):
@@ -353,6 +353,8 @@ def project(harness, seat, profile="personal", policy=None):
         raise PolicyError("unknown seat %r" % seat)
     s = seats[seat]
     base = seats[s["variant_of"]] if "variant_of" in s else s
+    if "model" not in s:
+        return "unsupported: no model in seats.json (the seat's model is in the seat models file)"
     key = s["model"]
     if _unset(key):
         return "unsupported: " + key.split(":", 1)[1].strip()
@@ -362,13 +364,12 @@ def project(harness, seat, profile="personal", policy=None):
             return "unsupported: the seat runs %s" % model["harness"]
         if not has_claude_seat_file(base):
             return "unsupported: no Claude Code seat file"
+        if "instance" not in base:
+            return "unsupported: no instance in seats.json"
         return _entry(policy, key, base["instance"])
     if harness == "antigravity":
         if model["harness"] == "antigravity":
             return _entry(policy, key, model["instance"])
-        for extra in base.get("extra_reviewers", []):
-            if policy["models"][extra["model"]]["harness"] == "antigravity":
-                return _entry(policy, extra["model"], policy["models"][extra["model"]]["instance"])
         return "unsupported: the seat runs %s" % model["harness"]
     if harness in ("codex", "cursor"):
         if model["harness"] != harness:
@@ -382,33 +383,6 @@ def project(harness, seat, profile="personal", policy=None):
     if not provider:
         return "unsupported: %s has no Pi provider on the %s profile" % (key, side)
     return {"model": "%s/%s" % (provider, model["model"])}
-
-
-def _run_harness(policy, seat):
-    """The harness (claude or antigravity) a seat's own model runs on; a PolicyError if it is unset or runs elsewhere, so models.json never holds a stray string."""
-    s = policy["seats"][seat]
-    key = s["model"]
-    if _unset(key):
-        raise PolicyError("seat %s has no model to put in models.json: %s" % (seat, key))
-    harness = policy["models"][key]["harness"]
-    if harness not in ("claude", "antigravity"):
-        raise PolicyError("seat %s runs %s, which models.json cannot launch (only claude or antigravity)" % (seat, harness))
-    return harness
-
-
-def seat_models(policy=None):
-    """The seats/models.json document (the shape load-seat-models.ts reads): coordinator, lead, planner, builder, builder_small, scout, reviewers.
-
-    Each seat is projected through the harness its own model runs on (Claude Code or Antigravity)."""
-    policy = check() if policy is None else policy
-    out = {"version": 1}
-    for seat in ("coordinator", "lead", "planner", "builder", "builder_small", "scout"):
-        out[seat] = project(_run_harness(policy, seat), seat, policy=policy)
-    reviewer = policy["seats"]["reviewer"]
-    out["reviewers"] = [{"name": reviewer["reviewer_name"], **project("claude", "reviewer", policy=policy)}]
-    for extra in reviewer.get("extra_reviewers", []):
-        out["reviewers"].append({"name": extra["name"], **_entry(policy, extra["model"], policy["models"][extra["model"]]["instance"])})
-    return out
 
 
 def log_path():

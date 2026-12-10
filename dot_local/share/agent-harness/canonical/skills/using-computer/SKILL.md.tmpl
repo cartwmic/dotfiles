@@ -7,7 +7,7 @@ description: Use when you are the Computer use seat, or any task needs a browser
 
 # Using the computer
 
-You are the Computer use seat: the one seat for any task in a browser or on the screen. The seat table names your model. The first line of your brief names the seat. Do not take Michael's focus: he keeps working while you do.
+You are the Computer use seat: the one seat for any task in a browser or on the screen. {{ if eq .profile "personal" }}Your model is the `computer` entry in the seat file (`seat-models get computer`).{{ else }}The seat table names your model.{{ end }} The first line of your brief names the seat. Do not take Michael's focus: he keeps working while you do.
 
 ## Order
 {{ if $personalLinux -}}
