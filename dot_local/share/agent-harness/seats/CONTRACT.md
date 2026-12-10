@@ -86,14 +86,20 @@ Every adapter flag is off, so no adapter run has started. These two points are s
 
 ## Open for the lead
 
+- **Picker hiding is a second owned file (decision needed).** The decided change allows one line in the personal settings script (`OWNED=`). `dot_t3/private_userdata/modify_client-settings.json.tmpl` is a second personal script. It owns `providerModelPreferences[<prefix><seat>]` in `client-settings.json`, because the probe found T3 keeps hidden models there (see "Picker hiding" in the probe log). Recommendation: keep it. Without it, the picker does not hide the seat models, so the intent's proof 2 is not met. With every flag off it passes its input through byte for byte (see "All-flags-off check"). The lead decides whether to keep it.
+- **Two live probes are not run.** The seat-name probe (`T3_SEAT` per driver, and the Pi `--name` flag) and the hidden-model dispatch probe need a live T3 session. Until they run (AGENT-223), the intent's "no way to carry the seat name" stop condition is not checked.
 - **AGENT-217 model ids are still in `seats.json`.** This file's prose no longer names models (it points to `seat-models.json`). The `models` catalog in `seats.json` still holds the model ids, and it cannot go yet: `seat_policy.py` reads it (`policy["models"][key]`, around lines 338 and 366) to render the Claude seat files and the Pi settings, and this run may not edit `seat_policy.py`. Blocked on a lead decision: keep the catalog as seat policy's data, or move seat policy onto `seat-models.json` in run 1b, which edits the same file.
+
+## For run 1b (PR body)
+
+- The codex projection now carries `options`: `harnesses.codex.effort_option` is `reasoningEffort`, and `tests/seat-policy/test_conformance.py` pins the projection with it. Run 1b must keep that. Put this line in the PR body when the PR is made (no PR exists yet for this run).
 
 ## Deferred to the adapter runs (AGENT-223)
 
 These three live checks have not been run. Each adapter run runs them before it turns its flag on. They are filed as AGENT-223.
 
-- **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`.
-- **`--name` reaches the Pi session.** Start a scratch Pi instance with `config.launchArgs: "--name probe"` and read the session name. This is Pi's entry in AGENT-223 (its `seat_env` is `--name`). The Antigravity origin of its `environment` value has not been traced.
+- **`T3_SEAT` reaches the session, per driver.** Start a scratch T3 instance with `environment: [{name: "T3_SEAT", value: "probe"}]` and read `env` in a session. Run it for `codex` and `antigravity`, which have `seat_env: T3_SEAT`. The Antigravity origin of its `environment` value has not been traced, so `antigravity`'s `seat_env: T3_SEAT` is unproved until this runs. No `agy-seat-*` instance is proved to carry its seat name before AGENT-223.
+- **`--name` reaches the Pi session.** Start a scratch Pi instance with `config.launchArgs: "--name probe"` and read the session name. This is Pi's entry in AGENT-223 (its `seat_env` is `--name`).
 - **A hidden model still dispatches.** Call `agent({model: {instanceId, model}})` on a slug listed in `hidden_models`. The bundle has no read of `hiddenModels` on the dispatch path, so this should pass, but it is not proved.
 
 ## Probe log (source-read, 2026-12-10)
