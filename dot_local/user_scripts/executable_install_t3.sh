@@ -23,6 +23,10 @@
 # release itself), the script exits 1 on that run and on every later one; it never exits 0 on bytes the sha256 did not cover. A pod on the pin from
 # before the stamp existed has no stamp, so it is installed again once. Older versions stay on disk.
 #
+# A launcher written by hand (`exec <path> "$@"` with no quotes, running a t3 inside $versions) is rewritten in the installer's own format first, because
+# the real installer refuses to replace a launcher it did not write ("another t3 is already at ...") and the pod's start stopped there on 2026-12-10. The
+# installer then moves it to the pin. Any other file at that spot (someone's own program, a longer script, a link) is left alone and the install stops.
+#
 # Exit 0: t3 is on PATH (pinned: pin_verified). Exit 1: the download, the sha256 check or the installer failed, or (pinned) the install is not the
 # checked copy (a message says which).
 # Test hooks: T3_INSTALL_URL, and T3CODE_RELEASE_BASE_URL (the installer's own release mirror variable, used here for the archive download; it
@@ -94,6 +98,32 @@ if [ -n "$pin" ]; then
   rm -rf "${versions:?}/$pin"
   mv "$staging" "$versions/$pin"
   export T3CODE_VERSION=$pin
+
+  # A launcher written by hand is a launcher the installer will not replace ("another t3 is already at ..."). The case that stopped the agent-host pod
+  # on 2026-12-10: an operator put a newer T3 into this home and wrote the two-line wrapper `exec <path> "$@"` without the installer's quotes, so every
+  # later pod start died here. When the launcher is exactly that wrapper and runs a t3 inside $versions, rewrite it in the installer's own format
+  # (same target, so nothing runs differently until the installer moves it to the pin just below). Any other file there (a user's own program, a
+  # symlink, a longer script) is left alone and the installer refuses it, naming it.
+  launcher=${T3CODE_INSTALL_BIN_DIR:-$HOME/.local/bin}/t3
+  if [ -f "$launcher" ] && [ ! -L "$launcher" ] && [ "$(wc -c < "$launcher")" -le 4096 ] && [ "$(wc -l < "$launcher")" -eq 2 ] \
+    && [ "$(sed -n 1p "$launcher")" = '#!/bin/sh' ]; then
+    line=$(sed -n 2p "$launcher")
+    case "$line" in
+      "exec $versions/"*'/t3 "$@"')
+        target=${line#exec }; target=${target%' "$@"'}; rest=${target#"$versions"/}
+        case "$rest" in
+          *[!A-Za-z0-9._/-]* | */*/* | *..*) ;;   # a path the installer's quoting would change, or one that leaves the version folder
+          *)
+            tmp=$(mktemp "$launcher.XXXXXX")
+            printf "#!/bin/sh\nexec '%s' \"\$@\"\n" "$target" > "$tmp"
+            chmod 755 "$tmp"
+            mv -f "$tmp" "$launcher"
+            log INFO "rewrote the hand-written launcher $launcher (it ran $target) in the installer's own format, so the installer can move it to the pin"
+            ;;
+        esac
+        ;;
+    esac
+  fi
 fi
 
 log INFO "installing T3${pin:+ $pin} (https://t3.codes/install.sh)"
