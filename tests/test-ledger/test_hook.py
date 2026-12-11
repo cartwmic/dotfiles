@@ -196,10 +196,10 @@ SCRIPT = os.path.join(os.environ["NOSKIP_ROOT"], "ask_node.py")
 
 class Twice(unittest.TestCase):
     def test_a(self):
-        inproc.run(SCRIPT, isolated=False)
+        inproc.run(SCRIPT)
 
     def test_b(self):
-        inproc.run(SCRIPT, isolated=False)
+        inproc.run(SCRIPT)
 
     def test_c(self):
         pass
