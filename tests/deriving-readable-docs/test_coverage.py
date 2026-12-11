@@ -363,6 +363,15 @@ class VerifyTest(Fixture):
         self.assertEqual(state, "MISSING")
         self.assertIn("not in the guide", why)
 
+    def test_a_quote_that_skips_a_citation_inside_the_guide_line_still_matches(self):
+        guide = "## A4 Engine\nThe limit `src/a.py:5` is five. [A4.cccc]\n"
+        state, _, _, why = coverage.verify({"F1": ("PARTIAL", "The limit is five.")}, guide)["F1"]
+        self.assertEqual((state, why), ("PARTIAL", ""))
+
+    def test_a_grade_note_after_the_closing_quote_is_not_part_of_the_quote(self):
+        grades = self.write("noted.md", 'F1 | PARTIAL | "The limit is five" (the value differs: 60)\nF2 | MISSING | -\nF3 | MISSING | -\nF4 | MISSING | -\n')
+        self.assertEqual(coverage.read_grades(grades, coverage.read_facts(self.path("facts.txt"), self.repo))["F1"], ("PARTIAL", "The limit is five"))
+
     def verified(self, grades):
         return coverage.verify(grades, GUIDE)
 

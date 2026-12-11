@@ -307,5 +307,27 @@ class PartOneBudgetGateTest(unittest.TestCase):
         self.assertNotRegex(text, r"Part 1 over 1,000 words|fails Part 1 over 1,000 words")
 
 
+class CoverageWiringTest(unittest.TestCase):
+    """Step 7b and step 13 name the coverage script, its reference and both budgets, and step 4 states the coverage budget."""
+
+    def step(self, number):
+        m = re.search(r"^%s\. \*\*.*?(?=^\d+b?\. \*\*|\Z)" % number, SKILL, re.M | re.S)
+        self.assertIsNotNone(m, "no step %s in SKILL.md" % number)
+        return m.group(0)
+
+    def test_step_7b_names_the_script_the_reference_and_both_budgets(self):
+        step = self.step("7b")
+        for named in ("coverage.py", "references/coverage.md", "--budget", "--part1-budget", "--label first"):
+            self.assertIn(named, step)
+
+    def test_step_4_states_the_whole_guide_budget_and_the_coverage_budget(self):
+        step = self.step("4")
+        self.assertIn("Whole guide 7,000 words", step)
+        self.assertIn("coverage: appendix 1,000 (step 7b)", step)
+
+    def test_step_13_grades_the_shipped_guide_with_the_final_label(self):
+        self.assertIn("label `final`", self.step("13"))
+
+
 if __name__ == "__main__":
     unittest.main()
