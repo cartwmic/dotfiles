@@ -28,6 +28,8 @@ and no valid entry covers it. A test with a passed row on any node is run. A tes
 
 import ast
 import datetime
+import subprocess
+from collections import Counter
 import fnmatch
 import hashlib
 import json
@@ -69,19 +71,89 @@ def read_rows(text, source):
     return rows
 
 
-def count_real_path(source):
-    """How many functions in a Python source text carry @real_path or @real_path(). Static: no test is run.
+def _is_real_path_decorator(dec):
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    return isinstance(target, ast.Name) and target.id == "real_path"
 
-    Counts the decorator by its name only. A lint that rejects other spellings is not built yet.
+
+def real_path_names(source):
+    """Qualified names (Class.func) of the functions in a Python source text that carry @real_path or @real_path().
+
+    Static: the source is parsed, no test runs. Counts the decorator by its name only; the lint in
+    tests/test-ledger/test_real_path_lint.py rejects every other spelling in tests/.
     """
-    count = 0
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for dec in node.decorator_list:
-                target = dec.func if isinstance(dec, ast.Call) else dec
-                if isinstance(target, ast.Name) and target.id == "real_path":
-                    count += 1
-    return count
+    tree = ast.parse(source)
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                _is_real_path_decorator(dec) for dec in node.decorator_list):
+            parts = [node.name]
+            cur = parents.get(node)
+            while cur is not None:
+                if isinstance(cur, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    parts.append(cur.name)
+                cur = parents.get(cur)
+            names.append(".".join(reversed(parts)))
+    return sorted(names)
+
+
+def count_real_path(source):
+    """How many functions in a Python source text carry @real_path or @real_path(). Static: no test is run."""
+    return len(real_path_names(source))
+
+
+def git_real_path_names(repo, sha):
+    """'<file>::<Class.func>' for every @real_path function in tests/**/*.py at a commit. Reads git objects; runs no test."""
+    listing = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", sha, "--", "tests"],
+                             capture_output=True)
+    if listing.returncode != 0:
+        raise Refused(f"git ls-tree {sha} failed: {listing.stderr.decode('utf-8', 'replace').strip()}")
+    names = []
+    for path in listing.stdout.decode("utf-8").split("\0"):
+        if not path.endswith(".py"):
+            continue
+        shown = subprocess.run(["git", "-C", repo, "show", f"{sha}:{path}"], capture_output=True)
+        if shown.returncode != 0:
+            raise Refused(f"git show {sha}:{path} failed")
+        text = shown.stdout.decode("utf-8", "replace")
+        try:
+            found = real_path_names(text)
+        except SyntaxError:
+            if "real_path" in text:
+                raise Refused(f"{sha}:{path} does not parse, so its real-path marks cannot be counted")
+            continue
+        names.extend(f"{path}::{name}" for name in found)
+    return names
+
+
+def realpath_check(repo, head, base, approvals, pr):
+    """The real-path count at the merge base and at the head. A drop is refused unless a matching accept record exists.
+
+    The removed set is the marked names at base that are not marked at head (multiset, so duplicates count).
+    The accept record must name this PR, this head, both counts and the removed-set hash (kind realpath-drop).
+    """
+    base_names = git_real_path_names(repo, base)
+    head_names = git_real_path_names(repo, head)
+    base_count, head_count = len(base_names), len(head_names)
+    removed = sorted((Counter(base_names) - Counter(head_names)).elements())
+    result = {"base": base_count, "head": head_count, "drop": head_count < base_count, "removed": removed,
+              "drop_accepted": False, "ask": None}
+    if not result["drop"]:
+        return result
+    removed_hash = hashlib.sha256(json.dumps(removed).encode("utf-8")).hexdigest()
+    result["removed_hash"] = removed_hash
+    result["drop_accepted"] = any(
+        rec.get("kind") == "realpath-drop" and rec.get("choice") == "accept" and rec.get("pr") == pr
+        and rec.get("head") == head and rec.get("base_count") == base_count
+        and rec.get("head_count") == head_count and rec.get("removed_hash") == removed_hash
+        for rec in approvals)
+    result["ask"] = (f"real-path tests: {base_count} at the merge base, {head_count} here, "
+                     f"removed: {', '.join(removed[:10])}")
+    return result
 
 
 def entry_hash(entry):
@@ -250,11 +322,12 @@ def covering_slug(test_id, rows, valid):
     return None
 
 
-def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset()):
+def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset(), silent=None):
     """Judge one run. node_rows maps each finished node to its parsed rows. Returns the judgement dict.
 
     Refuses (raises Refused) when no finished node returned any rows. earlier_ok: see check_entries.
     judge does not read approval records; gate passes it only the entries confirm_entries kept.
+    silent: the silent suites (silent_suites), or None when the run has no run list to check them against.
     """
     pr = run.get("pr")
     by_test = {}
@@ -292,11 +365,13 @@ def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset()):
         f"{job.get('node')}:{'timeout' if job.get('state') == 'timeout' else job.get('exit')}"
         for job in run.get("jobs", [])
     )
+    silent_count = "unchecked" if silent is None else len(silent)
     commit_line = (
         f"test-ledger: commit={run.get('commit')} suites={run.get('suites')} nodes={len(node_rows)} "
         f"nodes_missing={len(timed_out)} ran={ran} failed={len(failed)} "
         f"skipped={len(skipped)} skipped_approved={len(approved)} not_run_anywhere={len(not_run)} "
-        f"list_size={len(valid)} job_exit={job_exit}"
+        f"silent_suites={silent_count} list_size={len(valid)} job_exit={job_exit} "
+        f"wall_s={run.get('wall_s', 'unknown')}"
     )
     return {
         "commit": run.get("commit"),

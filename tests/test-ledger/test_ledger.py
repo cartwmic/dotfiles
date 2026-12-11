@@ -182,14 +182,22 @@ class Commit(unittest.TestCase):
         }, [], TODAY)
         self.assertEqual(out["commit_line"],
                          "test-ledger: commit=228d982f suites=all nodes=2 nodes_missing=0 ran=3 failed=1 "
-                         "skipped=1 skipped_approved=0 not_run_anywhere=1 list_size=0 job_exit=")
+                         "skipped=1 skipped_approved=0 not_run_anywhere=1 silent_suites=unchecked list_size=0 "
+                         "job_exit= wall_s=unknown")
 
     def test_commit_line_names_each_jobs_exit_and_timeouts(self):
         out = ledger.judge({"commit": "228d982f", "pr": PR, "suites": "all", "jobs": [
             {"node": "n1", "job_id": "j1", "state": "done", "exit": 1},
             {"node": "n2", "job_id": "j2", "state": "timeout", "exit": None},
         ]}, {"n1": [row("a::ok", "passed")]}, [], TODAY)
-        self.assertTrue(out["commit_line"].endswith("job_exit=n1:1,n2:timeout"), out["commit_line"])
+        self.assertTrue(out["commit_line"].endswith("job_exit=n1:1,n2:timeout wall_s=unknown"), out["commit_line"])
+
+    def test_commit_line_names_silent_suites_and_wall_time_when_given(self):
+        doc = run_doc([])
+        doc["wall_s"] = 412
+        out = ledger.judge(doc, {"n1": [row("a::ok", "passed")]}, [], TODAY, silent=["tests/b"])
+        self.assertIn("silent_suites=1 ", out["commit_line"])
+        self.assertTrue(out["commit_line"].endswith("wall_s=412"), out["commit_line"])
 
 
 class Cli(unittest.TestCase):
