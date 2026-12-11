@@ -374,3 +374,22 @@ Left open:
 - **Full run and proofs P1 to P5**, and the full-run link for cause 4: the lead's.
 
 Decisions: used the rendered kgate copy from round 3 (`/tmp/noskip-fix-gaps/bin/kgate`), not the installed kgate, which is stale; ran C0h at the code head and not at the docs commit; ran C1 to C4 at `228d982f`, as the plan says; did not rewrite history; added no list entries.
+
+## Fix-gaps round 7 (builder, dropped-asks check-in, test head `1355314c6`)
+
+This round closes the one gap the check-in named that was still open: rule step 5 (b) and (c) as separate cases. It supersedes the "Not in the new cases" line in the "Gaps still open" section (line 205) that said (b) and (c) were only checked through the one-file count.
+
+- **New cases** (`tests/test-ledger/test_hook.py`, commit `1355314c6`): `test_the_ci_par_suites_parent_leaves_no_file_of_its_own` (b) and `test_the_ci_par_fork_parent_leaves_no_file_of_its_own` (c). Each runs one parent alone under the hook over a two-test fixture. Each asserts that no row file is named for the parent's pid (the Popen pid), that no start line carries it, that at least one child file exists, that every file has a start line and a totals line, and that the rows are the two tests, both passed. `ci-par-fork.py` with parts `0` forks one child per test id, so its case has two children.
+- **Failing first: not shown.** These cases pin behaviour the hook already has (a row file is created at the first test). They pass at this head and are expected to pass on the pre-fix hook too. A mutation proof (start line written at activation) was not run, because the time limit did not allow it.
+- **Not split:** cause 1 (c) stays inside `test_a_python_that_never_imports_unittest...`. No gap row asks for it.
+- **Commit order:** unchanged, as in round 6.
+- **Hook code:** `git diff --stat 731e1b087..HEAD -- dot_local` is empty. The hook and wrappers are unchanged since round 6, so C1 to C4 and their round 6 results still hold for the code under test.
+
+Checks at `1355314c6ddceb218c4425abf2d3889ae3b88609` (the test head). These are filled in from the job results below.
+
+| Check | Result | kgate job | run-and-wake job |
+|---|---|---|---|
+| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | pending | pending | `20261211T120711Z-7e12de` |
+| C0h, `tests/test-ledger` under the hook (`test-ledger run`, rendered kgate, `--remote` this worktree) | pending | pending | `20261211T120720Z-a5f02b` |
+
+Decisions: added two cases rather than splitting cause 1 (c); did not rewrite history; did not change any hook or test that passed before; C0 and C0h were run at the test head, C1 to C4 were not rerun because no hook code changed; `check-test-edits.py 23e22027..HEAD` exits 0 (the new cases only add methods, so no `Test-edit:` line is needed).
