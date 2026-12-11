@@ -441,6 +441,139 @@ class StampAvoidFileTest(Fixture):
         self.assertEqual(self.stamp("--avoid").returncode, 2)
 
 
+GUARD_REPO = "def write(data):\n    if len(data) > 100:\n        return 0\n    return store(data)\n\n\ndef limit():\n    return 100\n"
+GUARD_A4 = "## A4 Storage\n\nA write is kept as is. `src/store.py:4` [A4.aaaa]\nThe limit is 100. `src/store.py:7-8` [A4.bbbb]\n"
+GUARD_COV = ("## A4 Storage\n\nThe limit is 100, and `limit()` returns it. `src/store.py:7-8` [A4.bbbb]\n"
+             "A write over 100 bytes returns 0 and is not kept. `src/store.py:2-4`\n")
+GUARD_AUDIT = ('3 | assert: src/store.py:8 "return 100" | exits: none listed | callers: none found | found: nothing | result: HOLDS\n'
+               '4 | assert: src/store.py:3 "return 0" | exits: src/store.py:2 off the path: data is 100 bytes or less | callers: none found | found: nothing | result: HOLDS\n')
+GUARD_EVIDENCE = ('`src/store.py:8` | "return 100" | the limit value\n`src/store.py:3` | "return 0" | the size exit\n'
+                  '`src/store.py:2` | "if len(data) > 100:" | the size test\n`src/store.py:4` | "return store(data)" | the kept path\n')
+
+
+class GuardFlowTest(unittest.TestCase):
+    """Step 7b's writer path: a coverage line whose cited code has an early exit above it is stamped before the audit (stamp.py --avoid), its guard is
+    marked with that line's id, the --audit passes, and after the merge the same sheet still passes guard_fails on A4.md."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = os.path.join(self.tmp.name, "state")  # runlog writes here, never to the real log
+        self.addCleanup(self.restore_state)
+        root = Path(self.tmp.name)
+        self.repo = root / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        (self.repo / "src/store.py").write_text(GUARD_REPO)
+        self.folder = root / "work"
+        (self.folder / "cov-A4").mkdir(parents=True)
+        self.a4 = self.folder / "A4.md"
+        self.a4.write_text(GUARD_A4)
+        self.cov = self.folder / "cov-A4.md"
+        self.cov.write_text(GUARD_COV)
+
+    def restore_state(self):
+        if self.old_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state
+
+    def script(self, name, *args):
+        return inproc.run(str(SCRIPTS / name), *args)
+
+    def test_the_marked_guard_passes_the_audit_and_still_passes_on_the_merged_section(self):
+        stamped = self.script("stamp.py", "--avoid", str(self.a4), str(self.cov))
+        self.assertEqual(stamped.returncode, 0, stamped.stdout)
+        cov_lines = read(self.cov).split("\n")
+        new_id = re.search(r"\[A4\.\w+\]", cov_lines[3]).group(0)  # the MISSING line, the fourth
+        self.assertNotIn(new_id, read(self.a4))  # an id the section does not use: the audit can rely on it
+        sheet = self.script("check_citations.py", str(self.cov), str(self.repo), "--guards")
+        self.assertEqual(sheet.returncode, 0, sheet.stdout)
+        marked = re.sub(r"(?m)^(guard \|.*\|\s*covered:)\s*$", lambda m: m.group(1) + " " + new_id, sheet.stdout)
+        self.assertEqual(marked.count("covered: " + new_id), 1, marked)
+        guards = self.folder / "cov-A4" / "guards.md"
+        guards.write_text(marked)
+        (self.folder / "cov-A4" / "audit.md").write_text(GUARD_AUDIT)
+        (self.folder / "cov-A4" / "evidence.md").write_text(GUARD_EVIDENCE)
+        (self.folder / "cov-A4" / "choice.md").write_text("- the limit of 100 bytes and the early return above the cited code\n")
+        audit = self.script("check_citations.py", str(self.cov), str(self.repo), "--max-words", "100", "--max-sentence-words", "18",
+                            "--audit", str(self.folder / "cov-A4" / "audit.md"))
+        self.assertEqual(audit.returncode, 0, audit.stdout)
+        # the merge: the PARTIAL line replaces the one with its id, the new line is appended, the heading is not copied
+        a4 = read(self.a4).split("\n")
+        partial, new_line = cov_lines[2], cov_lines[3]
+        merged = "\n".join([a4[0], ""] + [partial if "[A4.bbbb]" in l else l for l in a4[1:] if l] + [new_line]) + "\n"
+        self.assertEqual(claims.appendix_problems(merged, str(self.repo)), ([], []))
+        check_citations = load("check_citations")
+        self.assertEqual(check_citations.guard_fails(merged, os.path.realpath(self.repo), read(guards), str(guards)), [])
+
+
+class GatheredRoutingTest(Fixture):
+    """assemble.py gathers the table rows of every section file into sections of their own, numbered after the last file. Table rows carry no id and are
+    not appendix lines, so the gathered rows never steer a fact, and the gathered section's number is never a route."""
+    GATHERED = """# Fixture
+
+## Part 1 Plain guide
+Plain text about the tool.
+
+## Part 2 Appendix
+
+## A1 Surfaces
+The tool runs from `src/a.py:2`. [A1.aaaa]
+
+## A4 Engine
+The engine reads input `src/b.py:1`. [A4.eeee]
+The sync interval is 30. `src/net.py:5` [A4.dd01]
+
+## A5 Defaults and limits
+
+| Setting or behaviour | Value | Unit | Cited |
+|---|---|---|---|
+| retry count | 3 | times | `src/net.py:7` [A4.dd02] |
+| note size | 1 | MB | `src/net.py:9` [A3.dd03] |
+
+## A-last Not read
+none
+"""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.repo, "src"), exist_ok=True)
+        with open(os.path.join(self.repo, "src/net.py"), "w") as f:
+            f.write("".join("net %d\n" % i for i in range(1, 12)))
+
+    def test_the_gathered_rows_do_not_count_toward_a_section(self):
+        by_file = coverage.sections(self.GATHERED, self.repo)
+        self.assertEqual(by_file["src/net.py"], {"4": 1})  # the prose line in A4 only; the two table rows citing net.py add nothing
+        self.assertNotIn("5", by_file["src/net.py"])
+        self.assertEqual(coverage.suggest("src/net.py:11", by_file, coverage.more_key(self.GATHERED)), "A4")
+
+    def test_a_file_no_section_cites_is_not_routed_to_the_gathered_number(self):
+        self.assertEqual(coverage.more_key(self.GATHERED), "A6")  # A5 is taken by the gathered section, so a new section is A6
+        self.assertEqual(coverage.suggest("src/c.py:1", coverage.sections(self.GATHERED, self.repo), "A6"), "A6")
+
+    def test_the_to_do_names_only_the_sections_that_cite_the_file(self):
+        self.write("facts-net.txt", "F1 | core | limit | the sync interval is 30 | src/net.py:5\nF2 | detail | limit | the note size is 1 | src/net.py:9\n")
+        self.write("grades-net.md", "F1 | MISSING | -\nF2 | MISSING | -\n")
+        facts = coverage.read_facts(self.path("facts-net.txt"), self.repo)
+        rec = coverage.build(facts, coverage.read_grades(self.path("grades-net.md"), facts), self.GATHERED, self.repo)
+        self.assertEqual({r["section"] for r in rec["rows"]}, {"A4"})
+
+
+class OverBudgetCoreTest(Fixture):
+    """A core fact the budget drops is under Over budget, and it is not in the Part 1 list at all: only kept core facts get a Part 1 sentence."""
+
+    def test_an_over_budget_core_fact_is_absent_from_the_part_1_list(self):
+        grades = self.write("grades-two-core.md", 'F1 | MISSING | -\nF2 | PARTIAL | "The engine reads input"\nF3 | MISSING | -\nF4 | MISSING | -\n')
+        self.assertEqual(self.grade("--budget", "25", "--part1-budget", "1000", grades=grades)[0], 0)
+        text = self.todo()
+        over = text.split("## Over budget (not added)")[1].split("## Part 1 (core facts)")[0]
+        part1 = text.split("## Part 1 (core facts)")[1]
+        self.assertIn("- F3 MISSING core", over)
+        self.assertNotIn("F3", part1)
+        self.assertIn("- F1 | the limit is five", part1)
+
+
 class SkillWiringTest(unittest.TestCase):
     def test_the_check_brief_file_is_the_one_on_main(self):
         data = (SKILL_DIR / "references/check-brief.md").read_bytes()
