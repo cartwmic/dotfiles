@@ -128,3 +128,31 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 - A test that passes only on GitHub CI and on no cluster node counts as not run.
 - The approvals file is local and an agent could edit it. That can only keep entries already on main alive; it cannot add one.
 - Installed on the `personal` profile only (see [profiles](./profiles.md)).
+
+## Hook causes (part 1 fix)
+
+The recording hook changed four suites' results on PR 1715's head (`228d982f`, job `kgate-1796975280-2972567`). Each cause below has a unit case in `tests/test-ledger/test_hook.py` (class `HookInvisible`). The failing run is job `kgate` on the tests commit `c644c2119`; the passing run is on `699d38dc4`.
+
+| Cause | Where | Fix | Check |
+|---|---|---|---|
+| 1. `run-and-wake`: `traceback` loaded in every Python with the hook | `hook/sitecustomize.py` imported `unittest` at module level (was 16-23) | Start-up imports only `os` and `sys`; a meta-path watcher activates on the first `import unittest` | `test_a_python_that_never_imports_unittest_loads_what_it_loads_without_the_hook`: failed on c644c2119, passes on 699d38dc4 |
+| 2. `container-mode` `FirstApplyHasNoNode` (`test_container_mode.py:165`, `:184`) | `runner.py:152` puts the wrapper folder first on PATH, so `shutil.which("node")` in a test is the python3 wrapper | `_strip_wrappers` removes every PATH entry whose realpath is `hook/bin` | `test_a_test_sees_the_same_node_with_the_hook_as_without_it`: failed on c644c2119, passes on 699d38dc4 |
+| 3. `pi-idle-rss` `home-resolves-to-throwaway` (`test_pi_idle_rss.py:102`, `:108`; `pi_idle_rss.py:771`) | The test takes `node_dir` from `shutil.which("node")`, so it is the wrapper folder; the preflight probe then runs the wrapper under `launch_env`'s PATH | Same as cause 2 | C3 run below: 57 ran, 57 passed |
+| 4. `lead-turn-end`: 5 rows, no totals line (`py-103313-1.jsonl`) | Not confirmed. Likely: `inproc.py:343` resolves `node` through PATH; with the wrapper first it can run the python3 wrapper inside the test process, and `jswrap.py:118/125` `os.execv`/`execve` then replaces that process (no totals). The unit case `test_a_node_started_twice_inside_a_test_leaves_every_row` passed before the fix on kgate, so it does not reproduce this yet | Not fixed. Cause 2's PATH strip may remove the path, but that is not shown | C4 run below (one suite passes alone, so it cannot show the full-run fault) |
+
+Not done in this change (the row-file revision): the start line, the `started` lines, `ended_early` in the JSON output and `node_line.py`, and the rule that rows never depend on `atexit`. The totals line is still written by `atexit` and by `stopTestRun`.
+
+Process rule now in the hook: a runner exports `NOSKIP_RUNNER_PID`, so every child Python is inert. A process writes rows only if `NOSKIP_IN_TEST` is unset or names its own pid. `NOSKIP_IN_TEST` is set to the pid, not `"1"`. Only `PATH` is hidden from tests; `PYTHONPATH`, `NOSKIP_ROOT`, `NOSKIP_OUT`, `NOSKIP_RUNNER_PID` and `NOSKIP_IN_TEST` stay visible.
+
+C0 (no hook, `python3 -m unittest discover -s tests/test-ledger`, kgate): tests commit `c644c2119` ran 180 tests, 4 failures (the 3 cause-1 subtests and the cause-2 case); fix commit `699d38dc4` ran 180 tests, OK.
+
+C1 to C4 (one suite each, under the hook, `test-ledger run --commit 228d982f...`, rendered kgate, no PR):
+
+| Suite | Baseline (no hook, `kgate-1796978537-3328013`) | Under the hook | Job |
+|---|---|---|---|
+| run-and-wake | 111, skipped 2, failed 0 | ran 111, passed 109, skipped 2, failed 0 | `kgate-1796984878-4008288` |
+| container-mode | 29, skipped 1, failed 0 | ran 29, passed 28, skipped 1, failed 0 | `kgate-1796984880-4008678` |
+| pi-idle-rss | 57, skipped 0, failed 0 | ran 57, passed 57, skipped 0, failed 0 | `kgate-1796984881-4008936` |
+| lead-turn-end | 23, skipped 0, failed 0 | ran 23, passed 23, skipped 0, failed 0 | `kgate-1796984883-4009439` |
+
+`gate` on each run file returns a verdict, not a refusal: run-and-wake exit 1 (2 skipped tests not run anywhere, list empty), container-mode exit 1 (1 skipped test, same reason), pi-idle-rss exit 0, lead-turn-end exit 0. The two exit-1 verdicts are the intended result of an empty list. `ended_early` is not in the output yet (see the deferred row-file revision).
