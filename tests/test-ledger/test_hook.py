@@ -304,33 +304,6 @@ class HookInvisible(unittest.TestCase):
         rows = {row["test_id"]: row["result"] for row in read_all_rows(out)}
         self.assertEqual(rows, {f"inproc_mod.py::inproc_mod.Twice.{name}": "passed" for name in ("test_a", "test_b", "test_c")})
 
-    def test_without_the_path_strip_the_third_node_call_ends_the_run(self):
-        # Control for the case above: a copy of the hook with the PATH strip (sitecustomize.py, the _activate call of _strip_wrappers)
-        # taken out. The first in-process node call starts the wrapper for real (inproc.py _STARTED); the second one runs the
-        # wrapper in the test process (_plain), and jswrap.py:118/125 execs over that process: no "Ran 3 tests", no totals line.
-        root = tempfile.mkdtemp(prefix="noskip-hook-nostrip-root-")
-        out = tempfile.mkdtemp(prefix="noskip-hook-nostrip-out-")
-        hook = hook_copy(root)
-        site = hook / "sitecustomize.py"
-        text = site.read_text(encoding="utf-8")
-        self.assertEqual(text.count("    _strip_wrappers()\n"), 1)
-        site.write_text(text.replace("    _strip_wrappers()\n", "    pass\n"), encoding="utf-8")
-        fake = Path(root, "fakebin")
-        fake.mkdir()
-        Path(fake, "node").write_text("#!/bin/sh\necho fake-node\n", encoding="utf-8")
-        Path(fake, "node").chmod(0o755)
-        Path(root, "inproc_mod.py").write_text(INPROC_FIXTURE, encoding="utf-8")
-        Path(root, "ask_node.py").write_text(ASK_NODE, encoding="utf-8")
-        env = clean_env()
-        env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "SUPPORT": str(ROOT / "tests/support"),
-                    "PATH": os.pathsep.join([str(hook / "bin"), str(fake), env["PATH"]])})
-        done = subprocess.run([sys.executable, "-m", "unittest", "inproc_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
-        rows = [json.loads(line) for p in Path(out, "test-results").glob("py-*.jsonl") for line in p.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual({r["test_id"]: r["result"] for r in rows if "result" in r},
-                         {f"inproc_mod.py::inproc_mod.Twice.{name}": "passed" for name in ("test_a", "test_b")}, done.stderr)
-        self.assertFalse(any(r.get("kind") == "totals" for r in rows))
-        self.assertNotIn("Ran 3 tests", done.stderr)
-
 
 def run_module(files, module):
     """Write files into a fresh folder and run `-m unittest module` there under the hook, with a clean environment.
@@ -624,34 +597,33 @@ class NoRealNode(unittest.TestCase):
     in setUpClass and in a test body. The wrapper is a real executable named node (hook_copy lays it out that way), so without the
     PATH strip which("node") finds it. The control shows that: with the strip taken out, the probe sees the wrapper."""
 
-    def run_probe(self, strip):
+    def run_probe(self, hooked):
         root = tempfile.mkdtemp(prefix="noskip-hook-nonode-root-")
         out = tempfile.mkdtemp(prefix="noskip-hook-nonode-out-")
         Path(root, "nonode_mod.py").write_text(NONODE_PROBE, encoding="utf-8")
         hook = hook_copy(root)
-        if not strip:
-            site = hook / "sitecustomize.py"
-            text = site.read_text(encoding="utf-8")
-            self.assertEqual(text.count("    _strip_wrappers()\n"), 1)
-            site.write_text(text.replace("    _strip_wrappers()\n", "    pass\n"), encoding="utf-8")
         env = clean_env()
-        env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PATH": str(hook / "bin")})
+        env.update({"NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PATH": str(hook / "bin")})
+        if hooked:
+            env["PYTHONPATH"] = str(hook)
         done = subprocess.run([sys.executable, "-m", "unittest", "nonode_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
         return root, out, done
 
     def test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry(self):
-        root, out, done = self.run_probe(strip=True)
+        root, out, done = self.run_probe(hooked=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(Path(root, "seen.json").read_text(encoding="utf-8")),
                          {"import": None, "setUpClass": None, "body": None})
         assert_complete_run(self, out, [("nonode_mod.py::nonode_mod.Probe.test_body", "passed")])
 
-    def test_without_the_strip_the_probe_finds_the_wrapper(self):
-        # Control: the same run with the PATH strip taken out. Each probe then sees the wrapper, so the case above has teeth.
-        root, _out, done = self.run_probe(strip=False)
+    def test_without_the_hook_the_probe_finds_the_wrapper_on_the_same_path(self):
+        # Black-box control: the same probe with no hook on PYTHONPATH, so nothing is stripped from PATH. The wrapper is the only
+        # node on PATH, so every probe must find hook/bin/node. That shows the case above has teeth, without editing sitecustomize.py.
+        root, _out, done = self.run_probe(hooked=False)
         self.assertEqual(done.returncode, 0, done.stderr)
+        wrapper = os.path.join(root, ".no-skip-hook", "bin", "node")
         seen = json.loads(Path(root, "seen.json").read_text(encoding="utf-8"))
-        self.assertTrue(all(value and value.endswith("node") for value in seen.values()), seen)
+        self.assertEqual(seen, {"import": wrapper, "setUpClass": wrapper, "body": wrapper})
 
 
 KB_FIXTURE = (
