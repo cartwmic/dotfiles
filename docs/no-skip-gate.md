@@ -422,3 +422,56 @@ Checks at `a6ca9738c6cb4e6891e6d2b9552d0e14501ef6e2` (the final code and test tr
 Two C0h tries gave no result. `20261211T121652Z-17b69b` was refused for a missing `--out`, before any kgate job. `20261211T121656Z-5c2ddb` ran the suite, then failed to write its run file because `--out` was a folder; it is not a result.
 
 Decisions: the mutation lives in a scratch commit on a detached temporary worktree, not on the branch; the scratch ref was never created, so there is nothing to delete; the pins are reported as failing under the mutation, and no test was patched; C1 to C4 were not rerun because no hook code changed since round 6; the commit order was left as it is.
+
+## Fix-gaps round 9 (builder, dropped-asks check-in, at `2e1d7a2b6`)
+
+The check-in's only open rows are the two "deviated" commit-discipline rows. This round adds the per-case commit-order table, closes the helper-child pin with a mutation run, and re-runs the checks at the final head. History is not rewritten (see below).
+
+**Checks at `2e1d7a2b6`.** Code and tests are unchanged since `a6ca9738c`; the tree is `2c75a2054240`. The commands are the same as round 8.
+
+| Check | Result | Run id | run-and-wake job |
+|---|---|---|---|
+| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 206 tests, OK; kgate job `kgate-1796991942-611633`; suite-receipt `PASSED` for tree `2c75a2054240` | not a test-ledger run | `20261211T122541Z-bb5983` |
+| C0h, `tests/test-ledger` under the hook, `test-ledger run --commit 2e1d7a2b6…` | ran 206, passed 206, failed 0, skipped 0, `ended_early=0`; gate pass true | `96a6b637-6675-475d-b7c3-c8313affc8d6` | `20261211T122541Z-4cade9` |
+| C1 `tests/run-and-wake` at `228d982f` | ran 111, passed 109, skipped 2, failed 0, `ended_early=0`; gate verdict pass false: 2 not run anywhere, list empty (intended) | `5ed888ba-cd15-4420-8b53-ee17603cf32c` | `20261211T122541Z-2ede91` |
+| C2 `tests/container-mode` at `228d982f` | ran 29, passed 28, skipped 1, failed 0, `ended_early=0`; gate verdict pass false: 1 not run anywhere (`mise is not installed`), list empty (intended) | `05a87d65-4753-4d19-a666-f194905470ad` | `20261211T122542Z-8750a7` |
+| C3 `tests/pi-idle-rss` at `228d982f` | ran 57, passed 57, skipped 0, failed 0, `ended_early=0`; gate pass true | `6c24617f-ce92-452a-af82-438ea0c0df19` | `20261211T122542Z-7b331c` |
+| C4 `tests/lead-turn-end` at `228d982f` | ran 23, passed 23, skipped 0, failed 0, `ended_early=0`; gate pass true | `ebaf3257-4385-4dac-92e1-25faf2406714` | `20261211T122542Z-500ecc` |
+
+C1 to C4 match the no-hook baseline (111/2/0, 29/1/0, 57/0/0, 23/0/0). The two blocked verdicts (C1, C2) are the intended refusals for tests that run on no node; each has a verdict, so C5 holds.
+
+**The helper-child pin now fails under a mutation (closes the round 8 gap).** Scratch commit `8cd47b79f` (a detached temporary worktree, removed after the run, not on the branch) removes the `env.pop("NOSKIP_RUNNER_PID", None)` in `run_fixture` (`tests/test-ledger/test_hook.py:62`). Run: `test-ledger run` of `tests/test-ledger`, run id `4b3209a2-07c5-44fb-9e57-71eeecedb59a`, job `20261211T122622Z-609d14`. Result: ran 206, failed 6, job exit 1. The pin `test_helper_child_records_even_when_the_parent_exports_runner_pid` is one of the six. The other five are the `HookRows` tests that use the same helper.
+
+**Gate note (not changed here).** In that mutation run the gate's `pass` is true even though six tests failed. The gate judges tests that ran on no node. The failures are listed in `failed_not_judged` and show as `job_exit=…:1`. The merge path must refuse a non-zero job exit for this to be safe. That is not checked in this round; it is a question for the lead.
+
+**Commit order, per case.** Built from `git log -p 87a7aba4d..HEAD -- tests/test-ledger` (the added `def test_` lines). "Before fix" means the case was committed before the commit whose behaviour it checks. The last column is the failing-first evidence. Where it says "none", the case was not shown failing first.
+
+| Case | Added in | Order | Failing-first evidence |
+|---|---|---|---|
+| `test_a_python_that_never_imports_unittest_loads_what_it_loads_without_the_hook` (cause 1) | `c644c2119` | before fix `699d38dc4` | commit order; run `kgate-1796984690-3986667` (4 failures in the commit's cases) |
+| `test_a_test_sees_the_same_node_with_the_hook_as_without_it` (cause 2) | `c644c2119` | before fix `699d38dc4` | commit order; run `kgate-1796984690-3986667` |
+| `test_a_node_started_twice_inside_a_test_leaves_every_row` (cause 4) | `c644c2119` | before fix `699d38dc4` | run `kgate-1796988553-223079` (error: no totals line on the pre-fix hook) |
+| `test_without_noskip_root_imports_match_the_plain_run` | `3ae43c9a3` | after fix `699d38dc4` | pre-fix table, FAIL (this doc, line 264) |
+| `test_a_nested_unittest_run_from_set_up_class_writes_no_row_file` | `3ae43c9a3` | after fix | pre-fix table, FAIL (line 265) |
+| `test_helper_child_records_even_when_the_parent_exports_runner_pid` | `3ae43c9a3` | after fix | run `20261211T122622Z-609d14` (this round), FAIL |
+| `test_a_fork_made_inside_a_test_writes_nothing` | `3ae43c9a3` | after fix | **none** (pre-fix pass; no mutation run) |
+| `test_an_empty_run_writes_no_row_file` (rule step 5 d) | `3ae43c9a3` | after fix | mutation run `kgate-1796991283-538656` (round 8), FAIL |
+| `test_the_ci_par_listing_command_writes_no_row_file` (rule step 5 a) | `3ae43c9a3` | after fix | mutation run `kgate-1796991283-538656`, FAIL |
+| `test_a_wrapper_folder_through_a_symlink_or_listed_twice_is_also_hidden` | `3ae43c9a3` (line 266 of the pre-fix table cites `39f8253b8`, which added a different case) | after fix | pre-fix table, FAIL (line 266) |
+| `test_the_wrapper_folder_is_hidden_under_ci_par_suites_and_ci_par_fork` | `39f8253b8` | after fix | pre-fix table, FAIL for both scripts (line 267) |
+| `test_the_ci_par_suites_parent_leaves_no_file_of_its_own` (rule step 5 b) | `1355314c6` | after fix | mutation run `kgate-1796991283-538656`, FAIL |
+| `test_the_ci_par_fork_parent_leaves_no_file_of_its_own` (rule step 5 c) | `1355314c6` | after fix | mutation run `kgate-1796991283-538656`, FAIL |
+| `test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry` (NoRealNode) | `08077904e`, again `50d2388f8` | after fix | **none** (a control, not failing-first) |
+| `test_without_the_strip_the_probe_finds_the_wrapper` (control) | `08077904e` | after fix | **none** (a control) |
+| `test_an_interrupted_run_is_ended_early_and_its_test_is_not_a_pass` | `08077904e` | before fix `318116ffa` | run `kgate-1796989843-373149`, 1 failure |
+| `test_without_the_path_strip_the_third_node_call_ends_the_run` (cause 4 control) | `73804e837` | after fix `699d38dc4` | **none** (text guard; line 300) |
+| 11 ended-early cases (`test_os_exit_inside_a_test…` to `test_an_ended_early_file_prints_ended_early_1…`) | `27c2f7c6d` | before fix `785d635cc` | run `kgate-1796985920-4126853`: 3 failures and 7 errors, all in the new cases |
+| `test_judge_names_the_ended_early_file_in_json_only` | `1d7fdd6d8` | after fix `785d635cc` | **none** (line 208) |
+
+Result: of the 19 rows, 14 have failing-first evidence (a run, a mutation run, or a commit order backed by a run). Five have **none**: the fork-inside-a-test pin, the NoRealNode case, the probe control, the cause-4 text-guard control, and the JSON judge case. The helper-child pin is now covered by the mutation run. The five "none" rows are the commit-order gap that remains.
+
+**Commit order: unchanged, and not recommended to change.** A rewrite would change every SHA this file cites and the merge `87a7aba4d`, and each failing-first run would have to be done again. The run evidence above stands without a rewrite. Whether to rewrite is the lead's yes/no.
+
+Checks at `2e1d7a2b6`: C0, C0h and C1 to C4 pass or give the intended verdicts, as in the table. The mutation is the one new run.
+
+Decisions: the mutation is a scratch commit in a temporary worktree, removed after the run, not on the branch; `test_hook.py` has no edits on the branch; no suite or test was skipped or special-cased; the gate `pass` behaviour on failing tests is reported, not changed; the commit-order table counts a case as failing-first only when a run or a recorded commit order shows it.
