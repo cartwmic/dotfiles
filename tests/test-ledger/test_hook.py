@@ -314,9 +314,11 @@ class HookInvisible(unittest.TestCase):
         env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "SUPPORT": str(ROOT / "tests/support"),
                     "PATH": os.pathsep.join([str(hook / "bin"), str(fake), env["PATH"]])})
         done = subprocess.run([sys.executable, "-m", "unittest", "inproc_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        rows = [json.loads(line) for p in Path(out, "test-results").glob("py-*.jsonl") for line in p.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({r["test_id"]: r["result"] for r in rows if "result" in r},
+                         {f"inproc_mod.py::inproc_mod.Twice.{name}": "passed" for name in ("test_a", "test_b")}, done.stderr)
+        self.assertFalse(any(r.get("kind") == "totals" for r in rows))
         self.assertNotIn("Ran 3 tests", done.stderr)
-        totals = [p.name for p in Path(out, "test-results").glob("py-*.jsonl") if '"totals"' in p.read_text(encoding="utf-8")]
-        self.assertEqual(totals, [])
 
 
 def run_module(files, module):
