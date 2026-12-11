@@ -351,6 +351,33 @@ class MainTest(Fixture):
         self.assertNotRegex(coverage.__doc__, r"\bA3\b")
 
 
+class VerifyTest(Fixture):
+    def test_a_covered_or_partial_row_with_no_quote_counts_as_missing(self):
+        for state in ("COVERED", "PARTIAL"):
+            grade_state, _, _, why = self.verified({"F1": (state, "-")})["F1"]
+            self.assertEqual(grade_state, "MISSING")
+            self.assertIn("no quote", why)
+
+    def test_a_quote_that_is_not_in_the_guide_counts_as_missing(self):
+        state, quote, _, why = self.verified({"F1": ("PARTIAL", "A line the guide never wrote")})["F1"]
+        self.assertEqual(state, "MISSING")
+        self.assertIn("not in the guide", why)
+
+    def verified(self, grades):
+        return coverage.verify(grades, GUIDE)
+
+
+class UsageTest(Fixture):
+    def test_facts_mode_with_the_wrong_arguments_is_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(coverage.main(["coverage.py", "--facts", self.path("facts.txt")]), 2)
+
+    def test_running_the_script_as_a_program_prints_its_help(self):
+        result = inproc.run(str(SCRIPTS / "coverage.py"), "--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("usage:", result.stdout)
+
+
 class AvoidTest(unittest.TestCase):
     TEXT = "## A4 Engine\nThe limit is five `src/a.py:5`.\nReset is at `src/a.py:8`.\n"
 
