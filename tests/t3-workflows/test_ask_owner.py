@@ -646,19 +646,22 @@ def _scratch_violations(edits, table_extra=None):
     import tempfile
 
     tmp = Path(tempfile.mkdtemp(prefix="gate-movers-scratch-"))
-    for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
-        shutil.copytree(REPO / rel, tmp / rel)
-    for rel, old, new in edits:
-        f = tmp / rel
-        text = f.read_text(encoding="utf-8")
-        assert text.count(old) == 1, f"{rel}: {old!r} must occur once"
-        f.write_text(text.replace(old, new), encoding="utf-8")
-    if table_extra is not None:
-        t = tmp / GATE_MOVERS_REL
-        data = json.loads(t.read_text(encoding="utf-8"))
-        data["gates"].update(table_extra)
-        t.write_text(json.dumps(data), encoding="utf-8")
-    return ask_ban.scan_movers(tmp)["violations"]
+    try:
+        for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
+            shutil.copytree(REPO / rel, tmp / rel)
+        for rel, old, new in edits:
+            f = tmp / rel
+            text = f.read_text(encoding="utf-8")
+            assert text.count(old) == 1, f"{rel}: {old!r} must occur once"
+            f.write_text(text.replace(old, new), encoding="utf-8")
+        if table_extra is not None:
+            t = tmp / GATE_MOVERS_REL
+            data = json.loads(t.read_text(encoding="utf-8"))
+            data["gates"].update(table_extra)
+            t.write_text(json.dumps(data), encoding="utf-8")
+        return ask_ban.scan_movers(tmp)["violations"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 class GateMovers(unittest.TestCase):
@@ -699,6 +702,7 @@ class GateMovers(unittest.TestCase):
         import tempfile
 
         tmp = Path(tempfile.mkdtemp(prefix="gate-movers-client-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
         for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
             shutil.copytree(REPO / rel, tmp / rel)
         with (tmp / "dot_local/share/agent-harness/workflow_clients/plane-item.ts").open("a", encoding="utf-8") as fh:
@@ -711,6 +715,7 @@ class GateMovers(unittest.TestCase):
         import tempfile
 
         tmp = Path(tempfile.mkdtemp(prefix="gate-movers-raw-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
         for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
             shutil.copytree(REPO / rel, tmp / rel)
         with (tmp / "dot_local/share/agent-harness/workflow_clients/plane-item.ts").open("a", encoding="utf-8") as fh:

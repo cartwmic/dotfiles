@@ -194,7 +194,7 @@ _STEM = re.compile(r"^[a-z-]+$")
 
 
 def ask_sites(source: str) -> list[tuple[str, int]]:
-    """(name template, line) of each askOwner call, found in the raw source. The strip() above is not used here: it goes blind after a regex literal in stewards.ts (a planted T3.ask at the end of that file is missed by violations()). A comment or string that names askOwner( would show up as a finding, which fails closed. A name that is neither a string nor a template literal comes back as ("?", line)."""
+    """(name template, line) of each askOwner call, found in the raw source. It reads the source as is and does not strip comments or strings first, so a regex literal with a backtick cannot blind it (test_a_regex_literal_with_a_backtick_does_not_blind_the_scan). A comment or string that names askOwner( shows up as a finding, which fails closed. A name that is neither a string nor a template literal comes back as ("?", line)."""
     out: list[tuple[str, int]] = []
     for m in ASK_CALL.finditer(source):
         line = source.count("\n", 0, m.start()) + 1

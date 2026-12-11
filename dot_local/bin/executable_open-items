@@ -321,7 +321,7 @@ def entry(question, table):
         "question": question_text, "choices": choices if isinstance(choices, list) else [], "links": links,
         "recommendation": text, "also_recommended": also, "folded_cards": [],
         "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
-        "complete": bool(question_text) and (not page or bool(links)),
+        "complete": bool(question_text) and (not page or bool(link_urls(links))),
         **({"status_unknown": True} if question.get("status_unknown") else {}),
     }
 
@@ -526,19 +526,20 @@ def primary_measure(questions, table, now):
     for question in questions:
         if not isinstance(question, dict):
             continue
+        age = hours_since(question.get("askedAt"), now)
         if not usable(question):
-            missed.append(miss(None, "malformed question (omitted from Main's list)", hours_since(question.get("askedAt"), now)))
+            if age is None or age > OVER_H:
+                missed.append(miss(None, "malformed question (omitted from Main's list)", age))
             continue
         if is_card(question):
             continue
         if question.get("status_unknown"):
             unknown_status += 1
         item = entry(question, table)
-        if item["mover"] == "agent":
+        if item["mover"] in ("agent", "card"):
             continue
         if item["mover"] is None:
             no_row += 1
-        age = hours_since(question.get("askedAt"), now)
         if age is not None and age <= OVER_H:
             continue
         if item["complete"]:

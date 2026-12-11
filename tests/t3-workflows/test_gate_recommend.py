@@ -79,8 +79,8 @@ class GateRecommendTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def recommend(self, gate, text="Approve: the intent matches.", by="thread-coord", env=None):
-        argv = [sys.executable, str(GATE_RECOMMEND), gate, "--text", text, "--by", by]
+    def recommend(self, gate, text="Approve: the intent matches.", by="thread-coord", env=None, extra=()):
+        argv = [sys.executable, str(GATE_RECOMMEND), gate, "--text", text, "--by", by, *extra]
         return subprocess.run(argv, env=env or self.env, capture_output=True, text=True, check=False)
 
     def open_items_json(self):
@@ -117,18 +117,25 @@ class GateRecommendTests(unittest.TestCase):
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("decision card", done.stderr)
 
-    def test_open_items_failure_records_nothing(self):
+    def test_open_items_failure_records_no_recommendation_but_a_failed_row(self):
         env = dict(self.env, OPEN_ITEMS_BIN=str(self.stub), FAKE_EXIT="1")
         self.entries.write_text("", encoding="utf-8")
         done = self.recommend(GATE_KEY, env=env)
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("nothing recorded", done.stderr)
-        self.assertEqual(self.rows(), [])
+        rows = self.rows()
+        self.assertEqual([(row["outcome"], row["gate"]) for row in rows], [("gate-recommend-failed", GATE_KEY)])
+        self.assertFalse([row for row in rows if row["outcome"] == "gate-recommended"])
 
-    def test_empty_text_is_a_usage_error(self):
+    def test_empty_text_is_a_usage_error_and_writes_a_usage_row(self):
         done = self.recommend(GATE_KEY, text="   ")
         self.assertEqual(done.returncode, 64, done.stderr)
-        self.assertEqual(self.rows(), [])
+        self.assertEqual([(row["outcome"], row["gate"]) for row in self.rows()], [("gate-recommend-usage", GATE_KEY)])
+
+    def test_a_bad_argument_is_a_usage_error_and_writes_a_usage_row(self):
+        done = self.recommend(GATE_KEY, text="x", extra=["--no-such-flag"])
+        self.assertEqual(done.returncode, 64, done.stderr)
+        self.assertEqual([row["outcome"] for row in self.rows()], ["gate-recommend-usage"])
 
     def test_open_items_shows_the_gate_recommendation_over_the_run_card_text(self):
         self.assertEqual(self.recommend(GATE_KEY, text="Coordinator says approve.").returncode, 0)

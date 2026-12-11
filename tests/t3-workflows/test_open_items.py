@@ -429,6 +429,16 @@ class Movers(OpenItems):
         self.assertIn("t3 is down", r.stderr)
         self.assertEqual(self.log_rows()[-1]["outcome"], "cli-error")
 
+    def test_json_with_a_missing_table_is_a_list_of_unknown_movers_logged_table_missing_unlike_a_t3_failure(self):
+        listed = gate("approve-plan", "run-json-miss", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/jm"}])
+        self.fixture_with(all_items=[listed, card("k-json", "Pick?", run_id="run-card-json")])
+        r = self.run_open_items(args=["--json"], env_extra={"GATE_MOVERS_PATH": str(self.tmp / "no-table.json")})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        entries = json.loads(r.stdout)
+        self.assertEqual(sorted(e["mover"] for e in entries), ["card", "unknown"])
+        self.assertTrue(all("item" in e for e in entries))
+        self.assertEqual(self.log_rows()[-1]["outcome"], "table-missing")
+
     def test_match_finds_the_gate_by_item_or_link_and_never_by_run_alone(self):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan"}])
         agent = gate("repair-stop-gaps-r1", "run-a", "Agent?", PLAN_CHOICES, links=[{"label": "A", "url": "https://example.test/agent"}])
@@ -595,6 +605,24 @@ class Measures(unittest.TestCase):
     def test_a_malformed_owner_question_is_counted_not_dropped(self):
         p = self.primary({"runId": "run-junk", "name": "approve-plan", "askedAt": ago(5)})
         self.assertEqual([(m["key"], m["reason"]) for m in p["missed"]], [(None, "malformed question (omitted from Main's list)")])
+
+    def test_a_malformed_question_under_4h_is_not_missed(self):
+        fresh_junk = {"runId": "run-junk-new", "name": "approve-plan", "askedAt": ago(1)}
+        self.assertEqual(self.primary(fresh_junk)["missed_count"], 0)
+
+    def test_a_page_backed_gate_whose_only_link_has_an_empty_url_is_missed(self):
+        blank = self.aged(gate("approve-plan", "run-blank-url", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": ""}]), 5)
+        self.assertEqual([(m["key"], m["reason"]) for m in self.primary(blank)["missed"]], [("run-blank-url:approve-plan", "page-backed gate with no link")])
+
+    def test_a_card_mover_question_is_never_counted_even_when_old(self):
+        self.assertEqual(self.primary(self.aged(card("k-old", "Pick one.", run_id="run-card-old"), 30))["missed_count"], 0)
+
+    def test_a_gate_with_a_matching_card_counts_once_and_is_not_missed(self):
+        # Step 2 keeps a card on its own line, so the gate is listed once and is not missed. The card never counts.
+        listed = self.aged(gate("approve-merge", "run-m-card", "Merge?", MERGE_CHOICES, links=[{"label": "PR", "url": "https://example.test/pr-c"}]), 6)
+        matching = card("k-m", "Merge it?", run_id="run-card-m", links=[{"label": "PR", "url": "https://example.test/pr-c"}])
+        matching["askedAt"] = ago(6)
+        self.assertEqual(self.primary(listed, matching)["missed_count"], 0)
 
     def test_a_card_is_never_counted_and_a_missing_table_exits_zero_and_says_so(self):
         card_q = card("k-1", "Pick one.", run_id="run-card")
