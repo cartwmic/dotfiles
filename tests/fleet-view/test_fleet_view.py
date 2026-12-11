@@ -37,6 +37,38 @@ sys.stdout.write(json.dumps(replies[key]))
 """
 
 
+FAKE_OPEN_ITEMS = """#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_OI_CALLS"], "a") as calls:
+    calls.write(json.dumps(argv) + "\\n")
+mode = "match" if "--match" in argv else ("measures" if "--measures" in argv else "json")
+if mode == "match":
+    sys.stdin.read()
+spec = json.load(open(os.environ["FAKE_OI_CONFIG"]))[mode]
+sys.stdout.write(spec.get("stdout", ""))
+sys.stderr.write(spec.get("stderr", ""))
+sys.exit(spec.get("exit", 0))
+"""
+
+ZERO_MEASURES = json.dumps({"primary": {"missed": [], "missed_count": 0, "max_age_h": 0, "no_row": 0, "table_missing": False, "status_unknown": 0},
+                            "duplicates": 0, "unmapped": {"log_rows": 0, "open_gates_without_row": 0}})
+
+
+def gate_entry(run_id, name, title, mover="owner", asked="2026-12-08T18:00:00Z", links=(), recommendation=None, page=False, folded=()):
+    """One open-items --json entry in its real shape: links at the top level, no data field."""
+    return {"key": "%s:%s" % (run_id, name), "kind": "gate", "mover": mover, "pageBacked": page, "item": "%s:%s" % (run_id, name),
+            "question": title, "choices": [], "links": [{"label": "L", "url": u} for u in links], "recommendation": recommendation,
+            "also_recommended": [], "folded_cards": list(folded), "runId": run_id, "name": name, "askedAt": asked, "thread": None,
+            "complete": True}
+
+
+def card_entry(run_id, title, item, links=(), recommendation=None):
+    return {"key": "%s:card" % run_id, "kind": "card", "mover": "card", "pageBacked": False, "item": item, "question": title, "choices": [],
+            "links": [{"label": "L", "url": u} for u in links], "recommendation": recommendation, "also_recommended": [], "folded_cards": [],
+            "runId": run_id, "name": "card", "askedAt": "2026-12-08T18:00:00Z", "thread": None, "complete": True}
+
+
 def thread(tid, title, project="hq", **over):
     row = {
         "threadId": tid, "projectId": "id-" + project, "title": title, "link": "https://t3.example/" + tid, "status": "completed",
@@ -89,11 +121,22 @@ class FleetView(unittest.TestCase):
         self.log = self.dir / "fleet.jsonl"
         self.calls = self.dir / "calls.jsonl"
         self.replies = {"thread list hq": [], "thread list scratch": [], "workflow list": [], "workflow questions": []}
+        self.oi_bin = self.dir / "open-items"
+        self.oi_bin.write_text(FAKE_OPEN_ITEMS, encoding="utf-8")
+        self.oi_bin.chmod(self.oi_bin.stat().st_mode | stat.S_IXUSR)
+        self.oi_calls = self.dir / "oi-calls.jsonl"
+        self.oi = {"json": {"exit": 0, "stdout": "[]"}, "measures": {"exit": 0, "stdout": ZERO_MEASURES}, "match": {"exit": 1}}
+
+    def oi_calls_made(self):
+        return [json.loads(line) for line in self.oi_calls.read_text(encoding="utf-8").splitlines()] if self.oi_calls.exists() else []
 
     def view(self, *args, projects="hq:scratch"):
         (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
         env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS=projects, FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
-                   FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC")
+                   FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC",
+                   FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),
+                   GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"))
         return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False)
 
     def rows(self):
@@ -237,7 +280,7 @@ class FleetView(unittest.TestCase):
     def test_an_empty_t3_prints_nothing_in_every_part(self):
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.count("Nothing."), 4)
+        self.assertEqual(done.stdout.count("Nothing."), 5)
         self.assertIn("**Open (0 leads, 0 active in the last day)**", done.stdout)
         self.assertIn("0 leads closed · 0 merged · 0 built · 0 ended without finishing", done.stdout)
         self.assertNotIn("Reporting to another thread", done.stdout)
@@ -753,6 +796,137 @@ class FleetView(unittest.TestCase):
         self.assertIn("- gate `r-gate:repair-stop-gaps-r5` — age 2h, step seen, told mcp:not-scanned", lines)
         reads = [json.loads(line)[2] for line in self.calls.read_text(encoding="utf-8").splitlines() if json.loads(line)[:2] == ["thread", "show"]]
         self.assertNotIn("mcp:not-scanned", reads)
+
+
+class NeedsWaitingStuck(unittest.TestCase):
+    """The top block: Needs you / Waiting / Stuck, each row once, and the gate fields of fleet.jsonl. It borrows the helpers of FleetView
+    (not its tests, so nothing runs twice)."""
+    setUp = FleetView.setUp
+    view = FleetView.view
+    rows = FleetView.rows
+    section = FleetView.section
+    add_run = FleetView.add_run
+    oi_calls_made = FleetView.oi_calls_made
+
+    def sections(self, out):
+        return {name: self.section(out, name) for name in ("Needs you", "Waiting", "Stuck")}
+
+    def test_each_row_lands_in_one_section_oldest_first_and_an_agent_gate_waits_then_gets_stuck(self):
+        self.oi["json"]["stdout"] = json.dumps([
+            gate_entry("r-new", "ask", "Newer owner question?", asked="2026-12-08T19:00:00Z", recommendation="A"),
+            gate_entry("r-old", "ask", "Older owner question?", asked="2026-12-08T10:00:00Z"),
+            gate_entry("r-agent", "agent-ask", "Agent question?", mover="agent", asked="2026-12-08T18:00:00Z"),
+            gate_entry("r-stale", "agent-ask", "Old agent question?", mover="agent", asked="2026-12-08T10:00:00Z"),
+        ])
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        parts = self.sections(done.stdout)
+        self.assertEqual([l.split(" ")[1] for l in parts["Needs you"][1:]], ["[r-old:ask]", "[r-new:ask]"])
+        self.assertEqual(parts["Waiting"][1], "- [r-agent:agent-ask] waiting on (thread unknown)")
+        self.assertEqual(parts["Stuck"][1], "- [r-stale:agent-ask] waiting on (thread unknown) — age 10h, over 4 h")
+        self.assertEqual(self.rows()[0]["needs_you"], 2)
+        self.assertEqual(self.rows()[0]["waiting"], 1)
+        self.assertEqual(self.rows()[0]["stuck"], 1)
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+        self.assertNotIn("open_items_unmatched_gates", self.rows()[0])
+
+    def test_a_card_folds_onto_its_owner_gate_through_match_and_shows_once(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", links=["https://x/p"], recommendation="yes"),
+                                                 card_entry("r-c", "Card for the plan", "r-g:approve-plan", links=["https://x/p"])])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:approve-plan", "rule": "item"})}
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(len(parts["Needs you"]), 2)
+        self.assertIn("(card r-c)", parts["Needs you"][1])
+        self.assertNotIn("[card r-c]", done.stdout)
+        self.assertEqual(self.rows()[0]["gate_fold_errors"], 0)
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_a_card_matched_to_an_agent_gate_stays_under_needs_you_in_full(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "agent-ask", "Agent asks?", mover="agent"),
+                                                 card_entry("r-c", "Card for the agent", "r-g:agent-ask", links=["https://x/a"], recommendation="go")])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:agent-ask", "rule": "item"})}
+        done = self.view()
+        self.assertIn("1. [card r-c] Card for the agent — rec: go — https://x/a", done.stdout)
+
+    def test_a_failed_match_leaves_the_card_unfolded_and_counts_one_fold_error(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?"), card_entry("r-c", "Card", "x")])
+        self.oi["match"] = {"exit": 1, "stdout": ""}
+        done = self.view()
+        self.assertIn("[card r-c] Card", done.stdout)
+        self.assertEqual(self.rows()[0]["gate_fold_errors"], 1)
+        self.assertEqual(self.rows()[0]["outcome"], "partial")
+
+    def test_a_paused_run_whose_gate_is_open_shows_once_under_needs_you(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-p", "approve", "Approve?")])
+        self.add_run(run("r-p", "change", "x", status="paused", detail="stopped"))
+        done = self.view()
+        self.assertEqual(done.stdout.count("[r-p:approve]"), 1)
+        self.assertNotIn("[r-p] waiting", done.stdout)
+
+    def test_gate_table_missing_skips_match_and_puts_the_gate_under_stuck_with_the_path(self):
+        self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "repair-stop-gaps-r1", "Repair?", mover="unknown"),
+                                                             card_entry("r-c", "Card", "r-g:repair-stop-gaps-r1")]),
+                           "stderr": "open-items: Gate table missing: /x\n"}
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:repair-stop-gaps-r1", "rule": "item"})}
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.oi_calls_made(), [["--json"], ["--measures", "--json"]])
+        parts = self.sections(done.stdout)
+        self.assertIn("- [r-g:repair-stop-gaps-r1] Repair? — mover unknown", parts["Stuck"])
+        self.assertIn("- Gate table missing: /x", parts["Stuck"])
+        self.assertIn("[card r-c] Card", done.stdout)
+        self.assertTrue(self.rows()[0]["gate_table_missing"])
+
+    def test_a_failed_open_items_json_lists_every_question_under_stuck_and_nulls_the_duplicates(self):
+        self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        self.replies["workflow questions"] = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}},
+                                              {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}}]
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertIn("- Main's list failed: open-items --json exit 1: boom", parts["Stuck"])
+        self.assertIn("- [r-g:ask] Owner? — rec: none — no link", parts["Stuck"])
+        self.assertIn("- [card r-c] Card? — rec: none — no link", parts["Stuck"])
+        row = self.rows()[0]
+        self.assertEqual((row["outcome"], row["gate_duplicates"], row["gate_duplicates_top_block"]), ("partial", None, None))
+
+    def test_a_failed_measures_read_nulls_its_fields_and_keeps_the_top_block(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
+        self.oi["measures"] = {"exit": 1, "stdout": "", "stderr": "nope"}
+        done = self.view()
+        self.assertIn("[r-g:ask] Owner?", done.stdout)
+        row = self.rows()[0]
+        self.assertEqual((row["gate_missed"], row["gate_missed_max_age_h"], row["gate_unmapped"], row["gate_duplicates"]), (None, None, None, None))
+        self.assertEqual(row["gate_duplicates_top_block"], 0)
+        self.assertFalse(row["gate_table_missing"])
+        self.assertIn("open-items --measures exit 1", row["gate_measures_error"])
+
+    def test_needs_you_above_points_to_open_items_and_keeps_counts_and_waiting(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?"), gate_entry("r-u", "ask2", "Unknown?", mover="unknown")])
+        plain = self.view()
+        plain_counts = {k: self.rows()[0][k] for k in ("needs_you", "waiting", "stuck")}
+        done = self.view("--needs-you-above")
+        parts = self.sections(done.stdout)
+        self.assertEqual(parts["Needs you"][1], "1 listed above by open-items.")
+        self.assertIn("- 1 gate with mover unknown: listed above by open-items", parts["Stuck"])
+        self.assertNotIn("[r-g:ask]", done.stdout)
+        self.assertNotIn("[r-u:ask2]", done.stdout)
+        self.assertEqual({k: self.rows()[1][k] for k in ("needs_you", "waiting", "stuck")}, plain_counts)
+
+    def test_gate_measures_writes_one_row_with_its_door_and_makes_no_fourth_call(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Fleet view top block duplicates: 0", done.stdout)
+        self.assertEqual(len(self.oi_calls_made()), 2)
+        self.assertEqual(self.rows()[0]["door"], "gate-measures")
+        self.assertEqual(len(self.rows()), 1)
+        failed = self.view("--gate-measures")
+        self.oi["measures"] = {"exit": 1, "stdout": ""}
+        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
+        bad = self.view("--gate-measures")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIsNone(self.rows()[-1]["gate_missed"])
 
 
 if __name__ == "__main__":

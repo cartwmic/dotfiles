@@ -1,36 +1,59 @@
 #!/usr/bin/env python3
 """fleet-view: one short list of what is moving in T3 Code right now, from the ask to its close. No model, no stored state.
 
-usage: fleet-view [--door NAME]
+usage: fleet-view [--door NAME] [--needs-you-above] [--gate-measures]
 
-It reads T3 through the `t3` command each time it is asked and prints Markdown in five parts, in this order (the output contract):
+It reads T3 through the `t3` command each time it is asked, and open-items (the gate command, below), and prints Markdown in five parts,
+in this order (the output contract):
 
-  1. Waiting on an answer   every waiting `decision` run ("For you"), then every other open workflow question ("Run gate"), each
-                            with the links its card carries. A decision raised while the inbox was off went to Main chat and its
-                            run ended at once, so T3 cannot say whether it was answered: those get one notice line and no count.
-                            A gate's "waiting" age is the firstSeen of its gate item in open-items.json; only a gate that file does
-                            not hold falls back to the question's askedAt. A decision's text and a gate's title are printed whole (the cut rule below).
-  2. Stuck                  paused workflow runs, with the step that stopped and, when open-items.json holds a paused-run item for the
-                            run, how long it has been stuck. Then Open items: every item in open-items.json, oldest first, with its
-                            kind, key, age, the step last sent, who was told last, and `carded` once a decision card is open for it.
-  3. Open                   lead threads that are not settled, newest activity first: state, age, open pull requests (linked), the runs that
-                            report to the thread with their current step, and the lead's last words (its last message's first paragraph,
-                            whole; the cut rule below). A lead that stops on purpose ends its last message with an `Idle:` line: its reason is printed after
-                            its idle age, in full, and that line is left out of the quote. An idle lead with no such line for over an hour shows
-                            `no idle reason given`. A working lead, or one waiting on a helper or background task, shows no reason. A lead idle for
-                            over 24 hours gets one line, with the same reason. A lead that open-items.json holds as finished-lead is marked "finished, not closed".
-  4. Reporting to the Coordinator   active runs that report to the Coordinator thread (and, under their own heading, to any other
-                            thread that is not an open lead, a settled lead included, or `(thread unknown)` when T3 did not give
-                            one), with the Plane key the run holds.
-  5. Closed, last 24 h      lead threads settled in that time with their closing words (the first paragraph, cut rule below), then how many runs
-                            merged and ended, with the five newest merges.
+  1. Needs you        every gate or card that is yours, oldest first, each once: an owner gate, a gate with no mover row, or a decision
+                      card that no owner gate folds onto. One line each (the line formats below). The inbox-off notice (a decision sent
+                      to Main while the inbox was off) also sits here, as a notice with no count.
+  2. Waiting          agent gates up to 4 h old, and paused runs up to 12 h old, oldest first.
+  3. Stuck            agent gates over 4 h, paused runs over 12 h, and gates whose mover is unknown (the gate table is missing, or has
+                      no row for the gate's name). An agent gate or paused run with no usable time is stuck too.
+                      Stuck also says `Gate table missing: <path>` when open-items reported that, and when `open-items --json` failed it
+                      says `Main's list failed: <error>` and lists every open question T3 gives, so nothing is hidden.
+  4. Open             lead threads that are not settled, newest activity first (unchanged).
+  5. Reporting to the Coordinator, then Closed, last 24 h (unchanged).
 
-The cut rule (parts 1, 3 and 5): a lead's words are the first paragraph of the last message (up to its first blank line), and a decision's text
-and a gate's title are every paragraph, each with its whitespace folded onto one line. ` (more in the thread)` is also added to a lead's words when a
-later paragraph is left out. At most 800 characters is printed whole. Longer: cut after the last full sentence that ends within
-800 characters, then ` (more in the thread)`. With no sentence end inside 800 characters, cut at the last space inside them. A first word
-longer than 800 characters is kept whole and the cut is at the next space after it (nothing is added when no text follows). No cut ever lands inside a link, and none is marked with an ellipsis. The other text the list
-shows (step text, item keys, errors) is still cut short with an ellipsis, and a link is never split there either.
+Each gate, card and paused run is one row in exactly one of the three sections, so it prints once. A paused run is dropped when an
+open gate has its run id, or when an open card's item is the key of the run's paused-run item. A card folds onto its gate's line
+(`(card <runId>)`) only when the gate is in this list and its mover is `owner` or none; a card with any other match stays a card row.
+Folds come from `folded_cards` in open-items --json when that is set, else from one `open-items --match` per other card. No fold is
+made while the gate table is missing.
+
+Line formats (a handle is the bracketed token; the duplicate check counts handles):
+  Needs you:  [<runId>:<name>] <question> — rec: <recommendation>[; also: <also>] — <links>[ (card <cardRunId>)]
+              [card <runId>] <question> — rec: … — <links>
+              <question> is the first line of the title, cut to 160 characters. No recommendation: `rec: none`.
+              Links are the URLs open-items gives, joined by ` · `. No link: `page: not given` for a page-backed gate, else `no link`.
+  Waiting:    [<runId>:<name>] waiting on <thread title>            (an agent gate)
+              [<runId>] waiting on <owner> until <time>            (a paused run; the time is its start plus 12 h)
+  Stuck:      [<runId>:<name>] <question> — mover unknown
+              [<runId>:<name>] waiting on <thread> — age …, over 4 h
+              [<runId>] waiting on <owner> — stuck, age …, over 12 h
+
+--needs-you-above (for the general check-in, only after `open-items` printed its list, exit 0 or 2): Needs you is one pointer line,
+and the unknown-mover gates in Stuck are one pointer line, so no handle prints twice. Waiting, the over-age agent gates, the paused
+runs, and the table path stay. If fleet view's own `open-items --json` read failed, the flag is ignored and the full list prints.
+
+--gate-measures: prints the live gate counts (missed, oldest age, unmapped, duplicate lines, table missing, and this view's own
+duplicate handles) from the same reads as a plain run, writes one fleet.jsonl row with door `gate-measures`, and exits 0 when every
+read succeeded, else 1.
+
+open-items (FLEET_VIEW_OPEN_ITEMS, else the sibling command, else on PATH): `--json` exit 0 ok; exit 2 means the gate table is missing:
+the entries are still printed and the path is read from stderr ("open-items: Gate table missing: <path>"). Any other exit, or bad JSON,
+is a failed `--json` read. `--match` (one card on stdin) is run only when the table is present; a failed call leaves the card unfolded
+and counts in gate_fold_errors. `--measures --json` exit 0 or 2 is ok; anything else is a failed read.
+
+Fail-closed rules: a failed read logs null, never 0 (see the field table). A failed `--json` read lists every question T3 gives under
+Stuck. A failed `--measures` read leaves the gate counts null. The outcome is `partial` when any read failed.
+
+The cut rule (Open and Closed): a lead's words are the first paragraph of the last message (up to its first blank line). A lead's
+`Idle:` line gives its reason on its header. A thread title or run detail is cut at 160 or 80 characters, with an ellipsis. A link is
+never split. At most 800 characters of a lead's words is printed whole. Longer: cut after the last full sentence that ends within 800
+characters, then ` (more in the thread)`.
 
 A workstream is a lead's T3 thread: open while the thread is unsettled, closed once the lead settles it. A lead thread is a top-level
 thread on the `seat-lead` provider instance. A run is joined to a thread by the thread id in its `resolve-thread` step; nothing is
@@ -43,26 +66,33 @@ waiting, paused) are also read with one status read each, and merged with the ba
 below. A lead thread that a run names but no listed project holds is still shown, and counted in the log as `leads_unscanned`.
 A listed project whose thread list fails does not stop the list: the rest is printed, and a last line names the project not read.
 
-open-items.json (in the agent-ops folder; written by the watchdog's stall ladder, read here, never written) is joined to T3 by run id: a
-paused run to its paused-run item, a gate to its gate item. A run with several items of that kind takes the one with the oldest firstSeen.
-A lead is joined to its finished-lead item by thread id. An absent or empty file adds nothing. A file that cannot be read, or is not the
-v1 shape, is rejected as a whole: one notice line says so and the rest of the list prints. An item's age is span() of its firstSeen; nothing
-else computes it.
+open-items.json (in the agent-ops folder; written by the watchdog's stall ladder, read here, never written) is read for the paused-run
+items and the finished-lead items, joined by run id or thread id. A file that cannot be read, or is not the v1 shape, is rejected as a
+whole: one notice line says so and the rest of the list prints.
 
-Environment (the tests use these): FLEET_VIEW_T3 (the `t3` command), FLEET_VIEW_PROJECTS (project paths, separated by `:`),
-FLEET_VIEW_STATE (the agent-ops folder), FLEET_VIEW_LOG (the log file), FLEET_VIEW_NOW (the clock, ISO 8601 UTC).
-Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action
-(`fleet-view`), door, outcome (`ok`, `partial` when a detail read, a project's thread list or open-items.json failed, `failed`),
-duration_ms, waiting, stuck, open, open_idle_48h, coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that
-would say so was not read), projects_unread, closed_24h, merged_24h, and the error for a failure. When open-items.json reads cleanly:
-open_items (its item count), open_items_unmatched_paused (paused runs on screen with no paused-run item; a paused decision run is never
-counted), open_items_unmatched_gates (gates on screen with no gate item), open_items_orphan (paused-run and gate items whose run is not on
-screen). When it cannot be read: open_items_error (a short reason) and outcome `partial`. An absent or empty file adds none of these.
-Course-change checks, from these fields and utc: open_items_error on any row; open_items_unmatched_paused or open_items_unmatched_gates at
-1 or more on two rows at least 10 minutes apart; open_items_orphan at 1 or more on two rows at least 10 minutes apart. Never a title or
-message text. A failure to write the log never changes the outcome.
+Environment (the tests use these): FLEET_VIEW_T3 (the `t3` command), FLEET_VIEW_OPEN_ITEMS (the open-items command), GATE_MOVERS_PATH
+(the table path, when open-items names none), FLEET_VIEW_PROJECTS (project paths, separated by `:`), FLEET_VIEW_STATE (the agent-ops
+folder), FLEET_VIEW_LOG (the log file), FLEET_VIEW_NOW (the clock, ISO 8601 UTC).
+
+Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
+door, outcome (`ok`, `partial` when any read failed, `failed`), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
+coordinator_runs, leads_outside_hq, leads_unscanned (both null when the project that would say so was not read), projects_unread,
+closed_24h, merged_24h, and the error for a failure. Plus the gate fields (each null when the read it needs failed):
+  gate_missed          int    open-items --measures: owner gates Main's list misses
+  gate_missed_max_age_h float  the oldest of those, in hours
+  gate_unmapped        int    unmapped rows: log rows with no mover plus open gates with no table row
+  gate_duplicates      int    open-items' own duplicate lines plus this view's top-block duplicates (null if either read failed)
+  gate_duplicates_top_block int  handles printed on more than one top-block line (null if `open-items --json` failed)
+  gate_table_missing   bool   the table is missing (measures or --json exit 2); null when both reads failed
+  gate_measures_error  string the failed reads' errors, joined by `; `; null when both read fine
+  gate_fold_errors    int    failed `--match` calls (never null)
+  open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
+  (when it cannot be read). The old unmatched-gate field is gone.
+Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
+after day 3; any gate_unmapped above 0; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
+A failure to write the log never changes the outcome.
 Exit 0 printed the list, 1 the workflow runs (the bare list or a status read) or questions could not be read (nothing but the error is
-printed), 2 bad arguments.
+printed), 2 bad arguments. With --gate-measures: 0 when every read succeeded, else 1.
 """
 import argparse
 import json
@@ -344,12 +374,229 @@ def open_item_line(key, item, now, by_id, extra, coordinator):
     return "%s `%s` — age %s, step %s, told %s%s" % (kind, one_line(key, 120), age, step, who, card)
 
 
-def build(data, now):
+AGENT_GATE_LIMIT = timedelta(hours=4)  # an agent gate waits this long before it is Stuck
+PAUSED_LIMIT = timedelta(hours=12)  # a paused run waits this long before it is Stuck
+EPOCH = datetime(1, 1, 1, tzinfo=timezone.utc)
+UNKNOWN_MOVER_NOTE = "%d gate%s with mover unknown: listed above by open-items"
+
+
+def aware(at):
+    return at if at is None or at.tzinfo is not None else at.replace(tzinfo=timezone.utc)
+
+
+def when(text):
+    """A T3 time as an aware datetime, or None when it does not read (never raises)."""
+    try:
+        return aware(parse_time(text))
+    except (TypeError, ValueError):
+        return None
+
+
+def entry_ts(entry):
+    """When a row started waiting. A gate or card: its askedAt. A paused run: its paused-run item's firstSeen, else its startedAt. None when it does not read."""
+    if entry["kind"] == "paused":
+        item = entry.get("item")
+        seen = parse_open_item_time(item.get("firstSeen")) if item else None
+        return seen or when(entry.get("startedAt"))
+    return when(entry.get("askedAt"))
+
+
+def section_for(entry, now):
+    """needs, waiting or stuck. A gate's mover decides: owner and null movers need you; agent gates wait 4 h, then are stuck; unknown is stuck.
+    A paused run waits 12 h, then is stuck. No time, or an unreadable one, counts as over the limit."""
+    if entry["kind"] == "card":
+        return "needs"
+    if entry["kind"] == "gate":
+        mover = entry.get("mover")
+        if mover in ("owner", None):
+            return "needs"
+        if mover == "unknown":
+            return "stuck"
+        limit = AGENT_GATE_LIMIT
+    else:
+        limit = PAUSED_LIMIT
+    started = entry_ts(entry)
+    return "stuck" if started is None or now - started > limit else "waiting"
+
+
+def summary_entries(oi_entries, folds, paused, open_items, now):
+    """Every open gate, card and paused run, once, each with its `section`. `folds` {card run id: gate key} from --match or folded_cards.
+    A card folds onto its gate only when that gate is in oi_entries and is an owner or null-mover gate; otherwise it stays a card row.
+    A paused run is dropped when an open gate has its run id, or when an open card's item is its paused-run item's key. Pure."""
+    gates = {e["key"]: e for e in oi_entries if e["kind"] == "gate"}
+    cards = {e["runId"]: e for e in oi_entries if e["kind"] == "card"}
+    gate_runs = {e["runId"] for e in gates.values()}
+    card_items = {e["item"] for e in cards.values() if isinstance(e.get("item"), str)}
+    folded = {}
+    for card_run, gate_key in folds.items():
+        gate = gates.get(gate_key)
+        if card_run in cards and gate is not None and gate.get("mover") in ("owner", None):
+            folded[card_run] = gate_key
+    fold_onto = {}
+    for card_run, gate_key in folded.items():
+        fold_onto.setdefault(gate_key, []).append(card_run)
+    rows = []
+    for e in oi_entries:
+        if e["kind"] == "card":
+            if e["runId"] in folded:
+                continue  # shown on its gate's line
+            row = dict(e)
+        elif e["kind"] == "gate":
+            row = dict(e, folds=sorted(fold_onto.get(e["key"], [])))
+        else:
+            continue
+        row["section"] = section_for(row, now)
+        rows.append(row)
+    for run in paused:
+        item = match_open_item(open_items, "paused-run", run.get("runId"))
+        if run.get("runId") in gate_runs or (item is not None and item.get("key") in card_items):
+            continue
+        row = {"kind": "paused", "runId": run["runId"], "name": run_name(run), "startedAt": run.get("startedAt"), "item": item, "folds": []}
+        row["section"] = section_for(row, now)
+        rows.append(row)
+    return rows
+
+
+def question_text(entry):
+    """The first line of the question, cut to 160 characters."""
+    title = entry.get("question")
+    first = title.strip().splitlines()[0] if isinstance(title, str) and title.strip() else ""
+    return one_line(first, 160) or "(no question text)"
+
+
+def link_text(entry):
+    urls = [l["url"] for l in entry.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]]
+    if urls:
+        return " · ".join(urls)
+    return "page: not given" if entry.get("pageBacked") else "no link"
+
+
+def handle_of(entry):
+    """The bracketed token a line starts with, and the identity the duplicate count uses."""
+    if entry["kind"] == "card":
+        return "[card %s]" % entry["runId"], "card %s" % entry["runId"]
+    if entry["kind"] == "gate":
+        return "[%s:%s]" % (entry["runId"], entry["name"]), "%s:%s" % (entry["runId"], entry["name"])
+    return "[%s]" % entry["runId"], entry["runId"]
+
+
+def needs_line(entry):
+    """[handle] question — rec: … [; also: …] — links [ (card id)] (a gate's folded cards). Returns (line, identities on it)."""
+    handle, identity = handle_of(entry)
+    rec = entry.get("recommendation")
+    text = "rec: %s" % (one_line(rec, 240) if isinstance(rec, str) and rec.strip() else "none")
+    also = [one_line(a.get("text"), 160) for a in entry.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
+    if also:
+        text += "; also: " + " / ".join(also)
+    line = "%s %s — %s — %s" % (handle, question_text(entry), text, link_text(entry))
+    ids = [identity]
+    for card in entry.get("folds") or []:
+        line += " (card %s)" % card
+        ids.append("card %s" % card)
+    return line, ids
+
+
+def question_entry(question):
+    """A raw T3 question as a row, for the list that prints when `open-items --json` failed (no folding, no mover)."""
+    request = question.get("request") if isinstance(question.get("request"), dict) else {}
+    kind = "card" if question.get("kind") == "decision" or request.get("kind") == "decision" else "gate"
+    return {"kind": kind, "runId": str(question.get("runId") or ""), "name": str(question.get("name") or ""), "question": request.get("title"),
+            "recommendation": None, "also_recommended": [], "links": request.get("links") or [], "pageBacked": False, "folds": []}
+
+
+def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_above=False, fallback=None):
+    """The three sections, each oldest first (no time first). Returns (lines, handles that print on more than one line).
+    ctx: by_id, extra, coordinator, run_threads. fallback: raw question rows, set when open-items --json failed."""
+    by_id, extra, coordinator, run_threads = ctx["by_id"], ctx["extra"], ctx["coordinator"], ctx["run_threads"]
+    lines_on = []  # one identity set per printed line that names a gate, card or run
+
+    def oldest_first(section):
+        return sorted((r for r in rows if r["section"] == section), key=lambda r: (entry_ts(r) is not None, entry_ts(r) or EPOCH, handle_of(r)[1]))
+
+    needs, waiting, stuck = oldest_first("needs"), oldest_first("waiting"), oldest_first("stuck")
+    out = ["**Needs you (%d)**" % (len(needs) if fallback is None else 0)]
+    if fallback is not None:
+        out.append("Unknown: Main's list failed, see Stuck.")
+    elif needs_you_above:
+        out.append("%d listed above by open-items." % len(needs) if needs else "Nothing.")
+    else:
+        for n, row in enumerate(needs, 1):
+            line, ids = needs_line(row)
+            out.append("%d. %s" % (n, line))
+            lines_on.append(ids)
+        if not needs:
+            out.append("Nothing.")
+    out += notices
+    out += ["", "**Waiting (%d)**" % len(waiting)]
+    for row in waiting:
+        handle, identity = handle_of(row)
+        if row["kind"] == "gate":
+            tid = run_threads.get(row["runId"])
+            if tid and (tid in by_id or tid in extra):
+                title = owner_label(tid, by_id, extra, coordinator)
+            else:
+                title = one_line(row.get("thread")) if row.get("thread") else "(thread unknown)"
+            out.append("- %s waiting on %s" % (handle, title))
+        else:
+            item = row.get("item") or {}
+            tid = run_threads.get(row["runId"])
+            if item.get("owner"):
+                owner = owner_label(item["owner"], by_id, extra, coordinator)
+            elif tid:
+                owner = owner_label(tid, by_id, extra, coordinator)
+            else:
+                owner = "(thread unknown)"
+            started = entry_ts(row)
+            until = " until %s" % (started + PAUSED_LIMIT).astimezone().strftime("%a %-d %b %H:%M") if started else ""
+            out.append("- %s waiting on %s%s" % (handle, owner, until))
+        lines_on.append({identity})
+    if not waiting:
+        out.append("Nothing.")
+    out += ["", "**Stuck (%d)**" % (len(stuck) + (len(fallback) if fallback is not None else 0))]
+    stuck_at = len(out)
+    if fallback is not None:
+        out.append("- Main's list failed: %s" % ctx["json_error"])
+        for row in fallback:
+            line, _ = needs_line(row)
+            out.append("- " + line)
+    unknown = [r for r in stuck if r["kind"] == "gate" and r.get("mover") == "unknown"]
+    if needs_you_above and unknown:
+        out.append("- " + UNKNOWN_MOVER_NOTE % (len(unknown), "" if len(unknown) == 1 else "s"))
+    for row in stuck:
+        if row in unknown and needs_you_above:
+            continue
+        handle, identity = handle_of(row)
+        if row["kind"] == "gate" and row.get("mover") == "unknown":
+            out.append("- %s %s — mover unknown" % (handle, question_text(row)))
+        else:
+            started = entry_ts(row)
+            age = "age %s, over %s h" % (span(now - started), int((AGENT_GATE_LIMIT if row["kind"] == "gate" else PAUSED_LIMIT).total_seconds() // 3600)) if started else "age unknown"
+            if row["kind"] == "gate":
+                tid = run_threads.get(row["runId"])
+                title = owner_label(tid, by_id, extra, ctx["coordinator"]) if tid and (tid in by_id or tid in extra) else (one_line(row.get("thread")) if row.get("thread") else "(thread unknown)")
+                out.append("- %s waiting on %s — %s" % (handle, title, age))
+            else:
+                owner = owner_label((row.get("item") or {}).get("owner") or run_threads.get(row["runId"]), by_id, extra, coordinator)
+                out.append("- %s waiting on %s — stuck, %s" % (handle, owner, age))
+        lines_on.append({identity})
+    if table_missing:
+        out.append("- Gate table missing: %s" % table_path)
+    if len(out) == stuck_at:
+        out.append("Nothing.")
+    counts = {}
+    for ids in lines_on:
+        for identity in ids:
+            counts[identity] = counts.get(identity, 0) + 1
+    return out, sum(1 for n in counts.values() if n > 1)
+
+
+def build(data, now, needs_you_above=False):
     """Turn what T3 holds into the list. `data` keys: threads (every thread of the listed projects), extra_threads (threads a run
     names that no listed project holds), runs, questions, run_threads {run id: thread id}, last_messages {thread id: text},
     plane_keys {run id: key}, coordinator (thread id), hq_threads (the thread ids of the leads' home, or None when it was not
     read), projects_unread (the listed projects whose thread list failed), open_items (the items of open-items.json, {} when there
-    are none), open_items_present (the file read cleanly and was not blank), open_items_error (why it could not be read, or None)."""
+    are none), open_items_present (the file read cleanly and was not blank), open_items_error (why it could not be read, or None),
+    gate_read (what open-items reads gave: see read_gates)."""
     runs = data["runs"]
     by_id = {t["threadId"]: t for t in data["threads"]}
     extra = {t["threadId"]: t for t in data.get("extra_threads", []) if t["threadId"] not in by_id}
@@ -359,43 +606,20 @@ def build(data, now):
     open_items = data.get("open_items") or {}
     said = data.get("last_messages", {})
     active = [r for r in runs if r.get("status") in ACTIVE and not r.get("endedAt")]
+    gate_read = data["gate_read"]
+    json_failed = gate_read["entries"] is None
 
-    # 1. waiting on an answer
-    decisions = [r for r in active if r.get("workflow") == "decision" and r.get("status") == "waiting"]
-    decision_ids = {r["runId"] for r in decisions}
+    # the top block: needs you, waiting, stuck. Each gate, card and run is one row here, so it prints once.
+    decision_ids = {r["runId"] for r in active if r.get("workflow") == "decision" and r.get("status") == "waiting"}
     gates = [q for q in data["questions"] if q.get("runId") not in decision_ids]
-    title_of = {r["runId"]: r for r in runs}
-    waiting = []
-    for run in decisions:
-        asked = [q for q in data["questions"] if q.get("runId") == run["runId"]]
-        text = first_paragraph(((asked[0].get("request") or {}).get("data") or {}).get("decision"), all_paragraphs=True) if asked else ""
-        waiting.append("For you: %s%s%s" % (run_name(run), ": " + text if text else "", links_of(asked[0]) if asked else ""))
-    unmatched_gates = 0
-    for q in gates:
-        run = title_of.get(q.get("runId"), {})
-        item = match_open_item(open_items, "gate", q.get("runId"))
-        if item is None:
-            unmatched_gates += 1
-            asked = parse_time(q.get("askedAt"))
-            since = " (waiting %s)" % span(now - asked) if asked else ""
-        else:
-            # a gate open-items.json holds is aged from its firstSeen alone, never from askedAt
-            age = item_age(item, now)
-            since = " (waiting %s)" % age if age else ""
-        name = run_name(run) or str(q.get("name") or q.get("runId"))
-        waiting.append("Run gate: %s%s. %s%s" % (name, since, first_paragraph((q.get("request") or {}).get("title"), all_paragraphs=True), links_of(q)))
-
-    # 2. stuck. A paused decision run is listed, but it has no item to match and is never counted as unmatched.
     paused = [r for r in active if r.get("status") == "paused"]
-    unmatched_paused = 0
-    stuck = []
-    for r in paused:
-        item = match_open_item(open_items, "paused-run", r.get("runId"))
-        if item is None and r.get("workflow") != "decision":
-            unmatched_paused += 1
-        age = item_age(item, now) if item is not None else None
-        label = "%s (stuck %s)" % (run_name(r), age) if age else run_name(r)
-        stuck.append("%s: %s" % (label, one_line(r.get("detail") or "paused", 120)))
+    # on-screen sets and the unmatched count are read before any row is dropped, so a dropped row never counts as an orphan
+    on_screen_paused = {r.get("runId") for r in paused}
+    on_screen_gates = {q.get("runId") for q in gates}
+    unmatched_paused = sum(1 for r in paused if match_open_item(open_items, "paused-run", r.get("runId")) is None and r.get("workflow") != "decision")
+    rows = summary_entries(gate_read["entries"] or [], gate_read["folds"], paused, open_items, now)
+    fallback = [question_entry(q) for q in data["questions"] if isinstance(q, dict)] if json_failed else None
+    ctx = {"by_id": by_id, "extra": extra, "coordinator": data.get("coordinator"), "run_threads": data["run_threads"], "json_error": gate_read["json_error"]}
 
     # the join: which active runs report where
     under = {}
@@ -465,11 +689,18 @@ def build(data, now):
                 % (n, "" if n == 1 else "s", where, "Main for any still open" if outcome == "off" else "the Coordinator thread")
             )
 
+    block, top_dups = top_block(rows, now, ctx, notices, gate_read["table_missing"], gate_read["table_path"], needs_you_above and not json_failed, fallback)
+    top_counts = {
+        "needs_you": sum(1 for r in rows if r["section"] == "needs"),
+        "waiting": sum(1 for r in rows if r["section"] == "waiting"),
+        "stuck": sum(1 for r in rows if r["section"] == "stuck") + (len(fallback) if fallback else 0),
+        "gate_duplicates_top_block": None if json_failed else top_dups,
+    }
+
     hq = data.get("hq_threads")
     unread = data.get("projects_unread") or []
     counts = {
-        "waiting": len(waiting),
-        "stuck": len(stuck),
+        **top_counts,
         "open": len(open_leads),
         "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
         "coordinator_runs": len(coordinator_runs),
@@ -481,11 +712,8 @@ def build(data, now):
         "merged_24h": len(merged),
     }
     if data.get("open_items_present"):
-        on_screen_paused = {r.get("runId") for r in paused}
-        on_screen_gates = {q.get("runId") for q in gates}
         counts["open_items"] = len(open_items)
         counts["open_items_unmatched_paused"] = unmatched_paused
-        counts["open_items_unmatched_gates"] = unmatched_gates
         counts["open_items_orphan"] = sum(
             1
             for item in open_items.values()
@@ -494,15 +722,7 @@ def build(data, now):
         )
 
     out = ["**What's moving** · %s" % now.astimezone().strftime("%a %-d %b, %H:%M"), ""]
-    out.append("**Waiting on an answer (%d)**" % len(waiting))
-    out += ["%d. %s" % (n, line) for n, line in enumerate(waiting, 1)] or ["Nothing."]
-    out += notices
-    out += ["", "**Stuck (%d)**" % len(stuck)]
-    out += ["- " + line for line in stuck] or ["Nothing."]
-    open_sorted = sorted(open_items.items(), key=open_item_order)
-    if open_sorted:
-        out += ["", "**Open items (%d)**" % len(open_sorted)]
-        out += ["- " + open_item_line(key, item, now, by_id, extra, data.get("coordinator")) for key, item in open_sorted]
+    out += block
     out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), len(fresh))]
     for entry in open_lines:
         out.append("- " + entry[0])
@@ -678,8 +898,125 @@ def gather(now):
         "open_items": open_items,
         "open_items_present": open_items_present,
         "open_items_error": open_items_error,
+        "gate_read": read_gates(),
     }
     return data, len(failed)
+
+
+def open_items_bin():
+    """open-items: FLEET_VIEW_OPEN_ITEMS, else the sibling command next to this script, else `open-items` on PATH."""
+    given = os.environ.get("FLEET_VIEW_OPEN_ITEMS")
+    if given:
+        return given
+    here = Path(__file__).resolve().parent
+    for name in ("open-items", "executable_open-items"):
+        if (here / name).is_file():
+            return str(here / name)
+    return "open-items"
+
+
+def run_open_items(args, stdin_text=None):
+    """(exit code, stdout, stderr); the code is None when the command could not run or timed out. Never raises."""
+    try:
+        done = subprocess.run([open_items_bin(), *args], input=stdin_text, capture_output=True, text=True, timeout=T3_TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+def table_path_of(stderr):
+    """The gate table path open-items names on exit 2 ("open-items: Gate table missing: <path>"), else GATE_MOVERS_PATH, else the default."""
+    found = re.search(r"Gate table missing: (.+)", stderr or "")
+    if found:
+        return found.group(1).strip()
+    return os.environ.get("GATE_MOVERS_PATH") or os.path.expanduser("~/.local/share/agent-harness/workflow_clients/gate-movers.json")
+
+
+def fold_key(folded):
+    """The run id of a card in a gate's folded_cards (a string, or an object with runId)."""
+    return folded if isinstance(folded, str) else (folded.get("runId") if isinstance(folded, dict) else None)
+
+
+def read_gates():
+    """What open-items gives for the top block, each read on its own and never raising. Returns a dict:
+    entries (open-items --json; None when it failed), json_error, table_missing (exit 2), table_path, folds {card run id: gate key}
+    (from folded_cards, then one --match per other card; none when the table is missing), fold_errors (failed --match calls),
+    measures (--measures --json; None when it failed), measures_error."""
+    read = {"entries": None, "json_error": None, "table_missing": False, "table_path": None, "folds": {}, "fold_errors": 0,
+            "measures": None, "measures_error": None}
+    code, out, err = run_open_items(["--json"])
+    entries = None
+    if code in (0, 2):
+        try:
+            entries = json.loads(out)
+        except ValueError:
+            entries = None
+        if not isinstance(entries, list):
+            entries, read["json_error"] = None, "open-items --json printed no list"
+        elif code == 2:
+            read["table_missing"], read["table_path"] = True, table_path_of(err)
+    else:
+        read["json_error"] = "open-items --json exit %s: %s" % (code, one_line(err or out, 200)) if code is not None else "open-items --json: %s" % one_line(err, 200)
+    if entries is not None:
+        entries = [e for e in entries if isinstance(e, dict)]
+        read["entries"] = entries
+        for gate in entries:
+            if gate.get("kind") == "gate":
+                for folded in gate.get("folded_cards") or []:
+                    if fold_key(folded):
+                        read["folds"].setdefault(fold_key(folded), gate.get("key"))
+        if read["table_missing"]:
+            read["table_path"] = read["table_path"] or table_path_of("")
+        else:
+            cards = [e for e in entries if e.get("kind") == "card" and e.get("runId") and e["runId"] not in read["folds"]]
+
+            def match(card):
+                code, out, _ = run_open_items(["--match"], stdin_text=json.dumps(card))
+                try:
+                    found = json.loads(out) if code == 0 else None
+                except ValueError:
+                    found = None
+                return card["runId"], (found.get("gate") if isinstance(found, dict) else None), found is not None
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for card_run, gate_key, ok in pool.map(match, cards):
+                    if not ok:
+                        read["fold_errors"] += 1
+                    elif gate_key:
+                        read["folds"][card_run] = gate_key
+    code, out, err = run_open_items(["--measures", "--json"])
+    try:
+        measures = json.loads(out) if code in (0, 2) else None
+    except ValueError:
+        measures = None
+    if isinstance(measures, dict):
+        read["measures"] = measures
+    else:
+        read["measures_error"] = "open-items --measures exit %s: %s" % (code, one_line(err or out, 200)) if code is not None else "open-items --measures: %s" % one_line(err, 200)
+    return read
+
+
+def gate_fields(read, top_dups):
+    """The gate_* log fields. A value is null when the read it comes from failed, never 0."""
+    m = read["measures"]
+    primary = (m or {}).get("primary") or {}
+    unmapped = (m or {}).get("unmapped") or {}
+    ok_json = read["entries"] is not None
+    ok_measures = m is not None
+    errors = [e for e in (read["measures_error"], read["json_error"]) if e]
+    if ok_measures:
+        table = bool(primary.get("table_missing")) or read["table_missing"]
+    else:
+        table = read["table_missing"] if ok_json else None
+    return {
+        "gate_missed": primary.get("missed_count") if ok_measures else None,
+        "gate_missed_max_age_h": primary.get("max_age_h") if ok_measures else None,
+        "gate_unmapped": (unmapped.get("log_rows", 0) + unmapped.get("open_gates_without_row", 0)) if ok_measures else None,
+        "gate_duplicates": (m.get("duplicates", 0) + top_dups) if ok_measures and ok_json else None,
+        "gate_duplicates_top_block": top_dups if ok_json else None,
+        "gate_table_missing": table,
+        "gate_measures_error": "; ".join(errors) or None,
+        "gate_fold_errors": read["fold_errors"],
+    }
 
 
 def log_row(row):
@@ -692,28 +1029,58 @@ def log_row(row):
         pass
 
 
+def gate_measures_text(read, top_dups, fields):
+    """The --gate-measures text: the numbers from the one --measures read, then this view's own duplicates. A failed read says unknown."""
+    m = read["measures"]
+    if m is None:
+        lines = ["Owner gates Main's list misses: unknown: %s" % read["measures_error"], "Unmapped: unknown", "Duplicate lines (open-items): unknown"]
+    else:
+        primary, unmapped = m.get("primary") or {}, m.get("unmapped") or {}
+        lines = ["Owner gates Main's list misses: %d (oldest %.1f h)" % (primary.get("missed_count", 0), primary.get("max_age_h") or 0),
+                 "Unmapped: %d" % (unmapped.get("log_rows", 0) + unmapped.get("open_gates_without_row", 0)),
+                 "Duplicate lines (open-items): %d" % m.get("duplicates", 0)]
+    table = fields["gate_table_missing"]
+    lines.append("Gate table missing: %s" % ("unknown" if table is None else ("yes" if table else "no")))
+    lines.append("Fleet view top block duplicates: %s" % (top_dups if top_dups is not None else "unknown: %s" % read["json_error"]))
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="fleet-view", description="One short list of what is moving in T3 Code right now.")
     parser.add_argument("--door", default="cli", help="who asked, for the log (Main passes `main`); default cli")
+    parser.add_argument("--needs-you-above", action="store_true",
+                        help="the general check-in, after open-items printed its list: Needs you and the unknown-mover gates in Stuck point to it")
+    parser.add_argument("--gate-measures", action="store_true", help="print the live gate counts and log one row, door gate-measures")
     args = parser.parse_args(argv)
     started = time.monotonic()
     fixed = os.environ.get("FLEET_VIEW_NOW")
     now = parse_time(fixed) if fixed else datetime.now(timezone.utc)
-    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view", "door": args.door}
+    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view",
+           "door": "gate-measures" if args.gate_measures else args.door}
     try:
         data, misses = gather(now)
-        text, counts = build(data, now)
+        text, counts = build(data, now, needs_you_above=args.needs_you_above and data["gate_read"]["entries"] is not None)
     except Failure as error:
-        log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300]})
+        unread = {k: None for k in ("gate_missed", "gate_missed_max_age_h", "gate_unmapped", "gate_duplicates", "gate_duplicates_top_block",
+                                    "gate_table_missing", "gate_measures_error")}
+        log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300], **unread, "gate_fold_errors": 0})
         print("fleet-view: T3 could not be read: %s" % error, file=sys.stderr)
         return 1
+    read = data["gate_read"]
+    top_dups = counts.pop("gate_duplicates_top_block")
+    fields = gate_fields(read, top_dups)
+    read_failed = bool(misses or counts["projects_unread"] or data.get("open_items_error") or read["json_error"] or read["measures_error"] or read["fold_errors"])
+    if args.gate_measures:
+        sys.stdout.write(gate_measures_text(read, top_dups, fields))
+        log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000), **counts, **fields})
+        return 1 if read_failed else 0
     if misses:
         text += "\n(%d detail read%s failed; some lines are short.)\n" % (misses, "" if misses == 1 else "s")
     sys.stdout.write(text)
     open_items_error = data.get("open_items_error")
     extra_log = {"open_items_error": open_items_error} if open_items_error else {}
-    outcome = "partial" if misses or counts["projects_unread"] or open_items_error else "ok"
-    log_row({**row, "outcome": outcome, "duration_ms": int((time.monotonic() - started) * 1000), **counts, **extra_log})
+    outcome = "partial" if read_failed else "ok"
+    log_row({**row, "outcome": outcome, "duration_ms": int((time.monotonic() - started) * 1000), **counts, **extra_log, **fields})
     return 0
 
 
