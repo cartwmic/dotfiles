@@ -5,18 +5,23 @@ Reads the row files that a cluster run wrote (kgate's job output, under $XDG_STA
 for the jobs in RUNFILE, and judges them with dot_local/share/test-ledger/ledger.py. Prints one JSON object on stdout.
 Posts no status and writes no record.
 
-  judge    the rule, for any run. Exit 0 pass, 1 fail (names the tests), 3 refused.
-  gate     judge, plus the rule for what may be certified. A selective run (suites is a list) exits 0 or 1 and
-           posts nothing. A full run (any other suites value) always exits 3 for now: the approval-record checks,
-           silent-suite check, suite-scope check and the no-skip/passed status post are not built, so nothing may pass.
+  judge    the rule, for any run. Judges every list entry as written (it does not read approval records), and prints
+           "asks" (entries merge-gate must put to the owner) and "unconfirmed". Exit 0 pass, 1 fail, 3 refused.
+  gate     judge, but counting only entries with an approval record (--approvals, default
+           $XDG_STATE_HOME/agent-ops/no-skip-approvals.jsonl) and, with --base-list (the list at the merge base), telling
+           entries already on main from entries in the diff. A selective run (suites is a list) exits 0 or 1 and
+           posts nothing. A full run (any other suites value) must also pass the silent-suite check (every suite on the
+           run file's run_list recorded a row); then it always exits 3 for now, because the suite-scope check and the
+           no-skip/passed status post are not built, so nothing may pass.
            gate has no --proposed-as-covering: the proposed list is for judge only.
   explain  one test's rows per node, and each list entry checked against it, with why it did or did not cover it.
 
 Exit: 0 pass, 1 fail, 2 usage error, 3 refused (the run cannot be trusted; the JSON holds "refused").
 
-Not built yet: the run that writes RUNFILE (it starts the hook on each node: `kgate nodes` and `test-ledger run`), the JS
-wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the approval-record checks, the silent-suite and suite-scope
-checks, the no-skip/passed status post, the merge-gate hook-up, the per-node job log line and the workflows.jsonl row.
+Not built yet: the run that writes RUNFILE (it starts the hook on each node: `kgate nodes` and `test-ledger run`; it must
+write run_id and run_list), the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the suite-scope check,
+the real-path count and its record, the approval-record writes (merge-gate writes them), the no-skip/passed status post,
+the merge-gate hook-up, the per-node job log line and the workflows.jsonl row.
 The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py)
 and reads KGATE_OUT when NOSKIP_OUT is unset, but no cluster job sets NOSKIP_ROOT or PYTHONPATH yet, so nothing records.
 """
@@ -32,11 +37,15 @@ sys.path.insert(0, os.path.join(HERE, "..", "share", "test-ledger"))
 import ledger  # noqa: E402
 
 MISSING_FOR_FULL_RUN = [
-    "approval records: entries are not yet checked against no-skip-approvals.jsonl",
-    "silent-suite check: a suite that ran but recorded no rows is not yet caught",
     "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
     "status post: no-skip/passed is not posted, so nothing can merge on it",
 ]
+MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
+
+
+def approvals_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "agent-ops", "no-skip-approvals.jsonl")
 
 
 def state_root():
@@ -74,18 +83,44 @@ def read_entries(path):
     return entries
 
 
-def load(args, today):
-    """Read the run file and its rows, and judge them. Returns (run, node_rows, judgement)."""
+def load(args):
+    """Read the run file and its rows. Returns (run, node_rows)."""
     try:
         with open(args.run, encoding="utf-8") as f:
             run = json.load(f)
     except (OSError, ValueError) as err:
         raise ledger.Refused(f"run file {args.run} cannot be read: {err}")
-    node_rows = read_node_rows(run)
-    result = ledger.judge(run, node_rows, read_entries(args.list), today)
+    return run, read_node_rows(run)
+
+
+def approval_state(args, run, entries):
+    """The list's approval state for this run: (kept, mains, asks, unconfirmed). Reads the approvals file; writes nothing."""
+    base = read_entries(args.base_list) if args.base_list else []
+    path = args.approvals or approvals_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    except OSError as err:
+        raise ledger.Refused(f"approvals file {path} cannot be read: {err}")
+    approvals = ledger.read_approvals(text, path)
+    mains = ledger.main_keys(entries, base)
+    kept, asks, unconfirmed = ledger.confirm_entries(
+        entries, approvals, run.get("pr"), run.get("run_id"), mains, args.today_date)
+    return kept, mains, asks, unconfirmed
+
+
+def judged(args, run, node_rows, entries):
+    """judge's result for the list as written (judge) or for the entries the approvals file confirms (gate)."""
+    kept, mains, asks, unconfirmed = approval_state(args, run, entries)
+    use = entries if args.cmd == "judge" else kept
+    result = ledger.judge(run, node_rows, use, args.today_date, mains)
+    result["asks"] = asks
+    result["unconfirmed"] = unconfirmed
     result["nodes_done"] = len(node_rows)
     result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if j.get("state") == "timeout"]
-    return run, node_rows, result
+    return result
 
 
 def emit(doc):
@@ -99,6 +134,8 @@ def main(argv):
         p = sub.add_parser(name)
         p.add_argument("--run", required=True)
         p.add_argument("--list")
+        p.add_argument("--base-list", help="the list file at the merge base; entries in it are already on main")
+        p.add_argument("--approvals", help="approvals file; default $XDG_STATE_HOME/agent-ops/no-skip-approvals.jsonl")
         p.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
     explain = sub.add_parser("explain")
     explain.add_argument("--run", required=True)
@@ -107,14 +144,15 @@ def main(argv):
     explain.add_argument("test_id")
     args = parser.parse_args(argv)
 
-    today = datetime.date.fromisoformat(args.today) if args.today else datetime.datetime.now(datetime.timezone.utc).date()
+    args.today_date = (datetime.date.fromisoformat(args.today) if args.today
+                       else datetime.datetime.now(datetime.timezone.utc).date())
     try:
+        run, node_rows = load(args)
         if args.cmd == "explain":
-            run, node_rows, _ = load(args, today)
-            doc = ledger.explain(args.test_id, node_rows, read_entries(args.list), run.get("pr"), today)
+            doc = ledger.explain(args.test_id, node_rows, read_entries(args.list), run.get("pr"), args.today_date)
             emit(doc)
             return 0
-        run, node_rows, result = load(args, today)
+        result = judged(args, run, node_rows, read_entries(args.list))
     except (ledger.Refused, OSError) as err:
         emit({"refused": str(err)})
         return 3
@@ -133,8 +171,20 @@ def main(argv):
         result["gate"] = "selective run: no status is posted"
         emit(result)
         return 0
-    emit({"refused": "full run cannot be certified yet", "missing": MISSING_FOR_FULL_RUN,
-          "commit_line": result["commit_line"], "counts": result["counts"]})
+    run_list = run.get("run_list")
+    missing = list(MISSING_FOR_FULL_RUN)
+    if isinstance(run_list, list):
+        silent = ledger.silent_suites(run_list, node_rows)
+        if silent:
+            result["gate"] = "blocked"
+            result["silent_suites"] = silent
+            emit(result)
+            return 1
+    else:
+        missing.append(MISSING_RUN_LIST)
+    emit({"refused": "full run cannot be certified yet", "missing": missing,
+          "commit_line": result["commit_line"], "counts": result["counts"],
+          "asks": result["asks"], "unconfirmed": result["unconfirmed"]})
     return 3
 
 

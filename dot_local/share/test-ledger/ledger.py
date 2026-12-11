@@ -17,8 +17,10 @@ A job with state "timeout" is dropped whole: its files are not read and its node
 Approved list entries (TOML, [[entry]] tables):
     slug, reason, tests (list of ids or globs), skip_reason (optional regex on the skip reason),
     decision ("merge-gate:dotfiles#<PR>/<slug>"), ends (UTC date YYYY-MM-DD; valid through that day).
-Only the decision form, the PR number, the slug, the end date and the glob/regex syntax are checked here.
-The approval-record checks (who approved, which head) are NOT in this module yet.
+Only the decision form, the PR number, the slug, the end date and the glob/regex syntax are checked here by check_entries.
+confirm_entries() checks the approval records (kind list-entry, list-merged, reconfirm) in the approvals file. judge()
+does not read that file; gate (the CLI) passes it only the entries that confirm_entries kept.
+silent_suites() is the full-run check that every suite on the run list recorded at least one row.
 
 Gate rule (owner's words): a test is not run only if it has at least one row, every row is skipped or unrecorded,
 and no valid entry covers it. A test with a passed row on any node is run. A test with only failed rows is not judged.
@@ -27,6 +29,7 @@ and no valid entry covers it. A test with a passed row on any node is run. A tes
 import ast
 import datetime
 import fnmatch
+import hashlib
 import json
 import re
 
@@ -81,8 +84,105 @@ def count_real_path(source):
     return count
 
 
-def check_entries(raw_entries, pr, today):
-    """Split the list into (valid, invalid). valid entries are dicts with compiled skip_re; invalid ones name why."""
+def entry_hash(entry):
+    """sha256 of an entry's reason, tests, skip_reason and ends: the hash the approval records name."""
+    body = {key: entry.get(key) for key in ("reason", "tests", "skip_reason", "ends")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def main_keys(raw_entries, base_entries):
+    """(slug, hash) of each entry that is unchanged from the merge-base list (already on main). Others are in the diff."""
+    base = {(e.get("slug"), entry_hash(e)) for e in base_entries if isinstance(e, dict)}
+    return {(e.get("slug"), entry_hash(e)) for e in raw_entries if isinstance(e, dict) and (e.get("slug"), entry_hash(e)) in base}
+
+
+def read_approvals(text, source):
+    """Parse the approvals file (JSON lines). Refuses a line that is not a JSON object with a kind."""
+    records = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError as err:
+            raise Refused(f"{source}: unparseable approval record ({err})")
+        if not isinstance(rec, dict) or not isinstance(rec.get("kind"), str):
+            raise Refused(f"{source}: approval record is not an object with a kind: {rec!r}")
+        records.append(rec)
+    return records
+
+
+def _main_entry_confirmed(slug, entry_hash_value, decision_pr, approvals):
+    """A main entry counts through a reconfirm record (any run), or through its own list-entry record plus list-merged."""
+    if any(r.get("kind") == "reconfirm" and r.get("slug") == slug and r.get("entry_hash") == entry_hash_value
+           and r.get("choice") == "approve" for r in approvals):
+        return True
+    for rec in approvals:
+        if (rec.get("kind") == "list-entry" and rec.get("pr") == decision_pr and rec.get("slug") == slug
+                and rec.get("entry_hash") == entry_hash_value and rec.get("choice") == "approve"):
+            if any(m.get("kind") == "list-merged" and m.get("pr") == decision_pr and m.get("head") == rec.get("head")
+                   and isinstance(m.get("merge_commit"), str) and m.get("merge_commit") for m in approvals):
+                return True
+    return False
+
+
+def confirm_entries(raw_entries, approvals, pr, run_id, mains, today):
+    """Which valid entries count for this run, and the questions merge-gate must put to the owner.
+
+    Returns (kept, asks, unconfirmed). kept are raw entries (pass them to judge with earlier_ok=mains).
+    An entry in the diff (not in mains) counts only through a list-entry record for this PR, this head's run_id, its
+    slug and its hash. It is always in asks, whether or not a record exists. A main entry counts through a reconfirm
+    record, or through its list-entry record plus a list-merged record for the PR its decision names. An unconfirmed
+    main entry is in asks as "reconfirm". Nothing here writes a record.
+    """
+    valid, _invalid = check_entries(raw_entries, pr, today, mains)
+    raw_by_slug = {r["slug"]: r for r in raw_entries if isinstance(r, dict) and isinstance(r.get("slug"), str)}
+    kept, asks, unconfirmed = [], [], []
+    for entry in valid:
+        raw = raw_by_slug[entry["slug"]]
+        slug, digest = entry["slug"], entry_hash(raw)
+        ask = {"slug": slug, "reason": entry["reason"], "ends": entry["ends"], "tests": entry["tests"]}
+        if (slug, digest) in mains:
+            decision_pr = int(DECISION.match(raw["decision"]).group(1))
+            if _main_entry_confirmed(slug, digest, decision_pr, approvals):
+                kept.append(raw)
+                continue
+            ask["kind"] = "reconfirm"
+            asks.append(ask)
+            unconfirmed.append({"slug": slug, "why": "approval record missing; run merge-gate to reconfirm"})
+            continue
+        ask["kind"] = "list-entry"
+        asks.append(ask)
+        if run_id and any(r.get("kind") == "list-entry" and r.get("pr") == pr and r.get("run") == run_id
+                          and r.get("slug") == slug and r.get("entry_hash") == digest and r.get("choice") == "approve"
+                          for r in approvals):
+            kept.append(raw)
+        else:
+            unconfirmed.append({"slug": slug, "why": "no approval record for this PR and run; merge-gate must ask"})
+    return kept, asks, unconfirmed
+
+
+def silent_suites(run_list, node_rows):
+    """Suites on the run list that recorded no rows on any finished node (a full run only).
+
+    A row's test_id starts with its file's path relative to the repo root, so a suite is silent when no row's path is
+    under it. run_list is the suite folders the runner ran; the runner takes them from scripts/check-ci-coverage.py's
+    runner_specs, the same parser the coverage check uses.
+    """
+    paths = {row["test_id"].split("::", 1)[0] for rows in node_rows.values() for row in rows}
+    silent = []
+    for suite in run_list:
+        folder = suite.rstrip("/")
+        if not any(p == folder or p.startswith(folder + "/") for p in paths):
+            silent.append(suite)
+    return silent
+
+
+def check_entries(raw_entries, pr, today, earlier_ok=frozenset()):
+    """Split the list into (valid, invalid). valid entries are dicts with compiled skip_re; invalid ones name why.
+
+    earlier_ok holds (slug, hash) of entries already on main: their decision may name an earlier PR, not this one.
+    """
     valid, invalid = [], []
     for index, entry in enumerate(raw_entries):
         slug = entry.get("slug") if isinstance(entry, dict) else None
@@ -101,7 +201,7 @@ def check_entries(raw_entries, pr, today):
         if not match:
             bad("decision missing or not merge-gate:dotfiles#<PR>/<slug>")
             continue
-        if pr is None or int(match.group(1)) != pr:
+        if (slug, entry_hash(entry)) not in earlier_ok and (pr is None or int(match.group(1)) != pr):
             bad(f"decision names PR {match.group(1)}, this run is PR {pr}")
             continue
         if match.group(2) != slug:
@@ -150,10 +250,11 @@ def covering_slug(test_id, rows, valid):
     return None
 
 
-def judge(run, node_rows, raw_entries, today):
+def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset()):
     """Judge one run. node_rows maps each finished node to its parsed rows. Returns the judgement dict.
 
-    Refuses (raises Refused) when no finished node returned any rows.
+    Refuses (raises Refused) when no finished node returned any rows. earlier_ok: see check_entries.
+    judge does not read approval records; gate passes it only the entries confirm_entries kept.
     """
     pr = run.get("pr")
     by_test = {}
@@ -162,7 +263,7 @@ def judge(run, node_rows, raw_entries, today):
             by_test.setdefault(row["test_id"], []).append((node, row["result"], row.get("reason", "")))
     if not any(node_rows.values()):
         raise Refused("no finished node returned any rows")
-    valid, invalid = check_entries(raw_entries, pr, today)
+    valid, invalid = check_entries(raw_entries, pr, today, earlier_ok)
 
     not_run, approved, failed, skipped, ran = [], [], [], [], 0
     for test_id in sorted(by_test):
