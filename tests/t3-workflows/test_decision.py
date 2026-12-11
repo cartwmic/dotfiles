@@ -521,9 +521,33 @@ same(forwardRows().length - before.rows, 1, 'replay: one forwarded row');
 """
 
 
+# Replay (a): a card run journaled before step 3 and still waiting (read-switch, log-opened and the pending ask, no reply, no forward-gate) resumes on the new code with no mismatch and is not refused,
+# even though its card now matches an open gate. The refusal lives in decision-open, so a run already started is never turned away on resume.
+PENDING_REPLAY = r"""
+const GATE = 'gate-run-9:gate-ask';
+const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+const s = await sim.start('k1', base({ replyThreadId: 'coord-thread' }));
+const rec = recs.find((r) => r.id === s.runId);
+const keys = Object.keys(rec.journal);
+for (const want of ['read-switch', 'log-opened']) if (!keys.includes(want)) fail(`the waiting run should have journaled ${want}: ${keys}`);
+for (const unwanted of ['reply', 'forward-gate']) if (keys.includes(unwanted)) fail(`the waiting run must not have journaled ${unwanted} yet: ${keys}`);
+same(sim.questions('decision').length, 1, 'the card is open before the resume');
+const q = sim.questions('decision')[0];
+const r = await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason":"because"}');
+same([r.code, r.stdout], [0, 'Delivered.'], 'the answer is delivered to the pending run');
+same(sim.result(s.runId), { outcome: 'answered', key: 'k1', choice: 'pick' }, 'resume: no mismatch, the run ends answered and is not refused');
+same(logRows().filter((x) => x.outcome === 'dup-refused' || x.outcome === 'refused-duplicate').length, 0, 'resume: no refusal row');
+"""
+
+
 class Decision(unittest.TestCase):
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):
         scenario("decision-forward-gate", FORWARD)
+
+    def test_a_run_waiting_since_before_step_3_resumes_with_no_mismatch_and_is_not_refused(self):
+        scenario("decision-pending-replay", PENDING_REPLAY)
 
     def test_a_run_journaled_before_forward_gate_replays_with_no_mismatch_and_forwards_once(self):
         scenario("decision-forward-replay", FORWARD_REPLAY)
