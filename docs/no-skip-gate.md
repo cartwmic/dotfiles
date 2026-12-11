@@ -211,8 +211,38 @@ Not in the new cases: rule step 5 (b) and (c) as separate cases (the two parents
   - `73804e837`: the fixture makes a third in-process node call; the control is back. `569ddb277`: the control checks the rows (test_a and test_b passed, test_c has no result, no totals line), so a child that crashed early would not pass it.
 - **C0, no hook, at head `569ddb277`:** `tests/test-ledger`: `Ran 202 tests`, `OK`, exit 0. Job `20261211T111053Z-2e465f` (`kgate-1796987453-100310`).
 - **C0h, hook layout, at head `569ddb277`:** `Ran 202 tests`, `OK`, exit 0. One row file, with a start line and a totals line of 202 rows. No start-only or ended-early file. Job `20261211T111053Z-2b0314` (`kgate-1796987453-100335`). The layout: hook copied to `.no-skip-hook` (flat files, `bin/node` and `bin/bun`), wrappers first on PATH, `PYTHONPATH` and `NOSKIP_ROOT` set, `KGATE_OUT=/out`. It ran `unittest discover` directly, not `test-ledger run`, so there is no node line. The helper that did this was untracked and is removed.
-- **Not done, and why:**
-  - `test-ledger run` for C0h and C1 to C4, and `test-ledger gate` (C5): `run` fetches the commit from GitHub, and this branch is not pushed. Pushing was not asked for. The lead or the owner decides when to push.
+- **Not done, and why:** (round 3 below closes the first item)
+  - `test-ledger run` for C0h and C1 to C4, and `test-ledger gate` (C5): `run` fetches the commit from GitHub, and this branch is not pushed. Pushing was not asked for. The lead or the owner decides when to push. Round 3 ran them through a local `--remote`, so no push was needed.
   - Job ids per cause for causes 1 and 2: not in the commit messages or this doc, and not recovered.
   - Failing-first proof for the cases added after their fix (8 in `3ae43c9a3` and `39f8253b8`, `NoRealNode` in `50d2388f8`): would need a history rewrite. Not done.
 - **Test-edit lint:** `scripts/check-test-edits.py 23e22027c19e1cffac36e83cbbcf8541e072a4e5 HEAD` exits 0. The `Test-edit:` lines are in `47dceaa97`, `2d290978`, `73804e837` and `569ddb277`.
+
+## Fix-gaps round 3 (builder, head `71d70befc`)
+
+Proofs ran through the real path, `test-ledger run` on kgate, one suite per run, no PR. Two forced changes to the plan's commands:
+
+- **`--kgate`:** the installed `~/.local/bin/kgate` (dated Dec 6) has no `kgate nodes`, so `test-ledger run` refused at once with exit 3 (run-and-wake jobs `20261211T111608Z-d20916`, `20261211T111609Z-5cf1e5`, `20261211T111610Z-e6a014`, `20261211T111611Z-b512ee`; no kgate job started). The runs below pass `--kgate` a copy of the branch's own `dot_local/bin/executable_kgate.tmpl`, rendered with `chezmoi execute-template` into a scratch folder. The installed file is not changed.
+- **`--remote`:** C0h used this worktree as the remote, so the commit is fetched from the local repo. Nothing was pushed.
+
+C1 to C4 at `228d982f`, under the hook, after the row-file revision:
+
+| Suite | Baseline (no hook) | `test-ledger run` under the hook | Node line `ended_early` | `gate` verdict | kgate job | run-and-wake job |
+|---|---|---|---|---|---|---|
+| run-and-wake | 111, skipped 2, failed 0 | ran 111, passed 109, skipped 2, failed 0 | 0 | pass false: 2 not run anywhere, list empty (intended) | `kgate-1796987823-139848` | `20261211T111653Z-0afe66` |
+| container-mode | 29, skipped 1, failed 0 | ran 29, passed 28, skipped 1, failed 0 | 0 | pass false: 1 not run anywhere (`mise is not installed` on the node), list empty (intended) | `kgate-1796987823-139879` | `20261211T111654Z-0dfac9` |
+| pi-idle-rss | 57, skipped 0, failed 0 | ran 57, passed 57, skipped 0, failed 0 | 0 | pass true | `kgate-1796987825-140402` | `20261211T111655Z-b8e3ef` |
+| lead-turn-end | 23, skipped 0, failed 0 | ran 23, passed 23, skipped 0, failed 0 | 0 | pass true | `kgate-1796987827-140751` | `20261211T111657Z-cb299c` |
+
+Each row matches its baseline. Each run file gave a verdict from `gate` (C5), not a refusal. Each kgate job's `test-ledger-node:` line ends `ended_early=0`. The run files are in a scratch folder (`/tmp/noskip-fix-gaps/`), not in the repo.
+
+- **lead-turn-end:** 23 rows, `ended_early=0`, under the current hook at `228d982f`. This matches the earlier one-suite run (`kgate-1796984883-4009439`). It does not confirm or rule out the full-run fault in cause 4. The lead's full run is still the check.
+
+C0h at `71d70befc`, the hook's own tests under the hook, `test-ledger run --suites` on `tests/test-ledger`: ran 202, passed 202, failed 0, skipped 0, `ended_early=0`, gate pass true (`kgate-1796987964-160631`, run-and-wake `20261211T111920Z-3f28dc`). The node line reads `ran=202 passed=202 failed=0 skipped=0 ... ended_early=0`.
+
+C0 with no hook at the same head, `python3 -m unittest discover -s tests/test-ledger` on kgate: ran 202, OK, exit 0 (`kgate-1796988038-168998`, run-and-wake `20261211T112038Z-79d762`). The same count and result as C0h.
+
+Not done in this round:
+
+- Cause 4 (full-run link): not confirmed. The stop rule was applied earlier (see the cause 4 row above: reported to the lead). This round did not find the full-run link.
+- Commit discipline (causes 1 and 2 in one commit; eight cases added after their fix): history is not rewritten. The deviation stands as written above.
+- Proofs P1 to P5 and the full run: the lead's.
