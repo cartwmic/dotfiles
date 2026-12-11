@@ -241,14 +241,15 @@ def build(facts, grades, guide, repo, budget=DEFAULT_BUDGET, part1_budget=WORDS_
         state, quote, where, why = checked[fid]
         fact_file, fact_line = CITE.match(cite).group(1), int(CITE.match(cite).group(2))
         section, op, anchor = suggest(cite, by_file, more), "new", None
-        hit = locate_partial(quote, lines, raw, repo, fact_file) if state == "PARTIAL" else None
-        if state == "PARTIAL":
-            placed["partial_located" if hit else "partial_unlocated"] += 1
-        if hit:
-            section, op, anchor = "A" + home(hit), "edit", hit["ids"][0]
-        else:
-            op, anchor = anchor_for(fact_file, fact_line, section, lines, raw, repo)
-            placed["end_anchor"] += anchor == "end"
+        if state != "COVERED":  # a covered fact adds no line, so it is routed and anchored by nothing
+            hit = locate_partial(quote, lines, raw, repo, fact_file) if state == "PARTIAL" else None
+            if state == "PARTIAL":
+                placed["partial_located" if hit else "partial_unlocated"] += 1
+            if hit:
+                section, op, anchor = "A" + home(hit), "edit", hit["ids"][0]
+            else:
+                op, anchor = anchor_for(fact_file, fact_line, section, lines, raw, repo)
+                placed["end_anchor"] += anchor == "end"
         rows.append({"id": fid, "core": core, "kind": kind, "fact": fact, "cite": cite, "state": state, "quote": quote, "where": where, "why": why,
                      "section": section, "op": op, "anchor": anchor})
     todo = [r for r in rows if r["state"] != "COVERED"]

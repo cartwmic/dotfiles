@@ -140,6 +140,13 @@ class RoutingTest(Repo):
         self.assertEqual((rows["F9"]["section"], rows["F9"]["anchor"]), ("A5", "end"))
         self.assertEqual(rec["end_anchor"], 1)
 
+    def test_a_covered_fact_on_an_uncited_file_gets_no_anchor_and_does_not_count_as_end(self):
+        Path(self.repo, "src/c.py").write_text("x\ny\n")
+        rows, rec = self.route("F9 | detail | flow | a new | src/c.py:1\n", "F9 | COVERED | \"Plain text.\"\n")
+        # COVERED adds no line, so it is not anchored; the uncited file must not inflate end_anchor
+        self.assertEqual((rows["F9"]["state"], rows["F9"]["anchor"], rows["F9"]["kept"]), ("COVERED", None, False))
+        self.assertEqual((rec["end_anchor"], rec["partial_located"], rec["partial_unlocated"]), (0, 0, 0))
+
 
 class MergeTest(Repo):
     def prepare(self, cov_lines):
