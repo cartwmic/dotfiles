@@ -142,6 +142,13 @@ class SeatRules(unittest.TestCase):
 REAL = rule_tiers.REPO
 
 
+def file_of(enforcer):
+    """The file a path:line enforcer names (human:path:line too); None for null, a review: value or a human: playbook id."""
+    step = enforcer[len("human:"):] if enforcer and enforcer.startswith("human:") else enforcer
+    where = rule_tiers.ENFORCER.fullmatch(step or "")
+    return where.group(1) if where else None
+
+
 class RuleTiers(unittest.TestCase):
     """Every standing rule carries an `actual` and a `should_be` tier (tests/vouch/rule_tiers.py): the labels are whole, and the numbers the audit asked for are in them."""
 
@@ -153,9 +160,22 @@ class RuleTiers(unittest.TestCase):
         print("\n" + out)
         rows, problems, sidecar = rule_tiers.records(REAL)
         self.assertEqual(problems, [])
-        self.assertIn("rules: %d" % len(rows), out)
-        self.assertEqual(out.count("\n  lag  "), len(rule_tiers.lagging(rows)))
-        self.assertEqual(len(rule_tiers.lagging(rows)), sidecar["max_lag"], "lower max_lag in seats/rule-tiers.json when rules improve (and raise nothing)")
+        playbook = [r for r in rows if r["file"] != rule_tiers.PRINCIPLES_FILE]
+        self.assertIn("rules: %d" % len(playbook), out)
+        self.assertEqual(out.count("\n  lag  "), len(rule_tiers.lagging(playbook)))
+        self.assertEqual(len(rule_tiers.lagging(playbook)), sidecar["max_lag"], "lower max_lag in seats/rule-tiers.json when rules improve (and raise nothing)")
+
+    def test_the_report_prints_the_principles_block_with_every_heading_and_the_principle_cap(self):
+        out = rule_tiers.report()
+        principles = [r for r in rule_tiers.records(REAL)[0] if r["file"] == rule_tiers.PRINCIPLES_FILE]
+        headings = re.findall(r"(?m)^## (\d+)\. (.+)$", (REAL / rule_tiers.BASE / rule_tiers.PRINCIPLES_FILE).read_text(encoding="utf-8"))
+        for number, name in headings:
+            self.assertIn("  §%s %s  actual=" % (number, name), out)
+        self.assertIn("  Enforcement (strongest first)  actual=", out)
+        lag = len(rule_tiers.lagging(principles))
+        self.assertIn("principles: %d   lag: %d   max_principle_lag: %d" % (len(principles), lag, rule_tiers.load(REAL)[1]["max_principle_lag"]), out)
+        self.assertIn("Principles: lag %d of cap %d; unchecked: " % (lag, lag), out)
+        self.assertEqual(lag, rule_tiers.load(REAL)[1]["max_principle_lag"], "the principles' cap is the lag on the head")
 
     def test_the_audited_rules_are_seeded_below_their_target(self):
         rows, _, _ = rule_tiers.records(REAL)
@@ -179,7 +199,9 @@ class RuleTiers(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
             lines = [json.loads(line) for line in log.read_text().splitlines()]
             rows, _, sidecar = rule_tiers.records(REAL)
-            self.assertEqual([(l["total"], l["lag"]) for l in lines], [(len(rows), sidecar["max_lag"])] * 2)
+            playbook = [r for r in rows if r["file"] != rule_tiers.PRINCIPLES_FILE]
+            principles = [r for r in rows if r["file"] == rule_tiers.PRINCIPLES_FILE]
+            self.assertEqual([(l["total"], l["lag"], l["principle_lag"]) for l in lines], [(len(playbook), sidecar["max_lag"], len(rule_tiers.lagging(principles)))] * 2)
             self.assertIn("4>3", lines[0]["matrix"])
             for line in lines:
                 self.assertEqual((line["event"], line["tags_in_files"]), ("report", 0))
@@ -245,7 +267,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
             shutil.copy(REAL / rule_tiers.BASE / name, base / name)
         (self.repo / "dot_claude").mkdir(parents=True, exist_ok=True)
         shutil.copy(REAL / "dot_claude/modify_settings.json.tmpl", self.repo / "dot_claude/modify_settings.json.tmpl")  # cites P-24 at :113, so the citation check has a live citer
-        for enforcer in {r["enforcer"].split(":")[0] for r in rule_tiers.records(REAL)[0] if r["enforcer"]}:
+        for enforcer in {file_of(r["enforcer"]) for r in rule_tiers.records(REAL)[0] if file_of(r["enforcer"])}:  # a review: value or a human: playbook id names no file
             (self.repo / enforcer).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(REAL / enforcer, self.repo / enforcer)
         self.base = base
@@ -273,7 +295,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
 
     def unit_of(self, rule_id):
         entry = next(e for e in json.loads((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"))["rules"] if e["id"] == rule_id)
-        for unit in rule_tiers.units(entry["file"], (self.base / entry["file"]).read_text(encoding="utf-8")):
+        for unit in rule_tiers.parse(entry["file"], (self.base / entry["file"]).read_text(encoding="utf-8")):
             if unit.sha == entry["text_sha256"]:
                 return entry, unit
         raise AssertionError("no unit holds %s" % rule_id)
@@ -474,7 +496,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
 
     def test_a_max_lag_above_the_real_lag_is_reported_for_lowering(self):
         self.sidecar(lambda d: d.update(max_lag=d["max_lag"] + 1))
-        lag = len(rule_tiers.lagging(rule_tiers.records(self.repo)[0]))
+        lag = len(rule_tiers.lagging([r for r in rule_tiers.records(self.repo)[0] if r["file"] != rule_tiers.PRINCIPLES_FILE]))
         self.assertIn("lag is below max_lag: lower max_lag in %s to %d" % (rule_tiers.SIDECAR, lag), rule_tiers.report(self.repo))
 
     def test_two_sidecar_entries_for_the_same_text_fail(self):
@@ -565,7 +587,10 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         line = json.loads(lines[0])
         rows = rule_tiers.records(self.repo)[0]
         self.assertEqual((line["event"], line["outcome"], line["exit_code"], line["error"]), ("report", "ok", 0, None), line)
-        self.assertEqual((line["total"], line["lag"], line["tags_in_files"]), (len(rows), len(rule_tiers.lagging(rows)), 0), line)
+        playbook = [r for r in rows if r["file"] != rule_tiers.PRINCIPLES_FILE]
+        principles = [r for r in rows if r["file"] == rule_tiers.PRINCIPLES_FILE]
+        self.assertEqual((line["total"], line["lag"], line["tags_in_files"]), (len(playbook), len(rule_tiers.lagging(playbook)), 0), line)
+        self.assertEqual(line["principle_lag"], len(rule_tiers.lagging(principles)), line)
         self.assertEqual(line["matrix"], rule_tiers.matrix(rows))
         self.assertEqual(line["playbook_bytes"], sum(len((self.base / f).read_bytes()) for f in rule_tiers.PLAYBOOK_FILES), line)
         self.assertTrue(line["action_id"].startswith("report-") and line["ts"].endswith("Z") and isinstance(line["duration_ms"], int), line)
@@ -596,6 +621,126 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         line = json.loads(Path(os.environ["RULE_TIERS_LOG"]).read_text().splitlines()[-1])
         self.assertEqual((line["event"], line["outcome"], line["exit_code"]), ("report", "error", 2), line)
         self.assertIn("profile-work.md", line["error"])
+
+
+    # ---- principles: design-principles.md, one unit per `## ` section (DP-01..DP-16, DP-ENF) ----
+
+    PRINCIPLES = rule_tiers.PRINCIPLES_FILE
+
+    def principle_text(self):
+        return (self.base / self.PRINCIPLES).read_text(encoding="utf-8")
+
+    def write_principles(self, text):
+        (self.base / self.PRINCIPLES).write_text(text, encoding="utf-8")
+
+    def test_fault_p1_an_edited_principle_section_orphans_its_label(self):
+        self.edit(self.PRINCIPLES, "Build small tools that each do one job and can be combined.", "Build small tools that each do two jobs and can be combined.")
+        self.assertProblem("sidecar rule DP-01 is orphaned")
+
+    def test_fault_p2_an_appended_untagged_section_17_fails(self):
+        self.write_principles(self.principle_text() + "\n## 17. A new principle\nSomething new, with no label.\n")
+        self.assertProblem("no label")
+        self.assertTrue(any("A new principle" in p and "no label" in p for p in self.problems()), self.problems())
+
+    def test_fault_p3_a_tier_1_to_3_principle_naming_a_missing_line_fails(self):
+        self.set_rule("DP-01", actual=3, should_be=3, enforcer="seats/builder.md:999999")
+        self.assertProblem("enforcer seats/builder.md:999999: the file has no such line")
+
+    def test_fault_p4_a_tier_2_principle_with_a_review_owning_check_fails(self):
+        self.set_rule("DP-02", actual=2, should_be=2, enforcer="review:change-record principles row 2 (merge-gate.ts)")
+        self.assertProblem("needs an enforcer path:line")
+
+    def test_fault_p5_principle_lag_over_its_own_cap_fails_and_a_playbook_drop_does_not_hide_it(self):
+        self.set_rule("DP-01", should_be=2)  # one more principle lagging: 8 against a cap of 7
+        self.set_rule("S-SCOUT-01", should_be=4)  # a playbook rule's lag falls by one
+        found = self.problems()
+        self.assertTrue(any("principle lag is 8, above max_principle_lag 7" in p for p in found), found)
+        self.assertFalse(any("lag is" in p and "above max_lag" in p for p in found), found)
+
+    def test_fault_p6_a_review_value_naming_the_wrong_row_fails(self):
+        self.set_rule("DP-03", enforcer="review:change-record principles row 4 (merge-gate.ts)")
+        self.assertProblem("is null or review:change-record principles row 3 (merge-gate.ts)")
+
+    def test_a_review_value_naming_its_own_row_passes(self):
+        self.set_rule("DP-03", enforcer="review:change-record principles row 3 (merge-gate.ts)")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_tier_4_value_that_is_neither_review_nor_null_fails(self):
+        self.set_rule("DP-04", enforcer="seats/builder.md:3")
+        self.assertProblem("a tier 4 principle's enforcer is null or review:change-record principles row 4")
+
+    def test_a_review_value_on_the_enforcement_section_fails(self):
+        self.set_rule("DP-ENF", enforcer="review:change-record principles row 1 (merge-gate.ts)")
+        self.assertProblem("the Enforcement section has no row")
+
+    def test_a_tier_5_principle_with_a_principle_id_as_its_human_step_fails(self):
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:DP-03")
+        self.assertProblem("names a playbook rule id or a path:line (got 'DP-03')")
+
+    def test_a_tier_5_principle_with_a_missing_human_line_fails(self):
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:seats/builder.md:999999")
+        self.assertProblem("enforcer human:seats/builder.md:999999: the file has no such line")
+
+    def test_a_tier_5_principle_with_a_non_human_value_fails(self):
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="seats/builder.md:3")
+        self.assertProblem("a tier 5 principle's enforcer is null or human:<step>")
+
+    def test_a_tier_5_principle_with_a_valid_path_line_or_playbook_id_passes(self):
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:seats/builder.md:3")
+        self.assertEqual(self.problems(), [])
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:S-SCOUT-01")
+        self.assertEqual(self.problems(), [])
+
+    def test_a_max_principle_lag_that_is_bool_negative_or_a_string_is_a_schema_problem_not_an_exception(self):
+        for bad in (True, -1, "3"):
+            self.sidecar(lambda d, bad=bad: d.update(max_principle_lag=bad))
+            found = self.problems()
+            self.assertTrue(any("max_principle_lag must be a whole number 0 or more (got %r)" % bad in p for p in found), (bad, found))
+
+    def test_a_principle_with_no_note_a_blank_note_or_a_rejustify_note_fails(self):
+        for note in (None, "  ", "REJUSTIFY: a reason from before the rekey"):
+            def change(d, note=note):
+                if note is None:
+                    d["notes"].pop("DP-05")
+                else:
+                    d["notes"]["DP-05"] = note
+            self.sidecar(change)
+            self.assertProblem("no reason in notes for DP-05")
+            self.sidecar(lambda d: d["notes"].__setitem__("DP-05", "A reason, one line."))
+
+    def test_a_principle_rekey_with_no_note_writes_no_reason_and_the_check_stays_red(self):
+        self.edit(self.PRINCIPLES, "Give each meaningful value its own type", "Give each meaningful value its own type, always")
+        self.sidecar(lambda d: d["notes"].pop("DP-03"))
+        self.assertEqual(rule_tiers.rekey(self.repo, yes=True)[0], 0)
+        notes = json.loads((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"))["notes"]
+        self.assertEqual(notes["DP-03"], "REJUSTIFY: (no reason)")
+        self.assertProblem("no reason in notes for DP-03")
+
+    def test_a_principle_rekey_with_a_note_already_rejustify_keeps_exactly_one_prefix(self):
+        self.edit(self.PRINCIPLES, "Give each meaningful value its own type", "Give each meaningful value its own type, always")
+        self.sidecar(lambda d: d["notes"].__setitem__("DP-03", "REJUSTIFY: old reason"))
+        self.assertEqual(rule_tiers.rekey(self.repo, yes=True)[0], 0)
+        notes = json.loads((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"))["notes"]
+        self.assertEqual(notes["DP-03"], "REJUSTIFY: old reason")
+
+    def test_a_principle_rekey_writes_a_rejustify_note_carrying_the_old_reason(self):
+        self.edit(self.PRINCIPLES, "Give each meaningful value its own type", "Give each meaningful value its own type, always")
+        old = json.loads((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"))["notes"]["DP-03"]
+        self.assertEqual(rule_tiers.rekey(self.repo, yes=True)[0], 0)
+        notes = json.loads((self.base / rule_tiers.SIDECAR).read_text(encoding="utf-8"))["notes"]
+        self.assertEqual(notes["DP-03"], "REJUSTIFY: " + old)
+        self.assertProblem("no reason in notes for DP-03")
+
+    def test_the_principles_are_parsed_as_sections_and_the_playbook_files_are_not(self):
+        found, _ = rule_tiers.load(self.repo)
+        self.assertTrue(all(u.kind == "section" for u in found[self.PRINCIPLES]))
+        self.assertTrue(all(u.kind != "section" for n in rule_tiers.PLAYBOOK_FILES for u in found[n]))
+
+    def test_the_principle_units_are_sections_and_the_intro_is_not_a_unit(self):
+        text = "Intro line that is not a rule.\n\n## 1. First\nBody.\n\n## 2. Second\nMore.\n"
+        units = rule_tiers.section_units(self.PRINCIPLES, text)
+        self.assertEqual([u.text for u in units], ["## 1. First\nBody.", "## 2. Second\nMore."])
+        self.assertEqual([u.line for u in units], [3, 6])
 
 
 class TrailerCheck(unittest.TestCase):
