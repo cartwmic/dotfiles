@@ -55,6 +55,27 @@ class ReadingReviewSkillTests(unittest.TestCase):
         self.assertIn("2. **A short report**", text)
         self.assertIn("give Michael the new URL", text)
 
+    def test_personal_names_the_review_seat_model_by_lookup(self):
+        text = render("personal")
+        self.assertIn("seat-models get reviewers.opus", text)
+        self.assertIn("seat-lead", text)
+        self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))
+        self.assertNotIn("Loop Engine", text)
+
+    def test_the_coordinator_launches_reading_review_leads_on_the_lead_instance(self):
+        text = (ROOT / "dot_local/share/agent-harness/seats/coordinator.md").read_text()
+        # exactly one bullet speaks of reading-review leads; judge that bullet, not the whole file
+        bullets = [b for b in re.split(r"\n(?=- )", text) if "reading-review" in b]
+        self.assertEqual(len(bullets), 1, bullets)
+        bullet = bullets[0]
+        self.assertIn("seat-models get reviewers.opus", bullet)   # model and effort come from here
+        self.assertIn("seat-models get lead", bullet)             # instance comes from here
+        self.assertIn("seat-lead", bullet)
+        self.assertIn("Never take `instance` from the `reviewers.opus` line", bullet)
+        self.assertIn("Claude Code", bullet)                      # scoped: Pi and Cursor launch their own way
+        self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", bullet, re.I))
+        self.assertIsNone(re.search(r"claude-(opus|sonnet|haiku|fable)", text, re.I))  # no model id anywhere in the playbook
+
 
 if __name__ == "__main__":
     unittest.main()

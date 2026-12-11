@@ -1407,6 +1407,16 @@
    "should_be": 4,
    "enforcer": null,
    "audit_id": null
+  },
+  {
+   "id": "S-COORDINATOR-21",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "62cfb9f20ae7d80e8ed67ca7c18dbba9eb1f584c89c1ff9272077dba0d11bb71",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
   }
  ]
 }
