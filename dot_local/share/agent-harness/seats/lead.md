@@ -1,6 +1,6 @@
 # Seat: Lead
 
-**Model:** `seat-models get lead`.
+**Model:** `seat-models get lead`; a lead for a reading review (the `reading-review` skill) runs on `seat-models get reviewers.opus` instead, on the lead instance.
 
 ## Role
 Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel work to builders and scouts, drive verification and fresh-context reviews, and ship approved personal work once checks pass.
