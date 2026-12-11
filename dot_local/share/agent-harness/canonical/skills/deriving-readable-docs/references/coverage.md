@@ -16,7 +16,7 @@ A fact goes to the appendix section that cites its file most (ties go to the low
 
 ## Appendix writers (one per to-do section)
 
-The lead copies the section's to-do rows, its `Budget:` line and its `Files:` line (with the blank line after it) into a brief. The brief is a section writer's brief (`references/drafting.md`), with the current `A<n>.md` attached so a PARTIAL row can keep its `[A<n>.xxxx]` id. Run `lint_brief.py` on the brief before the writer starts. A new More surfaces section, when the to-do marks it `new`, is written by one fresh Opus writer with the Gap writer rules of drafting.md.
+The lead copies the section's to-do rows, its `Budget:` line and its `Files:` line (with the blank line after it) into a brief. The brief is a section writer's brief (`references/drafting.md`), with the current `A<n>.md` attached so a PARTIAL row can keep its `[A<n>.xxxx]` id. Run `lint_brief.py` on the brief before the writer starts. A new More surfaces section, when the to-do marks it `new`, is written by one fresh Opus writer with the Gap writer rules of drafting.md. Its heading is `## A<n> More surfaces`; the `(new)` on the to-do heading is a mark for the lead and is not copied into the heading.
 
 The writer works in its own folder, `<work>/cov-A<n>/`, so its files never overwrite another writer's. It writes `cov-A<n>.md`, which starts with the heading `## A<n> <title>` copied from `A<n>.md`, through Stages 0 to 3 of drafting.md, in this order:
 
