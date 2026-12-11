@@ -2307,8 +2307,7 @@ same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
   ['closeout-review', 'neon', 'fail', 1, 'diff-review', 'pass', true],
 ], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
 
-// 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage
-// an error is retried, so its rows are checked in the error cases above
+// 5. agent-check replies: a warn and a refusal count as one blocker each. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage. An error is covered by the error loop below
 for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2]]) {
   reset();
   setIntentMode(mode);
@@ -2316,6 +2315,18 @@ for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['le
   p = changePayload(repo, { ownerIntent: INTENT });
   r = await done(p);
   same(table(p.name).filter((x) => x[0] === 'agent-check-intent'), Array.from({ length: rounds }, () => ['agent-check-intent', 'agent-check', verdict, blockers, null, null, false]), `agent-check ${mode}, every round`);
+}
+// the error loop: the first call counts no blocker, because a retry follows. The retry counts one at the shared bar, where the check did not run, and none at personal, where the error is let through. No revise round runs at shared
+for (const [bar, retryBlockers] of [['shared', 1], ['personal', 0]]) {
+  reset();
+  setIntentMode('error-why');
+  script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+  p = changePayload(repo, { ownerIntent: INTENT, bar });
+  r = await done(p);
+  same(table(p.name).filter((x) => x[0] === 'agent-check-intent'), [
+    ['agent-check-intent', 'agent-check', 'error', 0, null, null, false],
+    ['agent-check-intent', 'agent-check', 'error', retryBlockers, 'agent-check-intent', 'error', false],
+  ], `agent-check error at the ${bar} bar: the first call, then its retry`);
 }
 
 // 6. a run cancelled at the plan-blockers question keeps the rows of the stages that ended
