@@ -227,6 +227,7 @@ class TerminatedRun(unittest.TestCase):
         os.chmod(kgate, 0o755)
         state = os.path.join(fake_dir, "state")
         os.makedirs(state)
+        os.makedirs(os.path.join(state, "reg"))   # the fake kgate's registry; the terminate step counts it before any job has run
         os.environ["FAKE_STATE"] = state
         self.addCleanup(os.environ.pop, "FAKE_STATE", None)
         clone = os.path.join(fake_dir, "clone")
