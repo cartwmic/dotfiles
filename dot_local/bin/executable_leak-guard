@@ -253,18 +253,60 @@ def read_list(path, what):
         raise Block("setup", "%s %s cannot be read (%s)" % (what, path, e.strerror), 1, "%s cannot be read" % what)
 
 
+# One flags value for every term: the compile and the literal parse below both take it, so they cannot drift apart.
+TERM_FLAGS = re.I
+try:
+    from re import _parser as _rp     # Python 3.11+
+except ImportError:                   # older Pythons
+    import sre_parse as _rp
+
+
+def required_literal(raw, flags):
+    """The longest run of consecutive top-level literal characters that every match of the term contains, lowercased, or None. None unless the
+    flags fold case, the run is 3 or more ASCII characters, and the parse succeeds. Any failure is None, so the full regex runs: never a skip."""
+    try:
+        parsed = _rp.parse(raw, flags)
+        if not (flags & re.I) or not (parsed.state.flags & re.I):
+            return None
+        runs, run = [], []
+        for op, arg in parsed.data:
+            if op == _rp.LITERAL:
+                run.append(arg)
+            else:
+                runs.append(run)
+                run = []
+        runs.append(run)
+        lit = "".join(chr(c) for c in max(runs, key=len))
+        return lit.lower() if len(lit) >= 3 and lit.isascii() else None
+    except Exception:
+        return None
+
+
+def term_hits(text, terms):
+    """The numbers of the terms that match text. A term with a required literal is searched only if the lowercased text holds the literal. That skip
+    is for ASCII text only: case folding can map a non-ASCII letter to an ASCII one (the Kelvin sign to k), so non-ASCII text always gets the full regex."""
+    ascii_text, low = text.isascii(), text.lower()
+    return [number for number, rx, lit in terms if (lit is None or not ascii_text or lit in low) and rx.search(text)]
+
+
 def layer1(lines, terms_path):
-    """Hits as "file:line: term N". N is the 1-based position of the term among the terms (blank and `#` lines skipped). The term's text is never output."""
+    """Hits as "file:line: term N". N is the 1-based position of the term among the terms (blank and `#` lines skipped). The term's text is never output.
+    Each distinct line text is matched once, then its hits are written for every (file, line, commit) that carries it, in the input's order."""
     terms = []
     for raw in read_list(terms_path, "terms file"):
         if raw.strip() and not raw.lstrip().startswith("#"):
             try:
-                terms.append((len(terms) + 1, re.compile(raw, re.I)))
+                rx = re.compile(raw, TERM_FLAGS)
             except re.error as e:
                 raise Block("layer 1", "term %d of the terms file %s is not a valid regex (%s)" % (len(terms) + 1, terms_path, e.msg), 1)
+            terms.append((len(terms) + 1, rx, required_literal(raw, TERM_FLAGS)))
     if not terms:
         raise Block("setup", "terms file %s has no terms" % terms_path, 1)
-    return ["%s:%d: term %d%s" % (f, n, number, " [commit %s]" % c[:8] if c else "") for f, n, text, c in lines for number, rx in terms if rx.search(text)]
+    found = {}
+    for _, _, text, _ in lines:
+        if text not in found:
+            found[text] = term_hits(text, terms)
+    return ["%s:%d: term %d%s" % (f, n, number, " [commit %s]" % c[:8] if c else "") for f, n, text, c in lines for number in found[text]]
 
 
 PSEUDO = ("COMMIT-HEADER", "COMMIT-MESSAGE", "TAG-OBJECT")
