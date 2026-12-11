@@ -18,7 +18,7 @@
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
 // Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
-// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail}. No outcome ends in `-failed`: off, timeout and answered are normal ends.
+// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `reply-undelivered` {detail}. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: a forward that did not reach its gate's run): off, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
@@ -146,7 +146,7 @@ export interface ForwardInput {
  * A matched card whose reply thread is the Coordinator gets only the routing line (`route`: `reply` already sent the answer there). Any other reply thread
  * gets the header, the decision-answer line and the answer text (`full`). A failure writes `card-answer-forward-failed`. It never throws.
  */
-export async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
+async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
   const fail = (detail: string) => {
     appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forward-failed", card: p.runId, detail });
     return { mode: "failed" };
@@ -366,18 +366,20 @@ workflow(
     yield* step(
       "forward-gate",
       { returns: Schema.Struct({ mode: Schema.String }) },
-      Effect.promise(() =>
-        forwardGateAnswer({
-          runId,
-          key,
-          item: itemKey,
-          links,
-          choice: given.choice,
-          text: given.text,
-          coordinatorId: thread.threadId,
-          replyThreadId,
-        }),
-      ),
+      Effect.gen(function* () {
+        return yield* Effect.promise(() =>
+          forwardGateAnswer({
+            runId,
+            key,
+            item: itemKey,
+            links,
+            choice: given.choice,
+            text: given.text,
+            coordinatorId: thread.threadId,
+            replyThreadId,
+          }),
+        );
+      }),
     );
     return done("answered", given.choice);
   }),
