@@ -188,16 +188,16 @@ def link_line(link):
     return shown(url)
 
 
-def format_gate(number, question, note=None):
+def format_gate(number, question, note=None, recommendation=None, also=()):
     request = question.get("request") if isinstance(question.get("request"), dict) else {}
-    data = request.get("data") if isinstance(request.get("data"), dict) else {}
     name = shown(question.get("name"))
     lines = ["%d. [%s] %s" % (number, name, shown(request.get("title")))]
     if note:
         lines.append("   %s" % note)
-    recommendation = data.get("recommendation")
     if isinstance(recommendation, str) and recommendation.strip():
         lines.append("   Recommendation: %s" % recommendation.strip())
+    for other in also:
+        lines.append("   also (from a refused card by %s): %s" % (other.get("by") or "unknown", other.get("text")))
     choices = request.get("choiceDetails")
     if not isinstance(choices, list) or not choices:
         choices = request.get("choices")
@@ -250,6 +250,48 @@ def gate_mover(name, table):
     return {"key": hits[0], "mover": row["mover"], "pageBacked": row["pageBacked"]}
 
 
+# Page-backed asks by name: used only when the table is missing (then no row says it). Same names as the table's pageBacked rows.
+PAGE_BACKED_NAME = re.compile("(?:approve-plan|approve-adopt-intent|approve-merge|plan-blockers)(?:-o[0-9]+)?")
+RECOMMEND_OUTCOME = "gate-recommended"
+
+
+def workflow_log():
+    return os.path.join(state_dir(), "workflows.jsonl")
+
+
+_RECOMMENDATION_ROWS = None
+
+
+def recommendation_rows():
+    """The gate-recommended rows of workflows.jsonl, read once per call of this command. A missing or unreadable file gives none."""
+    global _RECOMMENDATION_ROWS
+    if _RECOMMENDATION_ROWS is None:
+        rows = []
+        try:
+            with open(workflow_log(), encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("outcome") == RECOMMEND_OUTCOME and isinstance(row.get("gate"), str):
+                        rows.append(row)
+        except OSError:
+            pass
+        _RECOMMENDATION_ROWS = rows
+    return _RECOMMENDATION_ROWS
+
+
+def ranked_recommendation(key, card_text):
+    """(recommendation, also): the latest gate-recommend row for the gate wins; else the card's own recommendation. Rows from a refused card (decision-refused) never
+    replace it; they are listed in `also` as {text, by}."""
+    rows = [row for row in recommendation_rows() if row["gate"] == key]
+    mine = [row for row in rows if row.get("source") == "gate-recommend" and isinstance(row.get("text"), str) and row["text"].strip()]
+    also = [{"text": row["text"].strip(), "by": str(row.get("by") or "")} for row in rows
+            if row.get("source") == "decision-refused" and isinstance(row.get("text"), str) and row["text"].strip()]
+    return (mine[-1]["text"].strip() if mine else card_text), also
+
+
 def entry(question, table):
     """One open question as --json prints it. mover: card for a decision card; unknown when the table is missing; else the row's mover, or null when no row matches."""
     request = question["request"]
@@ -265,14 +307,18 @@ def entry(question, table):
         hit = gate_mover(name, table) if table is not None else None
         kind, item = "gate", key
         mover = "unknown" if table is None else (hit["mover"] if hit else None)
-        page = bool(hit and hit["pageBacked"])
+        page = bool(hit["pageBacked"]) if hit else (table is None and bool(PAGE_BACKED_NAME.fullmatch(str(name))))
     title = request.get("title")
     question_text = title.strip() if isinstance(title, str) and title.strip() else None
     recommendation = data.get("recommendation")
+    text = recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None
+    also = []
+    if kind == "gate":
+        text, also = ranked_recommendation(key, text)
     return {
         "key": key, "kind": kind, "mover": mover, "pageBacked": page, "item": item,
         "question": question_text, "choices": choices if isinstance(choices, list) else [], "links": links,
-        "recommendation": recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None,
+        "recommendation": text, "also_recommended": also, "folded_cards": [],
         "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
         "complete": bool(question_text) and (not page or bool(links)),
         **({"status_unknown": True} if question.get("status_unknown") else {}),
@@ -369,7 +415,8 @@ def text_mode(call, table, table_path):
     gates = [(question, entry(question, table)) for question in questions if usable(question) and not is_card(question)]
     gates = [(question, item) for question, item in gates if item["mover"] in LISTED_MOVERS]
     card_count = count_cards(cards_text)
-    formatted = [format_gate(card_count + number, question, gate_note(item)) for number, (question, item) in enumerate(gates, 1)]
+    formatted = [format_gate(card_count + number, question, gate_note(item), item["recommendation"], item["also_recommended"])
+                 for number, (question, item) in enumerate(gates, 1)]
     counts = dict(cards=card_count, gates=len(gates), total=card_count + len(gates), decision_answer_exit=0, t3_exit=0)
     if table is None:
         missing = "Gate table missing: %s (every gate below has mover unknown)" % table_path

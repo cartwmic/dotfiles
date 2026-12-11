@@ -1,5 +1,5 @@
 {
-  "_about": "Runtime ask names and the mover each must get from gate-movers.json, under the one rule in ask_ban.py (exactly one key fully matches stem + suffix). Run by test_ask_owner.py (ask-owner.ts gateMover) and test_ask_owner.py (open-items gate_mover). key null means no mover.",
+  "_about": "Runtime ask names and the mover each must get from gate-movers.json, under the one rule in ask_ban.py (exactly one key fully matches stem + suffix). Run by test_ask_owner.py (ask-owner.ts gateMover) and test_open_items.py (open-items gate_mover). key null means no mover.",
   "cases": [
     { "name": "approve-plan", "key": "approve-plan", "mover": "owner", "pageBacked": true },
     { "name": "approve-plan-o1", "key": "approve-plan", "mover": "owner", "pageBacked": true },

@@ -413,6 +413,15 @@ class Movers(OpenItems):
         self.assertEqual(entries["run-a:repair-stop-review-r2"]["mover"], "agent")
         self.assertEqual(self.log_rows()[-1]["outcome"], "json")
 
+    def test_json_with_a_missing_table_still_marks_page_backed_gates_by_name(self):
+        plan = gate("approve-plan-o1", "run-p", "Plan?", PLAN_CHOICES, links=[])
+        self.fixture_with(all_items=[plan])
+        r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": "/nonexistent/gate-movers.json"}, args=["--json"])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        entry = json.loads(r.stdout)[0]
+        self.assertEqual((entry["mover"], entry["pageBacked"], entry["complete"]), ("unknown", True, False))
+        self.assertEqual((entry["also_recommended"], entry["folded_cards"]), ([], []))
+
     def test_json_when_t3_fails_prints_nothing_and_exits_1_unlike_a_missing_table(self):
         self.fixture_with(faults={"all": {"stderr": "t3 is down\n", "exit": 2}})
         r = self.run_open_items(args=["--json"])
