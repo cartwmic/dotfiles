@@ -528,13 +528,14 @@ class FleetView(unittest.TestCase):
         self.assertEqual((unread["leads_outside_hq"], unread["outcome"], unread["projects_unread"]), (None, "partial", 1))
 
     def test_with_no_folder_named_the_state_and_the_log_are_under_the_users_state_folder(self):
-        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        self.write_inputs()
         for name, env_add, base in (("xdg", {"XDG_STATE_HOME": str(self.dir / "xdg")}, self.dir / "xdg"), ("home", {"HOME": str(self.dir / "home")}, self.dir / "home/.local/state")):
             with self.subTest(name):
                 (base / "agent-ops").mkdir(parents=True)
                 (base / "agent-ops/coordinator-thread-id").write_text(COORDINATOR + "\n", encoding="utf-8")
                 env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS="hq:scratch", FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"),
-                           FAKE_T3_CALLS=str(self.calls), **env_add)
+                           FAKE_T3_CALLS=str(self.calls), FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"),
+                           FAKE_OI_CALLS=str(self.oi_calls), GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **env_add)
                 for gone in ("FLEET_VIEW_STATE", "FLEET_VIEW_LOG") + (("XDG_STATE_HOME",) if name == "home" else ()):
                     env.pop(gone, None)
                 done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
@@ -882,6 +883,9 @@ class NeedsWaitingStuck(unittest.TestCase):
 
     def test_a_failed_open_items_json_lists_every_question_under_stuck_and_nulls_the_duplicates(self):
         self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        self.oi["measures"] = {"exit": 0, "stdout": json.dumps({"primary": {"missed": [], "missed_count": 2, "max_age_h": 3.5, "no_row": 0, "table_missing": False,
+                                                                           "status_unknown": 0}, "duplicates": 1,
+                                                                 "unmapped": {"log_rows": 1, "open_gates_without_row": 1}})}
         self.replies["workflow questions"] = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}},
                                               {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}}]
         done = self.view()
@@ -891,6 +895,8 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertIn("- [card r-c] Card? — rec: none — no link", parts["Stuck"])
         row = self.rows()[0]
         self.assertEqual((row["outcome"], row["gate_duplicates"], row["gate_duplicates_top_block"]), ("partial", None, None))
+        # the measures read worked, so its numbers are kept, not nulled
+        self.assertEqual((row["gate_missed"], row["gate_missed_max_age_h"], row["gate_unmapped"], row["gate_table_missing"]), (2, 3.5, 2, False))
 
     def test_a_failed_measures_read_nulls_its_fields_and_keeps_the_top_block(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
