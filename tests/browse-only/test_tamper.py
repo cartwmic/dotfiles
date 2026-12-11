@@ -56,6 +56,16 @@ class TamperCases(HookCase):
         self.assert_refused(self.run_command("python3 -mjson /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "attached -mjson over the guard")
         self.assert_allowed(self.run_command("python3 -m json /tmp/a.json /tmp/b.json"), "json between files elsewhere")
 
+    def test_a_writing_module_name_as_an_ordinary_argument_is_not_a_module(self):
+        """`json` or `py_compile` as an option value, with `~` or `/` beside it, is not `python -m json`."""
+        for cmd in ("python3 script.py --format json ~",
+                    "python3 script.py --format py_compile ~/.local",
+                    "python3 -m pytest -k json ~",
+                    "python3 -c 'print(1)' json ~",
+                    "node cli.js --output json /",
+                    "ruby run.rb json ~"):
+            self.assert_allowed(self.run_command(cmd), cmd)
+
     def test_the_attached_module_form_is_judged_like_the_spaced_one(self):
         self.assert_refused(self.run_command("python3 -mcompileall ~/.local/share/agent-harness/hooks"), "attached compileall hooks dir")
         self.assert_refused(self.run_command("python3 -mpy_compile ~/.local/share/agent-harness/hooks/browse_only.py"), "attached py_compile live")

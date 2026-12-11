@@ -141,7 +141,8 @@ AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_
 # `python -m MODULE FILE...`: these modules only read or compile the files named after them, so the file's text is not the program that runs.
 # Every other module (unittest, pytest, pdb, runpy, ...) may run the file, so its text is still read as code. An unlisted module stays refused.
 READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes", "flake8", "mypy"})
-_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool", "json"})   # `python -m json` runs json.tool on Python 3.14   # write a file named on the command line, in the spaced (-m MOD) or attached (-mMOD) form
+# `python -m MODULE` modules that write a file named on the command line. `json` is here because `python -m json` runs json.tool on Python 3.14.
+_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool", "json"})
 
 BROWSER_BINS = frozenset({
     "chrome", "Chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta",
@@ -1044,7 +1045,7 @@ _REMOVERS = ("rm", "rmdir", "unlink", "shred")
 _ATTR_TOOLS = ("chmod", "chown", "chflags", "chgrp", "setfacl", "xattr")
 
 
-def _check_tamper(exe, args, codes, home, cwd=None):
+def _check_tamper(exe, args, codes, home, cwd=None, modules=()):
     positional = [a for a in args if not a.startswith("-")]
     if exe in _WRITERS:
         for a in positional:
@@ -1094,7 +1095,8 @@ def _check_tamper(exe, args, codes, home, cwd=None):
         for a in positional:
             if _live_hit(a, home, cwd):
                 return _refuse("tamper", a)
-    if exe in INTERPRETERS and any(a in _WRITING_MODULES or (a.startswith("-m") and a[2:] in _WRITING_MODULES) for a in args):
+    if exe.startswith(("python", "pypy")) and any(m in _WRITING_MODULES for m in modules):
+        # `modules` comes from _interpreter_texts, which reads -m MODULE and -mMODULE only where they are flags: a bare word `json` elsewhere on the line is not a module
         # these write a compiled copy beside each source file named (and compileall walks a folder), or json.tool writes its second file: a live file, or a folder above one, is refused
         for a in positional:
             if _tamper_hit(a, home, cwd):
@@ -1171,7 +1173,7 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
                 return _refuse("debug-port", m.group(0))
     if exe == "security" and _SAFE_STORAGE.search(" ".join(args)):
         return _refuse("profile-copy", "security find-generic-password")
-    return _check_tamper(exe, args, codes, home, cwd)
+    return _check_tamper(exe, args, codes, home, cwd, modules)
 
 
 def _change_cwd(args, cwd, prev, home):
