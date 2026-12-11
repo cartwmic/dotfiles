@@ -514,3 +514,7 @@ class EndedEarlyCli(ScratchCli):
         self.assertFalse(out["pass"])
         self.assertEqual(out["ended_early"], [{"node": "n1", "file": "py-1.jsonl", "pid": 7, "last_test": "tests/a/test_x.py::T.ok"}])
         self.assertIn("ended early: py-1.jsonl pid 7 last test tests/a/test_x.py::T.ok", out["guidance"])
+
+
+if __name__ == "__main__":
+    unittest.main()
