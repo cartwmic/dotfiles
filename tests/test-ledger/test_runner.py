@@ -340,7 +340,7 @@ class JsSuites(unittest.TestCase):
     def test_a_suites_node_command_runs_unittest_then_the_js_files_of_its_folders(self):
         text = runner.node_command(str(self.tree), "RUN-J", "a", "c" * 40, [["tests/x", "test*.py"]], ["tests/x"],
                                    js_list=[["tests/x", "node", ["tests/x/a.test.mjs"]], ["tests/x", "bun", ["tests/x/b.test.ts"]]])
-        self.assertIn("python3 -m unittest discover -s tests/x -p test*.py", text)
+        self.assertIn("python3 -m unittest discover -s tests/x -p '\\''test*.py'\\''", text)
         self.assertIn("node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/x/a.test.mjs", text)
         self.assertIn("bun test tests/x/b.test.ts", text)
 
