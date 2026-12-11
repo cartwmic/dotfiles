@@ -1933,7 +1933,8 @@ workflow(
       Effect.gen(function* () {
         const first = yield* planIntentCheckStep(stepName, turnKeySuffix, prior, false);
         if (first.outcome !== "error") return { res: first, firstError: "" };
-        const retry = yield* planIntentCheckStep(`${stepName}-retry`, turnKeySuffix, { stage: "agent-check-intent", verdict: "error" }, true);
+        // The retry's turn key carries its own suffix (`:retry`), so it never repeats the first call's key.
+        const retry = yield* planIntentCheckStep(`${stepName}-retry`, `${turnKeySuffix}:retry`, { stage: "agent-check-intent", verdict: "error" }, true);
         return { res: retry, firstError: first.error ?? first.detail };
       });
 

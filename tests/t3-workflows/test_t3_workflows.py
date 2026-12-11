@@ -1589,17 +1589,21 @@ same(asks[1].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['ov
 same(gateRows(p.name).map((x) => [x.outcome, x.owner_round]), [['passed', 0], ['failed:stop', 1]], 'a gate row per owner round; the last one is the run\'s');
 if (brief(r, 'revise-plan-r2').includes('The owner read your plan')) fail('the auto round is briefed as an owner round');
 
-// 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again
+// 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again. At the shared bar the check that did not run is a blocker, so the owner overrides it (with a reason) at each plan-blockers ask, then revises.
 reset();
 setIntentMode('refused-then-error');
 scripted({ 'explore-and-plan': validPlan('PLAN-V1') });
 ownerAnswers(FIRST);
-p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+{
+  const answerNow = script.answer;
+  script.answer = (n) => (n.startsWith('plan-blockers') ? { choice: 'override', reason: 'the check is down; the owner accepts the plan' } : answerNow(n));
+}
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 r = await done(p);
-same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise (personal bar: the error is let through)');
+same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise (shared bar: the error is overridden at plan-blockers)');
 {
   const b = brief(r, 'implement');
-  if (!b.includes('agent-check intent: error (exit 1): the intent check did not run; let through at the personal bar')) fail('a note from the last plan round was lost at the owner revise');
+  if (!b.includes('agent-check intent: error (exit 1): the intent check did not run')) fail('a note from the last plan round was lost at the owner revise');
   if (b.includes(artifactOf(p.name) + ' ') || b.includes(artifactOf(p.name) + '\n') || !b.includes('-intent-o1.md')) fail('the notes name the first artifact, or not the last');
 }
 
