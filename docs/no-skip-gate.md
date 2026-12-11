@@ -183,7 +183,7 @@ Done this round:
 
 - **Row-file revision (r12): built.** Commit `785d635cc` (hook, `ledger.py`, `executable_test-ledger`, `node_line.py`). Failing first: unit cases `27c2f7c6d`, run on kgate job `20261211T104519Z-4534dc` (`kgate-1796985920-4126853`): `Ran 199`, 3 failures and 7 errors, all in the new cases. Passing: the same tests on `785d635cc`, job `20261211T104652Z-edcc34` (`kgate-1796986013-4135702`): `Ran 199 tests`, `OK`, exit 0. Final head `50d2388f8` (with the `NoRealNode` case): job `20261211T104750Z-40c42b` (`kgate-1796986070-4141210`): `Ran 200 tests`, `OK`, exit 0; `suite-receipt status` shows PASSED for `tests/test-ledger`.
 - **Unit cases 4(b) to 4(f):** built in `27c2f7c6d`. 4(b) `os._exit` mid-test, 4(c) SIGKILL mid-test, 4(d) killed between tests (`test_hook.py`, class `EndedEarly`); 4(e) an ended-early file still FAILs when another node passed the test or a list entry covers it; 4(f) a start line with a count mismatch, and a file with no start line and no totals, are still refused (`test_ledger.py`, class `EndedEarly`). Node line: `ended_early=1` with the child's exit 0 passed on, and `ended_early=0` on a clean run (`test_node_line.py`).
-- **Cause 2, no real node:** built in `NoRealNode` (`test_hook.py`). It should pass on the fix; it was not shown failing first, so it carries no before/after claim.
+- **Cause 2, no real node:** built in `NoRealNode` (`test_hook.py`). Fixed in round 3 (below): its fixture put a mode-0644 wrapper on PATH, so it passed with the PATH strip taken out too.
 
 Open:
 
@@ -196,7 +196,7 @@ Open:
 - **Consumers of the changed formats:** a grep of `dot_t3`, `scripts`, `dot_local/bin`, `dot_local/share` and `tests` (outside `tests/test-ledger`) for `wall_s`, `test-ledger-node:`, `commit_line`, `read_job_rows`, `read_rows(` and `counts` finds no reader of the end of the node line, the commit line, or the `counts` keys. `executable_test-ledger` reads `counts.not_run_anywhere` and `counts.list_size` by name, and `ended_early` is an added key.
 - **Selector:** `scripts/test-changed --list` refused this branch (shared files changed: `.chezmoiignore`, `scripts/check-ci-coverage.py`, `scripts/ci-linux.sh`, `tests/support/real_path.py`). Suites run instead: one per touched test folder (`tests/test-ledger`, `tests/support`, `tests/kgate`, `tests/running-a-design-trial`). `tests/golden-effects` has no test files, so it is not a suite. `scripts/ci-linux.sh` was not run.
 - **Test-edit lint:** `scripts/check-test-edits.py 23e22027c19e1cffac36e83cbbcf8541e072a4e5 HEAD` exits 0 over 12 commits, so the `Test-edit:` lines in `785d635cc` are accepted.
-- **Known gap (not required by the plan):** the `atexit` totals writer still runs on a `KeyboardInterrupt`. A process interrupted that way writes a finished-looking file and no row for the test that was running. Not fixed here. A later change could write the totals only from `stopTestRun`, or check for a `started` line that has no row.
+- **KeyboardInterrupt (was a known gap):** fixed in round 3 (below).
 
 New cases in `RunnerChildrenAndFixtures` (`test_hook.py`): helper child records with the runner pid exported; no `NOSKIP_ROOT` leaves imports as plain; a nested `-m unittest` from `setUpClass` writes no file; a fork inside a test writes nothing; an empty run writes no file; the `ci-par.py` listing command writes no file; the wrapper folder through a symlink and listed twice is hidden, both directly and through `ci-par-suites.py` and `ci-par-fork.py`.
 
@@ -314,3 +314,25 @@ This round changes only this doc. No hook, wrapper, test or runner code changed,
 Each C1 to C4 count matches the no-hook baseline (111/2/0, 29/1/0, 57/0/0, 23/0/0). Each run file gave a verdict from `gate` (C5), not a refusal. The run files are in a scratch folder (`/tmp/noskip-round5/`), not in the repo.
 
 Decisions: the control is fixed in the doc, not in the test, so no `Test-edit:` line and no new failing-first claim; the commit-order gaps stand and the rewrite is left to the lead; the KeyboardInterrupt hole is recorded, not fixed, because it changes hook end-of-run behaviour and this round is for the check-in's findings only.
+
+## Fix-gaps round 3 (builder, dropped-asks check-in)
+
+Two gaps from the check-in were open: the KeyboardInterrupt case (opus, half-wired) and NoRealNode (neon, half-wired). Both are fixed. Commit order was not changed, so the opus "deviated" item still stands.
+
+- **KeyboardInterrupt, the real path.** A KeyboardInterrupt in a test reaches `stopTest` (`TestCase.run` calls it in a `finally`), so the test gets an unrecorded row, now with reason `interrupted`. The same interrupt then reaches `stopTestRun` (`TextTestRunner.run` calls it in a `finally`), which wrote a totals line. So the file looked complete and the tests after the interrupted one had no row. The writer was `stopTestRun`, not only `atexit`, which the round-5 note got wrong. `_interrupted()` in `hook/sitecustomize.py` reads `sys.exc_info()`, which names the KeyboardInterrupt inside a `finally` during its propagation (checked on Python 3.14). An interrupted run gets no totals line, so `ledger.read_job_rows` reports it as ended early, and the gate fails it by file name. The `atexit` writer (`_at_exit`) writes totals only when no test is in progress.
+- **NoRealNode.** Its fixture put `hook/bin` on PATH, where the wrapper is a mode-0644 `executable_node`, so `shutil.which("node")` was `None` even without the strip. It now uses `hook_copy`'s executable `node`, and a control run with `_strip_wrappers()` replaced by `pass` must see the wrapper.
+- **Probe cases now assert rows and totals.** The two `-m unittest` probe cases (`test_a_test_sees_the_same_node...` and the symlink case) call `assert_complete_run`: one row file, a totals line, and exactly the expected rows.
+
+| Check | Result | kgate job | run-and-wake job |
+|---|---|---|---|
+| Failing first, `InterruptedRun` at `08077904e` (tests only, hook not fixed) | 204 run, 1 failure: `test_an_interrupted_run_is_ended_early_and_its_test_is_not_a_pass`. Every other case passes, NoRealNode and the probe asserts included | `kgate-1796989843-373149` | `20261211T115043Z-41ad79` |
+| C0, no hook, at `318116ffa` (the fix), tree `d79f3881f2d6`: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 204 tests, OK, exit 0. `suite-receipt status`: PASSED for tests/test-ledger | `kgate-1796989914-380911` | `20261211T115153Z-d0ae7b` |
+
+**Not run (blocked):** C0h, C1 to C4 and C5.
+
+- The installed `~/.local/bin/kgate` (dated Dec 6) has no `nodes` subcommand. `test-ledger run` calls `kgate nodes` (`dot_local/share/test-ledger/runner.py:238`), and the repo template `dot_local/bin/executable_kgate.tmpl:11` has it. The four `test-ledger run` calls for C1 to C4 failed at once with `kgate nodes failed (exit 64)` (run-and-wake jobs `20261211T115201Z-8dae6e`, `20261211T115202Z-715f3a`, `20261211T115202Z-8c6ef0`, `20261211T115202Z-4bb995`). Fixing that means applying chezmoi on this machine, which is the owner's call. The lead's full run also covers these suites.
+- C0h needs the head on the remote, because `test-ledger run` fetches the commit. This branch is not pushed, and pushing was not asked for.
+- Re-run once kgate is current and the branch is pushed: `test-ledger run --commit 228d982f2c8e588e08acaad83171ea3936e78aed --suites FILE --out DIR` for each of `tests/run-and-wake`, `tests/container-mode`, `tests/pi-idle-rss`, `tests/lead-turn-end` (C1 to C4), and `tests/test-ledger` on the pushed head (C0h). Then `gate` on each run file (C5).
+- The four suites' run under the hook is therefore not shown at the new hook code. The hook change only adds a branch in `stopTestRun` and the `atexit` writer, so the risk is in `stop()`'s reason and the totals line. The lead's full run is the first real check.
+
+Decisions: `sys.exc_info()` is used to see the interrupt, so a `stopTestRun` run inside an `except KeyboardInterrupt:` handler would also be read as interrupted (no such caller was checked); the `NoRealNode` control keeps the case honest without a failing-first commit; kgate ran the fixed head only, and the C1 to C4 and C0h runs were not started because the installed kgate is stale; the branch is not pushed; no suite or test file was skipped or special-cased.
