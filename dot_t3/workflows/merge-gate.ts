@@ -28,6 +28,7 @@ import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/s
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
+import { checkRecordTables, requiredSections, sectionsOf } from "../../.local/share/agent-harness/principles/principles_table.ts";
 
 const { workflow, step, pullRequests } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -107,6 +108,106 @@ export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolea
   return { ok: true, reason: "record ok" };
 }
 
+// The reviewer's principles table (intent: the diff reviewer grades the principles, not the builder). The rules are in principles/principles_table.ts; this part reads
+// the live inputs: dotfiles main's design-principles.md (plus the head's, when the PR changes it), the head's tree, and whether `merge-gate/passed` is required on main.
+// Way back: PRINCIPLES_TABLE_ENFORCED = false turns every refusal of this check, read errors included, into a logged warning (action `principles-table`, outcome `warn`).
+const PRINCIPLES_TABLE_ENFORCED = true;
+const PRINCIPLES_REPO = "cartwmic/dotfiles";
+const PRINCIPLES_PATH = "dot_local/share/agent-harness/design-principles.md";
+
+type Read<T> = { ok: true; value: T } | { ok: false; detail: string };
+
+async function ghRead(args: string[]): Promise<Read<string>> {
+  const res = await runCommand("gh", ["api", ...args], { timeout: 60_000 });
+  if (res.code !== 0) return { ok: false, detail: `gh api ${args[args.length - 1]} failed (exit ${res.code === null ? "did not run or timed out" : res.code})` };
+  return { ok: true, value: res.stdout };
+}
+
+async function principlesSections(prHead: string, prNumber: string, changesFile: boolean): Promise<Read<number[]>> {
+  const mainMd = await ghRead(["-H", "Accept: application/vnd.github.raw+json", `repos/${PRINCIPLES_REPO}/contents/${PRINCIPLES_PATH}?ref=main`]);
+  if (!mainMd.ok) return { ok: false, detail: `design-principles.md on main unreadable: ${mainMd.detail}` };
+  let headMd: string | null = null;
+  if (changesFile) {
+    const headRead = await ghRead(["-H", "Accept: application/vnd.github.raw+json", `repos/${PRINCIPLES_REPO}/contents/${PRINCIPLES_PATH}?ref=${prHead}`]);
+    if (!headRead.ok) return { ok: false, detail: `design-principles.md at the head unreadable: ${headRead.detail}` };
+    headMd = headRead.value;
+  }
+  const sections = requiredSections(mainMd.value, headMd);
+  if (sections.length === 0 || sectionsOf(mainMd.value).length === 0) return { ok: false, detail: "design-principles.md on main has no numbered sections" };
+  return { ok: true, value: sections };
+}
+
+// Is `merge-gate/passed` required on main? Branch protection (read here, not the admin-only protection endpoint) or a ruleset. Any unreadable answer is "unreadable".
+async function gateRequiredOnMain(owner: string, repo: string): Promise<"bound" | "not-bound" | "unreadable"> {
+  const branch = await runCommand("gh", ["api", `repos/${owner}/${repo}/branches/main`], { timeout: 60_000 });
+  if (branch.code !== 0) return "unreadable";
+  let b: any;
+  try {
+    b = JSON.parse(branch.stdout);
+  } catch {
+    return "unreadable";
+  }
+  if (b?.protected === true && !b?.protection) return "unreadable";
+  const rsc = b?.protection?.required_status_checks;
+  const named = [...(Array.isArray(rsc?.contexts) ? rsc.contexts : []), ...(Array.isArray(rsc?.checks) ? rsc.checks.map((c: any) => c?.context) : [])];
+  if (named.includes(STATUS_CONTEXT)) return "bound";
+  const rules = await runCommand("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/rules/branches/main`], { timeout: 60_000 });
+  if (rules.code !== 0) return "unreadable";
+  let pages: any;
+  try {
+    pages = JSON.parse(rules.stdout);
+  } catch {
+    return "unreadable";
+  }
+  const flat: any[] = Array.isArray(pages) ? pages.flat() : [];
+  const required = flat.filter((r) => r?.type === "required_status_checks").flatMap((r) => r?.parameters?.required_status_checks ?? []).map((c: any) => c?.context);
+  return required.includes(STATUS_CONTEXT) ? "bound" : "not-bound";
+}
+
+/**
+ * The principles check for one PR. Returns ok when the merge may go on. Logs every run on a bound shared-bar repo (and each not-bound answer). Never throws.
+ */
+async function checkPrinciplesTable(prUrl: string, bar: string, prHead: string, record: Record<string, any>): Promise<{ ok: boolean; reason: string }> {
+  const log = (outcome: string, detail?: string) => appendWorkflowLog({ action: "principles-table", prUrl, bar, enforced: PRINCIPLES_TABLE_ENFORCED, outcome, ...(detail ? { detail: detail.slice(0, 600) } : {}) });
+  const refuse = (outcome: string, reason: string) => {
+    log(PRINCIPLES_TABLE_ENFORCED ? "refused" : "warn", `${outcome}: ${reason}`);
+    return { ok: !PRINCIPLES_TABLE_ENFORCED, reason: `principles table (${outcome}): ${reason}` };
+  };
+  if (bar !== "shared") {
+    log("not-bound", "personal bar: the reviewer's table is not gated");
+    return { ok: true, reason: "not bound" };
+  }
+  const pr = parsePr(prUrl);
+  if (!pr) return refuse("pr-url", "pr url not understood");
+  const bound = await gateRequiredOnMain(pr.owner, pr.repo);
+  if (bound === "unreadable") return refuse("protection-unreadable", `branch protection or rulesets of ${pr.owner}/${pr.repo} main could not be read`);
+  if (bound === "not-bound") {
+    log("not-bound", `merge-gate/passed is not required on ${pr.owner}/${pr.repo} main`);
+    return { ok: true, reason: "not bound" };
+  }
+  let changesFile = false;
+  if (`${pr.owner}/${pr.repo}` === PRINCIPLES_REPO) {
+    const files = await runCommand("gh", ["api", "--paginate", "--jq", ".[].filename", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/files`], { timeout: 60_000 });
+    if (files.code !== 0) return refuse("sections-unreadable", "the PR's changed files could not be listed");
+    changesFile = files.stdout.split("\n").map((s) => s.trim()).includes(PRINCIPLES_PATH);
+  }
+  const sections = await principlesSections(prHead, pr.number, changesFile);
+  if (!sections.ok) return refuse("sections-unreadable", sections.detail);
+  const tree = await runCommand("gh", ["api", `repos/${pr.owner}/${pr.repo}/git/trees/${prHead}?recursive=1`], { timeout: 120_000 });
+  let paths: string[] = [];
+  try {
+    const t = JSON.parse(tree.stdout);
+    if (tree.code !== 0 || t?.truncated === true || !Array.isArray(t?.tree)) throw new Error("bad tree");
+    paths = t.tree.filter((e: any) => e?.type === "blob" && typeof e.path === "string").map((e: any) => e.path);
+  } catch {
+    return refuse("tree-unreadable", `the tree at ${prHead} could not be read (or is truncated)`);
+  }
+  const res = checkRecordTables(Array.isArray(record.reviews) ? record.reviews : [], Array.isArray(record.reviewHistory) ? record.reviewHistory : [], prHead, sections.value, paths);
+  if (!res.ok) return refuse("table", res.reasons.join(" | "));
+  log("pass", `${sections.value.length} sections, ${Array.isArray(record.reviews) ? record.reviews.length : 0} reviewer(s) on the head`);
+  return { ok: true, reason: "principles table ok" };
+}
+
 const isBlank = (v: unknown) => typeof v !== "string" || /^\s*$/.test(v);
 const bySequence = (a: any, b: any) => Number(a?.sequence ?? 0) - Number(b?.sequence ?? 0);
 
@@ -165,7 +266,7 @@ export function kitRunToRecord(show: unknown, head: string): Record<string, any>
   };
 }
 
-export { readKitRun };
+export { readKitRun, PRINCIPLES_TABLE_ENFORCED };
 
 const workflowsBin = () => process.env.MERGE_GATE_WORKFLOWS_BIN || path.join(os.homedir(), ".local/share/agent-kit/bin/workflows");
 const changeBin = () => process.env.MERGE_GATE_CHANGE_BIN || path.join(os.homedir(), ".local/share/agent-kit/bin/change");
@@ -615,6 +716,8 @@ workflow(
           }
           const valid = validateChangeRecord(record, prInfo.head);
           if (!valid.ok) return fail(valid.reason);
+          const table = await checkPrinciplesTable(payload.prUrl, bar, prInfo.head, record);
+          if (!table.ok) return fail(table.reason);
           const file = payload.intentFile?.trim() || String(record.intentFile ?? "");
           if (payload.intentFile?.trim() && !record.intentSha) return fail("an intent file was named but the change record holds no intent digest");
           if (file || record.intentSha) {

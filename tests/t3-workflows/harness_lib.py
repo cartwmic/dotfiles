@@ -500,6 +500,13 @@ if (a[0] === 'api') {
     if (reply === 'error-merged') { st.pr.state = 'MERGED'; st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: 0 }); save(); console.error('gh: connection reset'); process.exit(1); }
     console.log(JSON.stringify({ message: refuse[1], status: String(refuse[0]) })); console.error('gh: ' + refuse[1] + ' (HTTP ' + refuse[0] + ')'); process.exit(1);
   }
+  // The principles-table reads (merge-gate's checkPrinciplesTable): dotfiles main is protected with merge-gate/passed required; its design-principles.md has 16 numbered
+  // sections; the PR's changed files are st.pr.files; the head's tree is README.md and src/a.ts.
+  if (!post && route.endsWith('/branches/main')) { console.log(JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: ['merge-gate/passed', 'fast'], checks: [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] } } })); process.exit(0); }
+  if (!post && route.endsWith('/rules/branches/main')) { console.log(JSON.stringify([[]])); process.exit(0); }
+  if (!post && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { console.log(Array.from({ length: 16 }, (_, i) => '## ' + (i + 1) + '. Principle ' + (i + 1) + '\n').join('\n')); process.exit(0); }
+  if (!post && /\\/pulls\\/\\d+\\/files$/.test(route)) { console.log(st.pr.files.map((f) => f.path).join('\n')); process.exit(0); }
+  if (!post && /\\/git\\/trees\\/[0-9a-f]+/.test(route)) { console.log(JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts'].map((path) => ({ path, type: 'blob' })) })); process.exit(0); }
   if (post && /\\/issues\\/\\d+\\/comments$/.test(route)) {
     if (st.failComment) process.exit(1);
     const id = st.nextId++;
@@ -551,7 +558,8 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', text: 'VERDICT: PASS ok' }],
+  const PRINCIPLES16 = Array.from({ length: 16 }, (_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', role: 'diff', head: HEAD, verdict: 'pass', text: 'VERDICT: PASS fine', principles: PRINCIPLES16 }, { name: 'neon', role: 'diff', head: HEAD, verdict: 'pass', text: 'VERDICT: PASS ok', principles: PRINCIPLES16 }],
     checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', ...over };
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;

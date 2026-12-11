@@ -194,6 +194,8 @@ bin/**
 .local/share/agent-harness/hooks/cursor_agent_check.py
 .local/share/agent-harness/workflow_clients
 .local/share/agent-harness/workflow_clients/**
+.local/share/agent-harness/principles
+.local/share/agent-harness/principles/**
 .local/bin/agent-check
 .local/bin/agent-report
 .local/share/vouch
