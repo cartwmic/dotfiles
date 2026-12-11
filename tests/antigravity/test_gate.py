@@ -60,7 +60,7 @@ class Gate(unittest.TestCase):
 class Pin(unittest.TestCase):
     def test_the_tool_follows_latest_and_uses_the_key_omarchy_uses(self):
         tools = tomllib.loads((ROOT / "dot_config/mise/conf.d/antigravity.toml").read_text())["tools"]
-        self.assertEqual(tools, {"antigravity-cli": "latest"})
+        self.assertEqual(tools, {"antigravity-cli": {"version": "latest", "auto_update": "4h", "minimum_release_age": "0s"}})
 
     @unittest.skipUnless(shutil.which("mise"), "mise needed")
     def test_the_key_is_the_registrys_alias_for_the_aqua_backend(self):
