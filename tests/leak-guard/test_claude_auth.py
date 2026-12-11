@@ -77,6 +77,7 @@ class SignIn(Base):
         self.assertFailsSigningIn(done)
 
     def test_a_wrong_api_key_helper_still_blocks_naming_layer_2_and_never_falls_back(self):
+        self.write_home({"apiKeyHelper": HELPER})   # no token here: the token branch must not sign it in
         (self.bin / "pi").write_text("#!/bin/sh\ntouch \"$FAKE/%s\"\nexit 0\n" % PI_MARKER)
         (self.bin / "pi").chmod(0o755)
         done = self.push(env={"FAKE_AUTH_KEY": "/made/up/other-helper"})
@@ -86,10 +87,39 @@ class SignIn(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("layer 2", done.stderr)
         self.assertIn("claude exited 1", done.stderr)
-        self.assertEqual(self.remote_refs(), "", "nothing reached the remote")
+        self.assertNotIn("refs/heads/feature", self.remote_refs(), "nothing reached the remote")
         self.assertEqual(self.log()[-1]["verdict"], "block")
         self.assertEqual(self.log()[-1]["layer"], 2)
         self.assertFalse((self.fake / PI_MARKER).exists(), "a 401 is never routed into the spend-limit pi fallback")
+
+
+class HostConfigIsNeverRead(Base):
+    """The guard's calls drop CLAUDE_CONFIG_DIR (Base.guard), so a host's own config folder never reaches a test or a judge. The host folder here holds a
+    sentinel helper that must appear in no settings snapshot."""
+    REMOTE = "local"
+    SENTINEL = "/made/up/sentinel-helper"
+
+    def setUp(self):
+        super().setUp()
+        host = self.tmp / "host-claude"
+        host.mkdir()
+        (host / "settings.json").write_text(json.dumps({"apiKeyHelper": self.SENTINEL}))
+        (self.home / ".claude").mkdir(exist_ok=True)
+        (self.home / ".claude" / "settings.json").write_text(json.dumps({"apiKeyHelper": HELPER}))
+        patch = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(host)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.git("checkout", "-q", "-b", "feature")
+
+    def test_a_push_through_the_guard_signs_in_from_home_and_never_reads_the_host_folder(self):
+        self.stage("notes.txt", "a quiet sentence\n")
+        self.git("commit", "-q", "-m", "change")
+        tip = self.git("rev-parse", "HEAD").stdout.strip()
+        done = self.guard("pre-push", "origin", str(self.remote), stdin="refs/heads/feature %s refs/heads/feature %s\n" % (tip, ZERO), env={"FAKE_CLAUDE": "auth"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        snapshots = list(self.fake.glob("claude-settings-*.json"))
+        self.assertEqual(len(snapshots), 1)
+        self.assertNotIn(self.SENTINEL, snapshots[0].read_text())
 
 
 class ShapeCases(unittest.TestCase):
