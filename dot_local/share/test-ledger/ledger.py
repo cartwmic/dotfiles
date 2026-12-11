@@ -49,8 +49,29 @@ class Refused(Exception):
     """The run or a row file cannot be trusted. The caller must refuse the whole run, not judge part of it."""
 
 
-def read_rows(text, source):
-    """Parse one row file. Refuses a file with no totals line, a count mismatch, or a row that is not a result row."""
+class JobRows(list):
+    """The rows of one job. ended_early lists the row files whose process died part-way (see parse_row_file)."""
+
+    def __init__(self, rows=(), ended_early=()):
+        super().__init__(rows)
+        self.ended_early = list(ended_early)
+
+
+def _check_row(row, source):
+    if not isinstance(row, dict) or not isinstance(row.get("test_id"), str) or row.get("result") not in ROW_RESULTS:
+        raise Refused(f"{source}: not a result row: {row!r}")
+    if not isinstance(row.get("reason", ""), str):
+        raise Refused(f"{source}: reason is not a string: {row!r}")
+    return row
+
+
+def parse_row_file(text, source):
+    """(rows, ended) for one Python row file. ended is None for a finished file, else {"pid", "last_test"}.
+
+    A finished file ends with a totals line whose count matches its rows. A file that begins with a start line and has no totals
+    line is ended early: its process died part-way. Its rows are kept. A test it started and did not finish gets an unrecorded row,
+    and last_test names it ("between tests" when none was running). Any other file with no totals line is refused, as is a count mismatch.
+    """
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         raise Refused(f"{source}: empty row file")
@@ -60,17 +81,43 @@ def read_rows(text, source):
             objs.append(json.loads(line))
         except ValueError as err:
             raise Refused(f"{source}: unparseable line ({err})")
-    totals = objs[-1]
-    if not isinstance(totals, dict) or totals.get("kind") != "totals" or not isinstance(totals.get("rows"), int):
+    first, last = objs[0], objs[-1]
+    starts = isinstance(first, dict) and first.get("kind") == "start" and isinstance(first.get("pid"), int)
+    finished = isinstance(last, dict) and last.get("kind") == "totals" and isinstance(last.get("rows"), int)
+    if not finished and not starts:
         raise Refused(f"{source}: no totals line at the end")
-    rows = objs[:-1]
-    if len(rows) != totals["rows"]:
-        raise Refused(f"{source}: {len(rows)} row lines, totals line says {totals['rows']}")
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("test_id"), str) or row.get("result") not in ROW_RESULTS:
-            raise Refused(f"{source}: not a result row: {row!r}")
-        if not isinstance(row.get("reason", ""), str):
-            raise Refused(f"{source}: reason is not a string: {row!r}")
+    body = objs[1:] if starts else objs
+    if finished:
+        body = body[:-1]
+    rows, pending = [], None
+    for obj in body:
+        kind = obj.get("kind") if isinstance(obj, dict) else None
+        if kind == "started":
+            if not isinstance(obj.get("test_id"), str):
+                raise Refused(f"{source}: started line without a test id: {obj!r}")
+            pending = obj["test_id"]
+            continue
+        if kind in ("start", "totals"):
+            raise Refused(f"{source}: {kind} line in the middle of the file")
+        row = _check_row(obj, source)
+        rows.append(row)
+        if row["test_id"] == pending:
+            pending = None
+    if finished:
+        if len(rows) != last["rows"]:
+            raise Refused(f"{source}: {len(rows)} row lines, totals line says {last['rows']}")
+        return rows, None
+    if pending is not None:
+        rows.append({"test_id": pending, "result": "unrecorded", "reason": "process ended during this test", "real_path": False})
+    return rows, {"pid": first["pid"], "last_test": pending if pending is not None else "between tests"}
+
+
+def read_rows(text, source):
+    """Parse one finished row file. Refuses a file with no totals line, a count mismatch, a row that is not a result row, and an
+    ended-early file (use read_job_rows for a folder: it reports those)."""
+    rows, ended = parse_row_file(text, source)
+    if ended is not None:
+        raise Refused(f"{source}: ended early (pid {ended['pid']}, last test {ended['last_test']})")
     return rows
 
 
@@ -156,12 +203,16 @@ def read_js_rows(folder):
 
 
 def read_job_rows(folder):
-    """Every row of one job's test-results folder: the Python rows (py-*.jsonl) and the JS rows (js-*.start with their xml)."""
-    rows = []
+    """Every row of one job's test-results folder: the Python rows (py-*.jsonl) and the JS rows (js-*.start with their xml).
+    The result is a JobRows: its ended_early lists the Python row files that ended early, as {"file", "pid", "last_test"}."""
+    rows, ended_early = [], []
     for path in sorted(glob.glob(os.path.join(folder, "py-*.jsonl"))):
         with open(path, encoding="utf-8") as f:
-            rows.extend(read_rows(f.read(), path))
-    return rows + read_js_rows(folder)
+            file_rows, ended = parse_row_file(f.read(), path)
+        rows.extend(file_rows)
+        if ended is not None:
+            ended_early.append({"file": os.path.basename(path), **ended})
+    return JobRows(rows + read_js_rows(folder), ended_early)
 
 
 def _is_real_path_decorator(dec):
@@ -475,6 +526,8 @@ def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset(), silent=Non
         else:
             approved.append({"test_id": test_id, "slug": slug})
 
+    # A row file that ended early fails the run on its own: no other node's pass and no list entry can turn it into a pass.
+    ended = [dict(info, node=node) for node, rows in node_rows.items() for info in getattr(rows, "ended_early", [])]
     timed_out = [job for job in run.get("jobs", []) if is_missing(job)]
     job_exit = ",".join(
         f"{job.get('node')}:{job.get('state') if is_missing(job) else job.get('exit')}"
@@ -486,19 +539,21 @@ def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset(), silent=Non
         f"nodes_missing={len(timed_out)} ran={ran} failed={len(failed)} "
         f"skipped={len(skipped)} skipped_approved={len(approved)} not_run_anywhere={len(not_run)} "
         f"silent_suites={silent_count} list_size={len(valid)} job_exit={job_exit} "
-        f"wall_s={run.get('wall_s', 'unknown')}"
+        f"wall_s={run.get('wall_s', 'unknown')} ended_early={len(ended)}"
     )
     return {
         "commit": run.get("commit"),
         "pr": pr,
-        "pass": not not_run and not invalid,
+        "pass": not not_run and not invalid and not ended,
         "not_run": not_run,
         "invalid_entries": invalid,
         "skipped_approved": approved,
         "failed_not_judged": failed,
+        "ended_early": ended,
         "counts": {
             "ran": ran, "failed": len(failed), "skipped": len(skipped),
             "skipped_approved": len(approved), "not_run_anywhere": len(not_run), "list_size": len(valid),
+            "ended_early": len(ended),
         },
         "commit_line": commit_line,
     }

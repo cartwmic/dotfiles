@@ -6,8 +6,10 @@ Environment: NOSKIP_RUN_ID, NOSKIP_COMMIT, NOSKIP_NODE (set by the command file)
 (the pod's /out) when NOSKIP_OUT is unset.
 
 It prints (always, also when the command fails):
-    test-ledger-node: run_id= commit= node= ran= passed= failed= skipped= wall_s=
-ran counts every row (an unrecorded row too); passed, failed and skipped count their own results. It counts the Python rows
+    test-ledger-node: run_id= commit= node= ran= passed= failed= skipped= wall_s= ended_early=
+ran counts every row (an unrecorded row too); passed, failed and skipped count their own results; ended_early counts the row
+files whose process died part-way (ledger.read_job_rows). An ended-early file is not refused: the node's exit is the command's
+exit, passed on, and the gate fails the run on the verdict. It counts the Python rows
 (py-*.jsonl) and the JS rows (js-*.start with their junit xml, hook/jswrap.py), read by ledger.read_job_rows.
 Then it writes <out>/test-results/node-done.json = {"run_id", "node", "exit"} atomically, as its last act. The host reads
 that file to know the node finished; kgate's own exit code does not say so (the suite's exit code is passed on too).
@@ -31,9 +33,10 @@ def row_folder():
 
 
 def count_rows(folder):
-    """(ran, passed, failed, skipped) over this job's rows: the Python row files and the JS rows (ledger.read_job_rows)."""
-    results = [row["result"] for row in ledger.read_job_rows(folder)]
-    return len(results), results.count("passed"), results.count("failed"), results.count("skipped")
+    """(ran, passed, failed, skipped, ended_early) over this job's rows: the Python row files and the JS rows (ledger.read_job_rows)."""
+    rows = ledger.read_job_rows(folder)
+    results = [row["result"] for row in rows]
+    return len(results), results.count("passed"), results.count("failed"), results.count("skipped"), len(rows.ended_early)
 
 
 def write_atomic(path, doc):
@@ -57,13 +60,13 @@ def main(argv):
     wall = time.monotonic() - started
     code = child.returncode
     try:
-        ran, passed, failed, skipped = count_rows(folder)
+        ran, passed, failed, skipped, ended = count_rows(folder)
     except ledger.Refused as err:   # a row file that does not parse fails the node: its rows cannot be trusted
         print("test-ledger-node: rows unreadable: %s" % err, file=sys.stderr)
-        ran = passed = failed = skipped = 0
+        ran = passed = failed = skipped = ended = 0
         code = code or UNREADABLE
-    print("test-ledger-node: run_id=%s commit=%s node=%s ran=%d passed=%d failed=%d skipped=%d wall_s=%.1f" % (
-        run_id, commit, node, ran, passed, failed, skipped, wall), flush=True)
+    print("test-ledger-node: run_id=%s commit=%s node=%s ran=%d passed=%d failed=%d skipped=%d wall_s=%.1f ended_early=%d" % (
+        run_id, commit, node, ran, passed, failed, skipped, wall, ended), flush=True)
     write_atomic(os.path.join(folder, "node-done.json"), {"run_id": run_id, "node": node, "exit": code})
     return code
 

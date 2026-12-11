@@ -9,10 +9,13 @@ A Python that never imports unittest stays inert. It does nothing unless NOSKIP_
 and NOSKIP_IN_TEST and NOSKIP_RUNNER_PID are unset. The output folder is NOSKIP_OUT, or KGATE_OUT when NOSKIP_OUT is
 unset: every kgate pod has KGATE_OUT=/out, so the hook needs NOSKIP_ROOT as its only switch on the cluster.
 
-Output: $NOSKIP_OUT (or $KGATE_OUT) /test-results/py-<pid>-<n>.jsonl, one file per unittest run in a process. Each file is row lines
+Output: $NOSKIP_OUT (or $KGATE_OUT) /test-results/py-<pid>-<n>.jsonl, one file per unittest run in a process. The file is created at its
+first test (or first row) with a start line {"kind": "start", "pid": N}. Before each test it gets {"kind": "started", "test_id": ...}.
+Each result is a row line
     {"test_id": "<file relative to NOSKIP_ROOT>::<unittest id>", "result": "passed|failed|skipped|unrecorded",
      "reason": "...", "real_path": true|false}
-then one totals line {"kind": "totals", "rows": N}. The file is totalled in stopTestRun, or at exit if no run ended.
+then one totals line {"kind": "totals", "rows": N}, written in stopTestRun. atexit is a best-effort totals writer only: a process that
+dies part-way leaves a start line and no totals line, which the reader (ledger.py) reads as ended early.
 
 A test whose result class reported no outcome (a subclass that skipped super()) gets an "unrecorded" row.
 A SkipTest or error raised in setUpClass gives one row per test method of that class.
@@ -62,7 +65,9 @@ def _writes_here():
 
 
 def _open_run(out):
-    """The row file of this process's current run. A forked child abandons its parent's file and starts its own."""
+    """The row file of this process's current run. A forked child abandons its parent's file and starts its own.
+    The file is created with its start line, so a process that dies part-way leaves a file the reader can tell from a refused one."""
+    import json
     pid = os.getpid()
     run = _STATE["run"]
     if run is not None and run["pid"] == pid:
@@ -73,6 +78,8 @@ def _open_run(out):
     _STATE["seq"] += 1
     path = os.path.join(folder, f"py-{pid}-{_STATE['seq']}.jsonl")
     run = {"pid": pid, "fh": open(path, "w", encoding="utf-8"), "rows": 0}
+    run["fh"].write(json.dumps({"kind": "start", "pid": pid}, sort_keys=True) + "\n")
+    run["fh"].flush()
     _STATE["run"] = run
     return run
 
@@ -111,6 +118,22 @@ def _emit(test_id_base, test_module, result, reason, real_path, dirs):
     run["fh"].write(json.dumps(row, sort_keys=True) + "\n")
     run["fh"].flush()
     run["rows"] += 1
+
+
+def _write_started(test):
+    """Before a test runs, its id goes to the row file as a started line. A process that dies inside the test leaves it there,
+    so the reader can name the test. Written only where a row would be written (see _writes_here)."""
+    import json
+    dirs = _dirs()
+    if dirs is None or not _writes_here():
+        return
+    root, out = dirs
+    rel = _relative_file(type(test).__module__, root)
+    if rel is None:
+        return
+    run = _open_run(out)
+    run["fh"].write(json.dumps({"kind": "started", "test_id": f"{rel}::{test.id()}"}, sort_keys=True) + "\n")
+    run["fh"].flush()
 
 
 def _is_real_path(test):
@@ -184,6 +207,7 @@ def _patch_unittest():
         if _STATE["depth"] == 1:
             _STATE["cur"] = {"test": test, "result": None, "reason": ""}
             os.environ["NOSKIP_IN_TEST"] = str(os.getpid())
+            _write_started(test)
 
     def stop(self, test):
         dirs = _dirs()

@@ -369,9 +369,20 @@ def post_status(args, run, result, entries):
     return 0
 
 
+def guide(result):
+    """The plain-words guidance for a failing run, in the JSON field guidance (stdout stays one JSON object): one line per row file that
+    ended early, after the not-run line when there is one."""
+    lines = [NOT_RUN_GUIDANCE] if result.get("not_run") else []
+    lines += ["ended early: %s pid %s last test %s" % (info["file"], info["pid"], info["last_test"])
+              for info in result.get("ended_early", [])]
+    if lines and not result["pass"]:
+        result["guidance"] = "\n".join(lines)
+
+
 def decide(args, run, result, entries):
     """The verdict and exit code of judge or gate, once the run file has its commit line. Returns the exit code."""
     if args.cmd == "judge":
+        guide(result)
         emit(result)
         return 0 if result["pass"] else 1
 
@@ -383,8 +394,7 @@ def decide(args, run, result, entries):
         print("no-skip-status: not posted (run has no PR)", file=sys.stderr)
     if not result["pass"]:
         result["gate"] = "blocked"
-        if result.get("not_run"):
-            result["guidance"] = NOT_RUN_GUIDANCE
+        guide(result)
         emit(result)
         return 1
     realpath = result["realpath"]
