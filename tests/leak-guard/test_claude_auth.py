@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import test_gh_wrapper as gw
 from test_leak_guard import Base, ZERO, load_guard
 
 HELPER = "/made/up/helper --print-key"
@@ -120,6 +121,30 @@ class HostConfigIsNeverRead(Base):
         snapshots = list(self.fake.glob("claude-settings-*.json"))
         self.assertEqual(len(snapshots), 1)
         self.assertNotIn(self.SENTINEL, snapshots[0].read_text())
+
+
+class HostConfigIsNeverReadByTheWrapper(gw.WrapperBase):
+    """WrapperBase.env() drops CLAUDE_CONFIG_DIR, so `leak-guard text` run through the wrapper's env signs in from the fake HOME and never reads the
+    host folder's sentinel helper."""
+    SENTINEL = "/made/up/sentinel-helper"
+
+    def test_leak_guard_text_through_the_wrapper_env_never_reads_the_host_folder(self):
+        host = self.tmp / "host-claude"
+        host.mkdir()
+        (host / "settings.json").write_text(json.dumps({"apiKeyHelper": self.SENTINEL}))
+        (self.home / ".claude").mkdir(exist_ok=True)
+        (self.home / ".claude" / "settings.json").write_text(json.dumps({"apiKeyHelper": HELPER}))
+        text = self.tmp / "text.txt"
+        text.write_text("a quiet sentence\n")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(host)}):
+            env = self.env({"FAKE_CLAUDE": "auth"})
+        done = subprocess.run([str(self.tmp / "leak-guard"), "text", str(text)], env=env, cwd=str(self.guarded_cwd), capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        snapshots = sorted(self.fake.glob("claude-settings-*.json"))
+        self.assertEqual(len(snapshots), 1, "one layer-2 call, and it carried a settings file")
+        self.assertEqual(json.loads(snapshots[0].read_text()), {"apiKeyHelper": HELPER})
+        self.assertNotIn(self.SENTINEL, snapshots[0].read_text(), "the host folder's sentinel is in no settings snapshot")
 
 
 class ShapeCases(unittest.TestCase):

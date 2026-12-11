@@ -1254,6 +1254,7 @@ class PrePush(Base):
         env = {**os.environ, "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "FAKE_CLAUDE": "clean",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         env.pop("LEAK_GUARD_SKIP", None)
+        env.pop("CLAUDE_CONFIG_DIR", None)   # the hooks run the guard: a host's own settings dir is never the test's
         run = lambda *a: subprocess.run(["git", "-C", str(self.repo), *a], capture_output=True, text=True, env=env)
         blocked = run("commit", "-q", "-m", "leaky")
         self.assertNotEqual(blocked.returncode, 0)
