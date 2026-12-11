@@ -610,6 +610,28 @@ class AskBan(unittest.TestCase):
             (root / "dot_local/share/agent-harness/workflow_clients/other.ts").write_text("const a = T3.ask;\n", encoding="utf-8")
             self.assertIn("dot_local/share/agent-harness/workflow_clients/other.ts", ask_ban.scan_tree(root))
 
+    def test_a_regex_literal_with_a_backtick_does_not_blind_the_scan(self):
+        # the old strip() opened a template at the backtick inside the regex and read the rest of the file as prose
+        self.assertTrue(ask_ban.violations('const re = /`/;\nconst r = yield* T3.ask("x", {});\n'), "a planted T3.ask after a regex literal was missed")
+        self.assertTrue(ask_ban.violations('const a = b / c;\nconst r = yield* T3.ask("x", {});\n'), "a division was read as a regex literal")
+        self.assertEqual(ask_ban.violations("const re = /[/`]+/g;\nconst p = 1;\n"), [])
+
+    def test_a_planted_t3_ask_at_the_end_of_stewards_fails_the_tree_scan(self):
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dot_t3/workflows").mkdir(parents=True)
+            (root / "dot_local/share/agent-harness/workflow_clients").mkdir(parents=True)
+            for f in (REPO / "dot_t3/workflows").glob("*.ts"):
+                shutil.copy(f, root / "dot_t3/workflows" / f.name)
+            shutil.copy(ASK_OWNER, root / "dot_local/share/agent-harness/workflow_clients/ask-owner.ts")
+            stew = root / "dot_t3/workflows/stewards.ts"
+            # a backtick in a regex near the top, then a raw T3.ask at the very end: the old scan missed it
+            stew.write_text("const re = /`/;\n" + stew.read_text(encoding="utf-8") + "\nexport const raw = () => T3.ask(\"x\", {});\n", encoding="utf-8")
+            self.assertEqual(list(ask_ban.scan_tree(root)), ["dot_t3/workflows/stewards.ts"])
+
 
 # ---- gate movers (step 1): who answers each gate, the ask row, the title, the missing table, and the ban over both roots ----
 

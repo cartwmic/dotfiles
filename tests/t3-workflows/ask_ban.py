@@ -1,6 +1,6 @@
 """The static ban on a bare T3 `ask`: every workflow reaches the owner through `askOwner` (workflow_clients/ask-owner.ts), which notifies the Coordinator first.
 
-`violations(source)` returns the places in one TypeScript file that name T3's `ask` any way but through that wrapper. Comments and the text of string and template literals are
+`violations(source)` returns the places in one TypeScript file that name T3's `ask` any way but through that wrapper. Comments, regex literals and the text of string and template literals are
 blanked first (change.ts has the words "one per ask" inside a prompt), then these are refused:
   a bare call `ask(`, `ask (`, `ask<T>(`; a member `T3.ask`, `T3?.ask`; an index `T3["ask"]`; a destructure `const { ask } = T3` or `{ ask: x }`; an import `{ ask as x }`;
   an alias `const a = ask`; and, to catch the rest, any standalone word `ask` in code.
@@ -16,6 +16,51 @@ ALLOWED = {"ask-owner.ts"}
 
 def _blank(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
+
+
+# Words after which a `/` starts a regex literal, not a division.
+_REGEX_AFTER_WORD = {"return", "typeof", "case", "do", "else", "in", "of", "void", "yield", "await", "throw", "new", "delete"}
+
+
+def _regex_can_start(source: str, i: int) -> bool:
+    """True when the `/` at i opens a regex literal: the last code character before it is an operator or punctuation that cannot end an expression."""
+    k = i - 1
+    while k >= 0 and source[k] in " \t\r\n":
+        k -= 1
+    if k < 0:
+        return True
+    prev = source[k]
+    if prev in "(,=:[!&|?{};+-*%<>~^":
+        return True
+    if prev.isalnum() or prev in "_$":
+        word = re.search(r"[\w$]+$", source[: k + 1])
+        return bool(word) and word.group(0) in _REGEX_AFTER_WORD
+    return False
+
+
+def _regex_end(source: str, i: int) -> int | None:
+    """The index just past the regex literal that starts at i, or None when no closing `/` is on the same line (then the `/` is not a regex)."""
+    n = len(source)
+    j, in_class = i + 1, False
+    while j < n:
+        c = source[j]
+        if c == "\n":
+            return None
+        if c == "\\":
+            j += 2
+            continue
+        if in_class:
+            if c == "]":
+                in_class = False
+        elif c == "[":
+            in_class = True
+        elif c == "/":
+            j += 1
+            while j < n and (source[j].isalpha()):
+                j += 1
+            return j
+        j += 1
+    return None
 
 
 def strip(source: str) -> tuple[str, str]:
@@ -57,6 +102,11 @@ def strip(source: str) -> tuple[str, str]:
         elif ch == "/" and source[i : i + 2] == "/*":
             j = source.find("*/", i + 2)
             j = n if j < 0 else j + 2
+            put(_blank(source[i:j]), _blank(source[i:j]))
+            i = j
+        elif ch == "/" and _regex_can_start(source, i) and _regex_end(source, i) is not None:
+            # a regex literal is not code: a backtick or quote inside it must not open a string or template that blinds the rest of the file
+            j = _regex_end(source, i)
             put(_blank(source[i:j]), _blank(source[i:j]))
             i = j
         elif ch in "'\"":
