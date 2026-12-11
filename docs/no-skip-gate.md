@@ -475,3 +475,39 @@ Result: of the 19 rows, 14 have failing-first evidence (a run, a mutation run, o
 Checks at `2e1d7a2b6`: C0, C0h and C1 to C4 pass or give the intended verdicts, as in the table. The mutation is the one new run.
 
 Decisions: the mutation is a scratch commit in a temporary worktree, removed after the run, not on the branch; `test_hook.py` has no edits on the branch; no suite or test was skipped or special-cased; the gate `pass` behaviour on failing tests is reported, not changed; the commit-order table counts a case as failing-first only when a run or a recorded commit order shows it.
+
+## Fix-gaps round 10 (builder, dropped-asks check-in, at `582d49da5`)
+
+The check-in's open row is still **deviated**: commit discipline (each case committed failing first, then its fix). It stays deviated until the lead decides whether to rewrite history. This round does not rewrite history. Where a case can be shown failing by a run, this round runs one: a mutation of the hook or the test-ledger code in a scratch copy, with the case expected to fail.
+
+**Mutation runs.** Each mutation is a scratch copy of `582d49da5` in a detached worktree under `/tmp/noskip-mut-*`, not on the branch, removed after the run. Each run is plain `kgate -- python3 -m unittest discover -s tests/test-ledger`, with no outer hook. Lines are at `582d49da5`.
+
+| Mutation | What changes | kgate job | Result | Failing test ids |
+|---|---|---|---|---|
+| M-fork-both | `_writes_here()` returns True (`sitecustomize.py:65`), and `cur_for` ignores depth and test identity (`sitecustomize.py:215`) | `20261211T123654Z-6d8b54` | ran 206, failures 1 | `test_a_fork_made_inside_a_test_writes_nothing` (`test_hook.py:388`) |
+| M-fork | only `_writes_here()` returns True (`:65`) | `20261211T123448Z-27d8fc` | ran 206, OK | none |
+| M-fork2 | only `cur_for` ignores depth and identity (`:215`) | `20261211T123609Z-702417` | ran 206, OK | none |
+| M-strip | the `_strip_wrappers()` call (`sitecustomize.py:302`) becomes `pass` | `20261211T123451Z-822d9b` | ran 206, failures 7, errors 1 | `test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry` (`test_hook.py:642`), the cause-2 case, the cause-4 case (error), the symlink and listed-twice case, and both `ci-par` cases; plus the two controls, which fail at their text guard (`count == 1`, `test_hook.py:316` and `:635`), not on behaviour |
+| M-json-guidance | `guide()` drops the ended-early lines (`executable_test-ledger:377`) | `20261211T123454Z-8c7adf` | ran 206, failures 1 | `test_judge_names_the_ended_early_file_in_json_only` (`test_ledger.py:509`), at the guidance assertion |
+| M-json-stdout | `guide()` also prints `ended early: …` to stdout | `20261211T123610Z-e0f6e4` | ran 206, errors 1 | the same case, `JSONDecodeError` on stdout (the JSON-only property) |
+
+**What the mutations show.**
+- The fork case is protected by two guards: `cur_for` (depth and identity) and `_writes_here()`. Removing either one alone does not make it fail (M-fork, M-fork2). Removing both does (M-fork-both). So the case has teeth, but only against both guards gone.
+- The NoRealNode case fails when the PATH strip is taken out (M-strip).
+- The JSON case fails both when the guidance is dropped and when plain text reaches stdout.
+
+**The five rows with no failing-first evidence, after this round:**
+- Fork-inside-a-test pin: shown failing by M-fork-both.
+- NoRealNode case: shown failing by M-strip.
+- JSON judge case: shown failing by M-json-guidance and M-json-stdout.
+- Probe control (`test_without_the_strip_the_probe_finds_the_wrapper`) and cause-4 text-guard control (`test_without_the_path_strip_the_third_node_call_ends_the_run`): **control, n/a**. They are not unit cases. Under M-strip they fail at their text guard, so they show the guard trips, not that the behaviour changed.
+
+Count: of 19 rows, 17 now have failing-first evidence (runs, mutation runs, or a recorded commit order backed by a run). Two are controls (n/a).
+
+**Commit order: deviated, unchanged.** Eight cases (and the cause-4 case's control) were committed after their fixes, and causes 1 and 2 share one commit. A rewrite would change every SHA this file cites and the merge `87a7aba4d`, and every failing-first run would be needed again. The lead decides: rewrite history, or accept the by-run evidence.
+
+**Gate note (not changed here).** As in round 9: in the mutation runs the gate's `pass` is true even when tests failed. Failed tests are listed in `failed_not_judged`, and the merge path must refuse a non-zero job exit. Not checked this round.
+
+Checks: see the table after the next commit (this section was committed first, then the checks were run at that commit).
+
+Decisions: the scratch copies are in `/tmp`, outside the builder's worktree, because the mutation must be a separate checkout that kgate ships; they were removed after the runs. The `test-ledger` command is not on PATH on this machine, so runs call `python3 dot_local/bin/executable_test-ledger` from the worktree. The suite lists are in `/tmp`, not in the repo. No code or test on the branch changed. Each mutation is a single-line edit, except M-json-stdout (one added `print`) and M-fork-both (two single-line edits).
