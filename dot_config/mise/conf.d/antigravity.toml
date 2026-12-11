@@ -1,8 +1,9 @@
 # Google Antigravity CLI (`agy`; github.com/google-antigravity/antigravity-cli): a first-class harness on the personal profile
 # (agent-harness README, "Antigravity"). Personal desktops and the agent host pod; the work profile and Termux are left out (.chezmoiignore).
-# Pinned exactly: 1.5.20 is the build the harness was proven on (2026-11-30; `agy mcp`, `agy acp`, hooks.json PreToolUse).
+# Pinned exactly: 1.5.27 is the build the harness runs on and T3's usage read needs: T3 runs `agy usage --json`, which exists from 1.5.22 (1.5.20 and 1.5.21
+# answer `unexpected argument "usage"`), and 1.5.27 was the Omarchy `latest` build the harness ran on until this pin applied (`agy mcp`, `agy acp`, hooks.json PreToolUse).
 # The short name is the registry's alias for aqua:google-antigravity/antigravity-cli. It is the same key Omarchy's system mise file uses (`latest`, auto_update), so this user
 # file replaces that entry on an Omarchy machine instead of adding a second install of the same tool.
 # Bump: change the version, apply, restart T3.
 [tools]
-antigravity-cli = "1.5.20"
+antigravity-cli = "1.5.27"

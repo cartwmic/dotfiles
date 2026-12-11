@@ -151,5 +151,34 @@ class Shim(unittest.TestCase):
         self.assertIn("agy ran", self.calls.read_text())
 
 
+    def run_usage_probe(self, home):
+        """T3's usage read: `agy usage --json` with HOME set to the instance's usage-home folder and no GEMINI_HOME."""
+        (self.real / "agy").write_text('#!/bin/sh\necho "mise data=$MISE_DATA_DIR state=$MISE_STATE_DIR config=$MISE_CONFIG_DIR" >> "$AGY_CALLS"\n')
+        env = {"HOME": str(home), "PATH": "%s:%s:/usr/bin:/bin" % (self.shim.parent, self.real), "AGY_CALLS": str(self.calls)}
+        return subprocess.run(["sh", str(self.shim), "usage", "--json"], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_usage_read_with_a_private_home_gets_the_real_mise_folders(self):
+        # mise reads its trust list and its installs under $HOME, so under T3's usage-home it refused the global config ("not trusted"), exited 1 and agy never ran
+        usage_home = self.t3 / digest("antigravity") / "usage-home"
+        usage_home.mkdir(parents=True)
+        r = self.run_usage_probe(usage_home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls.read_text().strip(), "mise data=%s state=%s config=%s" % (
+            self.home / ".local/share/mise", self.home / ".local/state/mise", self.home / ".config/mise"))
+
+    def test_an_ordinary_home_gets_no_mise_folders_set(self):
+        r = self.run_usage_probe(self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls.read_text().strip(), "mise data= state= config=")
+
+    def test_mise_folders_the_caller_already_set_are_kept(self):
+        usage_home = self.t3 / digest("antigravity") / "usage-home"
+        usage_home.mkdir(parents=True)
+        (self.real / "agy").write_text('#!/bin/sh\necho "$MISE_DATA_DIR" >> "$AGY_CALLS"\n')
+        env = {"HOME": str(usage_home), "PATH": "%s:%s:/usr/bin:/bin" % (self.shim.parent, self.real), "AGY_CALLS": str(self.calls), "MISE_DATA_DIR": "/mine"}
+        subprocess.run(["sh", str(self.shim), "usage"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(self.calls.read_text().strip(), "/mine")
+
+
 if __name__ == "__main__":
     unittest.main()
