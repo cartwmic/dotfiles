@@ -27,14 +27,14 @@
         T3's status reads show a run whose title is "<workflow> <run>" that started before the ask (a PR-URL run has no name in its title, so only its run-end row closes it).
 
 The table is GATE_MOVERS_PATH, else ~/.local/share/agent-harness/workflow_clients/gate-movers.json. A missing or malformed table is not a
-crash: text and --json still list every non-card question with mover "unknown", say "Gate table missing: <path>" and exit 1.
+crash: text and --json still list every non-card question with mover "unknown", say "Gate table missing: <path>" and exit 2 (not 1, so a caller can tell a missing table from a failed read).
 
 The cards come from `decision-answer list` (the sibling command, run as a subprocess). The gates come from one `t3 workflow questions --json`.
 The card count is read from the card text itself (one "   runId: ... name: ..." footer per card, as decision-answer prints it), so the gate numbers
 cannot drift from the printed cards.
 
 Exit codes: 0 printed (the list, or "Nothing is open.", or a JSON array, or a match), 1 cli-error (decision-answer or t3 failed, could not be started, or
-t3 did not print a JSON array; one line on stderr, nothing on stdout), 1 table-missing (the list is printed with mover unknown, as above),
+t3 did not print a JSON array; one line on stderr, nothing on stdout), 2 table-missing (the list is printed with mover unknown, as above),
 64 usage-error (an unknown argument was given).
 Commands: OPEN_ITEMS_DECISION_ANSWER_BIN (else the sibling decision-answer, else decision-answer on PATH) for the cards;
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the agent-ops
@@ -50,7 +50,7 @@ import sys
 import time
 import uuid
 
-EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 64
+EXIT_OK, EXIT_ERROR, EXIT_TABLE_MISSING, EXIT_USAGE = 0, 1, 2, 64
 PROG = "open-items"
 NOTHING = "Nothing is open."
 LISTED_MOVERS = ("owner", None, "unknown")
@@ -422,7 +422,7 @@ def text_mode(call, table, table_path):
     if table is None:
         missing = "Gate table missing: %s (every gate below has mover unknown)" % table_path
         print("\n\n".join([missing] + [part for part in [cards_text] + formatted if part]))
-        return call.finish(EXIT_ERROR, "table-missing", failed_step="gate-table", error=one_line(missing), **counts)
+        return call.finish(EXIT_TABLE_MISSING, "table-missing", failed_step="gate-table", error=one_line(missing), **counts)
     if not cards_text and not formatted:
         print(NOTHING)
         return call.finish(EXIT_OK, "empty", failed_step=None, error=None, **counts)
@@ -442,7 +442,7 @@ def json_mode(call, table, table_path):
     if table is None:
         missing = "Gate table missing: %s" % table_path
         print("%s: %s" % (PROG, missing), file=sys.stderr)
-        return call.finish(EXIT_ERROR, "table-missing", failed_step="gate-table", error=one_line(missing), **counts)
+        return call.finish(EXIT_TABLE_MISSING, "table-missing", failed_step="gate-table", error=one_line(missing), **counts)
     return call.finish(EXIT_OK, "json", failed_step=None, error=None, **counts)
 
 

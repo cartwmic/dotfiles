@@ -375,25 +375,27 @@ class Movers(OpenItems):
         self.assertEqual((r.returncode, self.numbered(r.stdout)), (0, [(1, "unknown-ask")]))
         self.assertIn("   (no mover row)", r.stdout)
 
-    def test_a_missing_table_lists_every_gate_as_unknown_and_exits_1(self):
+    def test_a_missing_table_lists_every_gate_as_unknown_and_exits_2(self):
         cards = [card("k-one", "A decision?", run_id="run-c")]
         agent = gate("repair-stop-gaps-r1", "run-a", "Agent?", PLAN_CHOICES)
         self.fixture_with(decision=cards, all_items=cards + [agent, gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
         missing = str(self.tmp / "no-such-table.json")
         r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": missing})
-        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.returncode, 2, r.stderr)
         self.assertTrue(r.stdout.startswith("Gate table missing: " + missing), r.stdout)
         self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "repair-stop-gaps-r1"), (3, "approve-plan")])
         row = self.log_rows()[-1]
-        self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("table-missing", 1, "gate-table"))
+        self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("table-missing", 2, "gate-table"))
 
     def test_a_malformed_table_is_the_same_as_a_missing_one(self):
         bad = self.tmp / "bad.json"
         bad.write_text('{"gates": {"approve-plan": {"suffix": "", "mover": "boss", "pageBacked": true}}}', encoding="utf-8")
         self.fixture_with(all_items=[gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
         r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": str(bad)})
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 2)
         self.assertIn("Gate table missing", r.stdout)
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["exit"]), ("table-missing", 2))
 
     def test_json_lists_every_open_question_once_with_its_item_mover_and_complete_flag(self):
         c = card("k-one", "A decision?", run_id="run-c")
@@ -417,7 +419,7 @@ class Movers(OpenItems):
         plan = gate("approve-plan-o1", "run-p", "Plan?", PLAN_CHOICES, links=[])
         self.fixture_with(all_items=[plan])
         r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": "/nonexistent/gate-movers.json"}, args=["--json"])
-        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.returncode, 2, r.stderr)
         entry = json.loads(r.stdout)[0]
         self.assertEqual((entry["mover"], entry["pageBacked"], entry["complete"]), ("unknown", True, False))
         self.assertEqual((entry["also_recommended"], entry["folded_cards"]), ([], []))
@@ -427,17 +429,19 @@ class Movers(OpenItems):
         r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("t3 is down", r.stderr)
-        self.assertEqual(self.log_rows()[-1]["outcome"], "cli-error")
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["exit"]), ("cli-error", 1))
 
     def test_json_with_a_missing_table_is_a_list_of_unknown_movers_logged_table_missing_unlike_a_t3_failure(self):
         listed = gate("approve-plan", "run-json-miss", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/jm"}])
         self.fixture_with(all_items=[listed, card("k-json", "Pick?", run_id="run-card-json")])
         r = self.run_open_items(args=["--json"], env_extra={"GATE_MOVERS_PATH": str(self.tmp / "no-table.json")})
-        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.returncode, 2, r.stderr)
         entries = json.loads(r.stdout)
         self.assertEqual(sorted(e["mover"] for e in entries), ["card", "unknown"])
         self.assertTrue(all("item" in e for e in entries))
-        self.assertEqual(self.log_rows()[-1]["outcome"], "table-missing")
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["exit"]), ("table-missing", 2))
 
     def test_match_finds_the_gate_by_item_or_link_and_never_by_run_alone(self):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan"}])

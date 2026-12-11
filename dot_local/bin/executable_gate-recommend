@@ -60,7 +60,7 @@ def append_row(row):
 
 
 def open_entries():
-    """(entries, error). Entries from `open-items --json`; open-items exits 1 with its entries when the mover table is missing, so the entries are read whatever the exit code."""
+    """(entries, error). Entries from `open-items --json`; open-items exits 2 with its entries when the mover table is missing (1 means the read failed and nothing is printed), so the entries are read whatever the exit code."""
     try:
         done = subprocess.run([open_items_bin(), "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     except OSError as error:
