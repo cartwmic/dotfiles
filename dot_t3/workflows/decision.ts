@@ -122,6 +122,68 @@ export function judgeAnswer(value: unknown, choices: DecisionChoice[]): JudgedAn
   return { choice: given as string, reason: ownReason, ownReason, choiceValid: true, reasonMissing: needsReason && !hasReason, hasReason, rawChoice };
 }
 
+/** open-items: OPEN_ITEMS_BIN, else ~/.local/bin/open-items (HOME from the environment; no new import), else open-items on PATH. */
+function openItemsBin(): string {
+  const env = process.env.OPEN_ITEMS_BIN;
+  if (env) return env;
+  const home = process.env.HOME ?? "";
+  return home !== "" ? `${home}/.local/bin/open-items` : "open-items";
+}
+
+export interface ForwardInput {
+  runId: string;
+  key: string;
+  item: string;
+  links: Array<{ label: string; url: string }>;
+  choice: string;
+  text: string;
+  coordinatorId: string;
+  replyThreadId: string;
+}
+
+/**
+ * Forward a folded card's answer to the gate's run, by code (step 3 of gate movers). A card that matches no open owner gate writes nothing (mode `none`).
+ * A matched card whose reply thread is the Coordinator gets only the routing line (`route`: `reply` already sent the answer there). Any other reply thread
+ * gets the header, the decision-answer line and the answer text (`full`). A failure writes `card-answer-forward-failed`. It never throws.
+ */
+export async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
+  const fail = (detail: string) => {
+    appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forward-failed", card: p.runId, detail });
+    return { mode: "failed" };
+  };
+  try {
+    const match = await runCommand(openItemsBin(), ["--match"], { timeout: 30000, input: JSON.stringify({ runId: p.runId, item: p.item, links: p.links }) });
+    if (match.code !== 0) return fail(`open-items --match failed (exit ${match.code ?? "none"})`);
+    let found: any;
+    try {
+      found = JSON.parse(match.stdout);
+    } catch {
+      return fail("open-items --match printed no JSON");
+    }
+    if (!found || typeof found !== "object") return fail("open-items --match printed no object");
+    if (found.gate === null || found.gate === undefined || found.gate === "") return { mode: "none" };
+    if (typeof found.gate !== "string") return fail("open-items --match printed a gate that is not a key");
+    const gate: string = found.gate;
+    const at = gate.lastIndexOf(":");
+    if (at <= 0) return fail("gate key has no run id");
+    const gateRun = gate.slice(0, at);
+    const name = gate.slice(at + 1);
+    const sendLine = `decision-answer send --run ${gateRun} --wait ${name} --id ${p.key}-1 --choice ${p.choice} --reason-stdin`;
+    const route = p.replyThreadId !== "" && p.replyThreadId === p.coordinatorId;
+    if (p.coordinatorId === "") return fail("no coordinator thread id");
+    const message = route
+      ? `The card answer above (card ${p.runId}) is for gate ${gate}; deliver it once with: ${sendLine}`
+      : `Card ${p.runId} answers gate ${gate} (ask ${name}):\n${sendLine}\n${p.text}`;
+    const sent = await sendToThread(runCommand, p.coordinatorId, message);
+    if (!sent.ok) return fail(sent.detail);
+    const mode = route ? "route" : "full";
+    appendWorkflowRow({ workflow: "decision", run: p.runId, stage: "forward-gate", key: p.key, outcome: "card-answer-forwarded", card: p.runId, gate, mode });
+    return { mode };
+  } catch (error) {
+    return fail(String(error).slice(0, 200));
+  }
+}
+
 /** The one line the Coordinator receives. A flagged answer says so in words: the Coordinator must not act on it. The signalling thread's title goes on its OWN trailing line `(answered by <title>)` (`unknown` when T3 gave none), never inline after the reason, so a reason cannot imitate it. The line is always there. The title is cut at 80 characters. */
 export function replyText(key: string, j: JudgedAnswer, answeredBy = ""): string {
   const by = String(answeredBy).replace(/\s+/g, " ").trim().slice(0, BY_MAX);
@@ -299,6 +361,23 @@ workflow(
         if (!res.ok) row({ outcome: "reply-undelivered", detail: res.detail });
         return { ok: res.ok };
       }),
+    );
+    // Step 3 (gate movers): appended after `reply`, so a run journaled before it replays unchanged. A card about an open owner gate also reaches that gate's run.
+    yield* step(
+      "forward-gate",
+      { returns: Schema.Struct({ mode: Schema.String }) },
+      Effect.promise(() =>
+        forwardGateAnswer({
+          runId,
+          key,
+          item: itemKey,
+          links,
+          choice: given.choice,
+          text: given.text,
+          coordinatorId: thread.threadId,
+          replyThreadId,
+        }),
+      ),
     );
     return done("answered", given.choice);
   }),
