@@ -83,9 +83,7 @@ const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
-// The shipped steward-obligations row is off until 2026-12-10 20:00Z; scenarios run it on. Remove the replace when the row is switched back on.
-const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-runtime.yaml');
-fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-obligations:\n[\s\S]*?enabled:\s*)false/, '$1true'));
+const runtimeApprovalsPath = approvalsPath;
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
