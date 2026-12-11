@@ -174,4 +174,6 @@ Added after the dropped-asks check-in. Open first:
 
 New cases in `RunnerChildrenAndFixtures` (`test_hook.py`): helper child records with the runner pid exported; no `NOSKIP_ROOT` leaves imports as plain; a nested `-m unittest` from `setUpClass` writes no file; a fork inside a test writes nothing; an empty run writes no file; the `ci-par.py` listing command writes no file; the wrapper folder through a symlink and listed twice is hidden, both directly and through `ci-par-suites.py` and `ci-par-fork.py`.
 
+Run on kgate with no hook (`suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger`, job `20261211T103742Z-03b08c`, kgate `kgate-1796985462-4075022`, node `ubuntu-server-k8s-r730xd-1`): `Ran 188 tests`, `OK`, exit 0. That is the 180 of the C0 run plus the 8 new cases. This is a plain run, so it is not C0h (the hook's own tests under the hook), which is still manual.
+
 Not in the new cases: rule step 5 (b) and (c) as separate cases (the two parents are only checked through the one-file count in the probe case); cause 1 (c) as its own case (it is the first loop case of `test_a_python_that_never_imports_unittest...`).
