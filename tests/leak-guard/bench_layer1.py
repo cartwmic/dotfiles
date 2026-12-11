@@ -111,12 +111,20 @@ def cmd_make_terms(args):
     print("wrote %d terms (%d dot terms, shape %s); no generated word appears in the repo" % (TOTAL, args.dots, args.shape))
 
 
+def slow_lane(lines):
+    """(lines, bytes) of text with any byte outside printable ASCII 0x20-0x7e: the lines the guard's planned fast lane would not take."""
+    slow = [t for _, _, t, _ in lines if any(not 0x20 <= ord(c) <= 0x7E for c in t)]
+    return len(slow), sum(len(t.encode("utf-8")) for t in slow)
+
+
 def cmd_time(args):
     with open(args.terms) as f:
         terms = [l.rstrip("\n") for l in f if l.strip()]
     lg = load_guard()
-    hits, secs = layer1_time(lg, diff_lines(), terms)
-    print("terms %d, hits %d, layer1 %.2f s" % (len(terms), hits, secs))
+    lines = diff_lines()
+    hits, secs = layer1_time(lg, lines, terms)
+    n, b = slow_lane(lines)
+    print("terms %d, hits %d, layer1 %.2f s; slow lane (non-printable-ASCII lines): %d lines, %d bytes of %d lines" % (len(terms), hits, secs, n, b, len(lines)))
 
 
 def cmd_table(args):
@@ -124,6 +132,8 @@ def cmd_table(args):
     lines = diff_lines()
     nbytes = sum(len(t) + 1 for _, _, t, _ in lines)
     print("diff: %d added lines, %.2f MB, longest %d bytes" % (len(lines), nbytes / 1e6, max(len(t) for _, _, t, _ in lines)))
+    n, b = slow_lane(lines)
+    print("slow lane (non-printable-ASCII lines): %d lines, %d bytes" % (n, b))
     rng = random.Random(1)
     # Plain-only baseline, measured in full.
     plain_all = make_terms(11, 0, "A")

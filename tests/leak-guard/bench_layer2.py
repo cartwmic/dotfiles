@@ -54,6 +54,7 @@ def git(cwd, *args, check=True, env=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--exact-flags", action="store_true", help="no shim: the guard's own claude flags")
+    ap.add_argument("--context", default=CONTEXT, help="the context line the judge is given (default: a generic work-details line)")
     args = ap.parse_args()
     claude = shutil.which("claude")
     if not claude:
@@ -67,7 +68,7 @@ def main():
                        check=True, stdout=subprocess.DEVNULL)
         shutil.copy(terms, os.path.join(cfg, "terms"))
         with open(os.path.join(cfg, "context"), "w") as f:
-            f.write(CONTEXT + "\n")
+            f.write(args.context + "\n")
         env = dict(os.environ, LEAK_GUARD_CONFIG_DIR=cfg, XDG_STATE_HOME=state)
         remote, work = os.path.join(tmp, "remote.git"), os.path.join(tmp, "work")
         run(["git", "init", "-q", "--bare", remote])
@@ -108,7 +109,7 @@ def main():
             raise SystemExit("no pre-push record in the temp log; push exit %d" % push.returncode)
         e = pre[-1]
         print("flags: %s" % ("the guard's own" if args.exact_flags else "guard's flags minus --setting-sources (shim)"))
-        print("terms: 2119 made-up plain terms, none hit; diff: work-mac.jsonl + profiles.md, one commit")
+        print("terms: 2119 made-up plain terms, none hit; diff: work-mac.jsonl + profiles.md, one commit; context: %s" % ("default" if args.context == CONTEXT else "custom"))
         print("verdict=%s layer=%s findings=%s" % (e.get("verdict"), e.get("layer"), e.get("findings")))
         print("duration_s=%s claude_s=%s chunks=%s wall_s=%s push_exit=%d" % (e.get("duration_s"), e.get("claude_s"), e.get("chunks"), wall,
                                                                              push.returncode))
