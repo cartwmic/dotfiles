@@ -266,7 +266,9 @@ class GapSectionTest(unittest.TestCase):
     def test_the_gap_brief_takes_files_not_surface_rows(self):
         gap = DRAFTING.split("**Gap writer**", 1)[1].split("**Front writer**", 1)[0]
         brief = gap.split("4. The brief:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("`Files:` is block 1, plus a path", brief)
+        self.assertIn("`Files:` is the capped block 1, plus a path", brief)
+        self.assertRegex(gap, r"--gap-budget <gap budget>")
+        self.assertRegex(gap, r"lint_brief\.py brief\.md <repo> --max-files <gap budget / 10>")
         self.assertNotIn("block 2", brief)
         self.assertRegex(gap, r"the brief does not use it")
         self.assertRegex(gap, r"No block 1 \(the log row has `uncited_files` 0\) means skip")
