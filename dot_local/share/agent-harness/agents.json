@@ -79,21 +79,6 @@
       "note": "Seat none: its precheck (mistakes-report) is model-free and never wakes a model, so no seat is read."
     },
     {
-      "name": "steward-retro-principles",
-      "host": "agent-host",
-      "brain": "thread:steward-retro-principles",
-      "seat": "none",
-      "owner_repo": "cartwmic/dotfiles",
-      "triggers": [
-        {
-          "trigger": "workflow:steward-retro-principles",
-          "schedule": "daily 07:45",
-          "approval_row": "steward-retro-principles"
-        }
-      ],
-      "note": "Seat none: the whole run is model-free (git archive of origin/main, then rule_tiers.py report); it wakes no model. Its one message goes to the Coordinator thread, not to this brain."
-    },
-    {
       "name": "steward-retro-lead",
       "host": "agent-host",
       "brain": "thread:steward-retro-lead",
@@ -397,6 +382,11 @@
       "kind": "approval-row",
       "id": "link-renew-daily",
       "reason": "Deterministic T3 link renewal; no model call, no durable thread of its own."
+    },
+    {
+      "kind": "approval-row",
+      "id": "steward-retro-principles",
+      "reason": "Seat none: model-free weekly principles report (git archive of origin/main, then rule_tiers.py report). It wakes no model and has no thread of its own; its one message goes to the Coordinator thread."
     },
     {
       "kind": "approval-row",

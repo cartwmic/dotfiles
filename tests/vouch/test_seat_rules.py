@@ -591,7 +591,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         principles = [r for r in rows if r["file"] == rule_tiers.PRINCIPLES_FILE]
         self.assertEqual((line["total"], line["lag"], line["tags_in_files"]), (len(playbook), len(rule_tiers.lagging(playbook)), 0), line)
         self.assertEqual(line["principle_lag"], len(rule_tiers.lagging(principles)), line)
-        self.assertEqual(line["matrix"], rule_tiers.matrix(rows))
+        self.assertEqual(line["matrix"], rule_tiers.matrix([r for r in rows if r["file"] != rule_tiers.PRINCIPLES_FILE]))
         self.assertEqual(line["playbook_bytes"], sum(len((self.base / f).read_bytes()) for f in rule_tiers.PLAYBOOK_FILES), line)
         self.assertTrue(line["action_id"].startswith("report-") and line["ts"].endswith("Z") and isinstance(line["duration_ms"], int), line)
 
@@ -643,8 +643,8 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertTrue(any("A new principle" in p and "no label" in p for p in self.problems()), self.problems())
 
     def test_fault_p3_a_tier_1_to_3_principle_naming_a_missing_line_fails(self):
-        self.set_rule("DP-01", actual=3, should_be=3, enforcer="seats/builder.md:999999")
-        self.assertProblem("enforcer seats/builder.md:999999: the file has no such line")
+        self.set_rule("DP-01", actual=3, should_be=3, enforcer="dot_local/share/agent-harness/seats/builder.md:999999")
+        self.assertProblem("enforcer dot_local/share/agent-harness/seats/builder.md:999999: the file has no such line")
 
     def test_fault_p4_a_tier_2_principle_with_a_review_owning_check_fails(self):
         self.set_rule("DP-02", actual=2, should_be=2, enforcer="review:change-record principles row 2 (merge-gate.ts)")
@@ -666,7 +666,7 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertEqual(self.problems(), [])
 
     def test_a_tier_4_value_that_is_neither_review_nor_null_fails(self):
-        self.set_rule("DP-04", enforcer="seats/builder.md:3")
+        self.set_rule("DP-04", enforcer="dot_local/share/agent-harness/seats/builder.md:3")
         self.assertProblem("a tier 4 principle's enforcer is null or review:change-record principles row 4")
 
     def test_a_review_value_on_the_enforcement_section_fails(self):
@@ -678,15 +678,15 @@ class RuleTiersCatchBreaches(unittest.TestCase):
         self.assertProblem("names a playbook rule id or a path:line (got 'DP-03')")
 
     def test_a_tier_5_principle_with_a_missing_human_line_fails(self):
-        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:seats/builder.md:999999")
-        self.assertProblem("enforcer human:seats/builder.md:999999: the file has no such line")
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:dot_local/share/agent-harness/seats/builder.md:999999")
+        self.assertProblem("enforcer human:dot_local/share/agent-harness/seats/builder.md:999999: the file has no such line")
 
     def test_a_tier_5_principle_with_a_non_human_value_fails(self):
-        self.set_rule("DP-04", actual=5, should_be=5, enforcer="seats/builder.md:3")
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="dot_local/share/agent-harness/seats/builder.md:3")
         self.assertProblem("a tier 5 principle's enforcer is null or human:<step>")
 
     def test_a_tier_5_principle_with_a_valid_path_line_or_playbook_id_passes(self):
-        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:seats/builder.md:3")
+        self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:dot_local/share/agent-harness/seats/builder.md:3")
         self.assertEqual(self.problems(), [])
         self.set_rule("DP-04", actual=5, should_be=5, enforcer="human:S-SCOUT-01")
         self.assertEqual(self.problems(), [])

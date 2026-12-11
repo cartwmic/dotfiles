@@ -425,9 +425,8 @@ def report_text(rows, sidecar):
     lines += ["", "principles: %d   lag: %d   max_principle_lag: %s" % (len(principles), len(principle_lag), cap)]
     lines.append("principles actual tiers: %s   should_be tiers: %s" % (tier_counts(principles, "actual"), tier_counts(principles, "should")))
     for r in principles:
-        tag = "§%d" % r["number"] if r["number"] is not None else r["section"]
-        lines.append("  %s %s  actual=%d should=%d  check=%s%s" % (tag, r["section"] if r["number"] is not None else "", r["actual"], r["should"],
-                                                              r["enforcer"] or "none", " LAG" if r in principle_lag else ""))
+        label = "§%d %s" % (r["number"], r["section"]) if r["number"] is not None else r["section"]
+        lines.append("  %s  actual=%d should=%d  check=%s%s" % (label, r["actual"], r["should"], r["enforcer"] or "none", " LAG" if r in principle_lag else ""))
     unchecked = [("§%d" % r["number"]) if r["number"] is not None else r["section"] for r in principles if r["enforcer"] is None]
     lines.append("Principles: lag %d of cap %s; unchecked: %s" % (len(principle_lag), cap, ", ".join(unchecked) or "none"))
     if isinstance(cap, int) and not isinstance(cap, bool) and len(principle_lag) < cap:
