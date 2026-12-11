@@ -122,7 +122,7 @@ class Wrappers(unittest.TestCase):
         self.cache = self.tmp / "cache"
 
     def env(self, path):
-        env = {k: v for k, v in os.environ.items() if k not in ("NOSKIP_IN_TEST", "NOSKIP_JS_OUTER")}
+        env = {k: v for k, v in os.environ.items() if k not in ("NOSKIP_IN_TEST", "NOSKIP_RUNNER_PID", "NOSKIP_JS_OUTER")}
         env.update(PATH=path, NOSKIP_ROOT=str(self.tree), NOSKIP_OUT=str(self.out), FAKE_LOG=str(self.log), XDG_CACHE_HOME=str(self.cache))
         return env
 

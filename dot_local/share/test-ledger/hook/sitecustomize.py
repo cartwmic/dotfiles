@@ -1,7 +1,12 @@
 """test-ledger Python hook: records each unittest result as one row line in a row file.
 
-Loaded by Python at start-up when this folder is on PYTHONPATH (the cluster job sets it). Does nothing unless NOSKIP_ROOT
-(the repo folder) is set, and NOSKIP_IN_TEST is unset. The output folder is NOSKIP_OUT, or KGATE_OUT when NOSKIP_OUT is
+Loaded by Python at start-up when this folder is on PYTHONPATH (the cluster job sets it). At start-up it imports only os and sys.
+It does its work once a process imports unittest: that process is the runner. The runner then
+  - exports NOSKIP_RUNNER_PID=<its pid>, so every Python it starts is inert (a nested runner, a fixture child, a setup script);
+  - takes the wrapper folder off its own PATH, so a test sees the PATH it would see with no hook (cause 2 in docs/no-skip-gate.md);
+  - records each test's result.
+A Python that never imports unittest stays inert. It does nothing unless NOSKIP_ROOT (the repo folder) and an output folder are set,
+and NOSKIP_IN_TEST and NOSKIP_RUNNER_PID are unset. The output folder is NOSKIP_OUT, or KGATE_OUT when NOSKIP_OUT is
 unset: every kgate pod has KGATE_OUT=/out, so the hook needs NOSKIP_ROOT as its only switch on the cluster.
 
 Output: $NOSKIP_OUT (or $KGATE_OUT) /test-results/py-<pid>-<n>.jsonl, one file per unittest run in a process. Each file is row lines
@@ -13,18 +18,13 @@ A test whose result class reported no outcome (a subclass that skipped super()) 
 A SkipTest or error raised in setUpClass gives one row per test method of that class.
 """
 
-import atexit
-import functools
-import importlib.util
-import json
 import os
-import re
 import sys
-import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_BIN = os.path.join(_HERE, "bin")
 _STATE = {"depth": 0, "cur": None, "run": None, "seq": 0}
-_CLASS_HOOK = re.compile(r"^(setUpClass|tearDownClass) \((.+)\)$")
+_CLASS_HOOK = r"^(setUpClass|tearDownClass) \((.+)\)$"
 
 
 def _chain_system_sitecustomize():
@@ -35,6 +35,7 @@ def _chain_system_sitecustomize():
             continue
         candidate = os.path.join(base, "sitecustomize.py")
         if os.path.isfile(candidate):
+            import importlib.util
             spec = importlib.util.spec_from_file_location("_noskip_system_sitecustomize", candidate)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
@@ -47,6 +48,17 @@ def _dirs():
     if not root or not out:
         return None
     return os.path.realpath(root), os.path.realpath(out)
+
+
+def _inert():
+    """No switch, a test's own child, or a child of a runner: this process loads and writes nothing more."""
+    return _dirs() is None or bool(os.environ.get("NOSKIP_IN_TEST")) or bool(os.environ.get("NOSKIP_RUNNER_PID"))
+
+
+def _writes_here():
+    """Rows are written outside any test, or inside the test whose pid NOSKIP_IN_TEST names. A fork made inside a test does not write."""
+    marker = os.environ.get("NOSKIP_IN_TEST")
+    return not marker or marker == str(os.getpid())
 
 
 def _open_run(out):
@@ -66,6 +78,7 @@ def _open_run(out):
 
 
 def _finish_run():
+    import json
     run = _STATE["run"]
     if run is None or run["pid"] != os.getpid():
         return
@@ -86,6 +99,9 @@ def _relative_file(module_name, root):
 
 
 def _emit(test_id_base, test_module, result, reason, real_path, dirs):
+    import json
+    if not _writes_here():
+        return
     root, out = dirs
     rel = _relative_file(test_module, root)
     if rel is None:
@@ -113,7 +129,9 @@ def _set_result(cur, result, reason):
 
 def _class_rows(holder, result, reason, dirs):
     """setUpClass / tearDownClass raised: every test method of that class gets one row."""
-    match = _CLASS_HOOK.match(str(getattr(holder, "description", "")))
+    import re
+    import unittest
+    match = re.match(_CLASS_HOOK, str(getattr(holder, "description", "")))
     if not match:
         return
     dotted = match.group(2)
@@ -127,10 +145,20 @@ def _class_rows(holder, result, reason, dirs):
         _emit(f"{dotted}.{name}", module_name, result, reason, False, dirs)
 
 
-def _install():
-    # A process started inside a test (NOSKIP_IN_TEST set by startTest) writes nothing: fixture runs and nested runners.
-    if os.environ.get("NOSKIP_IN_TEST") or _dirs() is None:
+def _strip_wrappers():
+    """Take the wrapper folder off this process's PATH by realpath, wherever it is listed. runner.py puts it first; a test must not see it.
+    The shell keeps the wrappers, so node or bun that the shell starts are still recorded."""
+    if "PATH" not in os.environ:
         return
+    here = os.path.realpath(_BIN)
+    kept = [entry for entry in os.environ["PATH"].split(os.pathsep) if not (entry and os.path.realpath(entry) == here)]
+    os.environ["PATH"] = os.pathsep.join(kept)
+
+
+def _patch_unittest():
+    import atexit
+    import functools
+    import unittest
     base = unittest.TestResult
     originals = {name: getattr(base, name) for name in (
         "startTest", "stopTest", "stopTestRun", "addSuccess", "addSkip", "addFailure", "addError",
@@ -155,7 +183,7 @@ def _install():
         _STATE["depth"] += 1
         if _STATE["depth"] == 1:
             _STATE["cur"] = {"test": test, "result": None, "reason": ""}
-            os.environ["NOSKIP_IN_TEST"] = "1"
+            os.environ["NOSKIP_IN_TEST"] = str(os.getpid())
 
     def stop(self, test):
         dirs = _dirs()
@@ -228,5 +256,52 @@ def _install():
     atexit.register(_finish_run)
 
 
+def _activate():
+    """unittest has just loaded in this process, so this process is the runner. Only a process that started with the hook live gets here."""
+    sys.meta_path[:] = [finder for finder in sys.meta_path if not isinstance(finder, _UnittestWatcher)]
+    os.environ["NOSKIP_RUNNER_PID"] = str(os.getpid())
+    _strip_wrappers()
+    _patch_unittest()
+
+
+class _UnittestWatcher(object):
+    """A meta-path finder that waits for `import unittest`. It takes the real spec from the other finders, wraps that loader's
+    exec_module so the hook activates once unittest has loaded, and returns the spec unchanged. It imports nothing."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name != "unittest":
+            return None
+        spec = None
+        for finder in list(sys.meta_path):
+            if finder is self:
+                continue
+            find = getattr(finder, "find_spec", None)
+            if find is None:
+                continue
+            spec = find(name, path, target)
+            if spec is not None:
+                break
+        loader = getattr(spec, "loader", None)
+        if loader is None or not hasattr(loader, "exec_module"):
+            return None
+        real_exec = loader.exec_module
+
+        def exec_module(module):
+            real_exec(module)
+            _activate()
+
+        loader.exec_module = exec_module
+        return spec
+
+
+def _start():
+    if _inert():
+        return
+    if "unittest" in sys.modules:
+        _activate()
+        return
+    sys.meta_path.insert(0, _UnittestWatcher())
+
+
 _chain_system_sitecustomize()
-_install()
+_start()

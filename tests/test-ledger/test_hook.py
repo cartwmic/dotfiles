@@ -1,8 +1,8 @@
 """test-ledger Python hook (dot_local/share/test-ledger/hook/sitecustomize.py): the rows it writes, read back by ledger.read_rows.
 
 Each case writes a small fixture test module into a scratch repo folder, runs it in a child Python with the hook on
-PYTHONPATH and NOSKIP_ROOT / NOSKIP_OUT set, then reads the row files. The child clears NOSKIP_IN_TEST, because this
-suite may itself be running under the hook.
+PYTHONPATH and NOSKIP_ROOT / NOSKIP_OUT set, then reads the row files. The child clears NOSKIP_IN_TEST and NOSKIP_RUNNER_PID, because this
+suite may itself be running under the hook (a runner's NOSKIP_RUNNER_PID makes every child inert).
 
     python3 -m unittest discover -s tests/test-ledger -v
 """
@@ -57,6 +57,7 @@ def run_fixture(env_extra, drop_in_test=True):
     env = dict(os.environ)
     if drop_in_test:
         env.pop("NOSKIP_IN_TEST", None)
+        env.pop("NOSKIP_RUNNER_PID", None)
     env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "NOSKIP_OUT": out})
     env.update(env_extra)
     done = subprocess.run([sys.executable, "-m", "unittest", "fixture_mod"], cwd=root, env=env,
@@ -117,6 +118,7 @@ class HookOff(unittest.TestCase):
         Path(root, "fixture_mod.py").write_text(FIXTURE, encoding="utf-8")
         env = dict(os.environ)
         env.pop("NOSKIP_IN_TEST", None)
+        env.pop("NOSKIP_RUNNER_PID", None)
         env.pop("NOSKIP_OUT", None)
         env.pop("KGATE_OUT", None)  # a kgate pod sets this; with it gone there is no output folder at all
         env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root})
@@ -131,6 +133,7 @@ class HookOff(unittest.TestCase):
         Path(root, "fixture_mod.py").write_text(FIXTURE, encoding="utf-8")
         env = dict(os.environ)
         env.pop("NOSKIP_IN_TEST", None)
+        env.pop("NOSKIP_RUNNER_PID", None)
         env.pop("NOSKIP_OUT", None)
         env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "KGATE_OUT": out})
         subprocess.run([sys.executable, "-m", "unittest", "fixture_mod"], cwd=root, env=env,
@@ -145,6 +148,7 @@ class HookOff(unittest.TestCase):
         Path(root, "fixture_mod.py").write_text(FIXTURE, encoding="utf-8")
         env = dict(os.environ)
         env.pop("NOSKIP_IN_TEST", None)
+        env.pop("NOSKIP_RUNNER_PID", None)
         env.pop("NOSKIP_ROOT", None)
         env.pop("NOSKIP_OUT", None)
         env.update({"PYTHONPATH": str(HOOK), "KGATE_OUT": out})
