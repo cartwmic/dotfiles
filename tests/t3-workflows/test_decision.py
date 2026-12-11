@@ -78,6 +78,24 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
 });
 `, { mode: 0o755 });
 process.env.ASK_OWNER_T3_BIN = path.join(fdir, 't3');
+// open-items --match, which forward-gate runs on every answered card (step 3). A stand-in: its stdout and exit come from two files a test sets (default: no match, exit 0),
+// and each call is logged with its argv and stdin. Set as OPEN_ITEMS_BIN, so no run reaches the host's open-items.
+const mdir = fs.mkdtempSync(path.join(tmpRoot, 'match-'));
+const mout = path.join(mdir, 'out.txt');
+const mcode = path.join(mdir, 'code.txt');
+const mlog = path.join(mdir, 'calls.jsonl');
+fs.writeFileSync(mout, '{}');
+fs.writeFileSync(mcode, '0');
+fs.writeFileSync(path.join(mdir, 'open-items'), `#!${process.execPath}
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  fs.appendFileSync(${JSON.stringify(mlog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
+  process.stdout.write(fs.readFileSync(${JSON.stringify(mout)}, 'utf8'));
+  process.exit(Number(fs.readFileSync(${JSON.stringify(mcode)}, 'utf8')));
+});
+`, { mode: 0o755 });
+process.env.OPEN_ITEMS_BIN = path.join(mdir, 'open-items');
 // A second `t3` that records its argv and answers as T3 does for the commands the rules run (start: a waiting run; questions: none open;
 // signal: delivered). It is first on PATH; the decision commands are linked into the same folder and call it through DECISION_T3_BIN.
 const rdir = fs.mkdtempSync(path.join(tmpRoot, 'rule-t3-'));
@@ -197,6 +215,7 @@ sim.result = (runId) => recs.find((r) => r.id === runId).result;
 const fresh = () => {
   recs.length = 0; byKey.clear();
   fs.writeFileSync(flog, ''); setFail([]);
+  fs.writeFileSync(mout, '{}'); fs.writeFileSync(mcode, '0'); fs.writeFileSync(mlog, '');
   fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
   script.store.clear(); script.openCards.length = 0; asks.length = 0; script.timeoutAsks = new Set(); script.suspendAt = null; script.replayJournal = null; script.hasRawAnswer = false;
   sim.dedupe = true;
@@ -390,7 +409,107 @@ same(decRows().find((x) => x.outcome === 'answered').answeredBy, 'Decision inbox
 """
 
 
+# forward-gate (step 3): a card answer about an open owner gate also reaches the gate's run, by code. COORD is the Coordinator's thread (AGENT_COORDINATOR_THREAD_ID in fresh()).
+FORWARD = r"""
+const GATE = 'gate-run-9:gate-ask';
+const COORD = 'coord-thread';
+const SEND = 'decision-answer send --run gate-run-9 --wait gate-ask --id k1-1 --choice pick --reason-stdin';
+const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
+const stubCalls = () => (fs.existsSync(mlog) ? fs.readFileSync(mlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
+const coordLines = () => toThread(COORD).map((c) => c.stdin);
+
+// 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+const s1 = await sim.start('k1', base({ replyThreadId: COORD }));
+const q1 = sim.questions('decision')[0];
+await sim.signal(s1.runId, q1.name, `ans-${s1.runId}-1`, '{"choice":"pick","reason":"because"}');
+const c1 = coordLines();
+same(c1.length, 2, 'route: the Coordinator gets the reply and the routing line, nothing else');
+same(c1[0], 'Decision k1: pick. because' + BY, 'route: the answer once, from reply');
+same(c1[1], `The card answer above (card ${s1.runId}) is for gate ${GATE}; deliver it once with: ${SEND}`, 'route: the routing line');
+same(forwardRows().map((x) => [x.outcome, x.mode, x.card, x.gate]), [['card-answer-forwarded', 'route', s1.runId, GATE]], 'route: one forwarded row');
+same(stubCalls().map((c) => c.args), [['--match']], 'route: one match call');
+same(JSON.parse(stubCalls()[0].stdin).runId, s1.runId, 'route: the match gets the card run id');
+
+// 2. full: a different reply thread. The Coordinator gets the header, the send line and the answer text; a flagged answer keeps its flag and its last line.
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+const s2 = await sim.start('k1', base());
+const q2 = sim.questions('decision')[0];
+await sim.signal(s2.runId, q2.name, `ans-${s2.runId}-1`, '{"choice":"merge"}', { force: true });
+const c2 = coordLines();
+same(c2.length, 1, 'full: one message to the Coordinator');
+const lines2 = c2[0].split('\n');
+same(lines2[0], `Card ${s2.runId} answers gate ${GATE} (ask gate-ask):`, 'full: the header names the card, the gate and the ask');
+same(lines2[1], SEND.replace('--choice pick', '--choice merge'), 'full: the send line');
+if (!c2[0].includes('REASON MISSING')) fail(`full: the flag was lost: ${c2[0]}`);
+if (!c2[0].endsWith(BY)) fail(`full: the answer does not end in its answered-by line: ${c2[0]}`);
+same(toThread(REPLY).length, 1, 'full: the normal reply still goes to its own thread, once');
+same(forwardRows().map((x) => x.mode), ['full'], 'full: one forwarded row, mode full');
+
+// 3. none: nothing open matches the card. No forward row, no message.
+fresh();
+const s3 = await sim.start('k1', base({ replyThreadId: COORD }));
+const q3 = sim.questions('decision')[0];
+await sim.signal(s3.runId, q3.name, `ans-${s3.runId}-1`, '{"choice":"pick","reason":"because"}');
+same(forwardRows().length, 0, 'none: no forward row');
+same(coordLines().length, 1, 'none: only the reply');
+
+// 4. failure: --match exits 1. The forward writes card-answer-forward-failed; the normal reply still goes out.
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }), 1);
+const s4 = await sim.start('k1', base());
+const q4 = sim.questions('decision')[0];
+await sim.signal(s4.runId, q4.name, `ans-${s4.runId}-1`, '{"choice":"pick","reason":"because"}');
+same(forwardRows().map((x) => [x.outcome, x.card]), [['card-answer-forward-failed', s4.runId]], 'failure: one failed row, no -failed row for the reply');
+same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick. because' + BY], 'failure: the normal reply is still sent');
+
+// 5. failure: the Coordinator's thread refuses the send.
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+setFail([COORD]);
+const s5 = await sim.start('k1', base());
+const q5 = sim.questions('decision')[0];
+await sim.signal(s5.runId, q5.name, `ans-${s5.runId}-1`, '{"choice":"pick","reason":"because"}');
+same(forwardRows().map((x) => x.outcome), ['card-answer-forward-failed'], 'failed send: a failed row');
+same(toThread(REPLY).length, 1, 'failed send: the reply still goes out');
+"""
+
+# Replay: a run journaled before step 3 (every step up to reply, no forward-gate) resumes with no mismatch, runs forward-gate once and sends no second reply.
+FORWARD_REPLAY = r"""
+const GATE = 'gate-run-9:gate-ask';
+const COORD = 'coord-thread';
+const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
+const stubCalls = () => (fs.existsSync(mlog) ? fs.readFileSync(mlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
+fresh();
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+const s = await sim.start('k1', base());
+const q = sim.questions('decision')[0];
+await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason":"because"}');
+const old = JSON.parse(JSON.stringify(script.journal));
+if (!('forward-gate' in old) || !('reply' in old)) fail(`the answered run should journal reply and forward-gate: ${Object.keys(old)}`);
+delete old['forward-gate'];
+const before = { reply: toThread(REPLY).length, coord: toThread(COORD).length, calls: stubCalls().length, rows: forwardRows().length };
+const replayRec = { ...recs.find((r) => r.id === s.runId), journal: old, ended: false, card: null, result: null };
+await resume(replayRec, () => {});
+same(replayRec.result, { outcome: 'answered', key: 'k1', choice: 'pick' }, 'replay: no mismatch, the run ends answered');
+same(toThread(REPLY).length - before.reply, 0, 'replay: no second reply');
+same(toThread(COORD).length - before.coord, 1, 'replay: forward-gate ran once: one message to the Coordinator');
+same(stubCalls().length - before.calls, 1, 'replay: forward-gate ran once: one match call');
+same(forwardRows().length - before.rows, 1, 'replay: one forwarded row');
+"""
+
+
 class Decision(unittest.TestCase):
+    def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):
+        scenario("decision-forward-gate", FORWARD)
+
+    def test_a_run_journaled_before_forward_gate_replays_with_no_mismatch_and_forwards_once(self):
+        scenario("decision-forward-replay", FORWARD_REPLAY)
+
     def test_a_card_is_listed_answered_by_signal_and_the_answer_reaches_the_reply_thread_once(self):
         scenario("decision-happy", HAPPY)
 
