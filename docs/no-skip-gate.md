@@ -47,10 +47,21 @@ Exit codes: 0 pass, 1 fail, 2 usage error, 3 refused.
 `judge` and `gate` print one line on stdout:
 
 ```
-test-ledger: commit=<sha> suites=<all|list> nodes=<n> nodes_missing=<n> ran=<n> failed=<n> skipped=<n> skipped_approved=<n> not_run_anywhere=<n> silent_suites=<n|unchecked> list_size=<n> job_exit=<node>:<exit|timeout>,... wall_s=<s|unknown>
+test-ledger: run_id=<uuid> commit=<sha> suites=<all|list> nodes=<n> nodes_missing=<n> ran=<n> failed=<n> skipped=<n> skipped_approved=<n> not_run_anywhere=<n> silent_suites=<n|unchecked> list_size=<n> job_exit=<node>:<exit|timeout>,... wall_s=<s|unknown>
 ```
 
-`silent_suites=unchecked` means the run file has no `run_list`. `wall_s=unknown` means it has no `wall_s`. The per-node job log line is built (`hook/node_line.py`). The `workflows.jsonl` decision row is not built.
+`silent_suites=unchecked` means the run file has no `run_list`. `wall_s=unknown` means it has no `wall_s`. `run_id` is the run's uuid, the same one on the run file, the node lines, the decision row and the status log line.
+The per-node job log line is built (`hook/node_line.py`).
+
+## Decision row
+
+Each `judge` or `gate` decision appends one JSON line to `$XDG_STATE_HOME/agent-ops/workflows.jsonl` (default `~/.local/state/agent-ops/workflows.jsonl`):
+
+```
+{ts, action:"no-skip-gate", cmd:"judge|gate", run_id, caller, head, duration_ms, run_wall_s, outcome:"pass|fail|refused", not_run, list_size, nodes_done, nodes_missing:[...], tests:[test_id...], commit_line}
+```
+
+`caller` is `--caller` (default `cli`). `duration_ms` is the time the decision took. `not_run` is the count; `tests` names them. A refusal before the verdict (for example an unreadable run file) writes no row.
 
 ## Approvals file
 
@@ -68,19 +79,17 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 
 ## Not built
 
-- `kgate nodes` does not drop a node whose Ready condition is false (only `spec.unschedulable`).
 - Per-job kgate cancel on SIGTERM needs the pod id in the job log; a job that has not printed one yet is not cancelled.
-- The `workflows.jsonl` decision row.
 - The JS recording wrappers (`hook/bin/node`, `hook/bin/bun`).
 - The suite-scope check.
 - The writer of the `realpath-drop` accept record (merge-gate).
-- The `no-skip/passed` status post.
+- The `no-skip/passed` status post is built (`post_status`) but no full run can reach it yet: the suite-scope check still refuses every full run.
 - The merge-gate, bump script and `ci-main-status` steps.
 - The proposed first approved list. It needs a cluster run.
 
 ## Run list and nodes (part 1)
 
-- `kgate nodes` (read-only) prints the cluster's schedulable nodes kgate may use, one per line. It lists `get nodes` with `--field-selector=spec.unschedulable!=true`, minus `NEVER_NODES`, `OVERFLOW_NODES` and `PINNED_ONLY_NODES`. A failed read exits 69.
+- `kgate nodes` (read-only) prints the cluster's nodes kgate may use, one per line. It reads `get nodes -o json` and keeps a node only if it is Ready, not unschedulable, amd64 (the pod's arch rule), and has no NoSchedule or NoExecute taint other than `homelab.cartwmic.com/optional` (the pod's toleration). It then drops `NEVER_NODES`, `OVERFLOW_NODES` and `PINNED_ONLY_NODES`. omarchy is arm64 with a `homelab.cartwmic.com/omarchy` NoSchedule taint, so it is left out. A failed read, or no node left, exits 69.
 - The Linux run list is `dot_local/share/test-ledger/runlist.py` `linux_suites(text, tree_root)`. It reads every `python3 scripts/ci-par.py ... || status=1` command and every `unittest discover -s` line of the head's `scripts/ci-linux.sh` text. Flags and their values are never suites. A name that is not a folder, an unknown flag, or a command without `|| status=1` raises. `scripts/check-ci-coverage.py` uses the same module.
 
 ## Limits
