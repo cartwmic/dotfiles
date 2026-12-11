@@ -141,7 +141,7 @@ AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_
 # `python -m MODULE FILE...`: these modules only read or compile the files named after them, so the file's text is not the program that runs.
 # Every other module (unittest, pytest, pdb, runpy, ...) may run the file, so its text is still read as code. An unlisted module stays refused.
 READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes", "flake8", "mypy"})
-_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool"})   # write a file named on the command line, in the spaced (-m MOD) or attached (-mMOD) form
+_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool", "json"})   # `python -m json` runs json.tool on Python 3.14   # write a file named on the command line, in the spaced (-m MOD) or attached (-mMOD) form
 
 BROWSER_BINS = frozenset({
     "chrome", "Chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta",

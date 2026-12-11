@@ -50,6 +50,12 @@ class TamperCases(HookCase):
         self.assert_refused(self.run_command("python3 -m json.tool /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "json.tool output over the guard")
         self.assert_refused(self.run_command("python3 -mjson.tool /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "attached -mjson.tool output over the guard")
 
+    def test_the_json_package_alias_of_json_tool_can_not_write_over_the_live_guard(self):
+        """On Python 3.14 `python -m json IN OUT` is `json.tool IN OUT`."""
+        self.assert_refused(self.run_command("python3 -m json /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "json over the guard")
+        self.assert_refused(self.run_command("python3 -mjson /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "attached -mjson over the guard")
+        self.assert_allowed(self.run_command("python3 -m json /tmp/a.json /tmp/b.json"), "json between files elsewhere")
+
     def test_the_attached_module_form_is_judged_like_the_spaced_one(self):
         self.assert_refused(self.run_command("python3 -mcompileall ~/.local/share/agent-harness/hooks"), "attached compileall hooks dir")
         self.assert_refused(self.run_command("python3 -mpy_compile ~/.local/share/agent-harness/hooks/browse_only.py"), "attached py_compile live")
