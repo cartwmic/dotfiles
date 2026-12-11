@@ -472,25 +472,34 @@ class SearchToolHook(unittest.TestCase):
             ("glob ../**/*.py from proj", self.glob(proj, pattern="../**/*.py")),
             ("glob ${HOME}/**/*.py from proj", self.glob(proj, pattern="${HOME}/**/*.py")),
             ("glob $HOME/**/*.py from proj", self.glob(proj, pattern="$HOME/**/*.py")),
+            ("glob path proj, pattern ../** (walks home)", self.glob(proj, path=proj, pattern="../**/*.py")),
+            ("glob path proj, pattern ~/** (walks home)", self.glob(proj, path=proj, pattern="~/**/*.py")),
+            ("glob bare ~ pattern", self.glob(proj, pattern="~")),
+            ("glob bare $HOME pattern", self.glob(proj, pattern="$HOME")),
+            ("glob bare ${HOME} pattern", self.glob(proj, pattern="${HOME}")),
+            ("glob absolute home, no wildcard", self.glob(proj, pattern=self.home)),
         ]
         for hooks in (HOOKS, self.broken):
             for name, payload in allowed:
                 with self.subTest("allowed: " + name, hooks=hooks):
                     r = self.hook(payload, hooks=hooks)
                     self.assertEqual(r.returncode, 0, r.stderr)
-        for name, payload in refused:
-            with self.subTest("refused without bash_rules: " + name):
-                r = self.hook(payload, hooks=self.broken)
-                self.assertEqual(r.returncode, 2, r.stderr)
-                self.assertIn("git ls-files", r.stderr)
+            for name, payload in refused:
+                with self.subTest("refused: " + name, hooks=hooks):
+                    r = self.hook(payload, hooks=hooks)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn("git ls-files", r.stderr)
 
     def test_fallback_refusal_writes_its_guard_log_line(self):
         if os.path.exists(self.log):
             os.remove(self.log)
         proj = os.path.join(self.home, "proj")
-        self.assertEqual(self.hook(self.glob(proj, pattern="~/**/*.py"), hooks=self.broken).returncode, 2)
+        self.assertEqual(self.hook(self.glob(proj, pattern="~/**/*.py"), hooks=self.broken).returncode, 2)  # a pattern
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path=".."), hooks=self.broken).returncode, 2)  # a relative path
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), hooks=self.broken).returncode, 0)  # passes: no line
         lines = self.logged()
-        self.assertEqual([(line["rule"], line["tool"], line["cwd"], line["matched"]) for line in lines], [("home_search", "Glob", proj, "Glob")])
+        self.assertEqual([(line["rule"], line["action"], line["tool"], line["cwd"], line["matched"]) for line in lines],
+                         [("home_search", "refuse", "Glob", proj, "Glob"), ("home_search", "refuse", "Grep", proj, "Grep")])
 
 
 if __name__ == "__main__":

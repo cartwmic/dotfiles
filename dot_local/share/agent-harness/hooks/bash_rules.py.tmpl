@@ -166,7 +166,7 @@ import subprocess
 import sys
 from collections import namedtuple
 
-from refuse_pattern_kill import ASSIGN, HOME_SEARCH, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, shell_script, unwrap
+from refuse_pattern_kill import ASSIGN, HOME_SEARCH, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, home_search_refused, shell_script, unwrap
 import gh_surface as gs
 
 HOMELAB = "kubernetes-admin@kubernetes"
@@ -1988,18 +1988,10 @@ def _home_search_cmd(cmd, here, home, walk, ctx):
 
 
 def search_tool_refusal(tool, params, ctx):
-    """The refusal for the Glob or Grep tool whose search root is the home directory or above it, else None. `params` is the tool's input: `path` (the session directory when absent) and,
-    for Glob, a `pattern` that may start with an absolute directory."""
-    home = os.path.normpath((ctx.env or {}).get("HOME") or os.path.expanduser("~"))
-    roots = [params.get("path") or ctx.cwd]
-    pattern = params.get("pattern") if tool == "Glob" else None
-    if isinstance(pattern, str) and pattern.startswith(("/", "~", "$HOME", "${HOME}")) and not params.get("path"):
-        fixed = "$HOME" + pattern[len("${HOME}"):] if pattern.startswith("${HOME}") else pattern  # `${HOME}` is read as `$HOME` before the wildcard is looked for
-        roots = [os.path.dirname(re.split(r"[*?\[{]", fixed)[0] + "x")]  # the directory the pattern is fixed to before its first wildcard
-    for root in roots:
-        place = _resolve(root, ctx.cwd, home) if isinstance(root, str) else None
-        if place and _above_home(place, home):
-            return Matched(HOME_SEARCH % (tool + " over the home directory"), tool)
+    """The refusal for the Glob or Grep tool whose search root is the home directory or above it, else None. `params` is the tool's input (`path`, and for Glob a `pattern`).
+    The judge is refuse_pattern_kill.home_search_refused, the same one the hook's fallback runs, so the two never disagree."""
+    if home_search_refused(tool, params, ctx.cwd, ctx.env or {}):
+        return Matched(HOME_SEARCH % (tool + " over the home directory"), tool)
     return None
 
 

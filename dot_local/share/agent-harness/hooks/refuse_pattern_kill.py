@@ -636,16 +636,17 @@ HOME_SEARCH = (
 )  # bash_rules imports this text too: the fallback below refuses with the same message
 
 
-def home_search_fallback(tool, params, cwd, env):
-    """True when a Glob or Grep call is plainly at or above the home directory, judged without bash_rules (it runs only when bash_rules cannot load or errors).
-    The root is `path` (relative to the session directory `cwd`, `~` and `$HOME` expanded) or, with no `path`, `cwd`. A Glob `pattern` is judged by the directory its walk starts in: the directory holding its first wildcard
-    (`~/**/*.py` is home, `~/proj/**/*.py` is not), or the pattern itself when it has no wildcard. Home is the real `HOME`, so a home outside /home (macOS) is caught. Sessions with no `path` and a cwd at or above home are refused too."""
+def home_search_refused(tool, params, cwd, env):
+    """True when a Glob or Grep call searches the home directory or above it. This is the one judge: bash_rules.search_tool_refusal calls it, and so does search_tool_message when bash_rules cannot load or errors, so the two never disagree.
+    The root is `path` (`~`, `$HOME` and `${HOME}` expanded; a relative path joined to the session directory `cwd`, never to the hook's own directory), or `cwd` when there is no `path`. Home is the real HOME, so a home outside /home (macOS) is caught.
+    A Glob `pattern` also counts the directory its walk starts in: the directory holding its first wildcard (`~/**/*.py` is home, `~/proj/**/*.py` is not). With no wildcard, the directory holding the pattern's last name. A relative pattern is walked from the root too.
+    A malformed (non-text) `path` is refused: the search cannot be placed."""
     home = os.path.realpath(env.get("HOME") or os.path.expanduser("~"))
 
     def expand(text):
         for form in ("${HOME}", "$HOME"):
             if text == form or text.startswith(form + "/"):
-                text = home + text[len(form):]
+                text = home + text[len(form):]  # `${HOME}` before the wildcard is looked for, or its `{` would split the pattern
                 break
         if text == "~" or text.startswith("~/"):
             text = home + text[1:]
@@ -656,22 +657,25 @@ def home_search_fallback(tool, params, cwd, env):
         return target == "/" or home == target or home.startswith(target.rstrip("/") + "/")
 
     path = params.get("path")
-    root = os.path.join(cwd, expand(path)) if path else cwd  # os.path.join keeps an absolute path as it is and joins a relative one to the session directory, never to the hook's own
+    if path is not None and not isinstance(path, str):
+        return True
+    root = os.path.join(cwd, expand(path)) if path else cwd  # os.path.join keeps an absolute path as it is and joins a relative one to the session directory
     pattern = params.get("pattern") if tool == "Glob" else None
     if not isinstance(pattern, str) or not pattern:
         return above(root)
-    expanded = expand(pattern)  # expand `~`, `$HOME` and `${HOME}` before the wildcard is looked for, or `${HOME}` would split at its own `{`
+    expanded = expand(pattern)
     wildcard = re.search(r"[*?\[{]", expanded)
-    walk = os.path.dirname((expanded[:wildcard.start()] if wildcard else expanded) + "x")  # the directory holding the first wildcard's name (bash_rules takes the same directory)
+    fixed = expanded[:wildcard.start()] if wildcard else expanded
+    walk = os.path.dirname(fixed + "x")  # the directory holding the first wildcard's name, or the last name when there is none
     targets = [os.path.join(root, walk)]  # os.path.join keeps an absolute walk as it is
-    if path or not os.path.isabs(expanded):  # a path, or a relative pattern, is searched from the root; an absolute pattern is not searched from the session directory
+    if path or not os.path.isabs(expanded):  # a path, or a relative pattern, is walked from the root; an absolute pattern is not walked from the session directory
         targets.append(root)
     return any(above(target) for target in targets)
 
 
 def search_tool_message(raw):
-    """The refusal for a Glob or Grep call whose search root is the home directory or above it, else None. bash_rules decides it. If bash_rules cannot load or errors, the call is
-    refused only when home_search_fallback says it is plainly at or above the home; any other error allows it. A refusal writes its guard.jsonl line, as the other rules do."""
+    """The refusal for a Glob or Grep call whose search root is the home directory or above it, else None. bash_rules decides it. If bash_rules cannot load or errors, the same judge
+    (home_search_refused) decides it alone; if that errors too, the call is allowed. A refusal writes its guard.jsonl line, as the other rules do."""
     try:
         data = json.loads(raw)
         tool, cwd, params = data.get("tool_name"), data.get("cwd"), data.get("tool_input")
@@ -686,17 +690,16 @@ def search_tool_message(raw):
             sys.path.insert(0, here)
         import bash_rules
         found = bash_rules.search_tool_refusal(tool, params, bash_rules.Context(tool=tool, env=dict(os.environ), cwd=cwd))
-        message, matched = found, getattr(found, "matched", None) if found else None
     except Exception:
         try:
-            refused = home_search_fallback(tool, params, cwd, os.environ)
+            refused = home_search_refused(tool, params, cwd, os.environ)
         except Exception:
             refused = False
-        message, matched = (HOME_SEARCH % (tool + " over the home directory") if refused else None), (tool if refused else None)
-    if not message:
+        found = HOME_SEARCH % (tool + " over the home directory") if refused else None
+    if not found:
         return None
-    log_refusal("home_search", tool, os.environ, cwd, matched, None)
-    return message
+    log_refusal("home_search", tool, os.environ, cwd, tool, None)
+    return str(found)
 
 
 def main(argv):

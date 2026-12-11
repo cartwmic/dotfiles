@@ -3254,6 +3254,18 @@ class HomeSearch(unittest.TestCase):
                 self.assertIsNotNone(self.tool("Glob", {"pattern": pattern}))
         self.assertIsNone(self.tool("Grep", {"pattern": self.H + "/**/x"}))   # a Grep pattern is a regex, not a place
 
+    def test_a_glob_that_walks_to_the_home_by_its_pattern_or_its_path_is_refused_from_a_project(self):
+        proj = self.H + "/proj"
+        for params in ({"pattern": "../**/*.py"}, {"path": proj, "pattern": "../**/*.py"}, {"path": proj, "pattern": "~/**/*.py"},
+                       {"pattern": "~"}, {"pattern": "$HOME"}, {"pattern": "${HOME}"}, {"path": "..", "pattern": "x"}):
+            with self.subTest(params=params):
+                found = self.tool("Glob", params, proj)
+                self.assertIsNotNone(found)
+                self.assertEqual(found.matched, "Glob")
+        for params in ({"pattern": "~/proj/**/*.py"}, {"pattern": "*.py"}, {"path": proj, "pattern": "**/*.py"}):
+            with self.subTest(params=params):
+                self.assertIsNone(self.tool("Glob", params, proj))
+
     def test_the_glob_and_grep_tools_pass_under_a_directory_in_the_home(self):
         for name in ("Glob", "Grep"):
             for params, cwd in [({"pattern": "**/x.py"}, "/work"), ({"pattern": "x", "path": self.H + "/git/repo"}, "/work"), ({"pattern": "x", "path": "~/git/repo"}, "/work"),
