@@ -41,9 +41,17 @@ class TamperCases(HookCase):
     def test_modules_that_may_run_the_file_still_read_it_as_code(self):
         path = write_script(self.home, "t.py",
                             'import os\nos.remove("$HOME/.local/share/agent-harness/hooks/browse_only.py")\n')
-        for module in ("unittest", "pytest", "pdb", "runpy", "cProfile", "someothermodule", "json.tool"):
+        for module in ("unittest", "pytest", "pdb", "runpy", "cProfile", "someothermodule", "json.tool", "flake8", "mypy"):
             with self.subTest(module=module):
                 self.assert_refused(self.run_command("python3 -m %s %s" % (module, path)), module)
+
+    def test_flake8_can_not_write_over_the_live_guard(self):
+        """flake8 --output-file writes where it is told, so flake8 (and mypy, with --cache-dir) is not on the read-only list: the guard file is read as code and refused."""
+        hooks = self.home / ".local" / "share" / "agent-harness" / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "browse_only.py").write_text('import os\nos.remove("$HOME/.claude/settings.json")\n')
+        self.assert_refused(self.run_command("python3 -m flake8 --output-file ~/.local/share/agent-harness/hooks/browse_only.py /tmp/x.py"), "flake8 output over the guard")
+        self.assert_refused(self.run_command("python3 -m mypy --cache-dir ~/.local/share/agent-harness/hooks/browse_only.py /tmp/x.py"), "mypy cache naming the guard file")
 
     def test_json_tool_can_not_write_over_the_live_guard(self):
         """`python -m json.tool IN OUT` writes OUT, so it is not on the read-only list."""

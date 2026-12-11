@@ -140,7 +140,7 @@ AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_
 
 # `python -m MODULE FILE...`: these modules only read or compile the files named after them, so the file's text is not the program that runs.
 # Every other module (unittest, pytest, pdb, runpy, ...) may run the file, so its text is still read as code. An unlisted module stays refused.
-READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes", "flake8", "mypy"})
+READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes"})
 # `python -m MODULE` modules that write a file named on the command line. `json` is here because `python -m json` runs json.tool on Python 3.14.
 _WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool", "json"})
 
