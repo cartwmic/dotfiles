@@ -7,6 +7,7 @@ Run directly: python3 tests/fleet-view/test_fleet_view.py
 """
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_fleet-view"
+REAL_OPEN_ITEMS = ROOT / "dot_local/bin/executable_open-items"
 NOW = "2026-12-08T20:00:00Z"
 COORDINATOR = "mcp:coordinator"
 
@@ -130,14 +132,23 @@ class FleetView(unittest.TestCase):
     def oi_calls_made(self):
         return [json.loads(line) for line in self.oi_calls.read_text(encoding="utf-8").splitlines()] if self.oi_calls.exists() else []
 
-    def view(self, *args, projects="hq:scratch"):
-        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
-        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
+    def env(self, projects="hq:scratch", **extra):
+        """The environment of one run: the stand-in t3 and open-items, unless `extra` names others (the real open-items, in one test)."""
+        self.write_inputs()
         env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS=projects, FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
                    FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC",
                    FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),
                    GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"))
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False)
+        env.update(extra)  # a test may name another open-items, or the decision-answer and t3 stand-ins it runs
+        return env
+
+    def write_inputs(self):
+        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
+
+    def view(self, *args, projects="hq:scratch", env_extra=None):
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env(projects, **(env_extra or {})),
+                              check=False)
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -796,6 +807,8 @@ class NeedsWaitingStuck(unittest.TestCase):
     add_run = FleetView.add_run
     oi_calls_made = FleetView.oi_calls_made
     write_items = FleetView.write_items
+    env = FleetView.env
+    write_inputs = FleetView.write_inputs
 
     def sections(self, out):
         return {name: self.section(out, name) for name in ("Needs you", "Waiting", "Stuck")}
@@ -864,7 +877,7 @@ class NeedsWaitingStuck(unittest.TestCase):
         parts = self.sections(done.stdout)
         self.assertIn("- [r-g:repair-stop-gaps-r1] Repair? — mover unknown", parts["Stuck"])
         self.assertIn("- Gate table missing: /x", parts["Stuck"])
-        self.assertIn("[card r-c] Card", done.stdout)
+        self.assertIn("1. [card r-c] Card — rec: none — no link", parts["Needs you"])
         self.assertTrue(self.rows()[0]["gate_table_missing"])
 
     def test_a_failed_open_items_json_lists_every_question_under_stuck_and_nulls_the_duplicates(self):
@@ -910,13 +923,10 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertEqual(len(self.oi_calls_made()), 2)
         self.assertEqual(self.rows()[0]["door"], "gate-measures")
         self.assertEqual(len(self.rows()), 1)
-        failed = self.view("--gate-measures")
         self.oi["measures"] = {"exit": 1, "stdout": ""}
-        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
         bad = self.view("--gate-measures")
         self.assertEqual(bad.returncode, 1)
         self.assertIsNone(self.rows()[-1]["gate_missed"])
-
 
     def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),
@@ -994,6 +1004,70 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-p", "page-ask", "Read the page?", page=True)])
         done = self.view()
         self.assertIn("1. [r-p:page-ask] Read the page? — rec: none — page: not given", done.stdout)
+
+    def test_a_needs_you_gate_line_shows_its_recommendation_also_and_link(self):
+        gate = gate_entry("r-g", "ask", "Owner?", links=["https://x/p"], recommendation="A")
+        gate["also_recommended"] = [{"text": "B"}]
+        self.oi["json"]["stdout"] = json.dumps([gate])
+        done = self.view()
+        self.assertIn("1. [r-g:ask] Owner? — rec: A; also: B — https://x/p", done.stdout)
+
+    def test_an_agent_gate_waits_at_3_hours_and_is_stuck_at_5(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-w", "agent-ask", "Wait?", mover="agent", asked="2026-12-08T17:00:00Z"),
+                                                 gate_entry("r-s", "agent-ask", "Stuck?", mover="agent", asked="2026-12-08T15:00:00Z")])
+        parts = self.sections(self.view().stdout)
+        self.assertEqual(parts["Waiting"][1], "- [r-w:agent-ask] waiting on (thread unknown)")
+        self.assertEqual(parts["Stuck"][1], "- [r-s:agent-ask] waiting on (thread unknown) — age 5h, over 4 h")
+
+    def test_a_card_matched_to_an_unknown_mover_gate_stays_under_needs_you_in_full(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "repair", "Repair?", mover="unknown"),
+                                                 card_entry("r-c", "Card for the repair", "r-g:repair", links=["https://x/c"], recommendation="go")])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:repair", "rule": "item"})}
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertIn("1. [card r-c] Card for the repair — rec: go — https://x/c", parts["Needs you"])
+        self.assertIn("- [r-g:repair] Repair? — mover unknown", parts["Stuck"])
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_needs_you_above_with_the_table_missing_and_the_real_open_items_shows_each_handle_once_across_both(self):
+        """The general check-in: the real open-items text list, then fleet view with --needs-you-above, over the same questions. The
+        stand-ins are only t3 (the same fake as above) and decision-answer (a one-card printer). Without the flag fleet view repeats the
+        handles; with it, each handle is in exactly one of the two outputs."""
+        self.add_run(run("r-c", "decision", "card", status="waiting"))
+        self.replies["workflow questions"] = [
+            {"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T18:00:00Z", "request": {"title": "Owner?", "links": []}},
+            {"runId": "r-u", "name": "repair-stop-gaps-r1", "askedAt": "2026-12-08T17:00:00Z", "request": {"title": "Repair?", "links": []}},
+            {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}},
+        ]
+        stub = self.dir / "decision-answer"
+        stub.write_text("#!/bin/sh\nprintf '1. Card?\\n   runId: r-c   name: card\\n'\n", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        real = {"FLEET_VIEW_OPEN_ITEMS": str(REAL_OPEN_ITEMS), "DECISION_T3_BIN": str(self.t3), "OPEN_ITEMS_DECISION_ANSWER_BIN": str(stub),
+                "DECISION_CLI_LOG": str(self.dir / "decision-cli.jsonl"), "XDG_STATE_HOME": str(self.dir / "xdg")}
+        listed = subprocess.run([str(REAL_OPEN_ITEMS)], capture_output=True, text=True, env=self.env(**real), check=False)
+        self.assertIn(listed.returncode, (0, 2), listed.stderr)
+        self.assertIn("Gate table missing:", listed.stdout)
+        gates = re.findall(r"^\d+\. \[([^\]]+)\]", listed.stdout, re.M)
+        gate_runs = {g.split(":")[0] for g in gates}
+        cards = ["card " + run_id for run_id in re.findall(r"^   runId: (\S+)", listed.stdout, re.M) if run_id not in gate_runs]  # a gate has a footer too
+        self.assertEqual((gates, cards), (["r-g:ask", "r-u:repair-stop-gaps-r1"], ["card r-c"]))
+        open_items_handles = gates + cards
+
+        plain = self.view(env_extra=real)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("[r-g:ask]", plain.stdout)  # without the flag fleet view prints the same handles again
+        self.assertIn("[card r-c]", plain.stdout)
+
+        flagged = self.view("--needs-you-above", env_extra=real)
+        self.assertEqual(flagged.returncode, 0, flagged.stderr)
+        parts = self.sections(flagged.stdout)
+        self.assertEqual(parts["Needs you"][1], "1 listed above by open-items.")
+        self.assertIn("- 2 gates with mover unknown: listed above by open-items", parts["Stuck"])
+        self.assertIn("- Gate table missing: %s" % (self.dir / "gate-movers.json"), parts["Stuck"])
+        view_handles = re.findall(r"\[([^\]]+)\]", flagged.stdout)
+        self.assertEqual(view_handles, [])
+        self.assertEqual(sorted(open_items_handles), sorted(set(open_items_handles)))
+        self.assertEqual(self.rows()[-1]["gate_duplicates_top_block"], 0)
 
 if __name__ == "__main__":
     unittest.main()
