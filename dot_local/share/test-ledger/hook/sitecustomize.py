@@ -1,7 +1,8 @@
 """test-ledger Python hook: records each unittest result as one row line in a row file.
 
-Loaded by Python at start-up when this folder is on PYTHONPATH (the cluster job sets it). Does nothing unless both
-NOSKIP_ROOT (the repo folder) and NOSKIP_OUT (the job's output folder) are set, and NOSKIP_IN_TEST is unset.
+Loaded by Python at start-up when this folder is on PYTHONPATH (the cluster job sets it). Does nothing unless NOSKIP_ROOT
+(the repo folder) is set, and NOSKIP_IN_TEST is unset. The output folder is NOSKIP_OUT, or KGATE_OUT when NOSKIP_OUT is
+unset: every kgate pod has KGATE_OUT=/out, so the hook needs NOSKIP_ROOT as its only switch on the cluster.
 
 Output: $NOSKIP_OUT/test-results/py-<pid>-<n>.jsonl, one file per unittest run in a process. Each file is row lines
     {"test_id": "<file relative to NOSKIP_ROOT>::<unittest id>", "result": "passed|failed|skipped|unrecorded",
@@ -42,7 +43,7 @@ def _chain_system_sitecustomize():
 
 def _dirs():
     root = os.environ.get("NOSKIP_ROOT")
-    out = os.environ.get("NOSKIP_OUT")
+    out = os.environ.get("NOSKIP_OUT") or os.environ.get("KGATE_OUT")
     if not root or not out:
         return None
     return os.path.realpath(root), os.path.realpath(out)

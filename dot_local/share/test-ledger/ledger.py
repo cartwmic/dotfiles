@@ -187,11 +187,15 @@ def judge(run, node_rows, raw_entries, today):
             approved.append({"test_id": test_id, "slug": slug})
 
     timed_out = [job for job in run.get("jobs", []) if job.get("state") == "timeout"]
+    job_exit = ",".join(
+        f"{job.get('node')}:{'timeout' if job.get('state') == 'timeout' else job.get('exit')}"
+        for job in run.get("jobs", [])
+    )
     commit_line = (
         f"test-ledger: commit={run.get('commit')} suites={run.get('suites')} nodes={len(node_rows)} "
         f"nodes_missing={len(timed_out)} ran={ran} failed={len(failed)} "
         f"skipped={len(skipped)} skipped_approved={len(approved)} not_run_anywhere={len(not_run)} "
-        f"list_size={len(valid)}"
+        f"list_size={len(valid)} job_exit={job_exit}"
     )
     return {
         "commit": run.get("commit"),
@@ -207,3 +211,41 @@ def judge(run, node_rows, raw_entries, today):
         },
         "commit_line": commit_line,
     }
+
+
+def explain(test_id, node_rows, raw_entries, pr, today):
+    """Why one test was or was not judged: its rows per node, and each list entry checked against it.
+
+    Same rules as judge(); read-only. Returns a dict, never a status.
+    """
+    rows = []
+    for node in sorted(node_rows):
+        for row in node_rows[node]:
+            if row["test_id"] == test_id:
+                rows.append({"node": node, "result": row["result"], "reason": row.get("reason", "")})
+    valid, invalid = check_entries(raw_entries, pr, today)
+    checks = []
+    for entry in valid:
+        if not any(fnmatch.fnmatchcase(test_id, glob) for glob in entry["tests"]):
+            checks.append({"slug": entry["slug"], "covers": False, "why": "no tests glob matches this id"})
+        elif entry["skip_re"] is not None and not any(
+            entry["skip_re"].search(r["reason"]) for r in rows if r["result"] in SKIP_LIKE
+        ):
+            checks.append({"slug": entry["slug"], "covers": False,
+                           "why": "skip_reason regex matches none of its skip reasons"})
+        else:
+            checks.append({"slug": entry["slug"], "covers": True, "why": "covers"})
+    for item in invalid:
+        checks.append({"slug": item["slug"], "covers": False, "why": "not valid: " + item["why"]})
+    results = {r["result"] for r in rows}
+    if not rows:
+        verdict = "no rows: not judged"
+    elif "passed" in results:
+        verdict = "passed on some node: run, not judged as missing"
+    elif "failed" in results:
+        verdict = "failed rows only: not judged by this gate"
+    else:
+        slug = covering_slug(test_id, [(r["node"], r["result"], r["reason"]) for r in rows], valid)
+        verdict = (f"skipped on every node, covered by {slug}" if slug else
+                   "not run: skipped or unrecorded on every node and no valid entry covers it")
+    return {"test_id": test_id, "verdict": verdict, "rows": rows, "entries": checks}

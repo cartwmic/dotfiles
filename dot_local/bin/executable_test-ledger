@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""test-ledger judge --run RUNFILE [--list LISTFILE] [--today YYYY-MM-DD]
+"""test-ledger judge|gate|explain --run RUNFILE [--list LISTFILE] [--today YYYY-MM-DD]
 
 Reads the row files that a cluster run wrote (kgate's job output, under $XDG_STATE_HOME/kgate/<job_id>.out/test-results/)
 for the jobs in RUNFILE, and judges them with dot_local/share/test-ledger/ledger.py. Prints one JSON object on stdout.
 Posts no status and writes no record.
 
-Exit: 0 pass (no test ran nowhere, every list entry valid), 1 fail (names them), 2 usage error, 3 refused (the run
-cannot be trusted; the JSON holds "refused").
+  judge    the rule, for any run. Exit 0 pass, 1 fail (names the tests), 3 refused.
+  gate     judge, plus the rule for what may be certified. A selective run (suites is a list) exits 0 or 1 and
+           posts nothing. A full run (any other suites value) always exits 3 for now: the approval-record checks,
+           silent-suite check, suite-scope check and the no-skip/passed status post are not built, so nothing may pass.
+           gate has no --proposed-as-covering: the proposed list is for judge only.
+  explain  one test's rows per node, and each list entry checked against it, with why it did or did not cover it.
 
-The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py),
-but no cluster job starts it yet, and the JS wrappers are not built.
-Not built yet: the run that writes RUNFILE (and starts the hook on each node), the `gate` and `explain` subcommands, the
-JS wrappers, the approval-record checks, the commit-status post, the merge-gate hook-up.
+Exit: 0 pass, 1 fail, 2 usage error, 3 refused (the run cannot be trusted; the JSON holds "refused").
+
+Not built yet: the run that writes RUNFILE (it starts the hook on each node: `kgate nodes` and `test-ledger run`), the JS
+wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the approval-record checks, the silent-suite and suite-scope
+checks, the no-skip/passed status post, the merge-gate hook-up, the per-node job log line and the workflows.jsonl row.
+The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py)
+and reads KGATE_OUT when NOSKIP_OUT is unset, but no cluster job sets NOSKIP_ROOT or PYTHONPATH yet, so nothing records.
 """
 import argparse
 import datetime
@@ -23,6 +30,13 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "share", "test-ledger"))
 import ledger  # noqa: E402
+
+MISSING_FOR_FULL_RUN = [
+    "approval records: entries are not yet checked against no-skip-approvals.jsonl",
+    "silent-suite check: a suite that ran but recorded no rows is not yet caught",
+    "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
+    "status post: no-skip/passed is not posted, so nothing can merge on it",
+]
 
 
 def state_root():
@@ -60,31 +74,68 @@ def read_entries(path):
     return entries
 
 
+def load(args, today):
+    """Read the run file and its rows, and judge them. Returns (run, node_rows, judgement)."""
+    try:
+        with open(args.run, encoding="utf-8") as f:
+            run = json.load(f)
+    except (OSError, ValueError) as err:
+        raise ledger.Refused(f"run file {args.run} cannot be read: {err}")
+    node_rows = read_node_rows(run)
+    result = ledger.judge(run, node_rows, read_entries(args.list), today)
+    result["nodes_done"] = len(node_rows)
+    result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if j.get("state") == "timeout"]
+    return run, node_rows, result
+
+
+def emit(doc):
+    print(json.dumps(doc, indent=2, sort_keys=True))
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="test-ledger")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    judge = sub.add_parser("judge")
-    judge.add_argument("--run", required=True)
-    judge.add_argument("--list")
-    judge.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
+    for name in ("judge", "gate"):
+        p = sub.add_parser(name)
+        p.add_argument("--run", required=True)
+        p.add_argument("--list")
+        p.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
+    explain = sub.add_parser("explain")
+    explain.add_argument("--run", required=True)
+    explain.add_argument("--list")
+    explain.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
+    explain.add_argument("test_id")
     args = parser.parse_args(argv)
 
     today = datetime.date.fromisoformat(args.today) if args.today else datetime.datetime.now(datetime.timezone.utc).date()
     try:
-        try:
-            with open(args.run, encoding="utf-8") as f:
-                run = json.load(f)
-        except (OSError, ValueError) as err:
-            raise ledger.Refused(f"run file {args.run} cannot be read: {err}")
-        node_rows = read_node_rows(run)
-        result = ledger.judge(run, node_rows, read_entries(args.list), today)
-        result["nodes_done"] = len(node_rows)
-        result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if j.get("state") == "timeout"]
+        if args.cmd == "explain":
+            run, node_rows, _ = load(args, today)
+            doc = ledger.explain(args.test_id, node_rows, read_entries(args.list), run.get("pr"), today)
+            emit(doc)
+            return 0
+        run, node_rows, result = load(args, today)
     except (ledger.Refused, OSError) as err:
-        print(json.dumps({"refused": str(err)}, indent=2))
+        emit({"refused": str(err)})
         return 3
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["pass"] else 1
+
+    if args.cmd == "judge":
+        emit(result)
+        return 0 if result["pass"] else 1
+
+    # gate
+    if not result["pass"]:
+        result["gate"] = "blocked"
+        emit(result)
+        return 1
+    if isinstance(run.get("suites"), list):
+        # A selective run certifies nothing and posts nothing; its result is only the judgement.
+        result["gate"] = "selective run: no status is posted"
+        emit(result)
+        return 0
+    emit({"refused": "full run cannot be certified yet", "missing": MISSING_FOR_FULL_RUN,
+          "commit_line": result["commit_line"], "counts": result["counts"]})
+    return 3
 
 
 if __name__ == "__main__":

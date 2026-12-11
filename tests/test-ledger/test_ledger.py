@@ -182,7 +182,14 @@ class Commit(unittest.TestCase):
         }, [], TODAY)
         self.assertEqual(out["commit_line"],
                          "test-ledger: commit=228d982f suites=all nodes=2 nodes_missing=0 ran=3 failed=1 "
-                         "skipped=1 skipped_approved=0 not_run_anywhere=1 list_size=0")
+                         "skipped=1 skipped_approved=0 not_run_anywhere=1 list_size=0 job_exit=")
+
+    def test_commit_line_names_each_jobs_exit_and_timeouts(self):
+        out = ledger.judge({"commit": "228d982f", "pr": PR, "suites": "all", "jobs": [
+            {"node": "n1", "job_id": "j1", "state": "done", "exit": 1},
+            {"node": "n2", "job_id": "j2", "state": "timeout", "exit": None},
+        ]}, {"n1": [row("a::ok", "passed")]}, [], TODAY)
+        self.assertTrue(out["commit_line"].endswith("job_exit=n1:1,n2:timeout"), out["commit_line"])
 
 
 class Cli(unittest.TestCase):
@@ -286,3 +293,129 @@ class Cli(unittest.TestCase):
         code, out = self.judge(run, toml)
         self.assertEqual(code, 3)
         self.assertIn("cannot be read", out["refused"])
+
+
+class ScratchCli(unittest.TestCase):
+    """Scratch kgate output for the gate and explain subcommands (same layout as Cli)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+        self.env = dict(os.environ, XDG_STATE_HOME=str(self.state))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def job(self, job_id, text):
+        folder = self.state / "kgate" / f"{job_id}.out" / "test-results"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "py-1.jsonl").write_text(text, encoding="utf-8")
+
+    def write(self, name, doc):
+        path = Path(self.tmp.name) / name
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return str(path)
+
+    def cli(self, *args):
+        proc = subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True,
+                              env=self.env, timeout=60)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def run_file(self, suites, jobs):
+        return self.write("run.json", {"commit": "228d982f", "pr": PR, "suites": suites, "jobs": jobs})
+
+
+class Gate(ScratchCli):
+    def test_selective_run_that_passes_is_certified_only_as_a_judgement(self):
+        self.job("j1", rows_text([row("tests/a/test_x.py::T.ok", "passed")]))
+        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["gate"], "selective run: no status is posted")
+
+    def test_selective_run_with_an_unapproved_skip_exits_1(self):
+        self.job("j1", rows_text([row("tests/a/test_x.py::T.browser", "skipped", "no browser")]))
+        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["gate"], "blocked")
+        self.assertEqual([x["test_id"] for x in out["not_run"]], ["tests/a/test_x.py::T.browser"])
+
+    def test_full_run_is_refused_even_when_the_judgement_passes(self):
+        # Nothing may certify a full run yet: approval records, silent-suite, scope and the status post are not built.
+        self.job("j1", rows_text([row("a::ok", "passed")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 3)
+        self.assertIn("full run", out["refused"])
+        self.assertEqual(len(out["missing"]), 4)
+        self.assertIn("no-skip/passed", " ".join(out["missing"]))
+
+    def test_full_run_with_an_unapproved_skip_exits_1(self):
+        self.job("j1", rows_text([row("a::browser", "skipped", "no browser")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 1)
+
+    def test_missing_suites_field_is_treated_as_a_full_run(self):
+        self.job("j1", rows_text([row("a::ok", "passed")]))
+        run = self.write("run.json", {"commit": "228d982f", "pr": PR,
+                                      "jobs": [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}]})
+        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 3)
+
+    def test_gate_refuses_proposed_as_covering(self):
+        self.job("j1", rows_text([row("a::ok", "passed")]))
+        run = self.run_file(["a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        proc = subprocess.run([sys.executable, str(CLI), "gate", "--run", run, "--proposed-as-covering"],
+                              capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+
+
+class Explain(ScratchCli):
+    def test_rows_per_node_and_the_verdict(self):
+        self.job("j1", rows_text([row("a::browser", "skipped", "no browser")]))
+        self.job("j2", rows_text([row("a::browser", "passed")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0},
+                                    {"node": "n2", "job_id": "j2", "state": "done", "exit": 0}])
+        code, out = self.cli("explain", "--run", run, "a::browser", "--today", "2026-12-10")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["rows"], [{"node": "n1", "result": "skipped", "reason": "no browser"},
+                                       {"node": "n2", "result": "passed", "reason": ""}])
+        self.assertIn("passed on some node", out["verdict"])
+
+    def test_skipped_everywhere_and_no_entry_covers_it(self):
+        self.job("j1", rows_text([row("a::browser", "skipped", "no browser")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        _code, out = self.cli("explain", "--run", run, "a::browser", "--today", "2026-12-10")
+        self.assertIn("not run", out["verdict"])
+
+    def test_entry_that_covers_is_named_as_covering(self):
+        self.job("j1", rows_text([row("tests/mac/test_x.py::T.m", "skipped", "macOS only")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        toml = self.write("list.toml", '[[entry]]\nslug = "macos-only"\nreason = "macOS only"\n'
+                          'tests = ["tests/mac/*"]\ndecision = "merge-gate:dotfiles#1715/macos-only"\n'
+                          'ends = "2027-03-31"\n')
+        _code, out = self.cli("explain", "--run", run, "tests/mac/test_x.py::T.m", "--list", toml,
+                              "--today", "2026-12-10")
+        self.assertIn("covered by macos-only", out["verdict"])
+        self.assertEqual(out["entries"], [{"slug": "macos-only", "covers": True, "why": "covers"}])
+
+    def test_entry_whose_glob_misses_and_invalid_entry_are_both_named(self):
+        self.job("j1", rows_text([row("tests/mac/test_x.py::T.m", "skipped", "macOS only")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        toml = self.write("list.toml", '[[entry]]\nslug = "linux-only"\nreason = "x"\n'
+                          'tests = ["tests/linux/*"]\ndecision = "merge-gate:dotfiles#1715/linux-only"\n'
+                          'ends = "2027-03-31"\n'
+                          '[[entry]]\nslug = "macos-only"\nreason = "x"\ntests = ["tests/mac/*"]\n'
+                          'decision = "merge-gate:dotfiles#9999/macos-only"\nends = "2027-03-31"\n')
+        _code, out = self.cli("explain", "--run", run, "tests/mac/test_x.py::T.m", "--list", toml,
+                              "--today", "2026-12-10")
+        self.assertIn({"slug": "linux-only", "covers": False, "why": "no tests glob matches this id"}, out["entries"])
+        self.assertIn("decision names PR 9999", " ".join(e["why"] for e in out["entries"]))
+
+    def test_test_with_no_rows_is_not_judged(self):
+        self.job("j1", rows_text([row("a::ok", "passed")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        _code, out = self.cli("explain", "--run", run, "a::never_collected", "--today", "2026-12-10")
+        self.assertEqual(out["verdict"], "no rows: not judged")

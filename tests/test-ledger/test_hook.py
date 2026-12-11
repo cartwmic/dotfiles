@@ -117,10 +117,39 @@ class HookOff(unittest.TestCase):
         env = dict(os.environ)
         env.pop("NOSKIP_IN_TEST", None)
         env.pop("NOSKIP_OUT", None)
+        env.pop("KGATE_OUT", None)  # a kgate pod sets this; with it gone there is no output folder at all
         env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root})
         subprocess.run([sys.executable, "-m", "unittest", "fixture_mod"], cwd=root, env=env,
                        capture_output=True, text=True, timeout=120)
         self.assertFalse(any(Path(root).glob("**/test-results")))
+
+    def test_kgate_out_alone_receives_the_rows(self):
+        # Inside a kgate pod only KGATE_OUT is set; with NOSKIP_ROOT the rows land in KGATE_OUT, nowhere else.
+        root = tempfile.mkdtemp(prefix="noskip-hook-kgate-root-")
+        out = tempfile.mkdtemp(prefix="noskip-hook-kgate-out-")
+        Path(root, "fixture_mod.py").write_text(FIXTURE, encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("NOSKIP_IN_TEST", None)
+        env.pop("NOSKIP_OUT", None)
+        env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "KGATE_OUT": out})
+        subprocess.run([sys.executable, "-m", "unittest", "fixture_mod"], cwd=root, env=env,
+                       capture_output=True, text=True, timeout=120)
+        self.assertEqual(len(read_all_rows(out)), 5)
+        self.assertFalse(any(Path(root).glob("**/test-results")))
+
+    def test_kgate_out_without_noskip_root_writes_nothing(self):
+        # The pod-wide KGATE_OUT alone must not switch the hook on: ordinary kgate runs stay unrecorded.
+        out = tempfile.mkdtemp(prefix="noskip-hook-kgate-only-")
+        root = tempfile.mkdtemp(prefix="noskip-hook-kgate-only-root-")
+        Path(root, "fixture_mod.py").write_text(FIXTURE, encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("NOSKIP_IN_TEST", None)
+        env.pop("NOSKIP_ROOT", None)
+        env.pop("NOSKIP_OUT", None)
+        env.update({"PYTHONPATH": str(HOOK), "KGATE_OUT": out})
+        subprocess.run([sys.executable, "-m", "unittest", "fixture_mod"], cwd=root, env=env,
+                       capture_output=True, text=True, timeout=120)
+        self.assertFalse(Path(out, "test-results").exists())
 
 
 if __name__ == "__main__":
