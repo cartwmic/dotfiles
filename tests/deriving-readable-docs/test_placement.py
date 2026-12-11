@@ -3,6 +3,7 @@ puts each new line after its anchor and edits each PARTIAL line in place. The me
 Run: python3 -I tests/deriving-readable-docs/test_placement.py"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,6 +86,18 @@ class Repo(unittest.TestCase):
     def write(self, name, text):
         Path(self.work, name).write_text(text)
         return os.path.join(self.work, name)
+
+
+def log_rows():
+    """The runlog records the CLIs wrote in this test (they write under TEST_STATE)."""
+    path = Path(os.environ["TEST_STATE"], "deriving-readable-docs", "log.jsonl")
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+
+
+def not_kept(row):
+    """Turns the F1 row into an over-budget row: kept false, its anchor named by no kept row."""
+    if row["id"] == "F1":
+        row["kept"] = False
 
 
 class RoutingTest(Repo):
@@ -180,12 +193,28 @@ class MergeTest(Repo):
         self.assertEqual(lines[3], "The engine reads input `src/b.py:1`, plainly. [A4.eeee]")
         s = cli("stamp.py", a4)
         self.assertIn("0 lines stamped", s.stdout)
+        merge_row = [x for x in log_rows() if x["action"] == "coverage-merge"][-1]
+        self.assertEqual((merge_row["outcome"], merge_row["edited"], merge_row["inserted"], merge_row["at_end"]), ("ok", 1, 1, 0))
+        cov_row = [x for x in log_rows() if x["action"] == "coverage"][-1]
+        self.assertEqual((cov_row["outcome"], cov_row["partial_located"], cov_row["partial_unlocated"], cov_row["end_anchor"]), ("ok", 1, 0, 0))
 
-    def refused(self, cov_lines, stamp=True, repo=True):
+    def refused(self, cov_lines, reason, stamp=True, todo_edit=None):
+        """Runs the merge on input it must refuse: exit 1, the reason on stderr and in the log row, A<n>.md byte-identical."""
         a4, cov, todo = self.prepare(cov_lines) if stamp else self.prepare_unstamped(cov_lines)
+        if todo_edit:
+            data = json.loads(Path(todo).read_text())
+            for row in data["rows"]:
+                todo_edit(row)
+            Path(todo).write_text(json.dumps(data))
         before = Path(a4).read_text()
-        r = self.merge(a4, cov, todo, repo)
+        logged = len(log_rows())
+        r = self.merge(a4, cov, todo)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(reason, r.stderr)
         self.assertEqual(Path(a4).read_text(), before)
+        rows = log_rows()[logged:]
+        self.assertEqual([(x["action"], x["outcome"]) for x in rows], [("coverage-merge", "refused")])
+        self.assertIn(reason, rows[0]["reason"])
         return r
 
     def prepare_unstamped(self, cov_lines):
@@ -196,27 +225,65 @@ class MergeTest(Repo):
         return a4, cov, os.path.join(self.work, "coverage-first.json")
 
     def test_an_unstamped_cov_line_refuses_and_leaves_the_section_byte_identical(self):
-        r = self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd", "Plain new line."], stamp=False)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("no id", r.stderr)
+        self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd", "Plain new line."], "no id", stamp=False)
+
+    def test_a_cov_line_whose_id_is_only_a_new_row_anchor_is_refused_as_an_edit(self):
+        self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd", "Retries are capped `src/a.py:5`.",
+                      "The limit is five `src/a.py:5`. [A4.dddd]"], "not the anchor of a kept edit row")
 
     def test_a_marker_naming_an_edit_anchor_is_refused(self):
-        r = self.refused(["## A4 Engine", "#### @after A4.eeee", "Retries are capped `src/a.py:5`.", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]"])
-        self.assertEqual(r.returncode, 1)
+        self.refused(["## A4 Engine", "#### @after A4.eeee", "Retries are capped `src/a.py:5`.", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]"],
+                     "names no kept new row")
+
+    def test_a_marker_naming_a_not_kept_over_budget_anchor_is_refused(self):
+        self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd", "Retries are capped `src/a.py:5`."],
+                     "names no kept new row", todo_edit=not_kept)
+
+    def test_a_dangling_marker_before_an_edit_line_is_refused(self):
+        self.refused(["## A4 Engine", "#### @after A4.dddd", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]"], "dangling")
+
+    def test_a_dangling_marker_before_another_marker_is_refused(self):
+        self.refused(["## A4 Engine", "#### @after A4.dddd", "#### @end", "Retries are capped `src/a.py:5`."], "another marker follows")
 
     def test_a_dangling_marker_at_the_end_of_the_file_is_refused(self):
-        r = self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd"])
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("dangling", r.stderr)
+        self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd"], "dangling")
 
     def test_two_new_lines_under_one_marker_are_refused(self):
-        r = self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd", "One new line.", "Two new line."])
-        self.assertEqual(r.returncode, 1)
+        self.refused(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]", "#### @after A4.dddd", "One new line.", "Two new line."],
+                     "has no marker")  # one marker never covers two lines: the second has none directly before it
 
-    def test_merge_without_repo_is_bad_usage_and_exit_2(self):
+    def test_an_extra_heading_in_the_cov_file_is_refused(self):
+        self.refused(["## A4 Engine", "### Sub", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]"], "only heading")
+
+    def test_merge_without_repo_is_bad_usage_and_exit_2_and_is_logged_as_refused(self):
         a4, cov, todo = self.prepare(["## A4 Engine", "The engine reads input `src/b.py:1`, plainly. [A4.eeee]"])
+        logged = len(log_rows())
         r = self.merge(a4, cov, todo, repo=False)
         self.assertEqual(r.returncode, 2)
+        self.assertEqual([(x["action"], x["outcome"], x["reason"]) for x in log_rows()[logged:]], [("coverage-merge", "refused", "usage")])
+
+
+class MarkerWordsTest(Repo):
+    """check_citations.py blanks markers before its checks: a marker adds no word, so --max-words counts the same with or without it."""
+    PLAIN = "## A4 Engine\nOne two three four.\nFive six.\n"
+    MARKED = "## A4 Engine\nOne two three four.\n#### @after A4.dddd\nFive six.\n"
+
+    def budget(self, text, n):
+        doc = self.write("doc.md", text)
+        r = cli("check_citations.py", doc, self.repo, "--max-words", str(n))
+        return r, r.stdout + r.stderr
+
+    def words(self, text):
+        _, out = self.budget(text, 0)
+        m = re.search(r"(\d+) words, budget 0", out)
+        self.assertIsNotNone(m, out)
+        return int(m.group(1))
+
+    def test_a_marker_adds_no_word_under_max_words(self):
+        plain = self.words(self.PLAIN)
+        self.assertEqual(self.words(self.MARKED), plain)
+        _, out = self.budget(self.MARKED, plain)
+        self.assertNotIn("words, budget", out)
 
 
 class EndAnchorTest(Repo):

@@ -446,9 +446,10 @@ class StampAvoidFileTest(Fixture):
 GUARD_REPO = "def write(data):\n    if len(data) > 100:\n        return 0\n    return store(data)\n\n\ndef limit():\n    return 100\n"
 GUARD_A4 = "## A4 Storage\n\nA write is kept as is. `src/store.py:4` [A4.aaaa]\nThe limit is 100. `src/store.py:7-8` [A4.bbbb]\n"
 GUARD_COV = ("## A4 Storage\n\nThe limit is 100, and `limit()` returns it. `src/store.py:7-8` [A4.bbbb]\n"
+             "#### @after A4.aaaa\n"
              "A write over 100 bytes returns 0 and is not kept. `src/store.py:2-4`\n")
 GUARD_AUDIT = ('3 | assert: src/store.py:8 "return 100" | exits: none listed | callers: none found | found: nothing | result: HOLDS\n'
-               '4 | assert: src/store.py:3 "return 0" | exits: src/store.py:2 off the path: data is 100 bytes or less | callers: none found | found: nothing | result: HOLDS\n')
+               '5 | assert: src/store.py:3 "return 0" | exits: src/store.py:2 off the path: data is 100 bytes or less | callers: none found | found: nothing | result: HOLDS\n')
 GUARD_EVIDENCE = ('`src/store.py:8` | "return 100" | the limit value\n`src/store.py:3` | "return 0" | the size exit\n'
                   '`src/store.py:2` | "if len(data) > 100:" | the size test\n`src/store.py:4` | "return store(data)" | the kept path\n')
 
@@ -487,7 +488,7 @@ class GuardFlowTest(unittest.TestCase):
         stamped = self.script("stamp.py", "--avoid", str(self.a4), str(self.cov))
         self.assertEqual(stamped.returncode, 0, stamped.stdout)
         cov_lines = read(self.cov).split("\n")
-        new_id = re.search(r"\[A4\.\w+\]", cov_lines[3]).group(0)  # the MISSING line, the fourth
+        new_id = re.search(r"\[A4\.\w+\]", cov_lines[4]).group(0)  # the MISSING line: its marker is line 4, the line itself line 5
         self.assertNotIn(new_id, read(self.a4))  # an id the section does not use: the audit can rely on it
         sheet = self.script("check_citations.py", str(self.cov), str(self.repo), "--guards")
         self.assertEqual(sheet.returncode, 0, sheet.stdout)
@@ -501,10 +502,18 @@ class GuardFlowTest(unittest.TestCase):
         audit = self.script("check_citations.py", str(self.cov), str(self.repo), "--max-words", "100", "--max-sentence-words", "18",
                             "--audit", str(self.folder / "cov-A4" / "audit.md"))
         self.assertEqual(audit.returncode, 0, audit.stdout)
-        # the merge: the PARTIAL line replaces the one with its id, the new line is appended, the heading is not copied
-        a4 = read(self.a4).split("\n")
-        partial, new_line = cov_lines[2], cov_lines[3]
-        merged = "\n".join([a4[0], ""] + [partial if "[A4.bbbb]" in l else l for l in a4[1:] if l] + [new_line]) + "\n"
+        # the real merge: the new line goes after its anchor aaaa, the PARTIAL bbbb line is edited in place, the marker and the heading are not kept
+        todo = self.folder / "coverage-first.json"
+        todo.write_text(json.dumps({"rows": [
+            {"id": "F1", "kept": True, "section": "A4", "op": "new", "anchor": "A4.aaaa", "state": "MISSING"},
+            {"id": "F2", "kept": True, "section": "A4", "op": "edit", "anchor": "A4.bbbb", "state": "PARTIAL"}]}))
+        merge = self.script("coverage.py", "--merge", str(self.a4), str(self.cov), "--todo", str(todo), "--repo", str(self.repo))
+        self.assertEqual(merge.returncode, 0, merge.stdout + merge.stderr)
+        merged = read(self.a4)
+        lines = merged.split("\n")
+        self.assertEqual(lines[2:5], [a4_line for a4_line in ("A write is kept as is. `src/store.py:4` [A4.aaaa]", cov_lines[4], cov_lines[2])])
+        self.assertNotIn("@after", merged)
+        self.assertEqual(self.script("stamp.py", str(self.a4)).stdout.count("0 lines stamped"), 1)
         self.assertEqual(claims.appendix_problems(merged, str(self.repo)), ([], []))
         check_citations = load("check_citations")
         self.assertEqual(check_citations.guard_fails(merged, os.path.realpath(self.repo), read(guards), str(guards)), [])
