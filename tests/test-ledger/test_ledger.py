@@ -500,3 +500,17 @@ class EndedEarly(unittest.TestCase):
         out = ledger.judge(run_doc([]), {"n1": ledger.read_job_rows(str(ended))}, [entry()], TODAY)
         self.assertFalse(out["pass"])
         self.assertEqual(len(out["ended_early"]), 1)
+
+
+class EndedEarlyCli(ScratchCli):
+    """The judge subcommand on a run whose row file ended early: one JSON object on stdout, the ended_early field, and the plain-words
+    line in guidance (the JSON field, not stdout text)."""
+
+    def test_judge_names_the_ended_early_file_in_json_only(self):
+        self.job("j1", json.dumps({"kind": "start", "pid": 7}) + "\n" + json.dumps({"kind": "started", "test_id": "tests/a/test_x.py::T.ok"}) + "\n")
+        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code, out = self.cli("judge", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 1)
+        self.assertFalse(out["pass"])
+        self.assertEqual(out["ended_early"], [{"node": "n1", "file": "py-1.jsonl", "pid": 7, "last_test": "tests/a/test_x.py::T.ok"}])
+        self.assertIn("ended early: py-1.jsonl pid 7 last test tests/a/test_x.py::T.ok", out["guidance"])
