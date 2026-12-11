@@ -412,4 +412,13 @@ This round adds the mutation proof that round 7 left out: the rule-step-5 pins w
 - **Commit order.** Unchanged. A history rewrite would change the SHAs this file cites, so it is the lead's call. Reported to the lead by agent-report.
 - **Code.** No hook, wrapper or test changed in this round. `git diff --stat 731e1b087..HEAD -- dot_local` is still empty.
 
-Decisions: the mutation lives in a scratch commit on a detached temporary worktree, not on the branch; the scratch ref was never created, so there is nothing to delete; the pins are reported as failing under the mutation, and no test was patched.
+Checks at `a6ca9738c6cb4e6891e6d2b9552d0e14501ef6e2` (the final code and test tree; the only change since `1355314c6` is docs):
+
+| Check | Result | kgate job | run-and-wake job |
+|---|---|---|---|
+| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 206 tests, OK, exit 0; suite-receipt `PASSED` for tree `deeaba23bde9` | `kgate-1796991360-548378` | `20261211T121559Z-1ae906` |
+| C0h, `tests/test-ledger` under the hook (`test-ledger run --commit a6ca9738c6cb4e6891e6d2b9552d0e14501ef6e2 --suites` a one-line file, rendered kgate, `--remote` this worktree, `--out` a file) | ran 206, passed 206, failed 0, skipped 0, `ended_early=0`; `gate` exit 0, pass true; run id `12e232cf-5405-4f4d-85b5-dd57608cdc4f` | `kgate-1796991466-559422` | `20261211T121743Z-71a53b` |
+
+Two C0h tries gave no result. `20261211T121652Z-17b69b` was refused for a missing `--out`, before any kgate job. `20261211T121656Z-5c2ddb` ran the suite, then failed to write its run file because `--out` was a folder; it is not a result.
+
+Decisions: the mutation lives in a scratch commit on a detached temporary worktree, not on the branch; the scratch ref was never created, so there is nothing to delete; the pins are reported as failing under the mutation, and no test was patched; C1 to C4 were not rerun because no hook code changed since round 6; the commit order was left as it is.
