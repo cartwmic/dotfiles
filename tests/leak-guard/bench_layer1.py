@@ -15,7 +15,9 @@ import importlib.machinery
 import importlib.util
 import os
 import random
+import re
 import string
+import subprocess
 import sys
 import tempfile
 import time
@@ -88,9 +90,25 @@ def layer1_time(lg, lines, terms):
         return len(hits), round(time.time() - t0, 3)
 
 
+def repo_hits_words(terms):
+    """True if any 8-12 letter word of the terms appears in the tracked files (`git grep -i -F`). Prints nothing about the words."""
+    words = sorted({w for t in terms for w in re.findall(r"[a-z]{8,12}", t)})
+    with tempfile.TemporaryDirectory() as d:
+        pats = os.path.join(d, "words")
+        with open(pats, "w") as f:
+            f.write("\n".join(words) + "\n")
+        rc = subprocess.run(["git", "-C", REPO, "grep", "-q", "-i", "-F", "-f", pats], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if rc > 1:
+        raise SystemExit("git grep failed (exit %d); the word check did not run" % rc)
+    return rc == 0
+
+
 def cmd_make_terms(args):
-    write_terms(args.out, make_terms(args.seed, args.dots, args.shape))
-    print("wrote %d terms (%d dot terms, shape %s)" % (TOTAL, args.dots, args.shape))
+    terms = make_terms(args.seed, args.dots, args.shape)
+    if repo_hits_words(terms):
+        raise SystemExit("a generated word appears in the repo; pick another --seed")
+    write_terms(args.out, terms)
+    print("wrote %d terms (%d dot terms, shape %s); no generated word appears in the repo" % (TOTAL, args.dots, args.shape))
 
 
 def cmd_time(args):
