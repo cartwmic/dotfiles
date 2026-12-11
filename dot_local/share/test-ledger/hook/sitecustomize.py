@@ -4,7 +4,7 @@ Loaded by Python at start-up when this folder is on PYTHONPATH (the cluster job 
 (the repo folder) is set, and NOSKIP_IN_TEST is unset. The output folder is NOSKIP_OUT, or KGATE_OUT when NOSKIP_OUT is
 unset: every kgate pod has KGATE_OUT=/out, so the hook needs NOSKIP_ROOT as its only switch on the cluster.
 
-Output: $NOSKIP_OUT/test-results/py-<pid>-<n>.jsonl, one file per unittest run in a process. Each file is row lines
+Output: $NOSKIP_OUT (or $KGATE_OUT) /test-results/py-<pid>-<n>.jsonl, one file per unittest run in a process. Each file is row lines
     {"test_id": "<file relative to NOSKIP_ROOT>::<unittest id>", "result": "passed|failed|skipped|unrecorded",
      "reason": "...", "real_path": true|false}
 then one totals line {"kind": "totals", "rows": N}. The file is totalled in stopTestRun, or at exit if no run ended.
