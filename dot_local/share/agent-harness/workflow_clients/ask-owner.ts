@@ -324,6 +324,8 @@ export function loadGateMovers(file: string): Record<string, GateMoverRow> | nul
     if (!gates || typeof gates !== "object" || Array.isArray(gates)) return null;
     for (const [stem, row] of Object.entries(gates) as Array<[string, any]>) {
       if (!/^[a-z-]+$/.test(stem) || !row || typeof row.suffix !== "string" || !["owner", "agent", "card"].includes(row.mover) || typeof row.pageBacked !== "boolean") return null;
+      // Compile the rule here, so a bad suffix makes the table null (the ask still opens) instead of throwing later in gateMover. Same check as open-items' load_gate_movers.
+      new RegExp(`^(?:${stem}${row.suffix})$`);
     }
     return gates as Record<string, GateMoverRow>;
   } catch {

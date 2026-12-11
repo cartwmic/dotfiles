@@ -42,6 +42,15 @@ if args[:2] == ["workflow", "questions"]:
     payload = fx["decision"] if "--kind" in args else fx["all"]
     sys.stdout.write((payload if isinstance(payload, str) else json.dumps(payload)) + "\n")
     sys.exit(0)
+if args[:2] == ["workflow", "list"]:
+    # `workflow list --status <s>`: the runs T3 reports with that status (fixture "ended"; none by default). A fault "status:<s>" fails that read.
+    status = args[args.index("--status") + 1] if "--status" in args else ""
+    fault = fx.get("faults", {}).get("status:" + status)
+    if fault:
+        sys.stderr.write(fault["stderr"])
+        sys.exit(fault["exit"])
+    sys.stdout.write(json.dumps(fx.get("ended", {}).get(status, [])) + "\n")
+    sys.exit(0)
 sys.exit(2)
 '''
 
@@ -90,9 +99,11 @@ class OpenItems(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.t3_log = self.tmp / "t3-calls.jsonl"
 
-    def fixture_with(self, decision=(), all_items=(), faults=None, signal_reply=None):
-        """decision: the --kind decision list. all_items: the unfiltered list, or raw text to print as it is."""
+    def fixture_with(self, decision=(), all_items=(), faults=None, signal_reply=None, ended=None):
+        """decision: the --kind decision list. all_items: the unfiltered list, or raw text to print as it is. ended: {status: [runs]} for `workflow list --status`."""
         doc = {"decision": list(decision), "all": all_items if isinstance(all_items, str) else list(all_items), "faults": faults or {}}
+        if ended is not None:
+            doc["ended"] = ended
         if signal_reply is not None:
             doc["signal_reply"] = signal_reply
         self.fixture.write_text(json.dumps(doc), encoding="utf-8")
@@ -428,6 +439,38 @@ class Movers(OpenItems):
         r = self.run_open_items(args=["--match"], stdin="not json")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.log_rows()[-1]["outcome"], "match-error")
+
+
+class EndedRuns(OpenItems):
+    """Ended-status reads: a gate on a run T3 positively reports as ended is dropped; when a status read fails the gate stays, flagged."""
+
+    def gates_for(self, *runs):
+        return [gate("approve-plan", run, "Plan for %s" % run, PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/%s" % run}]) for run in runs]
+
+    def test_a_gate_on_a_cancelled_run_is_dropped_and_a_live_run_is_listed(self):
+        self.fixture_with(all_items=self.gates_for("run-gone", "run-live"), ended={"cancelled": [{"runId": "run-gone", "status": "cancelled"}]})
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("run-gone", r.stdout)
+        self.assertIn("runId: run-live", r.stdout)
+        self.assertEqual(self.log_rows()[-1]["gates"], 1)
+
+    def test_a_failed_status_read_keeps_the_gate_and_flags_it(self):
+        self.fixture_with(all_items=self.gates_for("run-a"), faults={"status:cancelled": {"exit": 2, "stderr": "boom\n"}})
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("runId: run-a", r.stdout)
+        self.assertIn("(run status unknown: kept open)", r.stdout)
+        entries = json.loads(self.run_open_items(args=["--json"]).stdout)
+        self.assertEqual([e.get("status_unknown") for e in entries], [True])
+
+    def test_a_waiting_run_past_the_500_start_cut_is_listed(self):
+        # The status reads name only other runs; the question list still names this one, so nothing ended drops it.
+        self.fixture_with(all_items=self.gates_for("run-old"), ended={"completed": [{"runId": "run-other", "status": "completed"}]})
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("runId: run-old", r.stdout)
+        self.assertNotIn("status unknown", r.stdout)
 
 
 if __name__ == "__main__":

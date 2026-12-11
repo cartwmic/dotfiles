@@ -266,6 +266,7 @@ def entry(question, table):
         "recommendation": recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None,
         "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
         "complete": bool(question_text) and (not page or bool(links)),
+        **({"status_unknown": True} if question.get("status_unknown") else {}),
     }
 
 
@@ -295,15 +296,51 @@ def match_card(card, gates):
 
 # ---- the commands ----
 
+ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled", "failed")
+
+
+def ended_run_ids():
+    """(run ids T3 positively reports as ended, any_read_failed). One `t3 workflow list --status <s> --json` per ended status: a status filter applies before T3's
+    500-start cut, so an old ended run is still found. A read that fails or does not print a JSON array sets any_read_failed and adds nothing."""
+    ended, failed = set(), False
+    for status in ENDED_STATUSES:
+        code, out, _ = run([t3_bin(), "workflow", "list", "--status", status, "--json"])
+        rows = parse_questions(out) if code == 0 else None
+        if rows is None:
+            failed = True
+            continue
+        ended.update(row["runId"] for row in rows if isinstance(row, dict) and isinstance(row.get("runId"), str))
+    return ended, failed
+
+
 def read_questions(call, **counts):
-    """(questions, None), or (None, exit code) after one `t3 workflow questions --json` failed: the failure is printed and logged."""
+    """(questions, None), or (None, exit code) after one `t3 workflow questions --json` failed: the failure is printed and logged.
+    A question whose run T3 positively reports as ended is dropped. If any ended-status read failed, every question that is left is kept and marked status_unknown."""
     code, out, err = run([t3_bin(), "workflow", "questions", "--json"])
     if code != 0:
         return None, fail(call, "t3", err or out or "t3 workflow questions failed with exit %s." % code, t3_exit=code, **counts)
     questions = parse_questions(out)
     if questions is None:
         return None, fail(call, "t3-parse", "t3 did not print workflow questions as a JSON array.", t3_exit=0, **counts)
-    return questions, None
+    ended, failed = ended_run_ids()
+    kept = []
+    for question in questions:
+        if usable(question) and isinstance(question.get("runId"), str) and question["runId"] in ended:
+            continue
+        if usable(question) and failed:
+            question["status_unknown"] = True
+        kept.append(question)
+    return kept, None
+
+
+def gate_note(item):
+    """The one-line note under a gate's number: no mover row, and a run whose status T3 could not confirm (kept open, never hidden)."""
+    notes = []
+    if item["mover"] is None:
+        notes.append("(no mover row)")
+    if item.get("status_unknown"):
+        notes.append("(run status unknown: kept open)")
+    return " ".join(notes) or None
 
 
 def text_mode(call, table, table_path):
@@ -318,7 +355,7 @@ def text_mode(call, table, table_path):
     gates = [(question, entry(question, table)) for question in questions if usable(question) and not is_card(question)]
     gates = [(question, item) for question, item in gates if item["mover"] in LISTED_MOVERS]
     card_count = count_cards(cards_text)
-    formatted = [format_gate(card_count + number, question, "(no mover row)" if item["mover"] is None else None) for number, (question, item) in enumerate(gates, 1)]
+    formatted = [format_gate(card_count + number, question, gate_note(item)) for number, (question, item) in enumerate(gates, 1)]
     counts = dict(cards=card_count, gates=len(gates), total=card_count + len(gates), decision_answer_exit=0, t3_exit=0)
     if table is None:
         missing = "Gate table missing: %s (every gate below has mover unknown)" % table_path

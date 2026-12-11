@@ -795,6 +795,20 @@ same(wrapperRows().find((r) => r.outcome === 'ask-notified').mover, null, 'the a
 delete process.env.GATE_MOVERS_PATH;
 """)
 
+    def test_a_table_with_a_bad_suffix_regex_is_malformed_and_never_throws_in_gate_mover(self):
+        scenario("gate-movers-bad-regex", r"""
+resetAll();
+const badRegex = path.join(tmpState, 'bad-regex-gate-movers.json');
+fs.writeFileSync(badRegex, JSON.stringify({ gates: { 'approve-merge': { suffix: '(', mover: 'owner', pageBacked: true } } }));
+process.env.GATE_MOVERS_PATH = badRegex;
+await probe(function* () { return yield* ao.askOwner('approve-merge', { title: 'Merge?' }, ctx); });
+same(asks.length, 1, 'the ask still opens');
+const movers = wrapperRows().filter((r) => r.outcome === 'gate-movers-missing');
+same(movers.map((r) => [r.ask, r.reason]), [['approve-merge', 'malformed']], 'a bad suffix is a malformed table, not a throw');
+same(wrapperRows().find((r) => r.outcome === 'ask-notified').mover, null, 'the ask row has mover null');
+delete process.env.GATE_MOVERS_PATH;
+""")
+
     def test_every_name_the_tree_can_give_has_a_shared_case(self):
         import json
 
