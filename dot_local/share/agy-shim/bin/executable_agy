@@ -33,6 +33,24 @@ fi
 AGY_SHIM_ACTIVE=1
 export AGY_SHIM_ACTIVE
 
+# T3 reads usage by running `agy usage --json` with HOME set to <profile>/usage-home. mise keeps its trust list, installs and config folder under $HOME, so there it
+# refused the global config ("not trusted"), exited 1 and agy never ran: T3 logged "Antigravity usage read failed" and showed no limits. Point mise at the real
+# home's folders (data, state, config, cache, system installs and shims) for that run only, unless the caller already set them; each such run is one `shim-usage-home` log line.
+case "${HOME:-}" in
+  */.t3/userdata/providers/antigravity/*/usage-home)
+    real_home=${HOME%%/.t3/userdata/*}
+    : "${MISE_DATA_DIR:=$real_home/.local/share/mise}"
+    : "${MISE_STATE_DIR:=$real_home/.local/state/mise}"
+    : "${MISE_CONFIG_DIR:=$real_home/.config/mise}"
+    : "${MISE_CACHE_DIR:=$real_home/.cache/mise}"
+    : "${MISE_SYSTEM_INSTALLS_DIR:=$real_home/.local/share/mise/installs}"  # Omarchy's /etc/mise file sets these two under "~", which mise expands against $HOME
+    : "${MISE_SYSTEM_SHIMS_DIR:=$real_home/.local/share/mise/shims}"
+    export MISE_DATA_DIR MISE_STATE_DIR MISE_CONFIG_DIR MISE_CACHE_DIR MISE_SYSTEM_INSTALLS_DIR MISE_SYSTEM_SHIMS_DIR
+    state="${XDG_STATE_HOME:-$real_home/.local/state}/antigravity-bridge"  # the real home's log, not the private one
+    log_line shim-usage-home "usage read: mise pointed at $real_home's folders"
+    ;;
+esac
+
 self=$(readlink -f "$0" 2>/dev/null || echo "$0")
 oldifs=$IFS
 IFS=:
