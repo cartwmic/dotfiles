@@ -2281,6 +2281,23 @@ class Black(unittest.TestCase):
         self.assertIn("memory_limit must be at least memory", done.stdout)
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
+    # --- kgate nodes
+
+    def test_nodes_lists_the_schedulable_nodes_minus_the_excluded_ones(self):
+        done = self.kgate("nodes", env={"FAKE_NODES": "ubuntu-server-k8s-agent-1 ubuntu-server-k8s-agent-2 ubuntu-server-k8s-agent-3 cartwmic-g14-wsl "
+                                                       "mac-mini-worker ubuntu-server-k8s-agent-4 ubuntu-server-k8s-master-1"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.stdout.split(), ["ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])
+        self.assertIn(["get", "nodes", "--field-selector=spec.unschedulable!=true", "-o", "name"], [c.get("kubectl") for c in self.calls()])
+
+    def test_nodes_that_cannot_be_read_is_69(self):
+        done = self.kgate("nodes", env={"FAKE_NODES_FAIL": "1"})
+        self.assertEqual(done.returncode, 69, done.stdout)
+
+    def test_nodes_takes_no_arguments(self):
+        done = self.kgate("nodes", "extra")
+        self.assertEqual(done.returncode, 64, done.stdout)
+
     # --- kgate cancel
 
     def active(self):

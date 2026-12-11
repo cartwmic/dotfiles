@@ -8,6 +8,7 @@ heavy-gate's command line (`--wait SECONDS -- CMD`) plus the profile and a few o
 
     kgate cancel [--wait SECONDS] JOB_ID      stop that one job (kgate's id or the run-and-wake id; exact match only)
     kgate cancel --list                       the jobs that are running now
+    kgate nodes                               read-only: the cluster's schedulable nodes kgate may use, one per line (NEVER/OVERFLOW/PINNED_ONLY left out)
     kgate cluster-setup NAME --from-context CTX   write a one-context kubeconfig and a cluster-file skeleton (once, for a profile with cluster = "NAME")
     kgate report [--days N] [--repo NAME] [--all] [--json]   read-only: per repo and command, the job log's runs, times, cores, memory and jobs that did not run
     kgate prune [--delete]                    retention for <state>/kgate-<epoch>-<pid>.out/: a dry run unless --delete (docs/kgate.md, "Prune")
@@ -3849,6 +3850,32 @@ def prune_main(argv):
     return 0
 
 
+def nodes_main(argv):
+    """kgate nodes: print the cluster's nodes a kgate pod may run on, one per line. Read-only: it asks the cluster and changes nothing.
+
+    The list is the cluster's own nodes (the same `get nodes` that check_pin reads) minus the unschedulable ones (`spec.unschedulable`),
+    NEVER_NODES, OVERFLOW_NODES and PINNED_ONLY_NODES. A failed or empty read exits 69 (UNAVAILABLE), as check_pin refuses."""
+    if argv:
+        print("usage: kgate nodes      (takes no arguments; prints the schedulable nodes, one per line)", file=sys.stderr)
+        return USAGE
+    cluster = Cluster(HOSTS, KEY)
+    try:
+        done = cluster.run(["get", "nodes", "--field-selector=spec.unschedulable!=true", "-o", "name"], timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("kgate nodes: the list of nodes could not be read (%s)" % e, file=sys.stderr)
+        return UNAVAILABLE
+    listed = [line.split("/", 1)[-1] for line in done.stdout.decode(errors="replace").split()]
+    if done.returncode != 0 or not listed:
+        why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
+        print("kgate nodes: the list of nodes could not be read (%s)" % why, file=sys.stderr)
+        return UNAVAILABLE
+    excluded = set(NEVER_NODES) | set(OVERFLOW_NODES) | set(PINNED_ONLY_NODES)
+    for name in listed:
+        if name not in excluded:
+            print(name)
+    return 0
+
+
 def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
@@ -3857,6 +3884,8 @@ def main(argv):
         return pod_main(argv[1])
     if argv[:1] == ["cancel"]:
         return cancel_main(argv[1:])
+    if argv[:1] == ["nodes"]:
+        return nodes_main(argv[1:])
     if argv[:1] == ["cluster-setup"]:
         return cluster_setup(argv[1:])
     if argv[:1] == ["report"]:
