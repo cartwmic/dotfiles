@@ -477,6 +477,24 @@ same(forwardRows().map((x) => x.outcome), ['card-answer-forward-failed'], 'faile
 same(toThread(REPLY).length, 1, 'failed send: the reply still goes out');
 """
 
+# forward-gate with no Coordinator thread id: the gate matches, but nothing can be sent. One failed row, no forward message, the normal reply still goes out.
+FORWARD_NO_COORDINATOR = r"""
+const GATE = 'gate-run-9:gate-ask';
+const REPLY_TEXT = 'Decision k1: pick. because' + BY;
+const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
+const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
+fresh();
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+fs.rmSync(path.join(tmpState, 'agent-ops', 'coordinator-thread-id'), { force: true });
+matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+const s = await sim.start('k1', base());
+const q = sim.questions('decision')[0];
+await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason":"because"}');
+same(forwardRows().map((x) => [x.outcome, x.card, x.detail]), [['card-answer-forward-failed', s.runId, 'no coordinator thread id']], 'no coordinator id: one failed row with the reason');
+same(calls().filter((c) => String(c.stdin || '').includes('decision-answer send')).length, 0, 'no coordinator id: no forward message to any thread');
+same(toThread(REPLY).map((c) => c.stdin), [REPLY_TEXT], 'no coordinator id: the normal reply still goes out');
+"""
+
 # Replay: a run journaled before step 3 (every step up to reply, no forward-gate) resumes with no mismatch, runs forward-gate once and sends no second reply.
 FORWARD_REPLAY = r"""
 const GATE = 'gate-run-9:gate-ask';
@@ -509,6 +527,9 @@ class Decision(unittest.TestCase):
 
     def test_a_run_journaled_before_forward_gate_replays_with_no_mismatch_and_forwards_once(self):
         scenario("decision-forward-replay", FORWARD_REPLAY)
+
+    def test_a_forward_with_no_coordinator_thread_id_writes_one_failed_row_and_sends_nothing(self):
+        scenario("decision-forward-no-coordinator", FORWARD_NO_COORDINATOR)
 
     def test_a_card_is_listed_answered_by_signal_and_the_answer_reaches_the_reply_thread_once(self):
         scenario("decision-happy", HAPPY)

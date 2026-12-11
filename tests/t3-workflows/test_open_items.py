@@ -711,6 +711,37 @@ class Fold(OpenItems):
         other = self.run_open_items(env_extra=self.workflows([refused("Revise the second step.")]))
         self.assertIn("also (from a refused card by t1): Revise the second step.", other.stdout, "different text still shows as also")
 
+    def test_a_refused_card_is_an_also_row_in_json_and_an_identical_one_is_dropped(self):
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
+        self.fixture_with(all_items=[plan])
+        other = self.run_open_items(args=["--json"], env_extra=self.workflows([self.refused_row("Revise the second step.")]))
+        self.assertEqual((other.returncode, other.stderr), (0, ""), other.stderr)
+        entries = {e["key"]: e for e in json.loads(other.stdout)}
+        self.assertEqual(entries["run-p:approve-plan"]["also_recommended"], [{"text": "Revise the second step.", "by": "t1"}])
+        same = self.run_open_items(args=["--json"], env_extra=self.workflows([self.refused_row("Approve: the intent matches.")]))
+        entries = {e["key"]: e for e in json.loads(same.stdout)}
+        self.assertEqual(entries["run-p:approve-plan"]["also_recommended"], [], "identical text is one entry, so no also row")
+
+    def test_an_old_card_with_a_free_text_item_folds_by_its_link(self):
+        url = "https://example.test/plan"
+        c = card("k-old", "A decision?", run_id="run-c", links=[{"label": "Plan", "url": url}])
+        c["request"]["data"]["item"] = "a free-text item that names no gate"
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": url}])
+        self.fixture_with(decision=[c], all_items=[c, plan])
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        entries = {e["key"]: e for e in json.loads(r.stdout)}
+        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "link", "question": "k-old: A decision?"}])
+        self.assertEqual([e for e in json.loads(r.stdout) if e.get("runId") == "run-c"], [], "the folded card has no entry of its own")
+        text = self.run_open_items()
+        self.assertIn("(card run-c, same gate)", text.stdout)
+        self.assertNotIn("k-old: A decision?", text.stdout, "the folded card has no line of its own")
+
+    def refused_row(self, text, by="t1"):
+        """A gate-recommend row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""
+        return {"utc": ago(1), "workflow": "gate-recommend", "run": "run-p", "stage": "gate-recommend", "outcome": "gate-recommended",
+                "gate": "run-p:approve-plan", "text": text, "by": by, "source": "decision-refused"}
+
     def workflows(self, rows):
         state = self.tmp / "state"
         (state / "agent-ops").mkdir(parents=True, exist_ok=True)

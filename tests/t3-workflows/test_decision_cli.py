@@ -286,6 +286,17 @@ class Open(Base):
                           "text": "merge", "by": "reply-thread", "source": "decision-refused"})
         self.assertTrue(all(row["utc"] and row["workflow"] and row["stage"] for row in rows))
 
+    def test_a_card_whose_link_is_an_open_gate_link_is_refused_and_open_items_gets_the_links(self):
+        seen = self.tmp / "match-stdin.json"
+        env = self.match_stub(f"cat > '{seen}'\necho '{{\"gate\": \"run-g:approve-plan\", \"rule\": \"link\"}}'")
+        payload = dict(PAYLOAD, links=[{"label": "PR", "url": "https://example.test/pr/12"}])
+        r = self.open(stdin=json.dumps(payload), env=env)
+        self.assertEqual((r.returncode, self.t3_calls()), (3, []), r.stderr)
+        self.assertEqual(json.loads(seen.read_text(encoding="utf-8"))["links"], payload["links"])
+        dup = next(row for row in self.workflow_rows() if row["outcome"] == "dup-refused")
+        self.assertEqual((dup["rule"], dup["gate"]), ("link", "run-g:approve-plan"))
+        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("refused-duplicate", 3))
+
     def test_separate_opens_the_card_and_writes_a_dup_override_row(self):
         env = self.match_stub("echo '{\"gate\": \"run-g:approve-plan\", \"rule\": \"item\"}'")
         r = self.run_cmd(OPEN, ["--separate"], stdin=json.dumps(PAYLOAD), env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})) | env)
