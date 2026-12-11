@@ -31,9 +31,12 @@ import datetime
 import subprocess
 from collections import Counter
 import fnmatch
+import glob
 import hashlib
 import json
+import os
 import re
+import xml.etree.ElementTree as ET
 
 ROW_RESULTS = ("passed", "failed", "skipped", "unrecorded")
 SKIP_LIKE = ("skipped", "unrecorded")
@@ -69,6 +72,96 @@ def read_rows(text, source):
         if not isinstance(row.get("reason", ""), str):
             raise Refused(f"{source}: reason is not a string: {row!r}")
     return rows
+
+
+def relative_id(path, root):
+    """A test file as the row ids name it: relative to the pod's tree when it lies under it (node and bun write absolute paths)."""
+    if not root or not os.path.isabs(path):
+        return path
+    rel = os.path.relpath(path, root)
+    return path if rel.startswith("..") else rel
+
+
+def junit_cases(xml_text, root):
+    """(file, classname, name, result, reason) for each <testcase> of one junit report, in document order.
+    The file is the case's own `file` attribute, else its suite's `file` or `name` (node writes file= on each case; bun's layout is checked on the cluster)."""
+    tree = ET.fromstring(xml_text)  # raises ET.ParseError
+    cases = []
+
+    def walk(node, inherited):
+        here = node.get("file") or (node.get("name") if node.tag == "testsuite" else None) or inherited
+        for child in node:
+            if child.tag == "testcase":
+                kids = {kid.tag: kid for kid in child}
+                if "skipped" in kids:
+                    result, reason = "skipped", kids["skipped"].get("message", "")
+                elif "failure" in kids or "error" in kids:
+                    result = "failed"
+                    reason = (kids.get("failure") if "failure" in kids else kids["error"]).get("message", "")
+                else:
+                    result, reason = "passed", ""
+                file_ = relative_id(child.get("file") or here or "", root)
+                cases.append((file_, child.get("classname", ""), child.get("name", ""), result, reason))
+            else:
+                walk(child, here)
+
+    walk(tree, "")
+    return cases
+
+
+def js_rows(start, xml_text, source):
+    """The rows of one JS test process: its junit cases, plus the rule for a named file that ran no case.
+    xml_text is None when the process wrote no junit file. Such a process, or one whose junit does not parse, gives one
+    `unrecorded` row per named file (judge counts it as not run); a valid report with no case for a named file gives a skip row."""
+    root = start["root"]
+    files = [relative_id(name, root) for name in start["files"]]
+    cases = None
+    if xml_text is not None:
+        try:
+            cases = junit_cases(xml_text, root)
+        except ET.ParseError:
+            cases = None
+    if cases is None:
+        named = files or ["(no file named)"]
+        return [{"test_id": "%s::(no junit output)" % name, "result": "unrecorded", "reason": "runner wrote no results", "real_path": False}
+                for name in named]
+    rows = [{"test_id": "%s::%s > %s" % (file_, classname, name), "result": result, "reason": reason, "real_path": False}
+            for file_, classname, name, result, reason in cases]
+    seen = {file_ for file_, _, _, _, _ in cases}
+    for name in files:
+        if name not in seen:
+            rows.append({"test_id": "%s::(no test cases)" % name, "result": "skipped", "reason": "no test cases", "real_path": False})
+    return rows
+
+
+def read_js_rows(folder):
+    """The JS rows of one job's test-results folder: each js-<pid>.start (written by the wrapper) with its js-<pid>.xml."""
+    rows = []
+    for start_path in sorted(glob.glob(os.path.join(folder, "js-*.start"))):
+        try:
+            with open(start_path, encoding="utf-8") as f:
+                start = json.load(f)
+        except (OSError, ValueError) as err:
+            raise Refused(f"{start_path}: start file cannot be read: {err}")
+        if (not isinstance(start, dict) or not isinstance(start.get("root"), str)
+                or not isinstance(start.get("files"), list) or not all(isinstance(name, str) for name in start["files"])):
+            raise Refused(f"{start_path}: start file is not {{root, files}}")
+        text = None
+        xml_path = start_path[:-len(".start")] + ".xml"
+        if os.path.exists(xml_path):
+            with open(xml_path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        rows.extend(js_rows(start, text, start_path))
+    return rows
+
+
+def read_job_rows(folder):
+    """Every row of one job's test-results folder: the Python rows (py-*.jsonl) and the JS rows (js-*.start with their xml)."""
+    rows = []
+    for path in sorted(glob.glob(os.path.join(folder, "py-*.jsonl"))):
+        with open(path, encoding="utf-8") as f:
+            rows.extend(read_rows(f.read(), path))
+    return rows + read_js_rows(folder)
 
 
 def _is_real_path_decorator(dec):

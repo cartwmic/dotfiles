@@ -7,12 +7,11 @@ Environment: NOSKIP_RUN_ID, NOSKIP_COMMIT, NOSKIP_NODE (set by the command file)
 
 It prints (always, also when the command fails):
     test-ledger-node: run_id= commit= node= ran= passed= failed= skipped= wall_s=
-ran counts every row (an unrecorded row too); passed, failed and skipped count their own results. Only the Python rows
-(py-*.jsonl) are counted here; the JS rows come with the JS wrappers.
+ran counts every row (an unrecorded row too); passed, failed and skipped count their own results. It counts the Python rows
+(py-*.jsonl) and the JS rows (js-*.start with their junit xml, hook/jswrap.py), read by ledger.read_job_rows.
 Then it writes <out>/test-results/node-done.json = {"run_id", "node", "exit"} atomically, as its last act. The host reads
 that file to know the node finished; kgate's own exit code does not say so (the suite's exit code is passed on too).
 """
-import glob
 import json
 import os
 import subprocess
@@ -32,12 +31,8 @@ def row_folder():
 
 
 def count_rows(folder):
-    """(ran, passed, failed, skipped) over this job's Python row files."""
-    rows = []
-    for path in sorted(glob.glob(os.path.join(folder, "py-*.jsonl"))):
-        with open(path, encoding="utf-8") as f:
-            rows.extend(ledger.read_rows(f.read(), path))
-    results = [row["result"] for row in rows]
+    """(ran, passed, failed, skipped) over this job's rows: the Python row files and the JS rows (ledger.read_job_rows)."""
+    results = [row["result"] for row in ledger.read_job_rows(folder)]
     return len(results), results.count("passed"), results.count("failed"), results.count("skipped")
 
 
