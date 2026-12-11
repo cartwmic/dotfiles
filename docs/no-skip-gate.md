@@ -508,6 +508,21 @@ Count: of 19 rows, 17 now have failing-first evidence (runs, mutation runs, or a
 
 **Gate note (not changed here).** As in round 9: in the mutation runs the gate's `pass` is true even when tests failed. Failed tests are listed in `failed_not_judged`, and the merge path must refuse a non-zero job exit. Not checked this round.
 
-Checks: see the table after the next commit (this section was committed first, then the checks were run at that commit).
+**Checks at `1bc12d773`** (the commit above; the code is the same as at `2e1d7a2b6`, so these are a re-run, not new code).
+
+| Check | Result | Run id | run-and-wake / kgate job |
+|---|---|---|---|
+| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 206, OK; suite-receipt `PASSED` for tree `c604d3f7a2b9` | not a test-ledger run | `20261211T123817Z-e6367d`, kgate `kgate-1796992697-699075` |
+| C0h, `tests/test-ledger` under the hook, `test-ledger run --commit 1bc12d773…` | ran 206, passed 206, failed 0, skipped 0, `ended_early=0`; gate pass true | `7fcb46a3-091e-464f-936e-07acceb9671d` | `20261211T123858Z-9249bd`, kgate `kgate-1796992742-705145` |
+| C1 `tests/run-and-wake` at `228d982f` | ran 111, passed 109, skipped 2, failed 0, `ended_early=0`; gate pass false: 2 not run anywhere, list empty (intended) | `998057a8-a033-4024-9657-a0a25fdba23c` | `20261211T123859Z-f5c489`, kgate `kgate-1796992743-705571` |
+| C2 `tests/container-mode` at `228d982f` | ran 29, passed 28, skipped 1, failed 0, `ended_early=0`; gate pass false: 1 not run anywhere, list empty (intended) | `f1df87af-7325-46c1-9db4-0ebedfbada16` | `20261211T123900Z-a11108`, kgate `kgate-1796992745-705939` |
+| C3 `tests/pi-idle-rss` at `228d982f` | ran 57, passed 57, skipped 0, failed 0, `ended_early=0`; gate pass true | `4d97757d-b67a-4b0b-b09a-e5e8476d71b6` | `20261211T123901Z-0a68c2`, kgate `kgate-1796992746-706238` |
+| C4 `tests/lead-turn-end` at `228d982f` | ran 23, passed 23, skipped 0, failed 0, `ended_early=0`; gate pass true | `620a450a-4c30-429f-982c-ac71b0d8a175` | `20261211T123903Z-4008da`, kgate `kgate-1796992747-706494` |
+
+C1 to C4 and C0h match the baseline and the no-hook C0 run (111/2/0, 29/1/0, 57/0/0, 23/0/0; 206 OK). C5 holds: `gate` on each of the five run files returns a verdict. C1 and C2 are the intended refusals (tests that run on no node, empty list).
+
+Three first attempts failed before these runs, and are not counted: C0h (`20261211T123817Z-84aa27`) because `git fetch` refused `1bc12d773` on GitHub (not pushed); C1 to C4 (`…123818Z-f2de9b`, `…123819Z-3729d9`, `…123819Z-2d7327`, `…123820Z-aff356`) because the installed `kgate` has no `kgate nodes` (exit 64). The reruns pass `--kgate` a copy rendered from the branch template (`chezmoi execute-template --source <worktree>`, in `/tmp/noskip-r10/bin/kgate`) and `--remote` this worktree. The installed `kgate` is not changed. Run files are in `/tmp/noskip-r10/`, not the repo.
+
+Decisions: the mutations and the suite lists are kept out of the repo; the C0 plain run used the installed `kgate` (it works without `kgate nodes`); the C0h and C1 to C4 runs used the rendered `kgate` and the local remote; the commit-order row stays deviated, with the lead's yes/no asked by `agent-report`; the gate's `pass` on failing tests is reported, not changed.
 
 Decisions: the scratch copies are in `/tmp`, outside the builder's worktree, because the mutation must be a separate checkout that kgate ships; they were removed after the runs. The `test-ledger` command is not on PATH on this machine, so runs call `python3 dot_local/bin/executable_test-ledger` from the worktree. The suite lists are in `/tmp`, not in the repo. No code or test on the branch changed. Each mutation is a single-line edit, except M-json-stdout (one added `print`) and M-fork-both (two single-line edits).
