@@ -20,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
-from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
+from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, PRINCIPLES, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
 
 
 STEWARDS = r"""
@@ -663,6 +663,14 @@ same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'st
 const ids = Object.values(saved());
 same(new Set(ids).size, ids.length, 'no two families share a thread');
 
+// 6b. steward-retro-principles: model-free, Mondays only; a Tuesday is a logged skip that wakes nothing
+clearLog();
+day(2);
+r = await runAsync('steward-retro-principles', {});
+same([r.result.outcome, r.calls.length], ['skipped-weekday', 0], 'the principles report on a Tuesday');
+if (!outcomesOf('steward-retro-principles').includes('skipped-weekday')) fail('the weekday skip must be logged');
+Date.prototype.getDay = realGetDay;
+
 // 7. link-renew-daily: no model, one log row per link, failures the watchdog sees
 const LR = 'link-renew-daily';
 clearLog();
@@ -942,7 +950,7 @@ class SeatModelsFile(unittest.TestCase):
 class T3WorkflowsTests(unittest.TestCase):
     def test_stewards_are_the_four_requested_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)
-        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
+        self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, *PRINCIPLES, "watchdog-hourly")))
         for name, trigger in {**EXPECTED_STEWARDS, **OMARCHY_STEWARDS}.items():
             self.assertEqual(data["triggers"][name], [trigger], name)
         self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "10 minutes"}])
@@ -1023,7 +1031,7 @@ class T3WorkflowsTests(unittest.TestCase):
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)
         # the shared stewards and the link renewal run on the pod only (one host runs each steward once); the watchdog on both personal machines
-        for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
+        for name in (*EXPECTED_STEWARDS, *LINK_RENEW, *PRINCIPLES):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertIn("    hosts: [agent-host]\n", entry, name)
         for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database and the session records are there

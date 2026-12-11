@@ -520,6 +520,7 @@ const STEWARDS: StewardSpec[] = [
 ];
 for (const spec of STEWARDS) SCHEDULE_PERIODS.set(spec.name, spec.period);
 SCHEDULE_PERIODS.set("link-renew-daily", DAILY);
+SCHEDULE_PERIODS.set("steward-retro-principles", DAILY);
 SCHEDULE_PERIODS.set("coordinator-clear", everyMs(12 * 3_600_000));
 
 // ---- model-free prechecks ----
@@ -986,6 +987,102 @@ workflow(
     const linkResult = { outcome: done.failed > 0 ? "link-renew-failed" : done.renewed > 0 ? "link-renewed" : "link-not-due", summary: done.summary };
     if (isNoticeOutcome(linkResult.outcome)) yield* linkHelpers.notifyRunEnd(yield* linkOwner(), linkResult);
     return linkResult;
+  }),
+);
+
+// ---- steward-retro-principles: the weekly design-principle tier report (no model; Mondays) ----
+// Reads origin/main (git archive into a temp folder, removed in finally), runs its rule_tiers.py report, and sends the Coordinator one message only when a principle
+// lags or has no owning check. It opens no owner card. Every run logs one row to workflows.jsonl: skipped-disabled, skipped-weekday, principles-ok,
+// principles-flagged, report-failed or deliver-failed.
+const PRINCIPLES_TIMEOUT_MS = 5 * 60_000;
+const CHEZMOI_REPO = path.join(os.homedir(), ".local/share/chezmoi");
+const PRINCIPLES_LINE = /^Principles: lag (\d+) of cap (\d+); unchecked: (.*)$/m;
+
+workflow(
+  "steward-retro-principles",
+  {
+    version: 1,
+    payload: Schema.Struct({}),
+    returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
+    triggers: [daily("07:45")],
+  },
+  Effect.fn(function* () {
+    const name = "steward-retro-principles";
+    const gate = yield* step(
+      "check-approval",
+      { returns: Schema.Struct({ enabled: Schema.Boolean }) },
+      Effect.gen(function* () {
+        const approval = scheduleApprovalNow(name);
+        if (!approval.ok) appendWorkflowLog(name, "skipped-disabled", approvalSkipDetail(approval.reason));
+        return { enabled: approval.ok };
+      }),
+    );
+    if (!gate.enabled) return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
+
+    const today = new Date();
+    if (today.getDay() !== 1) {
+      const detail = `runs on Mondays; today is ${WEEKDAYS[today.getDay()]}`;
+      appendWorkflowLog(name, "skipped-weekday", detail);
+      return { outcome: "skipped-weekday", summary: detail };
+    }
+
+    // Runs rule_tiers.py from origin/main's own tree (its REPO is the folder it runs from). The only writes are that temp folder and the one log line `report` appends.
+    const report = yield* step(
+      "report-principles",
+      { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
+      Effect.gen(function* () {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rule-tiers-main-"));
+        try {
+          const fail = (detail: string) => ({ ok: false, text: detail.slice(0, 200) });
+          const fetched = yield* Effect.promise(() => runCommandResult("git", ["-C", CHEZMOI_REPO, "fetch", "-q", "origin", "main"], { timeout: PRINCIPLES_TIMEOUT_MS }));
+          if (fetched.code !== 0) return fail(`git fetch failed: ${lastLineOf(fetched.stderr) || fetched.code}`);
+          const tar = path.join(tmp, "main.tar");
+          const archived = yield* Effect.promise(() => runCommandResult("git", ["-C", CHEZMOI_REPO, "archive", "--format=tar", "-o", tar, "origin/main"], { timeout: PRINCIPLES_TIMEOUT_MS }));
+          if (archived.code !== 0) return fail(`git archive failed: ${lastLineOf(archived.stderr) || archived.code}`);
+          const extracted = yield* Effect.promise(() => runCommandResult("tar", ["-xf", tar, "-C", tmp], { timeout: PRINCIPLES_TIMEOUT_MS }));
+          if (extracted.code !== 0) return fail(`tar failed: ${lastLineOf(extracted.stderr) || extracted.code}`);
+          const ran = yield* Effect.promise(() => runCommandResult("python3", [path.join(tmp, "tests/vouch/rule_tiers.py"), "report"], { timeout: PRINCIPLES_TIMEOUT_MS }));
+          if (ran.code !== 0) return fail(`rule_tiers.py report exited ${ran.code}: ${lastLineOf(ran.stderr) || lastLineOf(ran.stdout)}`);
+          return { ok: true, text: ran.stdout };
+        } finally {
+          fs.rmSync(tmp, { recursive: true, force: true });
+        }
+      }),
+    );
+    if (!report.ok) {
+      appendWorkflowLog(name, "report-failed", report.text);
+      return { outcome: "report-failed", summary: report.text };
+    }
+
+    const found = PRINCIPLES_LINE.exec(report.text);
+    if (!found) {
+      appendWorkflowLog(name, "report-failed", "no Principles: line in the report output");
+      return { outcome: "report-failed", summary: "no Principles: line in the report output" };
+    }
+    const [line, lag, cap, unchecked] = [found[0], Number(found[1]), found[2], found[3]];
+    if (lag === 0 && unchecked === "none") {
+      appendWorkflowLog(name, "principles-ok", `lag ${lag} of cap ${cap}; unchecked: none`);
+      return { outcome: "principles-ok", summary: line };
+    }
+
+    const block = report.text.slice(report.text.indexOf("\nprinciples: ") + 1);
+    const message = `${name}: weekly design-principle tier report.\n\n${block.trimEnd()}`;
+    const sent = yield* step(
+      "deliver-coordinator",
+      { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+      Effect.gen(function* () {
+        const coordinator = readThreadId().threadId;
+        if (!coordinator) return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
+        const res = yield* Effect.promise(() => sendToThread(runIntentCommand, coordinator, message));
+        return { ok: res.ok, detail: res.ok ? "sent" : res.detail };
+      }),
+    );
+    if (!sent.ok) {
+      appendWorkflowLog(name, "deliver-failed", sent.detail);
+      return { outcome: "deliver-failed", summary: sent.detail };
+    }
+    appendWorkflowLog(name, "principles-flagged", `lag ${lag} of cap ${cap}; unchecked: ${unchecked}`);
+    return { outcome: "principles-flagged", summary: line };
   }),
 );
 

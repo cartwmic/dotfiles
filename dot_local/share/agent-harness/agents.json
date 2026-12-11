@@ -79,6 +79,21 @@
       "note": "Seat none: its precheck (mistakes-report) is model-free and never wakes a model, so no seat is read."
     },
     {
+      "name": "steward-retro-principles",
+      "host": "agent-host",
+      "brain": "thread:steward-retro-principles",
+      "seat": "none",
+      "owner_repo": "cartwmic/dotfiles",
+      "triggers": [
+        {
+          "trigger": "workflow:steward-retro-principles",
+          "schedule": "daily 07:45",
+          "approval_row": "steward-retro-principles"
+        }
+      ],
+      "note": "Seat none: the whole run is model-free (git archive of origin/main, then rule_tiers.py report); it wakes no model. Its one message goes to the Coordinator thread, not to this brain."
+    },
+    {
       "name": "steward-retro-lead",
       "host": "agent-host",
       "brain": "thread:steward-retro-lead",
