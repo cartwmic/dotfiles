@@ -68,13 +68,18 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 
 ## Not built
 
-- The runner: `kgate nodes` and `test-ledger run`.
+- The runner: `test-ledger run` (part 1 has `kgate nodes` and the run-list parser only; see below).
 - The JS recording wrappers (`hook/bin/node`, `hook/bin/bun`).
 - The suite-scope check.
 - The writer of the `realpath-drop` accept record (merge-gate).
 - The `no-skip/passed` status post.
 - The merge-gate, bump script and `ci-main-status` steps.
 - The proposed first approved list. It needs a cluster run.
+
+## Run list and nodes (part 1)
+
+- `kgate nodes` (read-only) prints the cluster's schedulable nodes kgate may use, one per line. It lists `get nodes` with `--field-selector=spec.unschedulable!=true`, minus `NEVER_NODES`, `OVERFLOW_NODES` and `PINNED_ONLY_NODES`. A failed read exits 69.
+- The Linux run list is `dot_local/share/test-ledger/runlist.py` `linux_suites(text, tree_root)`. It reads every `python3 scripts/ci-par.py ... || status=1` command and every `unittest discover -s` line of the head's `scripts/ci-linux.sh` text. Flags and their values are never suites. A name that is not a folder, an unknown flag, or a command without `|| status=1` raises. `scripts/check-ci-coverage.py` uses the same module.
 
 ## Limits
 
