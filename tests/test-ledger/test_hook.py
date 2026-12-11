@@ -285,8 +285,9 @@ class HookInvisible(unittest.TestCase):
 
     def test_a_node_started_twice_inside_a_test_leaves_every_row(self):
         # Cause 4 (lead-turn-end), the mechanism only: inproc.py:343 resolves `node` on PATH to the python3 wrapper, and
-        # jswrap.py:118/125 would exec over the test process. This case passes with the PATH strip; its control below takes the
-        # strip out and fails. The link to the full-run fault is NOT confirmed (see docs/no-skip-gate.md, cause 4).
+        # jswrap.py:118/125 would exec over the test process. This case passes with the PATH strip. Failing-first was shown
+        # by a run on the pre-fix hook (`no totals line at the end`), as docs/no-skip-gate.md cause 4 records. The link to
+        # the full-run fault is NOT confirmed (see docs/no-skip-gate.md, cause 4).
         root = tempfile.mkdtemp(prefix="noskip-hook-inproc-root-")
         out = tempfile.mkdtemp(prefix="noskip-hook-inproc-out-")
         hook = hook_copy(root)
