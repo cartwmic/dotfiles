@@ -156,3 +156,5 @@ C1 to C4 (one suite each, under the hook, `test-ledger run --commit 228d982f...`
 | lead-turn-end | 23, skipped 0, failed 0 | ran 23, passed 23, skipped 0, failed 0 | `kgate-1796984883-4009439` |
 
 `gate` on each run file returns a verdict, not a refusal: run-and-wake exit 1 (2 skipped tests not run anywhere, list empty), container-mode exit 1 (1 skipped test, same reason), pi-idle-rss exit 0, lead-turn-end exit 0. The two exit-1 verdicts are the intended result of an empty list. `ended_early` is not in the output yet (see the deferred row-file revision).
+
+C0h (the hook's own tests under the hook): `tests/test-ledger` on kgate (`kgate-1796985029-4030378`), with the hook copied into `.no-skip-hook` in the same layout as `ship_hook`, the wrappers first on PATH, `PYTHONPATH` and `NOSKIP_ROOT` set and `KGATE_OUT=/out`. Result: ran 180, OK, one row file with a totals line of 180, the same as the no-hook C0 run. `test-ledger run` could not run it: it fetches the commit from GitHub, and this branch is not pushed. `ended_early` is not built, so it is not reported.
