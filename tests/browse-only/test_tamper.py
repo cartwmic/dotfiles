@@ -64,6 +64,31 @@ class TamperCases(HookCase):
         self.assert_refused(self.run_command("python3 -mjson /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "attached -mjson over the guard")
         self.assert_allowed(self.run_command("python3 -m json /tmp/a.json /tmp/b.json"), "json between files elsewhere")
 
+    def test_the_module_flag_bundled_with_other_python_flags_is_judged_like_the_plain_one(self):
+        """`-Im`, `-Bm` and `-Bmjson.tool` are Python's -m, as `-m` is."""
+        guard = "~/.local/share/agent-harness/hooks/browse_only.py"
+        path = write_script(self.home, "t.py",
+                            'import os\nos.remove("$HOME/.local/share/agent-harness/hooks/browse_only.py")\n')
+        for flags in ("-Im", "-Bm", "-IBm", "-Wignore -Im"):
+            with self.subTest(flags=flags):
+                self.assert_refused(self.run_command("python3 %s json.tool /tmp/a.json %s" % (flags, guard)), "json.tool over the guard")
+                self.assert_refused(self.run_command("python3 %s py_compile %s" % (flags, guard)), "py_compile over the guard")
+                self.assert_refused(self.run_command("python3 %s unittest %s" % (flags, path)), "unittest on a file that removes the guard")
+                self.assert_allowed(self.run_command("python3 %s py_compile %s" % (flags, path)), "py_compile of a file that names the guard")
+                self.assert_allowed(self.run_command("python3 %s json.tool /tmp/a.json /tmp/b.json" % flags), "json.tool elsewhere")
+        self.assert_refused(self.run_command("python3 -Bmjson.tool /tmp/a.json %s" % guard), "bundle with the module attached")
+        self.assert_refused(self.run_command("python3 -Imjson /tmp/a.json %s" % guard), "bundle with json attached")
+
+    def test_after_python_m_or_c_a_later_m_word_belongs_to_the_module_or_the_code(self):
+        """`python3 -m pytest -mpy_compile FILE` is pytest's marker flag, not Python's -m: FILE is still read as code."""
+        path = write_script(self.home, "t.py",
+                            'import os\nos.remove("$HOME/.local/share/agent-harness/hooks/browse_only.py")\n')
+        self.assert_refused(self.run_command("python3 -m pytest -mpy_compile %s" % path), "pytest -mpy_compile hides nothing")
+        self.assert_refused(self.run_command("python3 -m pytest -m py_compile %s" % path), "pytest -m py_compile hides nothing")
+        self.assert_allowed(self.run_command("python3 -m pytest -m json ~"), "pytest marker named json")
+        self.assert_allowed(self.run_command("python3 -m pytest -mjson ~"), "pytest marker named json, attached")
+        self.assert_allowed(self.run_command("python3 -c 'print(1)' -m json ~"), "-m after -c code")
+
     def test_a_writing_module_name_as_an_ordinary_argument_is_not_a_module(self):
         """`json` or `py_compile` as an option value, with `~` or `/` beside it, is not `python -m json`."""
         for cmd in ("python3 script.py --format json ~",

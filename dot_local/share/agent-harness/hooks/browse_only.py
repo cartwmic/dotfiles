@@ -873,29 +873,48 @@ def _reads_stdin(args):
     return all(a.startswith("-") for a in args)
 
 
+def _python_options(args, j):
+    """Python's single-dash options at args[j], as Python reads them: -c and -m take the rest of the word or the
+    next word, -W and -X do too, every other letter is a flag. Returns (flag, value, next index); flag is "c" or "m"
+    when the word holds one of them, else None. `-Im json.tool`, `-Bmjson.tool` and `-mjson.tool` all give ("m", "json.tool")."""
+    a = args[j]
+    for i in range(1, len(a)):
+        if a[i] in "cmWX":
+            value, nxt = a[i + 1:], j + 1
+            if not value and j + 1 < len(args):
+                value, nxt = args[j + 1], j + 2
+            return (a[i] if a[i] in "cm" else None), value, nxt
+    return None, "", j + 1
+
+
 def _interpreter_texts(exe, args, read_text):
     """(code texts, -m modules) of an interpreter command: inline code and the script file."""
     codes, modules = [], []
+    py = exe.startswith(("python", "pypy"))
+    ended = False       # Python stops reading its own options at -c or -m: later -m words belong to the module or the code
     j = 0
     while j < len(args):
         a = args[j]
-        if a in ("-c", "--command", "-e", "--eval"):
+        if py and not ended and a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            flag, value, j = _python_options(args, j)
+            if flag == "c":
+                codes.append(value)
+                ended = True
+            elif flag == "m":
+                modules.append(value)
+                ended = True
+                if value in READ_ONLY_MODULES:
+                    break           # these modules read their file arguments, they do not run them: the file is not the program
+            continue
+        if a in ("-c", "--command", "-e", "--eval") and not (py and ended):
             if j + 1 < len(args):
                 codes.append(args[j + 1])
             j += 2
             continue
-        if a == "-m":
+        if a == "-m" and not py:
             if j + 1 < len(args):
                 modules.append(args[j + 1])
-                if exe.startswith(("python", "pypy")) and args[j + 1] in READ_ONLY_MODULES:
-                    break           # these modules read their file arguments, they do not run them: the file is not the program
             j += 2
-            continue
-        if a.startswith("-m") and len(a) > 2 and exe.startswith(("python", "pypy")):
-            modules.append(a[2:])   # the attached form, -mMODULE, is judged like -m MODULE
-            if a[2:] in READ_ONLY_MODULES:
-                break
-            j += 1
             continue
         if exe == "deno" and a == "eval":
             if j + 1 < len(args):
@@ -912,6 +931,9 @@ def _interpreter_texts(exe, args, read_text):
             content = read_text(a)
             if content:
                 codes.append(content)
+        if py and ended:
+            j += 1          # the module or the code may run any file named after it (pytest -m EXPR FILE): read each one
+            continue
         break
     return codes, modules
 
