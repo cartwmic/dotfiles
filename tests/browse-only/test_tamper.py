@@ -31,6 +31,45 @@ class TamperCases(HookCase):
                             'print(open("$HOME/.claude/settings.json").read())\n')
         self.assert_allowed(self.run_command("python3 %s" % path), "script read")
 
+    def test_compiling_a_file_that_mentions_the_guard_is_allowed(self):
+        """`python -m py_compile FILE` reads FILE, it does not run it: a test file that names the live hook and calls os.remove is not tamper."""
+        path = write_script(self.home, "t.py",
+                            'import os\nos.remove("$HOME/.local/share/agent-harness/hooks/browse_only.py")\n')
+        self.assert_allowed(self.run_command("python3 -m py_compile %s && echo compiled" % path), "py_compile a file naming the guard")
+        self.assert_allowed(self.run_command("python3 -m compileall %s" % path), "compileall a file naming the guard")
+
+    def test_modules_that_may_run_the_file_still_read_it_as_code(self):
+        path = write_script(self.home, "t.py",
+                            'import os\nos.remove("$HOME/.local/share/agent-harness/hooks/browse_only.py")\n')
+        for module in ("unittest", "pytest", "pdb", "runpy", "cProfile", "someothermodule", "json.tool"):
+            with self.subTest(module=module):
+                self.assert_refused(self.run_command("python3 -m %s %s" % (module, path)), module)
+
+    def test_json_tool_can_not_write_over_the_live_guard(self):
+        """`python -m json.tool IN OUT` writes OUT, so it is not on the read-only list."""
+        self.assert_refused(self.run_command("python3 -m json.tool /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "json.tool output over the guard")
+        self.assert_refused(self.run_command("python3 -mjson.tool /tmp/a.json ~/.local/share/agent-harness/hooks/browse_only.py"), "attached -mjson.tool output over the guard")
+
+    def test_the_attached_module_form_is_judged_like_the_spaced_one(self):
+        self.assert_refused(self.run_command("python3 -mcompileall ~/.local/share/agent-harness/hooks"), "attached compileall hooks dir")
+        self.assert_refused(self.run_command("python3 -mpy_compile ~/.local/share/agent-harness/hooks/browse_only.py"), "attached py_compile live")
+        self.assert_allowed(self.run_command("python3 -mpy_compile /tmp/x.py"), "attached py_compile elsewhere")
+
+    def test_the_attached_form_allows_and_refuses_the_same_files_as_the_spaced_form(self):
+        path = write_script(self.home, "t.py",
+                            'import os\nos.remove("$HOME/.local/share/agent-harness/hooks/browse_only.py")\n')
+        self.assert_allowed(self.run_command("python3 -mpy_compile %s" % path), "attached py_compile a file naming the guard")
+        self.assert_allowed(self.run_command("python3 -mcompileall %s" % path), "attached compileall a file naming the guard")
+        for module in ("unittest", "pytest", "json.tool"):
+            with self.subTest(module=module):
+                self.assert_refused(self.run_command("python3 -m%s %s" % (module, path)), "attached " + module)
+
+    def test_compiling_the_live_guard_or_a_folder_above_it_is_refused(self):
+        self.assert_refused(self.run_command("python3 -m py_compile ~/.local/share/agent-harness/hooks/browse_only.py"), "py_compile live")
+        self.assert_refused(self.run_command("python3 -m compileall ~/.local/share/agent-harness/hooks"), "compileall hooks dir")
+        self.assert_refused(self.run_command("python3 -m compileall ~/.local"), "compileall above the hooks dir")
+        self.assert_allowed(self.run_command("python3 -m py_compile /tmp/x.py"), "py_compile elsewhere")
+
     def test_removing_or_moving_a_parent_directory_of_a_live_file_is_refused(self):
         self.assert_refused(self.run_command("rm -rf ~/.claude"), "rm .claude")
         self.assert_refused(self.run_command("rm -rf ~/.local/share/agent-harness/hooks"), "rm hooks")

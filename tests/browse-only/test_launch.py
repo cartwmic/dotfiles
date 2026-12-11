@@ -108,6 +108,10 @@ class LaunchScriptFiles(HookCase):
         self.assert_allowed(self.run_command("python3 -c \"import webbrowser; print(webbrowser.__name__)\""),
                             "mention allow")
 
+    def test_the_webbrowser_module_is_refused_in_the_spaced_and_attached_forms(self):
+        self.assert_refused(self.run_command("python3 -m webbrowser https://example.com"), "spaced -m webbrowser")
+        self.assert_refused(self.run_command("python3 -mwebbrowser https://example.com"), "attached -mwebbrowser")
+
 
 if __name__ == "__main__":
     unittest.main()

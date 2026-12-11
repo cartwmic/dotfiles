@@ -138,6 +138,11 @@ AUTOMATION_BINS = frozenset({"playwright", "puppeteer", "selenium", "selenium-we
 AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_use",
                                 "browser_harness", "stagehand", "webdriver"})
 
+# `python -m MODULE FILE...`: these modules only read or compile the files named after them, so the file's text is not the program that runs.
+# Every other module (unittest, pytest, pdb, runpy, ...) may run the file, so its text is still read as code. An unlisted module stays refused.
+READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes", "flake8", "mypy"})
+_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool"})   # write a file named on the command line, in the spaced (-m MOD) or attached (-mMOD) form
+
 BROWSER_BINS = frozenset({
     "chrome", "Chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta",
     "google-chrome-unstable", "chromium", "chromium-browser", "chrome-headless-shell",
@@ -881,7 +886,15 @@ def _interpreter_texts(exe, args, read_text):
         if a == "-m":
             if j + 1 < len(args):
                 modules.append(args[j + 1])
+                if exe.startswith(("python", "pypy")) and args[j + 1] in READ_ONLY_MODULES:
+                    break           # these modules read their file arguments, they do not run them: the file is not the program
             j += 2
+            continue
+        if a.startswith("-m") and len(a) > 2 and exe.startswith(("python", "pypy")):
+            modules.append(a[2:])   # the attached form, -mMODULE, is judged like -m MODULE
+            if a[2:] in READ_ONLY_MODULES:
+                break
+            j += 1
             continue
         if exe == "deno" and a == "eval":
             if j + 1 < len(args):
@@ -1080,6 +1093,11 @@ def _check_tamper(exe, args, codes, home, cwd=None):
     elif exe == "chezmoi" and any(a in ("apply", "import") for a in args):
         for a in positional:
             if _live_hit(a, home, cwd):
+                return _refuse("tamper", a)
+    if exe in INTERPRETERS and any(a in _WRITING_MODULES or (a.startswith("-m") and a[2:] in _WRITING_MODULES) for a in args):
+        # these write a compiled copy beside each source file named (and compileall walks a folder), or json.tool writes its second file: a live file, or a folder above one, is refused
+        for a in positional:
+            if _tamper_hit(a, home, cwd):
                 return _refuse("tamper", a)
     if exe in INTERPRETERS and codes and any(_WRITE_MARKERS.search(c) for c in codes):
         # a live path named only in the interpreter's argv, while its code writes or deletes: code
