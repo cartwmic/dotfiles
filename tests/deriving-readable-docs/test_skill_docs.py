@@ -37,7 +37,7 @@ class SkillShapeTest(unittest.TestCase):
         self.assertRegex(SKILL, r"(?i)tests?[^.\n]*optional|optional[^.\n]*tests?")
 
     def test_it_stays_near_the_length_the_design_set(self):
-        self.assertLess(len(SKILL.split()), 1500)  # 1,400 before the final re-check step, 1,450 before the snapshot rule
+        self.assertLess(len(SKILL.split()), 1600)  # 1,400 before the final re-check step, 1,450 before the snapshot rule, 1,500 before coverage step 7b (raised, not trimmed: steps 9 and 11 are not touched)
 
 
 class SkillReadsAsGeneralTest(unittest.TestCase):
@@ -299,8 +299,8 @@ class PartOneBudgetGateTest(unittest.TestCase):
             for span in spans:
                 self.assertIn("--max-words", span, "%s runs lint_main.py without the Part 1 budget: %s" % (name, span))
 
-    def test_the_step_7_gate_and_the_fix_round_and_reader_reruns_each_carry_a_command(self):
-        self.assertEqual(sorted(self.gate_commands()), ["SKILL.md", "fix-rounds.md", "reader-check.md"])
+    def test_the_step_7_gate_and_the_coverage_and_fix_round_and_reader_reruns_each_carry_a_command(self):
+        self.assertEqual(sorted(self.gate_commands()), ["SKILL.md", "coverage.md", "fix-rounds.md", "reader-check.md"])
 
     def test_the_fix_rounds_text_does_not_state_a_fixed_1000_word_budget(self):
         text = (SKILL_DIR / "references/fix-rounds.md").read_text(encoding="utf-8")
