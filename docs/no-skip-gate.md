@@ -138,7 +138,7 @@ The recording hook changed four suites' results on PR 1715's head (`228d982f`, j
 | 1. `run-and-wake`: `traceback` loaded in every Python with the hook | `hook/sitecustomize.py` imported `unittest` at module level (was 16-23) | Start-up imports only `os` and `sys`; a meta-path watcher activates on the first `import unittest` | `test_a_python_that_never_imports_unittest_loads_what_it_loads_without_the_hook`: failed on c644c2119, passes on 699d38dc4 |
 | 2. `container-mode` `FirstApplyHasNoNode` (`test_container_mode.py:165`, `:184`) | `runner.py:152` puts the wrapper folder first on PATH, so `shutil.which("node")` in a test is the python3 wrapper | `_strip_wrappers` removes every PATH entry whose realpath is `hook/bin` | `test_a_test_sees_the_same_node_with_the_hook_as_without_it`: failed on c644c2119, passes on 699d38dc4 |
 | 3. `pi-idle-rss` `home-resolves-to-throwaway` (`test_pi_idle_rss.py:102`, `:108`; `pi_idle_rss.py:771`) | The test takes `node_dir` from `shutil.which("node")`, so it is the wrapper folder; the preflight probe then runs the wrapper under `launch_env`'s PATH | Same as cause 2 | C3 run below: 57 ran, 57 passed |
-| 4. `lead-turn-end`: 5 rows, no totals line (`py-103313-1.jsonl`) | Not found. The job log (`~/.local/state/kgate/kgate-1796975280-2972567.log`, line 352 and line 971) gives the count only. The 5 rows are the first 5 tests of `tests/lead-turn-end` in unittest order: `test_global_stop.RenderTest` (4) and `SeatGuardTest.test_a_one_shot_claude_p_started_from_a_shell_is_skipped` (5). The sixth test in that order is `SeatGuardTest.test_an_unreadable_ledger_never_hides_a_lead` (`tests/lead-turn-end/test_global_stop.py:234`), which runs the hook in-process through `tests/support/inproc.py` (`isolated=False`). Not confirmed, so not reproduced and not fixed. Searched: the state folder above, the coordinator's `hook-changes-test-results.md`, and the log. The log's per-suite lines do not show how the process ended | Not fixed. Stop rule applies: report to the lead |
+| 4. `lead-turn-end`: 5 rows, no totals line (`py-103313-1.jsonl`) | Not found. The job log (`~/.local/state/kgate/kgate-1796975280-2972567.log`, line 352 and line 971) gives the count only. The 5 rows are the first 5 tests of `tests/lead-turn-end` in unittest order: `test_global_stop.RenderTest` (4) and `SeatGuardTest.test_a_one_shot_claude_p_started_from_a_shell_is_skipped` (5). The sixth test in that order is `SeatGuardTest.test_an_unreadable_ledger_never_hides_a_lead` (`tests/lead-turn-end/test_global_stop.py:234`), which runs the hook in-process through `tests/support/inproc.py` (`isolated=False`). Not confirmed, so not reproduced and not fixed. Searched: the state folder above, the coordinator's `hook-changes-test-results.md`, and the log. The log's per-suite lines do not show how the process ended. Checked: `tests/support/inproc.py` has no `fork`, `waitpid` or `_exit` of its own; in-process runs `exec` the script (line 246), and scripts that use `os._exit`, `os.exec`, `os.fork`, `os.kill`, signals or `atexit` run in a real child (`_PROCESS_ONLY`, line 321), so an in-process run does not end the test process. One hypothesis is not tested: the kgate pod peaked at 1538883584 bytes, sampled (log line 973), 95% of its 1536Mi limit (log line 3). An OOM SIGKILL ends a process with no totals line, the same shape as `py-103313-1.jsonl`. Unconfirmed: the log does not say what the kernel killed | Not fixed. Stop rule applies: report to the lead |
 
 Row-file revision (r12, one stated change): built in commit `785d635cc`. Row files start with `{"kind": "start"}`, then `started` lines before each test. A file with a start line and no totals line is ended early: FAIL, named in `ended_early`, not refused. Still refused: no start line, bad JSON, count mismatch. `atexit` is only a best-effort totals writer.
 
@@ -159,6 +159,22 @@ C1 to C4 (one suite each, under the hook, `test-ledger run --commit 228d982f...`
 
 C0h (the hook's own tests under the hook): `tests/test-ledger` on kgate (`kgate-1796985029-4030378`), with the hook copied into `.no-skip-hook` in the same layout as `ship_hook`, the wrappers first on PATH, `PYTHONPATH` and `NOSKIP_ROOT` set and `KGATE_OUT=/out`. Result: ran 180, OK, one row file with a totals line of 180, the same as the no-hook C0 run. `test-ledger run` could not run it: it fetches the commit from GitHub, and this branch is not pushed. The row-file revision came later, so this run predates it.
 
+## Hook runs at `c34e9459d` (after the row-file revision)
+
+Each suite ran on kgate with the hook copied into `.no-skip-hook` and `PYTHONPATH`, `NOSKIP_ROOT`, `PATH` (wrappers first) and `KGATE_OUT=/out` set, through `python3 -m unittest discover -s <suite>`. This is the same layout as C0h above, not `test-ledger run`, so no node line was printed and the node-line `ended_early=0` check was not run. The verdict column is `judge` on a run file (the same rule `gate` applies, without the approvals file).
+
+| Suite | Baseline (no hook) | Under the hook at `c34e9459d` | Job (kgate) | `ended_early` | `judge` |
+|---|---|---|---|---|---|
+| run-and-wake | 111, skipped 2, failed 0 | ran 111, passed 109, skipped 2, failed 0 | `20261211T105047Z-ed74f8` (`kgate-1796986247-4161919`) | `[]` | pass false: 2 skipped, none on the list |
+| container-mode | 29, skipped 1, failed 0 | ran 29, passed 28, skipped 1, failed 0 | `20261211T105047Z-697897` (`kgate-1796986247-4161936`) | `[]` | pass false: 1 skipped, none on the list |
+| pi-idle-rss | 57, skipped 0, failed 0 | ran 57, passed 57, skipped 0, failed 0 | `20261211T105047Z-47c521` (`kgate-1796986247-4161953`) | `[]` | pass true |
+| lead-turn-end | 23, skipped 0, failed 0 | ran 23, passed 23, skipped 0, failed 0 | `20261211T105047Z-d8db1a` (`kgate-1796986247-4161970`) | `[]` | pass true |
+| tests/test-ledger (C0h) | 200, OK, no hook (`20261211T104750Z-40c42b`) | ran 200, passed 200, one row file | `20261211T105047Z-0f697f` (`kgate-1796986248-4161997`) | `[]` | pass true |
+
+Every row file starts with a start line and ends with a totals line. The baseline for container-mode was run at the same head too (`20261211T105056Z-19eb9f`, 29, skipped 1, OK). `tests/container-mode/test_container_mode.py` differs from `228d982f` by two lines (a `LEFT_OUT` list), so that baseline is the comparison. The other three suites are unchanged from `228d982f`.
+
+The `judge` verdicts for run-and-wake and container-mode are the intended result of an empty list: their skipped tests are not run anywhere and need a list entry or a tool in the image. Not run: `gate` itself (the approvals file), the full run, and proofs P1 to P5 (the lead).
+
 ## Gaps still open (fix-gaps round, builder)
 
 Done this round:
@@ -170,8 +186,8 @@ Done this round:
 Open:
 
 - **Cause 4 (lead-turn-end): not found, not fixed.** The row table above says what was searched. The job log does not show how process 103313 ended. The suspect is `test_an_unreadable_ledger_never_hides_a_lead` (sixth in unittest order), which runs the hook in-process. Not reproduced. Reported to the lead. Case 4(a) is not built, because it needs the cause.
-- **C0h under the hook at the new head:** not run. `test-ledger run` fetches the commit from GitHub, and this branch is not pushed. The last C0h run (`kgate-1796985029-4030378`, 180 tests) was by hand, before the new cases.
-- **C1 to C4 on `228d982f`:** the runs in the table above used the hook before the row-file revision. They are stale. Not rerun. C5 (a gate verdict on each run file with `ended_early=0`) is not run.
+- **C0h and C1 to C4 at the new head:** run by hand, with the table above. Passed on counts and row shape. Not run through `test-ledger run`, which fetches the commit from GitHub and needs this branch pushed. The node line's `ended_early=0` was not printed in these runs.
+- **C1 to C4 on `228d982f` (the table in the earlier section):** stale, from before the row-file revision. Kept as history.
 - **Commit discipline:** causes 1 and 2 share commit `699d38dc4`. Eight cases from `3ae43c9a3` and `39f8253b8` were added after the fix, with no failing-first proof. The row-file cases in `27c2f7c6d` were committed failing first.
 - **Commit line:** `ended_early=N` is at the end of the commit line. Three existing assertions in `test_ledger.py` changed to match (`Test-edit:` in commit `785d635cc`).
 - **Proofs P1 to P5 and the full run:** the lead runs them after this change. Not run here.
