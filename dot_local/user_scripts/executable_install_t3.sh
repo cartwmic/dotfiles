@@ -26,6 +26,7 @@
 # A launcher written by hand (`exec <path> "$@"` with no quotes, running a t3 inside $versions) is rewritten in the installer's own format first, because
 # the real installer refuses to replace a launcher it did not write ("another t3 is already at ...") and the pod's start stopped there on 2026-12-10. The
 # installer then moves it to the pin. Any other file at that spot (someone's own program, a longer script, a link) is left alone and the install stops.
+# A rewrite also appends one JSON line (event launcher_rewritten, the file, the target) to $XDG_STATE_HOME/t3-pin/log.jsonl, beside script 06's pin line.
 #
 # Exit 0: t3 is on PATH (pinned: pin_verified). Exit 1: the download, the sha256 check or the installer failed, or (pinned) the install is not the
 # checked copy (a message says which).
@@ -33,6 +34,14 @@
 # must be an http(s) URL for the real installer, which rejects file://).
 set -eu
 log() { printf '[install_t3] %s: %s\n' "$1" "$2"; }
+# One JSON line per action that changes a file outside the T3 folders, kept beside script 06's pin line (a screen line is gone once the pod restarts).
+record() {
+  _esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+  _dir=${XDG_STATE_HOME:-$HOME/.local/state}/t3-pin
+  _line=$(printf '{"time":"%s","event":"%s","path":"%s","target":"%s"}' "$(date -u +%FT%TZ)" "$1" "$(_esc "$2")" "$(_esc "$3")")
+  if mkdir -p "$_dir" && printf '%s\n' "$_line" >> "$_dir/log.jsonl"; then return 0; fi
+  log WARN "could not write $_dir/log.jsonl; this line was not recorded: $_line"
+}
 
 export PATH="$HOME/.local/bin:$PATH"
 pin=${T3_PIN_VERSION:-}
@@ -111,14 +120,22 @@ if [ -n "$pin" ]; then
     case "$line" in
       "exec $versions/"*'/t3 "$@"')
         target=${line#exec }; target=${target%' "$@"'}; rest=${target#"$versions"/}
+        # One shape only: <version folder>/t3, where the folder name starts with a letter or digit (so it is never . or ..) and has no other character
+        # the installer's quoting would change.
         case "$rest" in
-          *[!A-Za-z0-9._/-]* | */*/* | *..*) ;;   # a path the installer's quoting would change, or one that leaves the version folder
-          *)
-            tmp=$(mktemp "$launcher.XXXXXX")
-            printf "#!/bin/sh\nexec '%s' \"\$@\"\n" "$target" > "$tmp"
-            chmod 755 "$tmp"
-            mv -f "$tmp" "$launcher"
-            log INFO "rewrote the hand-written launcher $launcher (it ran $target) in the installer's own format, so the installer can move it to the pin"
+          [A-Za-z0-9]*/t3)
+            folder=${rest%/t3}
+            case "$folder" in
+              *[!A-Za-z0-9._-]*) ;;   # a slash (a nested path) or a character the installer would quote differently
+              *)
+                tmp=$(mktemp "$launcher.XXXXXX")
+                printf "#!/bin/sh\nexec '%s' \"\$@\"\n" "$target" > "$tmp"
+                chmod 755 "$tmp"
+                mv -f "$tmp" "$launcher"
+                log INFO "rewrote the hand-written launcher $launcher (it ran $target) in the installer's own format, so the installer can move it to the pin"
+                record launcher_rewritten "$launcher" "$target"
+                ;;
+            esac
             ;;
         esac
         ;;
