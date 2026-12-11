@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
-"""open-items: every open item Main can answer, in ONE numbered list: the open decision cards, then the approve-plan and approve-merge gates.
+"""open-items: every open item Main can answer, in ONE numbered list: the open decision cards, then every open owner gate.
 
     open-items
         Takes no arguments. Prints "Nothing is open." when nothing is open. Otherwise prints one list: the cards exactly as
-        `decision-answer list` prints them (numbered 1..n), then each open approve-plan / approve-merge gate, numbered on from there:
-        the question, the recommendation if there is one, each choice (with "(needs a reason)" where the choice needs one), the links,
-        and the runId and name the answer command takes.
+        `decision-answer list` prints them (numbered 1..n), then each open owner gate, numbered on from there: the question, the recommendation if there is one,
+        each choice (with "(needs a reason)" where the choice needs one), the links, and the runId and name the answer command takes.
+        A gate is an open question whose mover in gate-movers.json is owner, or that has no row (marked "(no mover row)"). Agent gates are not listed here; see --json.
+
+    open-items --json
+        Prints one JSON array, one object per open question (cards, and every gate including agent gates): key (runId:name), kind (card or gate), mover,
+        item, question, choices, links, recommendation, runId, name, askedAt, thread, pageBacked and complete (question text present and, for a page-backed
+        gate, at least one link). A gate's item is its key; a card's item is its request.data.item.
+
+    open-items --match
+        Reads one card as JSON on stdin (a decision-open payload with item and links, or a question from `t3 workflow questions --json`) and prints
+        {"gate": key or null, "rule": "item" or "link" or null}. A card matches an open owner gate when its item equals the gate key, or when one of its link URLs
+        equals one of the gate's link URLs. The run id alone never matches.
+
+The table is GATE_MOVERS_PATH, else ~/.local/share/agent-harness/workflow_clients/gate-movers.json. A missing or malformed table is not a
+crash: text and --json still list every non-card question with mover "unknown", say "Gate table missing: <path>" and exit 1.
 
 The cards come from `decision-answer list` (the sibling command, run as a subprocess). The gates come from one `t3 workflow questions --json`.
 The card count is read from the card text itself (one "   runId: ... name: ..." footer per card, as decision-answer prints it), so the gate numbers
 cannot drift from the printed cards.
 
-Exit codes: 0 printed (the list, or "Nothing is open."), 1 cli-error (decision-answer or t3 failed, could not be started, or t3 did not print a
-JSON array; one line on stderr), 64 usage-error (an argument was given).
+Exit codes: 0 printed (the list, or "Nothing is open.", or a JSON array, or a match), 1 cli-error (decision-answer or t3 failed, could not be started, or
+t3 did not print a JSON array; one line on stderr, nothing on stdout), 1 table-missing (the list is printed with mover unknown, as above),
+64 usage-error (an unknown argument was given).
 Commands: OPEN_ITEMS_DECISION_ANSWER_BIN (else the sibling decision-answer, else decision-answer on PATH) for the cards;
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the agent-ops
 decision-cli.jsonl under XDG_STATE_HOME). The line holds no card or gate title, description, link or reason: only counts, exit codes, the failed
@@ -30,7 +44,7 @@ import uuid
 EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 64
 PROG = "open-items"
 NOTHING = "Nothing is open."
-GATE_NAMES = ("approve-plan", "approve-merge")
+LISTED_MOVERS = ("owner", None, "unknown")
 CARD_FOOTER, NAME_MARK = "   runId: ", "   name: "
 OTHER = "other (say what you want, needs a reason)"
 
@@ -128,16 +142,14 @@ def count_cards(cards_text):
     return sum(1 for line in cards_text.splitlines() if line.startswith(CARD_FOOTER) and NAME_MARK in line)
 
 
-def is_approve_gate(question):
-    """True for an approve-plan or approve-merge gate (or a numbered revision of one), and not for a decision card."""
-    if not isinstance(question, dict):
-        return False
-    if question.get("kind") == "decision" or dig(question, "request", "kind") == "decision":
-        return False
-    name = question.get("name")
-    if not isinstance(name, str):
-        return False
-    return any(name == gate or name.startswith(gate + "-") for gate in GATE_NAMES)
+def usable(question):
+    """A question with a text name and a request object. Anything else is junk and is skipped."""
+    return isinstance(question, dict) and isinstance(question.get("name"), str) and isinstance(question.get("request"), dict)
+
+
+def is_card(question):
+    """True for a decision card, which decision-answer lists, not for a gate."""
+    return question.get("kind") == "decision" or dig(question, "request", "kind") == "decision"
 
 
 def shown(value):
@@ -167,11 +179,13 @@ def link_line(link):
     return shown(url)
 
 
-def format_gate(number, question):
+def format_gate(number, question, note=None):
     request = question.get("request") if isinstance(question.get("request"), dict) else {}
     data = request.get("data") if isinstance(request.get("data"), dict) else {}
     name = shown(question.get("name"))
     lines = ["%d. [%s] %s" % (number, name, shown(request.get("title")))]
+    if note:
+        lines.append("   %s" % note)
     recommendation = data.get("recommendation")
     if isinstance(recommendation, str) and recommendation.strip():
         lines.append("   Recommendation: %s" % recommendation.strip())
@@ -190,6 +204,32 @@ def format_gate(number, question):
 
 # ---- gate movers (the Python copy of ask-owner.ts gateMover; both read workflow_clients/gate-movers.json) ----
 
+def gate_movers_path():
+    return os.environ.get("GATE_MOVERS_PATH") or os.path.join(os.path.expanduser("~"), ".local/share/agent-harness/workflow_clients/gate-movers.json")
+
+
+def load_gate_movers(path):
+    """The table's gates object, or None when the file is missing, unreadable or malformed. Never raises."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    gates = raw.get("gates") if isinstance(raw, dict) else None
+    if not isinstance(gates, dict):
+        return None
+    for stem, row in gates.items():
+        if not re.fullmatch("[a-z-]+", stem) or not isinstance(row, dict) or not isinstance(row.get("suffix"), str):
+            return None
+        if row.get("mover") not in ("owner", "agent", "card") or not isinstance(row.get("pageBacked"), bool):
+            return None
+        try:
+            re.compile("(?:%s%s)" % (stem, row["suffix"]))
+        except re.error:
+            return None
+    return gates
+
+
 def gate_mover(name, table):
     """The mover of one ask name: the single table key whose stem + suffix fully matches the name. None when the table is missing, no key matches, or two do. Pure."""
     if not table:
@@ -201,35 +241,143 @@ def gate_mover(name, table):
     return {"key": hits[0], "mover": row["mover"], "pageBacked": row["pageBacked"]}
 
 
-# ---- the command ----
+def entry(question, table):
+    """One open question as --json prints it. mover: card for a decision card; unknown when the table is missing; else the row's mover, or null when no row matches."""
+    request = question["request"]
+    data = request.get("data") if isinstance(request.get("data"), dict) else {}
+    links = request.get("links") if isinstance(request.get("links"), list) else []
+    name, run_id = question["name"], question.get("runId")
+    key = "%s:%s" % (run_id, name)
+    listed = request.get("choiceDetails")
+    choices = listed if isinstance(listed, list) and listed else request.get("choices")
+    if is_card(question):
+        kind, mover, page, item = "card", "card", False, data.get("item")
+    else:
+        hit = gate_mover(name, table) if table is not None else None
+        kind, item = "gate", key
+        mover = "unknown" if table is None else (hit["mover"] if hit else None)
+        page = bool(hit and hit["pageBacked"])
+    title = request.get("title")
+    question_text = title.strip() if isinstance(title, str) and title.strip() else None
+    recommendation = data.get("recommendation")
+    return {
+        "key": key, "kind": kind, "mover": mover, "pageBacked": page, "item": item,
+        "question": question_text, "choices": choices if isinstance(choices, list) else [], "links": links,
+        "recommendation": recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None,
+        "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
+        "complete": bool(question_text) and (not page or bool(links)),
+    }
 
-def main(argv):
-    call = Call()
-    if argv:
-        print("%s: takes no arguments (got %s)" % (PROG, " ".join(argv)), file=sys.stderr)
-        return call.finish(EXIT_USAGE, "usage-error", failed_step="usage", error="takes no arguments")
 
+def link_urls(links):
+    return [link["url"] for link in links if isinstance(link, dict) and isinstance(link.get("url"), str) and link["url"]] if isinstance(links, list) else []
+
+
+def card_for_match(obj):
+    """The item and links of a card in either shape: a decision-open payload (item, links) or a question from `t3 workflow questions --json` (request.data.item, request.links)."""
+    if isinstance(obj.get("request"), dict):
+        return {"item": dig(obj, "request", "data", "item"), "links": dig(obj, "request", "links")}
+    return {"item": obj.get("item"), "links": obj.get("links")}
+
+
+def match_card(card, gates):
+    """(gate key, rule) for the open owner gate a card is about: its item equals a gate key, or a link URL equals one of the gate's link URLs. Never the run id. Pure."""
+    by_key = {gate["key"]: gate for gate in gates}
+    item = card.get("item")
+    if isinstance(item, str) and item in by_key:
+        return item, "item"
+    urls = set(link_urls(card.get("links")))
+    for gate in gates:
+        if urls & set(link_urls(gate["links"])):
+            return gate["key"], "link"
+    return None, None
+
+
+# ---- the commands ----
+
+def read_questions(call, **counts):
+    """(questions, None), or (None, exit code) after one `t3 workflow questions --json` failed: the failure is printed and logged."""
+    code, out, err = run([t3_bin(), "workflow", "questions", "--json"])
+    if code != 0:
+        return None, fail(call, "t3", err or out or "t3 workflow questions failed with exit %s." % code, t3_exit=code, **counts)
+    questions = parse_questions(out)
+    if questions is None:
+        return None, fail(call, "t3-parse", "t3 did not print workflow questions as a JSON array.", t3_exit=0, **counts)
+    return questions, None
+
+
+def text_mode(call, table, table_path):
     code, out, err = run([decision_answer_bin(), "list"])
     if code != 0:
         return fail(call, "decision-answer", err or out or "decision-answer list failed with exit %s." % code, decision_answer_exit=code)
     cards_text = "" if out.strip() == NOTHING else out.rstrip("\n")
 
-    code, out, err = run([t3_bin(), "workflow", "questions", "--json"])
-    if code != 0:
-        return fail(call, "t3", err or out or "t3 workflow questions failed with exit %s." % code, decision_answer_exit=0, t3_exit=code)
-    questions = parse_questions(out)
-    if questions is None:
-        return fail(call, "t3-parse", "t3 did not print workflow questions as a JSON array.", decision_answer_exit=0, t3_exit=0)
-
+    questions, failed = read_questions(call, decision_answer_exit=0)
+    if failed is not None:
+        return failed
+    gates = [(question, entry(question, table)) for question in questions if usable(question) and not is_card(question)]
+    gates = [(question, item) for question, item in gates if item["mover"] in LISTED_MOVERS]
     card_count = count_cards(cards_text)
-    gates = [question for question in questions if is_approve_gate(question)]
-    formatted = [format_gate(card_count + number, question) for number, question in enumerate(gates, 1)]
+    formatted = [format_gate(card_count + number, question, "(no mover row)" if item["mover"] is None else None) for number, (question, item) in enumerate(gates, 1)]
     counts = dict(cards=card_count, gates=len(gates), total=card_count + len(gates), decision_answer_exit=0, t3_exit=0)
-    if not cards_text and not gates:
+    if table is None:
+        missing = "Gate table missing: %s (every gate below has mover unknown)" % table_path
+        print("\n\n".join([missing] + [part for part in [cards_text] + formatted if part]))
+        return call.finish(EXIT_ERROR, "table-missing", failed_step="gate-table", error=one_line(missing), **counts)
+    if not cards_text and not formatted:
         print(NOTHING)
         return call.finish(EXIT_OK, "empty", failed_step=None, error=None, **counts)
     print("\n\n".join(part for part in [cards_text] + formatted if part))
     return call.finish(EXIT_OK, "ok", failed_step=None, error=None, **counts)
+
+
+def json_mode(call, table, table_path):
+    questions, failed = read_questions(call)
+    if failed is not None:
+        return failed
+    entries = [entry(question, table) for question in questions if usable(question)]
+    cards = sum(1 for item in entries if item["kind"] == "card")
+    gates = sum(1 for item in entries if item["kind"] == "gate" and item["mover"] in LISTED_MOVERS)
+    counts = dict(cards=cards, gates=gates, total=cards + gates, t3_exit=0)
+    print(json.dumps(entries, indent=2, sort_keys=True))
+    if table is None:
+        missing = "Gate table missing: %s" % table_path
+        print("%s: %s" % (PROG, missing), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "table-missing", failed_step="gate-table", error=one_line(missing), **counts)
+    return call.finish(EXIT_OK, "json", failed_step=None, error=None, **counts)
+
+
+def match_mode(call, table):
+    try:
+        card = json.loads(sys.stdin.read())
+    except ValueError:
+        card = None
+    if not isinstance(card, dict):
+        line = "--match reads one card as a JSON object on stdin."
+        print("%s: %s" % (PROG, line), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "match-error", failed_step="match-input", error=line)
+    questions, failed = read_questions(call)
+    if failed is not None:
+        return failed
+    gates = [item for item in (entry(question, table) for question in questions if usable(question) and not is_card(question)) if item["mover"] in LISTED_MOVERS]
+    key, rule = match_card(card_for_match(card), gates)
+    print(json.dumps({"gate": key, "rule": rule}))
+    return call.finish(EXIT_OK, "match", failed_step=None, error=None, matched=rule or "none", table_missing=table is None)
+
+
+def main(argv):
+    call = Call()
+    mode = argv[0] if len(argv) == 1 and argv[0] in ("--json", "--match") else ""
+    if argv and not mode:
+        print("%s: takes no arguments (got %s)" % (PROG, " ".join(argv)), file=sys.stderr)
+        return call.finish(EXIT_USAGE, "usage-error", failed_step="usage", error="takes no arguments")
+    table_path = gate_movers_path()
+    table = load_gate_movers(table_path)
+    if mode == "--match":
+        return match_mode(call, table)
+    if mode == "--json":
+        return json_mode(call, table, table_path)
+    return text_mode(call, table, table_path)
 
 
 if __name__ == "__main__":

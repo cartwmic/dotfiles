@@ -22,6 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 OPEN_ITEMS = REPO / "dot_local/bin/executable_open-items"
 DECISION_ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OTHER_LINE = "other (say what you want, needs a reason)"
+MOVERS = str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")
 
 FAKE_T3 = r'''
 import json, os, sys
@@ -96,19 +97,19 @@ class OpenItems(unittest.TestCase):
             doc["signal_reply"] = signal_reply
         self.fixture.write_text(json.dumps(doc), encoding="utf-8")
 
-    def run_open_items(self, env_extra=None, t3=None):
+    def run_open_items(self, env_extra=None, t3=None, args=(), stdin=None):
         env = dict(os.environ, DECISION_T3_BIN=str(t3 or self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
-                   DECISION_CLI_LOG=str(self.log))
+                   DECISION_CLI_LOG=str(self.log), GATE_MOVERS_PATH=MOVERS)
         env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
         env.update(env_extra or {})
-        return subprocess.run([sys.executable, str(OPEN_ITEMS)], capture_output=True, text=True, env=env, timeout=120)
+        return subprocess.run([sys.executable, str(OPEN_ITEMS), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
 
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def numbered(self, out):
         """(number, gate name or None) for each item header: a card's "N. key: decision" line, or a gate's "N. [name] title" line."""
-        return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (?:\[(approve-[a-z0-9-]+)\]|[^\[\n]*?: )", out, re.M)]
+        return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (?:\[([a-z0-9-]+)\]|[^\[\n]*?: )", out, re.M)]
 
 
 class Listing(OpenItems):
@@ -138,13 +139,12 @@ class Listing(OpenItems):
                     links=[{"label": "Plan", "url": "https://example.test/plan"}])
         revised = gate("approve-plan-o1", "run-plan-2", "Approve the second round?", PLAN_CHOICES)
         merge = gate("approve-merge", "run-merge", "Merge shared PR (squash): x?", MERGE_CHOICES)
-        noise = [gate("plan-blockers", "run-x", "not an approve gate", PLAN_CHOICES), gate("repair-budget-1", "run-y", "not one either", PLAN_CHOICES)]
-        self.fixture_with(all_items=[plan, revised, merge] + noise)
+        agent = gate("repair-stop-gaps-r1", "run-x", "an agent gate, not listed here", PLAN_CHOICES)
+        self.fixture_with(all_items=[plan, revised, merge, agent])
         r = self.run_open_items()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan"), (2, "approve-plan-o1"), (3, "approve-merge")])
-        self.assertNotIn("plan-blockers", r.stdout)
-        self.assertNotIn("repair-budget", r.stdout)
+        self.assertNotIn("repair-stop-gaps", r.stdout, "an agent gate is in --json only")
         self.assertIn("   Recommendation: Approve: reviewers agree.", r.stdout)
         self.assertIn("     - revise: Needs changes. (needs a reason)", r.stdout)
         self.assertIn("     - hold: Hold merge for changes. (needs a reason)", r.stdout)
@@ -282,7 +282,7 @@ class Faults(OpenItems):
     def test_without_decision_cli_log_the_row_lands_under_xdg_state_home(self):
         self.fixture_with()
         state = self.tmp / "state"
-        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), XDG_STATE_HOME=str(state))
+        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), XDG_STATE_HOME=str(state), GATE_MOVERS_PATH=MOVERS)
         env.pop("DECISION_CLI_LOG", None)
         env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
         done = subprocess.run([sys.executable, str(OPEN_ITEMS)], capture_output=True, text=True, env=env, timeout=120)
@@ -335,10 +335,99 @@ class Reach(OpenItems):
         shutil.copy(OPEN_ITEMS, copied)
         self.fixture_with()
         env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
-                   DECISION_CLI_LOG=str(self.log), PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+                   DECISION_CLI_LOG=str(self.log), GATE_MOVERS_PATH=MOVERS, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
         env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
         r = subprocess.run([sys.executable, str(copied)], capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual((r.returncode, r.stdout), (0, "Nothing is open.\n"), r.stderr)
+
+
+class Movers(OpenItems):
+    """The gate list reads gate-movers.json. Owner and no-row gates are listed in text; agent gates are in --json only. A missing or malformed table and a failing t3 fail closed in two different ways."""
+
+    def test_every_owner_gate_is_listed_once_including_plan_blockers_and_repair_budget(self):
+        blockers = gate("plan-blockers-o1", "run-b", "Blockers?", PLAN_CHOICES)
+        budget = gate("repair-budget-tokens-abc", "run-r", "Budget?", PLAN_CHOICES)
+        self.fixture_with(all_items=[blockers, budget])
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.numbered(r.stdout), [(1, "plan-blockers-o1"), (2, "repair-budget-tokens-abc")])
+        self.assertEqual(r.stdout.count("runId: run-b"), 1)
+
+    def test_a_gate_with_no_mover_row_is_listed_and_marked(self):
+        odd = gate("unknown-ask", "run-u", "Unmapped?", PLAN_CHOICES)
+        self.fixture_with(all_items=[odd])
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, self.numbered(r.stdout)), (0, [(1, "unknown-ask")]))
+        self.assertIn("   (no mover row)", r.stdout)
+
+    def test_a_missing_table_lists_every_gate_as_unknown_and_exits_1(self):
+        cards = [card("k-one", "A decision?", run_id="run-c")]
+        agent = gate("repair-stop-gaps-r1", "run-a", "Agent?", PLAN_CHOICES)
+        self.fixture_with(decision=cards, all_items=cards + [agent, gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
+        missing = str(self.tmp / "no-such-table.json")
+        r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": missing})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith("Gate table missing: " + missing), r.stdout)
+        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "repair-stop-gaps-r1"), (3, "approve-plan")])
+        row = self.log_rows()[-1]
+        self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("table-missing", 1, "gate-table"))
+
+    def test_a_malformed_table_is_the_same_as_a_missing_one(self):
+        bad = self.tmp / "bad.json"
+        bad.write_text('{"gates": {"approve-plan": {"suffix": "", "mover": "boss", "pageBacked": true}}}', encoding="utf-8")
+        self.fixture_with(all_items=[gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
+        r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": str(bad)})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Gate table missing", r.stdout)
+
+    def test_json_lists_every_open_question_once_with_its_item_mover_and_complete_flag(self):
+        c = card("k-one", "A decision?", run_id="run-c")
+        c["request"]["data"]["item"] = "run-p:approve-plan"
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)
+        revised = gate("approve-plan-o1", "run-p2", "Round two?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan2"}])
+        agent = gate("repair-stop-review-r2", "run-a", "Review?", PLAN_CHOICES)
+        self.fixture_with(decision=[c], all_items=[c, plan, revised, agent])
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        entries = {e["key"]: e for e in json.loads(r.stdout)}
+        self.assertEqual(sorted(entries), ["run-a:repair-stop-review-r2", "run-c:decision", "run-p2:approve-plan-o1", "run-p:approve-plan"])
+        self.assertEqual((entries["run-c:decision"]["kind"], entries["run-c:decision"]["item"]), ("card", "run-p:approve-plan"))
+        self.assertEqual((entries["run-p:approve-plan"]["mover"], entries["run-p:approve-plan"]["item"]), ("owner", "run-p:approve-plan"))
+        self.assertFalse(entries["run-p:approve-plan"]["complete"], "a page-backed gate with no link is incomplete")
+        self.assertTrue(entries["run-p2:approve-plan-o1"]["complete"])
+        self.assertEqual(entries["run-a:repair-stop-review-r2"]["mover"], "agent")
+        self.assertEqual(self.log_rows()[-1]["outcome"], "json")
+
+    def test_json_when_t3_fails_prints_nothing_and_exits_1_unlike_a_missing_table(self):
+        self.fixture_with(faults={"all": {"stderr": "t3 is down\n", "exit": 2}})
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("t3 is down", r.stderr)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "cli-error")
+
+    def test_match_finds_the_gate_by_item_or_link_and_never_by_run_alone(self):
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan"}])
+        agent = gate("repair-stop-gaps-r1", "run-a", "Agent?", PLAN_CHOICES, links=[{"label": "A", "url": "https://example.test/agent"}])
+        self.fixture_with(all_items=[plan, agent])
+
+        def match(payload):
+            r = self.run_open_items(args=["--match"], stdin=json.dumps(payload))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        self.assertEqual(match({"item": "run-p:approve-plan"}), {"gate": "run-p:approve-plan", "rule": "item"})
+        self.assertEqual(match({"item": "no-such", "links": [{"url": "https://example.test/plan"}]}), {"gate": "run-p:approve-plan", "rule": "link"})
+        self.assertEqual(match({"runId": "run-p", "item": "run-p"}), {"gate": None, "rule": None}, "the run alone never matches")
+        self.assertEqual(match({"item": "run-p:repair-stop-gaps-r1", "links": [{"url": "https://example.test/agent"}]}),
+                         {"gate": None, "rule": None}, "an agent gate is never matched")
+        question = {"runId": "run-c", "name": "decision", "request": {"data": {"item": "run-p:approve-plan"}, "links": []}}
+        self.assertEqual(match(question), {"gate": "run-p:approve-plan", "rule": "item"}, "a question from t3 workflow questions matches too")
+
+    def test_match_with_no_card_on_stdin_is_a_match_error(self):
+        self.fixture_with()
+        r = self.run_open_items(args=["--match"], stdin="not json")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "match-error")
 
 
 if __name__ == "__main__":
