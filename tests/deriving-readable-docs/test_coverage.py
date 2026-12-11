@@ -209,8 +209,10 @@ class BudgetAndLayoutTest(Fixture):
     def test_each_section_budget_is_25_words_for_each_kept_fact(self):
         self.assertEqual(self.grade("--budget", "1000", "--part1-budget", "1000")[0], 0)
         text = self.todo()
-        self.assertIn("## A4\nBudget: 25 words", text)
-        self.assertIn("## A1\nBudget: 25 words", text)
+        # F2 is PARTIAL and its quote sits in A4's line [A4.eeee], so it is routed there (not to A1): A4 keeps F1 and F2
+        self.assertIn("## A4\nBudget: 50 words", text)
+        self.assertIn("## A5 More surfaces\nBudget: 25 words", text)
+        self.assertNotIn("## A1\n", text)
 
     def test_core_facts_are_kept_first_and_the_rest_go_over_budget(self):
         self.grade("--budget", "25", "--part1-budget", "1000")
@@ -230,7 +232,7 @@ class BudgetAndLayoutTest(Fixture):
     def test_the_section_budget_and_files_lines_count_only_kept_facts(self):
         self.grade("--budget", "50", "--part1-budget", "1000")  # two facts fit: F1 (core), then F2; F4 is over
         text = self.todo()
-        self.assertIn("## A4\nBudget: 25 words", text)
+        self.assertIn("## A4\nBudget: 50 words", text)  # F1 and F2 (routed to A4 by its quote), so 50 words
         self.assertNotIn("## A5 More surfaces\nBudget:", text)
         self.assertIn("- F4 MISSING detail", text.split("## Over budget (not added)")[1])
 

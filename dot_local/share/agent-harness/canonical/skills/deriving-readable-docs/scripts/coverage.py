@@ -19,8 +19,14 @@ GUIDE.md    the guide the grader saw. A COVERED or PARTIAL quote that is not in 
 --facts     only checks the lister's file (every row well formed, every cited line in the repo, no repeated id) and prints the counts: run it before any grader starts.
 --help      prints this text and exits 0.
 
-Routing: a fact goes to the appendix section that cites its file most (ties go to the lower number). A fact whose file no section cites goes to the
-More surfaces section, or to a new `A<last+1>` section when the guide has none.
+Routing: a PARTIAL fact goes to the appendix line its grader quoted (`edit`: the writer edits that line in place). Several lines holding the quote: one citing
+the fact's file first, then the longest, then the first in the guide. A quote in no appendix line is a MISSING fact (`partial_unlocated`). A MISSING fact goes to
+the section that cites its file most (ties go to the lower number), a file no section cites to More surfaces, or to a new `A<last+1>` section when the guide has
+none. Its `new` anchor is the section line citing the nearest line of the file (else the line sharing the longest folder prefix; `end` for a section with no line).
+The to-do names each row's anchor; the writer marks each new line `#### @after <anchor>` (or `#### @end`).
+
+usage: coverage.py --merge <A<n>.md> <cov-A<n>.md> --todo <coverage-<label>.json> --repo <repo>
+       merges a section's cov file into A<n>.md at the anchors of its kept rows; ids stay unchanged. A refused merge leaves A<n>.md as it was (exit 1).
 
 Writes to DIR: `coverage-<label>.json` (counts, rates, each fact's grade), `coverage-<label>.todo.md` (what to add) and one row in `coverage.md` (every label,
 side by side). The to-do has a `Budget:` and a `Files:` line for each appendix section, then its rows. It ends with the Part 1 list: the core facts the room left
@@ -36,8 +42,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
 sys.dont_write_bytecode = True  # the skill folder is deployed; leave no __pycache__ in it
-from claims import TAG, appendix_lines, line_items, part1_slice, split_lines, word_count  # noqa: E402
+from claims import TAG, appendix_lines, appendix_problems, line_items, part1_slice, split_lines, word_count  # noqa: E402
 from lint_main import WORDS_MAX  # noqa: E402
+from markers import MARKER  # noqa: E402
 from runlog import log_run  # noqa: E402
 
 KINDS = ("purpose", "run", "setting", "limit", "failure", "flow", "interface")
@@ -174,14 +181,76 @@ def suggest(cite, by_file, more):
     return "A" + min(counts, key=lambda s: (-counts[s], int(s))) if counts else more
 
 
+def home(line):
+    """The appendix section a line belongs to: its id's section (`A4.3f9a` is A4's), else the heading it sits under."""
+    return line["ids"][0].split(".")[0][1:] if line["ids"] else line["section"]
+
+
+def cited_files(raw_line, repo):
+    """[(path, start)] of the citations of one guide line, in the order they are written (a range uses its start)."""
+    return [(path, lo) for _, _, cites, _ in line_items(raw_line, repo) for path, lo, _ in cites]
+
+
+def dir_common(a, b):
+    """How many leading folders two repo paths share."""
+    n = 0
+    for x, y in zip(os.path.dirname(a).split("/"), os.path.dirname(b).split("/")):
+        if not x or x != y:
+            break
+        n += 1
+    return n
+
+
+def locate_partial(quote, lines, raw, repo, fact_file):
+    """The appendix line a PARTIAL quote sits in, or None. Several lines may hold it: one citing the fact's file first, then the longest, then the first in guide order."""
+    q = squash(quote)
+    hits = [l for l in lines if l["ids"] and q in squash(raw[l["line"] - 1])]
+    if not hits:
+        return None
+    return min(hits, key=lambda l: (0 if any(p == fact_file for p, _ in cited_files(raw[l["line"] - 1], repo)) else 1,
+                                    -len(squash(raw[l["line"] - 1])), l["line"]))
+
+
+def anchor_for(fact_file, fact_line, section, lines, raw, repo):
+    """(op, anchor) for a new line of `section` about fact_file:fact_line: after the section line that cites the nearest line of that file (a range uses its start;
+    a tie goes to the earlier line); else after the section line whose first cite shares the longest folder prefix with the file; `end` for a section with no line."""
+    mine = [l for l in lines if l["ids"] and "A" + home(l) == section]
+    if not mine:
+        return "new", "end"
+    near = []
+    for l in mine:
+        same = [lo for p, lo in cited_files(raw[l["line"] - 1], repo) if p == fact_file]
+        if same:
+            near.append((abs(same[0] - fact_line), l["line"], l["ids"][0]))
+    if near:
+        return "new", min(near)[2]
+    alike = []
+    for l in mine:
+        cites = cited_files(raw[l["line"] - 1], repo)
+        if cites:
+            alike.append((-dir_common(cites[0][0], fact_file), l["line"], l["ids"][0]))
+    return "new", min(alike)[2] if alike else mine[-1]["ids"][0]
+
+
 def build(facts, grades, guide, repo, budget=DEFAULT_BUDGET, part1_budget=WORDS_MAX):
     checked = verify(grades, guide)
     by_file, more = sections(guide, repo), more_key(guide)
-    rows = []
+    lines, raw = appendix_lines(guide, repo), guide.split("\n")
+    rows, placed = [], {"partial_located": 0, "partial_unlocated": 0, "end_anchor": 0}
     for fid, core, kind, fact, cite in facts:
         state, quote, where, why = checked[fid]
+        fact_file, fact_line = CITE.match(cite).group(1), int(CITE.match(cite).group(2))
+        section, op, anchor = suggest(cite, by_file, more), "new", None
+        hit = locate_partial(quote, lines, raw, repo, fact_file) if state == "PARTIAL" else None
+        if state == "PARTIAL":
+            placed["partial_located" if hit else "partial_unlocated"] += 1
+        if hit:
+            section, op, anchor = "A" + home(hit), "edit", hit["ids"][0]
+        else:
+            op, anchor = anchor_for(fact_file, fact_line, section, lines, raw, repo)
+            placed["end_anchor"] += anchor == "end"
         rows.append({"id": fid, "core": core, "kind": kind, "fact": fact, "cite": cite, "state": state, "quote": quote, "where": where, "why": why,
-                     "section": suggest(cite, by_file, more)})
+                     "section": section, "op": op, "anchor": anchor})
     todo = [r for r in rows if r["state"] != "COVERED"]
     # core facts first, then the rest, each in file order, while each keeps its 25 words of the appendix budget
     kept = {r["id"] for r in ([r for r in todo if r["core"]] + [r for r in todo if not r["core"]])[:budget // WORDS_PER_FACT]}
@@ -200,7 +269,7 @@ def build(facts, grades, guide, repo, budget=DEFAULT_BUDGET, part1_budget=WORDS_
             "core": sum(1 for r in rows if r["core"]), "core_covered": sum(1 for r in rows if r["core"] and r["state"] == "COVERED"),
             "todo": sum(1 for r in rows if r["kept"]), "over_budget": sum(1 for r in todo if not r["kept"]),
             "part1_candidates": sum(1 for r in rows if r.get("part1")), "budget": budget, "part1_budget": part1_budget,
-            "part1_words": words, "part1_room": room, "part1_cap": cap, "more": more, "rows": rows}
+            "part1_words": words, "part1_room": room, "part1_cap": cap, "more": more, "rows": rows, **placed}
 
 
 def todo_text(label, rec):
@@ -219,7 +288,8 @@ def todo_text(label, rec):
                 "Files: " + ", ".join(sorted({CITE.match(r["cite"]).group(1) for r in mine})), ""]
         for r in mine:
             has = r["why"] or ("guide has: \"%s\"" % r["quote"] if r["state"] == "PARTIAL" else "guide has no line for it")
-            out.append("- %s %s %s | %s | code: `%s` | %s" % (r["id"], r["state"], "core" if r["core"] else "detail", r["fact"], r["cite"], has))
+            place = "edit [%s]" % r["anchor"] if r["op"] == "edit" else ("at end" if r["anchor"] == "end" else "after [%s]" % r["anchor"])
+            out.append("- %s %s %s | %s | code: `%s` | %s | %s" % (r["id"], r["state"], "core" if r["core"] else "detail", r["fact"], r["cite"], place, has))
         out.append("")
     over = [r for r in rows if r["state"] != "COVERED" and not r["kept"]]
     if over:
@@ -233,6 +303,133 @@ def todo_text(label, rec):
     core = [r for r in rows if r["core"] and r["kept"]]
     out += ["- %s | %s%s" % (r["id"], r["fact"], "" if r["part1"] else " | appendix only") for r in core] or ["- none: no core fact is left to add"]
     return "\n".join(out) + "\n"
+
+
+def merge_text(a_text, cov_text, rows, repo):
+    """(merged text, counts) for one section: the cov file's lines go into A<n>.md at the anchors the kept to-do rows name. Raises CoverageError with the
+    reason when the input is refused; the caller then leaves A<n>.md as it was."""
+    a_raw, cov_raw = split_lines(a_text), split_lines(cov_text)
+    heads = [n for n, line in enumerate(cov_raw, 1) if line.startswith("#") and not MARKER.match(line)]
+    m = re.match(r"^## (A\d+)(\s|$)", cov_raw[heads[0] - 1]) if len(heads) == 1 else None
+    if not m:
+        raise CoverageError("the cov file's only heading must be the copied `## A<n>` line: no other heading and no `###` (heading lines %s)" % heads)
+    sec = m.group(1)
+    unstamped, dups = appendix_problems(cov_text, repo)
+    if unstamped:
+        raise CoverageError("cov file line %d has no id: the writer skipped `stamp.py --avoid`" % unstamped[0][0])
+    if dups:
+        raise CoverageError("cov file has id %s on two lines (%d and %d)" % dups[0])
+    kept = [r for r in rows if r["kept"] and r["section"] == sec]
+    edits = {r["anchor"] for r in kept if r["op"] == "edit"}
+    news = [r["anchor"] for r in kept if r["op"] == "new" and r["anchor"] != "end"]
+    end_rows = sum(1 for r in kept if r["op"] == "new" and r["anchor"] == "end")
+    prose = {l["line"]: l for l in appendix_lines(cov_text, repo)}
+    a_at = {i: l["line"] for l in appendix_lines(a_text, repo) for i in l["ids"]}
+    got_edit, got_after, got_end, pending, pending_line = {}, {}, [], None, 0
+    for n, line in enumerate(cov_raw, 1):
+        m = MARKER.match(line)
+        if m:
+            if pending is not None:
+                raise CoverageError("line %d: marker on line %d is dangling, another marker follows it" % (n, pending_line))
+            pending, pending_line = m.group(1) or "end", n
+            continue
+        if n not in prose:
+            if line.strip() and pending is not None:
+                raise CoverageError("line %d: marker on line %d is dangling, the next line is not a new line" % (n, pending_line))
+            continue
+        i = prose[n]["ids"][0]
+        if i in a_at:
+            if pending is not None:
+                raise CoverageError("line %d: marker on line %d is dangling, %s is an edit line" % (n, pending_line, i))
+            if i not in edits:
+                raise CoverageError("line %d: %s is in %s.md but is not the anchor of a kept edit row" % (n, i, sec))
+            got_edit[i] = line
+            continue
+        if pending is None:
+            raise CoverageError("line %d: new line %s has no marker `#### @after <anchor>` (or `#### @end`) on the line before" % (n, i))
+        if pending == "end":
+            if not end_rows:
+                raise CoverageError("line %d: `#### @end` but no kept row for %s goes at the end" % (pending_line, sec))
+            got_end.append(line)
+        else:
+            if pending not in news:
+                raise CoverageError("line %d: `#### @after %s` names no kept new row for %s" % (pending_line, pending, sec))
+            got_after.setdefault(pending, []).append(line)
+        pending = None
+    if pending is not None:
+        raise CoverageError("line %d: marker at the end of the file is dangling" % pending_line)
+    for i in sorted(edits):
+        if i not in a_at:
+            raise CoverageError("a kept row names %s, which is missing from %s.md" % (i, sec))
+        if i not in got_edit:
+            raise CoverageError("the kept edit row for %s has no line in the cov file" % i)
+    for i in news:
+        if i not in a_at:
+            raise CoverageError("a kept row names %s, which is missing from %s.md" % (i, sec))
+    for i in set(news):
+        if len(got_after.get(i, [])) != news.count(i):
+            raise CoverageError("%d kept rows go after %s but %d new lines are marked for it" % (news.count(i), i, len(got_after.get(i, []))))
+    if len(got_end) != end_rows:
+        raise CoverageError("%d kept rows go at the end but %d new lines are marked `@end`" % (end_rows, len(got_end)))
+    start = [n for n, line in enumerate(a_raw, 1) if re.match(r"^## %s(\s|$)" % sec, line)]
+    if not start:
+        raise CoverageError("%s.md has no `## %s` heading" % (sec, sec))
+    start = start[0]
+    stop = next((n for n, line in enumerate(a_raw, 1) if n > start and re.match(r"^#{1,2}\s", line)), len(a_raw) + 1)
+    body = [n for n in range(start + 1, stop) if a_raw[n - 1].strip()]
+    extra = {}  # A<n>.md line number -> the new lines that follow it
+    for i, lines_ in got_after.items():
+        extra.setdefault(a_at[i], []).extend(lines_)
+    if got_end:
+        extra.setdefault(body[-1] if body else start, []).extend(got_end)
+    edit_at = {a_at[i]: text for i, text in got_edit.items()}
+    out = []
+    for n, line in enumerate(a_raw, 1):
+        out.append(edit_at.get(n, line))
+        out.extend(extra.get(n, []))
+    merged = "\n".join(out) + ("\n" if a_text.endswith("\n") else "")
+    unstamped, dups = appendix_problems(merged, repo)
+    if unstamped or dups:
+        raise CoverageError("the merged %s.md would have an unstamped line or a duplicate id" % sec)
+    seen = {}
+    for l in appendix_lines(merged, repo):
+        for i in l["ids"]:
+            seen[i] = seen.get(i, 0) + 1
+    if any(seen.get(i, 0) != 1 for l in prose.values() for i in l["ids"]):
+        raise CoverageError("after the merge a cov id is not on exactly one line")
+    if any(MARKER.match(line) for line in split_lines(merged)):
+        raise CoverageError("a marker line would be left in the merged %s.md" % sec)
+    counts = {"edited": len(got_edit), "inserted": sum(len(v) for v in got_after.values()), "at_end": len(got_end)}
+    return merged, counts
+
+
+def merge_mode(argv):
+    """coverage.py --merge <A<n>.md> <cov-A<n>.md> --todo <coverage-<label>.json> --repo <repo>: refused input leaves A<n>.md as it was."""
+    rest, opts, it = [], {}, iter(argv[1:])
+    for a in it:
+        if a == "--merge":
+            continue
+        if a in ("--todo", "--repo"):
+            opts[a] = next(it, None)
+        else:
+            rest.append(a)
+    if len(rest) != 2 or not all(os.path.isfile(a) for a in rest) or not opts.get("--todo") or not os.path.isfile(opts["--todo"]) \
+            or not opts.get("--repo") or not os.path.isdir(opts["--repo"]):
+        log_run("coverage.py", "coverage-merge", "refused", reason="usage")
+        return usage()
+    a_path, cov_path = rest
+    try:
+        rows = json.loads(read(opts["--todo"]))["rows"]
+        merged, counts = merge_text(read(a_path), read(cov_path), rows, os.path.realpath(opts["--repo"]))
+    except (CoverageError, ValueError, KeyError, IndexError) as e:
+        log_run("coverage.py", "coverage-merge", "refused", reason=str(e)[:300])
+        print(e, file=sys.stderr)
+        return 1
+    with open(a_path, "w", encoding="utf-8") as f:
+        f.write(merged)
+    log_run("coverage.py", "coverage-merge", "ok", **counts)
+    print("merged %s: %d edited, %d inserted, %d at end" % (a_path, counts["edited"], counts["inserted"], counts["at_end"]))
+    return 0
 
 
 HEAD = ["| label | facts | covered | partial | missing | covered % | covered or partial % | core covered | Part 1 words |", "|---|---|---|---|---|---|---|---|---|"]
@@ -284,6 +481,8 @@ def main(argv):
         return 0
     if "--facts" in argv:
         return facts_mode(argv)
+    if "--merge" in argv:
+        return merge_mode(argv)
     args, opts, it = [], {}, iter(argv[1:])
     for a in it:
         if a in VALUE_OPTS:
@@ -312,7 +511,8 @@ def main(argv):
         print(e, file=sys.stderr)
         return 1
     numbers = {"facts": rec["facts"], "covered": rec["covered"], "partial": rec["partial"], "missing": rec["missing"], "todo": rec["todo"],
-               "over_budget": rec["over_budget"], "part1_candidates": rec["part1_candidates"]}
+               "over_budget": rec["over_budget"], "part1_candidates": rec["part1_candidates"], "partial_located": rec["partial_located"],
+               "partial_unlocated": rec["partial_unlocated"], "end_anchor": rec["end_anchor"]}
     print("%s: %d facts, covered %d, partial %d, missing %d: %s%% covered, %s%% covered or partial; core %d of %d covered; Part 1 %d of %d words" % (
         label, rec["facts"], rec["covered"], rec["partial"], rec["missing"], rec["covered_percent"], rec["covered_or_partial_percent"],
         rec["core_covered"], rec["core"], rec["part1_words"], rec["part1_budget"]))
