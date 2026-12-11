@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""test-ledger judge --run RUNFILE [--list LISTFILE] [--today YYYY-MM-DD]
+
+Reads the row files that a cluster run wrote (kgate's job output, under $XDG_STATE_HOME/kgate/<job_id>.out/test-results/)
+for the jobs in RUNFILE, and judges them with dot_local/share/test-ledger/ledger.py. Prints one JSON object on stdout.
+Posts no status and writes no record.
+
+Exit: 0 pass (no test ran nowhere, every list entry valid), 1 fail (names them), 2 usage error, 3 refused (the run
+cannot be trusted; the JSON holds "refused").
+
+Not built yet: the run that writes RUNFILE, the approval-record checks, the commit-status post, the merge-gate hook-up.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "share", "test-ledger"))
+import ledger  # noqa: E402
+
+
+def state_root():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "kgate")
+
+
+def read_node_rows(run):
+    """Parse the rows of every job that finished. A timed-out job is dropped whole and not read."""
+    node_rows = {}
+    for job in run.get("jobs", []):
+        if job.get("state") == "timeout":
+            continue
+        folder = os.path.join(state_root(), f"{job['job_id']}.out", "test-results")
+        rows = []
+        for path in sorted(glob.glob(os.path.join(folder, "py-*.jsonl"))):
+            with open(path, encoding="utf-8") as f:
+                rows.extend(ledger.read_rows(f.read(), path))
+        node_rows[job["node"]] = rows
+    return node_rows
+
+
+def read_entries(path):
+    if not path:
+        return []
+    import tomllib
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise ledger.Refused(f"list file {path} cannot be read: {err}")
+    entries = data.get("entry", [])
+    if not isinstance(entries, list):
+        raise ledger.Refused("list file: 'entry' must be an array of tables")
+    return entries
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="test-ledger")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    judge = sub.add_parser("judge")
+    judge.add_argument("--run", required=True)
+    judge.add_argument("--list")
+    judge.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
+    args = parser.parse_args(argv)
+
+    today = datetime.date.fromisoformat(args.today) if args.today else datetime.datetime.now(datetime.timezone.utc).date()
+    try:
+        try:
+            with open(args.run, encoding="utf-8") as f:
+                run = json.load(f)
+        except (OSError, ValueError) as err:
+            raise ledger.Refused(f"run file {args.run} cannot be read: {err}")
+        node_rows = read_node_rows(run)
+        result = ledger.judge(run, node_rows, read_entries(args.list), today)
+        result["nodes_done"] = len(node_rows)
+        result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if j.get("state") == "timeout"]
+    except (ledger.Refused, OSError) as err:
+        print(json.dumps({"refused": str(err)}, indent=2))
+        return 3
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
