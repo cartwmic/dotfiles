@@ -422,6 +422,50 @@ class RunnerChildrenAndFixtures(unittest.TestCase):
         wrapper_dir = os.path.realpath(str(hook / "bin"))
         self.assertFalse(any(value and os.path.realpath(value).startswith(wrapper_dir) for _, value in hooked), hooked)
 
+    def test_the_wrapper_folder_is_hidden_under_ci_par_suites_and_ci_par_fork(self):
+        # Cause 2 unit cases through the two full-run parents. The wrapper folder comes by symlink and listed twice.
+        # Each parent imports unittest, so it is the runner; its children record and the probe must match the no-hook run.
+        for script in ("ci-par-suites.py", "ci-par-fork.py"):
+            with self.subTest(script=script):
+                root = tempfile.mkdtemp(prefix="noskip-hook-par-root-")
+                Path(root, "suite_a").mkdir()
+                Path(root, "suite_a", "test_probe.py").write_text(PROBE_FIXTURE, encoding="utf-8")
+                hook = hook_copy(root)
+                link = Path(root, "bin-link")
+                link.symlink_to(hook / "bin", target_is_directory=True)
+                out = tempfile.mkdtemp(prefix="noskip-hook-par-out-")
+                args = ["2", "suite_a"] if script == "ci-par-suites.py" else ["suite_a", "test*.py", "0", "2", "probe"]
+                script_path = str(ROOT / "scripts" / script)
+
+                plain_file = Path(root, "plain.jsonl")
+                plain = subprocess.run([sys.executable, script_path, *args], cwd=root, env=dict(clean_env(), PROBE=str(plain_file)),
+                                       capture_output=True, text=True, timeout=300)
+                hooked_file = Path(root, "hooked.jsonl")
+                env = clean_env()
+                env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PROBE": str(hooked_file),
+                            "PATH": os.pathsep.join([str(link), str(hook / "bin"), str(hook / "bin"), env["PATH"]])})
+                hooked_run = subprocess.run([sys.executable, script_path, *args], cwd=root, env=env, capture_output=True, text=True, timeout=300)
+
+                self.assertEqual(plain.returncode, 0, plain.stderr)
+                self.assertEqual(hooked_run.returncode, 0, hooked_run.stderr)
+                results = json.loads(hooked_run.stdout)
+                results = results if script == "ci-par-suites.py" else results["results"]
+                self.assertTrue(all(item["rc"] == 0 for item in results), results)
+                self.assertFalse(any("a forked suite must start" in item.get("out", "") for item in results), results)
+
+                def records(path):
+                    return sorted(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+
+                hooked = records(hooked_file)
+                self.assertEqual(hooked, records(plain_file))
+                wrapper_dir = os.path.realpath(str(hook / "bin"))
+                self.assertFalse(any(value and os.path.realpath(value).startswith(wrapper_dir) for _, value in hooked), hooked)
+                # One child run, one row file: a parent that leaves a start-only file would add a second one.
+                files = list(Path(out, "test-results").glob("py-*.jsonl"))
+                self.assertEqual(len(files), 1, [f.name for f in files])
+                rows = read_all_rows(out)
+                self.assertEqual([(row["test_id"], row["result"]) for row in rows], [("suite_a/test_probe.py::test_probe.Probe.test_body", "passed")])
+
 
 if __name__ == "__main__":
     unittest.main()
