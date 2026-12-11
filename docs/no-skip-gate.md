@@ -145,7 +145,7 @@ Cause 4 is reproduced in a unit case. Whether it is the full-run fault is not co
 ## Process rule (current)
 
 1. **Start-up.** `sitecustomize.py` imports only `os` and `sys`. It returns at once if `NOSKIP_ROOT` or the output folder is unset, if `NOSKIP_IN_TEST` is set, or if `NOSKIP_RUNNER_PID` is set (`_inert`, `:57`).
-2. **Activation.** The first process that imports unittest activates the hook (`_patch_unittest`, `:195`). It exports `NOSKIP_RUNNER_PID=<its pid>` (`:301`), so every Python it starts below is inert: a nested `-m unittest`, a fixture child, a setup script.
+2. **Activation.** The first process that imports unittest activates the hook (`_activate`, `:298`, which also patches unittest in `_patch_unittest`, `:195`). It exports `NOSKIP_RUNNER_PID=<its pid>` (`:301`), so every Python it starts below is inert: a nested `-m unittest`, a fixture child, a setup script.
 3. **PATH.** Activation removes the wrapper folder from `PATH` by realpath (`_strip_wrappers`, `:185-192`). The shell keeps the wrappers, so `node --test` and `bun test` started by the shell are still recorded. JS started inside a Python test is not recorded (`hook/jswrap.py:118`, `:125`).
 4. **Recording.** `startTest` sets `NOSKIP_IN_TEST` to this process's pid (`:223`). A process writes rows only while `NOSKIP_IN_TEST` is unset or names its own pid (`_writes_here`, `:62-66`). A fork made inside a test writes nothing. A fork made outside a test (the children of `scripts/ci-par-suites.py` and `scripts/ci-par-fork.py`) writes its own file.
 5. **When the file is created.** A row file, with its start line, is created at the first `startTest` or the first row (`_open_run`, `:68`). It is never created at activation. So a process that imports unittest but runs no test leaves no file. Such processes include the `ci-par-suites.py` and `ci-par-fork.py` parents and the `ci-par.py` listing child.
@@ -181,7 +181,7 @@ Tools: C0 used the installed `kgate` through `suite-receipt`. The installed `kga
 |---|---|---|---|
 | C0, no hook: `python3 -m unittest discover -s tests/test-ledger` | Ran 205 tests, OK, exit 0 | `kgate-1796993566-798137` | `20261211T125245Z-12e2a7` |
 | C0h, `tests/test-ledger` under the hook (`test-ledger run`, run id `6c1a66ea-d4c3-41b1-9e7e-9c5aef8df504`) | ran 205, failed 0, skipped 0, `ended_early=0`; gate exit 0, pass true | `kgate-1796993572-799420` | `20261211T125245Z-301f67` |
-| C1 `tests/run-and-wake` at `228d982f` (run id `9b2b54b0-85bf-407c-854e-f4c66b6b8eb1`) | ran 111, failed 0, skipped 2, `ended_early=0`; gate exit 1, pass false: 2 not run anywhere, list empty (intended) | `kgate-1796993572-799282` | `20261211T125245Z-dd6ddd` |
+| C1 `tests/run-and-wake` at `228d982f` (run id `1caa40ad-6c43-4d7c-bc76-328db614f5bb`) | ran 111, failed 0, skipped 2, `ended_early=0`; gate exit 1, pass false: 2 not run anywhere, list empty (intended) | `kgate-1796993781-828054` | `20261211T125617Z-ea1300` |
 | C2 `tests/container-mode` at `228d982f` (run id `5df482f2-4a4a-450d-99d7-44b8a2b98b57`) | ran 29, failed 0, skipped 1, `ended_early=0`; gate exit 1, pass false: 1 not run anywhere, list empty (intended) | `kgate-1796993572-799305` | `20261211T125246Z-e475f1` |
 | C3 `tests/pi-idle-rss` at `228d982f` (run id `c67c98e7-b4ab-4545-aa2b-077183e545bf`) | ran 57, failed 0, skipped 0, `ended_early=0`; gate exit 0, pass true | `kgate-1796993572-799174` | `20261211T125246Z-58cadd` |
 | C4 `tests/lead-turn-end` at `228d982f` (run id `9a445f39-1007-4f9b-8cb0-0628991a8f7b`) | ran 23, failed 0, skipped 0, `ended_early=0`; gate exit 0, pass true | `kgate-1796993572-799249` | `20261211T125246Z-649951` |
@@ -189,6 +189,7 @@ Tools: C0 used the installed `kgate` through `suite-receipt`. The installed `kga
 - C1 to C4 match the baseline: 111/2/0, 29/1/0, 57/0/0, 23/0/0.
 - C0 and C0h ran the same 205 tests, both passing. The count went from 206 to 205 because the HookInvisible control was removed (commit `c2b7fc230`). The NoRealNode control was rewritten black-box and still passes.
 - C5 holds. `gate` returned a verdict on each of the five run files, not a refusal. C1 and C2 are blocked on purpose: their skipped tests run on no node and no list entry covers them.
+- The first C1 launch used the head instead of `228d982f`. It is not counted, and the C1 row above is the rerun at `228d982f`.
 - The run files are in a scratch folder outside the repo. No list entries were added.
 - The new NoRealNode control was not run under a mutation in this round.
 - The full run and proofs P1 to P5 are the lead's, and were not run here.
@@ -197,6 +198,6 @@ Tools: C0 used the installed `kgate` through `suite-receipt`. The installed `kga
 
 - **Cause 4, full-run link.** Not confirmed. The one-suite runs pass after the fix, and the lead's full run is the check.
 - **Cause 4, memory.** An OOM kill in the full run is not ruled out. The full run's pod peaked at 1538883584 bytes, 95% of its 1536Mi limit, at one sampled point. A one-suite run that stopped at 5 rows peaked at 161 MB, so one suite does not hit the limit.
-- **Commit order.** Causes 1 and 2 share commit `699d38dc4`, so the commit-per-cause rule was not kept. Eight cases, and the cause-4 control, were committed after their fixes. Failing-first is shown by run for each case, not by commit order. History was not rewritten. The per-round history and the superseded job ids are in the git history of this file, at `90ce164a6`.
+- **Commit order.** Causes 1 and 2 share commit `699d38dc4`, so the commit-per-cause rule was not kept. Eight unit cases in `3ae43c9a3` and `39f8253b8`, and the rule-step-5 cases in `1355314c6`, were committed after the fix they check. The cause-4 control in `73804e837` was also committed after its fix; it is removed in `c2b7fc230`. Failing-first is shown by run for each unit case, not by commit order. The one exception is the black-box NoRealNode control, which is a control and has no failing run. History was not rewritten. The per-round history and the superseded job ids are in the git history of this file, at `90ce164a6`.
 - **Gate and failed tests.** In a run with a failing test, `gate` can still print `pass` true. Failed tests are listed as `failed_not_judged`. The merge path must refuse a non-zero job exit. That is not built here.
 - **Lead's work.** The full run and proofs P1 to P5.
