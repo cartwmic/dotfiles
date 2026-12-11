@@ -24,6 +24,7 @@ Gate rule (owner's words): a test is not run only if it has at least one row, ev
 and no valid entry covers it. A test with a passed row on any node is run. A test with only failed rows is not judged.
 """
 
+import ast
 import datetime
 import fnmatch
 import json
@@ -63,6 +64,21 @@ def read_rows(text, source):
         if not isinstance(row.get("reason", ""), str):
             raise Refused(f"{source}: reason is not a string: {row!r}")
     return rows
+
+
+def count_real_path(source):
+    """How many functions in a Python source text carry @real_path or @real_path(). Static: no test is run.
+
+    Counts the decorator by its name only. A lint that rejects other spellings is not built yet.
+    """
+    count = 0
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if isinstance(target, ast.Name) and target.id == "real_path":
+                    count += 1
+    return count
 
 
 def check_entries(raw_entries, pr, today):

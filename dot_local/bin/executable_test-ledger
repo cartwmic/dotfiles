@@ -8,7 +8,10 @@ Posts no status and writes no record.
 Exit: 0 pass (no test ran nowhere, every list entry valid), 1 fail (names them), 2 usage error, 3 refused (the run
 cannot be trusted; the JSON holds "refused").
 
-Not built yet: the run that writes RUNFILE, the approval-record checks, the commit-status post, the merge-gate hook-up.
+The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py),
+but no cluster job starts it yet, and the JS wrappers are not built.
+Not built yet: the run that writes RUNFILE (and starts the hook on each node), the `gate` and `explain` subcommands, the
+JS wrappers, the approval-record checks, the commit-status post, the merge-gate hook-up.
 """
 import argparse
 import datetime
