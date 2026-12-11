@@ -1,0 +1,235 @@
+"""test-ledger run (runner.py and `test-ledger run`): commit resolution, node outcomes, the node limit, the run file. kgate is a fake script here."""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "dot_local/share/test-ledger"))
+import runner  # noqa: E402
+
+FAKE_KGATE = r'''#!/usr/bin/env python3
+import json, os, re, sys, time
+args = sys.argv[1:]
+state = os.environ["FAKE_STATE"]
+if args[:1] == ["nodes"]:
+    print("\n".join(os.environ.get("FAKE_NODES", "a b").split())); sys.exit(0)
+if args[:1] == ["cancel"]:
+    open(os.path.join(state, "cancelled-" + args[1]), "w").close(); sys.exit(0)
+node = args[args.index("--node") + 1]
+cmd = args[-1]
+job = "kgate-1-%d" % {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}[node]
+print("kgate: pod %s on any node" % job, flush=True)
+run_id = re.search(r"NOSKIP_RUN_ID=(\S+)", open(cmd, encoding="utf-8").read()).group(1)
+if node == "a":   # finishes, writes its sentinel, exit 0
+    d = os.path.join(state, "kgate", job + ".out", "test-results"); os.makedirs(d, exist_ok=True)
+    json.dump({"run_id": run_id, "node": node, "exit": 0}, open(os.path.join(d, "node-done.json"), "w"))
+    sys.exit(0)
+if node == "d":   # a suite that exits 69 itself, with its sentinel: done, not unavailable
+    d = os.path.join(state, "kgate", job + ".out", "test-results"); os.makedirs(d, exist_ok=True)
+    json.dump({"run_id": run_id, "node": node, "exit": 69}, open(os.path.join(d, "node-done.json"), "w"))
+    sys.exit(69)
+if node == "b":   # kgate's own 69 with no sentinel: unavailable
+    sys.exit(69)
+if node == "e":   # 75 with no sentinel: not scheduled
+    sys.exit(75)
+time.sleep(2)     # c: runs until cancelled
+sys.exit(143)
+'''
+
+
+def fake_kgate(dirname):
+    path = os.path.join(dirname, "kgate")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(FAKE_KGATE)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def fake_gh(dirname, sha, fail=False):
+    path = os.path.join(dirname, "gh")
+    body = "import sys\nsys.stderr.write('no such commit')\nsys.exit(1)\n" if fail else "print('%s')\n" % sha
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!/usr/bin/env python3\nimport sys\nopen(sys.argv[0] + '.calls', 'a').write(' '.join(sys.argv) + '\\n')\n" + body)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+class ResolveCommit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="runner-gh-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.sha = "228d982f2c8e588e08acaad83171ea3936e78aed"
+
+    def test_a_full_id_makes_no_gh_call(self):
+        gh = fake_gh(self.tmp, self.sha)
+        self.assertEqual(runner.resolve_commit(self.sha, gh), self.sha)
+        self.assertFalse(os.path.exists(gh + ".calls"))
+
+    def test_a_short_id_is_resolved_by_gh_api(self):
+        gh = fake_gh(self.tmp, self.sha)
+        self.assertEqual(runner.resolve_commit("228d982f", gh), self.sha)
+        with open(gh + ".calls", encoding="utf-8") as f:
+            self.assertIn("repos/cartwmic/dotfiles/commits/228d982f", f.read())
+
+    def test_a_short_id_gh_cannot_resolve_is_a_usage_error(self):
+        gh = fake_gh(self.tmp, self.sha, fail=True)
+        with self.assertRaises(runner.RunError) as err:
+            runner.resolve_commit("228d982f", gh)
+        self.assertEqual(err.exception.code, 2)
+
+    def test_a_name_that_is_not_hex_is_a_usage_error(self):
+        with self.assertRaises(runner.RunError) as err:
+            runner.resolve_commit("main", "gh-not-run")
+        self.assertEqual(err.exception.code, 2)
+
+
+class Outcomes(unittest.TestCase):
+    def test_a_sentinel_decides_done_whatever_kgate_returned(self):
+        self.assertEqual(runner.classify(False, 69, {"exit": 69}), ("done", 69))
+        self.assertEqual(runner.classify(False, 0, {"exit": 1}), ("done", 1))
+
+    def test_without_a_sentinel_kgate_codes_decide(self):
+        self.assertEqual(runner.classify(False, 69, None), ("unavailable", 69))
+        self.assertEqual(runner.classify(False, 75, None), ("not_scheduled", 75))
+        self.assertEqual(runner.classify(False, 3, None), ("unavailable", 3))
+        self.assertEqual(runner.classify(True, 143, None), ("timeout", 143))
+
+    def test_a_usage_exit_from_kgate_refuses_the_run(self):
+        with self.assertRaises(runner.RunError) as err:
+            runner.classify(False, 64, None)
+        self.assertEqual(err.exception.code, 3)
+
+
+class Pieces(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="runner-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "tests/a"))
+        os.makedirs(os.path.join(self.tmp, "tests/b"))
+
+    def test_the_node_command_sets_root_run_id_and_the_hook_then_runs_each_suite(self):
+        text = runner.node_command(self.tmp, "RUN-1", "node-x", "c" * 40, [["tests/a", "test*.py"], ["tests/b", "x.py"]], ["tests/a", "tests/b"])
+        self.assertIn('NOSKIP_ROOT="$(pwd)"', text)
+        self.assertIn("NOSKIP_RUN_ID=RUN-1", text)
+        self.assertIn("NOSKIP_COMMIT=" + "c" * 40, text)
+        self.assertIn('PYTHONPATH="$(pwd)/.no-skip-hook"', text)
+        self.assertIn("node_line.py -- sh -c 'python3 -m unittest discover -s tests/a -p test*.py; python3 -m unittest discover -s tests/b -p x.py'", text)
+
+    def test_a_full_run_runs_ci_linux_itself_inside_the_node_line(self):
+        text = runner.node_command(self.tmp, "RUN-1", "node-x", "c" * 40, [["tests/a", "test*.py"]], "all")
+        self.assertIn("node_line.py -- sh -c 'sh scripts/ci-linux.sh'", text)
+
+    def test_a_suites_file_gives_its_folders_and_a_missing_one_is_refused(self):
+        listing = os.path.join(self.tmp, "suites.txt")
+        with open(listing, "w", encoding="utf-8") as f:
+            f.write("tests/a\n\ntests/b\n")
+        run_list, suites = runner.run_list_for(self.tmp, listing)
+        self.assertEqual(run_list, [["tests/a", "test*.py"], ["tests/b", "test*.py"]])
+        self.assertEqual(suites, ["tests/a", "tests/b"])
+        with open(listing, "w", encoding="utf-8") as f:
+            f.write("tests/missing\n")
+        with self.assertRaises(runner.RunError) as err:
+            runner.run_list_for(self.tmp, listing)
+        self.assertEqual(err.exception.code, 2)
+
+    def test_run_suites_classifies_each_node_and_writes_the_run_fields(self):
+        fake_dir = tempfile.mkdtemp(prefix="runner-fake-")
+        self.addCleanup(shutil.rmtree, fake_dir, True)
+        kgate = fake_kgate(fake_dir)
+        state = os.path.join(fake_dir, "state")
+        os.environ["FAKE_STATE"] = state
+        os.makedirs(state)
+        self.addCleanup(os.environ.pop, "FAKE_STATE", None)
+        doc = runner.run_suites(kgate, self.tmp, "RUN-9", "c" * 40, [["tests/a", "test*.py"]], "all", os.path.join(state, "kgate"),
+                                nodes=["a", "b", "d", "e"], poll_s=0.01)
+        states = {j["node"]: (j["state"], j["exit"]) for j in doc["jobs"]}
+        self.assertEqual(states, {"a": ("done", 0), "b": ("unavailable", 69), "d": ("done", 69), "e": ("not_scheduled", 75)})
+        self.assertEqual(doc["nodes_done"], ["a", "d"])
+        self.assertEqual(doc["nodes_missing"], [{"node": "b", "why": "unavailable"}, {"node": "e", "why": "not_scheduled"}])
+        for field in ("run_id", "nodes", "job_ids", "nodes_done", "nodes_missing", "suites", "run_list", "jobs", "wall_s", "started", "ended"):
+            self.assertIn(field, doc)
+        self.assertEqual(doc["run_list"], [["tests/a", "test*.py"]])
+
+    def test_a_node_over_its_limit_is_cancelled_and_listed_as_timeout(self):
+        fake_dir = tempfile.mkdtemp(prefix="runner-fake-")
+        self.addCleanup(shutil.rmtree, fake_dir, True)
+        kgate = fake_kgate(fake_dir)
+        state = os.path.join(fake_dir, "state")
+        os.environ["FAKE_STATE"] = state
+        os.makedirs(state)
+        self.addCleanup(os.environ.pop, "FAKE_STATE", None)
+        ticks = iter([0, 0] + [10000] * 1000)   # the first two reads are the start times; then every read is past the limit
+        with self.assertRaises(runner.RunError):   # no node finished, so nothing to judge: exit 3
+            runner.run_suites(kgate, self.tmp, "RUN-T", "c" * 40, [["tests/a", "test*.py"]], "all", os.path.join(state, "kgate"), limit_s=60,
+                              clock=lambda: next(ticks), poll_s=0.01, nodes=["c"])
+        self.assertTrue(os.path.exists(os.path.join(state, "cancelled-kgate-1-3")))
+
+
+class RunCommand(unittest.TestCase):
+    """`test-ledger run` end to end, except the cluster: a local bare remote, a fake kgate, a scratch state folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="run-cmd-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(os.path.join(work, "scripts"))
+        os.makedirs(os.path.join(work, "tests/a"))
+        Path(work, "scripts/ci-linux.sh").write_text("status=0\npython3 scripts/ci-par.py tests/a || status=1\n[ $status -eq 0 ]\n", encoding="utf-8")
+        Path(work, "tests/a/test_x.py").write_text("", encoding="utf-8")
+        git(work, "init", "-q", "-b", "main")
+        git(work, "-c", "user.email=b@example.invalid", "-c", "user.name=b", "add", "-A")
+        git(work, "-c", "user.email=b@example.invalid", "-c", "user.name=b", "commit", "-q", "-m", "one")
+        self.sha = git(work, "rev-parse", "HEAD")
+        bare = os.path.join(self.tmp, "remote.git")
+        subprocess.run(["git", "clone", "-q", "--bare", work, bare], check=True)
+        git(bare, "config", "uploadpack.allowReachableSHA1InWant", "true")
+        self.remote = bare
+        self.fake_dir = tempfile.mkdtemp(prefix="run-fake-")
+        self.addCleanup(shutil.rmtree, self.fake_dir, True)
+        self.state = os.path.join(self.fake_dir, "state")
+        os.makedirs(self.state)
+        self.gh = fake_gh(self.fake_dir, self.sha)
+        self.kgate = fake_kgate(self.fake_dir)
+        self.env = dict(os.environ, FAKE_STATE=self.state, FAKE_NODES="a b", XDG_STATE_HOME=self.state)
+
+    def run_cmd(self, *extra):
+        out = os.path.join(self.tmp, "run.json")
+        proc = subprocess.run([sys.executable, str(ROOT / "dot_local/bin/executable_test-ledger"), "run", "--out", out,
+                               "--kgate", self.kgate, "--gh", self.gh, "--remote", self.remote, *extra],
+                              capture_output=True, text=True, env=self.env)
+        return proc, out
+
+    def test_a_full_run_with_no_pr_writes_the_run_file(self):
+        proc, out = self.run_cmd("--commit", self.sha)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(doc["commit"], self.sha)
+        self.assertIsNone(doc["pr"])
+        self.assertEqual(doc["suites"], "all")
+        self.assertEqual(doc["run_list"], [["tests/a", "test*.py"]])
+        self.assertEqual(doc["nodes_done"], ["a"])
+        self.assertEqual(doc["nodes_missing"], [{"node": "b", "why": "unavailable"}])
+        self.assertIsNotNone(doc["merge_base"])
+        self.assertIn("run_id", doc)
+        self.assertIn("wall_s", doc)
+        self.assertIn("run_id=%s" % doc["run_id"], proc.stdout)
+
+    def test_a_pr_that_cannot_be_fetched_is_refused_with_exit_3(self):
+        proc, out = self.run_cmd("--commit", "0" * 40, "--pr", "1")
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertFalse(os.path.exists(out))
+
+
+if __name__ == "__main__":
+    unittest.main()

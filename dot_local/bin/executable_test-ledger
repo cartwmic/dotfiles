@@ -37,12 +37,17 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
+import uuid
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "share", "test-ledger"))
 import ledger  # noqa: E402
+import runner  # noqa: E402
 
 MISSING_FOR_FULL_RUN = [
     "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
@@ -166,7 +171,61 @@ def emit(doc):
     print(json.dumps(doc, indent=2, sort_keys=True))
 
 
+def ship_hook(clone):
+    """Copy the recording hook and ledger.py into <clone>/.no-skip-hook, untracked, so kgate ships them with the tree."""
+    share = os.path.join(HERE, "..", "share", "test-ledger")
+    dest = os.path.join(clone, ".no-skip-hook")
+    os.makedirs(dest, exist_ok=True)
+    shutil.copy(os.path.join(share, "ledger.py"), dest)
+    hook = os.path.join(share, "hook")
+    for name in os.listdir(hook):
+        if os.path.isfile(os.path.join(hook, name)):
+            shutil.copy(os.path.join(hook, name), dest)
+
+
+def run_main(argv):
+    """test-ledger run: the Linux suites on every cluster node, through kgate; writes the run file (--out). Exit 0 on a written run file."""
+    p = argparse.ArgumentParser(prog="test-ledger run")
+    p.add_argument("--commit", required=True, help="a commit id (short ids are resolved with gh api first)")
+    p.add_argument("--pr", type=int, help="the PR whose head must be the commit (checked by the fetch)")
+    p.add_argument("--suites", help="a file with one suite folder per line; default: every suite of scripts/ci-linux.sh")
+    p.add_argument("--caller", default="cli")
+    p.add_argument("--out", required=True, help="the run file to write")
+    p.add_argument("--kgate", default=os.environ.get("NOSKIP_KGATE", "kgate"), help=argparse.SUPPRESS)
+    p.add_argument("--gh", default=os.environ.get("NOSKIP_GH", "gh"), help=argparse.SUPPRESS)
+    p.add_argument("--remote", default=os.environ.get("NOSKIP_REMOTE", runner.DEFAULT_REMOTE), help=argparse.SUPPRESS)
+    p.add_argument("--repo", default=os.environ.get("NOSKIP_REPO", runner.DEFAULT_REPO), help=argparse.SUPPRESS)
+    try:
+        args = p.parse_args(argv)
+    except SystemExit:
+        return 2
+    started = time.monotonic()
+    tmp = tempfile.mkdtemp(prefix="test-ledger-run-")
+    try:
+        sha = runner.resolve_commit(args.commit, args.gh, args.repo)
+        clone = os.path.join(tmp, "tree")
+        os.makedirs(clone)
+        merge_base = runner.fetch_commit(clone, args.remote, sha, args.pr)
+        ship_hook(clone)
+        run_list, suites = runner.run_list_for(clone, args.suites)
+        run_id = str(uuid.uuid4())
+        doc = runner.run_suites(args.kgate, clone, run_id, sha, run_list, suites, state_root())
+        doc.update({"commit": sha, "pr": args.pr, "merge_base": merge_base, "caller": args.caller,
+                    "wall_s": round(time.monotonic() - started, 1)})
+        runner.write_atomic(args.out, doc)
+    except runner.RunError as err:
+        print("test-ledger run: %s" % err.message, file=sys.stderr)
+        return err.code
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("test-ledger-run: run_id=%s commit=%s nodes_done=%d nodes_missing=%d wall_s=%s" % (
+        run_id, sha, len(doc["nodes_done"]), len(doc["nodes_missing"]), doc["wall_s"]))
+    return 0
+
+
 def main(argv):
+    if argv[:1] == ["run"]:
+        return run_main(argv[1:])
     parser = argparse.ArgumentParser(prog="test-ledger")
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("judge", "gate"):
