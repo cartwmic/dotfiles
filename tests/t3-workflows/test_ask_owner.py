@@ -770,6 +770,42 @@ same(wrapperRows().find((r) => r.outcome === 'ask-notified').mover, null, 'the a
 delete process.env.GATE_MOVERS_PATH;
 """)
 
+    def test_an_unknown_ask_name_writes_a_null_mover_and_gets_no_prefix(self):
+        scenario("gate-mover-unknown", r"""
+resetAll();
+process.env.GATE_MOVERS_PATH = harness('workflow_clients/gate-movers.json');
+await probe(function* () { return yield* ao.askOwner('unknown-ask', { title: 'Mystery' }, ctx); });
+same(asks[0].opts.title, 'Mystery', 'an unknown gate gets no title prefix');
+same(wrapperRows().filter((r) => r.outcome === 'ask-notified').map((r) => [r.ask, r.mover]), [['unknown-ask', null]], 'the row has a null mover');
+delete process.env.GATE_MOVERS_PATH;
+""")
+
+    def test_a_malformed_table_still_opens_the_ask_with_a_malformed_row_and_no_mover(self):
+        scenario("gate-movers-malformed", r"""
+resetAll();
+const broken = path.join(tmpState, 'broken-gate-movers.json');
+fs.writeFileSync(broken, '{not json');
+process.env.GATE_MOVERS_PATH = broken;
+await probe(function* () { return yield* ao.askOwner('approve-merge', { title: 'Merge?' }, ctx); });
+same(asks.length, 1, 'the ask still opens');
+same(asks[0].opts.title, 'Merge?', 'no title prefix without a mover');
+const movers = wrapperRows().filter((r) => r.outcome === 'gate-movers-missing');
+same(movers.map((r) => [r.ask, r.reason, r.path]), [['approve-merge', 'malformed', broken]], 'one row says the table is malformed');
+same(wrapperRows().find((r) => r.outcome === 'ask-notified').mover, null, 'the ask row has mover null');
+delete process.env.GATE_MOVERS_PATH;
+""")
+
+    def test_every_name_the_tree_can_give_has_a_shared_case(self):
+        import json
+
+        cases = {c["name"] for c in json.loads(CASES.read_text(encoding="utf-8"))["cases"]}
+        names: set[str] = set()
+        for f in ask_ban.scanned_files(REPO):
+            src = f.read_text(encoding="utf-8")
+            for tmpl, line in ask_ban.ask_sites(src):
+                names.update(ask_ban.expand_name(tmpl, src, line))
+        self.assertEqual(sorted(names - cases), [], "a name the tree can give has no case in gate_mover_cases.json")
+
     def test_an_old_notify_journal_without_a_mover_replays_with_no_prefix(self):
         scenario("gate-movers-replay", r"""
 resetAll();
