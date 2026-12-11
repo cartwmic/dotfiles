@@ -212,6 +212,19 @@ class MergeTest(Repo):
         self.assertEqual(r.returncode, 2)
 
 
+class EndAnchorTest(Repo):
+    def test_an_end_marker_with_no_kept_end_row_is_refused_and_a_kept_end_row_lands_after_the_heading(self):
+        Path(self.repo, "src/c.py").write_text("x\ny\n")
+        cov = "## A5 More surfaces\n#### @end\nA new fact `src/c.py:1`. [A5.abcd]\n"
+        a = "## A5 More surfaces\n\n## A-last Not read\nnone\n"
+        with self.assertRaises(coverage.CoverageError) as refused:
+            coverage.merge_text(a, cov, [], self.repo)
+        self.assertIn("@end", str(refused.exception))
+        merged, counts = coverage.merge_text(a, cov, [{"kept": True, "section": "A5", "op": "new", "anchor": "end"}], self.repo)
+        self.assertEqual(merged, "## A5 More surfaces\nA new fact `src/c.py:1`. [A5.abcd]\n\n## A-last Not read\nnone\n")
+        self.assertEqual(counts, {"edited": 0, "inserted": 0, "at_end": 1})
+
+
 class BlankMarkerTest(unittest.TestCase):
     def test_a_marker_is_emptied_so_it_adds_no_word_and_no_line_moves(self):
         text = "## A4 Engine\nOne two three.\n#### @after A4.dddd\nFour five.\n"
