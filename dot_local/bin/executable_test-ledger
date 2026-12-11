@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""test-ledger judge|gate|explain --run RUNFILE [--list LISTFILE] [--today YYYY-MM-DD]
+
+Reads the row files that a cluster run wrote (kgate's job output, under $XDG_STATE_HOME/kgate/<job_id>.out/test-results/)
+for the jobs in RUNFILE, and judges them with dot_local/share/test-ledger/ledger.py. Prints one JSON object on stdout.
+Posts no status and writes no record.
+
+  judge    the rule, for any run. Judges every list entry as written (it does not read approval records), and prints
+           "asks" (entries merge-gate must put to the owner) and "unconfirmed". Exit 0 pass, 1 fail, 3 refused.
+           --proposed-as-covering only labels the output "proposed_as_covering": the list is a proposal. It changes no
+           result, since judge already takes the list as written.
+  gate     judge, but counting only entries with an approval record (--approvals, default
+           $XDG_STATE_HOME/agent-ops/no-skip-approvals.jsonl) and, with --base-list (the list at the merge base), telling
+           entries already on main from entries in the diff. A diff entry's record must name the run's commit as its head.
+           A main entry's list-merged record counts only if its merge_commit is an ancestor of the run's merge_base (git,
+           in --repo); with no merge_base, or a git error, it is unconfirmed. It also refuses a drop in @real_path marks: the count at the
+           run file's merge_base is compared with the count at its commit (--repo, default the current directory), and a
+           drop passes only with a matching realpath-drop accept record. A selective run (suites is a list) exits 0 or 1
+           and posts nothing. A full run (any other suites value) must also pass the silent-suite check (every suite on
+           the run file's run_list recorded a row); then it always exits 3 for now, because the suite-scope check and the
+           no-skip/passed status post are not built, so nothing may pass.
+           gate has no --proposed-as-covering: the proposed list is for judge only.
+  explain  one test's rows per node, and each list entry checked against it, with why it did or did not cover it.
+
+Exit: 0 pass, 1 fail, 2 usage error, 3 refused (the run cannot be trusted; the JSON holds "refused").
+
+Not built yet: the run that writes RUNFILE (it starts the hook on each node: `kgate nodes` and `test-ledger run`; it must
+write run_id, run_list, merge_base and wall_s), the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the
+suite-scope check, the approval-record writes (merge-gate writes them), the no-skip/passed status post, the merge-gate
+hook-up, the per-node job log line and the workflows.jsonl row.
+The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py)
+and reads KGATE_OUT when NOSKIP_OUT is unset, but no cluster job sets NOSKIP_ROOT or PYTHONPATH yet, so nothing records.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "share", "test-ledger"))
+import ledger  # noqa: E402
+
+MISSING_FOR_FULL_RUN = [
+    "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
+    "status post: no-skip/passed is not posted, so nothing can merge on it",
+]
+MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
+MISSING_MERGE_BASE = "real-path check: the run file has no merge_base, so @real_path marks cannot be compared"
+
+
+def approvals_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "agent-ops", "no-skip-approvals.jsonl")
+
+
+def state_root():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "kgate")
+
+
+def read_node_rows(run):
+    """Parse the rows of every job that finished. A timed-out job is dropped whole and not read."""
+    node_rows = {}
+    for job in run.get("jobs", []):
+        if job.get("state") == "timeout":
+            continue
+        folder = os.path.join(state_root(), f"{job['job_id']}.out", "test-results")
+        rows = []
+        for path in sorted(glob.glob(os.path.join(folder, "py-*.jsonl"))):
+            with open(path, encoding="utf-8") as f:
+                rows.extend(ledger.read_rows(f.read(), path))
+        node_rows[job["node"]] = rows
+    return node_rows
+
+
+def read_entries(path):
+    if not path:
+        return []
+    import tomllib
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise ledger.Refused(f"list file {path} cannot be read: {err}")
+    entries = data.get("entry", [])
+    if not isinstance(entries, list):
+        raise ledger.Refused("list file: 'entry' must be an array of tables")
+    return entries
+
+
+def load(args):
+    """Read the run file and its rows. Returns (run, node_rows)."""
+    try:
+        with open(args.run, encoding="utf-8") as f:
+            run = json.load(f)
+    except (OSError, ValueError) as err:
+        raise ledger.Refused(f"run file {args.run} cannot be read: {err}")
+    return run, read_node_rows(run)
+
+
+HEX_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def merged_on_main(run, repo):
+    """A checker for list-merged commits: is the commit an ancestor of the run's merge_base (so on main then)?
+
+    Fails closed: no merge_base, a malformed sha, or any git error answers False, so the entry stays unconfirmed.
+    """
+    base = run.get("merge_base")
+
+    def check(sha):
+        if not (isinstance(base, str) and HEX_SHA.match(base) and isinstance(sha, str) and HEX_SHA.match(sha)):
+            return False
+        proc = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, base],
+                              capture_output=True, text=True)
+        return proc.returncode == 0
+    return check
+
+
+def approval_state(args, run, entries):
+    """The list's approval state for this run: (kept, mains, asks, unconfirmed, approvals). Reads the approvals file; writes nothing."""
+    base = read_entries(args.base_list) if args.base_list else []
+    path = args.approvals or approvals_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    except OSError as err:
+        raise ledger.Refused(f"approvals file {path} cannot be read: {err}")
+    approvals = ledger.read_approvals(text, path)
+    mains = ledger.main_keys(entries, base)
+    kept, asks, unconfirmed = ledger.confirm_entries(
+        entries, approvals, run.get("pr"), run.get("commit"), run.get("run_id"), mains, args.today_date,
+        merged_on_main(run, args.repo))
+    return kept, mains, asks, unconfirmed, approvals
+
+
+def judged(args, run, node_rows, entries):
+    """judge's result for the list as written (judge) or for the entries the approvals file confirms (gate)."""
+    kept, mains, asks, unconfirmed, approvals = approval_state(args, run, entries)
+    use = entries if args.cmd == "judge" else kept
+    silent = ledger.silent_suites(run["run_list"], node_rows) if isinstance(run.get("run_list"), list) else None
+    result = ledger.judge(run, node_rows, use, args.today_date, mains, silent=silent)
+    result["silent_suites"] = silent
+    if run.get("merge_base"):
+        realpath = ledger.realpath_check(args.repo, run.get("commit"), run["merge_base"], approvals, run.get("pr"))
+        if realpath["drop"] and not realpath["drop_accepted"]:
+            asks = asks + [{"kind": "realpath-drop", "reason": realpath["ask"]}]
+    else:
+        realpath = {"checked": False, "why": MISSING_MERGE_BASE}
+    result["realpath"] = realpath
+    result["proposed_as_covering"] = bool(getattr(args, "proposed_as_covering", False))
+    result["asks"] = asks
+    result["unconfirmed"] = unconfirmed
+    result["nodes_done"] = len(node_rows)
+    result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if j.get("state") == "timeout"]
+    return result
+
+
+def emit(doc):
+    print(json.dumps(doc, indent=2, sort_keys=True))
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="test-ledger")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("judge", "gate"):
+        p = sub.add_parser(name)
+        p.add_argument("--run", required=True)
+        p.add_argument("--list")
+        p.add_argument("--base-list", help="the list file at the merge base; entries in it are already on main")
+        p.add_argument("--approvals", help="approvals file; default $XDG_STATE_HOME/agent-ops/no-skip-approvals.jsonl")
+        p.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
+        p.add_argument("--repo", default=".", help="git checkout that holds the run's commit and merge_base (default .)")
+    sub.choices["judge"].add_argument(
+        "--proposed-as-covering", action="store_true",
+        help="label the output: the list is a proposal, its entries are taken as covering. judge already judges the list "
+             "as written, so this changes no result. gate does not take it.")
+    explain = sub.add_parser("explain")
+    explain.add_argument("--run", required=True)
+    explain.add_argument("--list")
+    explain.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
+    explain.add_argument("test_id")
+    args = parser.parse_args(argv)
+
+    args.today_date = (datetime.date.fromisoformat(args.today) if args.today
+                       else datetime.datetime.now(datetime.timezone.utc).date())
+    try:
+        run, node_rows = load(args)
+        if args.cmd == "explain":
+            doc = ledger.explain(args.test_id, node_rows, read_entries(args.list), run.get("pr"), args.today_date)
+            emit(doc)
+            return 0
+        result = judged(args, run, node_rows, read_entries(args.list))
+    except (ledger.Refused, OSError) as err:
+        emit({"refused": str(err)})
+        return 3
+
+    if args.cmd == "judge":
+        emit(result)
+        return 0 if result["pass"] else 1
+
+    # gate
+    if not result["pass"]:
+        result["gate"] = "blocked"
+        emit(result)
+        return 1
+    realpath = result["realpath"]
+    if realpath.get("drop") and not realpath["drop_accepted"]:
+        result["gate"] = "blocked"
+        result["gate_reason"] = realpath["ask"]
+        emit(result)
+        return 1
+    if isinstance(run.get("suites"), list):
+        # A selective run certifies nothing and posts nothing; its result is only the judgement.
+        result["gate"] = "selective run: no status is posted"
+        emit(result)
+        return 0
+    missing = list(MISSING_FOR_FULL_RUN)
+    if result["silent_suites"] is None:
+        missing.append(MISSING_RUN_LIST)
+    elif result["silent_suites"]:
+        result["gate"] = "blocked"
+        emit(result)
+        return 1
+    if not realpath.get("drop") and realpath.get("checked") is False:
+        missing.append(MISSING_MERGE_BASE)
+    emit({"refused": "full run cannot be certified yet", "missing": missing,
+          "commit_line": result["commit_line"], "counts": result["counts"],
+          "asks": result["asks"], "unconfirmed": result["unconfirmed"], "realpath": realpath})
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

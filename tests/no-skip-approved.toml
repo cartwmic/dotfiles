@@ -1,0 +1,3 @@
+# The owner-approved no-skip list (test-ledger reads it). Empty: no entries yet.
+# An entry is [[entry]] with slug, reason, tests, skip_reason (optional regex), decision
+# (merge-gate:dotfiles#<PR>/<slug>) and ends (UTC date YYYY-MM-DD). Only the owner adds entries.
