@@ -525,5 +525,33 @@ class EndedEarly(unittest.TestCase):
         self.assertEqual(rows.ended_early[0]["last_test"], "between tests")
 
 
+class NoRealNode(unittest.TestCase):
+    """Cause 2 with no real node: when the wrapper folder is the only PATH entry, shutil.which("node") is None at import time,
+    in setUpClass and in a test body. The check the hook's PATH strip must give (test_hook.py, cause 2)."""
+
+    def test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry(self):
+        probe = (
+            "import json, os, shutil, unittest\n\n"
+            "SEEN = {'import': shutil.which('node')}\n\n\n"
+            "class Probe(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        SEEN['setUpClass'] = shutil.which('node')\n\n"
+            "    def test_body(self):\n"
+            "        SEEN['body'] = shutil.which('node')\n"
+            "        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seen.json'), 'w', encoding='utf-8') as f:\n"
+            "            json.dump(SEEN, f)\n"
+        )
+        root = tempfile.mkdtemp(prefix="noskip-hook-nonode-root-")
+        out = tempfile.mkdtemp(prefix="noskip-hook-nonode-out-")
+        Path(root, "nonode_mod.py").write_text(probe, encoding="utf-8")
+        env = clean_env()
+        env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PATH": str(HOOK / "bin")})
+        done = subprocess.run([sys.executable, "-m", "unittest", "nonode_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(Path(root, "seen.json").read_text(encoding="utf-8")),
+                         {"import": None, "setUpClass": None, "body": None})
+
+
 if __name__ == "__main__":
     unittest.main()
