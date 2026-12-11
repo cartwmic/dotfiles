@@ -389,7 +389,9 @@ Checks at `1355314c6ddceb218c4425abf2d3889ae3b88609` (the test head). These are 
 
 | Check | Result | kgate job | run-and-wake job |
 |---|---|---|---|
-| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | pending | pending | `20261211T120711Z-7e12de` |
-| C0h, `tests/test-ledger` under the hook (`test-ledger run`, rendered kgate, `--remote` this worktree) | pending | pending | `20261211T120720Z-a5f02b` |
+| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 206 tests, OK, exit 0; suite-receipt `PASSED` for tree `7ba60f70fd98` | `kgate-1796990880-493535` | `20261211T120800Z-b2a1c4` (receipt run; the first try, `20261211T120711Z-7e12de` (`kgate-1796990831-488003`), also ran 206 OK but wrote no receipt because the docs were being edited during the run) |
+| C0h, `tests/test-ledger` under the hook (`test-ledger run`, rendered kgate, `--remote` this worktree) | ran 206, passed 206, failed 0, skipped 0, `ended_early=0`; `gate` exit 0, pass true | `kgate-1796990843-489492` | `20261211T120720Z-a5f02b` |
+
+The first C0h try (`20261211T120712Z-33101a`) used a mistyped commit id and was refused at `git fetch` before any kgate job. It was stopped and rerun with the full id. It is not a result.
 
 Decisions: added two cases rather than splitting cause 1 (c); did not rewrite history; did not change any hook or test that passed before; C0 and C0h were run at the test head, C1 to C4 were not rerun because no hook code changed; `check-test-edits.py 23e22027..HEAD` exits 0 (the new cases only add methods, so no `Test-edit:` line is needed).
