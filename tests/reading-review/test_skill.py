@@ -43,6 +43,14 @@ class ReadingReviewSkillTests(unittest.TestCase):
     def test_work_render_is_the_old_file(self):
         self.assertEqual(render("axon-work-computer"), WORK_GOLDEN.read_text(encoding="utf-8"))
 
+    def test_work_leaves_out_the_seat_model_line_because_it_has_no_seat_model_file(self):
+        # the personal "Who runs it" section reads seat-models; the work profile does not deploy that file
+        self.assertNotIn("seat-models", render("axon-work-computer"))
+        ignore = (ROOT / ".chezmoiignore").read_text(encoding="utf-8")
+        block = ignore.split('{{- if ne .profile "personal" }}')
+        self.assertTrue(any(".config/agent-harness/seat-models.json" in b.split("{{- end }}")[0] for b in block[1:]),
+                        "seat-models.json is no longer personal only: render the Who runs it section on work too")
+
     def test_personal_drops_the_retired_board_step(self):
         text = render("personal")
         pattern = r"ledger|dashboard|board|Review item|TickTick|step 3|steps 1"
