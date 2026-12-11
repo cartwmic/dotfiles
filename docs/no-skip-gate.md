@@ -16,7 +16,7 @@ The Python hook (`dot_local/share/test-ledger/hook/sitecustomize.py`) writes one
 {"test_id": "<file relative to NOSKIP_ROOT>::<unittest id>", "result": "passed|failed|skipped|unrecorded", "reason": "...", "real_path": false}
 ```
 
-The last line is a totals line, `{"kind": "totals", "rows": N}`, where N is the number of row lines before it. A file with no totals line, or with a different count, is refused.
+The first line is a start line, `{"kind": "start", "pid": N}`. The last line is a totals line, `{"kind": "totals", "rows": N}`, where N is the number of row lines before it. A file with a start line and no totals line is ended early: its process died part-way. It gives a FAIL verdict, named in `ended_early` (see the row-file revision below). A file with no start line, bad JSON, or a count that does not match is refused.
 
 JS test files write rows too, from their junit reports. The wrappers `hook/bin/node` and `hook/bin/bun` (logic in `hook/jswrap.py`) put a junit reporter beside the normal one for a test run (`node ... --test`, `bun test`), and write `test-results/js-<pid>.start` first: `{"root": <the pod's tree>, "files": [the test files named]}`. The program's junit file is `js-<pid>.xml`. `ledger.py` (`read_js_rows`) pairs the two and turns each junit `<testcase>` into one row, `test_id` `<file relative to root>::<classname> > <name>`. A `skipped` child is `skipped` (its message is the reason); a `failure` or `error` child is `failed`. A named file with no case gets `<file>::(no test cases)`, `skipped`. A missing or unparseable xml gives `<file>::(no junit output)`, `unrecorded`, which counts as not run. The bun junit layout is not checked on a cluster node yet. Proof P3 (the stop-checks) is partly run. Stop-check 1 found `python3 -I -m zipfile` at `scripts/ci-install-tool.sh:58`, an unzip step for a zip tool that `ci-linux.sh` starts, not a test runner; it was reported to the lead, not worked around. Stop-check 2's precondition holds: a kgate pod has no bun on `PATH` and has node at `/usr/local/bin/node`. Whether both wrappers then give one row per JS file is checked by the full run (P1), which had not finished when this was written. Stop-check 3 waits on P1 too.
 
@@ -50,10 +50,10 @@ A job is `done` only if its node-done sentinel (below) is in its output with thi
 `hook/node_line.py` wraps each node's command. It always prints one line and then writes `test-results/node-done.json` (`{"run_id", "node", "exit"}`, written atomically as its last act):
 
 ```
-test-ledger-node: run_id=<uuid> commit=<sha> node=<node> ran=<n> passed=<n> failed=<n> skipped=<n> wall_s=<s>
+test-ledger-node: run_id=<uuid> commit=<sha> node=<node> ran=<n> passed=<n> failed=<n> skipped=<n> wall_s=<s> ended_early=<n>
 ```
 
-`ran` counts every row, `unrecorded` included. A row file that does not parse fails the node (exit 70).
+`ran` counts every row, `unrecorded` included. A row file that does not parse fails the node (exit 70). An ended-early row file does not fail the node: the child's exit code passes on, and the gate's FAIL carries the verdict.
 
 ## Cancel
 
@@ -73,7 +73,7 @@ Exit codes: 0 pass, 1 fail, 2 usage error, 3 refused.
 `judge` and `gate` print one line on stdout, and write it into the run file as `commit_line`:
 
 ```
-test-ledger: run_id=<uuid> commit=<sha> suites=<all|list> nodes=<n> nodes_missing=<n> ran=<n> failed=<n> skipped=<n> skipped_approved=<n> not_run_anywhere=<n> silent_suites=<n|unchecked> list_size=<n> job_exit=<node>:<exit|timeout>,... wall_s=<s|unknown>
+test-ledger: run_id=<uuid> commit=<sha> suites=<all|list> nodes=<n> nodes_missing=<n> ran=<n> failed=<n> skipped=<n> skipped_approved=<n> not_run_anywhere=<n> silent_suites=<n|unchecked> list_size=<n> job_exit=<node>:<exit|timeout>,... wall_s=<s|unknown> ended_early=<n>
 ```
 
 `silent_suites=unchecked` means the run file has no `run_list`. `wall_s=unknown` means it has no `wall_s`. `run_id` is the run's uuid, the same one on the run file, the node lines, the decision row and the status log line.
