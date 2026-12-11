@@ -395,3 +395,21 @@ Checks at `1355314c6ddceb218c4425abf2d3889ae3b88609` (the test head). These are 
 The first C0h try (`20261211T120712Z-33101a`) used a mistyped commit id and was refused at `git fetch` before any kgate job. It was stopped and rerun with the full id. It is not a result.
 
 Decisions: added two cases rather than splitting cause 1 (c); did not rewrite history; did not change any hook or test that passed before; C0 and C0h were run at the test head, C1 to C4 were not rerun because no hook code changed; `check-test-edits.py 23e22027..HEAD` exits 0 (the new cases only add methods, so no `Test-edit:` line is needed).
+
+## Fix-gaps round 8 (builder, dropped-asks check-in)
+
+This round adds the mutation proof that round 7 left out: the rule-step-5 pins were passing, and nothing showed they fail when the start line is written too early.
+
+- **Mutation.** Scratch commit `825dbd28d` (a child of head `20486d61a`, tree `e34afaa48`; not on this branch). One change: `_activate()` in `dot_local/share/test-ledger/hook/sitecustomize.py` calls `_open_run` as soon as unittest loads, so the start line is written at activation, not at the first test. It was checked out in a temporary worktree, which is removed after the run.
+- **Run.** Plain `kgate -- python3 -m unittest discover -s tests/test-ledger` from that worktree, rendered kgate copy (run-and-wake `20261211T121443Z-ee37db`, kgate job `kgate-1796991283-538656`). Result: ran 206, 6 failures, exit 1.
+- **The four pins fail as expected:**
+  - `test_an_empty_run_writes_no_row_file` (rule step 5 (d))
+  - `test_the_ci_par_listing_command_writes_no_row_file` (rule step 5 (a))
+  - `test_the_ci_par_suites_parent_leaves_no_file_of_its_own` (rule step 5 (b)): a row file named for the parent's pid, `py-118-1.jsonl`
+  - `test_the_ci_par_fork_parent_leaves_no_file_of_its_own` (rule step 5 (c))
+- **Two more fail:** `test_the_wrapper_folder_is_hidden_under_ci_par_suites_and_ci_par_fork`, once for each script. It expects one row file and finds two (`py-122-1.jsonl`, `py-123-2.jsonl`), because the parent leaves a file too.
+- **Not proven by this run:** the helper-child pin (`test_helper_child_records_even_when_the_parent_exports_runner_pid`), the fork-inside-a-test pin (`test_a_fork_made_inside_a_test_writes_nothing`) and the nested-run pin (`test_a_nested_unittest_run_from_set_up_class_writes_no_row_file`) all pass under the mutation. That is expected, since they test inertness, not activation timing, but it means none of them is shown failing first.
+- **Commit order.** Unchanged. A history rewrite would change the SHAs this file cites, so it is the lead's call. Reported to the lead by agent-report.
+- **Code.** No hook, wrapper or test changed in this round. `git diff --stat 731e1b087..HEAD -- dot_local` is still empty.
+
+Decisions: the mutation lives in a scratch commit on a detached temporary worktree, not on the branch; the scratch ref was never created, so there is nothing to delete; the pins are reported as failing under the mutation, and no test was patched.
