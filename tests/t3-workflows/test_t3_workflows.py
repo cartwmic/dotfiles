@@ -580,7 +580,7 @@ INTENT = r"""
 runScenario(async () => {
 const repo = newRepo();
 const INTENT = 'OWNER-INTENT-SENTINEL-F1-4';
-const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'check-plan');
+const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && /^check-plan(-retry)?$/.test(r.stage));
 
 // change: every way `agent-check intent` can answer maps to one of passed, warn, blocked, error, and the outcome is logged. It now blocks:
 // a refusal (blocked, or a repeat refusal `let-through`) is a plan blocker, not the end of the run: the reviewers run, the planner revises once, the refusal (this fake check refuses every call) stands,
@@ -602,7 +602,7 @@ for (const [mode, [outcome, ends]] of Object.entries(expected)) {
   dropWorktree(repo, r.result);
   same(r.result.outcome, ends, `${mode}: how the run ends`);
   const rows = checkRows(payload.name);
-  same(rows.map((x) => x.outcome), [outcome], `${mode}: logged outcome`);
+  same(rows.map((x) => x.outcome), outcome === 'error' ? ['error', 'error'] : [outcome], `${mode}: logged outcome (an error is retried once)`);
   const built = r.calls.find((c) => c.name === 'implement');
   if (ends === 'completed') {
     const noted = built.opts.brief.includes('agent-check intent:');
@@ -640,7 +640,7 @@ same(intentCalls().length, before, 'agent-check intent was not called without an
 const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
 const slow = fakeBin('slow-intent', 'exec sleep infinity');   // only the client's own timeout ends it
 const hung = await client.runAgentCheckIntent({ bin: slow, ownerIntent: 'x', delivered: 'y', turnKey: 'k', timeoutMs: 300 });
-same(hung, { outcome: 'error', detail: 'could not run (missing binary or timeout)' }, 'a hung agent-check');
+same(hung, { outcome: 'error', detail: 'could not run (missing binary or timeout)', error: 'timed out' }, 'a hung agent-check');
 // The command says it is running, then waits to be let go: the event loop must turn while it does. A client that blocked the loop would never get
 // to the release below, and the harness's hang guard fails the test.
 const held = heldCommand('wait-intent', 'echo "intent-preservation: pass"');
@@ -657,7 +657,7 @@ same(leftovers.length, 0, 'the client removes its temp files');
 const refusal1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off';
 same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\nrefused requirement 7/18 (0.97) "Keep the "quoted" part, 100% of it"\n` }), { outcome: 'blocked', detail: 'requirement 7 of 18 (0.97)', quote: 'Keep the "quoted" part, 100% of it' }, 'a named refusal');
 same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\n` }), { outcome: 'blocked', detail: 'refused' }, 'an unnamed refusal');
-same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg' }, 'a line that is not a refusal');
+same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg', error: 'agent-check: unapproved model' }, 'a line that is not a refusal');
 same(client.classifyIntentResult({ code: 0, stdout: 'intent-preservation: pass\n', stderr: '' }), { outcome: 'passed', detail: 'pass' }, 'a pass has no quote');
 
 // merge-gate: the stand-in gh gives the PR's files and the verify read; the stand-in records merges. Every run carries the change record the gate now requires.
@@ -1073,13 +1073,13 @@ setIntentMode('refused-then-error');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a refusal, then an agent-check error in the revise round, is let through');
-same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'error']], 'the refusal, then the error');
+same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'error'], ['check-plan-r1-retry', 'error']], 'the refusal, then the error, then its retry');
 same(gateRows(p.name).map((x) => [x.outcome, x.refused, x.refusedEarlier]), [['passed-after-revise', false, true]], 'the gate row: refusal not standing, but one happened earlier');
 {
   const b = r.calls.find((c) => c.name === 'implement').opts.brief;
   if (b.includes('then passed the check')) fail('the builder brief claims the revised plan passed a check that errored');
   if (!b.includes('then ended as error, not passed')) fail('the builder brief does not say how the revised plan check ended');
-  if (!b.includes('could not run')) fail('the builder is not told agent-check could not run');
+  if (!b.includes('the intent check did not run')) fail('the builder is not told the intent check did not run');
 }
 // 9. error-let-through on a plain run (nothing left over from the cases above)
 reset();
@@ -1087,7 +1087,92 @@ setIntentMode('error-let-through');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'agent-check error is let through');
-if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('could not run')) fail('the builder is not told agent-check could not run');
+if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('the intent check did not run')) fail('the builder is not told the intent check did not run');
+// (a) shared bar, the check errors on the call and on its retry: the round is blocked, the planner is not asked to revise, the owner is asked and the default answer stops the run
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'plan-failed', 'a check that did not run, at the shared bar, does not pass the round');
+same(asks.map((a) => a.name), ['plan-blockers'], 'the owner is asked, and approve-plan is not reached');
+if (!asks[0].opts.title.includes('The intent check did not run (ERR-SENTINEL upstream 503). Stop ends this run; start the change again')) fail(`the plan-blockers title does not say so: ${asks[0].opts.title}`);
+if (r.calls.some((c) => c.name.startsWith('revise-plan'))) fail('the planner was asked to revise for a check that did not run');
+same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome, String(x.error ?? '').includes('ERR-SENTINEL'), Boolean(x.retry)]), [['check-plan', 'error', true, false], ['check-plan-retry', 'error', true, true]], 'both calls are logged with the cause, and the retry is marked');
+same(gateRows(p.name).map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['failed:stop', true, false]], 'the gate row says the check did not run and nothing was overridden');
+{
+  const top = fs.readFileSync(artifactOf(p.name), 'utf8');
+  if (!top.includes('the intent check did not run')) fail('the page does not say the intent check did not run');
+  if (top.includes('blockers: none') || top.includes('Ready for your decision')) fail('the page says ready or no blockers beside a check that did not run');
+}
+// (a2) the same, and the owner overrides with a reason: approve-plan says the check did not run, and the rows say so
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'the check is down; the owner accepts the plan' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'an owner override with a reason goes on to approve-plan');
+{
+  const approve = asks.find((a) => a.name === 'approve-plan');
+  if (!approve || !approve.opts.title.includes('the intent check did not run')) fail(`the approve-plan title does not say so: ${approve && approve.opts.title}`);
+  if (approve && approve.opts.title.includes('agent-check intent: error')) fail('the approve-plan title still shows agent-check intent: error');
+}
+same(gateRows(p.name).map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['override', true, true]], 'the override row carries the check did not run');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'plan-approval').map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['approved', true, true]], 'the approval row carries both measures');
+// (b) shared bar, the check errors once and passes on its retry: no blocker, approve-plan is reached, exactly two calls, the note says it passed on retry
+reset();
+setIntentMode('error-then-pass');
+script.answer = () => 'approve';
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'an error that passes on its retry is no blocker');
+same(asks.map((a) => a.name), ['approve-plan'], 'approve-plan is reached with no plan-blockers');
+same(intentCalls().filter((l) => l.includes(`--turn-key change:${p.name}:`)).length, 2, 'exactly two calls: the check and its retry');
+{
+  const b = r.calls.find((c) => c.name === 'implement').opts.brief;
+  if (!b.includes('errored once (ERR-SENTINEL upstream 503), passed on retry')) fail('the builder brief does not say the check passed on its retry');
+}
+same(logRows().filter((x) => x.run === p.name && x.stage === 'plan-approval').map((x) => x.intent_not_run), [false], 'the approval row: the check ran');
+// (c) personal bar, the check errors on the call and on its retry: let through, shown on the page, the note and the brief
+reset();
+setIntentMode('error-why');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'personal' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'at the personal bar an error that persists is let through');
+{
+  const top = fs.readFileSync(artifactOf(p.name), 'utf8');
+  if (!/^\*\*Ready for your decision \(the intent check did not run\)\*\* · reviewers: .+ · the intent check did not run · bar: .+ = personal$/m.test(top)) fail('the personal page line is not the expected one');
+  const b = r.calls.find((c) => c.name === 'implement').opts.brief;
+  if (!b.includes('ERR-SENTINEL')) fail('the builder brief does not carry the cause');
+}
+// (d) replay of an older journal: check-plan has no error field. A journaled pass is replayed with no retry; a journaled error with no error field runs the retry live, once, and reaches the same gate as a fresh run
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+let before = stepNames.length;
+script.replayJournal = { 'check-plan': { outcome: 'passed', detail: 'pass', quote: '' } };
+try { r = await runAsync('change', p); } finally { script.replayJournal = null; }
+dropWorktree(repo, r.result);
+if (stepNames.slice(before).includes('check-plan-retry')) fail('an older passed check-plan replayed with a retry');
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+before = stepNames.length;
+script.replayJournal = { 'check-plan': { outcome: 'error', detail: 'error-let-through', quote: '' } };
+try { r = await runAsync('change', p); } finally { script.replayJournal = null; }
+dropWorktree(repo, r.result);
+same(stepNames.slice(before).filter((n) => n === 'check-plan-retry').length, 1, 'an older errored check-plan: the retry runs live, once');
+same(r.result.outcome, 'plan-failed', 'an older errored check-plan reaches the same blocker gate as a fresh run');
+same(gateRows(p.name).map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['failed:stop', true, false]], 'and writes the same gate row');
+// the journaled results decode against the schema the code registered (replay rule: a new optional key must not break an older journal)
+const cpSchema = stepReturns['check-plan'];
+decodeReply(cpSchema, { outcome: 'passed', detail: 'pass' }, 'an older passed check-plan');
+decodeReply(cpSchema, { outcome: 'error', detail: 'error-let-through' }, 'an older errored check-plan');
+let noOutcome = false;
+try { decodeReply(cpSchema, { detail: 'pass' }, 'no outcome'); } catch { noOutcome = true; }
+same(noOutcome, true, 'a check-plan result without outcome does not decode');
 // each attempt gets its own turn key, so a rerun under the same name never reuses a refuse-once pass
 const keys = intentCalls().filter((l) => l.includes('--turn-key change:')).map((l) => l.match(/--turn-key (\S+)/)[1]);
 if (new Set(keys).size !== keys.length) fail(`turn keys repeat: ${JSON.stringify(keys)}`);
@@ -1509,12 +1594,12 @@ reset();
 setIntentMode('refused-then-error');
 scripted({ 'explore-and-plan': validPlan('PLAN-V1') });
 ownerAnswers(FIRST);
-p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
-same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise');
+same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise (personal bar: the error is let through)');
 {
   const b = brief(r, 'implement');
-  if (!b.includes('agent-check intent (revised plan): error')) fail('a note from an earlier plan round was lost at the owner revise');
+  if (!b.includes('agent-check intent: error (exit 1): the intent check did not run; let through at the personal bar')) fail('a note from the last plan round was lost at the owner revise');
   if (b.includes(artifactOf(p.name) + ' ') || b.includes(artifactOf(p.name) + '\n') || !b.includes('-intent-o1.md')) fail('the notes name the first artifact, or not the last');
 }
 
@@ -2219,7 +2304,7 @@ same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
 ], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
 
 // 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage
-for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2], ['exit1', 'error', 0, 1]]) {
+for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2]]  // an error is retried, so its rows are checked in the error cases above) {
   reset();
   setIntentMode(mode);
   script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
@@ -2768,6 +2853,11 @@ same(noTable.collapsedBlocks, 4, 'one round and no table: four collapsed blocks'
 const blocked = changeMod.renderIntentReview(input({ blockers: ['neon: did not pass the plan', 'plan summary missing required part(s): Risks'] }));
 if (!blocked.markdown.includes('**Blocked (2 blockers left)**') || !blocked.markdown.includes('> **Blockers:** neon: did not pass the plan; plan summary missing required part(s): Risks')) fail('blockers are not on the status line and callout');
 // the goal is the owner intent: shown once, as a pointer
+const notRunPersonal = changeMod.renderIntentReview(input({ barLine: 'Bar: cartwmic/x = personal', rounds: [{ ...rounds[1], agentCheck: 'error' }] })).markdown;
+same(notRunPersonal.split('\n').find((l) => l.startsWith('**Ready for your decision')), '**Ready for your decision (the intent check did not run)** · reviewers: opus PASS, neon PASS · the intent check did not run · bar: cartwmic/x = personal', 'personal: a check that did not run is ready, and says so, with no blockers segment');
+const notRunShared = changeMod.renderIntentReview(input({ blockers: ['the intent check did not run'], rounds: [{ ...rounds[1], agentCheck: 'error' }] })).markdown;
+same(notRunShared.split('\n').find((l) => l.startsWith('**Blocked')), '**Blocked (1 blocker left)** · reviewers: opus PASS, neon PASS · the intent check did not run · blockers: 1 · bar: cartwmic/dotfiles = shared', 'shared: the blocked line counts the not-run blocker');
+if (notRunPersonal.includes('blockers: none') || notRunShared.includes('blockers: none')) fail('a check that did not run shows blockers: none');
 const same1 = changeMod.renderIntentReview(input({ goal: INTENT }));
 same(count(same1.markdown, 'OWNER-INTENT-SENTINEL'), 1, 'a goal equal to the owner intent does not repeat it');
 if (!same1.markdown.includes('(same as Owner intent as given above)')) fail('the goal is not shown as a pointer to the owner intent');
@@ -3295,7 +3385,8 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertNotIn("execFileSync", (AGENT_CHECK_DIR / "intent-check.ts").read_text(encoding="utf-8"))
         for name in ("change.ts", "merge-gate.ts"):
             source = workflow_source(name)
-            step = source[source.index('"check-plan"'):]
+            # change.ts: the one helper both checks use (planIntentCheckStep); merge-gate.ts: its check-plan step
+            step = source[source.index("const planIntentCheckStep" if name == "change.ts" else '"check-plan"'):]
             step = step[: step.index("\n      );")]
             self.assertIn("Effect.promise", step, f"{name}: check-plan must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: check-plan must not block the event loop")

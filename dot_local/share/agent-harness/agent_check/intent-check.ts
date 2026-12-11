@@ -19,6 +19,16 @@ export interface IntentResult {
   detail: string;
   /** The first 120 characters of the requirement a plan refusal named (owner text). Only a plan check that named one has it; the caller puts it in the owner-facing ask and nowhere else. */
   quote?: string;
+  /** Only with outcome `error`: the cause, cut to 300 characters (the CLI's `error:` line on stderr, else its stderr, else the exit reason). Never the owner's text. Absent on every other outcome. */
+  error?: string;
+}
+
+const ERROR_TEXT_LIMIT = 300;
+
+/** The cause of an `error` outcome, for the journal and the stage log: the CLI's `error:` line, else its trimmed stderr, else why it did not answer. */
+function errorTextOf(res: CommandResult, why: string): string {
+  const cause = /^error:\s*(.+)$/m.exec(res.stderr)?.[1]?.trim() || res.stderr.trim() || why;
+  return cause.slice(0, ERROR_TEXT_LIMIT);
 }
 
 export interface CommandResult {
@@ -51,17 +61,17 @@ export function agentCheckBin(override: string | undefined): string {
 
 /** Maps what `agent-check intent` printed and exited with to an outcome. Exit 0 prints `intent-preservation: <outcome>`; exit 2 is a refusal or a bad argument. */
 export function classifyIntentResult(res: CommandResult): IntentResult {
-  if (res.code === null) return { outcome: "error", detail: "could not run (missing binary or timeout)" };
+  if (res.code === null) return { outcome: "error", detail: "could not run (missing binary or timeout)", error: errorTextOf(res, res.timedOut ? "timed out" : "could not start") };
   if (res.code === 2) {
     // A refusal names its rule and playbook on stderr; any other exit-2 message is an invalid argument.
-    if (!/intent-preservation \/ playbook:/.test(res.stderr)) return { outcome: "error", detail: "invalid-arg" };
+    if (!/intent-preservation \/ playbook:/.test(res.stderr)) return { outcome: "error", detail: "invalid-arg", error: errorTextOf(res, "exit 2") };
     // A plan refusal that could name a requirement has a second line: `refused requirement 7/18 (0.97) "<first 120 characters>"`. Without it (delivered checks, or naming failed) the detail is `refused`.
     const named = /^refused requirement (\d+)\/(\d+) \(([0-9.]+)\) "(.*)"\s*$/m.exec(res.stderr);
     return named
       ? { outcome: "blocked", detail: `requirement ${named[1]} of ${named[2]} (${named[3]})`, quote: named[4] }
       : { outcome: "blocked", detail: "refused" };
   }
-  if (res.code !== 0) return { outcome: "error", detail: `exit ${res.code}` };
+  if (res.code !== 0) return { outcome: "error", detail: `exit ${res.code}`, error: errorTextOf(res, `exit ${res.code}`) };
   const word = /^intent-preservation:\s*(\S+)/m.exec(res.stdout)?.[1];
   switch (word) {
     case "pass":
@@ -71,9 +81,9 @@ export function classifyIntentResult(res: CommandResult): IntentResult {
     case "let-through":
       return { outcome: "warn", detail: word };
     case "error-let-through":
-      return { outcome: "error", detail: word };
+      return { outcome: "error", detail: word, error: errorTextOf(res, "no reason printed") };
     default:
-      return { outcome: "error", detail: "unreadable answer" };
+      return { outcome: "error", detail: "unreadable answer", error: errorTextOf(res, "no reason printed") };
   }
 }
 
@@ -109,7 +119,8 @@ export function runAgentCheckIntent(opts: {
       }
       return classifyIntentResult(await runCommand(opts.bin, args, { timeout: opts.timeoutMs ?? 30_000 }));
     } catch (err) {
-      return { outcome: "error" as const, detail: String((err as Error)?.message ?? err).slice(0, 120) };
+      const message = String((err as Error)?.message ?? err);
+      return { outcome: "error" as const, detail: message.slice(0, 120), error: message.slice(0, ERROR_TEXT_LIMIT) };
     } finally {
       if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
     }

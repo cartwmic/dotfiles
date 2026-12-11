@@ -350,6 +350,20 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         r2 = self._run("intent", "--messages", str(msgs), "--asks", str(asks), "--diff-stat", str(diff), "--turn-key", "i2")
         self.assertEqual(r2.returncode, 2)
 
+    def test_intent_error_let_through_prints_its_cause_on_stderr(self):
+        # The check fails open: exit 0 and the same stdout word, plus the cause on stderr (the TS client keeps it for the journal and the stage log).
+        self.assertEqual(self._run("mode", "intent-preservation", "always").returncode, 0)
+        env_nokey = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_DISABLE_OP": "1"}
+        r = self._run(*self._intent_files(self._numbered(2), plan="Do the work."), "--kind", "plan", "--turn-key", "err1", env=env_nokey)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "intent-preservation: error-let-through")
+        self.assertIn("error: missing OPENROUTER_API_KEY", r.stderr)
+        # a check that passes prints nothing on stderr
+        ok = self._run(*self._intent_files(self._numbered(2), plan="Do the work."), "--kind", "plan", "--turn-key", "ok1")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("intent-preservation:", ok.stdout)
+        self.assertEqual(ok.stderr, "")
+
     # ---- `intent --kind plan` (the change workflow's call): plan text and question, strict > 0.5, naming, and the log rows ----
 
     OLD_INTENT_QUESTION = (

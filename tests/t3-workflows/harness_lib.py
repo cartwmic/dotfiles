@@ -309,6 +309,7 @@ const setLinks = (v) => fs.writeFileSync(linkMode, typeof v === 'string' ? v : J
 // `agent-check intent` as change and merge-gate call it. The stand-in records its arguments and the files it was given (the client deletes them afterwards),
 // then answers as the real CLI does for the mode in intent-mode: `pass`, `counted`, `let-through`, `skipped-off` and `error-let-through` print
 // `intent-preservation: <mode>` and exit 0; `refused` exits 2 with the refusal text; `invalid` exits 2 with an argument error; `exit1` exits 1; `garbage` prints nothing known.
+// `error-why` is error-let-through with its cause on stderr (`error: ERR-SENTINEL upstream 503`); `error-then-pass` is that on the first call and a pass on every later one.
 const intentMode = path.join(tmpRoot, 'intent-mode');
 const intentCapture = path.join(tmpRoot, 'intent-capture');
 fs.mkdirSync(intentCapture);
@@ -334,6 +335,8 @@ const intentBin = fakeBin('agent-check-intent', [
   `  refused-named) echo '${NAMED_LINE1}' >&2; echo '${NAMED_LINE2}' >&2; exit 2;;`,
   `  refused-named-then-pass) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo '${NAMED_LINE1}' >&2; echo '${NAMED_LINE2}' >&2; exit 2; fi; echo "intent-preservation: pass"; exit 0;;`,
   `  refused-named-then-refused) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo '${NAMED_LINE1}' >&2; echo '${NAMED_LINE2}' >&2; exit 2; fi; echo '${PLAIN_LINE1}' >&2; exit 2;;`,
+  `  error-why) echo "intent-preservation: error-let-through"; echo "error: ERR-SENTINEL upstream 503" >&2; exit 0;;`,
+  `  error-then-pass) n=$(cat '${intentCapture}/n' 2>/dev/null || echo 0); echo $((n+1)) > '${intentCapture}/n'; if [ "$n" = 0 ]; then echo "intent-preservation: error-let-through"; echo "error: ERR-SENTINEL upstream 503" >&2; exit 0; fi; echo "intent-preservation: pass"; exit 0;;`,
   `  invalid) echo "agent-check: unapproved model" >&2; exit 2;;`,
   `  exit1) exit 1;;`,
   `  garbage) echo "hello"; exit 0;;`,
