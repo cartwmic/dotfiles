@@ -9,7 +9,8 @@ A pattern kill can hit another agent's jobs (three incidents in two days). This 
 
 Input: JSON on stdin with the command at tool_input.command (Claude's and Pi's shape; tool_name and cwd are used when sent), or `--command TEXT`.
 Output: exit 2 and the reason on stderr when a simple command in the text is pkill or killall, or a bash_rules check refuses it, else exit 0.
-It fails open: input it cannot read is allowed, and an error inside bash_rules allows the command, so a bug never stops an agent from working.
+It fails open: input it cannot read is allowed, and an error inside bash_rules allows the command, so a bug never stops an agent from working. One fault fails closed: with gh_surface.py
+missing beside bash_rules.py, a command that runs gh is refused and names the file to restore (every other command still runs).
 The bash_rules checks that depend on the profile read AGENT_HARNESS_PROFILE, else the file `profile` beside this script (rendered by chezmoi).
 The heavy-job check runs in the agent host pod (AGENT_HARNESS_CONTAINER=true, else the file `container` beside this script reads `true`, rendered by chezmoi from container mode), and on a personal-profile Linux machine outside the pod for a heavy command not run through `heavy-gate`.
 Every bash_rules refusal is also written as one JSON line ({ts, action, rule, tool, cwd, matched}; `matched` is the command name the rule found, from its fixed list such as `npx vitest`, else null; never the command text, which can hold a token) to ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG overrides the path); a write that fails is ignored.
@@ -570,13 +571,34 @@ def log_refusal(rule, tool, env, cwd=None, matched=None, extra=None, action="ref
         pass
 
 
+GH_SURFACE_MISSING = ("refused in agent sessions: gh_surface.py is missing from the hooks folder, so the gh rules cannot tell what this gh command does. "
+                      "Restore ~/.local/share/agent-harness/hooks/gh_surface.py (run dotfiles-apply), then run it again. Commands that do not run gh are not affected.")
+MENTIONS_GH = re.compile(r"(?<![A-Za-z0-9_-])gh(?![A-Za-z0-9_-])")  # a `gh` word wherever it sits: after a quote, `bash -c "gh ..."`, `$(gh ...)`, a path
+UNQUOTE = re.compile(r"""['"\\]""")  # `g""h`, `'gh'` and `g\h` all run gh
+
+
+def gh_surface_missing(command, raw):
+    """gh_surface.py is not beside bash_rules.py, so no gh rule can run. The hook fails closed for a command that runs gh (a command that only might: any `gh` word counts, quoted or inside `bash -c`; a name built by a variable or a script file is not seen, as in the rules) and
+    leaves every other command alone, so the shell still works to put the file back. Returns the refusal text, else None."""
+    if not (MENTIONS_GH.search(command) or MENTIONS_GH.search(UNQUOTE.sub("", command))):
+        return None
+    tool, cwd = hook_fields(raw)
+    log_refusal("gh-surface-missing", tool, os.environ, cwd or os.getcwd(), "gh", None)
+    return GH_SURFACE_MISSING
+
+
 def bash_rules_message(command, raw):
     """The refusal from the bash_rules module (sleep-poll, heredoc, kube context, merge, PR body, local docker, heavy jobs in the pod, git stash, live-checkout git), else None. Any error allows the command."""
     try:
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:
             sys.path.insert(0, here)
-        import bash_rules
+        try:
+            import bash_rules
+        except ModuleNotFoundError as error:
+            if error.name != "gh_surface":
+                raise
+            return gh_surface_missing(command, raw)
         tool, cwd = hook_fields(raw)
         run_id, adapter = hook_session(raw)
         ctx = bash_rules.Context(tool=tool, profile=load_profile(os.environ, here), env=dict(os.environ), cwd=cwd or os.getcwd(),

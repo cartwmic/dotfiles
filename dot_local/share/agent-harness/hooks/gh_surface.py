@@ -33,29 +33,46 @@ NEW_PR = frozenset({PR_CREATE, TITLE, BODY})
 NEW_ISSUE = frozenset({ISSUE_CREATE, TITLE, BODY})
 SET_TEXT = frozenset({TITLE, BODY})
 
-WHY_MERGE = "`%s` merges a pull request without the merge gates. Merge with `gh pr merge` behind both gates, or `merge-pr.sh`."
-WHY_PR_TEXT = "`%s` sets the title or body of a pull request without the check that `pr-open` runs. Use `pr-open` (`pr-open --edit N --body-file F` for a PR that exists)."
-WHY_PR_OR_ISSUE = ("`%s` sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
-                  "For a pull request use `pr-open --edit N --body-file F [--title T]`. For an issue there is no checked route yet (follow-up: `issue-open --edit`, owed #4493).")
-WHY_ISSUE = "`%s` sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, owed #4493)."
+WHY_MERGE = "`%s` is refused in agent sessions: it merges a pull request without the merge gates. Merge with `gh pr merge` behind both gates, or `merge-pr.sh`."
+WHY_PR_TEXT = ("`%s` is refused in agent sessions: it sets the title or body of a pull request without the check that `pr-open` runs. "
+               "Use `pr-open --title T --body-file F [--draft]` for a new pull request and `pr-open --edit N --body-file F [--title T]` for one that exists. "
+               "For a merged or closed pull request, to take a private detail out of its description use `pr-redact --repo OWNER/REPO --pr N --replacements FILE`.")
+WHY_PR_OR_ISSUE = ("`%s` is refused in agent sessions: it sets the title or body of an issue or pull request without a check, and the hook cannot tell a PR number from an issue number. "
+                  "For a pull request use `pr-open --edit N --body-file F [--title T]`. For an issue there is no checked route yet (follow-up: `issue-open --edit`, dotfiles issue 890).")
+WHY_ISSUE = "`%s` is refused in agent sessions: it sets the title or body of an issue that nothing checked. There is no checked route to an issue's text yet (follow-up: `issue-open --edit`, dotfiles issue 890)."
 WHY_STATUS = ("`%s` is refused in agent sessions: it writes a commit status. The merge gate's `merge-gate/passed` status is the proof that a pull request came through `change` and passed review, and only the gate workflow may write it: "
               "an agent that can post a status can forge that proof. A status read (`gh api repos/<o>/<r>/commits/<sha>/status`) is allowed.")
-WHY_UNLISTED = ("`%s` is not on the allow table in dot_local/share/agent-harness/hooks/gh_surface.py, so the hook cannot tell what it does to a pull request or issue and refuses it "
-                "(%s). Add a row there for it, then run the command again.")
+WHY_UNLISTED = ("`%s` is refused in agent sessions: it is not on the allow table in dot_local/share/agent-harness/hooks/gh_surface.py, so the hook cannot tell what it does to a pull request or issue and refuses it "
+                "(%s). %s")
+FIX_ROW = "Add a row there for it, then run the command again."
+FIX_FLAG = ("Add the flag to the matching row of FLAG_ROWS in dot_local/share/agent-harness/hooks/bash_rules.py.tmpl (scripts/leak-guard-gh-flags regenerates the gh rows), "
+            "then run the command again.")  # the one fix for a flag the hook does not read
+FIX_EDIT_FLAG = "Add the flag to EDIT_FLAGS in dot_local/share/agent-harness/hooks/gh_surface.py, then run the command again."  # the one fix for a flag the hook reads but this table does not say
+FIX_BEFORE = "Put the flag after the subcommand (`gh pr edit 5 -t T`); only `-R owner/repo` / `--repo` may come before it."
 
 
 def _surface(effects, verdict, route, reason=""):
     return Surface(frozenset(effects), verdict, True, reason % route if "%s" in reason else reason, route)
 
 
-def _unlisted(route, why):
-    return Surface(frozenset(), REFUSE, False, WHY_UNLISTED % (route, why), route)
+def _unlisted(route, why, fix=FIX_ROW):
+    return Surface(frozenset(), REFUSE, False, WHY_UNLISTED % (route, why, fix), route)
 
 
-def _join(parts, route):
-    """One Surface for several: the union of the effects, the strictest verdict, the first reason of that verdict."""
+def _unknown_why(flag):
+    """The reason for a flag the table does not list. The name only: a value after `=` is never shown."""
+    return "a flag the hook's table does not know: `%s`" % flag.partition("=")[0]
+
+
+def _unknown_flag(route, flag):
+    return _unlisted(route, _unknown_why(flag), FIX_FLAG)
+
+
+def _join(parts):
+    """One Surface for several: the union of the effects, the strictest verdict, and the reason and route of the part that gave it, so the guard log names the
+    mutation that ran (`gh api graphql mutation mergePullRequest`), not only the endpoint."""
     worst = max(parts, key=lambda p: (not p.listed, SEVERITY.index(p.verdict)))
-    return Surface(frozenset().union(*(p.effects for p in parts)), worst.verdict, all(p.listed for p in parts), worst.reason, route)
+    return Surface(frozenset().union(*(p.effects for p in parts)), worst.verdict, all(p.listed for p in parts), worst.reason, worst.route)
 
 
 # --- gh pr, gh issue, gh agent-task: one row per verb. (effects, verdict[, reason]). A verb that is not here is unlisted. `new` and `ls` are gh's own aliases.
@@ -68,18 +85,18 @@ PR_VERBS = {
     **dict.fromkeys(("close", "reopen", "ready", "lock", "unlock", "update-branch"), STATE),
     "create": (NEW_PR, PR_BODY), "new": (NEW_PR, PR_BODY),
     "merge": (frozenset({MERGE}), MERGE_GATE),
-    "revert": (NEW_PR, REFUSE, "`%s` opens a pull request with a title and body nothing checked. Make the revert with git, then open it with `pr-open`."),
+    "revert": (NEW_PR, REFUSE, "`%s` is refused in agent sessions: it opens a pull request with a title and body nothing checked. Make the revert with git, then open it with `pr-open`."),
 }
 ISSUE_VERBS = {
     **dict.fromkeys(("list", "ls", "status", "view"), READ),
     "comment": SAY,
     **dict.fromkeys(("close", "reopen", "lock", "unlock", "pin", "unpin", "develop"), STATE),
     "create": (NEW_ISSUE, ISSUE_OPEN), "new": (NEW_ISSUE, ISSUE_OPEN),
-    "delete": (frozenset({OTHER}), REFUSE, "`%s` deletes an issue for good."),
-    "transfer": (frozenset({OTHER}), REFUSE, "`%s` moves an issue to another repository."),
-    "artifact": (frozenset({BODY}), REFUSE, "`%s` attaches a document to an issue that nothing checked."),
+    "delete": (frozenset({OTHER}), REFUSE, "`%s` is refused in agent sessions: it deletes an issue for good."),
+    "transfer": (frozenset({OTHER}), REFUSE, "`%s` is refused in agent sessions: it moves an issue to another repository."),
+    "artifact": (frozenset({BODY}), REFUSE, "`%s` is refused in agent sessions: it attaches a document to an issue that nothing checked."),
 }
-AGENT_TASK_VERBS = {"list": READ, "view": READ, "create": (frozenset({PR_CREATE}), REFUSE, "`%s` has Copilot open a pull request whose body nothing checked.")}
+AGENT_TASK_VERBS = {"list": READ, "view": READ, "create": (frozenset({PR_CREATE}), REFUSE, "`%s` is refused in agent sessions: it has Copilot open a pull request whose body nothing checked.")}
 GROUP_VERBS = {"pr": PR_VERBS, "issue": ISSUE_VERBS, "agent-task": AGENT_TASK_VERBS}
 GROUP_ALIAS = {"agent-tasks": "agent-task", "agent": "agent-task", "agents": "agent-task"}
 # Every other gh command, named here so that a command gh adds is noticed (tests/agent-kill-guard/test_gh_tree_classified.py): off the PR/issue surface, ALLOW.
@@ -112,10 +129,15 @@ def _edit_effects(argv):
 HELP_TRUE = frozenset("1 t T TRUE true True".split())  # what gh's flag parser (Go's ParseBool) reads as true; `--help=false`, `=0`, or an unreadable value runs the command
 
 
+GATED_HELP = {("pr", "create"), ("pr", "new"), ("pr", "merge"), ("pr", "edit"), ("issue", "create"), ("issue", "new")}  # the help reads main refused: a gated create, merge or edit
+
+
 def _helping(argv):
-    """gh keeps the last value of a repeated `--help`, so `--help --help=false` runs the command and `--help=false --help` prints help. A `-h` anywhere prints
-    help in gh whatever else follows (`-h --help=false`, `-h=0`); this reads `-h` by the same last-value rule, so those spellings come back as the command: a refusal
-    of a help read, which fails closed. No spelling that gh runs is read as help."""
+    """True when gh would print help instead of running the command. gh keeps the last value of a repeated `--help`: `--help --help=false` runs the command and
+    `--help=false --help` prints help. This reads the last `--help` value the same way: bare or one of HELP_TRUE is help (ALLOW); any other value, one gh cannot parse
+    as a boolean included, is read as the command, so a gated command is refused. A `-h` is read as a bare `--help` by the normaliser (it splits `-h=0` into `-h`, `-=`
+    and `-0`), so `-h` anywhere is help, as gh also prints it; `-h --help=false` is the one spelling where that reading refuses a help read (the last value is false),
+    and it fails closed."""
     values = [v for n, v, _ in argv.flags if n == "help"]
     return bool(values) and (values[-1] is None or values[-1] in HELP_TRUE)
 
@@ -129,7 +151,7 @@ def _verb(gh, route):
     if row is None:
         return _unlisted(route, "gh %s has no verb `%s` in the table" % (gh.group, gh.verb))
     if gh.verb in ("create", "new", "merge") and gh.argv.unknown:
-        return _unlisted(route, "a flag the hook's table does not know: `%s`" % gh.argv.unknown[0])
+        return _unknown_flag(route, gh.argv.unknown[0])
     return _surface(*row[:2], route, row[2] if len(row) > 2 else "")
 
 
@@ -137,10 +159,10 @@ def _edit(gh, route):
     """`gh pr edit` and `gh issue edit` by the flags they carry. Text (title, body, body file, attachment) on a pull request goes through the check (PR_BODY); on `gh issue edit` it is
     refused, because gh sends `updatePullRequest` when the number is a pull request and the hook cannot tell. A flag that is not in EDIT_FLAGS is unlisted."""
     if gh.argv.unknown:
-        return _unlisted(route, "a flag the hook's table does not know: `%s`" % gh.argv.unknown[0])
+        return _unknown_flag(route, gh.argv.unknown[0])
     effects = _edit_effects(gh.argv)
     if effects is None:
-        return _unlisted(route, "a flag that is not in EDIT_FLAGS: `%s`" % sorted({n for n, _, _ in gh.argv.flags} - EDIT_IGNORED - set(EDIT_FLAGS))[0])
+        return _unlisted(route, "a flag that is not in EDIT_FLAGS: `%s`" % sorted({n for n, _, _ in gh.argv.flags} - EDIT_IGNORED - set(EDIT_FLAGS))[0], FIX_EDIT_FLAG)
     if effects & SET_TEXT:
         return _surface(effects, PR_BODY, route) if gh.group == "pr" else _surface(effects, REFUSE, route, WHY_PR_OR_ISSUE)
     return _surface(effects, ALLOW, route)
@@ -208,8 +230,10 @@ def _fields(argv):
 
 def _rest(gh, method, segments):
     route = "gh api %s %s" % (method, "/".join(segments))
+    if method in READ_METHODS:
+        return _surface((), ALLOW, route)  # a read writes nothing, whatever its path spells
     if any(s in (".", "..") or "%" in s for s in segments):
-        if method not in READ_METHODS and _names_statuses(segments):
+        if _names_statuses(segments):
             return _surface({STATUS}, REFUSE, route, WHY_STATUS)  # a status write spelled so the table cannot match it: refused all the same
         return _unlisted(route, "a path with `.`, `..` or `%` in it")
     if segments[:1] == ["repos"] and len(segments) >= 3:
@@ -218,7 +242,7 @@ def _rest(gh, method, segments):
         rest = segments[2:]
     else:
         return _surface((), ALLOW, route)  # not under a repository: not a pull request or an issue
-    if method in READ_METHODS or not rest or rest[0] not in ("pulls", "issues", "merges", "merge-upstream", "statuses"):
+    if not rest or rest[0] not in ("pulls", "issues", "merges", "merge-upstream", "statuses"):
         return _surface((), ALLOW, route)
     for pattern, effects, verdict, reason in REST:
         if len(pattern) == len(rest) and all(p in ("*", s) for p, s in zip(pattern, rest)):
@@ -303,7 +327,7 @@ def _graphql(gh):
         for name in fields:
             row = GRAPHQL.get(name)
             parts.append(_surface(*row[:2], "%s mutation %s" % (route, name), row[2]) if row else _unlisted("%s mutation %s" % (route, name), "a mutation the table does not list"))
-    return _join(parts, route) if parts else _surface((), ALLOW, route)
+    return _join(parts) if parts else _surface((), ALLOW, route)
 
 
 def _rest_path(endpoint):
@@ -316,10 +340,10 @@ def _rest_path(endpoint):
     return []
 
 
-def _unlisted_api(gh, why):
+def _unlisted_api(gh, why, fix=FIX_ROW):
     """An unlisted `gh api` command. When it names a `statuses` endpoint it also carries the STATUS effect: its method cannot be read (an unknown flag may change it, or it names several endpoints), so it is
     treated as the write it may be, and the rule that refuses status writes sees it."""
-    surface = _unlisted("gh api", why)
+    surface = _unlisted("gh api", why, fix)
     if any(_rest_path(endpoint)[:1] == ["statuses"] or _names_statuses(_segments(endpoint)) for endpoint in gh.operands):
         return Surface(frozenset({STATUS}), REFUSE, False, WHY_STATUS % surface.route, surface.route)
     return surface
@@ -328,7 +352,7 @@ def _unlisted_api(gh, why):
 def _api(gh):
     argv = gh.argv
     if argv.unknown:
-        return _unlisted_api(gh, "a flag the hook's table does not know: `%s`" % argv.unknown[0])
+        return _unlisted_api(gh, _unknown_why(argv.unknown[0]), FIX_FLAG)
     if len(gh.operands) != 1:
         return _unlisted_api(gh, "it names %d endpoints" % len(gh.operands))
     segments = _segments(gh.operands[0])
@@ -344,8 +368,9 @@ def surface(gh):
         return _surface((), ALLOW, "gh")
     route = "gh " + gh.group
     if gh.before_verb is not None:
-        return _unlisted(route, "a flag before the subcommand (`%s`), which gh may take the next word as the value of" % gh.before_verb)
-    if _helping(gh.argv):
+        flag = gh.before_verb.partition("=")[0]  # the name only: a value after `=` is not shown
+        return _unlisted(route, "a flag before the subcommand (`%s`), which gh may take the next word as the value of, so the hook cannot tell the subcommand" % flag, FIX_BEFORE)
+    if _helping(gh.argv) and (gh.group, gh.verb) not in GATED_HELP:  # a help read of a gated verb is the command as the rules read it (main refused it)
         return _surface((), ALLOW, route)
     if gh.group == "api":
         return _api(gh)

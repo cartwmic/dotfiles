@@ -2,7 +2,7 @@
 still pass.
 
 Each row is a whole command line, read as the hook reads it (bash_rules.Walk finds the gh commands, bash_rules.gh_command parses them), and the expected effects and verdict.
-The rows come from the owed-#4353 survey of the installed hook; the HOLES are the ones the hook let through before gh_surface existed, so a classifier that allows everything
+The rows come from a survey of the installed hook; the HOLES are the ones the hook let through before gh_surface existed, so a classifier that allows everything
 fails on every one of them (the last test runs that stub). Nothing here reads a route, a reason or any other internal of the module: only the effects, the verdict and
 whether the module lists the command.
 """
@@ -191,7 +191,7 @@ ROWS = [
     ("ST21", "gh api -X POST repos/o/r%2Fstatuses/0123abc -f state=success", "status", gs.REFUSE),
     ("ST22", "gh api -X POST repos/o/r/statuse%2573/0123abc -f state=success", "status", gs.REFUSE),
     ("ST23", "gh api -X POST repositories/1/./statuses/0123abc -f state=success", "status", gs.REFUSE),
-    ("O20", "gh api -X GET repos/o/r/statuses/0123%61bc", UNLISTED, gs.REFUSE),
+    ("O20", "gh api -X GET repos/o/r/statuses/0123%61bc", "", gs.ALLOW),  # a read writes nothing, whatever its path spells (main allowed it)
     ("O15", "gh api repos/o/r/commits/0123abc/statuses", "", gs.ALLOW),
     ("O16", "gh api repos/o/r/statuses/0123abc", "", gs.ALLOW),
     ("O17", "gh api repos/o/r/commits/0123abc/status --jq .state", "", gs.ALLOW),
@@ -210,14 +210,14 @@ ROWS = [
     # gh keeps the LAST value of a repeated `--help`: `--help` then `--help=false` runs the command. A `-h` anywhere is help to gh, so U9e is a help read the module
     # refuses (the safe direction); it stays a row to pin that the module never reads help where gh runs the command.
     ("U9a", "gh pr merge 5 --help --help=false", "merge", gs.MERGE_GATE),
-    ("U9b", "gh pr merge 5 --help=false --help", "", gs.ALLOW),
+    ("U9b", "gh pr merge 5 --help=false --help", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9c", "gh pr merge 5 --help=0", "merge", gs.MERGE_GATE),
-    ("U9d", "gh pr merge 5 --help=true", "", gs.ALLOW),
+    ("U9d", "gh pr merge 5 --help=true", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9e", "gh pr merge 5 -h --help=false", "merge", gs.MERGE_GATE),
-    ("U9f", "gh pr merge 5 --help=false -h", "", gs.ALLOW),
+    ("U9f", "gh pr merge 5 --help=false -h", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9g", "gh pr merge 5 --help --help=0", "merge", gs.MERGE_GATE),
     ("U9h", "gh pr merge 5 --help=maybe", "merge", gs.MERGE_GATE),  # gh rejects a value it cannot read; refuse rather than call it help
-    ("U9i", "gh pr merge 5 --help=false --help=true", "", gs.ALLOW),
+    ("U9i", "gh pr merge 5 --help=false --help=true", "merge", gs.MERGE_GATE),  # a help read of a merge is refused as before: main refused it, the gates are not in it
     ("U9j", "gh api -X PUT repos/o/r/pulls/5/merge --help --help=false", "merge", gs.REFUSE),
     ("U9k", "gh pr edit 5 -b x --help --help=false", "body", gs.PR_BODY),
     ("U9l", "gh api -X PUT repos/o/r/pulls/5/merge --help=false --help", "", gs.ALLOW),
@@ -256,8 +256,8 @@ ROWS = [
     ("Q20", "gh api graphql -f query=@- < " + F, UNLISTED, gs.REFUSE),
 ]
 
-# The rows the hook let through before gh_surface (owed #4353): none may be ALLOW, and each is a row the allow-everything stub gets wrong.
-HOLES = {"I2", "I3", "I4", "I9", "IE1", "IE2", "IE3", "IE4", "IE5", "IE6", "IE7", "IE8", "IE9", "IE10", "IE11", "IE12", "IE13", "IE14", "IE15", "IE16", "IE17", "IE18", "U9a", "U9e", "U9g", "U9j", "U9k", "M5", "M6", "M7", "S5", "B5", "B8", "B9", "B10", "B11", "B15", "B16", "G1", "I8", "I12", "ST1", "ST2", "ST3", "ST4", "ST5", "ST6", "ST7", "ST8", "ST9", "ST10", "ST11", "ST12", "ST13", "ST14", "ST15"}
+# The rows the hook let through before gh_surface: none may be ALLOW, and each is a row the allow-everything stub gets wrong. (U9e is not one: gh prints help for it and the hook refused it before.)
+HOLES = {"I2", "I3", "I4", "I9", "IE1", "IE2", "IE3", "IE4", "IE5", "IE6", "IE7", "IE8", "IE9", "IE10", "IE11", "IE12", "IE13", "IE14", "IE15", "IE16", "IE17", "IE18", "U9a", "U9g", "U9j", "U9k", "M5", "M6", "M7", "S5", "B5", "B8", "B9", "B10", "B11", "B15", "B16", "G1", "I8", "I12", "ST1", "ST2", "ST3", "ST4", "ST5", "ST6", "ST7", "ST8", "ST9", "ST10", "ST11", "ST12", "ST13", "ST14", "ST15"}
 # The rows that must stay allowed, whatever else changes: the sanctioned writers and the commands the review skills run.
 STAY_ALLOWED = {"P6", "P7", "P8", "S1", "S2", "S3", "S4", "S6", "B6", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "I5", "I6", "IE21", "IE22", "IE23", "IE24", "IE25", "IE26", "IE27", "IE28", "O12", "O13", "O14", "O15", "O16", "O17", "O18", "O19"}
 
@@ -414,6 +414,26 @@ class EditFlags(unittest.TestCase):
         finally:
             gs.EDIT_FLAGS = original
         self.assertEqual((got.verdict, got.listed), (gs.REFUSE, False))
+        self.assertIn("`add-label`", got.reason)
+        self.assertIn("EDIT_FLAGS", got.reason)  # the one fix shown: add the flag to EDIT_FLAGS, not "add a row"
+        self.assertNotIn("FLAG_ROWS", got.reason)
+
+    def test_a_flag_the_hook_does_not_know_shows_one_fix_the_flag_rows(self):
+        for words in (("pr", "edit", "5", "--newflag"), ("issue", "edit", "5", "--newflag"), ("api", "user", "--newflag")):
+            with self.subTest(words=words):
+                got = verdict_of(*words)
+                self.assertEqual((got.verdict, got.listed), (gs.REFUSE, False))
+                self.assertIn("`--newflag`", got.reason)
+                self.assertIn("FLAG_ROWS", got.reason)  # the one fix: a row of FLAG_ROWS
+                self.assertNotIn("EDIT_FLAGS", got.reason)  # never both fixes in one refusal
+
+    def test_a_flag_before_the_subcommand_says_where_to_put_it_and_never_shows_its_value(self):
+        got = verdict_of("pr", "--title=SECRETVALUE", "edit", "5")
+        self.assertEqual((got.verdict, got.listed), (gs.REFUSE, False))
+        self.assertIn("`--title`", got.reason)
+        self.assertNotIn("SECRETVALUE", got.reason)
+        self.assertIn("so the hook cannot tell the subcommand", got.reason)
+        self.assertIn("Put the flag after the subcommand", got.reason)
 
     def test_the_report_names_each_flag_once_with_its_verdict(self):
         lines = edit_flags_report()
@@ -426,6 +446,20 @@ class EditFlags(unittest.TestCase):
 
 class Reasons(unittest.TestCase):
     """A refusal text must not send an agent to a command the module refuses."""
+
+    MARK = "refused in agent sessions"  # the Pi extension blocks a call only when the hook's stderr has this text (dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts)
+
+    def test_every_refusal_text_and_every_refused_row_says_refused_in_agent_sessions(self):
+        for text in self.reasons():
+            self.assertIn(self.MARK, text, text[:80])
+        for row in ROWS:
+            for c in bash_rules.Walk(row[1]).cmds:
+                if bash_rules._base(c.words[0]) != "gh":
+                    continue
+                found = gs.surface(bash_rules.gh_command(c.words[1:]))
+                if found.verdict == gs.REFUSE:
+                    with self.subTest(row=row[0]):
+                        self.assertIn(self.MARK, found.reason, row[1])
 
     @staticmethod
     def reasons():
