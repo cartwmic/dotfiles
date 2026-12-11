@@ -403,10 +403,16 @@ class GateCli(unittest.TestCase):
         self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
         doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate"])
         doc["pr"] = None
+        gh_log = Path(self.tmp.name) / "gh.log"
+        fake = Path(self.tmp.name) / "gh"
+        fake.write_text('#!/bin/sh\necho "$*" >> "%s"\n' % gh_log, encoding="utf-8")
+        fake.chmod(0o755)
+        self.env = dict(self.env, NOSKIP_GH=str(fake))
         code, out = self.gate(doc)
         self.assertEqual(code, 0)
         self.assertEqual(out["no_skip_status"], "not posted (run has no PR)")
         self.assertIn("run_id=" + RUN, out["commit_line"])
+        self.assertFalse(gh_log.exists(), "a pr:null pass must make no gh call")
 
     def test_failing_full_run_with_no_pr_prints_the_line_exits_1_and_calls_no_gh(self):
         self.job("j1", [("tests/kgate/test_k.py::T.x", "skipped")])

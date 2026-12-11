@@ -150,6 +150,16 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(self.calls()[0]["argv"], ["--version"])
         self.assertFalse((self.out / "test-results").exists())
 
+    def test_with_the_outer_flag_already_set_a_node_test_run_gets_no_reporter_and_no_start_file(self):
+        path = f"{HOOK / 'bin'}:{self.fake}:/usr/bin:/bin"
+        env = self.env(path)
+        env["NOSKIP_JS_OUTER"] = "1"
+        args = ["--experimental-strip-types", "--test", "tests/x.test.mjs"]
+        subprocess.run([sys.executable, str(WRAP_NODE), *args], env=env, capture_output=True, text=True, check=True)
+        (call,) = self.calls()
+        self.assertEqual(call["argv"], args)
+        self.assertFalse((self.out / "test-results").exists())
+
     def test_no_node_on_path_exits_127_with_a_plain_message(self):
         proc = subprocess.run([sys.executable, str(WRAP_NODE), "--test", "x.test.mjs"], env=self.env(f"{HOOK / 'bin'}:/nonexistent"),
                               capture_output=True, text=True)

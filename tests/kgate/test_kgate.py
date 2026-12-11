@@ -7192,5 +7192,31 @@ class SshMuxHomelab(SshMux, unittest.TestCase):
     test_with_two_hosts_the_one_that_answers_gets_the_connection = pruned(SshMux.test_with_two_hosts_the_one_that_answers_gets_the_connection)
 
 
+class GithubReceiptTree(unittest.TestCase):
+    """github_receipt asks GitHub only for a clean tree: a dirty tree returns before any gh call."""
+
+    def gh_calls(self, dirty):
+        tmp = Path(tempfile.mkdtemp(prefix="gh-receipt-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+        subprocess.run(["git", "-C", str(tmp), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "one"], check=True)
+        if dirty:
+            (tmp / "dirty.txt").write_text("x", encoding="utf-8")
+        calls = []
+        real = K.gh_runs
+        K.gh_runs = lambda *args: calls.append(args) or []
+        self.addCleanup(setattr, K, "gh_runs", real)
+        job = K.Job.__new__(K.Job)   # github_receipt reads only self.rec here
+        job.rec = {"head": "a" * 40, "cmd": "python3 -m unittest discover -s tests/kgate"}
+        job.github_receipt(str(tmp), {"workflow": "ci.yml", "suites": ["tests/kgate"]})
+        return calls
+
+    def test_a_dirty_tree_makes_no_gh_call(self):
+        self.assertEqual(self.gh_calls(dirty=True), [])
+
+    def test_a_clean_tree_with_the_same_suite_does_ask_gh(self):   # positive control: the same call reaches gh when the tree is clean
+        self.assertEqual(len(self.gh_calls(dirty=False)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

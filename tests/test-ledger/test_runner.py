@@ -342,6 +342,28 @@ class RunCommand(unittest.TestCase):
         self.assertEqual(proc.returncode, 3, proc.stderr)
         self.assertFalse(os.path.exists(out))
 
+    def test_a_short_commit_is_resolved_by_gh_then_fetched_by_its_full_id(self):
+        # the local remote refuses a short id (git reads it as a ref name), so only the full id from gh can be fetched
+        probe = os.path.join(self.tmp, "probe")
+        git(self.tmp, "init", "-q", probe)
+        refused = subprocess.run(["git", "-C", probe, "fetch", "-q", self.remote, self.sha[:12]], capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        proc, out = self.run_cmd("--commit", self.sha[:12])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["commit"], self.sha)
+        with open(self.gh + ".calls", encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
+
+    def test_a_pr_whose_head_moved_is_refused_with_exit_3_and_no_run_file(self):
+        work = os.path.join(self.tmp, "work")
+        git(work, "-c", "user.email=b@example.invalid", "-c", "user.name=b", "commit", "-q", "--allow-empty", "-m", "two")
+        subprocess.run(["git", "-C", work, "push", "-q", self.remote, "HEAD:refs/pull/1/head"], check=True, capture_output=True)
+        proc, out = self.run_cmd("--commit", self.sha, "--pr", "1")
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn("head moved", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+
 
 if __name__ == "__main__":
     unittest.main()
