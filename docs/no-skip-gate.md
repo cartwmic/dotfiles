@@ -328,11 +328,49 @@ Two gaps from the check-in were open: the KeyboardInterrupt case (opus, half-wir
 | Failing first, `InterruptedRun` at `08077904e` (tests only, hook not fixed) | 204 run, 1 failure: `test_an_interrupted_run_is_ended_early_and_its_test_is_not_a_pass`. Every other case passes, NoRealNode and the probe asserts included | `kgate-1796989843-373149` | `20261211T115043Z-41ad79` |
 | C0, no hook, at `318116ffa` (the fix), tree `d79f3881f2d6`: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 204 tests, OK, exit 0. `suite-receipt status`: PASSED for tests/test-ledger | `kgate-1796989914-380911` | `20261211T115153Z-d0ae7b` |
 
-**Not run (blocked):** C0h, C1 to C4 and C5.
+**Superseded by round 6 below (this blocked note was wrong):** C0h, C1 to C4 and C5 were run there with `--kgate` and `--remote`, so no push was needed.
 
 - The installed `~/.local/bin/kgate` (dated Dec 6) has no `nodes` subcommand. `test-ledger run` calls `kgate nodes` (`dot_local/share/test-ledger/runner.py:238`), and the repo template `dot_local/bin/executable_kgate.tmpl:11` has it. The four `test-ledger run` calls for C1 to C4 failed at once with `kgate nodes failed (exit 64)` (run-and-wake jobs `20261211T115201Z-8dae6e`, `20261211T115202Z-715f3a`, `20261211T115202Z-8c6ef0`, `20261211T115202Z-4bb995`). Fixing that means applying chezmoi on this machine, which is the owner's call. The lead's full run also covers these suites.
-- C0h needs the head on the remote, because `test-ledger run` fetches the commit. This branch is not pushed, and pushing was not asked for.
-- Re-run once kgate is current and the branch is pushed: `test-ledger run --commit 228d982f2c8e588e08acaad83171ea3936e78aed --suites FILE --out DIR` for each of `tests/run-and-wake`, `tests/container-mode`, `tests/pi-idle-rss`, `tests/lead-turn-end` (C1 to C4), and `tests/test-ledger` on the pushed head (C0h). Then `gate` on each run file (C5).
+- C0h needs the head on the remote, because `test-ledger run` fetches the commit. (Superseded: `--remote` takes a local path, so no push is needed; see round 6.)
+- Re-run once kgate is current and the branch is pushed (superseded by round 6, which ran them with `--kgate` and `--remote`): `test-ledger run --commit 228d982f2c8e588e08acaad83171ea3936e78aed --suites FILE --out DIR` for each of `tests/run-and-wake`, `tests/container-mode`, `tests/pi-idle-rss`, `tests/lead-turn-end` (C1 to C4), and `tests/test-ledger` on the pushed head (C0h). Then `gate` on each run file (C5).
 - The four suites' run under the hook is therefore not shown at the new hook code. The hook change only adds a branch in `stopTestRun` and the `atexit` writer, so the risk is in `stop()`'s reason and the totals line. The lead's full run is the first real check.
 
-Decisions: `sys.exc_info()` is used to see the interrupt, so a `stopTestRun` run inside an `except KeyboardInterrupt:` handler would also be read as interrupted (no such caller was checked); the `NoRealNode` control keeps the case honest without a failing-first commit; kgate ran the fixed head only, and the C1 to C4 and C0h runs were not started because the installed kgate is stale; the branch is not pushed; no suite or test file was skipped or special-cased.
+Decisions: `sys.exc_info()` is used to see the interrupt, so a `stopTestRun` run inside an `except KeyboardInterrupt:` handler would also be read as interrupted (no such caller was checked); the `NoRealNode` control keeps the case honest without a failing-first commit; kgate ran the fixed head only, and the C1 to C4 and C0h runs were not started because the installed kgate is stale; the branch is not pushed; no suite or test file was skipped or special-cased. (Round 6 later ran C0h and C1 to C4 with a rendered kgate and a local remote.)
+
+## Fix-gaps round 6 (builder, dropped-asks check-in, code head `731e1b087`)
+
+No code changed. The checks the check-in found missing were run at the code head `731e1b08782c65ba198988bb6d622fb241cdd69f`, which includes the KeyboardInterrupt fix (`318116ffa`). The commit that adds this section changes only this file, so the tested code is unchanged. Check with `git diff --stat 731e1b087..HEAD`, which should show only `docs/no-skip-gate.md`.
+
+This round supersedes the "not run" notes for C0h, C1 to C4 and C5 in round 2 and in the round 3 (dropped-asks) section. Those notes were wrong. `test-ledger run` works with `--kgate` set to a copy of the branch's `dot_local/bin/executable_kgate.tmpl`, rendered into a scratch folder (it has `kgate nodes`), and with `--remote` set to this worktree, so no push is needed.
+
+Commands. Each ran under `run-and-wake`. The suite file holds one suite folder; the run file is in a scratch folder, not the repo.
+
+```
+python3 dot_local/bin/executable_test-ledger run --commit <full SHA> --suites <suite file> --out <run file> --kgate <rendered kgate> --remote <this worktree's absolute path>
+python3 dot_local/bin/executable_test-ledger gate --run <run file> --repo <this worktree's absolute path>
+```
+
+C0h used `731e1b08782c65ba198988bb6d622fb241cdd69f`. C1 to C4 used `228d982f2c8e588e08acaad83171ea3936e78aed`, as the plan says. `gate` on a selective run posts nothing.
+
+| Check | Result | kgate job | run-and-wake job | `gate` exit and verdict |
+|---|---|---|---|---|
+| C0, no hook: `suite-receipt run --suite tests/test-ledger -- kgate -- python3 -m unittest discover -s tests/test-ledger` | Ran 204 tests, OK, exit 0 | `kgate-1796990332-430573` | `20261211T115852Z-0d1ff4` | not applicable |
+| C0h, `tests/test-ledger` under the hook | ran 204, passed 204, failed 0, skipped 0, `ended_early=0` | `kgate-1796990331-430109` | `20261211T115847Z-61a26e` | exit 0, pass true |
+| C1 `tests/run-and-wake` | ran 111, passed 109, skipped 2, failed 0, `ended_early=0` | `kgate-1796990332-430519` | `20261211T115848Z-87b2a6` | exit 1, blocked: 2 not run anywhere, list empty (intended) |
+| C2 `tests/container-mode` | ran 29, passed 28, skipped 1, failed 0, `ended_early=0` | `kgate-1796990334-430902` | `20261211T115849Z-98e9b2` | exit 1, blocked: 1 not run anywhere, list empty (intended) |
+| C3 `tests/pi-idle-rss` | ran 57, passed 57, skipped 0, failed 0, `ended_early=0` | `kgate-1796990335-431249` | `20261211T115850Z-b1118b` | exit 0, pass true |
+| C4 `tests/lead-turn-end` | ran 23, passed 23, skipped 0, failed 0, `ended_early=0` | `kgate-1796990336-431596` | `20261211T115851Z-5bccfd` | exit 0, pass true |
+
+What the results show:
+
+- C0h matches the no-hook C0 run: 204 tests each, and both pass.
+- C1 to C4 match the no-hook baseline (111/2/0, 29/1/0, 57/0/0, 23/0/0).
+- The test-ledger-node line in each kgate job log ends `ended_early=0`.
+- Each run file gave a verdict from `gate` (C5), not a refusal. C1 and C2 are blocked on purpose. Their skipped tests ran on no node and no list entry covers them: `test_dollars_in_the_job_reach_it_as_typed_through_the_real_systemd_run` and `test_the_job_finishes_and_wakes_after_the_session_scope_is_stopped` (C1), and `tests/container-mode/test_container_mode.py::test_container_mode.LeanMiseSet.test_mise_reads_exactly_the_lean_tools_from_the_one_file_on_an_empty_home` (C2, `mise is not installed` on the node). Whether they go on the list is the owner's call. This round added no list entries.
+
+Left open:
+
+- **Commit order.** Causes 1 and 2 share `699d38dc4`. Eight cases were committed after their fixes, and the cause-4 case (`73804e837`) too. History was not rewritten. A rewrite would change every SHA this file cites and the merge `87a7aba4d`, and the failing-first runs would have to be done again. The failing-first evidence stays by run: `kgate-1796988553-223079`. This is the lead's call.
+- **Full run and proofs P1 to P5**, and the full-run link for cause 4: the lead's.
+
+Decisions: used the rendered kgate copy from round 3 (`/tmp/noskip-fix-gaps/bin/kgate`), not the installed kgate, which is stale; ran C0h at the code head and not at the docs commit; ran C1 to C4 at `228d982f`, as the plan says; did not rewrite history; added no list entries.
