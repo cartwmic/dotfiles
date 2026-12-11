@@ -9,12 +9,14 @@ suite may itself be running under the hook (a runner's NOSKIP_RUNNER_PID makes e
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "dot_local/share/test-ledger/hook"
@@ -290,6 +292,135 @@ class HookInvisible(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = {row["test_id"]: row["result"] for row in read_all_rows(out)}
         self.assertEqual(rows, {f"inproc_mod.py::inproc_mod.Twice.{name}": "passed" for name in ("test_a", "test_b", "test_c")})
+
+
+def run_module(files, module):
+    """Write files into a fresh folder and run `-m unittest module` there under the hook, with a clean environment.
+    Returns (out, completed-process)."""
+    root = tempfile.mkdtemp(prefix="noskip-hook-mod-root-")
+    out = tempfile.mkdtemp(prefix="noskip-hook-mod-out-")
+    for name, text in files.items():
+        Path(root, name).write_text(text, encoding="utf-8")
+    env = clean_env()
+    env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "NOSKIP_OUT": out})
+    done = subprocess.run([sys.executable, "-m", "unittest", module], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    return out, done
+
+
+class RunnerChildrenAndFixtures(unittest.TestCase):
+    """Cases added after the fix in this change. They pin behaviour the fix already gives, so they were not shown failing first
+    (docs/no-skip-gate.md, 'Gaps still open')."""
+
+    def test_helper_child_records_even_when_the_parent_exports_runner_pid(self):
+        # Cause 1 rule step 3: the runner exports NOSKIP_RUNNER_PID. run_fixture drops it, so its child still records.
+        with mock.patch.dict(os.environ, {"NOSKIP_RUNNER_PID": "99999999"}):
+            _root, out, done = run_fixture({})
+        self.assertEqual(len(read_all_rows(out)), 5, done.stderr)
+
+    def test_without_noskip_root_imports_match_the_plain_run(self):
+        # Cause 1 unit case (b): no NOSKIP_ROOT, so the hook is inert and loads what a plain Python loads.
+        code = "import sys; print([m for m in ('traceback', 'unittest', 'importlib.util', 'importlib.abc') if m in sys.modules])"
+        root = tempfile.mkdtemp(prefix="noskip-hook-noroot-root-")
+        out = tempfile.mkdtemp(prefix="noskip-hook-noroot-out-")
+        plain = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=clean_env(), cwd=root, timeout=120)
+        env = clean_env()
+        env.update({"PYTHONPATH": str(HOOK), "NOSKIP_OUT": out})
+        hooked = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=root, timeout=120)
+        self.assertEqual(hooked.stdout, plain.stdout, hooked.stderr)
+        self.assertFalse(Path(out, "test-results").exists())
+
+    def test_a_nested_unittest_run_from_set_up_class_writes_no_row_file(self):
+        # Cause 1 unit case (e): the nested -m unittest inherits NOSKIP_RUNNER_PID from the outer runner, so it is inert.
+        outer = (
+            "import os, subprocess, sys, unittest\n\n\n"
+            "class Outer(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        here = os.path.dirname(os.path.abspath(__file__))\n"
+            "        subprocess.run([sys.executable, '-m', 'unittest', 'nested_mod'], cwd=here, capture_output=True, text=True, check=True)\n\n"
+            "    def test_outer(self):\n"
+            "        pass\n"
+        )
+        nested = "import unittest\n\n\nclass Nested(unittest.TestCase):\n    def test_nested(self):\n        pass\n"
+        out, done = run_module({"outer_mod.py": outer, "nested_mod.py": nested}, "outer_mod")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(list(Path(out, "test-results").glob("py-*.jsonl"))), 1)
+        self.assertEqual([row["test_id"] for row in read_all_rows(out)], ["outer_mod.py::outer_mod.Outer.test_outer"])
+
+    def test_a_fork_made_inside_a_test_writes_nothing(self):
+        # Cause 1 unit case (f): the child inherits the parent's NOSKIP_IN_TEST pid, so it records nothing. It ends with os._exit.
+        forks = (
+            "import os, unittest\n\n\n"
+            "class Forks(unittest.TestCase):\n"
+            "    def test_fork(self):\n"
+            "        pid = os.fork()\n"
+            "        if pid == 0:\n"
+            "            class Inner(unittest.TestCase):\n"
+            "                def test_inner(self):\n"
+            "                    pass\n"
+            "            unittest.TextTestRunner(stream=open(os.devnull, 'w')).run(unittest.defaultTestLoader.loadTestsFromTestCase(Inner))\n"
+            "            os._exit(0)\n"
+            "        os.waitpid(pid, 0)\n\n"
+            "    def test_after(self):\n"
+            "        pass\n"
+        )
+        out, done = run_module({"fork_mod.py": forks}, "fork_mod")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(list(Path(out, "test-results").glob("py-*.jsonl"))), 1)
+        rows = {row["test_id"]: row["result"] for row in read_all_rows(out)}
+        self.assertEqual(rows, {"fork_mod.py::fork_mod.Forks.test_fork": "passed", "fork_mod.py::fork_mod.Forks.test_after": "passed"})
+
+    def test_an_empty_run_writes_no_row_file(self):
+        # Rule step 5 (d): a process that imports unittest and runs no test leaves no file.
+        out = tempfile.mkdtemp(prefix="noskip-hook-empty-out-")
+        root = tempfile.mkdtemp(prefix="noskip-hook-empty-root-")
+        env = clean_env()
+        env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "NOSKIP_OUT": out})
+        code = "import os, unittest\nunittest.TextTestRunner(stream=open(os.devnull, 'w')).run(unittest.TestSuite())\n"
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=root, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(Path(out, "test-results").exists())
+
+    def test_the_ci_par_listing_command_writes_no_row_file(self):
+        # Rule step 5 (a): the LIST_TESTS command that scripts/ci-par.py runs for --per-test, --split and --shards.
+        text = (ROOT / "scripts/ci-par.py").read_text(encoding="utf-8")
+        listing = re.search(r'LIST_TESTS = """(.*?)"""', text, re.S).group(1)
+        root = tempfile.mkdtemp(prefix="noskip-hook-list-root-")
+        out = tempfile.mkdtemp(prefix="noskip-hook-list-out-")
+        Path(root, "test_list.py").write_text(
+            "import unittest\n\n\nclass L(unittest.TestCase):\n    def test_a(self):\n        pass\n\n    def test_b(self):\n        pass\n",
+            encoding="utf-8")
+        env = clean_env()
+        env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "NOSKIP_OUT": out})
+        done = subprocess.run([sys.executable, "-c", listing, "test*.py"], capture_output=True, text=True, env=env, cwd=root, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), ["test_list.L.test_a", "test_list.L.test_b"])
+        self.assertFalse(Path(out, "test-results").exists())
+
+    def test_a_wrapper_folder_through_a_symlink_or_listed_twice_is_also_hidden(self):
+        # Cause 2 extra case: the wrapper folder reached through a symlink, and listed twice, is removed by realpath too.
+        root = tempfile.mkdtemp(prefix="noskip-hook-symlink-root-")
+        Path(root, "probe_mod.py").write_text(PROBE_FIXTURE, encoding="utf-8")
+        hook = hook_copy(root)
+        link = Path(root, "bin-link")
+        link.symlink_to(hook / "bin", target_is_directory=True)
+        out = tempfile.mkdtemp(prefix="noskip-hook-symlink-out-")
+
+        plain_file = Path(root, "plain.jsonl")
+        subprocess.run([sys.executable, "-m", "unittest", "probe_mod"], cwd=root, env=dict(clean_env(), PROBE=str(plain_file)),
+                       capture_output=True, text=True, timeout=120)
+        plain = [json.loads(line) for line in plain_file.read_text(encoding="utf-8").splitlines()]
+
+        hooked_file = Path(root, "hooked.jsonl")
+        env = clean_env()
+        env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PROBE": str(hooked_file),
+                    "PATH": os.pathsep.join([str(link), str(hook / "bin"), str(hook / "bin"), env["PATH"]])})
+        subprocess.run([sys.executable, "-m", "unittest", "probe_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        hooked = [json.loads(line) for line in hooked_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(plain), 3)
+        self.assertEqual(hooked, plain)
+        wrapper_dir = os.path.realpath(str(hook / "bin"))
+        self.assertFalse(any(value and os.path.realpath(value).startswith(wrapper_dir) for _, value in hooked), hooked)
 
 
 if __name__ == "__main__":

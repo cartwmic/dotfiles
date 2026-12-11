@@ -158,3 +158,18 @@ C1 to C4 (one suite each, under the hook, `test-ledger run --commit 228d982f...`
 `gate` on each run file returns a verdict, not a refusal: run-and-wake exit 1 (2 skipped tests not run anywhere, list empty), container-mode exit 1 (1 skipped test, same reason), pi-idle-rss exit 0, lead-turn-end exit 0. The two exit-1 verdicts are the intended result of an empty list. `ended_early` is not in the output yet (see the deferred row-file revision).
 
 C0h (the hook's own tests under the hook): `tests/test-ledger` on kgate (`kgate-1796985029-4030378`), with the hook copied into `.no-skip-hook` in the same layout as `ship_hook`, the wrappers first on PATH, `PYTHONPATH` and `NOSKIP_ROOT` set and `KGATE_OUT=/out`. Result: ran 180, OK, one row file with a totals line of 180, the same as the no-hook C0 run. `test-ledger run` could not run it: it fetches the commit from GitHub, and this branch is not pushed. `ended_early` is not built, so it is not reported.
+
+## Gaps still open (fix-gaps round, builder)
+
+Added after the dropped-asks check-in. Open first:
+
+- **Row-file revision (r12): not built.** No start line, no `started` lines, no `ended_early` in `ledger.py`, `node_line.py` or `executable_test-ledger`. Reason: a start line that `read_rows` does not yet accept would break HookRows, the kgate-out case and the gate, and the change has to keep what passes. The rule that a row file is made only at the first test or row is already in the hook (`_open_run` is called from `_emit` only).
+- **Cause 4 (lead-turn-end): stopped, not found or reproduced.** The only candidate is the `inproc` / `jswrap` exec path, and its unit case at `test_hook.py` (`test_a_node_started_twice_inside_a_test_leaves_every_row`) already passed before the fix, so it is not the reproduced cause. The fault needs the full run's job log for process 103313, which this round did not read. Reported to the lead. No fix shipped for it.
+- **Unit cases for the rows-after-death rules (4(b) to 4(f)), node line cases and the ended-early verdict:** not built, because they depend on the row-file revision.
+- **Cause 2 extra cases through `ci-par-suites.py` and `ci-par-fork.py`:** not built in this round. The `-m unittest` case, the symlink case and the doubled-entry case are built.
+- **Hook test helpers drop `NOSKIP_RUNNER_PID`:** the helper case is added (`test_helper_child_records_even_when_the_parent_exports_runner_pid`). The `Test-edit:` lines are in commit `699d38dc4`.
+- **Commit discipline:** causes 1 and 2 share commit `699d38dc4`, so they are not separate commits. Cause 3 is in the table above, not in its commit message.
+- **C0 per new case:** the cases below were added after the fix and were not shown failing first, so they carry no before/after claim. C0 for them is one kgate run of `tests/test-ledger`, with its job id in this section.
+- **Proofs P1 to P5 and the full run:** the lead runs them after this change. They are not run here.
+
+New cases in `RunnerChildrenAndFixtures` (`test_hook.py`): helper child records with the runner pid exported; no `NOSKIP_ROOT` leaves imports as plain; a nested `-m unittest` from `setUpClass` writes no file; a fork inside a test writes nothing; an empty run writes no file; the `ci-par.py` listing command writes no file; the wrapper folder through a symlink and listed twice is hidden.
