@@ -3,7 +3,8 @@
 
 Reads the row files that a cluster run wrote (kgate's job output, under $XDG_STATE_HOME/kgate/<job_id>.out/test-results/)
 for the jobs in RUNFILE, and judges them with dot_local/share/test-ledger/ledger.py. Prints one JSON object on stdout.
-Posts no status and writes no approval or decision record.
+judge posts no status. gate posts no-skip/passed on a passing full run with a PR (post_status). Both append one decision row
+to $XDG_STATE_HOME/agent-ops/workflows.jsonl (record_decision). Neither writes an approval record.
 
   judge    the rule, for any run. Judges every list entry as written (it does not read approval records), and prints
            "asks" (entries merge-gate must put to the owner) and "unconfirmed". Exit 0 pass, 1 fail, 3 refused.
@@ -17,8 +18,9 @@ Posts no status and writes no approval or decision record.
            run file's merge_base is compared with the count at its commit (--repo, default the current directory), and a
            drop passes only with a matching realpath-drop accept record. A selective run (suites is a list) exits 0 or 1
            and posts nothing. A full run (any other suites value) must also pass the silent-suite check (every suite on
-           the run file's run_list recorded a row); then it always exits 3 for now, because the suite-scope check and the
-           no-skip/passed status post are not built, so nothing may pass.
+           the run file's run_list recorded a row). Then it exits 3 while the suite-scope check is not built: the status
+           post sits behind that refusal, so a full run with a PR posts nothing until the check is built.
+           A full run with no PR (pr null) that passes exits 0 and posts nothing.
            gate has no --proposed-as-covering: the proposed list is for judge only.
   explain  one test's rows per node, and each list entry checked against it, with why it did or did not cover it.
 
@@ -26,11 +28,12 @@ Exit: 0 pass, 1 fail, 2 usage error, 3 refused (the run cannot be trusted; the J
 Both judge and gate write the judged commit line into the run file as commit_line (that is the only field they change).
 A full run with no PR (pr null) that passes posts nothing and exits 0; it prints no-skip-status: not posted to stderr.
 
-`test-ledger run` writes RUNFILE (dot_local/share/test-ledger/runner.py; it runs the hook on each node through `kgate nodes`).
+`test-ledger run` writes RUNFILE (dot_local/share/test-ledger/runner.py; it runs the hook on each node through `kgate nodes`) and
+prints one JSON object on stdout (docs/no-skip-gate.md "test-ledger run").
 Not built yet: the suite-scope check (a full run refuses until it is), the approval-record writes (merge-gate writes them) and the
 merge-gate hook-up. Built: the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}, logic in hook/jswrap.py), the Python
 recording hook (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py), the per-node line
-(hook/node_line.py) and the run command, which puts the hook on every node's command (`test-ledger run`).
+(hook/node_line.py), the run command, which puts the hook on every node's command (`test-ledger run`), and the status post (gate).
 """
 import argparse
 import datetime
@@ -55,6 +58,8 @@ MISSING_FOR_FULL_RUN = [
     "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
 ]
 MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
+NOT_RUN_GUIDANCE = ("each test named in not_run ran on no cluster node: make it run on some cluster node, "
+                    "or ask the owner for an approved-list entry")
 MISSING_MERGE_BASE = "real-path check: the run file has no merge_base, so @real_path marks cannot be compared"
 
 
@@ -215,6 +220,7 @@ def run_main(argv):
     try:
         args = p.parse_args(argv)
     except SystemExit:
+        emit({"refused": "test-ledger run: usage error (see stderr)"})
         return 2
     started = time.monotonic()
     tmp = tempfile.mkdtemp(prefix="test-ledger-run-")
@@ -231,21 +237,28 @@ def run_main(argv):
         run_list, suites = runner.run_list_for(clone, args.suites)
         js_list = runner.js_list_for(clone, suites) if suites != "all" else []
         run_id = str(uuid.uuid4())
-        doc = runner.run_suites(args.kgate, clone, run_id, sha, run_list, suites, state_root(), js_list=js_list)
+        doc = runner.run_suites(args.kgate, clone, run_id, sha, run_list, suites, state_root(), js_list=js_list,
+                                logs_dir=os.path.join(tmp, "logs"))
         doc.update({"commit": sha, "pr": args.pr, "merge_base": merge_base, "caller": args.caller,
                     "wall_s": round(time.monotonic() - started, 1)})
         runner.write_atomic(args.out, doc)
     except runner.RunError as err:
         print("test-ledger run: %s" % err.message, file=sys.stderr)
+        emit({"refused": err.message})
         return err.code
     except runner.Terminated:
-        print("test-ledger run: SIGTERM: the kgate jobs this run started were cancelled; no run file written", file=sys.stderr)
+        message = "SIGTERM: the kgate jobs this run started were cancelled; no run file written"
+        print("test-ledger run: " + message, file=sys.stderr)
+        emit({"refused": message})
         return 143
     finally:
         signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(tmp, ignore_errors=True)
+    # stdout is one JSON object (r12 design 5); the human line goes to stderr.
     print("test-ledger-run: run_id=%s commit=%s nodes_done=%d nodes_missing=%d wall_s=%s" % (
-        run_id, sha, len(doc["nodes_done"]), len(doc["nodes_missing"]), doc["wall_s"]))
+        run_id, sha, len(doc["nodes_done"]), len(doc["nodes_missing"]), doc["wall_s"]), file=sys.stderr)
+    emit({"run_id": run_id, "commit": sha, "run_file": args.out, "nodes_done": doc["nodes_done"],
+          "nodes_missing": doc["nodes_missing"], "wall_s": doc["wall_s"]})
     return 0
 
 
@@ -370,6 +383,8 @@ def decide(args, run, result, entries):
         print("no-skip-status: not posted (run has no PR)", file=sys.stderr)
     if not result["pass"]:
         result["gate"] = "blocked"
+        if result.get("not_run"):
+            result["guidance"] = NOT_RUN_GUIDANCE
         emit(result)
         return 1
     realpath = result["realpath"]

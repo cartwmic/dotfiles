@@ -119,6 +119,10 @@ PRIORITY_CLASS = "kgate"
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
 PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
+# What a kgate pod's own scheduling rules accept (pod_manifests and pod_can_take share these, so they cannot drift): arch amd64, and a
+# toleration for the homelab's optional taint only.
+POD_ARCH = "amd64"
+POD_TOLERATED_TAINT_KEYS = ("homelab.cartwmic.com/optional",)
 # The G14 takes a job only when the caller pins it by its full name (`--node cartwmic-g14-wsl`). It runs the same gate about twice as fast as the agents, and the coordinator holds a
 # lock around its scored timings (g14-timing.lock): an unpinned job or a kgate-split shard landing there spoiled three timed runs on 2026-12-01. So every unpinned pod carries a required
 # `NotIn` for it (the same rule as NEVER_NODES), and a pinned pod replaces that rule with its pin. The way back is to empty this tuple: the node is then eligible for unpinned jobs again.
@@ -766,7 +770,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
                                   {"name": "out", "mountPath": "/out"}]}
     if secret_env:
         container["envFrom"] = [{"secretRef": {"name": job + "-env"}}]
-    match = [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
+    match = [{"key": "kubernetes.io/arch", "operator": "In", "values": [POD_ARCH]},
              {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(NEVER_NODES + PINNED_ONLY_NODES)}]
     if node:
         match = [match[0], {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]
@@ -775,7 +779,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
                "nodeSelectorTerms": [{"matchExpressions": match}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
                    {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]}},
-           "tolerations": [{"key": "homelab.cartwmic.com/optional", "operator": "Exists", "effect": "NoSchedule"}],
+           "tolerations": [{"key": key, "operator": "Exists", "effect": "NoSchedule"} for key in POD_TOLERATED_TAINT_KEYS],
            "volumes": [{"name": "cache", "hostPath": {"path": "/var/lib/kgate/cache", "type": "DirectoryOrCreate"}},
                        {"name": "out", "emptyDir": {}}],
            "containers": [container]}
@@ -3848,11 +3852,6 @@ def prune_main(argv):
             return UNAVAILABLE
         return 0 if done == len(delete) else UNAVAILABLE
     return 0
-
-
-# What a kgate pod's own scheduling rules accept (pod_manifest): arch amd64, and a toleration for the homelab's optional taint only.
-POD_ARCH = "amd64"
-POD_TOLERATED_TAINT_KEYS = ("homelab.cartwmic.com/optional",)
 
 
 def pod_can_take(node):

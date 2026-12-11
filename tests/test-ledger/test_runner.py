@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "dot_local/share/test-ledger"))
@@ -158,7 +159,8 @@ class Pieces(unittest.TestCase):
         self.assertIn("NOSKIP_RUN_ID=RUN-1", text)
         self.assertIn("NOSKIP_COMMIT=" + "c" * 40, text)
         self.assertIn('PYTHONPATH="$(pwd)/.no-skip-hook"', text)
-        self.assertIn("node_line.py -- sh -c 'python3 -m unittest discover -s tests/a -p test*.py; python3 -m unittest discover -s tests/b -p x.py'", text)
+        # the pattern is shell-quoted, so sh never glob-expands it against files at the repo root (neon 5)
+        self.assertIn("node_line.py -- sh -c 'python3 -m unittest discover -s tests/a -p '\\''test*.py'\\''; python3 -m unittest discover -s tests/b -p x.py'", text)
 
     def test_the_node_command_puts_the_hook_bin_first_on_path(self):
         text = runner.node_command(self.tmp, "RUN-1", "node-x", "c" * 40, [["tests/a", "test*.py"]], "all")
@@ -272,6 +274,47 @@ class TerminatedRun(unittest.TestCase):
         self.assertEqual(cancelled, ["kgate-7-97", "kgate-7-98"])
 
 
+class LateJobId(unittest.TestCase):
+    """neon 2: a job that finishes before its pod line is first read is still matched to its sentinel, so it is not `unavailable`."""
+
+    def test_a_job_that_finishes_before_its_pod_line_is_read_is_done(self):
+        fake_dir = tempfile.mkdtemp(prefix="runner-late-")
+        self.addCleanup(shutil.rmtree, fake_dir, True)
+        kgate = fake_kgate(fake_dir)
+        state = os.path.join(fake_dir, "state")
+        os.makedirs(state)
+        os.environ["FAKE_STATE"] = state
+        self.addCleanup(os.environ.pop, "FAKE_STATE", None)
+        clone = os.path.join(fake_dir, "clone")
+        os.makedirs(clone)
+        logs = os.path.join(fake_dir, "logs")
+        real_pod_id = runner.pod_id
+        looks = {"n": 0}
+        sentinel = os.path.join(state, "kgate", "kgate-1-1.out", "test-results", "node-done.json")
+
+        def late_pod_id(path):
+            looks["n"] += 1
+            if looks["n"] == 1:   # the first look: the job has written its sentinel and exited, but its pod line is not read yet
+                deadline = time.monotonic() + 20
+                while not os.path.exists(sentinel) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.3)
+                return None
+            return real_pod_id(path)
+
+        with mock.patch.object(runner, "pod_id", side_effect=late_pod_id):
+            doc = runner.run_suites(kgate, clone, "RUN-LATE", "c" * 40, [["tests/a", "test*.py"]], "all", os.path.join(state, "kgate"),
+                                    nodes=["a"], poll_s=0.01, logs_dir=logs)
+        self.assertGreaterEqual(looks["n"], 2)
+        self.assertEqual(doc["jobs"][0]["state"], "done")
+        self.assertEqual(doc["jobs"][0]["job_id"], "kgate-1-1")
+        self.assertEqual(doc["jobs"][0]["exit"], 0)
+        # the kgate logs are beside the clone, never inside it; the command file is inside it
+        self.assertTrue(os.path.exists(os.path.join(logs, "a.log")))
+        self.assertFalse(os.path.exists(os.path.join(clone, ".no-skip-cmd", "a.log")))
+        self.assertTrue(os.path.exists(os.path.join(clone, ".no-skip-cmd", "a.sh")))
+
+
 class JsSuites(unittest.TestCase):
     """A --suites run runs the JS test files of its folders, with the runner ci-linux.sh uses; the list comes from ci-linux.sh's text."""
 
@@ -360,7 +403,10 @@ class RunCommand(unittest.TestCase):
         self.assertIsNotNone(doc["merge_base"])
         self.assertIn("run_id", doc)
         self.assertIn("wall_s", doc)
-        self.assertIn("run_id=%s" % doc["run_id"], proc.stdout)
+        summary = json.loads(proc.stdout)   # stdout is one JSON object (r12 design 5); the human line is on stderr
+        self.assertEqual(summary["run_id"], doc["run_id"])
+        self.assertEqual(summary["nodes_done"], ["a"])
+        self.assertIn("run_id=%s" % doc["run_id"], proc.stderr)
 
     def test_a_pr_that_cannot_be_fetched_is_refused_with_exit_3(self):
         proc, out = self.run_cmd("--commit", "0" * 40, "--pr", "1")

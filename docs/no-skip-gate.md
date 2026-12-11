@@ -26,12 +26,6 @@ JS test files write rows too, from their junit reports. The wrappers `hook/bin/n
 
 `test-ledger judge`, `gate` and `explain` read a run file written by `test-ledger run` (dot_local/share/test-ledger/runner.py). `judge` and `gate` write the judged commit line into the run file as `commit_line`. The run file's `run_list` holds `[folder, pattern]` pairs; the silent-suite check names the folder.
 
-```
-{"commit": "<sha>", "pr": <int or null>, "suites": "all" | ["<suite>", ...], "merge_base": "<sha>", "wall_s": <int>,
- "run_list": ["<suite folder>", ...],
- "jobs": [{"node": "<name>", "job_id": "<kgate job id>", "state": "done|timeout", "exit": <int or null>}]}
-```
-
 Written by `test-ledger run` (`runner.py`), atomically:
 
 ```
@@ -42,6 +36,10 @@ Written by `test-ledger run` (`runner.py`), atomically:
  "jobs": [{"node": "<node>", "job_id": "<kgate job id or null>", "state": "done|timeout|not_scheduled|unavailable", "exit": <int or null>, "wall_s": <s>}],
  "wall_s": <s>, "started": "<UTC>", "ended": "<UTC>", "commit_line": "<set by judge and gate>"}
 ```
+
+`test-ledger run` prints one JSON object on stdout: `{"run_id", "commit", "run_file", "nodes_done", "nodes_missing", "wall_s"}`. Its human line goes to stderr. A refusal prints `{"refused": "<message>"}` on stdout: exit 2 for a usage error, exit 3 for a refusal (a moved head, a commit that cannot be fetched, no node finished), and exit 143 for SIGTERM.
+
+The node logs of kgate go to a folder beside the clone, not inside it: a log written inside the clone would change the tree kgate packs and fail its hash check on the pod.
 
 `merge_base` (the merge base of the head and main) is needed by the real-path drop check. `run_list` is needed by the silent-suite check. `wall_s` is `run`'s total time, cluster hold time included. `wall_s` is printed in the commit line. A run file without `merge_base` cannot certify a full run, and `gate` says so.
 
@@ -59,7 +57,7 @@ test-ledger-node: run_id=<uuid> commit=<sha> node=<node> ran=<n> passed=<n> fail
 
 ## Cancel
 
-`run` cancels a job by the kgate id listed by `kgate cancel --list` for the pid of the kgate process it started. So a job is cancelled even before it has printed its pod id. A job still missing from the list is retried at the next poll. A job that times out is cancelled once, at 2,700 s (`NOSKIP_NODE_LIMIT_S` lowers it for tests). On SIGTERM, `run` cancels each job it started, once, then exits 143.
+`run` cancels a job by the kgate id listed by `kgate cancel --list` for the pid of the kgate process it started. So a job is cancelled even before it has printed its pod id. A job still missing from the list is retried at the next poll. A job that times out is cancelled once, at 2,700 s (`NOSKIP_NODE_LIMIT_S` lowers it for tests). On SIGTERM, `run` cancels each job it started, once, then sends SIGTERM to any kgate still running and waits 30 s for it to delete its pod and Secrets before a SIGKILL. Then it exits 143. kgate's `--wait` is the same limit (`NOSKIP_NODE_LIMIT_S`), so one value bounds the pod start and the run.
 
 ## Commands
 

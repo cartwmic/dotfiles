@@ -11,7 +11,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -144,7 +146,7 @@ def node_command(clone, run_id, node, commit, run_list, suites, js_list=()):
     run runs unittest discover on each of its folders, then the JS test files under them (js_list), without ci-linux.sh's setup:
     see docs/no-skip-gate.md."""
     body = ["sh scripts/ci-linux.sh"] if suites == "all" else [
-        "python3 -m unittest discover -s %s -p %s" % (folder, pattern) for folder, pattern in run_list] + [
+        "python3 -m unittest discover -s %s -p %s" % (shlex.quote(folder), shlex.quote(pattern)) for folder, pattern in run_list] + [
         js_command(runner_name, files) for _folder, runner_name, files in js_list]
     lines = ["NOSKIP_ROOT=\"$(pwd)\"", "export NOSKIP_ROOT", "NOSKIP_RUN_ID=%s" % run_id, "export NOSKIP_RUN_ID",
              "NOSKIP_COMMIT=%s" % commit, "export NOSKIP_COMMIT", "NOSKIP_NODE=%s" % node, "export NOSKIP_NODE",
@@ -220,9 +222,16 @@ def read_sentinel(state_root, job_id, run_id):
     return doc
 
 
+TERM_WAIT_S = 30   # after SIGTERM, a kgate gets this long to delete its pod and Secrets before it is killed
+
+
 def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit_s=NODE_LIMIT_S, clock=time.monotonic, sleep=time.sleep,
-               poll_s=1.0, nodes=None, js_list=()):
-    """Run the suites on every node. Returns the run file's dict (not yet written). Raises RunError."""
+               poll_s=1.0, nodes=None, js_list=(), logs_dir=None):
+    """Run the suites on every node. Returns the run file's dict (not yet written). Raises RunError.
+
+    The kgate logs go to logs_dir, outside the clone, so kgate's packed tree never changes under it (its hash check would fail).
+    Every node's command file is written before the first kgate starts, so all nodes ship the same tree.
+    """
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     t0 = clock()
     if nodes is None:
@@ -234,16 +243,25 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
         raise RunError(3, "kgate nodes lists no node")
     cmd_dir = os.path.join(clone, ".no-skip-cmd")
     os.makedirs(cmd_dir, exist_ok=True)
-    jobs = []
+    own_logs = logs_dir is None
+    if own_logs:
+        logs_dir = tempfile.mkdtemp(prefix="test-ledger-logs-")
+    os.makedirs(logs_dir, exist_ok=True)
     for node in nodes:
-        cmd_path = os.path.join(cmd_dir, "%s.sh" % node)
-        with open(cmd_path, "w", encoding="utf-8") as f:
+        with open(os.path.join(cmd_dir, "%s.sh" % node), "w", encoding="utf-8") as f:
             f.write(node_command(clone, run_id, node, commit, run_list, suites, js_list))
-        log = open(os.path.join(cmd_dir, "%s.log" % node), "w", encoding="utf-8")
-        proc = subprocess.Popen([kgate, "--node", node, "--wait", "2700", "--", "sh", cmd_path], cwd=clone, stdout=log, stderr=subprocess.STDOUT)
-        jobs.append({"node": node, "proc": proc, "log": log, "t0": clock(), "job_id": None, "timed_out": False, "cancelled": False,
-                     "state": None, "exit": None, "wall_s": None})
+    jobs = []
     try:
+        for node in nodes:
+            # kgate runs with cwd = the clone, so the command path is relative: the pod's tree holds the same file.
+            log = open(os.path.join(logs_dir, "%s.log" % node), "w", encoding="utf-8")
+            jobs.append({"node": node, "log": log, "t0": None, "job_id": None, "timed_out": False, "cancelled": False,
+                         "state": None, "exit": None, "wall_s": None, "proc": None})
+            # --wait bounds only the pod's start; the per-node limit is limit_s, enforced below (the same value).
+            jobs[-1]["proc"] = subprocess.Popen([kgate, "--node", node, "--wait", str(int(limit_s)), "--", "sh",
+                                                 os.path.join(".no-skip-cmd", "%s.sh" % node)],
+                                                cwd=clone, stdout=log, stderr=subprocess.STDOUT)
+            jobs[-1]["t0"] = clock()
         pending = list(jobs)
         while pending:
             for job in list(pending):
@@ -258,6 +276,8 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
                     continue
                 job["proc"].wait()
                 job["log"].close()
+                if job["job_id"] is None:   # the pod line can be written after the first look: read the whole log now
+                    job["job_id"] = pod_id(job["log"].name)
                 job["wall_s"] = round(clock() - job["t0"], 1)
                 sentinel = read_sentinel(state_root, job["job_id"], run_id) if job["job_id"] else None
                 job["state"], job["exit"] = classify(job["timed_out"], rc, sentinel)
@@ -265,12 +285,20 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
             if pending:
                 sleep(poll_s)
     finally:
-        # Any exit before every job has finished (SIGTERM, a usage error from kgate) cancels the jobs still running.
+        # Any exit before every job has finished (SIGTERM, a usage error from kgate) cancels the jobs still running. kgate's own
+        # SIGTERM handler deletes its pod and Secrets, so it gets TERM_WAIT_S before a kill.
         for job in jobs:
-            if job["proc"].poll() is None:
+            if job["proc"] is not None and job["proc"].poll() is None:
                 cancel_job(kgate, clone, job)
-                job["proc"].kill()
-                job["proc"].wait()
+                job["proc"].terminate()
+                try:
+                    job["proc"].wait(timeout=TERM_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    job["proc"].kill()
+                    job["proc"].wait()
+            job["log"].close()
+        if own_logs:
+            shutil.rmtree(logs_dir, ignore_errors=True)
     done = [j for j in jobs if j["state"] == "done"]
     doc = {
         "run_id": run_id, "nodes": nodes, "job_ids": [j["job_id"] for j in jobs],
