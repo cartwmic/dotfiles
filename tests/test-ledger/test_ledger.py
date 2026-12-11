@@ -311,9 +311,9 @@ class ScratchCli(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "py-1.jsonl").write_text(text, encoding="utf-8")
 
-    def write(self, name, doc):
+    def write(self, name, doc_or_text):
         path = Path(self.tmp.name) / name
-        path.write_text(json.dumps(doc), encoding="utf-8")
+        path.write_text(doc_or_text if isinstance(doc_or_text, str) else json.dumps(doc_or_text), encoding="utf-8")
         return str(path)
 
     def cli(self, *args):
