@@ -657,7 +657,7 @@ same(leftovers.length, 0, 'the client removes its temp files');
 const refusal1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off';
 same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\nrefused requirement 7/18 (0.97) "Keep the "quoted" part, 100% of it"\n` }), { outcome: 'blocked', detail: 'requirement 7 of 18 (0.97)', quote: 'Keep the "quoted" part, 100% of it' }, 'a named refusal');
 same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\n` }), { outcome: 'blocked', detail: 'refused' }, 'an unnamed refusal');
-same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg', error: 'agent-check: unapproved model' }, 'a line that is not a refusal');
+same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg', error: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"' }, 'a line that is not a refusal (the cause is the whole trimmed stderr when there is no error: line)');
 same(client.classifyIntentResult({ code: 0, stdout: 'intent-preservation: pass\n', stderr: '' }), { outcome: 'passed', detail: 'pass' }, 'a pass has no quote');
 
 // merge-gate: the stand-in gh gives the PR's files and the verify read; the stand-in records merges. Every run carries the change record the gate now requires.

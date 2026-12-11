@@ -2244,7 +2244,7 @@ workflow(
           {
             title:
               `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${reviewWhere} — ` +
-              `reviewers: ${verdictLine};${agentCheckOutcome === "error" ? NOT_RUN_TEXT : `agent-check intent: ${agentCheckOutcome}`}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
+              `reviewers: ${verdictLine}; ${agentCheckOutcome === "error" ? NOT_RUN_TEXT : `agent-check intent: ${agentCheckOutcome}`}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
             ...reviewLinks,
             choices: [
               { value: "approve", description: `Intent looks good — proceed to implementation (full text: ${artifact.path})` },

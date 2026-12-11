@@ -1127,6 +1127,14 @@ function _wrappedExecFile(bin, args, opts, cb) {
           if (seen === 0) return { code: 2, stdout: '', stderr: 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off\n' };
           return { code: 1, stdout: '', stderr: '' };
         }
+        if (mode === 'error-why') return { code: 0, stdout: 'intent-preservation: error-let-through\n', stderr: 'error: ERR-SENTINEL upstream 503\n' };
+        if (mode === 'error-then-pass') {
+          const nFile = path.join(intentCapture, 'n');
+          const seen = fs.existsSync(nFile) ? Number(fs.readFileSync(nFile, 'utf8')) : 0;
+          fs.writeFileSync(nFile, String(seen + 1));
+          if (seen === 0) return { code: 0, stdout: 'intent-preservation: error-let-through\n', stderr: 'error: ERR-SENTINEL upstream 503\n' };
+          return { code: 0, stdout: 'intent-preservation: pass\n', stderr: '' };
+        }
         if (mode === 'refused-named') return { code: 2, stdout: '', stderr: `${NAMED_LINE1}\n${NAMED_LINE2}\n` };
         if (mode === 'refused-named-then-pass' || mode === 'refused-named-then-refused') {
           const nFile = path.join(intentCapture, 'n');
