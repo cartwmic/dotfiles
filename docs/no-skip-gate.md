@@ -36,7 +36,7 @@ A job with state `timeout` is dropped whole. Its files are not read, and its nod
 
 ## Commands
 
-- `judge`: applies the rule to a run and prints JSON. Posts nothing.
+- `judge`: applies the rule to a run and prints JSON. Posts nothing. `--proposed-as-covering` only sets `proposed_as_covering` in the output (the list is a proposal); it changes no result, because `judge` already takes the list as written. `gate` does not take it.
 - `gate`: as `judge`, using only approved-list entries that have an approval record. It also refuses a drop in `@real_path` marks (below). A selective run (`suites` is a list) exits 0 or 1 and posts nothing. A full run always exits 3 for now, because the suite-scope check and the status post are not built.
 - `explain`: one test's rows per node, and why each list entry did or did not cover it.
 
@@ -55,6 +55,8 @@ test-ledger: commit=<sha> suites=<all|list> nodes=<n> nodes_missing=<n> ran=<n> 
 ## Approvals file
 
 `$XDG_STATE_HOME/agent-ops/no-skip-approvals.jsonl` holds approval records. `gate` reads it. Nothing writes it yet: merge-gate's approval writes are not built.
+
+Approval records are matched on the run's head. A `list-entry` record counts for a diff entry only if its `head` is the run's commit, so a later push needs a new answer. A `list-merged` record counts for a main entry only if its `merge_commit` is an ancestor of the run file's `merge_base` (checked with `git merge-base --is-ancestor` in `--repo`). With no `merge_base`, or a git error, the entry is unconfirmed.
 
 When the writer exists, the file is append-only and nothing prunes it. No code may remove lines from it.
 

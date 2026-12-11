@@ -39,6 +39,62 @@ def digest(raw):
     return ledger.entry_hash(raw)
 
 
+def load_cli():
+    """The CLI has no .py suffix, so load it as a module to reach merged_on_main."""
+    import importlib.machinery
+    loader = importlib.machinery.SourceFileLoader("test_ledger_cli", str(CLI))
+    return loader.load_module()
+
+
+class MergedOnMain(unittest.TestCase):
+    """The CLI's git check for list-merged commits: a real scratch repository, no mocks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = self.tmp.name
+        self.git("init", "-q")
+        self.first = self.commit("first")
+        self.second = self.commit("second")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        out = subprocess.run(["git", "-C", self.repo, "-c", "user.name=scratch", "-c", "user.email=scratch@example.invalid",
+                              *args], capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+
+    def commit(self, message):
+        path = os.path.join(self.repo, "f.txt")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(message + "\n")
+        self.git("add", "f.txt")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_ancestor_of_the_merge_base_is_on_main(self):
+        cli = load_cli()
+        check = cli.merged_on_main({"merge_base": self.second}, self.repo)
+        self.assertTrue(check(self.first))
+        self.assertTrue(check(self.second))
+
+    def test_a_commit_after_the_merge_base_is_not_on_main(self):
+        cli = load_cli()
+        third = self.commit("third")
+        check = cli.merged_on_main({"merge_base": self.second}, self.repo)
+        self.assertFalse(check(third))
+
+    def test_no_merge_base_fails_closed(self):
+        cli = load_cli()
+        self.assertFalse(cli.merged_on_main({}, self.repo)(self.first))
+
+    def test_malformed_or_unknown_shas_fail_closed(self):
+        cli = load_cli()
+        check = cli.merged_on_main({"merge_base": self.second}, self.repo)
+        self.assertFalse(check("--all"))
+        self.assertFalse(check("0" * 40))
+
+
 class EntryHash(unittest.TestCase):
     def test_hash_changes_when_a_judged_field_changes(self):
         self.assertNotEqual(digest(entry()), digest(entry(tests=("tests/b/*",))))
@@ -48,9 +104,17 @@ class EntryHash(unittest.TestCase):
         self.assertEqual(digest(entry(slug="a")), digest(dict(entry(slug="b"), decision=entry()["decision"])))
 
 
+def never_asked(sha):
+    raise AssertionError(f"merged_on_main was asked about {sha}, but no list-merged record is involved")
+
+
+def on_main(sha):
+    return True
+
+
 class InDiffEntries(unittest.TestCase):
-    def confirm(self, raw_entries, approvals, mains=frozenset(), pr=PR, run_id=RUN):
-        return ledger.confirm_entries(raw_entries, approvals, pr, run_id, mains, TODAY)
+    def confirm(self, raw_entries, approvals, mains=frozenset(), pr=PR, run_id=RUN, head=HEAD):
+        return ledger.confirm_entries(raw_entries, approvals, pr, head, run_id, mains, TODAY, never_asked)
 
     def list_entry(self, raw, **over):
         fields = dict(kind="list-entry", pr=PR, head=HEAD, run=RUN, slug=raw["slug"], entry_hash=digest(raw),
@@ -87,6 +151,18 @@ class InDiffEntries(unittest.TestCase):
         kept, _asks, _u = self.confirm([raw], [self.list_entry(raw, entry_hash="0" * 64)])
         self.assertEqual(kept, [])
 
+    def test_record_for_another_head_does_not_count(self):
+        # Design 6a: the record must name this run's head, so a later push of the same PR needs a new answer.
+        raw = entry()
+        kept, asks, _u = self.confirm([raw], [self.list_entry(raw, head="cccc3333")])
+        self.assertEqual(kept, [])
+        self.assertEqual([a["kind"] for a in asks], ["list-entry"])
+
+    def test_run_without_a_head_never_matches(self):
+        raw = entry()
+        kept, _asks, _u = self.confirm([raw], [self.list_entry(raw)], head=None)
+        self.assertEqual(kept, [])
+
     def test_missing_run_id_never_matches(self):
         raw = entry()
         kept, _asks, _u = self.confirm([raw], [self.list_entry(raw)], run_id=None)
@@ -110,8 +186,24 @@ class MainEntries(unittest.TestCase):
                         "entry_hash": digest(self.raw), "choice": "approve", "ts": "t"}
         self.merged = {"kind": "list-merged", "pr": 1600, "head": "aaaa1111", "merge_commit": "bbbb2222", "ts": "t"}
 
-    def confirm(self, approvals):
-        return ledger.confirm_entries([self.raw], approvals, PR, RUN, self.mains, TODAY)
+    def confirm(self, approvals, merged_on_main=on_main):
+        return ledger.confirm_entries([self.raw], approvals, PR, HEAD, RUN, self.mains, TODAY, merged_on_main)
+
+    def test_list_merged_commit_not_on_main_does_not_count(self):
+        # The merge_commit must be an ancestor of the run's merge base; if git says no, the entry stays unconfirmed.
+        kept, asks, unconfirmed = self.confirm([self.earlier, self.merged], merged_on_main=lambda sha: False)
+        self.assertEqual(kept, [])
+        self.assertEqual([a["kind"] for a in asks], ["reconfirm"])
+        self.assertIn("approval record missing", unconfirmed[0]["why"])
+
+    def test_on_main_check_is_asked_about_the_merge_commit(self):
+        asked = []
+
+        def record_ask(sha):
+            asked.append(sha)
+            return True
+        self.confirm([self.earlier, self.merged], merged_on_main=record_ask)
+        self.assertEqual(asked, ["bbbb2222"])
 
     def test_list_entry_plus_list_merged_counts_without_an_ask(self):
         kept, asks, unconfirmed = self.confirm([self.earlier, self.merged])
@@ -151,7 +243,7 @@ class MainEntries(unittest.TestCase):
         expired = entry(pr=1600, slug="old-group", ends="2026-12-01")
         mains = {("old-group", digest(expired))}
         reconfirm = {"kind": "reconfirm", "slug": "old-group", "entry_hash": digest(expired), "choice": "approve"}
-        kept, asks, _u = ledger.confirm_entries([expired], [reconfirm], PR, RUN, mains, TODAY)
+        kept, asks, _u = ledger.confirm_entries([expired], [reconfirm], PR, HEAD, RUN, mains, TODAY, on_main)
         self.assertEqual(kept, [])
         self.assertEqual(asks, [])
 

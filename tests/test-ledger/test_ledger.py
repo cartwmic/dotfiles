@@ -382,6 +382,21 @@ class Gate(ScratchCli):
         self.assertEqual(proc.returncode, 2, proc.stdout)
 
 
+class JudgeLabel(ScratchCli):
+    """judge takes --proposed-as-covering as a label only; the result is the same with or without it."""
+
+    def test_flag_labels_the_output_and_changes_no_result(self):
+        self.job("j1", rows_text([row("a::browser", "skipped", "no browser")]))
+        run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code_plain, plain = self.cli("judge", "--run", run, "--today", "2026-12-10")
+        code_flag, flagged = self.cli("judge", "--run", run, "--proposed-as-covering", "--today", "2026-12-10")
+        self.assertEqual((code_plain, code_flag), (1, 1))
+        self.assertFalse(plain["proposed_as_covering"])
+        self.assertTrue(flagged["proposed_as_covering"])
+        self.assertEqual(flagged["not_run"], plain["not_run"])
+        self.assertEqual(flagged["commit_line"], plain["commit_line"])
+
+
 class Explain(ScratchCli):
     def test_rows_per_node_and_the_verdict(self):
         self.job("j1", rows_text([row("a::browser", "skipped", "no browser")]))

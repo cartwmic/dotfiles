@@ -188,8 +188,12 @@ def read_approvals(text, source):
     return records
 
 
-def _main_entry_confirmed(slug, entry_hash_value, decision_pr, approvals):
-    """A main entry counts through a reconfirm record (any run), or through its own list-entry record plus list-merged."""
+def _main_entry_confirmed(slug, entry_hash_value, decision_pr, approvals, merged_on_main):
+    """A main entry counts through a reconfirm record (any run), or through its own list-entry record plus list-merged.
+
+    merged_on_main(sha) says whether a list-merged commit is on main at the run's merge base. It is called only for a
+    list-merged record that matches, and a False answer means the entry is not confirmed.
+    """
     if any(r.get("kind") == "reconfirm" and r.get("slug") == slug and r.get("entry_hash") == entry_hash_value
            and r.get("choice") == "approve" for r in approvals):
         return True
@@ -197,19 +201,21 @@ def _main_entry_confirmed(slug, entry_hash_value, decision_pr, approvals):
         if (rec.get("kind") == "list-entry" and rec.get("pr") == decision_pr and rec.get("slug") == slug
                 and rec.get("entry_hash") == entry_hash_value and rec.get("choice") == "approve"):
             if any(m.get("kind") == "list-merged" and m.get("pr") == decision_pr and m.get("head") == rec.get("head")
-                   and isinstance(m.get("merge_commit"), str) and m.get("merge_commit") for m in approvals):
+                   and isinstance(m.get("merge_commit"), str) and m.get("merge_commit")
+                   and merged_on_main(m["merge_commit"]) for m in approvals):
                 return True
     return False
 
 
-def confirm_entries(raw_entries, approvals, pr, run_id, mains, today):
+def confirm_entries(raw_entries, approvals, pr, head, run_id, mains, today, merged_on_main):
     """Which valid entries count for this run, and the questions merge-gate must put to the owner.
 
     Returns (kept, asks, unconfirmed). kept are raw entries (pass them to judge with earlier_ok=mains).
-    An entry in the diff (not in mains) counts only through a list-entry record for this PR, this head's run_id, its
-    slug and its hash. It is always in asks, whether or not a record exists. A main entry counts through a reconfirm
-    record, or through its list-entry record plus a list-merged record for the PR its decision names. An unconfirmed
-    main entry is in asks as "reconfirm". Nothing here writes a record.
+    An entry in the diff (not in mains) counts only through a list-entry record for this PR, this run's head and run_id,
+    its slug and its hash. It is always in asks, whether or not a record exists. A main entry counts through a reconfirm
+    record, or through its list-entry record plus a list-merged record for the PR its decision names, whose merge_commit
+    merged_on_main(sha) must confirm is on main. An unconfirmed main entry is in asks as "reconfirm". Nothing here writes
+    a record and nothing here runs git: the caller supplies merged_on_main.
     """
     valid, _invalid = check_entries(raw_entries, pr, today, mains)
     raw_by_slug = {r["slug"]: r for r in raw_entries if isinstance(r, dict) and isinstance(r.get("slug"), str)}
@@ -220,7 +226,7 @@ def confirm_entries(raw_entries, approvals, pr, run_id, mains, today):
         ask = {"slug": slug, "reason": entry["reason"], "ends": entry["ends"], "tests": entry["tests"]}
         if (slug, digest) in mains:
             decision_pr = int(DECISION.match(raw["decision"]).group(1))
-            if _main_entry_confirmed(slug, digest, decision_pr, approvals):
+            if _main_entry_confirmed(slug, digest, decision_pr, approvals, merged_on_main):
                 kept.append(raw)
                 continue
             ask["kind"] = "reconfirm"
@@ -229,9 +235,10 @@ def confirm_entries(raw_entries, approvals, pr, run_id, mains, today):
             continue
         ask["kind"] = "list-entry"
         asks.append(ask)
-        if run_id and any(r.get("kind") == "list-entry" and r.get("pr") == pr and r.get("run") == run_id
-                          and r.get("slug") == slug and r.get("entry_hash") == digest and r.get("choice") == "approve"
-                          for r in approvals):
+        if run_id and head and any(r.get("kind") == "list-entry" and r.get("pr") == pr and r.get("head") == head
+                                   and r.get("run") == run_id and r.get("slug") == slug
+                                   and r.get("entry_hash") == digest and r.get("choice") == "approve"
+                                   for r in approvals):
             kept.append(raw)
         else:
             unconfirmed.append({"slug": slug, "why": "no approval record for this PR and run; merge-gate must ask"})
