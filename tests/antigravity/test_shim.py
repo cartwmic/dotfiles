@@ -153,7 +153,7 @@ class Shim(unittest.TestCase):
 
     def run_usage_probe(self, home):
         """T3's usage read: `agy usage --json` with HOME set to the instance's usage-home folder and no GEMINI_HOME."""
-        (self.real / "agy").write_text('#!/bin/sh\necho "mise data=$MISE_DATA_DIR state=$MISE_STATE_DIR config=$MISE_CONFIG_DIR" >> "$AGY_CALLS"\n')
+        (self.real / "agy").write_text('#!/bin/sh\necho "mise data=$MISE_DATA_DIR state=$MISE_STATE_DIR config=$MISE_CONFIG_DIR cache=$MISE_CACHE_DIR" >> "$AGY_CALLS"\n')
         env = {"HOME": str(home), "PATH": "%s:%s:/usr/bin:/bin" % (self.shim.parent, self.real), "AGY_CALLS": str(self.calls)}
         return subprocess.run(["sh", str(self.shim), "usage", "--json"], env=env, capture_output=True, text=True, timeout=60)
 
@@ -163,13 +163,14 @@ class Shim(unittest.TestCase):
         usage_home.mkdir(parents=True)
         r = self.run_usage_probe(usage_home)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls.read_text().strip(), "mise data=%s state=%s config=%s" % (
-            self.home / ".local/share/mise", self.home / ".local/state/mise", self.home / ".config/mise"))
+        self.assertEqual(self.calls.read_text().strip(), "mise data=%s state=%s config=%s cache=%s" % (
+            self.home / ".local/share/mise", self.home / ".local/state/mise", self.home / ".config/mise", self.home / ".cache/mise"))
+        self.assertEqual([l["action"] for l in self.lines()], ["shim-usage-home"], "each usage read leaves one log line")
 
     def test_an_ordinary_home_gets_no_mise_folders_set(self):
         r = self.run_usage_probe(self.home)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls.read_text().strip(), "mise data= state= config=")
+        self.assertEqual(self.calls.read_text().strip(), "mise data= state= config= cache=")
 
     def test_mise_folders_the_caller_already_set_are_kept(self):
         usage_home = self.t3 / digest("antigravity") / "usage-home"
