@@ -611,5 +611,152 @@ class AskBan(unittest.TestCase):
             self.assertIn("dot_local/share/agent-harness/workflow_clients/other.ts", ask_ban.scan_tree(root))
 
 
+# ---- gate movers (step 1): who answers each gate, the ask row, the title, the missing table, and the ban over both roots ----
+
+GATE_MOVERS_REL = "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
+CASES = REPO / "tests/t3-workflows/gate_mover_cases.json"
+
+
+def _scratch_violations(edits, table_extra=None):
+    """Copy the two scanned roots to a scratch tree, apply (relpath, old, new) edits, and return scan_movers' violations."""
+    import json
+    import shutil
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="gate-movers-scratch-"))
+    for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
+        shutil.copytree(REPO / rel, tmp / rel)
+    for rel, old, new in edits:
+        f = tmp / rel
+        text = f.read_text(encoding="utf-8")
+        assert text.count(old) == 1, f"{rel}: {old!r} must occur once"
+        f.write_text(text.replace(old, new), encoding="utf-8")
+    if table_extra is not None:
+        t = tmp / GATE_MOVERS_REL
+        data = json.loads(t.read_text(encoding="utf-8"))
+        data["gates"].update(table_extra)
+        t.write_text(json.dumps(data), encoding="utf-8")
+    return ask_ban.scan_movers(tmp)["violations"]
+
+
+class GateMovers(unittest.TestCase):
+    def test_every_askowner_name_in_the_tree_has_exactly_one_mover_entry(self):
+        r = ask_ban.scan_movers(REPO)
+        self.assertEqual(r["violations"], [])
+        # both roots are scanned: the workflows and the workflow clients
+        self.assertIn("dot_t3/workflows/change.ts", r["scanned"])
+        self.assertIn("dot_local/share/agent-harness/workflow_clients/plane-item.ts", r["scanned"])
+
+    def test_the_suffix_of_a_change_ts_name_is_read_from_its_const_and_no_f_form_reaches_an_ask(self):
+        src = (REPO / "dot_t3/workflows/change.ts").read_text(encoding="utf-8")
+        lines = src.split("\n")
+        # plan-blockers${sfx} at change.ts:2165 reads the nearest `const sfx` above it (1961), not the -f one at 2723
+        line = next(i + 1 for i, t in enumerate(lines) if "`plan-blockers${sfx}`" in t)
+        self.assertEqual(ask_ban.expand_name("plan-blockers${sfx}", src, line), ["plan-blockers", "plan-blockers-o1"])
+        names = [n for t, ln in ask_ban.ask_sites(src) for n in ask_ban.expand_name(t, src, ln)]
+        self.assertFalse([n for n in names if re.search(r"-f\d", n)], names)
+
+    def test_a_new_gate_name_with_no_entry_fails_the_scan(self):
+        out = _scratch_violations([("dot_t3/workflows/decision.ts", 'askOwner("decision"', 'askOwner("unlisted-gate"')])
+        self.assertTrue(any("'unlisted-gate': no exact entry" in v for v in out), out)
+
+    def test_an_extra_suffix_on_a_known_gate_fails_the_scan(self):
+        out = _scratch_violations([("dot_t3/workflows/decision.ts", 'askOwner("decision"', 'askOwner("approve-plan-extra"')])
+        self.assertTrue(any("'approve-plan-extra': no exact entry" in v for v in out), out)
+
+    def test_a_name_that_cannot_be_read_fails_the_scan(self):
+        out = _scratch_violations([("dot_t3/workflows/decision.ts", 'askOwner("decision"', "askOwner(gateName()")])
+        self.assertTrue(any("neither a string nor a template literal" in v for v in out), out)
+
+    def test_a_key_with_no_call_site_fails_the_scan(self):
+        out = _scratch_violations([], table_extra={"ghost-gate": {"suffix": "", "mover": "owner", "pageBacked": False}})
+        self.assertEqual(out, [f"{GATE_MOVERS_REL}: stale key 'ghost-gate' has no askOwner call"])
+
+    def test_an_ask_in_a_workflow_client_fails_the_scan_too(self):
+        import shutil
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="gate-movers-client-"))
+        for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
+            shutil.copytree(REPO / rel, tmp / rel)
+        with (tmp / "dot_local/share/agent-harness/workflow_clients/plane-item.ts").open("a", encoding="utf-8") as fh:
+            fh.write('\nexport function zz() { return askOwner("unlisted-helper", {}, {}); }\n')
+        out = ask_ban.scan_movers(tmp)["violations"]
+        self.assertTrue(any("workflow_clients/plane-item.ts" in v and "'unlisted-helper': no exact entry" in v for v in out), out)
+
+    def test_a_raw_t3_ask_in_a_workflow_client_is_still_banned(self):
+        import shutil
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix="gate-movers-raw-"))
+        for rel in ("dot_t3/workflows", "dot_local/share/agent-harness"):
+            shutil.copytree(REPO / rel, tmp / rel)
+        with (tmp / "dot_local/share/agent-harness/workflow_clients/plane-item.ts").open("a", encoding="utf-8") as fh:
+            fh.write('\nexport const raw = () => T3.ask("x", {});\n')
+        self.assertIn("dot_local/share/agent-harness/workflow_clients/plane-item.ts", ask_ban.scan_tree(tmp))
+
+    def test_the_shared_cases_give_the_same_mover_in_python(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+
+        loader = importlib.machinery.SourceFileLoader("open_items_gate_mover", str(REPO / "dot_local/bin/executable_open-items"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        table = json.loads((REPO / GATE_MOVERS_REL).read_text(encoding="utf-8"))["gates"]
+        for c in json.loads(CASES.read_text(encoding="utf-8"))["cases"]:
+            want = None if c["key"] is None else {"key": c["key"], "mover": c["mover"], "pageBacked": c["pageBacked"]}
+            self.assertEqual(mod.gate_mover(c["name"], table), want, c["name"])
+
+    def test_the_shared_cases_give_the_same_mover_in_typescript(self):
+        scenario("gate-movers-cases", r"""
+const table = aoMod.loadGateMovers(harness('workflow_clients/gate-movers.json'));
+same(table !== null, true, 'the table loads');
+const cases = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tests/t3-workflows/gate_mover_cases.json'), 'utf8')).cases;
+for (const c of cases) {
+  const got = aoMod.gateMover(c.name, table);
+  const want = c.key === null ? null : { key: c.key, mover: c.mover, pageBacked: c.pageBacked };
+  same(got, want, 'mover of ' + c.name);
+}
+""")
+
+    def test_the_ask_row_names_the_mover_and_link_count_and_an_agent_gate_says_so_on_its_card(self):
+        scenario("gate-mover-row", r"""
+resetAll();
+process.env.GATE_MOVERS_PATH = harness('workflow_clients/gate-movers.json');
+await probe(function* () { return yield* ao.askOwner('repair-stop-gaps-r3', { title: 'Repair stop', links: [{ label: 'PR', url: 'https://example.test/pr/9' }] }, ctx); });
+same(asks[0].opts.title, 'Agent gate, not yours: Repair stop', 'an agent gate is titled as not the owner\'s');
+await probe(function* () { return yield* ao.askOwner('approve-merge', { title: 'Merge?' }, ctx); });
+same(asks[1].opts.title, 'Merge?', 'an owner gate keeps its title');
+const rows = wrapperRows().filter((r) => r.outcome === 'ask-notified');
+same(rows.map((r) => [r.ask, r.mover, r.linkCount]), [['repair-stop-gaps-r3', 'agent', 1], ['approve-merge', 'owner', 0]], 'mover and linkCount on the rows');
+delete process.env.GATE_MOVERS_PATH;
+""")
+
+    def test_a_missing_table_still_opens_the_ask_with_a_visible_row_and_no_mover(self):
+        scenario("gate-movers-missing", r"""
+resetAll();
+const missing = path.join(tmpState, 'no-such-gate-movers.json');
+process.env.GATE_MOVERS_PATH = missing;
+await probe(function* () { return yield* ao.askOwner('approve-merge', { title: 'Merge?' }, ctx); });
+same(asks.length, 1, 'the ask still opens');
+same(asks[0].opts.title, 'Merge?', 'no title prefix without a mover');
+const movers = wrapperRows().filter((r) => r.outcome === 'gate-movers-missing');
+same(movers.map((r) => [r.ask, r.reason, r.path]), [['approve-merge', 'missing', missing]], 'one visible row names the missing table');
+same(wrapperRows().find((r) => r.outcome === 'ask-notified').mover, null, 'the ask row has mover null');
+delete process.env.GATE_MOVERS_PATH;
+""")
+
+    def test_an_old_notify_journal_without_a_mover_replays_with_no_prefix(self):
+        scenario("gate-movers-replay", r"""
+resetAll();
+script.replayJournal = { 'notify-approve-merge': { notified: true, startedAtMs: 1, reason: '' } };
+await probe(function* () { return yield* ao.askOwner('approve-merge', { title: 'Merge?' }, ctx); });
+same(asks[0].opts.title, 'Merge?', 'a journal from before the mover field gets no title prefix');
+script.replayJournal = null;
+""")
+
+
 if __name__ == "__main__":
     unittest.main()

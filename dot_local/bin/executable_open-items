@@ -21,6 +21,7 @@ step, and the first 200 characters of the one-line error.
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -185,6 +186,19 @@ def format_gate(number, question):
         lines += ["     - %s" % link_line(link) for link in links]
     lines.append("   runId: %s   name: %s" % (shown(question.get("runId")), name))
     return "\n".join(lines)
+
+
+# ---- gate movers (the Python copy of ask-owner.ts gateMover; both read workflow_clients/gate-movers.json) ----
+
+def gate_mover(name, table):
+    """The mover of one ask name: the single table key whose stem + suffix fully matches the name. None when the table is missing, no key matches, or two do. Pure."""
+    if not table:
+        return None
+    hits = [stem for stem, row in table.items() if re.fullmatch("(?:%s%s)" % (stem, row["suffix"]), name)]
+    if len(hits) != 1:
+        return None
+    row = table[hits[0]]
+    return {"key": hits[0], "mover": row["mover"], "pageBacked": row["pageBacked"]}
 
 
 # ---- the command ----

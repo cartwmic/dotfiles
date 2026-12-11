@@ -126,3 +126,109 @@ def scan_tree(root: Path) -> dict[str, list[str]]:
         if found:
             out[str(f.relative_to(root))] = found
     return out
+
+
+# ---- gate movers: every askOwner name has exactly one entry in gate-movers.json ----
+#
+# A table key is a stem of a gate name (`[a-z-]+`), with a regex suffix in the table. A name matches a key when `^(?:stem suffix)$` matches it, and exactly one key may match.
+# The same rule is in ask-owner.ts (gateMover) and executable_open-items (gate_mover); tests/t3-workflows/gate_mover_cases.json runs against both.
+#
+# `askOwner(` calls and their names are read from the raw source (see ask_sites).
+# A `${v}` placeholder resolves to the nearest `const v = <cond> ? "<lit>" : \`<lit>\`` above the call: each literal is one alternative (`${k}` inside one becomes 1).
+# Any other placeholder becomes 1. A ternary with a non-literal alternative is a violation, so a suffix that cannot be read fails instead of being guessed.
+
+GATE_MOVERS_REL = "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
+ASK_CALL = re.compile(r"(?<![\w$])(?:[\w$]+\s*\.\s*)?askOwner\s*\(\s*")
+_LIT = re.compile(r'"([^"]*)"|`([^`]*)`')
+_STEM = re.compile(r"^[a-z-]+$")
+
+
+def ask_sites(source: str) -> list[tuple[str, int]]:
+    """(name template, line) of each askOwner call, found in the raw source. The strip() above is not used here: it goes blind after a regex literal in stewards.ts (a planted T3.ask at the end of that file is missed by violations()). A comment or string that names askOwner( would show up as a finding, which fails closed. A name that is neither a string nor a template literal comes back as ("?", line)."""
+    out: list[tuple[str, int]] = []
+    for m in ASK_CALL.finditer(source):
+        line = source.count("\n", 0, m.start()) + 1
+        rest = source[m.end():]
+        if rest[:1] in ('"', "`"):
+            end = rest.find(rest[0], 1)
+            out.append((rest[1:end], line) if end > 0 else ("?", line))
+        else:
+            out.append(("?", line))
+    return out
+
+
+def _suffix_alternatives(lines: list[str], var: str, line: int) -> list[str] | None:
+    """The alternatives of the nearest `const var = <cond> ? <literal> : <literal>` above `line`; None when there is no such ternary. Raises ValueError for a ternary with a non-literal alternative."""
+    pat = re.compile(r"^\s*const\s+" + re.escape(var) + r"\s*=\s*(.+?);?\s*$")
+    for text in reversed(lines[: line - 1]):
+        m = pat.match(text)
+        if not m:
+            continue
+        rhs = m.group(1)
+        rest = _LIT.sub(" ", rhs)
+        if "?" not in rest:
+            return None
+        if not re.fullmatch(r"[\w\s=!<>.]*\?[\s:]*", rest):
+            raise ValueError(f"const {var} at line {line} is not a ternary of string literals")
+        return [re.sub(r"\$\{[^}]*\}", "1", a or b) for a, b in _LIT.findall(rhs)]
+    return None
+
+
+def expand_name(template: str, source: str, line: int) -> list[str]:
+    """Every runtime name a template can give at this call. Raises ValueError when a suffix variable cannot be read."""
+    lines = source.split("\n")
+    cands = [""]
+    for tok in re.split(r"(\$\{[^}]*\})", template):
+        if not tok:
+            continue
+        if tok.startswith("${"):
+            alts = _suffix_alternatives(lines, tok[2:-1].strip(), line)
+            alts = ["1"] if alts is None else alts
+            cands = [c + a for c in cands for a in alts]
+        else:
+            cands = [c + tok for c in cands]
+    return cands
+
+
+def gate_matches(name: str, table: dict) -> list[str]:
+    """The table keys that fully match one name (`^(?:stem suffix)$`). Exactly one is the rule."""
+    return [stem for stem, row in table.items() if re.fullmatch("(?:%s%s)" % (stem, row["suffix"]), name)]
+
+
+def scanned_files(root: Path) -> list[Path]:
+    """The files the ask rules cover: the workflows and every harness helper, minus ask-owner.ts (the one place that writes the ask and reads the table)."""
+    files = sorted((root / "dot_t3/workflows").glob("*.ts")) + sorted((root / "dot_local/share/agent-harness").rglob("*.ts"))
+    return [f for f in files if f.name not in ALLOWED]
+
+
+def scan_movers(root: Path) -> dict:
+    """{"scanned": [...], "violations": [...]}: every askOwner name in the scanned files must match exactly one key of root's gate-movers.json, and every key must be used."""
+    import json
+
+    table = json.loads((root / GATE_MOVERS_REL).read_text(encoding="utf-8"))["gates"]
+    out: dict = {"scanned": [], "violations": []}
+    bad = [s for s in table if not _STEM.match(s)]
+    out["violations"] += [f"table key {s!r} is not [a-z-]+" for s in bad]
+    used: set[str] = set()
+    for f in scanned_files(root):
+        rel = str(f.relative_to(root))
+        out["scanned"].append(rel)
+        source = f.read_text(encoding="utf-8")
+        for tmpl, line in ask_sites(source):
+            if tmpl == "?":
+                out["violations"].append(f"{rel}:{line} askOwner name is neither a string nor a template literal")
+                continue
+            try:
+                names = expand_name(tmpl, source, line)
+            except ValueError as err:
+                out["violations"].append(f"{rel}:{line} {err}")
+                continue
+            for name in names:
+                hits = gate_matches(name, table)
+                if len(hits) != 1:
+                    why = "no exact entry" if not hits else f"two entries ({', '.join(hits)})"
+                    out["violations"].append(f"{rel}:{line} gate {name!r}: {why} in {GATE_MOVERS_REL}")
+                else:
+                    used.add(hits[0])
+    out["violations"] += [f"{GATE_MOVERS_REL}: stale key {s!r} has no askOwner call" for s in table if s not in used and _STEM.match(s)]
+    return out
