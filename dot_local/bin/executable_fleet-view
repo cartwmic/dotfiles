@@ -504,6 +504,26 @@ def question_entry(question):
             "recommendation": None, "also_recommended": [], "links": request.get("links") or [], "pageBacked": False, "folds": []}
 
 
+def agent_title(row, ctx):
+    """An agent gate's thread in words: run_threads[runId] through owner_label (the Coordinator included), else the gate's own thread,
+    else (thread unknown)."""
+    tid = ctx["run_threads"].get(row["runId"])
+    if tid and (tid == ctx["coordinator"] or tid in ctx["by_id"] or tid in ctx["extra"]):
+        return owner_label(tid, ctx["by_id"], ctx["extra"], ctx["coordinator"])
+    return one_line(row.get("thread")) if row.get("thread") else "(thread unknown)"
+
+
+def paused_owner(row, ctx):
+    """A paused run's owner in words: its paused-run item's owner, else its run's thread, else (thread unknown)."""
+    item_owner = (row.get("item") or {}).get("owner")
+    tid = ctx["run_threads"].get(row["runId"])
+    if item_owner:
+        return owner_label(item_owner, ctx["by_id"], ctx["extra"], ctx["coordinator"])
+    if tid:
+        return owner_label(tid, ctx["by_id"], ctx["extra"], ctx["coordinator"])
+    return "(thread unknown)"
+
+
 def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_above=False, fallback=None):
     """The three sections, each oldest first (no time first). Returns (lines, handles that print on more than one line).
     ctx: by_id, extra, coordinator, run_threads. fallback: raw question rows, set when open-items --json failed."""
@@ -531,21 +551,9 @@ def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_abov
     for row in waiting:
         handle, identity = handle_of(row)
         if row["kind"] == "gate":
-            tid = run_threads.get(row["runId"])
-            if tid and (tid in by_id or tid in extra):
-                title = owner_label(tid, by_id, extra, coordinator)
-            else:
-                title = one_line(row.get("thread")) if row.get("thread") else "(thread unknown)"
-            out.append("- %s waiting on %s" % (handle, title))
+            out.append("- %s waiting on %s" % (handle, agent_title(row, ctx)))
         else:
-            item = row.get("item") or {}
-            tid = run_threads.get(row["runId"])
-            if item.get("owner"):
-                owner = owner_label(item["owner"], by_id, extra, coordinator)
-            elif tid:
-                owner = owner_label(tid, by_id, extra, coordinator)
-            else:
-                owner = "(thread unknown)"
+            owner = paused_owner(row, ctx)
             started = entry_ts(row)
             until = " until %s" % (started + PAUSED_LIMIT).astimezone().strftime("%a %-d %b %H:%M") if started else ""
             out.append("- %s waiting on %s%s" % (handle, owner, until))
@@ -572,12 +580,9 @@ def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_abov
             started = entry_ts(row)
             age = "age %s, over %s h" % (span(now - started), int((AGENT_GATE_LIMIT if row["kind"] == "gate" else PAUSED_LIMIT).total_seconds() // 3600)) if started else "age unknown"
             if row["kind"] == "gate":
-                tid = run_threads.get(row["runId"])
-                title = owner_label(tid, by_id, extra, ctx["coordinator"]) if tid and (tid in by_id or tid in extra) else (one_line(row.get("thread")) if row.get("thread") else "(thread unknown)")
-                out.append("- %s waiting on %s — %s" % (handle, title, age))
+                out.append("- %s waiting on %s — %s" % (handle, agent_title(row, ctx), age))
             else:
-                owner = owner_label((row.get("item") or {}).get("owner") or run_threads.get(row["runId"]), by_id, extra, coordinator)
-                out.append("- %s waiting on %s — stuck, %s" % (handle, owner, age))
+                out.append("- %s waiting on %s — stuck, %s" % (handle, paused_owner(row, ctx), age))
         lines_on.append({identity})
     if table_missing:
         out.append("- Gate table missing: %s" % table_path)
