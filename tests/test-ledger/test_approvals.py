@@ -266,8 +266,9 @@ class GateCli(unittest.TestCase):
                            run_list=["tests/kgate"])
         code, out = self.gate(doc)
         self.assertEqual(code, 3)
-        self.assertEqual(len(out["missing"]), 2)
+        self.assertEqual(len(out["missing"]), 3)
         self.assertIn("no-skip/passed", " ".join(out["missing"]))
+        self.assertIn("real-path drop check", " ".join(out["missing"]))
         self.assertNotIn("silent", " ".join(out["missing"]))
 
     def test_full_run_without_run_list_is_refused_and_says_so(self):

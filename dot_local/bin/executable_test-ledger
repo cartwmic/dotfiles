@@ -38,6 +38,7 @@ import ledger  # noqa: E402
 
 MISSING_FOR_FULL_RUN = [
     "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
+    "real-path drop check: a head with fewer @real_path marks than its merge base is not refused yet",
     "status post: no-skip/passed is not posted, so nothing can merge on it",
 ]
 MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
