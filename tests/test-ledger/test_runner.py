@@ -49,8 +49,14 @@ if node == "b":   # kgate's own 69 with no sentinel: unavailable
     sys.exit(69)
 if node == "e":   # 75 with no sentinel: not scheduled
     sys.exit(75)
-time.sleep(2)     # c: runs until cancelled
-sys.exit(143)
+# c: runs until cancelled. The cancel branch above removes this job's registry file, and the job exits 143 then.
+mine = os.path.join(reg, job)
+# safety-deadline: the runner cancels a timed-out job; the bound only stops a job nobody cancels from hanging the test
+for _ in range(1200):
+    if not os.path.exists(mine):
+        sys.exit(143)
+    time.sleep(0.05)
+sys.exit(1)
 '''
 
 
@@ -237,8 +243,15 @@ if args[:1] == ["cancel"]:
     sys.exit(0)
 node = args[args.index("--node") + 1]
 # No pod line: the job has not printed its pod id yet. It is still in the registry, so it is cancelled all the same.
-open(os.path.join(reg, "kgate-7-%d" % ord(node)), "w").write(str(os.getpid()))
-time.sleep(60)
+mine = os.path.join(reg, "kgate-7-%d" % ord(node))
+open(mine, "w").write(str(os.getpid()))
+# runs until cancelled: the cancel branch above removes this job's registry file, and the job exits 143 then.
+# safety-deadline: the bound only stops a job nobody cancels from hanging the test
+for _ in range(1200):
+    if not os.path.exists(mine):
+        sys.exit(143)
+    time.sleep(0.05)
+sys.exit(1)
 '''
 
 
@@ -262,8 +275,11 @@ class TerminatedRun(unittest.TestCase):
 
         def terminate_once_both_jobs_are_running(_seconds):
             deadline = time.monotonic() + 10
+            # safety-deadline: both fake jobs register within milliseconds; the bound only stops a test whose jobs never start
             while time.monotonic() < deadline and len(os.listdir(os.path.join(state, "reg"))) < 2:
                 time.sleep(0.05)
+            if len(os.listdir(os.path.join(state, "reg"))) < 2:
+                raise AssertionError("both fake jobs must register before the run is terminated")
             raise runner.Terminated()
 
         with self.assertRaises(runner.Terminated):
@@ -296,9 +312,11 @@ class LateJobId(unittest.TestCase):
             looks["n"] += 1
             if looks["n"] == 1:   # the first look: the job has written its sentinel and exited, but its pod line is not read yet
                 deadline = time.monotonic() + 20
+                # safety-deadline: the fake job writes its sentinel at once; the bound only stops a job that never finishes from hanging the test
                 while not os.path.exists(sentinel) and time.monotonic() < deadline:
                     time.sleep(0.02)
-                time.sleep(0.3)
+                if not os.path.exists(sentinel):
+                    raise AssertionError("the fake job wrote no sentinel within 20 s")
                 return None
             return real_pod_id(path)
 
