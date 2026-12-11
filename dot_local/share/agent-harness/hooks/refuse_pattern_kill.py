@@ -638,8 +638,8 @@ HOME_SEARCH = (
 
 def home_search_fallback(tool, params, cwd, env):
     """True when a Glob or Grep call is plainly at or above the home directory, judged without bash_rules (it runs only when bash_rules cannot load or errors).
-    The root is `path` (relative to the session directory `cwd`, `~` and `$HOME` expanded) or, with no `path`, `cwd`; a Glob `pattern` also counts through the directory fixed before its first wildcard,
-    so `~/**/*.py` is home and `~/proj/**/*.py` is not. Home is the real `HOME`, so a home outside /home (macOS) is caught. Sessions with no `path` and a cwd at or above home are refused too."""
+    The root is `path` (relative to the session directory `cwd`, `~` and `$HOME` expanded) or, with no `path`, `cwd`. A Glob `pattern` is judged by the directory its walk starts in: the directory holding its first wildcard
+    (`~/**/*.py` is home, `~/proj/**/*.py` is not), or the pattern itself when it has no wildcard. Home is the real `HOME`, so a home outside /home (macOS) is caught. Sessions with no `path` and a cwd at or above home are refused too."""
     home = os.path.realpath(env.get("HOME") or os.path.expanduser("~"))
 
     def expand(text):
@@ -657,12 +657,15 @@ def home_search_fallback(tool, params, cwd, env):
 
     path = params.get("path")
     root = os.path.join(cwd, expand(path)) if path else cwd  # os.path.join keeps an absolute path as it is and joins a relative one to the session directory, never to the hook's own
-    targets = [root]
     pattern = params.get("pattern") if tool == "Glob" else None
-    if isinstance(pattern, str):
-        directory = os.path.dirname(re.split(r"[*?\[{]", pattern)[0])  # the part before the first wildcard, without its last name
-        if directory:
-            targets.append(os.path.join(root, expand(directory)))
+    if not isinstance(pattern, str) or not pattern:
+        return above(root)
+    expanded = expand(pattern)  # expand `~`, `$HOME` and `${HOME}` before the wildcard is looked for, or `${HOME}` would split at its own `{`
+    wildcard = re.search(r"[*?\[{]", expanded)
+    walk = os.path.dirname((expanded[:wildcard.start()] if wildcard else expanded) + "x")  # the directory holding the first wildcard's name (bash_rules takes the same directory)
+    targets = [os.path.join(root, walk)]  # os.path.join keeps an absolute walk as it is
+    if path or not os.path.isabs(expanded):  # a path, or a relative pattern, is searched from the root; an absolute pattern is not searched from the session directory
+        targets.append(root)
     return any(above(target) for target in targets)
 
 

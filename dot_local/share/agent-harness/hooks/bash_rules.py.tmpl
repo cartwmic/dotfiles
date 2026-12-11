@@ -1993,8 +1993,9 @@ def search_tool_refusal(tool, params, ctx):
     home = os.path.normpath((ctx.env or {}).get("HOME") or os.path.expanduser("~"))
     roots = [params.get("path") or ctx.cwd]
     pattern = params.get("pattern") if tool == "Glob" else None
-    if isinstance(pattern, str) and pattern.startswith(("/", "~")) and not params.get("path"):
-        roots = [os.path.dirname(re.split(r"[*?\[{]", pattern)[0] + "x")]  # the directory the pattern is fixed to before its first wildcard
+    if isinstance(pattern, str) and pattern.startswith(("/", "~", "$HOME", "${HOME}")) and not params.get("path"):
+        fixed = "$HOME" + pattern[len("${HOME}"):] if pattern.startswith("${HOME}") else pattern  # `${HOME}` is read as `$HOME` before the wildcard is looked for
+        roots = [os.path.dirname(re.split(r"[*?\[{]", fixed)[0] + "x")]  # the directory the pattern is fixed to before its first wildcard
     for root in roots:
         place = _resolve(root, ctx.cwd, home) if isinstance(root, str) else None
         if place and _above_home(place, home):

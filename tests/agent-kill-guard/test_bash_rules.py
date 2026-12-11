@@ -3202,6 +3202,13 @@ class HomeSearch(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(refuse_pattern_kill.Scan(text).commands[0], first)
 
+    def test_a_leading_redirect_takes_its_target_and_never_the_command_word(self):
+        command_words = refuse_pattern_kill._command_words
+        self.assertEqual(command_words(refuse_pattern_kill.Scan("< list rg foo").commands[0]), ["rg", "foo"])
+        self.assertEqual(command_words(refuse_pattern_kill.Scan("2>/dev/null rg foo").commands[0]), ["rg", "foo"])
+        self.assertEqual(command_words(refuse_pattern_kill.Scan(">| out rg foo").commands[0]), ["rg", "foo"])
+        self.assertEqual(refuse_pattern_kill.find_refused("> out pkill x"), "pkill")
+
     def test_a_find_or_fd_exec_ends_at_its_terminator_and_a_placeholder_stands_for_the_root(self):
         self.assertEqual(bash_rules._exec_words("find", ["sub", "-exec", "rg", "foo", "{}", ";", "-print"], 1), ["rg", "foo", "sub"])
         self.assertEqual(bash_rules._exec_words("find", ["sub", "-exec", "rg", "foo", "{}", "+"], 1), ["rg", "foo", "sub"])
@@ -3242,7 +3249,7 @@ class HomeSearch(unittest.TestCase):
                     self.assertEqual(found.matched, name)
 
     def test_a_glob_pattern_that_starts_in_the_home_directory_is_refused(self):
-        for pattern in (self.H + "/**/x.py", self.H + "/*.md", "~/**/x.py", "/home/**/x.py", "/**/x.py", "/*/x.py"):
+        for pattern in (self.H + "/**/x.py", self.H + "/*.md", "~/**/x.py", "$HOME/**/x.py", "${HOME}/*.md", "/home/**/x.py", "/**/x.py", "/*/x.py"):
             with self.subTest(pattern=pattern):
                 self.assertIsNotNone(self.tool("Glob", {"pattern": pattern}))
         self.assertIsNone(self.tool("Grep", {"pattern": self.H + "/**/x"}))   # a Grep pattern is a regex, not a place
@@ -3254,7 +3261,7 @@ class HomeSearch(unittest.TestCase):
                                 ({"pattern": "x", "path": "src"}, self.H)]:
                 with self.subTest(tool=name, params=params, cwd=cwd):
                     self.assertIsNone(self.tool(name, params, cwd))
-        for pattern in (self.H + "/git/repo/**/x.py", "~/git/repo/*.md", "/work/**/x.py", "**/x.py", "src/*.py"):
+        for pattern in (self.H + "/git/repo/**/x.py", "~/git/repo/*.md", "${HOME}/git/repo/*.md", "$HOME/git/repo/**/x.py", "/work/**/x.py", "**/x.py", "src/*.py"):
             with self.subTest(pattern=pattern):
                 self.assertIsNone(self.tool("Glob", {"pattern": pattern}))
 

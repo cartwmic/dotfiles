@@ -458,6 +458,32 @@ class SearchToolHook(unittest.TestCase):
         # the hook runs from home, but the session is in proj: `.` is proj, so it passes
         self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), hooks=self.broken, cwd=self.home).returncode, 0)
 
+    def test_fallback_judges_a_glob_pattern_by_the_directory_its_walk_starts_in(self):
+        proj = os.path.join(self.home, "proj")
+        allowed = [
+            ("glob ~/proj/** from home", self.glob(self.home, pattern="~/proj/**/*.py")),
+            ("glob absolute home/proj/** from home", self.glob(self.home, pattern=self.home + "/proj/**/*.py")),
+            ("glob ${HOME}/proj/** from home", self.glob(self.home, pattern="${HOME}/proj/**/*.py")),
+            ("glob *.py from proj", self.glob(proj, pattern="*.py")),
+        ]
+        refused = [
+            ("glob **/*.py from home", self.glob(self.home, pattern="**/*.py")),
+            ("glob relative proj/** from home, no path", self.glob(self.home, pattern="proj/**/*.py")),
+            ("glob ../**/*.py from proj", self.glob(proj, pattern="../**/*.py")),
+            ("glob ${HOME}/**/*.py from proj", self.glob(proj, pattern="${HOME}/**/*.py")),
+            ("glob $HOME/**/*.py from proj", self.glob(proj, pattern="$HOME/**/*.py")),
+        ]
+        for hooks in (HOOKS, self.broken):
+            for name, payload in allowed:
+                with self.subTest("allowed: " + name, hooks=hooks):
+                    r = self.hook(payload, hooks=hooks)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+        for name, payload in refused:
+            with self.subTest("refused without bash_rules: " + name):
+                r = self.hook(payload, hooks=self.broken)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("git ls-files", r.stderr)
+
     def test_fallback_refusal_writes_its_guard_log_line(self):
         if os.path.exists(self.log):
             os.remove(self.log)
