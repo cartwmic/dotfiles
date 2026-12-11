@@ -789,7 +789,19 @@ if a[:2] == ["get", "namespace"]:
 if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
-    for n in os.environ.get("FAKE_NODES", FAKE_NODE_NAMES).split():
+    names = os.environ.get("FAKE_NODES", FAKE_NODE_NAMES).split()
+    if "json" in a:   # kgate nodes reads the nodes as JSON: FAKE_NODES_ARM names the arm64 ones, FAKE_NODES_TAINTED the ones with a NoSchedule taint
+        arm, tainted = set(os.environ.get("FAKE_NODES_ARM", "").split()), set(os.environ.get("FAKE_NODES_TAINTED", "").split())
+        items = []
+        for n in names:
+            node = {"metadata": {"name": n, "labels": {"kubernetes.io/arch": "arm64" if n in arm else "amd64"}}, "spec": {},
+                    "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+            if n in tainted:
+                node["spec"]["taints"] = [{"key": "homelab.cartwmic.com/omarchy", "value": "true", "effect": "NoSchedule"}]
+            items.append(node)
+        print(json.dumps({"items": items}))
+        sys.exit(0)
+    for n in names:
         print("node/" + n)
     sys.exit(0)
 if a[0] == "delete":
@@ -2288,7 +2300,18 @@ class Black(unittest.TestCase):
                                                        "mac-mini-worker ubuntu-server-k8s-agent-4 ubuntu-server-k8s-master-1"})
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(done.stdout.split(), ["ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])
-        self.assertIn(["get", "nodes", "--field-selector=spec.unschedulable!=true", "-o", "name"], [c.get("kubectl") for c in self.calls()])
+        self.assertIn(["get", "nodes", "-o", "json"], [c.get("kubectl") for c in self.calls()])
+
+    def test_nodes_leaves_out_a_node_a_kgate_pod_cannot_land_on(self):
+        # omarchy is listed but is arm64 and carries homelab.cartwmic.com/omarchy NoSchedule: no kgate pod can run there (2026-12-10)
+        done = self.kgate("nodes", env={"FAKE_NODES": "ubuntu-server-k8s-agent-1 omarchy ubuntu-server-k8s-agent-2 tainted-amd64",
+                                        "FAKE_NODES_ARM": "omarchy", "FAKE_NODES_TAINTED": "omarchy tainted-amd64"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.stdout.split(), ["ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])
+
+    def test_nodes_with_no_node_a_pod_can_take_is_69(self):
+        done = self.kgate("nodes", env={"FAKE_NODES": "omarchy", "FAKE_NODES_ARM": "omarchy"})
+        self.assertEqual(done.returncode, 69, done.stdout)
 
     def test_nodes_that_cannot_be_read_is_69(self):
         done = self.kgate("nodes", env={"FAKE_NODES_FAIL": "1"})
