@@ -368,10 +368,36 @@ class GateCli(unittest.TestCase):
                            run_list=["tests/kgate"])
         code, out = self.gate(doc)
         self.assertEqual(code, 3)
-        self.assertEqual(len(out["missing"]), 3)
-        self.assertIn("no-skip/passed", " ".join(out["missing"]))
+        self.assertEqual(len(out["missing"]), 2)
+        self.assertNotIn("no-skip/passed", " ".join(out["missing"]))
+        self.assertIn("suite-scope check", " ".join(out["missing"]))
         self.assertIn("real-path check: the run file has no merge_base", " ".join(out["missing"]))
         self.assertNotIn("silent", " ".join(out["missing"]))
+
+    def test_each_decision_appends_one_workflows_row_with_the_run_id(self):
+        self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
+        doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate"])
+        doc["pr"] = None
+        doc["wall_s"] = 12.5
+        code, _out = self.gate(doc)
+        self.assertEqual(code, 0)
+        rows = [json.loads(line) for line in (self.state / "agent-ops" / "workflows.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["action"], "no-skip-gate")
+        self.assertEqual(row["run_id"], RUN)
+        self.assertEqual(row["caller"], "cli")
+        self.assertEqual(row["head"], HEAD)
+        self.assertEqual(row["outcome"], "pass")
+        self.assertEqual(row["run_wall_s"], 12.5)
+        self.assertEqual(row["not_run"], 0)
+        self.assertEqual(row["tests"], [])
+        self.assertEqual(row["nodes_done"], 1)
+        self.assertEqual(row["nodes_missing"], [])
+        self.assertIn("run_id=" + RUN, row["commit_line"])
+        self.assertIsInstance(row["duration_ms"], int)
+        self.assertIn("ts", row)
+        self.assertIn("list_size", row)
 
     def test_full_run_with_no_pr_that_passes_posts_nothing_and_exits_0(self):
         self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
@@ -396,6 +422,71 @@ class GateCli(unittest.TestCase):
         code, out = self.gate(doc)
         self.assertEqual(code, 3)
         self.assertIn("run_list", " ".join(out["missing"]))
+
+
+class PostStatus(unittest.TestCase):
+    """post_status with a fake gh on PATH-free NOSKIP_GH: the calls it makes are logged and checked, no network."""
+
+    def setUp(self):
+        import contextlib
+        import io
+        self.contextlib, self.io = contextlib, io
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.log = self.dir / "gh.log"
+        self.fake = self.dir / "gh"
+        self.fake.write_text(
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$FAKE_GH_LOG\"\n"
+            "case \"$*\" in\n"
+            "  *pulls*) echo \"$FAKE_GH_HEAD\" ;;\n"
+            "  *statuses*) echo 4242 ;;\n"
+            "esac\n", encoding="utf-8")
+        self.fake.chmod(0o755)
+        self.cli = load_cli()
+        self.saved = {k: os.environ.get(k) for k in ("NOSKIP_GH", "FAKE_GH_LOG", "FAKE_GH_HEAD")}
+        os.environ.update(NOSKIP_GH=str(self.fake), FAKE_GH_LOG=str(self.log), FAKE_GH_HEAD=HEAD)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def post(self, head_now=HEAD, entries=(), approved=()):
+        os.environ["FAKE_GH_HEAD"] = head_now
+        args = type("A", (), {"cmd": "gate", "caller": "cli"})()
+        run = {"commit": HEAD, "pr": PR, "run_id": RUN}
+        result = {"skipped_approved": [{"test_id": "t", "slug": s} for s in approved], "commit_line": ""}
+        with self.contextlib.redirect_stdout(self.io.StringIO()) as out, \
+                self.contextlib.redirect_stderr(self.io.StringIO()) as err:
+            code = self.cli.post_status(args, run, result, list(entries))
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return code, out.getvalue(), err.getvalue(), calls
+
+    def test_passing_full_run_posts_no_skip_passed_with_the_earliest_relied_on_end(self):
+        entries = [{"slug": "a", "ends": "2027-03-01"}, {"slug": "b", "ends": "2027-01-31"}, {"slug": "c", "ends": "2027-02-01"}]
+        code, _out, err, calls = self.post(entries=entries, approved=("a", "b"))
+        self.assertEqual(code, 0)
+        post = [c for c in calls if "statuses" in c]
+        self.assertEqual(len(post), 1)
+        self.assertIn("context=no-skip/passed", post[0])
+        self.assertIn("description=ends=2027-01-31", post[0])
+        self.assertIn("run_id=" + RUN, err)
+        self.assertIn("status_id=4242", err)
+
+    def test_no_relied_on_entry_says_ends_none(self):
+        code, _out, _err, calls = self.post()
+        self.assertEqual(code, 0)
+        self.assertTrue(any("description=ends=none" in c for c in calls))
+
+    def test_moved_pr_head_is_refused_and_nothing_is_posted(self):
+        code, out, _err, calls = self.post(head_now="0000000000000000000000000000000000000000")
+        self.assertEqual(code, 3)
+        self.assertIn("head moved", out)
+        self.assertFalse(any("statuses" in c for c in calls))
 
 
 if __name__ == "__main__":

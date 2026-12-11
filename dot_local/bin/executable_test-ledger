@@ -54,7 +54,6 @@ import runner  # noqa: E402
 
 MISSING_FOR_FULL_RUN = [
     "suite-scope check: removing a suite from the Linux run list or ci-not-run.txt is not yet asked",
-    "status post: no-skip/passed is not posted, so nothing can merge on it",
 ]
 MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
 MISSING_MERGE_BASE = "real-path check: the run file has no merge_base, so @real_path marks cannot be compared"
@@ -267,6 +266,7 @@ def main(argv):
         p.add_argument("--approvals", help="approvals file; default $XDG_STATE_HOME/agent-ops/no-skip-approvals.jsonl")
         p.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
         p.add_argument("--repo", default=".", help="git checkout that holds the run's commit and merge_base (default .)")
+        p.add_argument("--caller", default="cli", help="who asked, for the workflows.jsonl row (default cli)")
     sub.choices["judge"].add_argument(
         "--proposed-as-covering", action="store_true",
         help="label the output: the list is a proposal, its entries are taken as covering. judge already judges the list "
@@ -277,6 +277,7 @@ def main(argv):
     explain.add_argument("--today", help="UTC date YYYY-MM-DD; default today in UTC")
     explain.add_argument("test_id")
     args = parser.parse_args(argv)
+    started = time.monotonic()
 
     args.today_date = (datetime.date.fromisoformat(args.today) if args.today
                        else datetime.datetime.now(datetime.timezone.utc).date())
@@ -286,12 +287,81 @@ def main(argv):
             doc = ledger.explain(args.test_id, node_rows, read_entries(args.list), run.get("pr"), args.today_date)
             emit(doc)
             return 0
-        result = judged(args, run, node_rows, read_entries(args.list))
+        entries = read_entries(args.list)
+        result = judged(args, run, node_rows, entries)
         write_commit_line(args.run, run, result["commit_line"])
     except (ledger.Refused, OSError) as err:
         emit({"refused": str(err)})
         return 3
+    code = decide(args, run, result, entries)
+    record_decision(args, run, result, code, started)
+    return code
 
+
+def workflows_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "agent-ops", "workflows.jsonl")
+
+
+def record_decision(args, run, result, code, started):
+    """(e) Append one decision row per gate or judge decision to workflows.jsonl, with the run's run_id."""
+    outcome = {0: "pass", 1: "fail"}.get(code, "refused")
+    row = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "action": "no-skip-gate", "cmd": args.cmd, "run_id": run.get("run_id"), "caller": args.caller,
+        "head": run.get("commit"), "duration_ms": round((time.monotonic() - started) * 1000),
+        "run_wall_s": run.get("wall_s"), "outcome": outcome, "not_run": result["counts"]["not_run_anywhere"],
+        "list_size": result["counts"]["list_size"], "nodes_done": result["nodes_done"],
+        "nodes_missing": result["nodes_missing"], "tests": [x["test_id"] for x in result["not_run"]],
+        "commit_line": result["commit_line"],
+    }
+    path = workflows_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def post_status(args, run, result, entries):
+    """(d) A passing full run with a PR posts no-skip/passed on the PR head. It refuses if the PR head has moved, and never posts a failure.
+
+    ends= in the description is the earliest end date of the list entries this pass relied on, or none.
+    """
+    repo = os.environ.get("NOSKIP_REPO", runner.DEFAULT_REPO)
+    gh = os.environ.get("NOSKIP_GH", "gh")
+    run_id = run.get("run_id")
+    head = run.get("commit")
+    try:
+        now = subprocess.run([gh, "api", f"repos/{repo}/pulls/{run['pr']}", "--jq", ".head.sha"],
+                             capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        emit({"refused": f"no-skip/passed not posted: the PR head could not be read ({err})"})
+        return 3
+    if now.returncode != 0 or now.stdout.strip() != head:
+        emit({"refused": f"no-skip/passed not posted: PR {run['pr']} head moved from {head} (or could not be read)"})
+        return 3
+    relied = {item["slug"] for item in result["skipped_approved"]}
+    ends = sorted(e["ends"] for e in entries if isinstance(e, dict) and e.get("slug") in relied and e.get("ends"))
+    ends_text = ends[0] if ends else "none"
+    try:
+        posted = subprocess.run(
+            [gh, "api", "--method", "POST", f"repos/{repo}/statuses/{head}", "-f", "state=success",
+             "-f", "context=no-skip/passed", "-f", f"description=ends={ends_text}", "--jq", ".id"],
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        emit({"refused": f"no-skip/passed not posted: the post failed ({err})"})
+        return 3
+    if posted.returncode != 0:
+        emit({"refused": f"no-skip/passed not posted: gh api failed: {posted.stderr.strip()}"})
+        return 3
+    print(f"no-skip-status-posted: run_id={run_id} status_id={posted.stdout.strip()} ends={ends_text}", file=sys.stderr)
+    result["gate"] = "passed: no-skip/passed posted"
+    result["no_skip_status"] = {"status_id": posted.stdout.strip(), "ends": ends_text}
+    emit(result)
+    return 0
+
+
+def decide(args, run, result, entries):
+    """The verdict and exit code of judge or gate, once the run file has its commit line. Returns the exit code."""
     if args.cmd == "judge":
         emit(result)
         return 0 if result["pass"] else 1
@@ -329,6 +399,8 @@ def main(argv):
         return 0
     if not realpath.get("drop") and realpath.get("checked") is False:
         missing.append(MISSING_MERGE_BASE)
+    if not missing:
+        return post_status(args, run, result, entries)
     emit({"refused": "full run cannot be certified yet", "missing": missing,
           "commit_line": result["commit_line"], "counts": result["counts"],
           "asks": result["asks"], "unconfirmed": result["unconfirmed"], "realpath": realpath})
