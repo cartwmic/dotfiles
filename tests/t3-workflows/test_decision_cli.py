@@ -119,6 +119,17 @@ class Answer(Base):
         self.assertNotIn(" - :", r.stdout)
         self.assertEqual(self.last()["outcome"], "ok")
 
+    def test_exclude_run_drops_a_card_before_numbering_even_when_its_text_has_blank_lines(self):
+        other = json.loads(json.dumps(CARD))
+        other["runId"] = "run-2"
+        other["request"]["data"]["key"] = "k2"
+        other["request"]["data"]["decision"] = "Second?\n\nWith a blank line"
+        r = self.run_cmd(ANSWER, ["list", "--exclude-run", "run-1"], env=self.replies(json.dumps([CARD, other])))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("k1", r.stdout)
+        self.assertTrue(r.stdout.startswith("1. k2: Second?"), r.stdout[:80])
+        self.assertIn("runId: run-2", r.stdout)
+
     def test_list_says_nothing_is_open_for_an_empty_list(self):
         r = self.run_cmd(ANSWER, ["list"], env=self.replies("[]"))
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "Nothing is open."))
