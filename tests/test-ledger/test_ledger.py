@@ -359,7 +359,7 @@ class Gate(ScratchCli):
         self.assertIn("full run", out["refused"])
         self.assertEqual(len(out["missing"]), 4)
         self.assertIn("no-skip/passed", " ".join(out["missing"]))
-        self.assertIn("real-path drop check", " ".join(out["missing"]))
+        self.assertIn("real-path check: the run file has no merge_base", " ".join(out["missing"]))
 
     def test_full_run_with_an_unapproved_skip_exits_1(self):
         self.job("j1", rows_text([row("a::browser", "skipped", "no browser")]))

@@ -268,7 +268,7 @@ class GateCli(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(len(out["missing"]), 3)
         self.assertIn("no-skip/passed", " ".join(out["missing"]))
-        self.assertIn("real-path drop check", " ".join(out["missing"]))
+        self.assertIn("real-path check: the run file has no merge_base", " ".join(out["missing"]))
         self.assertNotIn("silent", " ".join(out["missing"]))
 
     def test_full_run_without_run_list_is_refused_and_says_so(self):
