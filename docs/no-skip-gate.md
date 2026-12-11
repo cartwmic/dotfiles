@@ -161,6 +161,8 @@ C0h (the hook's own tests under the hook): `tests/test-ledger` on kgate (`kgate-
 
 ## Hook runs at `c34e9459d` (after the row-file revision)
 
+Superseded by round 3 below, which ran the same suites through `test-ledger run` and `gate`. This section is kept as history.
+
 Each suite ran on kgate with the hook copied into `.no-skip-hook` and `PYTHONPATH`, `NOSKIP_ROOT`, `PATH` (wrappers first) and `KGATE_OUT=/out` set, through `python3 -m unittest discover -s <suite>`. This is the same layout as C0h above, not `test-ledger run`, so no node line was printed and the node-line `ended_early=0` check was not run. The verdict column is `judge` on a run file (the same rule `gate` applies, without the approvals file).
 
 | Suite | Baseline (no hook) | Under the hook at `c34e9459d` | Job (kgate) | `ended_early` | `judge` |
@@ -213,7 +215,7 @@ Not in the new cases: rule step 5 (b) and (c) as separate cases (the two parents
 - **C0h, hook layout, at head `569ddb277`:** `Ran 202 tests`, `OK`, exit 0. One row file, with a start line and a totals line of 202 rows. No start-only or ended-early file. Job `20261211T111053Z-2b0314` (`kgate-1796987453-100335`). The layout: hook copied to `.no-skip-hook` (flat files, `bin/node` and `bin/bun`), wrappers first on PATH, `PYTHONPATH` and `NOSKIP_ROOT` set, `KGATE_OUT=/out`. It ran `unittest discover` directly, not `test-ledger run`, so there is no node line. The helper that did this was untracked and is removed.
 - **Not done, and why:** (round 3 below closes the first item)
   - `test-ledger run` for C0h and C1 to C4, and `test-ledger gate` (C5): `run` fetches the commit from GitHub, and this branch is not pushed. Pushing was not asked for. The lead or the owner decides when to push. Round 3 ran them through a local `--remote`, so no push was needed.
-  - Job ids per cause for causes 1 and 2: not in the commit messages or this doc, and not recovered.
+  - Job ids per cause for causes 1 and 2: recovered in round 3. Failing: `kgate-1796984690-3986667` (run-and-wake `20261211T102449Z-c7e70e`, ran 180, 4 failures, exit 1). Passing: `kgate-1796984799-3998930` (run-and-wake `20261211T102639Z-09bcdc`, ran 180, OK). The logs hold no commit id. The counts match the commit-message record of the failing case on `c644c2119` and the fix on `699d38dc4`, so the commit is inferred, not read.
   - Failing-first proof for the cases added after their fix (8 in `3ae43c9a3` and `39f8253b8`, `NoRealNode` in `50d2388f8`): would need a history rewrite. Not done.
 - **Test-edit lint:** `scripts/check-test-edits.py 23e22027c19e1cffac36e83cbbcf8541e072a4e5 HEAD` exits 0. The `Test-edit:` lines are in `47dceaa97`, `2d290978`, `73804e837` and `569ddb277`.
 
