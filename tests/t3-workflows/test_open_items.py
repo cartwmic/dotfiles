@@ -124,7 +124,7 @@ class OpenItems(unittest.TestCase):
 
     def numbered(self, out):
         """(number, gate name or None) for each item header: a card's "N. key: decision" line, or a gate's "N. [name] title" line."""
-        return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (?:\[([a-z0-9-]+)\]|[^\[\n]*?: )", out, re.M)]
+        return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (?:\[(?:[^\]:\n]+:)?([a-z0-9-]+)\]|[^\[\n]*?: )", out, re.M)]
 
 
 class Listing(OpenItems):
@@ -190,7 +190,7 @@ class Listing(OpenItems):
         self.assertIn("Para two with a list:", r.stdout)
         self.assertIn("     - " + OTHER_LINE, r.stdout)
         gates = [line for line in r.stdout.splitlines() if re.match(r"^\d+\. \[", line)]
-        self.assertEqual(gates, ["2. [approve-plan] Plan?"], "the gate after a multi-paragraph card is numbered 2, not 3 or 4")
+        self.assertEqual(gates, ["2. [run-plan:approve-plan] Plan?"], "the gate after a multi-paragraph card is numbered 2, not 3 or 4")
 
     def test_the_gate_numbers_follow_the_cards_in_this_call_not_the_gate_call(self):
         # The card list and the gate call disagree (a card closes between them). The gate numbers follow the cards printed here.
@@ -491,6 +491,71 @@ def ago(hours):
     import datetime
     stamp = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
     return stamp.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class Gaps(OpenItems):
+    """The gaps left after the first review: the gate handle names its run, a card on a listed gate is a duplicate line, an overridden card never matches, and the
+    unmapped count reads the log. The primary fixtures the review asked for (a carded gate, a completed run, a missing table) are in Measures."""
+    link = [{"label": "Plan", "url": "https://example.test/plan"}]
+
+    def aged(self, question, hours):
+        question["askedAt"] = ago(hours)
+        return question
+
+    def workflows(self, rows):
+        state = self.tmp / "state"
+        (state / "agent-ops").mkdir(parents=True, exist_ok=True)
+        (state / "agent-ops" / "workflows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return {"XDG_STATE_HOME": str(state)}
+
+    def measures(self, *questions, ended=None, env_extra=None):
+        self.fixture_with(all_items=list(questions), ended=ended)
+        r = self.run_open_items(args=["--measures", "--json"], env_extra=env_extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_the_gate_handle_names_the_run_and_the_name(self):
+        self.fixture_with(all_items=[gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link)])
+        r = self.run_open_items()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1. [run-plan:approve-plan] Plan?", r.stdout)
+        self.assertIn("runId: run-plan   name: approve-plan", r.stdout)
+
+    def test_a_card_on_a_listed_gate_is_a_duplicate_line_and_an_overridden_card_is_not(self):
+        plan = self.aged(gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link), 1)
+        same = card("k-same", "Plan again?", links=self.link, run_id="run-card-same")
+        same["request"]["data"]["item"] = "run-plan:approve-plan"
+        self.assertEqual(self.measures(plan, same)["duplicates"], 1, "the gate and its card both show")
+        env = self.workflows([{"utc": ago(1), "workflow": "decision", "stage": "decision-open", "outcome": "dup-override", "card": "run-card-same",
+                               "item": "run-plan:approve-plan"}])
+        self.assertEqual(self.measures(plan, same, env_extra=env)["duplicates"], 0, "a separate, overridden card is never folded")
+        question = {"runId": "run-card-same", "name": "decision", "request": {"data": {"item": "run-plan:approve-plan"}, "links": []}}
+        r = self.run_open_items(args=["--match"], stdin=json.dumps(question), env_extra=env)
+        self.assertEqual(json.loads(r.stdout), {"gate": None, "rule": None}, "--match skips an overridden card")
+
+    def test_a_carded_gate_is_listed_once_and_is_not_missed(self):
+        plan = self.aged(gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link), 6)
+        same = card("k-same", "Plan again?", links=self.link, run_id="run-card-same")
+        same["request"]["data"]["item"] = "run-plan:approve-plan"
+        self.assertEqual(self.measures(plan, same)["primary"]["missed_count"], 0)
+
+    def test_a_completed_run_is_not_missed(self):
+        done = self.aged(gate("approve-plan", "run-done", "Plan?", PLAN_CHOICES), 5)
+        self.assertEqual(self.measures(done, ended={"completed": [{"runId": "run-done", "status": "completed"}]})["primary"]["missed_count"], 0)
+
+    def test_a_missing_table_still_counts_a_page_backed_gate_with_no_link(self):
+        bare = self.aged(gate("approve-plan", "run-bare", "Plan?", PLAN_CHOICES), 5)
+        p = self.measures(bare, env_extra={"GATE_MOVERS_PATH": str(self.tmp / "no-table.json")})["primary"]
+        self.assertEqual((p["missed_count"], p["table_missing"]), (1, True))
+
+    def test_the_unmapped_count_reads_ask_notified_null_movers_and_movers_missing_rows(self):
+        env = self.workflows([
+            {"utc": ago(2), "workflow": "change", "stage": "ask-owner", "outcome": "ask-notified", "run": "r1", "ask": "mystery", "mover": None},
+            {"utc": ago(2), "workflow": "change", "stage": "ask-owner", "outcome": "gate-movers-missing", "ask": "approve-plan", "path": "p", "reason": "missing"},
+            {"utc": ago(2), "workflow": "change", "stage": "ask-owner", "outcome": "ask-notified", "run": "r2", "ask": "approve-plan", "mover": "owner"},
+        ])
+        m = self.measures(env_extra=env)
+        self.assertEqual(m["unmapped"]["log_rows"], 2)
 
 
 class Measures(unittest.TestCase):

@@ -1,4 +1,4 @@
-// The one way a T3 workflow asks the owner, and the one writer of workflows.jsonl. Personal profile only, like the workflows that import it.
+// The one way a T3 workflow asks the owner, and the one workflow writer of workflows.jsonl (gate-recommend also appends rows). Personal profile only, like the workflows that import it.
 //
 // Every workflow ask, run-end and stop reaches the Coordinator thread FIRST: `askOwner` sends a short notice to the Coordinator's thread (`t3 thread send <id> -`, the message on stdin),
 // then opens the ask card, then logs the answer. Native T3 asks do not reach the Coordinator thread by themselves, so without this the owner is the only one who ever sees a card.
@@ -38,7 +38,7 @@ export function workflowLogPath(): string {
   return path.join(stateDir(), "workflows.jsonl");
 }
 
-/** The one writer of workflows.jsonl: `{ utc, ...row }`, one JSON object per line. The row names its own workflow, run, stage (or action) and outcome. */
+/** The one workflow writer of workflows.jsonl (gate-recommend also appends rows): `{ utc, ...row }`, one JSON object per line. The row names its own workflow, run, stage (or action) and outcome. */
 export function appendWorkflowRow(row: Record<string, unknown>): void {
   const file = workflowLogPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
