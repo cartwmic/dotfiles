@@ -350,15 +350,16 @@ class Gate(ScratchCli):
         self.assertEqual([x["test_id"] for x in out["not_run"]], ["tests/a/test_x.py::T.browser"])
 
     def test_full_run_is_refused_even_when_the_judgement_passes(self):
-        # Nothing may certify a full run yet: suite-scope and the status post are not built, and this run file has no
-        # run_list, so the silent-suite check cannot run either.
+        # Nothing may certify a full run yet: suite-scope is not built, and this run file has no run_list, so the
+        # silent-suite check cannot run either. The status post is built (post_status) and is not in this list.
         self.job("j1", rows_text([row("a::ok", "passed")]))
         run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
         code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
         self.assertEqual(code, 3)
         self.assertIn("full run", out["refused"])
-        self.assertEqual(len(out["missing"]), 4)
-        self.assertIn("no-skip/passed", " ".join(out["missing"]))
+        self.assertEqual(len(out["missing"]), 3)
+        self.assertIn("suite-scope check", " ".join(out["missing"]))
+        self.assertNotIn("no-skip/passed", " ".join(out["missing"]))
         self.assertIn("real-path check: the run file has no merge_base", " ".join(out["missing"]))
 
     def test_full_run_with_an_unapproved_skip_exits_1(self):
