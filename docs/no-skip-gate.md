@@ -138,7 +138,7 @@ The recording hook changed four suites' results on PR 1715's head (`228d982f`). 
 | 1. `run-and-wake`: `traceback` and other modules were loaded in every Python with the hook on `PYTHONPATH` | Before the fix, `sitecustomize.py` imported `unittest` at module level. Now it imports only `os` and `sys` (`hook/sitecustomize.py:25-26`), and it activates on the first `import unittest` (`_activate`, `:298`) | Lazy activation (process rule, steps 1 and 2) | `test_a_python_that_never_imports_unittest_loads_what_it_loads_without_the_hook` |
 | 2. `container-mode` `FirstApplyHasNoNode` (`tests/container-mode/test_container_mode.py:165`, `:184`) | `runner.py:152` puts the wrapper folder first on `PATH`, so `shutil.which("node")` in a test returns `.no-skip-hook/bin/node` | `_strip_wrappers` (`hook/sitecustomize.py:185-192`, called at `:302`) removes every `PATH` entry whose realpath is the wrapper folder | `test_a_test_sees_the_same_node_with_the_hook_as_without_it`; `test_a_wrapper_folder_through_a_symlink_or_listed_twice_is_also_hidden`; `NoRealNode.test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry` |
 | 3. `pi-idle-rss` `home-resolves-to-throwaway` (`tests/pi-idle-rss/test_pi_idle_rss.py:102-108`; `tests/pi-idle-rss/pi_idle_rss.py:771-772`) | The test takes `node_dir` from `shutil.which("node")`, which was the wrapper folder. The preflight probe then ran the wrapper under the throwaway `HOME` | Cause 2's fix | Cause 2's cases. One-suite run C3: 57 ran, 57 passed |
-| 4. `lead-turn-end`: 5 rows and no totals line in one row file (full run, job `kgate-1796975280-2972567`) | `tests/lead-turn-end/test_global_stop.py:209` calls `run_hook` twice in one process. The first in-process `node` call starts the wrapper for real (`tests/support/inproc.py:446-470`). The second runs it in the test process (`inproc.py:380`, `:414`). `hook/jswrap.py:118` and `:125` then `exec` over that process, so no totals line is written | Cause 2's PATH strip. The second in-process call no longer reaches the wrapper | `test_a_node_started_twice_inside_a_test_leaves_every_row`. Fails on the pre-fix hook with `no totals line at the end` |
+| 4. `lead-turn-end`: 5 rows and no totals line in one row file (full run, job `kgate-1796975280-2972567`) | `SeatGuardTest.test_an_unreadable_ledger_never_hides_a_lead` (`tests/lead-turn-end/test_global_stop.py:234`) calls `run_hook` twice in one process (`:236` and `:239`). The first in-process `node` call starts the wrapper for real (`tests/support/inproc.py:446-470`). The second runs it in the test process (`inproc.py:380`, `:414`). `hook/jswrap.py:118` and `:125` then `exec` over that process, so no totals line is written | Cause 2's PATH strip. The second in-process call no longer reaches the wrapper | `test_a_node_started_twice_inside_a_test_leaves_every_row`. Fails on the pre-fix hook with `no totals line at the end` |
 
 Cause 4 is reproduced in a unit case. Whether it is the full-run fault is not confirmed (see open items).
 
@@ -152,7 +152,7 @@ Cause 4 is reproduced in a unit case. Whether it is the full-run fault is not co
 
 Only `PATH` is hidden from tests. `PYTHONPATH`, `NOSKIP_ROOT`, `NOSKIP_OUT`, `NOSKIP_RUNNER_PID`, and `NOSKIP_IN_TEST` (inside a test) stay visible. The C1 to C4 runs and C0h below show that no suite depends on them.
 
-## Row files (current)
+## Row-file revision (r12)
 
 Each Python process writes one file, `test-results/py-<pid>-<n>.jsonl`, under the job's output folder (`<n>` counts files for one pid).
 
@@ -173,23 +173,25 @@ Interrupted runs: a `KeyboardInterrupt` inside a test still reaches `stopTestRun
 
 ## Verification
 
-Checks were run on the code head `<CODE-HEAD>`. Test-ledger runs used a rendered copy of `dot_local/bin/executable_kgate.tmpl`, because the installed `kgate` has no `kgate nodes`, and `--remote` set to the local worktree, because the branch is not pushed.
+Checks ran at `80d8565e3`, the head when the runs started. Its tests are the test commit `c2b7fc230`; the head after this one changes only this file. The hook is copied from this branch into each clone (`ship_hook`, `dot_local/bin/executable_test-ledger:177-183`). The suites come from the named commit: C1 to C4 at `228d982f`, as the plan says, and C0h at this head.
 
-| Check | Result | Job |
-|---|---|---|
-| C0, no hook: `python3 -m unittest discover -s tests/test-ledger` on kgate | `<C0>` | `<C0-JOB>` |
-| C0h, `tests/test-ledger` under the hook (`test-ledger run`) | `<C0H>` | `<C0H-JOB>` |
-| C1 `tests/run-and-wake` under the hook | `<C1>` | `<C1-JOB>` |
-| C2 `tests/container-mode` under the hook | `<C2>` | `<C2-JOB>` |
-| C3 `tests/pi-idle-rss` under the hook | `<C3>` | `<C3-JOB>` |
-| C4 `tests/lead-turn-end` under the hook | `<C4>` | `<C4-JOB>` |
-| C5, `gate` on each run file | `<C5>` | not a job |
+Tools: C0 used the installed `kgate` through `suite-receipt`. The installed `kgate` has no `kgate nodes`, so the `test-ledger run` checks (C0h, C1 to C4) used a copy rendered from this branch's `dot_local/bin/executable_kgate.tmpl`, with `--remote` set to the local worktree, because the branch is not pushed.
 
-The baseline counts are C1 111 ran, 2 skipped, 0 failed; C2 29, 1, 0; C3 57, 0, 0; C4 23, 0, 0. C0 and C0h ran the same tests.
+| Check | Result | kgate job | run-and-wake job |
+|---|---|---|---|
+| C0, no hook: `python3 -m unittest discover -s tests/test-ledger` | Ran 205 tests, OK, exit 0 | `kgate-1796993566-798137` | `20261211T125245Z-12e2a7` |
+| C0h, `tests/test-ledger` under the hook (`test-ledger run`, run id `6c1a66ea-d4c3-41b1-9e7e-9c5aef8df504`) | ran 205, failed 0, skipped 0, `ended_early=0`; gate exit 0, pass true | `kgate-1796993572-799420` | `20261211T125245Z-301f67` |
+| C1 `tests/run-and-wake` at `228d982f` (run id `9b2b54b0-85bf-407c-854e-f4c66b6b8eb1`) | ran 111, failed 0, skipped 2, `ended_early=0`; gate exit 1, pass false: 2 not run anywhere, list empty (intended) | `kgate-1796993572-799282` | `20261211T125245Z-dd6ddd` |
+| C2 `tests/container-mode` at `228d982f` (run id `5df482f2-4a4a-450d-99d7-44b8a2b98b57`) | ran 29, failed 0, skipped 1, `ended_early=0`; gate exit 1, pass false: 1 not run anywhere, list empty (intended) | `kgate-1796993572-799305` | `20261211T125246Z-e475f1` |
+| C3 `tests/pi-idle-rss` at `228d982f` (run id `c67c98e7-b4ab-4545-aa2b-077183e545bf`) | ran 57, failed 0, skipped 0, `ended_early=0`; gate exit 0, pass true | `kgate-1796993572-799174` | `20261211T125246Z-58cadd` |
+| C4 `tests/lead-turn-end` at `228d982f` (run id `9a445f39-1007-4f9b-8cb0-0628991a8f7b`) | ran 23, failed 0, skipped 0, `ended_early=0`; gate exit 0, pass true | `kgate-1796993572-799249` | `20261211T125246Z-649951` |
 
-C1 and C2 are blocked on purpose. Their skipped tests run on no node and no list entry covers them. C3 and C4 pass. C5 holds: `gate` returns a verdict on each run file.
-
-The proofs P1 to P5 and the full run are the lead's, and were not run here.
+- C1 to C4 match the baseline: 111/2/0, 29/1/0, 57/0/0, 23/0/0.
+- C0 and C0h ran the same 205 tests, both passing. The count went from 206 to 205 because the HookInvisible control was removed (commit `c2b7fc230`). The NoRealNode control was rewritten black-box and still passes.
+- C5 holds. `gate` returned a verdict on each of the five run files, not a refusal. C1 and C2 are blocked on purpose: their skipped tests run on no node and no list entry covers them.
+- The run files are in a scratch folder outside the repo. No list entries were added.
+- The new NoRealNode control was not run under a mutation in this round.
+- The full run and proofs P1 to P5 are the lead's, and were not run here.
 
 ## Open items
 
