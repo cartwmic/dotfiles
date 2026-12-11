@@ -202,7 +202,7 @@ class Twice(unittest.TestCase):
         inproc.run(SCRIPT)
 
     def test_c(self):
-        pass
+        inproc.run(SCRIPT)
 """
 
 ASK_NODE = "import subprocess\nsubprocess.run(['node', '--version'], capture_output=True, text=True)\n"
@@ -292,6 +292,31 @@ class HookInvisible(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = {row["test_id"]: row["result"] for row in read_all_rows(out)}
         self.assertEqual(rows, {f"inproc_mod.py::inproc_mod.Twice.{name}": "passed" for name in ("test_a", "test_b", "test_c")})
+
+    def test_without_the_path_strip_the_third_node_call_ends_the_run(self):
+        # Control for the case above: a copy of the hook with the PATH strip (sitecustomize.py, the _activate call of _strip_wrappers)
+        # taken out. The first in-process node call starts the wrapper for real (inproc.py _STARTED); the second one runs the
+        # wrapper in the test process (_plain), and jswrap.py:118/125 execs over that process: no "Ran 3 tests", no totals line.
+        root = tempfile.mkdtemp(prefix="noskip-hook-nostrip-root-")
+        out = tempfile.mkdtemp(prefix="noskip-hook-nostrip-out-")
+        hook = hook_copy(root)
+        site = hook / "sitecustomize.py"
+        text = site.read_text(encoding="utf-8")
+        self.assertEqual(text.count("    _strip_wrappers()\n"), 1)
+        site.write_text(text.replace("    _strip_wrappers()\n", "    pass\n"), encoding="utf-8")
+        fake = Path(root, "fakebin")
+        fake.mkdir()
+        Path(fake, "node").write_text("#!/bin/sh\necho fake-node\n", encoding="utf-8")
+        Path(fake, "node").chmod(0o755)
+        Path(root, "inproc_mod.py").write_text(INPROC_FIXTURE, encoding="utf-8")
+        Path(root, "ask_node.py").write_text(ASK_NODE, encoding="utf-8")
+        env = clean_env()
+        env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "SUPPORT": str(ROOT / "tests/support"),
+                    "PATH": os.pathsep.join([str(hook / "bin"), str(fake), env["PATH"]])})
+        done = subprocess.run([sys.executable, "-m", "unittest", "inproc_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        self.assertNotIn("Ran 3 tests", done.stderr)
+        totals = [p.name for p in Path(out, "test-results").glob("py-*.jsonl") if '"totals"' in p.read_text(encoding="utf-8")]
+        self.assertEqual(totals, [])
 
 
 def run_module(files, module):
