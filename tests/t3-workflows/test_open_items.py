@@ -45,6 +45,10 @@ if args[:2] == ["workflow", "questions"]:
 if args[:2] == ["workflow", "list"]:
     # `workflow list --status <s>`: the runs T3 reports with that status (fixture "ended"; none by default). A fault "status:<s>" fails that read.
     status = args[args.index("--status") + 1] if "--status" in args else ""
+    if status not in ("running", "waiting", "paused", "completed", "stopped", "skipped", "cancelled"):
+        # The real T3 rejects any other value (live: "failed" is an invalid flag), so a status read with one fails here too.
+        sys.stderr.write('Invalid value for flag --status: "%s"\n' % status)
+        sys.exit(2)
     fault = fx.get("faults", {}).get("status:" + status)
     if fault:
         sys.stderr.write(fault["stderr"])
@@ -526,6 +530,11 @@ class Measures(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Table missing: yes", r.stdout)
         self.assertEqual(self.log_rows()[-1]["outcome"], "measures")
+
+    def test_every_ended_status_read_uses_a_value_t3_accepts(self):
+        # Live, "failed" was rejected by T3, so every status read failed and every gate was flagged unknown. With no faults, no gate may be flagged.
+        listed = self.aged(gate("approve-merge", "run-m", "Merge?", MERGE_CHOICES, links=[{"label": "PR", "url": "https://example.test/pr"}]), 1)
+        self.assertEqual(self.primary(listed)["status_unknown"], 0)
 
     def test_a_failed_status_read_is_counted_and_flagged_unknown(self):
         listed = self.aged(gate("approve-merge", "run-m", "Merge?", MERGE_CHOICES, links=[{"label": "PR", "url": "https://example.test/pr"}]), 1)

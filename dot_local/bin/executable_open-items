@@ -305,7 +305,8 @@ def match_card(card, gates):
 
 # ---- the commands ----
 
-ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled", "failed")
+# The ended values T3's `workflow list --status` accepts. T3 rejects "failed" as a filter, so it is not read; a run with no ended value stays open.
+ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 
 
 def ended_run_ids():
