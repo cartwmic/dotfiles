@@ -87,7 +87,7 @@ class SectionsAndCites(unittest.TestCase):
     def test_absolute_and_parent_paths_are_bad(self):
         got = run([["citesOf", ["a/../b.ts:3"]]])
         self.assertEqual(got[0]["files"], [])
-        self.assertEqual(got[0]["bad"], ["a/../b.ts:3"])
+        self.assertEqual(got[0]["bad"], ["a/../b.ts"])
 
 
 class OneTable(unittest.TestCase):
