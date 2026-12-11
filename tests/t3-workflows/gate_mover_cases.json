@@ -1,0 +1,28 @@
+{
+  "_about": "Runtime ask names and the mover each must get from gate-movers.json, under the one rule in ask_ban.py (exactly one key fully matches stem + suffix). Run by test_ask_owner.py (ask-owner.ts gateMover) and test_open_items.py (open-items gate_mover). key null means no mover.",
+  "cases": [
+    { "name": "approve-plan", "key": "approve-plan", "mover": "owner", "pageBacked": true },
+    { "name": "approve-plan-o1", "key": "approve-plan", "mover": "owner", "pageBacked": true },
+    { "name": "plan-blockers", "key": "plan-blockers", "mover": "owner", "pageBacked": true },
+    { "name": "plan-blockers-o1", "key": "plan-blockers", "mover": "owner", "pageBacked": true },
+    { "name": "plan-blockers-o2", "key": "plan-blockers", "mover": "owner", "pageBacked": true },
+    { "name": "approve-adopt-intent", "key": "approve-adopt-intent", "mover": "owner", "pageBacked": true },
+    { "name": "approve-merge", "key": "approve-merge", "mover": "owner", "pageBacked": true },
+    { "name": "closeout-review-failed", "key": "closeout-review-failed", "mover": "owner", "pageBacked": false },
+    { "name": "repair-budget-tokens-abc", "key": "repair-budget-", "mover": "owner", "pageBacked": false },
+    { "name": "repair-budget-1-1", "key": "repair-budget-", "mover": "owner", "pageBacked": false },
+    { "name": "repair-stop-gaps-r1", "key": "repair-stop-gaps-r", "mover": "agent", "pageBacked": false },
+    { "name": "steward-flag", "key": "steward-flag", "mover": "owner", "pageBacked": false },
+    { "name": "watchdog-alert", "key": "watchdog-alert", "mover": "owner", "pageBacked": false },
+    { "name": "repair-stop-gaps-r3", "key": "repair-stop-gaps-r", "mover": "agent", "pageBacked": false },
+    { "name": "repair-stop-review-r1", "key": "repair-stop-review-r", "mover": "agent", "pageBacked": false },
+    { "name": "decision", "key": "decision", "mover": "card", "pageBacked": false },
+    { "name": "approve-planx", "key": null, "mover": null, "pageBacked": null },
+    { "name": "approve-plan-extra", "key": null, "mover": null, "pageBacked": null },
+    { "name": "approve-plan-f1", "key": null, "mover": null, "pageBacked": null },
+    { "name": "decision2", "key": null, "mover": null, "pageBacked": null },
+    { "name": "repair-stop-gaps-rx", "key": null, "mover": null, "pageBacked": null },
+    { "name": "repair-budget-", "key": null, "mover": null, "pageBacked": null },
+    { "name": "unknown-ask", "key": null, "mover": null, "pageBacked": null }
+  ]
+}

@@ -1282,7 +1282,7 @@
    "id": "P-31",
    "file": "canonical/skills/main-inbox/SKILL.md",
    "kind": "paragraph",
-   "text_sha256": "679f25fd506624ce426b26cdf4679e62a5ca65d2d4e71db9c061c346682cc272",
+   "text_sha256": "c59f095f2f84f1a1fa521d29e6ed27b6e72c8449309d6bf944cdb2751024fcc5",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,
