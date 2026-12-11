@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -196,6 +197,11 @@ time.sleep(60)
 '''
 
 
+def pod_printed(log_path):
+    with open(log_path, encoding="utf-8") as f:
+        return "pod kgate-" in f.read()
+
+
 class TerminatedRun(unittest.TestCase):
     """SIGTERM on `run`: run_suites cancels each started job once. No real signal: the sleep callable raises Terminated."""
 
@@ -216,7 +222,7 @@ class TerminatedRun(unittest.TestCase):
 
         def terminate_once_both_jobs_are_running(_seconds):
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and not all("pod kgate-" in open(p, encoding="utf-8").read() for p in logs):
+            while time.monotonic() < deadline and not all(pod_printed(p) for p in logs):
                 time.sleep(0.05)
             raise runner.Terminated()
 
