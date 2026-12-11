@@ -945,6 +945,28 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertEqual(self.oi_calls_made(), [["--json"], ["--measures", "--json"]])
         self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
 
+    def test_a_folded_card_with_no_top_level_card_entry_still_shows_on_its_gate_line(self):
+        # open-items --json (step 3) leaves a folded card out of the top-level list: its gate's folded_cards is the only record.
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"])])
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(len(parts["Needs you"]), 2)
+        self.assertIn("(card r-c)", parts["Needs you"][1])
+        self.assertNotIn("[card r-c]", done.stdout)
+        self.assertEqual(self.oi_calls_made(), [["--json"], ["--measures", "--json"]])
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_a_paused_run_item_with_no_key_field_still_joins_its_card_by_dict_key(self):
+        self.add_run(run("r-p", "change", "stopped-build", status="paused", detail="stopped"))
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-p", "Stopped, what now?", "item-p")])
+        self.write_items(raw=json.dumps({"version": 1, "items": {"item-p": {"kind": "paused-run", "runId": "r-p",
+                                                                             "firstSeen": "2026-12-08T08:00:00Z"}}}).encode())
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(parts["Needs you"][1:], ["1. [card r-p] Stopped, what now? — rec: none — no link"])
+        self.assertNotIn("[r-p] waiting", done.stdout)
+        self.assertEqual(self.rows()[0]["open_items_orphan"], 0)
+
     def test_a_match_naming_a_gate_not_in_the_json_list_leaves_the_card_under_needs_you(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?"), card_entry("r-c", "Card?", "x")])
         self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-missing:ask", "rule": "item"})}

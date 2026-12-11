@@ -10,8 +10,8 @@ in this order (the output contract):
                       card that no owner gate folds onto. One line each (the line formats below). The inbox-off notice (a decision sent
                       to Main while the inbox was off) also sits here, as a notice with no count.
   2. Waiting          agent gates up to 4 h old, and paused runs up to 12 h old, oldest first.
-  3. Stuck            agent gates over 4 h, paused runs over 12 h, and gates whose mover is unknown (the gate table is missing, or has
-                      no row for the gate's name). An agent gate or paused run with no usable time is stuck too.
+  3. Stuck            agent gates over 4 h, paused runs over 12 h, and gates whose mover is unknown (the gate table is missing). An
+                      agent gate or paused run with no usable time is stuck too.
                       Stuck also says `Gate table missing: <path>` when open-items reported that, and when `open-items --json` failed it
                       says `Main's list failed: <error>` and lists every open question T3 gives, so nothing is hidden.
   4. Open             lead threads that are not settled, newest activity first (unchanged).
@@ -163,17 +163,16 @@ def one_line(text, limit=QUOTE_CHARS):
     return kept + "…" if len(kept) < len(flat) else kept
 
 
-def first_paragraph(text, all_paragraphs=False):
-    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line; with `all_paragraphs`, every paragraph
-    folded onto one line (a decision's text and a gate's title, where a later paragraph can hold the choices). At most QUOTE_CAP characters is
+def first_paragraph(text):
+    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line. At most QUOTE_CAP characters is
     printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then MORE. With no sentence end inside that
     limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
     sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. MORE is added whenever text is
     left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
     body = str(text or "").strip()
     first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
-    flat = " ".join((body if all_paragraphs else first).split())
-    left_out = MORE if rest.strip() and not all_paragraphs else ""
+    flat = " ".join(first.split())
+    left_out = MORE if rest.strip() else ""
     if len(flat) <= QUOTE_CAP:
         return flat + left_out
     spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
@@ -259,12 +258,6 @@ def thread_state(thread, now):
     return idle if status == "completed" else "%s, %s" % (status, idle)
 
 
-def links_of(question):
-    """The links a question card carries (`request.links`: label and url), ready to print after its text."""
-    found = [link(l.get("label") or "link", l.get("url")) for l in (question.get("request") or {}).get("links") or [] if l.get("url")]
-    return " · " + " · ".join(found) if found else ""
-
-
 def pull_requests(thread):
     """A lead's open pull requests as links; the bare count when T3 gives no numbered pull request."""
     found = [link("#%s" % p["number"], p.get("url")) for p in thread.get("pullRequests") or [] if p.get("state") == "open" and p.get("number")]
@@ -327,12 +320,6 @@ def parse_open_items(raw):
     return items, True, None
 
 
-def item_age(item, now):
-    """The age of an open item from its firstSeen, or None when that does not read."""
-    seen = parse_open_item_time(item.get("firstSeen"))
-    return span(now - seen) if seen is not None else None
-
-
 def open_item_order(pair):
     """Oldest first-seen first; an item whose firstSeen does not read sorts last; ties by key."""
     key, item = pair
@@ -341,9 +328,10 @@ def open_item_order(pair):
 
 
 def match_open_item(items, kind, run_id):
-    """The item of this kind for this run, joined by run id. Several items for one run: the oldest first-seen wins."""
+    """(key, item) of the item of this kind for this run, joined by run id, or None. Several items for one run: the oldest first-seen wins.
+    The key is the dict key, so a join by key matches the parser even when an item omits its own `key` field."""
     found = [pair for pair in items.items() if pair[1].get("kind") == kind and pair[1].get("runId") == run_id] if run_id else []
-    return min(found, key=open_item_order)[1] if found else None
+    return min(found, key=open_item_order) if found else None
 
 
 def finished_lead(items, thread_id):
@@ -363,15 +351,6 @@ def owner_label(owner, by_id, extra, coordinator):
     if thread:
         return link(thread.get("title") or text, thread.get("link"))
     return text
-
-
-def open_item_line(key, item, now, by_id, extra, coordinator):
-    kind = one_line(item["kind"], 40)
-    age = item_age(item, now) or "unknown"
-    step = one_line(item.get("lastStep") or "unknown", 40)
-    who = owner_label(item.get("owner"), by_id, extra, coordinator)
-    card = ", carded" if item.get("carded") is True else ""
-    return "%s `%s` — age %s, step %s, told %s%s" % (kind, one_line(key, 120), age, step, who, card)
 
 
 AGENT_GATE_LIMIT = timedelta(hours=4)  # an agent gate waits this long before it is Stuck
@@ -430,8 +409,8 @@ def summary_entries(oi_entries, folds, paused, open_items, now):
     folded = {}
     for card_run, gate_key in folds.items():
         gate = gates.get(gate_key)
-        if card_run in cards and gate is not None and gate.get("mover") in ("owner", None):
-            folded[card_run] = gate_key
+        if gate is not None and gate.get("mover") in ("owner", None):
+            folded[card_run] = gate_key  # folded_cards (step 3) leaves the card out of the list, so it need not be in `cards`
     fold_onto = {}
     for card_run, gate_key in folded.items():
         fold_onto.setdefault(gate_key, []).append(card_run)
@@ -448,10 +427,11 @@ def summary_entries(oi_entries, folds, paused, open_items, now):
         row["section"] = section_for(row, now)
         rows.append(row)
     for run in paused:
-        item = match_open_item(open_items, "paused-run", run.get("runId"))
-        if run.get("runId") in gate_runs or (item is not None and item.get("key") in card_items):
+        found = match_open_item(open_items, "paused-run", run.get("runId"))
+        if run.get("runId") in gate_runs or (found is not None and found[0] in card_items):
             continue
-        row = {"kind": "paused", "runId": run["runId"], "name": run_name(run), "startedAt": run.get("startedAt"), "item": item, "folds": []}
+        row = {"kind": "paused", "runId": run["runId"], "name": run_name(run), "startedAt": run.get("startedAt"),
+               "item": found[1] if found else None, "folds": []}
         row["section"] = section_for(row, now)
         rows.append(row)
     return rows
