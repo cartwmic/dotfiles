@@ -505,6 +505,47 @@ class RunnerChildrenAndFixtures(unittest.TestCase):
                 rows = read_all_rows(out)
                 self.assertEqual([(row["test_id"], row["result"]) for row in rows], [("suite_a/test_probe.py::test_probe.Probe.test_body", "passed")])
 
+    def _ci_par_parent_leaves_no_file_of_its_own(self, script, args):
+        # Rule step 5 (b) and (c): the parent imports unittest, runs no test and forks its children outside any test.
+        # Only the children may write row files. The parent's pid is the Popen pid, read from outside the process.
+        root = tempfile.mkdtemp(prefix="noskip-hook-parent-root-")
+        Path(root, "suite_a").mkdir()
+        Path(root, "suite_a", "test_two.py").write_text(
+            "import unittest\n\n\nclass Two(unittest.TestCase):\n"
+            "    def test_a(self):\n        pass\n\n"
+            "    def test_b(self):\n        pass\n",
+            encoding="utf-8",
+        )
+        hook = hook_copy(root)
+        out = tempfile.mkdtemp(prefix="noskip-hook-parent-out-")
+        env = clean_env()
+        env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out})
+        proc = subprocess.Popen([sys.executable, str(ROOT / "scripts" / script), *args], cwd=root, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, stderr = proc.communicate(timeout=300)
+        self.assertEqual(proc.returncode, 0, stderr)
+        files = sorted(Path(out, "test-results").glob("py-*.jsonl"))
+        self.assertTrue(files, "no child row file: the children recorded nothing")
+        self.assertFalse([path.name for path in files if path.name.startswith(f"py-{proc.pid}-")], proc.pid)
+        for path in files:
+            lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(lines[0].get("kind"), "start", path.name)
+            self.assertNotEqual(lines[0].get("pid"), proc.pid, path.name)
+            self.assertEqual(lines[-1].get("kind"), "totals", path.name)
+        rows = read_all_rows(out)
+        self.assertEqual(sorted(row["test_id"] for row in rows),
+                         ["suite_a/test_two.py::test_two.Two.test_a", "suite_a/test_two.py::test_two.Two.test_b"])
+        self.assertTrue(all(row["result"] == "passed" for row in rows), rows)
+
+    def test_the_ci_par_suites_parent_leaves_no_file_of_its_own(self):
+        # Rule step 5 (b): the ci-par-suites.py parent (scripts/ci-par-suites.py:30 imports unittest) writes no row file.
+        self._ci_par_parent_leaves_no_file_of_its_own("ci-par-suites.py", ["2", "suite_a"])
+
+    def test_the_ci_par_fork_parent_leaves_no_file_of_its_own(self):
+        # Rule step 5 (c): the ci-par-fork.py parent (scripts/ci-par-fork.py:24 imports unittest) writes no row file.
+        # parts 0 forks one child per test id, so this case has two children, not one.
+        self._ci_par_parent_leaves_no_file_of_its_own("ci-par-fork.py", ["suite_a", "test*.py", "0", "2", "two"])
+
 
 ENDED_EXIT = (
     "import os\nimport unittest\n\n\nclass Ended(unittest.TestCase):\n"
