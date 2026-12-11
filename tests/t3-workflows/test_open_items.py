@@ -473,5 +473,101 @@ class EndedRuns(OpenItems):
         self.assertNotIn("status unknown", r.stdout)
 
 
+def ago(hours):
+    """An ISO UTC time this many hours before now, in the form T3 and the ask rows use."""
+    import datetime
+    stamp = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class Measures(unittest.TestCase):
+    """open-items --measures: the live primary, and --baseline from workflows.jsonl. Shares the fake t3 and helpers of OpenItems."""
+    setUp = OpenItems.setUp
+    fixture_with = OpenItems.fixture_with
+    run_open_items = OpenItems.run_open_items
+    log_rows = OpenItems.log_rows
+
+    def aged(self, question, hours):
+        question["askedAt"] = ago(hours)
+        return question
+
+    def primary(self, *questions, ended=None, faults=None, env_extra=None):
+        self.fixture_with(all_items=list(questions), ended=ended, faults=faults)
+        r = self.run_open_items(args=["--measures", "--json"], env_extra=env_extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["primary"]
+
+    def test_fresh_complete_and_agent_and_ended_gates_are_not_missed(self):
+        fresh = self.aged(gate("approve-plan", "run-fresh", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/f"}]), 1)
+        agent = self.aged(gate("repair-stop-gaps-r1", "run-agent", "Stop?", PLAN_CHOICES), 5)
+        gone = self.aged(gate("approve-plan", "run-gone", "Plan?", PLAN_CHOICES), 5)
+        p = self.primary(fresh, agent, gone, ended={"cancelled": [{"runId": "run-gone", "status": "cancelled"}]})
+        self.assertEqual((p["missed_count"], p["table_missing"], p["no_row"]), (0, False, 0))
+
+    def test_an_uncarded_listed_gate_with_its_link_is_not_missed(self):
+        listed = self.aged(gate("approve-merge", "run-m", "Merge?", MERGE_CHOICES, links=[{"label": "PR", "url": "https://example.test/pr"}]), 6)
+        self.assertEqual(self.primary(listed)["missed_count"], 0)
+
+    def test_a_page_backed_gate_with_no_link_older_than_4h_is_missed_and_13h_is_flagged(self):
+        bare = self.aged(gate("approve-plan", "run-bare", "Plan?", PLAN_CHOICES), 13)
+        p = self.primary(bare)
+        self.assertEqual([(m["key"], m["reason"], m["flag_12h"]) for m in p["missed"]], [("run-bare:approve-plan", "page-backed gate with no link", True)])
+        self.assertEqual(p["max_age_h"], 13.0)
+
+    def test_a_malformed_owner_question_is_counted_not_dropped(self):
+        p = self.primary({"runId": "run-junk", "name": "approve-plan", "askedAt": ago(5)})
+        self.assertEqual([(m["key"], m["reason"]) for m in p["missed"]], [(None, "malformed question (omitted from Main's list)")])
+
+    def test_a_card_is_never_counted_and_a_missing_table_exits_zero_and_says_so(self):
+        card_q = card("k-1", "Pick one.", run_id="run-card")
+        card_q["askedAt"] = ago(20)
+        self.fixture_with(all_items=[card_q])
+        r = self.run_open_items(args=["--measures"], env_extra={"GATE_MOVERS_PATH": str(self.tmp / "no-table.json")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Table missing: yes", r.stdout)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "measures")
+
+    def test_a_failed_status_read_is_counted_and_flagged_unknown(self):
+        listed = self.aged(gate("approve-merge", "run-m", "Merge?", MERGE_CHOICES, links=[{"label": "PR", "url": "https://example.test/pr"}]), 1)
+        p = self.primary(listed, faults={"status:cancelled": {"exit": 2, "stderr": "boom\n"}})
+        self.assertEqual(p["status_unknown"], 1)
+
+    def workflows(self, rows):
+        state = self.tmp / "state"
+        (state / "agent-ops").mkdir(parents=True, exist_ok=True)
+        (state / "agent-ops" / "workflows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return {"XDG_STATE_HOME": str(state)}
+
+    def test_baseline_leaves_open_change_and_merge_gate_asks_open_and_closes_answered_and_cancelled(self):
+        def row(utc_hours, **fields):
+            return dict({"utc": ago(utc_hours), "workflow": "change", "stage": "ask-owner"}, **fields)
+        # Rows in the order they were written (oldest first, as workflows.jsonl is appended).
+        rows = [
+            row(5, run="change-open", outcome="ask-notified", ask="approve-plan", mover="owner"),
+            dict(row(5, run="https://example.test/pr/1", outcome="ask-notified", ask="approve-merge", mover="owner"), workflow="merge-gate"),
+            row(5, run="change-o", outcome="ask-notified", ask="plan-blockers-o1", mover="owner"),
+            row(5, run="change-cancelled", outcome="ask-notified", ask="approve-plan", mover="owner"),
+            row(5, run="change-answered", outcome="ask-notified", ask="approve-plan", mover="owner"),
+            row(4.5, run="change-answered", outcome="ask-answered", ask="approve-plan", choice="approve"),
+            row(5, run="change-ended", outcome="ask-notified", ask="repair-stop-gaps-r1", mover="agent"),
+            row(4, run="change-ended", outcome="run-end-notified", runOutcome="completed"),
+        ]
+        env = self.workflows(rows)
+        self.fixture_with(all_items=[], ended={"cancelled": [{"runId": "x1", "status": "cancelled", "title": "change change-cancelled", "startedAt": ago(6)}]})
+        r = self.run_open_items(args=["--measures", "--baseline", "--days", "8", "--json"], env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        b = json.loads(r.stdout)["baseline"]
+        self.assertEqual(b["answered"], 1)
+        self.assertEqual(b["ended_without_answer"], 2, "change-cancelled (T3 says cancelled) and change-ended's agent ask (its run-end row) are kept apart")
+        self.assertEqual(b["owner_open_over_4h"], 3, "change-open and the merge-gate PR ask stay open, not read as ended; so does change-o")
+        self.assertEqual(b["omitted_by_old_list"], 1, "only plan-blockers-o1 is not an old-list name")
+
+    def test_argument_combinations_that_do_not_make_sense_are_usage_errors(self):
+        for args in (["--days", "3"], ["--baseline"], ["--match", "--json"], ["--measures", "--baseline", "--days", "0"]):
+            r = self.run_open_items(args=args)
+            self.assertEqual(r.returncode, 64, (args, r.stderr))
+        self.assertEqual(self.log_rows()[-1]["outcome"], "usage-error")
+
+
 if __name__ == "__main__":
     unittest.main()
