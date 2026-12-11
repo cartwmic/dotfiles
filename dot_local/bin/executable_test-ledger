@@ -363,6 +363,11 @@ def decide(args, run, result, entries):
         return 0 if result["pass"] else 1
 
     # gate
+    if run.get("pr") is None and not isinstance(run.get("suites"), list):
+        # A full run with no PR has no PR to post on: it never posts, pass or fail (r12 design 5).
+        # The line goes to stderr; stdout stays one JSON object.
+        result["no_skip_status"] = "not posted (run has no PR)"
+        print("no-skip-status: not posted (run has no PR)", file=sys.stderr)
     if not result["pass"]:
         result["gate"] = "blocked"
         emit(result)
@@ -386,11 +391,8 @@ def decide(args, run, result, entries):
         emit(result)
         return 1
     if run.get("pr") is None and result["silent_suites"] is not None:
-        # A full run with no PR has no PR to post on: it posts nothing and exits by the verdict (r12 design 5).
-        # The line goes to stderr; stdout stays one JSON object.
+        # The status line was printed above; a full run with no PR exits by the verdict and posts nothing.
         result["gate"] = "passed: no status is posted, the run has no PR"
-        result["no_skip_status"] = "not posted (run has no PR)"
-        print("no-skip-status: not posted (run has no PR)", file=sys.stderr)
         emit(result)
         return 0
     if not realpath.get("drop") and realpath.get("checked") is False:

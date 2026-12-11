@@ -408,6 +408,24 @@ class GateCli(unittest.TestCase):
         self.assertEqual(out["no_skip_status"], "not posted (run has no PR)")
         self.assertIn("run_id=" + RUN, out["commit_line"])
 
+    def test_failing_full_run_with_no_pr_prints_the_line_exits_1_and_calls_no_gh(self):
+        self.job("j1", [("tests/kgate/test_k.py::T.x", "skipped")])
+        doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate"])
+        doc["pr"] = None
+        gh_log = Path(self.tmp.name) / "gh.log"
+        fake = Path(self.tmp.name) / "gh"
+        fake.write_text('#!/bin/sh\necho "$*" >> "%s"\n' % gh_log, encoding="utf-8")
+        fake.chmod(0o755)
+        self.env = dict(self.env, NOSKIP_GH=str(fake))
+        run = self.write("run.json", json.dumps(doc))
+        proc = subprocess.run([sys.executable, str(CLI), "gate", "--run", run, "--today", "2026-12-10",
+                               "--approvals", self.write("approvals.jsonl", "")],
+                              capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("no-skip-status: not posted (run has no PR)", proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["gate"], "blocked")
+        self.assertFalse(gh_log.exists())
+
     def test_full_run_with_no_pr_and_a_silent_suite_still_exits_1(self):
         self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
         doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate", "tests/quiet"])
