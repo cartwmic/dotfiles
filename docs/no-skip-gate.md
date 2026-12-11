@@ -18,7 +18,7 @@ The Python hook (`dot_local/share/test-ledger/hook/sitecustomize.py`) writes one
 
 The last line is a totals line, `{"kind": "totals", "rows": N}`, where N is the number of row lines before it. A file with no totals line, or with a different count, is refused.
 
-JS test files write rows too, from their junit reports. The wrappers `hook/bin/node` and `hook/bin/bun` (logic in `hook/jswrap.py`) put a junit reporter beside the normal one for a test run (`node ... --test`, `bun test`), and write `test-results/js-<pid>.start` first: `{"root": <the pod's tree>, "files": [the test files named]}`. The program's junit file is `js-<pid>.xml`. `ledger.py` (`read_js_rows`) pairs the two and turns each junit `<testcase>` into one row, `test_id` `<file relative to root>::<classname> > <name>`. A `skipped` child is `skipped` (its message is the reason); a `failure` or `error` child is `failed`. A named file with no case gets `<file>::(no test cases)`, `skipped`. A missing or unparseable xml gives `<file>::(no junit output)`, `unrecorded`, which counts as not run. The bun junit layout is not yet checked on a cluster node.
+JS test files write rows too, from their junit reports. The wrappers `hook/bin/node` and `hook/bin/bun` (logic in `hook/jswrap.py`) put a junit reporter beside the normal one for a test run (`node ... --test`, `bun test`), and write `test-results/js-<pid>.start` first: `{"root": <the pod's tree>, "files": [the test files named]}`. The program's junit file is `js-<pid>.xml`. `ledger.py` (`read_js_rows`) pairs the two and turns each junit `<testcase>` into one row, `test_id` `<file relative to root>::<classname> > <name>`. A `skipped` child is `skipped` (its message is the reason); a `failure` or `error` child is `failed`. A named file with no case gets `<file>::(no test cases)`, `skipped`. A missing or unparseable xml gives `<file>::(no junit output)`, `unrecorded`, which counts as not run. The bun junit layout is not checked on a cluster node yet: proof P3 (the stop-checks, including one pod with no bun on `PATH`) has not been run.
 
 `test-ledger run` puts the hook on each node's command (`runner.py` `node_command`): it copies `ledger.py`, the hook and the wrappers into `<tree>/.no-skip-hook/`, and sets `NOSKIP_ROOT`, `PYTHONPATH` and a `PATH` with the wrappers first. The rows are read from the job's output folder.
 
@@ -121,8 +121,8 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 
 ## Limits
 
-- A `--suites` run is the bare command: it skips `ci-linux.sh`'s setup (`PYTHONPYCACHEPREFIX`, the offline `PATH`, `DOTFILES_TEST_SOURCE_DIR`, the node and npm setup, the shared `KGATE_SCRIPT` render). A suite that needs that setup may skip or fail on every node in a `--suites` run but not in a full run. Check P5 in the PR measures it; this change does not patch it.
-- The node limit and SIGTERM cancel are unit-tested with a fake kgate. They are not yet shown on a cluster node.
+- A `--suites` run is the bare command: it skips `ci-linux.sh`'s setup (`PYTHONPYCACHEPREFIX`, the offline `PATH`, `DOTFILES_TEST_SOURCE_DIR`, the node and npm setup, the shared `KGATE_SCRIPT` render). A suite that needs that setup may skip or fail on every node in a `--suites` run but not in a full run. Proof P5 (the `--suites` rows against the full run's rows on a cluster node) has not been run, so this gap is not measured yet. This change does not patch it.
+- The node limit and SIGTERM cancel are unit-tested with a fake kgate. They have not been shown on a cluster node: proof P4 has not been run.
 - A test that fails only in the cluster full run is not blocked by any merge path.
 - A test that passes only on GitHub CI and on no cluster node counts as not run.
 - The approvals file is local and an agent could edit it. That can only keep entries already on main alive; it cannot add one.

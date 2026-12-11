@@ -119,6 +119,31 @@ class Outcomes(unittest.TestCase):
             runner.classify(False, 64, None)
         self.assertEqual(err.exception.code, 3)
 
+    def test_a_sentinel_saying_exit_64_is_done_and_does_not_abort_the_run(self):
+        # The suite's own 64 is passed on as its exit; only kgate's 64 (no sentinel) refuses the run.
+        self.assertEqual(runner.classify(False, 0, {"exit": 64}), ("done", 64))
+        self.assertEqual(runner.classify(False, 64, {"exit": 64}), ("done", 64))
+
+
+class SentinelRunId(unittest.TestCase):
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="runner-state-")
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self.folder = os.path.join(self.state, "kgate-1-2.out", "test-results")
+        os.makedirs(self.folder)
+
+    def write_sentinel(self, run_id):
+        with open(os.path.join(self.folder, "node-done.json"), "w", encoding="utf-8") as f:
+            json.dump({"run_id": run_id, "node": "n1", "exit": 0}, f)
+
+    def test_a_sentinel_from_another_run_is_ignored(self):
+        self.write_sentinel("A-FOREIGN-RUN")
+        self.assertIsNone(runner.read_sentinel(self.state, "kgate-1-2", "MINE"))
+
+    def test_a_sentinel_with_this_run_id_is_read(self):
+        self.write_sentinel("MINE")
+        self.assertEqual(runner.read_sentinel(self.state, "kgate-1-2", "MINE")["exit"], 0)
+
 
 class Pieces(unittest.TestCase):
     def setUp(self):

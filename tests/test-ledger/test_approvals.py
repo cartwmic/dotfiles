@@ -399,6 +399,16 @@ class GateCli(unittest.TestCase):
         self.assertIn("ts", row)
         self.assertIn("list_size", row)
 
+    def test_the_commit_line_is_written_into_the_run_file_on_disk_after_gate(self):
+        self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
+        doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate"])
+        doc["pr"] = None
+        code, out = self.gate(doc)
+        self.assertEqual(code, 0)
+        on_disk = json.loads((Path(self.tmp.name) / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["commit_line"], out["commit_line"])
+        self.assertIn("run_id=" + RUN, on_disk["commit_line"])
+
     def test_full_run_with_no_pr_that_passes_posts_nothing_and_exits_0(self):
         self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
         doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate"])
