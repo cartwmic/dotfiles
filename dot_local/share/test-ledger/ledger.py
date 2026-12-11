@@ -77,9 +77,9 @@ def _is_real_path_decorator(dec):
 
 
 def real_path_names(source):
-    """Qualified names (Class.func) of the functions in a Python source text that carry @real_path or @real_path().
+    """Qualified names (Class.func) of the test functions in a Python source text that carry @real_path or @real_path().
 
-    Static: the source is parsed, no test runs. Counts the decorator by its name only; the lint in
+    Static: the source is parsed, no test runs. A function nested inside another function is not counted. Counts the decorator by its name only; the lint in
     tests/test-ledger/test_real_path_lint.py rejects every other spelling in tests/.
     """
     tree = ast.parse(source)
@@ -92,12 +92,16 @@ def real_path_names(source):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
                 _is_real_path_decorator(dec) for dec in node.decorator_list):
             parts = [node.name]
+            nested = False  # a function defined inside a function is a helper, not a test the runner collects
             cur = parents.get(node)
             while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    nested = True
                 if isinstance(cur, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                     parts.append(cur.name)
                 cur = parents.get(cur)
-            names.append(".".join(reversed(parts)))
+            if not nested:
+                names.append(".".join(reversed(parts)))
     return sorted(names)
 
 

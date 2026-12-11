@@ -73,6 +73,11 @@ class Names(unittest.TestCase):
     def test_names_are_qualified_by_class(self):
         self.assertEqual(ledger.real_path_names(TWO_MARKS), ["T.test_browser_a", "T.test_browser_b"])
 
+    def test_a_function_nested_in_a_function_is_not_counted(self):
+        text = ("from real_path import real_path\n\n\nclass T:\n    def test_outer(self):\n"
+                "        @real_path\n        def helper(self):\n            pass\n")
+        self.assertEqual(ledger.real_path_names(text), [])
+
     def test_count_matches_names(self):
         self.assertEqual(ledger.count_real_path(TWO_MARKS), 2)
         self.assertEqual(ledger.count_real_path(ONE_MARK), 1)
