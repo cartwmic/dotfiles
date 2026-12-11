@@ -76,6 +76,16 @@ def read_all_rows(out):
     return rows
 
 
+def assert_complete_run(testcase, out, expected):
+    """One or more row files, each ending in a totals line (so none is ended early), and exactly the expected (test_id, result) rows."""
+    files = sorted(Path(out, "test-results").glob("py-*.jsonl"))
+    testcase.assertTrue(files, "no row file")
+    for path in files:
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        testcase.assertEqual(lines[-1].get("kind"), "totals", path.name)
+    testcase.assertEqual(sorted((row["test_id"], row["result"]) for row in read_all_rows(out)), sorted(expected))
+
+
 class HookRows(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -270,6 +280,7 @@ class HookInvisible(unittest.TestCase):
         hooked = probe("hooked.jsonl", env)
         self.assertEqual(len(plain), 3)
         self.assertEqual(hooked, plain)
+        assert_complete_run(self, out, [("probe_mod.py::probe_mod.Probe.test_body", "passed")])
         self.assertFalse(any(value and value.startswith(str(hook)) for _, value in hooked), hooked)
 
     def test_a_node_started_twice_inside_a_test_leaves_every_row(self):
@@ -446,6 +457,7 @@ class RunnerChildrenAndFixtures(unittest.TestCase):
         hooked = [json.loads(line) for line in hooked_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(plain), 3)
         self.assertEqual(hooked, plain)
+        assert_complete_run(self, out, [("probe_mod.py::probe_mod.Probe.test_body", "passed")])
         wrapper_dir = os.path.realpath(str(hook / "bin"))
         self.assertFalse(any(value and os.path.realpath(value).startswith(wrapper_dir) for _, value in hooked), hooked)
 
@@ -552,32 +564,81 @@ class EndedEarly(unittest.TestCase):
         self.assertEqual(rows.ended_early[0]["last_test"], "between tests")
 
 
+NONODE_PROBE = (
+    "import json, os, shutil, unittest\n\n"
+    "SEEN = {'import': shutil.which('node')}\n\n\n"
+    "class Probe(unittest.TestCase):\n"
+    "    @classmethod\n"
+    "    def setUpClass(cls):\n"
+    "        SEEN['setUpClass'] = shutil.which('node')\n\n"
+    "    def test_body(self):\n"
+    "        SEEN['body'] = shutil.which('node')\n"
+    "        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seen.json'), 'w', encoding='utf-8') as f:\n"
+    "            json.dump(SEEN, f)\n"
+)
+
+
 class NoRealNode(unittest.TestCase):
     """Cause 2 with no real node: when the wrapper folder is the only PATH entry, shutil.which("node") is None at import time,
-    in setUpClass and in a test body. The check the hook's PATH strip must give (test_hook.py, cause 2)."""
+    in setUpClass and in a test body. The wrapper is a real executable named node (hook_copy lays it out that way), so without the
+    PATH strip which("node") finds it. The control shows that: with the strip taken out, the probe sees the wrapper."""
 
-    def test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry(self):
-        probe = (
-            "import json, os, shutil, unittest\n\n"
-            "SEEN = {'import': shutil.which('node')}\n\n\n"
-            "class Probe(unittest.TestCase):\n"
-            "    @classmethod\n"
-            "    def setUpClass(cls):\n"
-            "        SEEN['setUpClass'] = shutil.which('node')\n\n"
-            "    def test_body(self):\n"
-            "        SEEN['body'] = shutil.which('node')\n"
-            "        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seen.json'), 'w', encoding='utf-8') as f:\n"
-            "            json.dump(SEEN, f)\n"
-        )
+    def run_probe(self, strip):
         root = tempfile.mkdtemp(prefix="noskip-hook-nonode-root-")
         out = tempfile.mkdtemp(prefix="noskip-hook-nonode-out-")
-        Path(root, "nonode_mod.py").write_text(probe, encoding="utf-8")
+        Path(root, "nonode_mod.py").write_text(NONODE_PROBE, encoding="utf-8")
+        hook = hook_copy(root)
+        if not strip:
+            site = hook / "sitecustomize.py"
+            text = site.read_text(encoding="utf-8")
+            self.assertEqual(text.count("    _strip_wrappers()\n"), 1)
+            site.write_text(text.replace("    _strip_wrappers()\n", "    pass\n"), encoding="utf-8")
         env = clean_env()
-        env.update({"PYTHONPATH": str(HOOK), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PATH": str(HOOK / "bin")})
+        env.update({"PYTHONPATH": str(hook), "NOSKIP_ROOT": root, "NOSKIP_OUT": out, "PATH": str(hook / "bin")})
         done = subprocess.run([sys.executable, "-m", "unittest", "nonode_mod"], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+        return root, out, done
+
+    def test_every_probe_is_none_when_the_wrapper_folder_is_the_only_path_entry(self):
+        root, out, done = self.run_probe(strip=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(Path(root, "seen.json").read_text(encoding="utf-8")),
                          {"import": None, "setUpClass": None, "body": None})
+        assert_complete_run(self, out, [("nonode_mod.py::nonode_mod.Probe.test_body", "passed")])
+
+    def test_without_the_strip_the_probe_finds_the_wrapper(self):
+        # Control: the same run with the PATH strip taken out. Each probe then sees the wrapper, so the case above has teeth.
+        root, _out, done = self.run_probe(strip=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        seen = json.loads(Path(root, "seen.json").read_text(encoding="utf-8"))
+        self.assertTrue(all(value and value.endswith("node") for value in seen.values()), seen)
+
+
+KB_FIXTURE = (
+    "import os\nimport signal\nimport unittest\n\n\nclass Interrupted(unittest.TestCase):\n"
+    "    def test_a(self):\n        pass\n\n"
+    "    def test_b(self):\n        os.kill(os.getpid(), signal.SIGINT)\n\n"
+    "    def test_c(self):\n        pass\n"
+)
+
+
+class InterruptedRun(unittest.TestCase):
+    """A KeyboardInterrupt in the middle of test_b. unittest still calls stopTest, so test_b gets an unrecorded row with the reason
+    "interrupted". It then calls stopTestRun in a finally, which used to write a totals line, so the file looked complete and
+    test_c had no row at all. An interrupted run now gets no totals line: the reader reads the file as ended early, and the gate
+    fails it by name. The atexit writer is kept only for a test still in progress at exit (it writes no totals then)."""
+
+    def test_an_interrupted_run_is_ended_early_and_its_test_is_not_a_pass(self):
+        out, done = run_module({"interrupted_mod.py": KB_FIXTURE}, "interrupted_mod")
+        folder = Path(out, "test-results")
+        files = sorted(folder.glob("py-*.jsonl"))
+        self.assertEqual(len(files), 1, done.stderr)
+        lines = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertNotEqual(lines[-1].get("kind"), "totals", lines)
+        rows = ledger.read_job_rows(str(folder))
+        self.assertEqual(len(rows.ended_early), 1, rows.ended_early)
+        self.assertEqual(sorted((r["test_id"], r["result"], r["reason"]) for r in rows),
+                         [("interrupted_mod.py::interrupted_mod.Interrupted.test_a", "passed", ""),
+                          ("interrupted_mod.py::interrupted_mod.Interrupted.test_b", "unrecorded", "interrupted")])
 
 
 if __name__ == "__main__":
