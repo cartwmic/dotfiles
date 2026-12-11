@@ -75,3 +75,22 @@ def linux_suites(text, tree_root):
     for m in re.finditer(r"unittest discover -s (\S+)(?: -p (\S+))?", sh):
         specs.append((_folder(tree_root, m.group(1)), m.group(2) or "test*.py"))
     return specs
+
+
+JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+
+
+def _test_files(words):
+    return [w.strip("'\"") for w in words.split() if ".test." in w and w.strip("'\"").endswith(JS_SUFFIXES)]
+
+
+def js_runs(text):
+    """[(runner, [file...])] for each `node ... --test FILES` and `bun test FILES` command of scripts/ci-linux.sh, in file order.
+    The files are the words after --test (node) or after `test` (bun) that are JS test files. A command with no test file is dropped."""
+    sh = uncommented(text).replace("\\\n", " ")
+    runs = []
+    for m in re.finditer(r"\bnode\b[^\n;&|>]*?\s--test(?=\s)([^\n;&|>]*)", sh):
+        runs.append(("node", _test_files(m.group(1))))
+    for m in re.finditer(r"\bbun test\b([^\n;&|>]*)", sh):
+        runs.append(("bun", _test_files(m.group(1))))
+    return [(runner, files) for runner, files in runs if files]

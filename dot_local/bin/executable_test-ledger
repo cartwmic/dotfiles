@@ -27,11 +27,10 @@ Both judge and gate write the judged commit line into the run file as commit_lin
 A full run with no PR (pr null) that passes posts nothing and exits 0; it prints no-skip-status: not posted to stderr.
 
 `test-ledger run` writes RUNFILE (dot_local/share/test-ledger/runner.py; it runs the hook on each node through `kgate nodes`).
-Not built yet: the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the suite-scope check, the approval-record
-writes (merge-gate writes them), the no-skip/passed status post, the merge-gate hook-up and the workflows.jsonl row.
-The per-node job log line is built (hook/node_line.py).
-The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py)
-and reads KGATE_OUT when NOSKIP_OUT is unset, but no cluster job sets NOSKIP_ROOT or PYTHONPATH yet, so nothing records.
+Not built yet: the suite-scope check (a full run refuses until it is), the approval-record writes (merge-gate writes them) and the
+merge-gate hook-up. Built: the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}, logic in hook/jswrap.py), the Python
+recording hook (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py), the per-node line
+(hook/node_line.py) and the run command, which puts the hook on every node's command (`test-ledger run`).
 """
 import argparse
 import datetime
@@ -76,11 +75,7 @@ def read_node_rows(run):
         if ledger.is_missing(job):
             continue
         folder = os.path.join(state_root(), f"{job['job_id']}.out", "test-results")
-        rows = []
-        for path in sorted(glob.glob(os.path.join(folder, "py-*.jsonl"))):
-            with open(path, encoding="utf-8") as f:
-                rows.extend(ledger.read_rows(f.read(), path))
-        node_rows[job["node"]] = rows
+        node_rows[job["node"]] = ledger.read_job_rows(folder)
     return node_rows
 
 
@@ -234,8 +229,9 @@ def run_main(argv):
         merge_base = runner.fetch_commit(clone, args.remote, sha, args.pr)
         ship_hook(clone)
         run_list, suites = runner.run_list_for(clone, args.suites)
+        js_list = runner.js_list_for(clone, suites) if suites != "all" else []
         run_id = str(uuid.uuid4())
-        doc = runner.run_suites(args.kgate, clone, run_id, sha, run_list, suites, state_root())
+        doc = runner.run_suites(args.kgate, clone, run_id, sha, run_list, suites, state_root(), js_list=js_list)
         doc.update({"commit": sha, "pr": args.pr, "merge_base": merge_base, "caller": args.caller,
                     "wall_s": round(time.monotonic() - started, 1)})
         runner.write_atomic(args.out, doc)

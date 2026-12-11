@@ -10,6 +10,7 @@ wall_s, started, ended}. Job states: done | timeout | not_scheduled | unavailabl
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 import uuid
@@ -77,13 +78,34 @@ def fetch_commit(clone, remote, sha, pr=None):
     return merge_base
 
 
-def run_list_for(clone, suites_file=None):
-    """(run_list, suites) from the clone's scripts/ci-linux.sh, or from a --suites file (one folder per line)."""
+def _runlist():
+    """runlist.py, loaded from beside this file (test-ledger's own installed parser, never the PR head's)."""
     import importlib.util
     here = os.path.dirname(os.path.abspath(__file__))
     spec = importlib.util.spec_from_file_location("runlist", os.path.join(here, "runlist.py"))
     runlist = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runlist)
+    return runlist
+
+
+def js_list_for(clone, folders):
+    """[[folder, runner, [file...]]] for a --suites run: the JS test files that scripts/ci-linux.sh runs under each folder, and the
+    runner (node or bun) it runs them with. A --suites run runs them itself, since it does not run ci-linux.sh."""
+    runlist = _runlist()
+    with open(os.path.join(clone, "scripts/ci-linux.sh"), encoding="utf-8") as f:
+        runs = runlist.js_runs(f.read())
+    out = []
+    for folder in folders:
+        for runner_name, files in runs:
+            mine = [name for name in files if name.startswith(folder + "/")]
+            if mine:
+                out.append([folder, runner_name, mine])
+    return out
+
+
+def run_list_for(clone, suites_file=None):
+    """(run_list, suites) from the clone's scripts/ci-linux.sh, or from a --suites file (one folder per line)."""
+    runlist = _runlist()
     if suites_file is None:
         with open(os.path.join(clone, "scripts/ci-linux.sh"), encoding="utf-8") as f:
             try:
@@ -110,12 +132,20 @@ def run_list_for(clone, suites_file=None):
     return [[folder, patterns.get(folder, "test*.py")] for folder in folders], folders
 
 
-def node_command(clone, run_id, node, commit, run_list, suites):
+def js_command(runner_name, files):
+    """The command that runs JS test files as ci-linux.sh does: node with the same strip-types flags, or bun."""
+    words = ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "--test"] if runner_name == "node" else ["bun", "test"]
+    return " ".join(shlex.quote(word) for word in words + list(files))
+
+
+def node_command(clone, run_id, node, commit, run_list, suites, js_list=()):
     """The shell command one node runs, written as a file in the clone. The hook is on PYTHONPATH, and node_line.py wraps the suites,
     prints the node line and writes the node-done sentinel. A full run (suites == "all") runs scripts/ci-linux.sh itself; a --suites
-    run runs unittest discover on each of its folders (it does not run ci-linux.sh's setup: see docs/no-skip-gate.md)."""
+    run runs unittest discover on each of its folders, then the JS test files under them (js_list), without ci-linux.sh's setup:
+    see docs/no-skip-gate.md."""
     body = ["sh scripts/ci-linux.sh"] if suites == "all" else [
-        "python3 -m unittest discover -s %s -p %s" % (folder, pattern) for folder, pattern in run_list]
+        "python3 -m unittest discover -s %s -p %s" % (folder, pattern) for folder, pattern in run_list] + [
+        js_command(runner_name, files) for _folder, runner_name, files in js_list]
     lines = ["NOSKIP_ROOT=\"$(pwd)\"", "export NOSKIP_ROOT", "NOSKIP_RUN_ID=%s" % run_id, "export NOSKIP_RUN_ID",
              "NOSKIP_COMMIT=%s" % commit, "export NOSKIP_COMMIT", "NOSKIP_NODE=%s" % node, "export NOSKIP_NODE",
              "PYTHONPATH=\"$(pwd)/.no-skip-hook\"", "export PYTHONPATH",
@@ -146,21 +176,36 @@ def classify(timed_out, rc, sentinel):
 
 
 def pod_id(log_path):
-    """The kgate job id (kgate-<t0>-<pid>) that kgate printed into its log, or None if it has not printed one yet."""
+    """The kgate job id (kgate-<t0>-<pid>) that kgate printed into its log, or None if it has not printed one yet. Reads the finished
+    job's output (the sentinel's folder is named by it); cancelling does not use it."""
     with open(log_path, encoding="utf-8") as f:
         found = POD.search(f.read())
     return found.group(1) if found else None
 
 
+LISTED = re.compile(r"^(kgate-\d+-\d+) job=\S+ pid=(\d+)", re.M)
+
+
+def job_id_for_pid(kgate, clone, pid):
+    """The id of the running kgate job whose kgate process has this pid, from `kgate cancel --list`; None if it is not listed (yet)."""
+    proc = subprocess.run([kgate, "cancel", "--list"], capture_output=True, text=True, cwd=clone)
+    for found in LISTED.finditer(proc.stdout):
+        if int(found.group(2)) == pid:
+            return found.group(1)
+    return None
+
+
 def cancel_job(kgate, clone, job):
-    """Cancel one started kgate job once: `kgate cancel <id>`. A job whose id is not known yet cannot be cancelled and is not marked."""
+    """Cancel one started kgate job, once: `kgate cancel <id>`, the id found by the pid of the kgate this run spawned. The id is in the
+    registry from the moment the job is queued, so a job that has not printed its pod id is cancelled too. Not listed yet: retried."""
     if job["cancelled"]:
         return
-    if job["job_id"] is None:
-        job["job_id"] = pod_id(job["log"].name)
-    if job["job_id"] is not None:
-        subprocess.run([kgate, "cancel", job["job_id"]], capture_output=True, text=True, cwd=clone)
-        job["cancelled"] = True
+    job_id = job_id_for_pid(kgate, clone, job["proc"].pid)
+    if job_id is None:
+        return
+    job["job_id"] = job_id
+    subprocess.run([kgate, "cancel", job_id], capture_output=True, text=True, cwd=clone)
+    job["cancelled"] = True
 
 
 def read_sentinel(state_root, job_id, run_id):
@@ -176,7 +221,7 @@ def read_sentinel(state_root, job_id, run_id):
 
 
 def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit_s=NODE_LIMIT_S, clock=time.monotonic, sleep=time.sleep,
-               poll_s=1.0, nodes=None):
+               poll_s=1.0, nodes=None, js_list=()):
     """Run the suites on every node. Returns the run file's dict (not yet written). Raises RunError."""
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     t0 = clock()
@@ -193,7 +238,7 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
     for node in nodes:
         cmd_path = os.path.join(cmd_dir, "%s.sh" % node)
         with open(cmd_path, "w", encoding="utf-8") as f:
-            f.write(node_command(clone, run_id, node, commit, run_list, suites))
+            f.write(node_command(clone, run_id, node, commit, run_list, suites, js_list))
         log = open(os.path.join(cmd_dir, "%s.log" % node), "w", encoding="utf-8")
         proc = subprocess.Popen([kgate, "--node", node, "--wait", "2700", "--", "sh", cmd_path], cwd=clone, stdout=log, stderr=subprocess.STDOUT)
         jobs.append({"node": node, "proc": proc, "log": log, "t0": clock(), "job_id": None, "timed_out": False, "cancelled": False,
@@ -206,9 +251,10 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
                     job["job_id"] = pod_id(job["log"].name)
                 rc = job["proc"].poll()
                 if rc is None:
-                    if clock() - job["t0"] > limit_s and not job["timed_out"] and job["job_id"]:
+                    if clock() - job["t0"] > limit_s:
                         job["timed_out"] = True
-                        cancel_job(kgate, clone, job)
+                    if job["timed_out"]:
+                        cancel_job(kgate, clone, job)   # retried at each poll until the registry lists the job
                     continue
                 job["proc"].wait()
                 job["log"].close()

@@ -20,11 +20,20 @@ args = sys.argv[1:]
 state = os.environ["FAKE_STATE"]
 if args[:1] == ["nodes"]:
     print("\n".join(os.environ.get("FAKE_NODES", "a b").split())); sys.exit(0)
+reg = os.path.join(state, "reg")   # the registry `kgate cancel --list` reads: one file per job, named by its id, holding the kgate pid
+os.makedirs(reg, exist_ok=True)
+if args[:2] == ["cancel", "--list"]:
+    for name in sorted(os.listdir(reg)):
+        print("%s job=- pid=%s" % (name, open(os.path.join(reg, name)).read()))
+    sys.exit(0)
 if args[:1] == ["cancel"]:
+    if os.path.exists(os.path.join(reg, args[1])):
+        os.remove(os.path.join(reg, args[1]))
     open(os.path.join(state, "cancelled-" + args[1]), "w").close(); sys.exit(0)
 node = args[args.index("--node") + 1]
 cmd = args[-1]
 job = "kgate-1-%d" % {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}[node]
+open(os.path.join(reg, job), "w").write(str(os.getpid()))
 print("kgate: pod %s on any node" % job, flush=True)
 run_id = re.search(r"NOSKIP_RUN_ID=(\S+)", open(cmd, encoding="utf-8").read()).group(1)
 if node == "a":   # finishes, writes its sentinel, exit 0
@@ -187,19 +196,23 @@ SLEEPING_KGATE = r'''#!/usr/bin/env python3
 import os, sys, time
 args = sys.argv[1:]
 state = os.environ["FAKE_STATE"]
+reg = os.path.join(state, "reg")
+os.makedirs(reg, exist_ok=True)
+if args[:2] == ["cancel", "--list"]:
+    for name in sorted(os.listdir(reg)):
+        print("%s job=- pid=%s" % (name, open(os.path.join(reg, name)).read()))
+    sys.exit(0)
 if args[:1] == ["cancel"]:
     with open(os.path.join(state, "cancels.log"), "a", encoding="utf-8") as f:
         f.write(args[1] + "\n")
+    if os.path.exists(os.path.join(reg, args[1])):
+        os.remove(os.path.join(reg, args[1]))
     sys.exit(0)
 node = args[args.index("--node") + 1]
-print("kgate: pod kgate-7-%d on any node" % ord(node), flush=True)
+# No pod line: the job has not printed its pod id yet. It is still in the registry, so it is cancelled all the same.
+open(os.path.join(reg, "kgate-7-%d" % ord(node)), "w").write(str(os.getpid()))
 time.sleep(60)
 '''
-
-
-def pod_printed(log_path):
-    with open(log_path, encoding="utf-8") as f:
-        return "pod kgate-" in f.read()
 
 
 class TerminatedRun(unittest.TestCase):
@@ -218,11 +231,10 @@ class TerminatedRun(unittest.TestCase):
         self.addCleanup(os.environ.pop, "FAKE_STATE", None)
         clone = os.path.join(fake_dir, "clone")
         os.makedirs(os.path.join(clone, ".no-skip-cmd"))
-        logs = [os.path.join(clone, ".no-skip-cmd", "%s.log" % node) for node in ("a", "b")]
 
         def terminate_once_both_jobs_are_running(_seconds):
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and not all(pod_printed(p) for p in logs):
+            while time.monotonic() < deadline and len(os.listdir(os.path.join(state, "reg"))) < 2:
                 time.sleep(0.05)
             raise runner.Terminated()
 
@@ -232,6 +244,46 @@ class TerminatedRun(unittest.TestCase):
         with open(os.path.join(state, "cancels.log"), encoding="utf-8") as f:
             cancelled = sorted(f.read().split())
         self.assertEqual(cancelled, ["kgate-7-97", "kgate-7-98"])
+
+
+class JsSuites(unittest.TestCase):
+    """A --suites run runs the JS test files of its folders, with the runner ci-linux.sh uses; the list comes from ci-linux.sh's text."""
+
+    def setUp(self):
+        self.tree = Path(tempfile.mkdtemp(prefix="runner-js-"))
+        self.addCleanup(shutil.rmtree, self.tree, True)
+        (self.tree / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/ci-linux.sh", self.tree / "scripts/ci-linux.sh")
+
+    def test_the_real_ci_linux_names_42_js_test_files_in_three_commands(self):
+        runs = runner._runlist().js_runs((ROOT / "scripts/ci-linux.sh").read_text(encoding="utf-8"))
+        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 12), ("node", 28), ("bun", 2)])
+        self.assertEqual(len({f for _name, files in runs for f in files}), 42)
+
+    def test_js_list_for_gives_each_folders_files_with_their_runner(self):
+        js = runner.js_list_for(str(self.tree), ["tests/pi-patches", "dot_pi/private_agent/extensions/goal"])
+        self.assertEqual([(folder, name) for folder, name, _files in js],
+                         [("tests/pi-patches", "node"), ("dot_pi/private_agent/extensions/goal", "bun")])
+        self.assertEqual(js[1][2], ["dot_pi/private_agent/extensions/goal/helpers.test.ts"])
+        for folder, _name, files in js:
+            self.assertTrue(all(f.startswith(folder + "/") for f in files))
+
+    def test_a_suites_node_command_runs_unittest_then_the_js_files_of_its_folders(self):
+        text = runner.node_command(str(self.tree), "RUN-J", "a", "c" * 40, [["tests/x", "test*.py"]], ["tests/x"],
+                                   js_list=[["tests/x", "node", ["tests/x/a.test.mjs"]], ["tests/x", "bun", ["tests/x/b.test.ts"]]])
+        self.assertIn("python3 -m unittest discover -s tests/x -p test*.py", text)
+        self.assertIn("node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/x/a.test.mjs", text)
+        self.assertIn("bun test tests/x/b.test.ts", text)
+
+    def test_job_id_for_pid_finds_the_registry_line_of_that_kgate_process(self):
+        fake_dir = tempfile.mkdtemp(prefix="runner-list-")
+        self.addCleanup(shutil.rmtree, fake_dir, True)
+        kgate = os.path.join(fake_dir, "kgate")
+        with open(kgate, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho 'kgate-1-2 job=- pid=77 node=n age=1s cwd=/x cmd=sh'\necho 'kgate-1-3 job=- pid=78 node=- age=1s cwd=/x cmd=sh'\n")
+        os.chmod(kgate, 0o755)
+        self.assertEqual(runner.job_id_for_pid(kgate, fake_dir, 78), "kgate-1-3")
+        self.assertIsNone(runner.job_id_for_pid(kgate, fake_dir, 79))
 
 
 class RunCommand(unittest.TestCase):
