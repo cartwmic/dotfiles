@@ -125,16 +125,23 @@ class Pieces(unittest.TestCase):
         self.assertIn('PYTHONPATH="$(pwd)/.no-skip-hook"', text)
         self.assertIn("node_line.py -- sh -c 'python3 -m unittest discover -s tests/a -p test*.py; python3 -m unittest discover -s tests/b -p x.py'", text)
 
+    def test_the_node_command_puts_the_hook_bin_first_on_path(self):
+        text = runner.node_command(self.tmp, "RUN-1", "node-x", "c" * 40, [["tests/a", "test*.py"]], "all")
+        self.assertIn('PATH="$(pwd)/.no-skip-hook/bin:$PATH"', text)
+
     def test_a_full_run_runs_ci_linux_itself_inside_the_node_line(self):
         text = runner.node_command(self.tmp, "RUN-1", "node-x", "c" * 40, [["tests/a", "test*.py"]], "all")
         self.assertIn("node_line.py -- sh -c 'sh scripts/ci-linux.sh'", text)
 
-    def test_a_suites_file_gives_its_folders_and_a_missing_one_is_refused(self):
+    def test_a_suites_file_gives_its_folders_with_their_run_list_pattern_and_a_missing_one_is_refused(self):
+        os.makedirs(os.path.join(self.tmp, "scripts"), exist_ok=True)
+        with open(os.path.join(self.tmp, "scripts/ci-linux.sh"), "w", encoding="utf-8") as f:
+            f.write("status=0\npython3 scripts/ci-par.py tests/a:x.py tests/b || status=1\n")
         listing = os.path.join(self.tmp, "suites.txt")
         with open(listing, "w", encoding="utf-8") as f:
             f.write("tests/a\n\ntests/b\n")
         run_list, suites = runner.run_list_for(self.tmp, listing)
-        self.assertEqual(run_list, [["tests/a", "test*.py"], ["tests/b", "test*.py"]])
+        self.assertEqual(run_list, [["tests/a", "x.py"], ["tests/b", "test*.py"]])
         self.assertEqual(suites, ["tests/a", "tests/b"])
         with open(listing, "w", encoding="utf-8") as f:
             f.write("tests/missing\n")
@@ -173,6 +180,52 @@ class Pieces(unittest.TestCase):
             runner.run_suites(kgate, self.tmp, "RUN-T", "c" * 40, [["tests/a", "test*.py"]], "all", os.path.join(state, "kgate"), limit_s=60,
                               clock=lambda: next(ticks), poll_s=0.01, nodes=["c"])
         self.assertTrue(os.path.exists(os.path.join(state, "cancelled-kgate-1-3")))
+
+
+SLEEPING_KGATE = r'''#!/usr/bin/env python3
+import os, sys, time
+args = sys.argv[1:]
+state = os.environ["FAKE_STATE"]
+if args[:1] == ["cancel"]:
+    with open(os.path.join(state, "cancels.log"), "a", encoding="utf-8") as f:
+        f.write(args[1] + "\n")
+    sys.exit(0)
+node = args[args.index("--node") + 1]
+print("kgate: pod kgate-7-%d on any node" % ord(node), flush=True)
+time.sleep(60)
+'''
+
+
+class TerminatedRun(unittest.TestCase):
+    """SIGTERM on `run`: run_suites cancels each started job once. No real signal: the sleep callable raises Terminated."""
+
+    def test_each_started_job_is_cancelled_once_when_the_run_is_terminated(self):
+        fake_dir = tempfile.mkdtemp(prefix="runner-term-")
+        self.addCleanup(shutil.rmtree, fake_dir, True)
+        kgate = os.path.join(fake_dir, "kgate")
+        with open(kgate, "w", encoding="utf-8") as f:
+            f.write(SLEEPING_KGATE)
+        os.chmod(kgate, 0o755)
+        state = os.path.join(fake_dir, "state")
+        os.makedirs(state)
+        os.environ["FAKE_STATE"] = state
+        self.addCleanup(os.environ.pop, "FAKE_STATE", None)
+        clone = os.path.join(fake_dir, "clone")
+        os.makedirs(os.path.join(clone, ".no-skip-cmd"))
+        logs = [os.path.join(clone, ".no-skip-cmd", "%s.log" % node) for node in ("a", "b")]
+
+        def terminate_once_both_jobs_are_running(_seconds):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not all("pod kgate-" in open(p, encoding="utf-8").read() for p in logs):
+                time.sleep(0.05)
+            raise runner.Terminated()
+
+        with self.assertRaises(runner.Terminated):
+            runner.run_suites(kgate, clone, "RUN-TERM", "c" * 40, [["tests/a", "test*.py"]], "all", os.path.join(state, "kgate"),
+                              sleep=terminate_once_both_jobs_are_running, poll_s=0.01, nodes=["a", "b"])
+        with open(os.path.join(state, "cancels.log"), encoding="utf-8") as f:
+            cancelled = sorted(f.read().split())
+        self.assertEqual(cancelled, ["kgate-7-97", "kgate-7-98"])
 
 
 class RunCommand(unittest.TestCase):

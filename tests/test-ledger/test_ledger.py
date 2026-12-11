@@ -181,7 +181,7 @@ class Commit(unittest.TestCase):
             "n2": [row("a::browser", "skipped", "no browser")],
         }, [], TODAY)
         self.assertEqual(out["commit_line"],
-                         "test-ledger: commit=228d982f suites=all nodes=2 nodes_missing=0 ran=3 failed=1 "
+                         "test-ledger: run_id=unknown commit=228d982f suites=all nodes=2 nodes_missing=0 ran=3 failed=1 "
                          "skipped=1 skipped_approved=0 not_run_anywhere=1 silent_suites=unchecked list_size=0 "
                          "job_exit= wall_s=unknown")
 

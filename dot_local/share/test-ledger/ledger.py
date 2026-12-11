@@ -245,6 +245,15 @@ def confirm_entries(raw_entries, approvals, pr, head, run_id, mains, today, merg
     return kept, asks, unconfirmed
 
 
+def is_missing(job):
+    """A job whose node gave no result: any state that is present and not `done` (timeout, not_scheduled, unavailable).
+
+    A job with no state (an older run file) is not missing, so its rows are read as before.
+    """
+    state = job.get("state")
+    return state is not None and state != "done"
+
+
 def silent_suites(run_list, node_rows):
     """Suites on the run list that recorded no rows on any finished node (a full run only).
 
@@ -255,9 +264,11 @@ def silent_suites(run_list, node_rows):
     paths = {row["test_id"].split("::", 1)[0] for rows in node_rows.values() for row in rows}
     silent = []
     for suite in run_list:
-        folder = suite.rstrip("/")
+        # The run file stores each suite as [folder, pattern] (runner.run_list_for); the folder alone is named.
+        name = suite[0] if isinstance(suite, (list, tuple)) else suite
+        folder = name.rstrip("/")
         if not any(p == folder or p.startswith(folder + "/") for p in paths):
-            silent.append(suite)
+            silent.append(name)
     return silent
 
 
@@ -371,14 +382,14 @@ def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset(), silent=Non
         else:
             approved.append({"test_id": test_id, "slug": slug})
 
-    timed_out = [job for job in run.get("jobs", []) if job.get("state") == "timeout"]
+    timed_out = [job for job in run.get("jobs", []) if is_missing(job)]
     job_exit = ",".join(
-        f"{job.get('node')}:{'timeout' if job.get('state') == 'timeout' else job.get('exit')}"
+        f"{job.get('node')}:{job.get('state') if is_missing(job) else job.get('exit')}"
         for job in run.get("jobs", [])
     )
     silent_count = "unchecked" if silent is None else len(silent)
     commit_line = (
-        f"test-ledger: commit={run.get('commit')} suites={run.get('suites')} nodes={len(node_rows)} "
+        f"test-ledger: run_id={run.get('run_id', 'unknown')} commit={run.get('commit')} suites={run.get('suites')} nodes={len(node_rows)} "
         f"nodes_missing={len(timed_out)} ran={ran} failed={len(failed)} "
         f"skipped={len(skipped)} skipped_approved={len(approved)} not_run_anywhere={len(not_run)} "
         f"silent_suites={silent_count} list_size={len(valid)} job_exit={job_exit} "

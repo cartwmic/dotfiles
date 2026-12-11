@@ -3,7 +3,7 @@
 
 Reads the row files that a cluster run wrote (kgate's job output, under $XDG_STATE_HOME/kgate/<job_id>.out/test-results/)
 for the jobs in RUNFILE, and judges them with dot_local/share/test-ledger/ledger.py. Prints one JSON object on stdout.
-Posts no status and writes no record.
+Posts no status and writes no approval or decision record.
 
   judge    the rule, for any run. Judges every list entry as written (it does not read approval records), and prints
            "asks" (entries merge-gate must put to the owner) and "unconfirmed". Exit 0 pass, 1 fail, 3 refused.
@@ -23,11 +23,13 @@ Posts no status and writes no record.
   explain  one test's rows per node, and each list entry checked against it, with why it did or did not cover it.
 
 Exit: 0 pass, 1 fail, 2 usage error, 3 refused (the run cannot be trusted; the JSON holds "refused").
+Both judge and gate write the judged commit line into the run file as commit_line (that is the only field they change).
+A full run with no PR (pr null) that passes posts nothing and exits 0; it prints no-skip-status: not posted to stderr.
 
-Not built yet: the run that writes RUNFILE (it starts the hook on each node: `kgate nodes` and `test-ledger run`; it must
-write run_id, run_list, merge_base and wall_s), the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the
-suite-scope check, the approval-record writes (merge-gate writes them), the no-skip/passed status post, the merge-gate
-hook-up, the per-node job log line and the workflows.jsonl row.
+`test-ledger run` writes RUNFILE (dot_local/share/test-ledger/runner.py; it runs the hook on each node through `kgate nodes`).
+Not built yet: the JS wrappers (dot_local/share/test-ledger/hook/bin/{node,bun}), the suite-scope check, the approval-record
+writes (merge-gate writes them), the no-skip/passed status post, the merge-gate hook-up and the workflows.jsonl row.
+The per-node job log line is built (hook/node_line.py).
 The Python recording hook is built (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tests/test-ledger/test_hook.py)
 and reads KGATE_OUT when NOSKIP_OUT is unset, but no cluster job sets NOSKIP_ROOT or PYTHONPATH yet, so nothing records.
 """
@@ -38,6 +40,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,10 +71,10 @@ def state_root():
 
 
 def read_node_rows(run):
-    """Parse the rows of every job that finished. A timed-out job is dropped whole and not read."""
+    """Parse the rows of every job that finished. A job that is not `done` (timeout, not_scheduled, unavailable) is dropped whole."""
     node_rows = {}
     for job in run.get("jobs", []):
-        if job.get("state") == "timeout":
+        if ledger.is_missing(job):
             continue
         folder = os.path.join(state_root(), f"{job['job_id']}.out", "test-results")
         rows = []
@@ -163,7 +166,7 @@ def judged(args, run, node_rows, entries):
     result["asks"] = asks
     result["unconfirmed"] = unconfirmed
     result["nodes_done"] = len(node_rows)
-    result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if j.get("state") == "timeout"]
+    result["nodes_missing"] = [j["node"] for j in run.get("jobs", []) if ledger.is_missing(j)]
     return result
 
 
@@ -171,9 +174,13 @@ def emit(doc):
     print(json.dumps(doc, indent=2, sort_keys=True))
 
 
-def ship_hook(clone):
-    """Copy the recording hook and ledger.py into <clone>/.no-skip-hook, untracked, so kgate ships them with the tree."""
-    share = os.path.join(HERE, "..", "share", "test-ledger")
+def ship_hook(clone, share=None):
+    """Copy the recording hook and ledger.py into <clone>/.no-skip-hook, untracked, so kgate ships them with the tree.
+
+    hook/bin holds the node and bun wrappers; an installed name keeps its name, a source name drops its leading `executable_`,
+    and each file is made executable (0755) so PATH finds it.
+    """
+    share = share or os.path.join(HERE, "..", "share", "test-ledger")
     dest = os.path.join(clone, ".no-skip-hook")
     os.makedirs(dest, exist_ok=True)
     shutil.copy(os.path.join(share, "ledger.py"), dest)
@@ -181,6 +188,22 @@ def ship_hook(clone):
     for name in os.listdir(hook):
         if os.path.isfile(os.path.join(hook, name)):
             shutil.copy(os.path.join(hook, name), dest)
+    bin_src = os.path.join(hook, "bin")
+    if os.path.isdir(bin_src):
+        bin_dest = os.path.join(dest, "bin")
+        os.makedirs(bin_dest, exist_ok=True)
+        for name in os.listdir(bin_src):
+            src = os.path.join(bin_src, name)
+            if os.path.isfile(src):
+                out = os.path.join(bin_dest, name[len("executable_"):] if name.startswith("executable_") else name)
+                shutil.copy(src, out)
+                os.chmod(out, 0o755)
+
+
+def write_commit_line(run_path, run, commit_line):
+    """Write the judged commit line into the run file as commit_line: an atomic rewrite, and only that field changes."""
+    run["commit_line"] = commit_line
+    runner.write_atomic(run_path, run)
 
 
 def run_main(argv):
@@ -201,6 +224,10 @@ def run_main(argv):
         return 2
     started = time.monotonic()
     tmp = tempfile.mkdtemp(prefix="test-ledger-run-")
+
+    def on_term(signum, frame):
+        raise runner.Terminated()
+    previous = signal.signal(signal.SIGTERM, on_term)
     try:
         sha = runner.resolve_commit(args.commit, args.gh, args.repo)
         clone = os.path.join(tmp, "tree")
@@ -216,7 +243,11 @@ def run_main(argv):
     except runner.RunError as err:
         print("test-ledger run: %s" % err.message, file=sys.stderr)
         return err.code
+    except runner.Terminated:
+        print("test-ledger run: SIGTERM: the kgate jobs this run started were cancelled; no run file written", file=sys.stderr)
+        return 143
     finally:
+        signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(tmp, ignore_errors=True)
     print("test-ledger-run: run_id=%s commit=%s nodes_done=%d nodes_missing=%d wall_s=%s" % (
         run_id, sha, len(doc["nodes_done"]), len(doc["nodes_missing"]), doc["wall_s"]))
@@ -256,6 +287,7 @@ def main(argv):
             emit(doc)
             return 0
         result = judged(args, run, node_rows, read_entries(args.list))
+        write_commit_line(args.run, run, result["commit_line"])
     except (ledger.Refused, OSError) as err:
         emit({"refused": str(err)})
         return 3
@@ -287,6 +319,14 @@ def main(argv):
         result["gate"] = "blocked"
         emit(result)
         return 1
+    if run.get("pr") is None and result["silent_suites"] is not None:
+        # A full run with no PR has no PR to post on: it posts nothing and exits by the verdict (r12 design 5).
+        # The line goes to stderr; stdout stays one JSON object.
+        result["gate"] = "passed: no status is posted, the run has no PR"
+        result["no_skip_status"] = "not posted (run has no PR)"
+        print("no-skip-status: not posted (run has no PR)", file=sys.stderr)
+        emit(result)
+        return 0
     if not realpath.get("drop") and realpath.get("checked") is False:
         missing.append(MISSING_MERGE_BASE)
     emit({"refused": "full run cannot be certified yet", "missing": missing,

@@ -276,6 +276,16 @@ class SilentSuites(unittest.TestCase):
     def test_suite_with_no_rows_is_silent(self):
         self.assertEqual(ledger.silent_suites(["tests/kgate"], self.rows("tests/other/test_o.py")), ["tests/kgate"])
 
+    def test_a_run_list_pair_is_judged_and_a_silent_pair_names_its_folder(self):
+        self.assertEqual(ledger.silent_suites([["tests/quiet", "test*.py"], ["tests/kgate", "test*.py"]],
+                                              self.rows("tests/kgate/test_k.py")), ["tests/quiet"])
+
+    def test_a_job_is_missing_for_any_state_but_done(self):
+        for state in ("timeout", "not_scheduled", "unavailable"):
+            self.assertTrue(ledger.is_missing({"state": state}), state)
+        self.assertFalse(ledger.is_missing({"state": "done"}))
+        self.assertFalse(ledger.is_missing({}))
+
     def test_a_folder_named_as_a_prefix_does_not_cover_a_suite(self):
         self.assertEqual(ledger.silent_suites(["tests/kgate"], self.rows("tests/kgate2/test_k.py")), ["tests/kgate"])
 
@@ -362,6 +372,23 @@ class GateCli(unittest.TestCase):
         self.assertIn("no-skip/passed", " ".join(out["missing"]))
         self.assertIn("real-path check: the run file has no merge_base", " ".join(out["missing"]))
         self.assertNotIn("silent", " ".join(out["missing"]))
+
+    def test_full_run_with_no_pr_that_passes_posts_nothing_and_exits_0(self):
+        self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
+        doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate"])
+        doc["pr"] = None
+        code, out = self.gate(doc)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["no_skip_status"], "not posted (run has no PR)")
+        self.assertIn("run_id=" + RUN, out["commit_line"])
+
+    def test_full_run_with_no_pr_and_a_silent_suite_still_exits_1(self):
+        self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])
+        doc = self.run_doc("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}], run_list=["tests/kgate", "tests/quiet"])
+        doc["pr"] = None
+        code, out = self.gate(doc)
+        self.assertEqual(code, 1)
+        self.assertEqual(out["silent_suites"], ["tests/quiet"])
 
     def test_full_run_without_run_list_is_refused_and_says_so(self):
         self.job("j1", [("tests/kgate/test_k.py::T.x", "passed")])

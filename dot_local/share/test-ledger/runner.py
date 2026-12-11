@@ -25,6 +25,10 @@ DEFAULT_REPO = "cartwmic/dotfiles"
 POD = re.compile(r"\bpod (kgate-\d+-\d+)\b")
 
 
+class Terminated(Exception):
+    """SIGTERM reached `run`: run_suites cancels the kgate jobs it started, then this propagates."""
+
+
 class RunError(Exception):
     """A refusal or usage error: `code` is the exit status, `message` is printed."""
 
@@ -82,7 +86,10 @@ def run_list_for(clone, suites_file=None):
     spec.loader.exec_module(runlist)
     if suites_file is None:
         with open(os.path.join(clone, "scripts/ci-linux.sh"), encoding="utf-8") as f:
-            run_list = [list(s) for s in runlist.linux_suites(f.read(), clone)]
+            try:
+                run_list = [list(s) for s in runlist.linux_suites(f.read(), clone)]
+            except runlist.RunListError as err:
+                raise RunError(3, "scripts/ci-linux.sh cannot be read for its run list: %s" % err)
         return run_list, "all"
     folders = []
     with open(suites_file, encoding="utf-8") as f:
@@ -95,7 +102,12 @@ def run_list_for(clone, suites_file=None):
             folders.append(folder)
     if not folders:
         raise RunError(2, "--suites file names no suite")
-    return [[folder, "test*.py"] for folder in folders], folders
+    with open(os.path.join(clone, "scripts/ci-linux.sh"), encoding="utf-8") as f:
+        try:
+            patterns = dict(runlist.linux_suites(f.read(), clone))
+        except runlist.RunListError as err:
+            raise RunError(3, "scripts/ci-linux.sh cannot be read for its run list: %s" % err)
+    return [[folder, patterns.get(folder, "test*.py")] for folder in folders], folders
 
 
 def node_command(clone, run_id, node, commit, run_list, suites):
@@ -107,6 +119,7 @@ def node_command(clone, run_id, node, commit, run_list, suites):
     lines = ["NOSKIP_ROOT=\"$(pwd)\"", "export NOSKIP_ROOT", "NOSKIP_RUN_ID=%s" % run_id, "export NOSKIP_RUN_ID",
              "NOSKIP_COMMIT=%s" % commit, "export NOSKIP_COMMIT", "NOSKIP_NODE=%s" % node, "export NOSKIP_NODE",
              "PYTHONPATH=\"$(pwd)/.no-skip-hook\"", "export PYTHONPATH",
+             "PATH=\"$(pwd)/.no-skip-hook/bin:$PATH\"", "export PATH",
              "python3 .no-skip-hook/node_line.py -- sh -c '%s'" % "; ".join(body).replace("'", "'\\''")]
     return "\n".join(lines) + "\n"
 
@@ -130,6 +143,24 @@ def classify(timed_out, rc, sentinel):
     if rc == USAGE:
         raise RunError(3, "kgate refused the job (usage, exit 64)")
     return "unavailable", rc
+
+
+def pod_id(log_path):
+    """The kgate job id (kgate-<t0>-<pid>) that kgate printed into its log, or None if it has not printed one yet."""
+    with open(log_path, encoding="utf-8") as f:
+        found = POD.search(f.read())
+    return found.group(1) if found else None
+
+
+def cancel_job(kgate, clone, job):
+    """Cancel one started kgate job once: `kgate cancel <id>`. A job whose id is not known yet cannot be cancelled and is not marked."""
+    if job["cancelled"]:
+        return
+    if job["job_id"] is None:
+        job["job_id"] = pod_id(job["log"].name)
+    if job["job_id"] is not None:
+        subprocess.run([kgate, "cancel", job["job_id"]], capture_output=True, text=True, cwd=clone)
+        job["cancelled"] = True
 
 
 def read_sentinel(state_root, job_id, run_id):
@@ -165,21 +196,19 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
             f.write(node_command(clone, run_id, node, commit, run_list, suites))
         log = open(os.path.join(cmd_dir, "%s.log" % node), "w", encoding="utf-8")
         proc = subprocess.Popen([kgate, "--node", node, "--wait", "2700", "--", "sh", cmd_path], cwd=clone, stdout=log, stderr=subprocess.STDOUT)
-        jobs.append({"node": node, "proc": proc, "log": log, "t0": clock(), "job_id": None, "timed_out": False, "state": None, "exit": None,
-                     "wall_s": None})
+        jobs.append({"node": node, "proc": proc, "log": log, "t0": clock(), "job_id": None, "timed_out": False, "cancelled": False,
+                     "state": None, "exit": None, "wall_s": None})
     try:
         pending = list(jobs)
         while pending:
             for job in list(pending):
                 if job["job_id"] is None:
-                    with open(job["log"].name, encoding="utf-8") as f:
-                        found = POD.search(f.read())
-                    job["job_id"] = found.group(1) if found else None
+                    job["job_id"] = pod_id(job["log"].name)
                 rc = job["proc"].poll()
                 if rc is None:
                     if clock() - job["t0"] > limit_s and not job["timed_out"] and job["job_id"]:
                         job["timed_out"] = True
-                        subprocess.run([kgate, "cancel", job["job_id"]], capture_output=True, text=True, cwd=clone)
+                        cancel_job(kgate, clone, job)
                     continue
                 job["proc"].wait()
                 job["log"].close()
@@ -190,8 +219,10 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
             if pending:
                 sleep(poll_s)
     finally:
+        # Any exit before every job has finished (SIGTERM, a usage error from kgate) cancels the jobs still running.
         for job in jobs:
             if job["proc"].poll() is None:
+                cancel_job(kgate, clone, job)
                 job["proc"].kill()
                 job["proc"].wait()
     done = [j for j in jobs if j["state"] == "done"]

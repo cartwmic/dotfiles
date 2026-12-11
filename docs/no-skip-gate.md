@@ -22,7 +22,7 @@ Nothing runs the hook on a cluster job yet. No job sets `NOSKIP_ROOT` or `PYTHON
 
 ## Run file
 
-`test-ledger judge`, `gate` and `explain` read a run file written by the runner. The runner is not built.
+`test-ledger judge`, `gate` and `explain` read a run file written by `test-ledger run` (dot_local/share/test-ledger/runner.py). `judge` and `gate` write the judged commit line into the run file as `commit_line`. The run file's `run_list` holds `[folder, pattern]` pairs; the silent-suite check names the folder.
 
 ```
 {"commit": "<sha>", "pr": <int or null>, "suites": "all" | ["<suite>", ...], "merge_base": "<sha>", "wall_s": <int>,
@@ -37,7 +37,7 @@ A job with state `timeout` is dropped whole. Its files are not read, and its nod
 ## Commands
 
 - `judge`: applies the rule to a run and prints JSON. Posts nothing. `--proposed-as-covering` only sets `proposed_as_covering` in the output (the list is a proposal); it changes no result, because `judge` already takes the list as written. `gate` does not take it.
-- `gate`: as `judge`, using only approved-list entries that have an approval record. It also refuses a drop in `@real_path` marks (below). A selective run (`suites` is a list) exits 0 or 1 and posts nothing. A full run always exits 3 for now, because the suite-scope check and the status post are not built.
+- `gate`: as `judge`, using only approved-list entries that have an approval record. It also refuses a drop in `@real_path` marks (below). A selective run (`suites` is a list) exits 0 or 1 and posts nothing. A full run with a PR exits 3 for now, because the suite-scope check and the status post are not built. A full run with no PR (`pr` null) that passes exits 0, posts nothing, and prints `no-skip-status: not posted (run has no PR)` to stderr.
 - `explain`: one test's rows per node, and why each list entry did or did not cover it.
 
 Exit codes: 0 pass, 1 fail, 2 usage error, 3 refused.
@@ -50,7 +50,7 @@ Exit codes: 0 pass, 1 fail, 2 usage error, 3 refused.
 test-ledger: commit=<sha> suites=<all|list> nodes=<n> nodes_missing=<n> ran=<n> failed=<n> skipped=<n> skipped_approved=<n> not_run_anywhere=<n> silent_suites=<n|unchecked> list_size=<n> job_exit=<node>:<exit|timeout>,... wall_s=<s|unknown>
 ```
 
-`silent_suites=unchecked` means the run file has no `run_list`. `wall_s=unknown` means it has no `wall_s`. The per-node job log line is not built.
+`silent_suites=unchecked` means the run file has no `run_list`. `wall_s=unknown` means it has no `wall_s`. The per-node job log line is built (`hook/node_line.py`). The `workflows.jsonl` decision row is not built.
 
 ## Approvals file
 
@@ -68,7 +68,9 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 
 ## Not built
 
-- The runner: `test-ledger run` (part 1 has `kgate nodes` and the run-list parser only; see below).
+- `kgate nodes` does not drop a node whose Ready condition is false (only `spec.unschedulable`).
+- Per-job kgate cancel on SIGTERM needs the pod id in the job log; a job that has not printed one yet is not cancelled.
+- The `workflows.jsonl` decision row.
 - The JS recording wrappers (`hook/bin/node`, `hook/bin/bun`).
 - The suite-scope check.
 - The writer of the `realpath-drop` accept record (merge-gate).
