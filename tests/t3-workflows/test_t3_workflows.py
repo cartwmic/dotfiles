@@ -2304,7 +2304,8 @@ same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
 ], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
 
 // 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage
-for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2]]  // an error is retried, so its rows are checked in the error cases above) {
+// an error is retried, so its rows are checked in the error cases above
+for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2]]) {
   reset();
   setIntentMode(mode);
   script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
