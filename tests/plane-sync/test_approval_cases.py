@@ -18,6 +18,8 @@ import plane_sync_gate as gate  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 CASES = json.loads((REPO / "tests/support/schedule_approval_cases.json").read_text())["cases"]
 SHIPPED = REPO / "dot_config/private_agent-harness/schedule-approvals.yaml"
+# Rows that ship off and awaiting the owner's approval (no approved_by yet). Remove a name here in the follow-up PR that approves it.
+AWAITING_APPROVAL = {"steward-retro-principles"}
 
 
 class SharedCasesTest(unittest.TestCase):
@@ -41,11 +43,17 @@ class ShippedFileTest(unittest.TestCase):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
         self.assertGreaterEqual(len(names), 14)
+        self.assertLessEqual(AWAITING_APPROVAL, set(names))  # an exemption names only a row in the file
         # every row names who approved it and when, and every row is on
+        # (except a row in AWAITING_APPROVAL: it is off, with no approved_by)
         for name in names:
             with self.subTest(entry=name):
                 entry = re.search(r"^  %s:\n((?:    .*\n|\n)*)" % re.escape(name), text, re.M).group(1)
                 host = re.search(r"hosts: \[([^\],]+)", entry).group(1).strip()
+                if name in AWAITING_APPROVAL:
+                    self.assertEqual(gate.approval(text, host, name), (False, "disabled"))
+                    self.assertEqual(gate.entry_scalar(entry.splitlines(), "approved_by"), "")
+                    continue
                 self.assertEqual(gate.approval(text, host, name), (True, "ok"))
                 entry_lines = entry.splitlines()
                 self.assertNotEqual(gate.entry_scalar(entry_lines, "approved_by"), "")
