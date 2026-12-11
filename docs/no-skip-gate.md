@@ -62,7 +62,7 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 
 `@real_path` (from `tests/support/real_path.py`) marks a test that proves an outer path, such as a real browser, a real cluster or a real CLI run. The three real-browser tests in `tests/running-a-design-trial/test_check_design.py` carry it. `tests/test-ledger/test_real_path_lint.py` fails on any other spelling in `tests/`: an alias, an attribute form, arguments, a class decorator or a plain call.
 
-`gate` counts the marks at the run file's `merge_base` and at its `commit`, statically (an AST scan of each `tests/**/*.py` read with `git show`; no test runs). If the head has fewer marks, the drop is named by test, and `gate` exits 1 unless a `realpath-drop` record matches the PR, the head, both counts and the hash of the removed set (`accept`). The record is written by merge-gate, which is not built, so no drop passes today. `judge` lists the drop in `asks`. Only the drop check's pass is built; the owner's answer path is not.
+`gate` counts the marks at the run file's `merge_base` and at its `commit`, statically (an AST scan of each `tests/**/*.py` read with `git show`; no test runs). If the head has fewer marks, the drop is named by test, and `gate` exits 1 unless a `realpath-drop` record matches the PR, the head, both counts and the hash of the removed set (`accept`). The record is written by merge-gate, which is not built, so no drop passes today. `judge` lists the drop in `asks`. A function nested inside another function (a test helper) is not counted.
 
 ## Not built
 
