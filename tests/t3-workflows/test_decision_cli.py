@@ -68,6 +68,11 @@ class Base(unittest.TestCase):
         self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
+        # open-items --match stands in as "no open gate" (decision-open checks for a duplicate before it starts a card); nothing reaches host state.
+        self.open_items = self.tmp / "open-items-stub"
+        self.open_items.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+        self.open_items.chmod(0o755)
+        self.env["OPEN_ITEMS_BIN"] = str(self.open_items)
 
     def fake_t3(self, body, name="t3", prefix=""):
         path = self.tmp / name
@@ -243,6 +248,47 @@ class Open(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         default = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "decision-cli.jsonl"
         self.assertEqual(len(default.read_text(encoding="utf-8").splitlines()), 1)
+
+    def match_stub(self, body):
+        stub = self.tmp / "open-items-match"
+        stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        stub.chmod(0o755)
+        return {"OPEN_ITEMS_BIN": str(stub)}
+
+    def workflow_rows(self):
+        path = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "workflows.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_a_card_on_an_open_gate_is_refused_with_exit_3_and_starts_no_run(self):
+        env = self.match_stub("echo '{\"gate\": \"run-g:approve-plan\", \"rule\": \"item\"}'")
+        r = self.open(env=env)
+        self.assertEqual((r.returncode, self.t3_calls()), (3, []), r.stderr)
+        self.assertIn("already has its line in Main: run-g:approve-plan", r.stderr)
+        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("refused-duplicate", 3))
+        rows = self.workflow_rows()
+        dup = next(row for row in rows if row["outcome"] == "dup-refused")
+        self.assertEqual({k: dup[k] for k in ("workflow", "run", "stage", "item", "gate", "rule")},
+                         {"workflow": "decision-open", "run": "run-g", "stage": "decision-open", "item": None, "gate": "run-g:approve-plan", "rule": "item"})
+        recommended = next(row for row in rows if row["outcome"] == "gate-recommended")
+        self.assertEqual({k: recommended[k] for k in ("workflow", "run", "stage", "gate", "text", "by", "source")},
+                         {"workflow": "gate-recommend", "run": "run-g", "stage": "gate-recommend", "gate": "run-g:approve-plan",
+                          "text": "merge", "by": "reply-thread", "source": "decision-refused"})
+        self.assertTrue(all(row["utc"] and row["workflow"] and row["stage"] for row in rows))
+
+    def test_separate_opens_the_card_and_writes_a_dup_override_row(self):
+        env = self.match_stub("echo '{\"gate\": \"run-g:approve-plan\", \"rule\": \"item\"}'")
+        r = self.run_cmd(OPEN, ["--separate"], stdin=json.dumps(PAYLOAD), env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})) | env)
+        self.assertEqual((r.returncode, len(self.t3_calls())), (0, 1), r.stderr)
+        override = next(row for row in self.workflow_rows() if row["outcome"] == "dup-override")
+        self.assertEqual((override["card"], override["run"], override["stage"]), ("run-2", "run-2", "decision-open"))
+
+    def test_a_failing_match_opens_the_card_and_writes_dup_check_failed(self):
+        env = self.match_stub("echo 'open-items broke' >&2; exit 1")
+        r = self.open(env={**self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), **env})
+        self.assertEqual((r.returncode, len(self.t3_calls())), (0, 1), r.stderr)
+        failed = next(row for row in self.workflow_rows() if row["outcome"] == "dup-check-failed")
+        self.assertEqual((failed["run"], failed["stage"], failed["item"]), (None, "decision-open", None))
+        self.assertIn("open-items broke", failed["detail"])
 
     def test_off_exits_0_and_off_undelivered_exits_1(self):
         off = json.dumps({"run": {"status": "completed", "endedAt": "2026-12-09T00:00:00Z", "result": {"outcome": "off"}}})
