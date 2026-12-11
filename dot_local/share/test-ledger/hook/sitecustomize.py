@@ -14,8 +14,9 @@ first test (or first row) with a start line {"kind": "start", "pid": N}. Before 
 Each result is a row line
     {"test_id": "<file relative to NOSKIP_ROOT>::<unittest id>", "result": "passed|failed|skipped|unrecorded",
      "reason": "...", "real_path": true|false}
-then one totals line {"kind": "totals", "rows": N}, written in stopTestRun. atexit is a best-effort totals writer only: a process that
-dies part-way leaves a start line and no totals line, which the reader (ledger.py) reads as ended early.
+then one totals line {"kind": "totals", "rows": N}, written in stopTestRun. A run interrupted by a KeyboardInterrupt gets no totals line.
+atexit is a best-effort totals writer only: a process that dies part-way leaves a start line and no totals line, which the reader
+(ledger.py) reads as ended early.
 
 A test whose result class reported no outcome (a subclass that skipped super()) gets an "unrecorded" row.
 A SkipTest or error raised in setUpClass gives one row per test method of that class.
@@ -84,14 +85,27 @@ def _open_run(out):
     return run
 
 
-def _finish_run():
+def _interrupted():
+    """A KeyboardInterrupt is in flight, so the run did not finish. Inside a finally during that propagation, sys.exc_info() names it."""
+    return isinstance(sys.exc_info()[1], KeyboardInterrupt)
+
+
+def _finish_run(complete=True):
+    """Close this process's row file. Only a complete run gets its totals line: an interrupted one is left without it, so the reader
+    reads the file as ended early."""
     import json
     run = _STATE["run"]
     if run is None or run["pid"] != os.getpid():
         return
-    run["fh"].write(json.dumps({"kind": "totals", "rows": run["rows"]}) + "\n")
+    if complete:
+        run["fh"].write(json.dumps({"kind": "totals", "rows": run["rows"]}) + "\n")
     run["fh"].close()
     _STATE["run"] = None
+
+
+def _at_exit():
+    """Best effort. A run that reached stopTestRun is already closed. A test still in progress at exit gets no totals line."""
+    _finish_run(complete=_STATE["depth"] == 0)
 
 
 def _relative_file(module_name, root):
@@ -214,7 +228,8 @@ def _patch_unittest():
         cur = cur_for(test)
         if cur is not None and dirs is not None:
             if cur["result"] is None:
-                cur["result"], cur["reason"] = "unrecorded", "no result class reported an outcome"
+                cur["result"] = "unrecorded"
+                cur["reason"] = "interrupted" if _interrupted() else "no result class reported an outcome"
             _emit(test.id(), type(test).__module__, cur["result"], cur["reason"], _is_real_path(test), dirs)
         _STATE["depth"] = max(0, _STATE["depth"] - 1)
         if _STATE["depth"] == 0:
@@ -222,7 +237,7 @@ def _patch_unittest():
             os.environ.pop("NOSKIP_IN_TEST", None)
 
     def stop_run(self):
-        _finish_run()
+        _finish_run(complete=not _interrupted())
 
     def add_skip(self, test, reason):
         cur = cur_for(test)
@@ -277,7 +292,7 @@ def _patch_unittest():
     wrap("addExpectedFailure", add_expected)
     wrap("addUnexpectedSuccess", add_unexpected)
     wrap("addSubTest", add_subtest)
-    atexit.register(_finish_run)
+    atexit.register(_at_exit)
 
 
 def _activate():
