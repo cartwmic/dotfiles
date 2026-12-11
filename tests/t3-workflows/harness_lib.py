@@ -85,7 +85,9 @@ const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
-const runtimeApprovalsPath = approvalsPath;
+// steward-retro-principles is off in the shipped file until the owner approves it: scenarios run it on, with a stand-in approval.
+const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-runtime.yaml');
+fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(  steward-retro-principles:\n[\s\S]*?)    enabled: false\n/, '$1    enabled: true\n    approved_by: "test (runtime copy)"\n    approved_at: "2026-12-11"\n'));
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;

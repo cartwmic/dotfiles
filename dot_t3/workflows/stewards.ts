@@ -995,7 +995,8 @@ workflow(
 // lags or has no owning check. It opens no owner card. Every run logs one row to workflows.jsonl: skipped-disabled, skipped-weekday, principles-ok,
 // principles-flagged, report-failed or deliver-failed.
 const PRINCIPLES_TIMEOUT_MS = 5 * 60_000;
-const CHEZMOI_REPO = path.join(os.homedir(), ".local/share/chezmoi");
+// STEWARD_CHEZMOI_REPO replaces the dotfiles checkout (the tests point it at a fixture repo).
+const chezmoiRepo = (): string => process.env.STEWARD_CHEZMOI_REPO || path.join(os.homedir(), ".local/share/chezmoi");
 const PRINCIPLES_LINE = /^Principles: lag (\d+) of cap (\d+); unchecked: (.*)$/m;
 
 workflow(
@@ -1034,10 +1035,10 @@ workflow(
         const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rule-tiers-main-"));
         try {
           const fail = (detail: string) => ({ ok: false, text: detail.slice(0, 200) });
-          const fetched = yield* Effect.promise(() => runCommandResult("git", ["-C", CHEZMOI_REPO, "fetch", "-q", "origin", "main"], { timeout: PRINCIPLES_TIMEOUT_MS }));
+          const fetched = yield* Effect.promise(() => runCommandResult("git", ["-C", chezmoiRepo(), "fetch", "-q", "origin", "main"], { timeout: PRINCIPLES_TIMEOUT_MS }));
           if (fetched.code !== 0) return fail(`git fetch failed: ${lastLineOf(fetched.stderr) || fetched.code}`);
           const tar = path.join(tmp, "main.tar");
-          const archived = yield* Effect.promise(() => runCommandResult("git", ["-C", CHEZMOI_REPO, "archive", "--format=tar", "-o", tar, "origin/main"], { timeout: PRINCIPLES_TIMEOUT_MS }));
+          const archived = yield* Effect.promise(() => runCommandResult("git", ["-C", chezmoiRepo(), "archive", "--format=tar", "-o", tar, "origin/main"], { timeout: PRINCIPLES_TIMEOUT_MS }));
           if (archived.code !== 0) return fail(`git archive failed: ${lastLineOf(archived.stderr) || archived.code}`);
           const extracted = yield* Effect.promise(() => runCommandResult("tar", ["-xf", tar, "-C", tmp], { timeout: PRINCIPLES_TIMEOUT_MS }));
           if (extracted.code !== 0) return fail(`tar failed: ${lastLineOf(extracted.stderr) || extracted.code}`);

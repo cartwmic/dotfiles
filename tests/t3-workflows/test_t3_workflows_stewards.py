@@ -192,7 +192,7 @@ script.reply = () => 'HEALTHY';
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
 const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-token-audit': 1, 'steward-retro-intent-replay': 1 };
 const origDay = Date.prototype.getDay;
-for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario
+for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-retro-principles' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario; the principles report is model-free (block 6c)
   Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
   try {
     const r = await runAsync(st, {});
@@ -671,6 +671,61 @@ same([r.result.outcome, r.calls.length], ['skipped-weekday', 0], 'the principles
 if (!outcomesOf('steward-retro-principles').includes('skipped-weekday')) fail('the weekday skip must be logged');
 Date.prototype.getDay = realGetDay;
 
+// 6c. steward-retro-principles on a Monday: model-free. It reads origin/main (a fixture repo here), runs its report, and messages the Coordinator only when a principle lags or is unchecked.
+const PRINCIPLES_STUB = [
+  'import os, sys',
+  'mode = os.environ.get("STUB_PRINCIPLES_MODE", "ok")',
+  'if mode == "fail":',
+  '    print("report broke", file=sys.stderr)',
+  '    sys.exit(2)',
+  'print("rules: 25   lag: 0   max_lag: 25")',
+  'if mode == "flagged":',
+  '    print("principles: 17   lag: 1   max_principle_lag: 7")',
+  '    print("  DP-04 YAGNI and KISS  actual=4 should=2  check=none LAG")',
+  '    print("Principles: lag 1 of cap 7; unchecked: DP-04 YAGNI and KISS")',
+  'else:',
+  '    print("principles: 17   lag: 0   max_principle_lag: 7")',
+  '    print("Principles: lag 0 of cap 7; unchecked: none")',
+].join('\n') + '\n';
+const pRoot = fs.mkdtempSync(path.join(tmpRoot, 'principles-'));
+const pOrigin = path.join(pRoot, 'origin.git');
+const pSeed = path.join(pRoot, 'seed');
+const pWork = path.join(pRoot, 'work');
+const gitIn = (dir, ...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=t@example.com', ...args], { cwd: dir, stdio: 'pipe' });
+execFileSync('git', ['init', '-q', '--bare', '-b', 'main', pOrigin], { stdio: 'pipe' });
+execFileSync('git', ['init', '-q', '-b', 'main', pSeed], { stdio: 'pipe' });
+fs.mkdirSync(path.join(pSeed, 'tests/vouch'), { recursive: true });
+fs.writeFileSync(path.join(pSeed, 'tests/vouch/rule_tiers.py'), PRINCIPLES_STUB);
+gitIn(pSeed, 'add', '-A');
+gitIn(pSeed, 'commit', '-q', '-m', 'stub report');
+gitIn(pSeed, 'remote', 'add', 'origin', pOrigin);
+gitIn(pSeed, 'push', '-q', 'origin', 'main');
+execFileSync('git', ['clone', '-q', pOrigin, pWork], { stdio: 'pipe' });
+process.env.STEWARD_CHEZMOI_REPO = pWork;
+const principlesRun = async (mode) => {
+  process.env.STUB_PRINCIPLES_MODE = mode;
+  clearLog();
+  setSendMode('ok');
+  const sentBefore = sends().length;
+  const out = await runAsync('steward-retro-principles', {});
+  return { outcome: out.result.outcome, calls: out.calls.length, detail: out.result.summary, sent: sends().slice(sentBefore) };
+};
+day(1);
+let p = await principlesRun('ok');
+same([p.outcome, p.calls, p.sent.length], ['principles-ok', 0, 0], 'a Monday with no lag and nothing unchecked: no model, no message');
+same(outcomesOf('steward-retro-principles'), ['principles-ok'], 'principles-ok is logged once');
+p = await principlesRun('flagged');
+same([p.outcome, p.calls, p.sent.length], ['principles-flagged', 0, 1], 'a lagging principle: no model, one message to the Coordinator');
+same(p.sent[0].args.includes('coord-thread'), true, 'the message goes to the Coordinator thread');
+if (!p.sent[0].stdin.startsWith('steward-retro-principles: weekly design-principle tier report.') || !p.sent[0].stdin.includes('DP-04 YAGNI and KISS')) fail(`the Coordinator message must name the principle: ${JSON.stringify(p.sent[0])}`);
+same(outcomesOf('steward-retro-principles'), ['principles-flagged'], 'principles-flagged is logged once');
+p = await principlesRun('fail');
+same([p.outcome, p.calls, p.sent.length], ['report-failed', 0, 0], 'a report that exits non-zero: no model, no message');
+if (!fs.readFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), 'utf8').includes('report broke')) fail('the failed report must say why in the log');
+same(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('rule-tiers-main-')).length, 0, 'the report folder is removed after every run');
+Date.prototype.getDay = realGetDay;
+delete process.env.STEWARD_CHEZMOI_REPO;
+
 // 7. link-renew-daily: no model, one log row per link, failures the watchdog sees
 const LR = 'link-renew-daily';
 clearLog();
@@ -1000,14 +1055,14 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
-        # every row is on: the steward-obligations pause ended when its settle fix (#1645) shipped
-        self.assertNotIn("    enabled: false\n", text)
-        self.assertEqual(text.count("    enabled: true\n"), len(names))
+        # only steward-retro-principles is off: it waits for the owner's approval (no approved_by yet)
+        self.assertEqual(text.count("    enabled: false\n"), 1)
+        self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
         for part in ("    hosts: [omarchy]\n", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n'):
             self.assertIn(part, blocks["qmd-refresh"])
         for n, b in blocks.items():
-            self.assertIn("    enabled: true\n", b, n)
+            self.assertIn("    enabled: false\n" if n == "steward-retro-principles" else "    enabled: true\n", b, n)
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
@@ -1026,7 +1081,7 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 3)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS) - 1)   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS) - 1 - len(PRINCIPLES))   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent; minus the principles row, which has no approval yet
         # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09); on when the PR is applied
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)
