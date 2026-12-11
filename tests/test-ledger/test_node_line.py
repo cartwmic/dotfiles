@@ -53,6 +53,22 @@ class NodeLine(unittest.TestCase):
         self.assertEqual(proc.returncode, 70, proc.stderr)
         self.assertEqual(self.sentinel()["exit"], 70)
 
+    def test_a_clean_run_prints_ended_early_0(self):
+        self.write_rows("py-1-1.jsonl", [json.dumps({"test_id": "t::a", "result": "passed"})])
+        proc = self.run_line("sh", "-c", "exit 0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertRegex(proc.stdout, r"wall_s=\S+ ended_early=0\n", proc.stdout)
+
+    def test_an_ended_early_file_prints_ended_early_1_and_passes_the_exit_on(self):
+        with open(os.path.join(self.rows, "py-1-1.jsonl"), "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in [
+                {"kind": "start", "pid": 1}, {"kind": "started", "test_id": "t::a"},
+                {"test_id": "t::a", "result": "passed", "reason": "", "real_path": False}]))
+        proc = self.run_line("sh", "-c", "exit 0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.rstrip().endswith("ended_early=1"), proc.stdout)
+        self.assertEqual(self.sentinel(), {"run_id": "RUN-7", "node": "node-x", "exit": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -467,5 +467,63 @@ class RunnerChildrenAndFixtures(unittest.TestCase):
                 self.assertEqual([(row["test_id"], row["result"]) for row in rows], [("suite_a/test_probe.py::test_probe.Probe.test_body", "passed")])
 
 
+ENDED_EXIT = (
+    "import os\nimport unittest\n\n\nclass Ended(unittest.TestCase):\n"
+    "    def test_a(self):\n        pass\n\n"
+    "    def test_b(self):\n        os._exit(0)\n"
+)
+ENDED_KILL = (
+    "import os\nimport signal\nimport unittest\n\n\nclass Killed(unittest.TestCase):\n"
+    "    def test_a(self):\n        pass\n\n"
+    "    def test_b(self):\n        os.kill(os.getpid(), signal.SIGKILL)\n"
+)
+ENDED_BETWEEN = (
+    "import os\nimport unittest\n\n\nclass First(unittest.TestCase):\n"
+    "    def test_a(self):\n        pass\n\n"
+    "    @classmethod\n    def tearDownClass(cls):\n        os._exit(0)\n\n\n"
+    "class Second(unittest.TestCase):\n    def test_b(self):\n        pass\n"
+)
+
+
+class EndedEarly(unittest.TestCase):
+    """A process that dies part-way leaves a start line, its started lines and no totals line. Its file is read as ended early.
+    Rows do not depend on atexit, so these children write no totals line at all."""
+
+    def lines_of(self, out):
+        files = sorted(Path(out, "test-results").glob("py-*.jsonl"))
+        self.assertEqual(len(files), 1, [p.name for p in files])
+        return [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines() if line.strip()], files[0]
+
+    def test_os_exit_inside_a_test_leaves_a_start_line_and_a_started_line(self):
+        out, done = run_module({"ended_mod.py": ENDED_EXIT}, "ended_mod")
+        lines, _path = self.lines_of(out)
+        self.assertEqual(lines[0]["kind"], "start", lines)
+        self.assertIn({"kind": "started", "test_id": "ended_mod.py::ended_mod.Ended.test_b"}, lines)
+        self.assertNotEqual(lines[-1].get("kind"), "totals", lines)
+        folder = Path(out, "test-results")
+        rows = ledger.read_job_rows(str(folder))
+        self.assertEqual(sorted((r["test_id"], r["result"]) for r in rows),
+                         [("ended_mod.py::ended_mod.Ended.test_a", "passed"), ("ended_mod.py::ended_mod.Ended.test_b", "unrecorded")])
+        self.assertEqual(rows.ended_early[0]["last_test"], "ended_mod.py::ended_mod.Ended.test_b")
+
+    def test_sigkill_inside_a_test_leaves_a_start_line_and_no_totals_line(self):
+        out, done = run_module({"killed_mod.py": ENDED_KILL}, "killed_mod")
+        lines, _path = self.lines_of(out)
+        self.assertEqual(lines[0]["kind"], "start", lines)
+        self.assertIn({"kind": "started", "test_id": "killed_mod.py::killed_mod.Killed.test_b"}, lines)
+        self.assertNotEqual(lines[-1].get("kind"), "totals", lines)
+        rows = ledger.read_job_rows(str(Path(out, "test-results")))
+        self.assertEqual(rows.ended_early[0]["last_test"], "killed_mod.py::killed_mod.Killed.test_b")
+
+    def test_a_process_that_dies_between_tests_is_ended_early_with_no_extra_row(self):
+        out, done = run_module({"between_mod.py": ENDED_BETWEEN}, "between_mod")
+        lines, _path = self.lines_of(out)
+        self.assertEqual(lines[0]["kind"], "start", lines)
+        self.assertNotEqual(lines[-1].get("kind"), "totals", lines)
+        rows = ledger.read_job_rows(str(Path(out, "test-results")))
+        self.assertEqual([r["test_id"] for r in rows], ["between_mod.py::between_mod.First.test_a"])
+        self.assertEqual(rows.ended_early[0]["last_test"], "between tests")
+
+
 if __name__ == "__main__":
     unittest.main()

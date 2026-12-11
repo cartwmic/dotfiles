@@ -445,3 +445,58 @@ class Explain(ScratchCli):
         run = self.run_file("all", [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
         _code, out = self.cli("explain", "--run", run, "a::never_collected", "--today", "2026-12-10")
         self.assertEqual(out["verdict"], "no rows: not judged")
+
+
+class EndedEarly(unittest.TestCase):
+    """A row file that starts with a start line and has no totals line: the process ended part-way (os._exit, SIGKILL).
+    It is read, its started-but-unrecorded test gets an unrecorded row, and the judge fails the run whatever else says."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def write(self, objs, name="py-1-1.jsonl"):
+        (self.folder / name).write_text("".join(json.dumps(o) + "\n" for o in objs), encoding="utf-8")
+
+    def test_start_line_and_no_totals_is_ended_early_not_refused(self):
+        self.write([{"kind": "start", "pid": 1}, {"kind": "started", "test_id": "a::t"}, row("a::t", "passed")])
+        rows = ledger.read_job_rows(str(self.folder))
+        self.assertEqual([r["test_id"] for r in rows], ["a::t"])
+        self.assertEqual(rows.ended_early, [{"file": "py-1-1.jsonl", "pid": 1, "last_test": "between tests"}])
+
+    def test_a_started_test_with_no_row_gets_an_unrecorded_row(self):
+        self.write([{"kind": "start", "pid": 1}, {"kind": "started", "test_id": "a::t"}, row("a::t", "passed"),
+                    {"kind": "started", "test_id": "a::u"}])
+        rows = ledger.read_job_rows(str(self.folder))
+        self.assertEqual([(r["test_id"], r["result"]) for r in rows], [("a::t", "passed"), ("a::u", "unrecorded")])
+        self.assertEqual(rows.ended_early[0]["last_test"], "a::u")
+
+    def test_a_start_line_with_a_count_mismatch_is_still_refused(self):
+        self.write([{"kind": "start", "pid": 1}, row("a::t", "passed"), {"kind": "totals", "rows": 2}])
+        with self.assertRaisesRegex(ledger.Refused, "1 row lines, totals line says 2"):
+            ledger.read_job_rows(str(self.folder))
+
+    def test_no_start_line_and_no_totals_is_still_refused(self):
+        self.write([row("a::t", "passed")])
+        with self.assertRaisesRegex(ledger.Refused, "no totals line"):
+            ledger.read_job_rows(str(self.folder))
+
+    def test_ended_early_fails_even_when_another_node_passed_the_test(self):
+        ended = Path(self.tmp.name, "n1")
+        ended.mkdir()
+        (ended / "py-1-1.jsonl").write_text("".join(json.dumps(o) + "\n" for o in [
+            {"kind": "start", "pid": 1}, {"kind": "started", "test_id": "a::t"}]), encoding="utf-8")
+        out = ledger.judge(run_doc([]), {"n1": ledger.read_job_rows(str(ended)),
+                                         "n2": [row("a::t", "passed")]}, [], TODAY)
+        self.assertFalse(out["pass"])
+        self.assertEqual(out["ended_early"], [{"node": "n1", "file": "py-1-1.jsonl", "pid": 1, "last_test": "a::t"}])
+
+    def test_ended_early_fails_even_when_a_list_entry_covers_the_test(self):
+        ended = Path(self.tmp.name, "n1")
+        ended.mkdir()
+        (ended / "py-1-1.jsonl").write_text("".join(json.dumps(o) + "\n" for o in [
+            {"kind": "start", "pid": 1}, {"kind": "started", "test_id": "tests/mac/test_x.py::T.m"}]), encoding="utf-8")
+        out = ledger.judge(run_doc([]), {"n1": ledger.read_job_rows(str(ended))}, [entry()], TODAY)
+        self.assertFalse(out["pass"])
+        self.assertEqual(len(out["ended_early"]), 1)
