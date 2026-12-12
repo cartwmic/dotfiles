@@ -201,6 +201,14 @@ class Stage2Rules(unittest.TestCase):
         self.assertIn(3, c["failRows"])
         self.assertIn(3, c["badEvidence"])
 
+    def test_a_fail_row_and_a_missing_row_are_both_named(self):
+        c = self.table([row(1), row(3, "fail", "README.md:2", obligation="o", consequence="c")])
+        self.assertEqual(c["failRows"], [3])
+        self.assertEqual(c["missing"], [2])
+        self.assertEqual(c["reason"], "incomplete")
+        self.assertTrue(any("[BLOCKING] principle 3" in f for f in c["findings"]), c["findings"])
+        self.assertTrue(any("missing rows for principles 2" in f for f in c["findings"]), c["findings"])
+
     def test_dot_prefixed_and_backtick_cites_are_accepted(self):
         got = run([
             ["citesOf", ["see `dot_t3/workflows/change.ts:42`"]],
