@@ -28,6 +28,9 @@ import json, os, sys
 data = json.load(open(os.environ["FAKE_GH_DATA"]))
 if os.environ.get("FAKE_GH_FAIL"):
     sys.exit(4)
+if os.environ.get("FAKE_GH_HANG"):
+    import time
+    time.sleep(30)
 if os.environ.get("FAKE_GH_STDERR"):
     sys.stderr.write(os.environ["FAKE_GH_STDERR"] + "\\n")
     sys.exit(1)
@@ -265,6 +268,16 @@ class CommentSyncTests(unittest.TestCase):
     def test_shartifact_unreachable_host_is_exit_4(self):
         r = self.run_script("check", "--shartifact", "ok", COMMENT_SYNC_SHARTIFACTS_URL="http://127.0.0.1:1/api/artifacts")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+
+    def test_gh_that_hangs_past_the_call_limit_is_exit_4(self):
+        # The real call limit is 120 s; a copy of the script with a 2 s limit runs here, so the hang is a real kill, not a mock.
+        short = self.dir / "comment-sync-short-limit"
+        short.write_text(SCRIPT.read_text().replace("CALL_TIMEOUT = 120  #", "CALL_TIMEOUT = 2  #", 1))
+        self.assertIn("CALL_TIMEOUT = 2  #", short.read_text())
+        self.set_gh(issue=[gh_comment(11)])
+        r = subprocess.run([sys.executable, "-I", str(short), "check", "--pr", PR], capture_output=True, text=True, timeout=60, env=self.env(FAKE_GH_HANG="1"))
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(self.state.exists(), "an outage saves nothing")
 
     # log
 
