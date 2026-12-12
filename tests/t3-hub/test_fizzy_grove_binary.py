@@ -1,6 +1,6 @@
 """The installed Claude Code binary still reads CLAUDE_CODE_FIZZY_GROVE.
 
-dot_t3/private_userdata/modify_settings.json.tmpl sets that variable on every T3 Claude instance. It is undocumented. In Claude Code 2.1.322/323 its only
+dot_t3/private_userdata/modify_private_settings.json.tmpl sets that variable on every T3 Claude instance. It is undocumented. In Claude Code 2.1.322/323 its only
 read picks which text a tool call gets when T3's interrupt skips it (a hook still running): with it, "[Tool call skipped: ... Nothing refused it ...]";
 without it, "The user doesn't want to take this action right now". If a later Claude Code drops the name, the false decline text comes back silently,
 so this test fails with a message instead. It skips when no claude binary is found (CI has none). CLAUDE_BINARY names one explicitly.
@@ -45,7 +45,7 @@ class FizzyGroveBinaryTest(unittest.TestCase):
         self.assertGreater(count(binary, NAME), 0,
             "Claude Code %s (%s) no longer contains %s. The T3 instances set it so a call skipped by T3's interrupt says 'Nothing refused it' "
             "instead of 'The user doesn't want to take this action'. Re-check how this version words that skip (the coordinator repo fix-false-decline notes, "
-            "dotfiles PR for CLAUDE_CODE_FIZZY_GROVE), then remove the variable from modify_settings.json.tmpl or replace it." % (version, binary, NAME.decode()))
+            "dotfiles PR for CLAUDE_CODE_FIZZY_GROVE), then remove the variable from modify_private_settings.json.tmpl or replace it." % (version, binary, NAME.decode()))
         self.assertGreater(count(binary, HONEST_TEXT), 0,
             "Claude Code %s (%s) no longer contains the 'Nothing refused it' skip text that %s selects." % (version, binary, NAME.decode()))
 
