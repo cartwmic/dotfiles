@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""node wrapper for the cluster pod (test-ledger run puts this folder first on PATH). The logic is in hook/jswrap.py, one folder up."""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))  # the pod: .no-skip-hook/jswrap.py; the repo: hook/jswrap.py
+
+import jswrap  # noqa: E402
+
+jswrap.run("node", HERE, sys.argv[1:])

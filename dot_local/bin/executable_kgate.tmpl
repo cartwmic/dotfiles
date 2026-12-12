@@ -8,6 +8,7 @@ heavy-gate's command line (`--wait SECONDS -- CMD`) plus the profile and a few o
 
     kgate cancel [--wait SECONDS] JOB_ID      stop that one job (kgate's id or the run-and-wake id; exact match only)
     kgate cancel --list                       the jobs that are running now
+    kgate nodes                               read-only: the cluster's schedulable nodes kgate may use, one per line (NEVER/OVERFLOW/PINNED_ONLY left out)
     kgate cluster-setup NAME --from-context CTX   write a one-context kubeconfig and a cluster-file skeleton (once, for a profile with cluster = "NAME")
     kgate report [--days N] [--repo NAME] [--all] [--json]   read-only: per repo and command, the job log's runs, times, cores, memory and jobs that did not run
     kgate prune [--delete]                    retention for <state>/kgate-<epoch>-<pid>.out/: a dry run unless --delete (docs/kgate.md, "Prune")
@@ -118,6 +119,10 @@ PRIORITY_CLASS = "kgate"
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
 PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
+# What a kgate pod's own scheduling rules accept (pod_manifests and pod_can_take share these, so they cannot drift): arch amd64, and a
+# toleration for the homelab's optional taint only.
+POD_ARCH = "amd64"
+POD_TOLERATED_TAINT_KEYS = ("homelab.cartwmic.com/optional",)
 # The G14 takes a job only when the caller pins it by its full name (`--node cartwmic-g14-wsl`). It runs the same gate about twice as fast as the agents, and the coordinator holds a
 # lock around its scored timings (g14-timing.lock): an unpinned job or a kgate-split shard landing there spoiled three timed runs on 2026-12-01. So every unpinned pod carries a required
 # `NotIn` for it (the same rule as NEVER_NODES), and a pinned pod replaces that rule with its pin. The way back is to empty this tuple: the node is then eligible for unpinned jobs again.
@@ -765,7 +770,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
                                   {"name": "out", "mountPath": "/out"}]}
     if secret_env:
         container["envFrom"] = [{"secretRef": {"name": job + "-env"}}]
-    match = [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]},
+    match = [{"key": "kubernetes.io/arch", "operator": "In", "values": [POD_ARCH]},
              {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(NEVER_NODES + PINNED_ONLY_NODES)}]
     if node:
         match = [match[0], {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]
@@ -774,7 +779,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
                "nodeSelectorTerms": [{"matchExpressions": match}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
                    {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": list(OVERFLOW_NODES)}]}}]}},
-           "tolerations": [{"key": "homelab.cartwmic.com/optional", "operator": "Exists", "effect": "NoSchedule"}],
+           "tolerations": [{"key": key, "operator": "Exists", "effect": "NoSchedule"} for key in POD_TOLERATED_TAINT_KEYS],
            "volumes": [{"name": "cache", "hostPath": {"path": "/var/lib/kgate/cache", "type": "DirectoryOrCreate"}},
                        {"name": "out", "emptyDir": {}}],
            "containers": [container]}
@@ -3849,6 +3854,55 @@ def prune_main(argv):
     return 0
 
 
+def pod_can_take(node):
+    """True if a kgate pod can be scheduled on this node: Ready, amd64, and no NoSchedule/NoExecute taint the pod does not tolerate.
+    A node the cluster lists but a pod cannot land on (omarchy: arm64, tainted homelab.cartwmic.com/omarchy) is left out of `kgate nodes`."""
+    labels = (node.get("metadata") or {}).get("labels") or {}
+    spec = node.get("spec") or {}
+    ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in (node.get("status") or {}).get("conditions") or [])
+    if not ready or spec.get("unschedulable") or labels.get("kubernetes.io/arch") != POD_ARCH:
+        return False
+    for taint in spec.get("taints") or []:
+        if taint.get("effect") in ("NoSchedule", "NoExecute") and taint.get("key") not in POD_TOLERATED_TAINT_KEYS:
+            return False
+    return True
+
+
+def nodes_main(argv):
+    """kgate nodes: print the cluster's nodes a kgate pod may run on, one per line. Read-only: it asks the cluster and changes nothing.
+
+    The list is the cluster's own nodes (the same `get nodes` that check_pin reads, as JSON) minus the ones a kgate pod cannot land on
+    (pod_can_take: not Ready, not amd64, unschedulable, or an untolerated NoSchedule/NoExecute taint), NEVER_NODES, OVERFLOW_NODES and
+    PINNED_ONLY_NODES. A failed or empty read exits 69 (UNAVAILABLE), as check_pin refuses."""
+    if argv:
+        print("usage: kgate nodes      (takes no arguments; prints the schedulable nodes, one per line)", file=sys.stderr)
+        return USAGE
+    cluster = Cluster(HOSTS, KEY)
+    try:
+        done = cluster.run(["get", "nodes", "-o", "json"], timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("kgate nodes: the list of nodes could not be read (%s)" % e, file=sys.stderr)
+        return UNAVAILABLE
+    if done.returncode != 0:
+        why = (done.stderr.decode(errors="replace").strip().splitlines() or ["no node listed"])[-1]
+        print("kgate nodes: the list of nodes could not be read (%s)" % why, file=sys.stderr)
+        return UNAVAILABLE
+    try:
+        items = json.loads(done.stdout.decode(errors="replace")).get("items") or []
+    except (ValueError, AttributeError):
+        print("kgate nodes: the list of nodes could not be read (the cluster's answer is not a node list)", file=sys.stderr)
+        return UNAVAILABLE
+    excluded = set(NEVER_NODES) | set(OVERFLOW_NODES) | set(PINNED_ONLY_NODES)
+    listed = [(item.get("metadata") or {}).get("name") for item in items if pod_can_take(item)]
+    chosen = [name for name in listed if name and name not in excluded]
+    if not chosen:
+        print("kgate nodes: the list of nodes could not be read (no node a kgate pod can take)", file=sys.stderr)
+        return UNAVAILABLE
+    for name in chosen:
+        print(name)
+    return 0
+
+
 def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
@@ -3857,6 +3911,8 @@ def main(argv):
         return pod_main(argv[1])
     if argv[:1] == ["cancel"]:
         return cancel_main(argv[1:])
+    if argv[:1] == ["nodes"]:
+        return nodes_main(argv[1:])
     if argv[:1] == ["cluster-setup"]:
         return cluster_setup(argv[1:])
     if argv[:1] == ["report"]:

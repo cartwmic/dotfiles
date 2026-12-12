@@ -4,6 +4,7 @@ The browser is a stand-in that speaks the DevTools pipe and records what it was 
 Run: python3 tests/running-a-design-trial/test_shoot.py
 """
 import support  # first: keeps the run out of the real logs
+from real_path import real_path  # tests/support is on sys.path once support is imported above
 import os
 import struct
 import sys
@@ -160,6 +161,7 @@ class ShootTest(unittest.TestCase):
                 support.require_browser(self)
         self.assertIn("a real-browser test does not skip", str(caught.exception))
 
+    @real_path
     def test_a_real_browser_reports_a_load_that_a_script_makes_at_run_time(self):
         real = {"HOME": support.REAL_HOME}
         support.require_browser(self)
@@ -174,6 +176,7 @@ class ShootTest(unittest.TestCase):
         r = support.run("shoot.py", plain, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", env=real)
         self.assertNotIn("outside request", r.stdout)
 
+    @real_path
     def test_a_real_browser_makes_pictures_of_the_asked_size_and_the_dark_one_differs(self):
         real = {"HOME": support.REAL_HOME}
         support.require_browser(self)

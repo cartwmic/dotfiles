@@ -26,6 +26,7 @@ Fails, naming the file or the entry, when:
 Exit 0 clean, 1 a problem, 2 the root has no runner to read.
 """
 import fnmatch
+import importlib.util
 import os
 import re
 import sys
@@ -71,29 +72,29 @@ def uncommented(text):
     return "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in text.splitlines())
 
 
+RUNLIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dot_local", "share", "test-ledger", "runlist.py")
+
+
+def _runlist():
+    """test-ledger's Linux run-list parser, loaded from this checkout (never from ROOT, which may be another tree)."""
+    spec = importlib.util.spec_from_file_location("runlist", RUNLIST)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def runner_specs(root):
-    """([(suite, pattern)], [node test files]) that scripts/ci-linux.sh and the workflow run; raises ValueError when the lists cannot be read."""
+    """([(suite, pattern)], [node test files]) that scripts/ci-linux.sh and the workflow run; raises ValueError when the lists cannot be read.
+
+    The Linux suites come from dot_local/share/test-ledger/runlist.py, the parser the cluster run uses too, so there is one parser."""
     with open(os.path.join(root, "scripts/ci-linux.sh"), encoding="utf-8") as f:
-        sh = uncommented(f.read())
+        raw = f.read()
+    sh = uncommented(raw)
     with open(os.path.join(root, ".github/workflows/ci.yml"), encoding="utf-8") as f:
         yml = uncommented(f.read())
-    specs = []
-    block = re.search(r"python3 scripts/ci-par\.py(.*?)\|\| status=1", sh, re.S)
-    if not block:
-        raise ValueError("scripts/ci-linux.sh has no `python3 scripts/ci-par.py ... || status=1` command")
-    tokens = [t.strip("'\"") for t in block.group(1).replace("\\\n", " ").split()]
-    for k, token in enumerate(tokens):  # `--per-test DIR` and `--split N DIR` run DIR's tests too, so DIR is read as a suite like the others
-        if token not in ("--per-test", "--split") and tokens[k - 1:k] != ["--split"]:
-            suite, _, pattern = token.partition(":")
-            specs.append((suite, pattern or "test*.py"))
-    if not specs:
-        raise ValueError("the ci-par.py command in scripts/ci-linux.sh names no suite")
-    for m in re.finditer(r"python3 scripts/ci-par\.py\s+--(?:shards|split)\s+\d+\s+(\S+)", sh):   # a suite run in several processes: ci-par finds its tests as discover does
-        suite, _, pattern = m.group(1).strip("'\"").partition(":")
-        specs.append((suite, pattern or "test*.py"))
-    for text in (sh, yml):
-        for m in re.finditer(r"unittest(?:-ids\.py)? discover -s (\S+)(?: -p (\S+))?", text):
-            specs.append((m.group(1), m.group(2) or "test*.py"))
+    specs = list(_runlist().linux_suites(raw, root))
+    for m in re.finditer(r"unittest(?:-ids\.py)? discover -s (\S+)(?: -p (\S+))?", yml):
+        specs.append((m.group(1), m.group(2) or "test*.py"))
     nodes = []
     for line in sh.replace("\\\n", " ").splitlines():  # a command continued with a backslash is one line
         if re.search(r"\bnode\b.*--test\b|\bbun test\b", line):
