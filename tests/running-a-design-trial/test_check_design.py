@@ -9,6 +9,7 @@ import support  # first: keeps the run out of the real logs
 import unittest
 
 from test_shoot import setup
+from real_path import real_path  # tests/support is on sys.path once support is imported above
 
 NOTICE = "<p>Mock-up: the items are real as of 10:00; the page does not update.</p>"
 
@@ -227,6 +228,7 @@ class CheckDesignTest(unittest.TestCase):
         self.assertIn("--structural-only", line["unchecked_why"])
         self.assertEqual(line["unchecked_designs"][0]["why"], line["unchecked_why"])
 
+    @real_path
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
         real = {"HOME": support.REAL_HOME}
         support.require_browser(self)
@@ -247,6 +249,7 @@ class CheckDesignTest(unittest.TestCase):
             with self.subTest(f"passes: {name}"):
                 self.assertTrue(lines[str(path)].startswith("PASS"), lines[str(path)])
 
+    @real_path
     def test_with_a_real_browser_a_folder_with_a_hash_and_a_question_mark_in_its_name_is_still_read(self):
         real = {"HOME": support.REAL_HOME}
         support.require_browser(self)
@@ -259,6 +262,7 @@ class CheckDesignTest(unittest.TestCase):
         shot = support.run("shoot.py", good, "--out", folder / "pics", "--size", "390x844", "--scheme", "light", env=real)
         self.assertNotIn("outside request", shot.stdout)
 
+    @real_path
     def test_with_a_real_browser_a_page_that_never_finishes_does_not_spoil_the_next_design(self):
         real = {"HOME": support.REAL_HOME}
         support.require_browser(self)

@@ -263,6 +263,16 @@ class VersionOrder(unittest.TestCase):
         self.assertEqual(self.mod.compare(a, b), -1, "%s should be older than %s" % (a, b))
         self.assertEqual(self.mod.compare(b, a), 1)
 
+    def test_compare_flag_prints_the_order_install_t3_relies_on(self):
+        # install_t3.sh asks `t3_pin_check.py --compare A B` before it moves a pod's service-state.json; a release is newer than its own nightlies.
+        def ask(a, b):
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--compare", a, b], capture_output=True, text=True, timeout=30)
+            return r.returncode, r.stdout.strip()
+        self.assertEqual(ask("0.1.16-nightly.20261211.6068", "0.1.16"), (0, "-1"))
+        self.assertEqual(ask("0.1.16", "0.1.16-nightly.20261211.6068"), (0, "1"))
+        self.assertEqual(ask("0.1.16", "0.1.16"), (0, "0"))
+        self.assertEqual(ask("not-a-version", "0.1.16")[0], 3)
+
     def test_the_incident_pods_on_the_stable_release_are_older_than_the_host_nightly(self):
         self.less("0.1.9", "0.1.10-nightly.20261116.4800")
 
