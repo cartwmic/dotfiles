@@ -3,7 +3,9 @@
 Every term here is invented ("fooco" is the pretend employer). The real terms live only in the work machine's own chezmoi data.
 """
 import atexit
+import contextlib
 import functools
+import io
 import json
 import os
 import shutil
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,7 +31,8 @@ FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys, time
 fake = os.environ["FAKE"]
 json.dump(sys.argv[1:], open(os.path.join(fake, "args.json"), "w"))
-open(os.path.join(fake, "stdin.txt"), "w").write(sys.stdin.read())
+stdin_text = sys.stdin.read()     # in memory: parallel calls share stdin.txt, so the modes below never re-read it
+open(os.path.join(fake, "stdin.txt"), "w").write(stdin_text)
 open(os.path.join(fake, "calls"), "a").write("x")
 mode = os.environ.get("FAKE_CLAUDE", "clean")
 def result(text, **kw):
@@ -40,8 +44,8 @@ elif mode == "leak":
 elif mode == "flagnames":
     # A judge that reports every FAKE_FLAG name it finds in the change, as the real one reports a name that looks like a work detail.
     # FAKE_REPORT names are reported whether or not the change holds them. FAKE_NONAME leaves the "name" key out.
-    seen = open(os.path.join(fake, "stdin.txt")).read()
-    names = [n for n in os.environ.get("FAKE_FLAG", "").split(",") if n and n in seen] + [n for n in os.environ.get("FAKE_REPORT", "").split(",") if n]
+    seen = stdin_text
+    names =[n for n in os.environ.get("FAKE_FLAG", "").split(",") if n and n in seen] + [n for n in os.environ.get("FAKE_REPORT", "").split(",") if n]
     found = [{"file": "notes.txt", "line": 1, "text": "mentions " + n, "why": "looks like a work detail", **({} if os.environ.get("FAKE_NONAME") else {"name": n})} for n in names]
     result(json.dumps({"leak": bool(found), "findings": found}))
 elif mode == "contradict":
@@ -51,7 +55,7 @@ elif mode == "badfindings":
 elif mode == "nonstring":
     result(5)
 elif mode == "marker":
-    if "CHUNK2-MARKER" in open(os.path.join(fake, "stdin.txt")).read():
+    if "CHUNK2-MARKER" in stdin_text:
         result('{"leak": true, "findings": [{"file": "big.txt", "line": 1, "text": "marker", "why": "in this chunk"}]}')
     else:
         result('{"leak": false, "findings": []}')
@@ -1037,6 +1041,10 @@ class PrePush(Base):
 
     def big_branch(self, files=4, lines=4500):
         """Unique content past one chunk (180 KB), with a marker that lands in the second chunk."""
+        # The chunks are judged in threads, and the in-process children (tests/support/inproc.py) are not thread-safe: the fake judge runs as a process.
+        patcher = mock.patch.dict(os.environ, {"INPROC_CHILDREN": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.git("checkout", "-q", "-b", "feature")
         for f in range(files):
             body = "".join("unique line %d of file %d, long enough to take up room in the chunk\n" % (i, f) for i in range(lines))
@@ -1556,6 +1564,183 @@ class OverrideApproval(Base):
         self.assertEqual(len(passed), 1, results)
         records = (self.home / ".local" / "state" / "leak-guard" / "used-asks").read_text().splitlines()
         self.assertEqual(records, ["7 text"])
+
+
+def _part(text):
+    """The part number a made-up prompt or data carries as its PART-<k> marker."""
+    return int(text.split("PART-", 1)[1].split("\n", 1)[0])
+
+
+class ParallelJudge(Base):
+    """run()'s layer 2 for one push of 20 made-up parts, in this process. judge_parts runs them in a pool and the walk reports them in part order.
+    The fakes read each part's number from its PART-<k> marker and answer, sleep, fail or raise as the test says."""
+    REMOTE = "local"
+    PARTS = 20
+    SPEED_WORKERS = "8"     # the speed test's pool size; a red control runs it at "1"
+
+    CASES = {
+        "all pass": {},
+        "one leak in the middle": {10: "leak"},
+        "two leaks": {5: "leak", 12: "leak"},
+        "one bad JSON": {9: "badjson"},
+        "one timeout": {14: "timeout"},
+        "spend limit, then pi passes": {4: "spend"},
+        "spend limit, then pi fails": {6: "spendfail"},
+        "split raises above the first leak": {3: "leak", 11: "splitraise"},
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.answers, self.delay, self.sleep_s, self.called, self.hook, self.gate = {}, {}, 0.0, [], None, None
+        self.mod = load_guard()
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        self.git("checkout", "-q", "-b", "feature")
+        (self.repo / "change.txt").write_text("made-up text for the layer 2 test\n")
+        self.git("add", "change.txt")
+        self.git("commit", "-q", "-m", "change", "--no-verify")
+        self.tip = self.git("rev-parse", "HEAD").stdout.strip()
+
+    def push_line(self, local):
+        return "refs/heads/feature %s refs/heads/feature %s\n" % (local, ZERO)
+
+    def fake_chunks(self, context, items, limit, intro=None):
+        return [("PART-%d\n" % k, "PART-%d\n" % k) for k in range(1, self.PARTS + 1)]
+
+    def fake_claude(self, prompt):
+        k = _part(prompt)
+        self.called.append(k)
+        if k == 2 and self.gate is not None:
+            self.gate.set()
+        time.sleep(self.delay.get(k, self.sleep_s))
+        how = self.answers.get(k, "clean")
+        one = {"claude_s": 0.5, "cost_usd": 0.0, "judge": "claude"}
+        if how == "badjson":
+            raise self.mod.Block("layer 2", "claude's answer was not the JSON object asked for; treated as a leak", 2)
+        if how == "timeout":
+            raise self.mod.Block("layer 2", "claude gave no answer in 120 s (timed out)", 2)
+        if how in ("spend", "spendfail"):
+            raise self.mod.SpendLimit("made-up monthly spend limit", 0.5)
+        if how in ("leak", "splitraise"):
+            return True, [{"file": "change.txt", "line": 1, "text": "PART-%d" % k, "why": "made up"}], one
+        return False, [], one
+
+    def fake_pi(self, prompt, limited):
+        if self.answers.get(_part(prompt)) == "spendfail":
+            raise self.mod.Block("layer 2", "claude hit its spend limit (made-up); the pi fallback exited 1: made up", 2,
+                                 "claude spend limit; pi fallback exited 1")
+        return False, [], {"claude_s": limited.claude_s, "pi_s": 0.1, "cost_usd": 0.0, "judge": "pi"}
+
+    def fake_split(self, findings, data, trees):
+        if self.answers.get(_part(data)) == "splitraise":
+            raise RuntimeError("made-up split failure")
+        return findings, []
+
+    def run_push(self, workers):
+        """(exit code, stderr, the log fields that must match, the whole log entry) for the push, with LEAK_GUARD_L2_WORKERS set to `workers`."""
+        entries, err = [], io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for name, fake in (("chunk_prompts", self.fake_chunks), ("claude_layer2", self.fake_claude), ("pi_layer2", self.fake_pi),
+                               ("split_findings", self.fake_split), ("log", entries.append),
+                               ("_l2_before", self.hook or (lambda i: None))):
+                stack.enter_context(mock.patch.object(self.mod, name, fake))
+            stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.home)}))
+            os.environ.pop("LEAK_GUARD_L2_WORKERS", None)
+            if workers is not None:
+                os.environ["LEAK_GUARD_L2_WORKERS"] = workers
+            stack.enter_context(contextlib.redirect_stderr(err))
+            rc = self.mod.run("pre-push", self.push_line(self.tip).splitlines(), "origin", str(self.remote))
+        entry = entries[-1] if entries else {}
+        keep = {k: entry.get(k) for k in ("verdict", "layer", "findings", "reason", "claude_s", "judge", "chunks", "known_skipped")}
+        return rc, err.getvalue(), keep, entry
+
+    def test_one_worker_and_eight_give_the_same_exit_code_text_and_log_for_eight_cases(self):
+        differences = []
+        for name, answers in self.CASES.items():
+            with self.subTest(case=name):
+                self.answers, self.called = answers, []
+                one = self.run_push("1")
+                eight = self.run_push("8")
+                if one[:3] != eight[:3]:
+                    differences.append((name, one[:3], eight[:3]))
+        print("equivalence cases=%d differences=%d" % (len(self.CASES), len(differences)), file=sys.stderr)
+        self.assertEqual(differences, [])
+
+    def test_twenty_parts_of_half_a_second_are_judged_in_about_the_pool_time(self):
+        self.sleep_s = 0.5
+        rc, err, keep, entry = self.run_push(self.SPEED_WORKERS)
+        print("speed: wall_s=%s claude_s=%s ideal=1.25 band=2.5" % (entry.get("wall_s"), entry.get("claude_s")), file=sys.stderr)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(entry["chunks"], 20)
+        self.assertLess(entry["wall_s"], 2.5)            # 20 x 0.5 s over 8 workers: three waves, 1.5 s
+        self.assertLess(entry["wall_s"], entry["claude_s"])
+
+    def test_a_part_that_blocks_is_the_one_reported_with_its_part_number(self):
+        self.answers = {13: "leak"}
+        rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("part 13 of 20", err)
+        self.assertEqual(keep["verdict"], "block")
+
+    def test_a_part_that_fails_closed_blocks_the_push_and_is_not_swallowed(self):
+        self.answers = {13: "badjson"}
+        rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("layer 2", err)
+        self.assertEqual(keep["verdict"], "block")
+
+    def test_the_lowest_blocking_part_is_reported_not_the_first_to_finish(self):
+        self.answers = {3: "leak", 5: "leak"}
+        self.delay = {3: 0.3}
+        rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("part 3 of 20", err)
+        self.assertNotIn("part 5 of 20", err)
+
+    def test_a_part_below_one_that_failed_is_still_judged_and_its_leak_is_reported(self):
+        self.answers = {1: "leak", 2: "badjson"}
+        gate = threading.Event()
+
+        def hold_part_one(i):
+            if i == 1:
+                gate.wait(5)          # part 2 has failed (and set the lowest part to 2) by now; a stop flag would skip part 1 here
+                time.sleep(0.2)
+        self.gate, self.hook = gate, hold_part_one
+        rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("part 1 of 20", err)
+        self.assertNotIn("was not judged", err)
+
+    def test_after_a_part_fails_the_parts_above_it_are_not_sent(self):
+        self.answers = {1: "badjson"}
+        self.delay = {k: 0.3 for k in range(2, self.PARTS + 1)}
+        rc, err, keep, entry = self.run_push("2")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("layer 2", err)
+        self.assertLessEqual(len(self.called), 2, self.called)
+        self.assertFalse([k for k in self.called if k > 2], self.called)
+
+    def test_a_part_with_no_result_blocks_the_push(self):
+        real = self.mod.judge_parts
+
+        def with_a_gap(prompts, trees):
+            results = real(prompts, trees)
+            results[3] = None
+            return results
+        with mock.patch.object(self.mod, "judge_parts", with_a_gap):
+            rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("part 4 of 20 was not judged", err)
+
+    def test_a_bad_worker_setting_blocks_before_any_part_is_sent(self):
+        for raw in ("0", "abc", "9"):
+            with self.subTest(setting=raw):
+                self.called = []
+                rc, err, keep, entry = self.run_push(raw)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("LEAK_GUARD_L2_WORKERS must be a whole number from 1 to 8", err)
+                self.assertEqual(self.called, [])
 
 
 if __name__ == "__main__":
