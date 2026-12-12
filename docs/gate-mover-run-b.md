@@ -13,7 +13,7 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 | B1 tracking | Nothing (no `track-gates`, no `open-items.json` gate items) | All of B1 |
 | B2 `gate-park`, `--recommend` | `gate-recommend` (owner gates only, `--text`, `--by`) | Done here: `gate-park --recommend`, `--list`, the shim, agent gates allowed; `open-items` reads `gate-park` rows |
 | B2 one-line notice (`askNoticeText` + `mover`) | `askNoticeText` in `ask-owner.ts:280-287` | Not done: needs a mover lookup in `askOwner`, a TypeScript change; the notice stays as it is |
-| B2 prose | `coordinator.md`, `lead.md`, `main-inbox/SKILL.md` named `gate-recommend` and two gate names | Done for the three named lines. `coordinator.md`'s hand-opened gate-card line (B4's "removed" row) is left for B4, because the watchdog still reads its `item` |
+| B2 prose | `coordinator.md`, `lead.md`, `main-inbox/SKILL.md` name `gate-recommend` | Not changed. The rule-tier sidecar (`seats/rule-tiers.json`, S-LEAD-14, S-COORDINATOR-16) and P-26 (read by `test_decision.py`) hash these lines; editing them failed 37 tests. Needs a sidecar re-pin in the same change. `gate-recommend` still works |
 | B3 park, ask, wake | Nothing | All of B3 |
 | B4 remove `pendingAsks` and the ledger check | Both on main (`stewards.ts:1157,2614`; `stewards.ts:1962-2018`) | All of B4, including the writer list for ledger owner-waits (open finding) |
 | B5 supersede, `decision-close` | `decision-open` refuses a duplicate gate card (exit 3) | All of B5 |
@@ -56,6 +56,7 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 - `open-items` (`executable_open-items`): `RECOMMEND_SOURCES` accepts `gate-park` and `gate-recommend`.
 - `decision-open`: its refusal line now names `gate-park --recommend`. Its row is unchanged (the plan says so).
 - Profiles: `.chezmoiignore` and `docs/profiles.md` list `gate-park`.
+- Prose: deferred (see the B2 prose row above); no seat file changed.
 
 ## Measures and the way back
 
