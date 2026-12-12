@@ -47,7 +47,7 @@ import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
-import { acceptReviews, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, findingRef, resolveDispositions, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -916,6 +916,20 @@ const DiffReviewReturns = Schema.Struct({
   notes: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
 });
+// The builder's answer to a diff review's findings (finding triage). One disposition per finding ref. Unused fields are empty strings.
+const TriageReturns = Schema.Struct({
+  dispositions: Schema.Array(
+    Schema.Struct({
+      ref: Schema.String,
+      outcome: Schema.Literals(["fixed", "declined", "follow-up", "unresolved"]),
+      test: Schema.String,
+      section: Schema.String,
+      scope: Schema.String,
+      reason: Schema.String,
+      check: Schema.String,
+    }),
+  ),
+});
 // The dropped-asks check-in: one row per ask of the Owner Intent. The workflow decides the pass itself (see `checkinPassed`), not the reviewer's verdict word alone.
 const CheckinReturns = Schema.Struct({
   verdict: Schema.Literals(["pass", "gaps"]),
@@ -954,6 +968,8 @@ interface Reviewed {
   findings?: string[];
   findingCount?: number;
   notes?: string;
+  // Set when a deferral this reviewer wrote is invalid (not `defer-unverified`): the vote is a fail that no decline can clear.
+  invalidDeferral?: boolean;
 }
 function renderReview(v: ReviewValue & { notes?: string }): string {
   const notes = String(v.notes ?? "").trim();
@@ -2812,6 +2828,9 @@ workflow(
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
     let reviews: Reviewed[] = [];
     let finalOutcome = "review-failed";
+    // Finding triage: set when the builder's dispositions cleared the reviewed commit with no new review. Carries the review round, head, and every answer with its reviewer and finding.
+    let triageCleared: { round: number; head: string; dispositions: Array<Record<string, string>> } | null = null;
+    let triageLine = "";
     let head = "";
     // Per kind: the rounds the churn judge sees (findings, and the change since the round before) and the head the latest round's findings were made at. Never reset, never shared between kinds.
     const gapsRounds: ChurnRoundInput[] = [];
@@ -3205,7 +3224,7 @@ workflow(
               continue;
             }
             const why = bad.map((i) => `- ${i.line} (${i.reason})`).join("\n");
-            checked.push({ ...r, verdict: "fail" as const, text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
+            checked.push({ ...r, verdict: "fail" as const, invalidDeferral: true, text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
           }
           // The verdicts after the deferral check, so a bad deferral shows as the fail it is. Written before `plane-failed` can end the run.
           logReviewerVerdicts(payload.name, "diff-review", checked, priorDiff);
@@ -3287,6 +3306,67 @@ workflow(
         break;
       }
       const n = fixRounds + 1;
+      const failing = reviews.filter((r) => r.verdict !== "pass");
+      // Finding triage (ordinary diff reviews only). Eligible when every failing vote is a findings fail: no execution failure, no invalid deferral, no unverified deferral.
+      const triageEligible = !isAdopt && deferChecked.unverified.length === 0 && failing.every((r) => !r.failed && !r.invalidDeferral && (r.findings?.length ?? 0) > 0);
+      if (triageEligible) {
+        const round = reviewRounds.length;
+        const slug = slugify(payload.name);
+        const refs = failing.flatMap((r) => (r.findings ?? []).map((finding, i) => ({ ref: findingRef(slug, head, round, r.name, i + 1), reviewer: r.name, finding })));
+        const list = refs.map((x) => `- ${x.ref} (${x.reviewer}): ${x.finding}`).join("\n");
+        const triaged = yield* agent.try(`fix-review-f${n}`, {
+          project: payload.project,
+          model: modelOf(seats.builder),
+          title: `Fix review findings: ${payload.name}`,
+          workspace: { type: "existing_worktree", worktreePath: workDir },
+          brief: builderBrief(
+            workDir,
+            wt.branch,
+            `Fix what the diff review found. Do not change what already passes.\n\nRead ~/.local/share/agent-harness/finding-triage.md first. Then take each finding below in order and test it: is it real? would fixing it help? is the fix maintainable under the design principles (cite the section)? is it part of this change? Fix each finding that passes all four tests. Decline a finding that fails one of the first three, with the failed test, the evidence and a reason; for maintainability, cite the principle section. Never decline a real defect because the proposed remedy is poor: fix the defect. A genuine problem outside this change is a follow-up. Reply with exactly one disposition per ref below. Use "fixed" only for a change you made. Every disposition has the fields ref, outcome, test, section, scope, reason and check; use "" for a field that does not apply.\n\n${list}${ownerNoteBlock(reviewNote)}`,
+            "",
+            fixLim,
+            `fix-review-f${n}`,
+          ),
+          returns: TriageReturns,
+          timeout: fixLim.timeout,
+        });
+        yield* agentUsage(`fix-review-f${n}`, triaged);
+        fixRounds = n;
+        reviewNote = "";
+        const replies = (triaged.outcome === "done" ? ((triaged.value as { dispositions?: Array<Record<string, string>> }).dispositions ?? []) : []) as Array<Record<string, string>>;
+        const judged = resolveDispositions(refs.map((x) => x.ref), replies, "repair");
+        // Read-only: did the builder leave the reviewed tree and HEAD alone?
+        const seen = yield* step(
+          `observe-tree-f${n}`,
+          { returns: Schema.Struct({ unchanged: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              const st = await treeState(workDir);
+              if (!st.ok) return { unchanged: false, detail: st.detail };
+              return { unchanged: st.snapshot === treeBase && st.head.toLowerCase() === head.toLowerCase(), detail: "" };
+            });
+            appendStageLog(payload.name, `observe-tree-f${n}`, out.unchanged ? "ok" : "changed", Date.now() - t0, { unchanged: out.unchanged, detail: out.detail });
+            return out;
+          }),
+        );
+        const c = judged.counts;
+        implSummary += ` | fix ${n}: ${c.declined} declined, ${c.followUp} follow-up, ${c.fixed} fixed, ${c.unresolved + c.invalid} unanswered`;
+        if (seen.unchanged && judged.clear) {
+          const byRef = new Map(replies.map((d) => [String(d.ref), d]));
+          const dispositions = refs.map((x) => {
+            const d = byRef.get(x.ref) ?? {};
+            return { ref: x.ref, reviewer: x.reviewer, finding: x.finding, outcome: String(d.outcome ?? ""), test: String(d.test ?? ""), section: String(d.section ?? ""), scope: String(d.scope ?? ""), reason: String(d.reason ?? ""), check: String(d.check ?? "") };
+          });
+          triageCleared = { round, head, dispositions };
+          const passedN = reviews.length - failing.length;
+          triageLine = `${passedN} passed, ${failing.length} failed with ${refs.length} finding(s): ${c.declined} declined, ${c.followUp} follow-up`;
+          finalOutcome = "completed";
+          break;
+        }
+        // The builder's answers do not clear the reviewed commit: the fresh review of whatever it changed, or of the same commit, decides.
+        continue;
+      }
       const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
       const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}${ownerNoteBlock(reviewNote)}`);
       reviewNote = "";
@@ -3515,7 +3595,18 @@ workflow(
             baseSha,
             branch: wt.branch,
             worktreePath: workDir,
-            reviews: reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000) })),
+            reviews: isAdopt
+              ? reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000) }))
+              : reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000), failed: r.failed, invalidDeferral: r.invalidDeferral === true, findings: r.findings ?? [], findingCount: (r.findings ?? []).length })),
+            // Finding triage evidence (ordinary runs only). reviewRound counts the diff reviews run: the failing round on a triaged run, the passing round on an all-pass run.
+            ...(isAdopt
+              ? {}
+              : {
+                  triageSchema: 1,
+                  reviewRound: triageCleared ? reviewRounds.length : reviewRounds.length + 1,
+                  expectedReviewers: seats.reviewers.map((r) => r.name),
+                  ...(triageCleared ? { triage: { head: triageCleared.head, round: triageCleared.round, dispositions: triageCleared.dispositions } } : {}),
+                }),
             checkin,
             fixRounds,
             intentFile: vouchFile,
@@ -3538,6 +3629,14 @@ workflow(
             usage: foldUsage([...usageLedger.values()]),
             utc: new Date().toISOString(),
           };
+          // The review evidence is checked by the same rule merge-gate applies before anything is written. A refusal writes nothing.
+          if (!isAdopt) {
+            const accepted = acceptReviews(record);
+            if (!accepted.ok) {
+              appendStageLog(payload.name, "change-record", "refused", undefined, { reason: accepted.reason.slice(0, 300) });
+              return { ok: false, path: "", detail: `review evidence refused: ${accepted.reason}`.slice(0, 300) };
+            }
+          }
           try {
             fs.mkdirSync(path.dirname(file), { recursive: true });
             const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -3560,7 +3659,12 @@ workflow(
       );
       if (!written.ok) return yield* endWith("record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
       recordFile = written.path;
-      yield* planeProgress("completed", `completed: all reviewers passed on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`);
+      yield* planeProgress(
+        "completed",
+        triageLine
+          ? `completed: ${triageLine} on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`
+          : `completed: all reviewers passed on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`,
+      );
     }
 
     yield* step(
@@ -3575,7 +3679,7 @@ workflow(
     const summary =
       `Worktree: ${workDir} (${wt.branch}) | ` +
       `Impl: ${implSummary.slice(0, 180)} | ` +
-      reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ") +
+      (triageLine ? triageLine : reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ")) +
       (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
       });
