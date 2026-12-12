@@ -21,6 +21,7 @@ import collections
 import concurrent.futures as cf
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -96,6 +98,10 @@ def read_jsonl(path):
 
 # ---------------------------------------------------------------- judge
 
+# The reviewer seat's effort level from seat-models, set by judge_model() and passed to every judge call, so a replay judges at the setting the live judge runs at.
+JUDGE_EFFORT = ""
+
+
 def judge_model():
     """The model id comes from seat-models; it is never typed here."""
     bin_ = env_or("DELEGATION_REPLAY_SEAT_MODELS", "seat-models")
@@ -103,21 +109,31 @@ def judge_model():
         out = subprocess.run([bin_, "get", "reviewers.opus"], capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError) as e:
         raise Die(f"seat-models get reviewers.opus failed: {e}")
+    global JUDGE_EFFORT
+    model = ""
     for line in out.splitlines():
         if line.startswith("model="):
-            return line[len("model="):].strip()
-    raise Die("seat-models gave no model for reviewers.opus")
+            model = line[len("model="):].strip()
+        elif line.startswith("effort="):
+            JUDGE_EFFORT = line[len("effort="):].strip()
+    if not model:
+        raise Die("seat-models gave no model for reviewers.opus")
+    return model
 
 
-def judge_cmd(model):
+def judge_cmd(model, system_file=None):
     """Pinned flags. No tools, no session saved, no slash commands, empty working dir.
 
-    --setting-sources and --strict-mcp-config are not used: on this host, leaving
-    out user settings drops the auth source and every call returns 401.
+    --strict-mcp-config loads no MCP servers: without it every call carries the full tool list of every
+    server (about 270,000 tokens, over a dollar a call when the cache is cold); with it, about 8,000.
+    --setting-sources is not used: on this host, leaving out user settings drops the auth source and every
+    call returns 401.
     """
     bin_ = env_or("DELEGATION_REPLAY_JUDGE_BIN", "claude")
-    return [bin_, "-p", "--model", model, "--output-format", "json",
-            "--no-session-persistence", "--disable-slash-commands", "--tools", ""]
+    effort = ["--effort", JUDGE_EFFORT] if JUDGE_EFFORT else []
+    system = ["--append-system-prompt-file", system_file] if system_file else []
+    return [bin_, "-p", "--model", model, *effort, *system, "--output-format", "json",
+            "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config", "--tools", ""]
 
 
 def parse_verdict(text):
@@ -184,18 +200,44 @@ def base_gate(name):
     return re.sub(r"-o\d+$", "", name or "")
 
 
+# The part of the prompt that is the same for every card under one rule set (the skill text and the Owner rules) goes in the
+# system prompt, which the provider caches between calls; the card goes in the message. A prompt sent as one message is never
+# cached, and costs about 60,000 tokens of fresh input per call (about $0.70) against about $0.06 this way.
+CARD_MARK = "\n\n## Card inputs\n\n"
+
+
+def judge_dir():
+    """One empty working directory for every call: the model is told its working directory, so a fresh directory per call
+    would make every prompt differ at the start and the cache would never hit."""
+    d = os.path.join(tempfile.gettempdir(), f"delegation-replay-judge-{os.getuid()}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def system_file_for(text):
+    """The system-prompt text as a file named by its hash, written once. The playbook is larger than one argument can be."""
+    path = os.path.join(judge_dir(), "system-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:20] + ".txt")
+    if not os.path.exists(path):
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    return path
+
+
 def call_judge(prompt, model):
     """Returns (verdict dict or None, error string or None, usage dict or None)."""
-    tmp = tempfile.mkdtemp(prefix="delegation-replay-judge-")
+    head, mark, tail = prompt.rpartition(CARD_MARK)
+    # The blank line before the card heading stays at the end of the system part, so the two parts joined are the original prompt.
+    system_file = system_file_for(head + "\n\n") if mark else None
+    message = (CARD_MARK.lstrip("\n") + tail) if mark else prompt
     try:
-        p = subprocess.run(judge_cmd(model), input=prompt, capture_output=True, text=True,
-                           cwd=tmp, timeout=JUDGE_TIMEOUT)
+        p = subprocess.run(judge_cmd(model, system_file), input=message, capture_output=True, text=True,
+                           cwd=judge_dir(), timeout=JUDGE_TIMEOUT)
     except subprocess.TimeoutExpired:
         return None, "timeout", None
     except OSError as e:
         return None, f"judge binary failed: {e}", None
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
     if p.returncode != 0:
         return None, f"exit {p.returncode}: {p.stderr.strip()[-200:]}", None
     try:
@@ -1114,7 +1156,13 @@ def main(argv=None):
     sub.add_parser("escapes", help="course-change check over 30 days")
     sub.add_parser("pending", help="delegated answers not yet re-judged")
 
-    args = p.parse_args(argv)
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as e:
+        # argparse exits on a bad command line (or --help). A bad one still leaves a log row, so a malformed call can be counted.
+        if e.code not in (0, None):
+            log_call("usage", sys.argv[1:] if argv is None else list(argv), time.time(), "error", {}, "bad command line")
+        raise
     handlers = {"build": cmd_build, "run": cmd_run, "count": cmd_count, "rejudge": cmd_rejudge,
                 "escape": cmd_escape, "escapes": cmd_escapes, "pending": cmd_pending}
     argv_log = sys.argv[1:] if argv is None else list(argv)

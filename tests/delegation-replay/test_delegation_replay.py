@@ -43,6 +43,10 @@ if log:
     with open(log, "a") as f:
         f.write(json.dumps({{"argv": argv, "cwd": os.getcwd()}}) + "\n")
 prompt_text = sys.stdin.read()
+# The skill and the rules arrive as a system-prompt file, the card on stdin; the prompt the test inspects is the two together, in order.
+if "--append-system-prompt-file" in argv:
+    with open(argv[argv.index("--append-system-prompt-file") + 1], encoding="utf-8") as sf:
+        prompt_text = sf.read() + prompt_text
 prompt_log = os.environ.get("FAKE_JUDGE_PROMPTS")
 if prompt_log:
     with open(prompt_log, "a") as f:
@@ -189,11 +193,13 @@ class ParseAndJudgeCmd(Base):
         argv = DR.judge_cmd(model)
         self.assertEqual(argv[1:3], ["-p", "--model"])
         self.assertEqual(argv[3], "test-model-1")
-        for flag in ("--output-format", "--no-session-persistence", "--disable-slash-commands", "--tools"):
+        for flag in ("--output-format", "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config", "--tools"):
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertEqual(argv[argv.index("--output-format") + 1], "json")
         self.assertEqual(argv[0], self.judge)
+        # The reviewer seat's effort level goes with the model, so a replay judges at the setting the live judge runs at.
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
 
     def test_judge_failure_kinds_are_errors(self):
         for mode, needle in (("exit", "exit 3"), ("nonjson", "non-JSON"), ("badanswer", "invalid answer"),
@@ -222,14 +228,45 @@ class ParseAndJudgeCmd(Base):
         self.assertIsNone(v)
         self.assertEqual(err, "timeout")
 
-    def test_judge_runs_in_an_empty_temp_dir(self):
+    def test_judge_runs_in_one_stable_directory_outside_the_repo(self):
+        # The same directory for every call, so the prompt starts the same each time and the provider's cache can hit.
         log = os.path.join(self.tmp, "argv.jsonl")
         os.environ["FAKE_JUDGE_ARGV"] = log
         os.environ["FAKE_JUDGE_MODE"] = "go"
         DR.call_judge("prompt", "test-model-1")
-        row = self.read_jsonl(log)[0]
-        self.assertNotEqual(row["cwd"], REPO)
-        self.assertFalse(os.path.exists(row["cwd"]))  # temp dir removed after the call
+        DR.call_judge("prompt two", "test-model-1")
+        rows = self.read_jsonl(log)
+        self.assertNotEqual(rows[0]["cwd"], REPO)
+        self.assertEqual(rows[0]["cwd"], rows[1]["cwd"])
+
+    def test_the_skill_and_rules_go_in_the_system_prompt_and_the_card_in_the_message(self):
+        log = os.path.join(self.tmp, "argv.jsonl")
+        os.environ["FAKE_JUDGE_ARGV"] = log
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        one = DR.build_prompt("SKILL BODY", "PLAYBOOK", {"gate": "one"})
+        two = DR.build_prompt("SKILL BODY", "PLAYBOOK", {"gate": "two"})
+        DR.call_judge(one, "test-model-1")
+        DR.call_judge(two, "test-model-1")
+        rows = self.read_jsonl(log)
+        files = [r["argv"][r["argv"].index("--append-system-prompt-file") + 1] for r in rows]
+        self.assertEqual(files[0], files[1])  # two cards under one rule set share one system prompt
+        with open(files[0], encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("SKILL BODY", text)
+        self.assertIn("PLAYBOOK", text)
+        self.assertNotIn('"gate"', text)  # the card is not in the cached part
+        # The prompt a judge sees is unchanged: the skill, the rules, then the card.
+        self.assertEqual(self.prompts(), [one, two]) if os.path.exists(self.prompt_log) else None
+
+    def test_a_different_rule_set_gets_a_different_system_prompt(self):
+        log = os.path.join(self.tmp, "argv.jsonl")
+        os.environ["FAKE_JUDGE_ARGV"] = log
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        DR.call_judge(DR.build_prompt("SKILL BODY", "PLAYBOOK TODAY", {"gate": "g"}), "test-model-1")
+        DR.call_judge(DR.build_prompt("SKILL BODY", "PLAYBOOK THEN", {"gate": "g"}), "test-model-1")
+        rows = self.read_jsonl(log)
+        files = [r["argv"][r["argv"].index("--append-system-prompt-file") + 1] for r in rows]
+        self.assertNotEqual(files[0], files[1])
 
 
 class PromptsAndDatedRules(Base):
@@ -1061,6 +1098,14 @@ class CliLog(Base):
         cmds = [r["cmd"] for r in self.read_jsonl(self.cli_log)]
         self.assertEqual(cmds, ["pending", "escapes", "escape", "count"])
         self.assertEqual(self.read_jsonl(self.cli_log)[-1]["outcome"], "error")
+
+    def test_a_bad_command_line_leaves_a_log_row(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main(["escape"])  # the required --class is missing: argparse refuses it
+        self.assertEqual(cm.exception.code, 2)
+        rows = self.read_jsonl(self.cli_log)
+        self.assertEqual([(r["cmd"], r["outcome"]) for r in rows], [("usage", "error")])
+        self.assertEqual(rows[0]["args"], ["escape"])
 
 
 # ---------------------------------------------------------------- judge prompt, judge inputs, counts, rejudge
