@@ -947,6 +947,33 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertIn("Open cards sharing an item (extra cards): unknown", failed.stdout)
         self.assertIsNone(self.rows()[-1]["card_item_duplicates"])
 
+    def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
+        rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
+                {"utc": "2026-12-08T19:30:00Z", "outcome": "card-superseded"},
+                {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
+                {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
+                {"utc": "2026-12-08T19:32:00Z", "outcome": "watchdog-something-failed"},
+                {"utc": "2026-12-08T19:33:00Z", "outcome": ["not", "a", "string"]}]
+        (self.state / "workflows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        counts = self.rows()[0]["workflow_rows_24h"]
+        self.assertEqual((counts["dup-refused"], counts["card-superseded"], counts["gate-park-refused"], counts["card-closed"]), (1, 1, 1, 0))
+        self.assertNotIn("watchdog-something-failed", counts)
+        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-superseded 1", done.stdout)
+
+    def test_gate_measures_with_no_workflows_jsonl_counts_zero_rows_and_an_unreadable_one_is_unknown_and_partial(self):
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sum(self.rows()[0]["workflow_rows_24h"].values()), 0)
+        self.assertIn("last 24 h: none", done.stdout)
+        (self.state / "workflows.jsonl").mkdir()
+        bad = self.view("--gate-measures")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIsNone(self.rows()[-1]["workflow_rows_24h"])
+        self.assertEqual(self.rows()[-1]["outcome"], "partial")
+        self.assertIn("last 24 h: unknown", bad.stdout)
+
     def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),
                                                  card_entry("r-c", "Card for the plan", "r-g:approve-plan")])

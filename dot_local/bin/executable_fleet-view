@@ -1030,6 +1030,39 @@ def log_row(row):
         pass
 
 
+# The B2 and B5 outcomes that gate-park, decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog does not count them).
+WORKFLOW_OUTCOMES = ("gate-recommended", "gate-park-refused", "gate-park-error", "gate-park-usage", "dup-refused", "dup-check-error",
+                     "card-superseded", "supersede-error", "card-closed", "card-close-none", "card-close-error", "card-close-usage")
+
+
+def workflow_rows_24h(now):
+    """(counts, error): how many rows of each WORKFLOW_OUTCOMES outcome were written in the 24 hours up to `now`, from workflows.jsonl in the
+    state dir. A missing file is no rows. A file that cannot be read gives (None, why). A line that is not a row with a readable utc is skipped."""
+    counts = {name: 0 for name in WORKFLOW_OUTCOMES}
+    path = state_dir() / "workflows.jsonl"
+    if not path.exists():
+        return counts, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        return None, "workflows.jsonl: %s" % one_line(str(error), 200)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(hours=24)
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            when = parse_time(row.get("utc"))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < cutoff or row.get("outcome") not in counts:
+                continue
+        except (ValueError, TypeError, AttributeError):
+            continue
+        counts[row["outcome"]] += 1
+    return counts, None
+
+
 def gate_measures_text(read, top_dups, fields):
     """The --gate-measures text: the numbers from the one --measures read, then this view's own duplicates. A failed read says unknown."""
     m = read["measures"]
@@ -1045,6 +1078,12 @@ def gate_measures_text(read, top_dups, fields):
     lines.append("Fleet view top block duplicates: %s" % (top_dups if top_dups is not None else "unknown: %s" % read["json_error"]))
     shared = fields["card_item_duplicates"]
     lines.append("Open cards sharing an item (extra cards): %s" % ("unknown" if shared is None else shared))
+    rows = fields.get("workflow_rows_24h")
+    if rows is None:
+        lines.append("Gate and card rows in workflows.jsonl, last 24 h: unknown")
+    else:
+        seen = ", ".join("%s %d" % (name, n) for name, n in rows.items() if n)
+        lines.append("Gate and card rows in workflows.jsonl, last 24 h: %s" % (seen or "none"))
     return "\n".join(lines) + "\n"
 
 
@@ -1072,9 +1111,14 @@ def main(argv=None):
     read = data["gate_read"]
     top_dups = counts.pop("gate_duplicates_top_block")
     fields = gate_fields(read, top_dups)
-    read_failed = bool(misses or counts["projects_unread"] or data.get("open_items_error") or read["json_error"] or read["measures_error"] or read["fold_errors"])
+    workflow_error = None
+    if args.gate_measures:
+        fields["workflow_rows_24h"], workflow_error = workflow_rows_24h(now)
+    read_failed = bool(misses or counts["projects_unread"] or data.get("open_items_error") or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     if args.gate_measures:
         sys.stdout.write(gate_measures_text(read, top_dups, fields))
+        if workflow_error:
+            fields["workflow_rows_error"] = workflow_error
         log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000), **counts, **fields})
         return 1 if read_failed else 0
     if misses:
