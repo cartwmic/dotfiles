@@ -131,6 +131,8 @@ jobs:
             tests/t3-workflows/test_vouch_workflow.py \
             tests/t3-workflows/test_bars.py \
             tests/t3-workflows/test_merge_gate_kit_run.py \
+            tests/t3-workflows/test_merge_gate_triage.py \
+            tests/t3-workflows/test_review_acceptance.py \
             tests/t3-workflows/test_ask_owner.py \
             tests/t3-workflows/test_open_items.py \
             tests/antigravity/test_parity.py \

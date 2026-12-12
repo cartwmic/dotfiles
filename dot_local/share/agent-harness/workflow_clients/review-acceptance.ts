@@ -75,7 +75,9 @@ export function acceptReviews(rec: unknown): { ok: boolean; reason: string } {
   const reviews: any[] = r.reviews;
   const isNew = NEW_RECORD_KEYS.some((k) => has(r, k)) || reviews.some((v) => plain(v) !== null && NEW_REVIEW_KEYS.some((k) => has(plain(v), k)));
   if (!isNew) {
-    const notPassed = reviews.filter((v) => plain(v) === null || v.verdict !== "pass").map((v) => String(plain(v) ? v.name : "?"));
+    const notPassed = reviews
+      .filter((v) => plain(v) === null || v.verdict !== "pass")
+      .map((v) => (plain(v) ? `${String(v.name ?? "?")}${v.why ? ` (${String(v.why).slice(0, 200)})` : ""}` : "?"));
     return notPassed.length > 0 ? refuse(`reviewer(s) did not pass: ${notPassed.join(", ")}`) : accept("legacy pass-only record");
   }
   if (r.triageSchema !== 1) return refuse("triageSchema is not 1");

@@ -25,8 +25,9 @@ import * as timers from "node:timers/promises";
 import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { acceptReviews } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -95,8 +96,8 @@ export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolea
   if (typeof r.head !== "string" || !/^[0-9a-f]{40}$/i.test(r.head)) return { ok: false, reason: "change record head is not a 40-hex commit" };
   if (r.head.toLowerCase() !== String(prHead).toLowerCase()) return { ok: false, reason: "change record head is not the PR head: the PR changed since the change run" };
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return { ok: false, reason: "change record holds no reviews" };
-  const failed = r.reviews.filter((x: any) => !x || x.verdict !== "pass").map((x: any) => `${String(x?.name ?? "?")}${x?.why ? ` (${String(x.why).slice(0, 200)})` : ""}`);
-  if (failed.length > 0) return { ok: false, reason: `reviewer(s) did not pass: ${failed.join(", ")}` };
+  const reviews = acceptReviews(r); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
+  if (!reviews.ok) return { ok: false, reason: reviews.reason };
   const c = r.checkin;
   if (!c || typeof c !== "object") return { ok: false, reason: "change record has no check-in" };
   if (!["passed", "signed-off", "not-applicable"].includes(c.state)) return { ok: false, reason: `check-in state is ${JSON.stringify(c.state)}` };
@@ -384,7 +385,34 @@ async function mergePr(prUrl: string, method: string, head: string): Promise<{ o
   return { ok: false, kind: last.kind, detail: last.detail };
 }
 
+/** The dispositions of a triaged record: one per finding the builder answered. Empty for an all-pass record. */
+function triageOf(rec: Record<string, any>): Array<Record<string, any>> {
+  return Array.isArray(rec.triage?.dispositions) ? rec.triage.dispositions : [];
+}
+
+/** A triaged record has at least one answered finding. Its public surfaces say counts only; the reasons go to the owner's card. */
+const isTriaged = (rec: Record<string, any>): boolean => triageOf(rec).length > 0;
+
+/** Counts for the public surfaces, e.g. "2 passed, 1 failed with 2 findings (2 declined, 0 follow-up)". No reason text. */
+function triageSummary(rec: Record<string, any>): string {
+  const ds = triageOf(rec);
+  const reviews = Array.isArray(rec.reviews) ? rec.reviews : [];
+  const passed = reviews.filter((x: any) => x?.verdict === "pass").length;
+  const failed = reviews.filter((x: any) => x?.verdict === "fail").length;
+  const declined = ds.filter((d) => d.outcome === "declined").length;
+  const followUp = ds.filter((d) => d.outcome === "follow-up").length;
+  return `${passed} passed, ${failed} failed with ${ds.length} finding${ds.length === 1 ? "" : "s"} (${declined} declined, ${followUp} follow-up)`;
+}
+
+/** Every reason the owner reads before deciding: the reviewer, the finding, the failed test, the section, the scope evidence and the reason. */
+function triageReasons(rec: Record<string, any>): string {
+  return triageOf(rec)
+    .map((d) => `- ${String(d.reviewer)}: ${String(d.finding)}\n  ${String(d.outcome)}${d.test ? ` (${String(d.test)}${d.section ? `, ${String(d.section)}` : ""})` : ""}${d.scope ? `; scope: ${String(d.scope)}` : ""}: ${String(d.reason)}`)
+    .join("\n");
+}
+
 function reviewComment(rec: Record<string, any>, prUrl: string): string {
+  const triaged = isTriaged(rec);
   const lines = [
     "## merge-gate: dual-reviewer summary",
     "",
@@ -393,7 +421,14 @@ function reviewComment(rec: Record<string, any>, prUrl: string): string {
     `Dropped-asks check-in: ${rec.checkin?.state ?? "?"}${rec.checkin?.reason ? ` (${String(rec.checkin.reason).replace(/\s+/g, " ").slice(0, 300)})` : ""}`,
     ...(rec.intentOverride ? [`Intent gate override by the owner: ${String(rec.intentOverride.reason).replace(/\s+/g, " ").slice(0, 300)}`] : []),
     "",
-    ...(Array.isArray(rec.reviews) ? rec.reviews.flatMap((x: any) => [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", String(x.text ?? "").slice(0, 1500), ""]) : []),
+    ...(triaged ? [`Review: ${triageSummary(rec)}. The reasons are on the owner's approval card.`, ""] : []),
+    ...(Array.isArray(rec.reviews)
+      ? rec.reviews.flatMap((x: any) =>
+          triaged
+            ? [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", `${triageOf(rec).filter((d) => d.reviewer === x.name).length} finding(s) answered`, ""]
+            : [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", String(x.text ?? "").slice(0, 1500), ""],
+        )
+      : []),
     `PR: ${prUrl}`,
   ];
   return lines.join("\n");
@@ -782,7 +817,10 @@ workflow(
       const decisionOpt = yield* askOwner(
         "approve-merge",
         {
-          title: `Merge shared PR (${method}): ${prInfo.title}?`,
+          // A triaged record: the counts show in the notice; the marker keeps every reason on this card only.
+          title: isTriaged(record)
+            ? `Merge shared PR (${method}): ${prInfo.title}?\nReview: ${triageSummary(record)}. Full reasons are on this card.${privateReasonsMarker()}${triageReasons(record)}`
+            : `Merge shared PR (${method}): ${prInfo.title}?`,
           links: [{ label: "Pull Request", url: payload.prUrl }],
           choices: [
             { value: "merge", description: `Checks passed (${prInfo.detail}) — ${method} and merge now` },
@@ -810,7 +848,10 @@ workflow(
       "post-status-success",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
       Effect.gen(function* () {
-        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", `${record.kitRun ? `kit run ${String(record.kitRun).slice(0, 40)}` : "change record"} ok; reviewers passed; check-in ${record.checkin?.state}`, record.head));
+        const statusText = isTriaged(record)
+          ? `change record ok; ${triageSummary(record)}; check-in ${record.checkin?.state}` // counts only, inside GitHub's 140-character status limit
+          : `${record.kitRun ? `kit run ${String(record.kitRun).slice(0, 40)}` : "change record"} ok; reviewers passed; check-in ${record.checkin?.state}`;
+        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", statusText, record.head));
         appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "success", posted: res.posted, detail: res.detail });
         return { ok: res.posted, detail: res.detail };
       }),
