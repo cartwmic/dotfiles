@@ -119,8 +119,8 @@ class SeatRules(unittest.TestCase):
         self.assertNotIn("or the pinned Coordinator thread's", rules("lead"), "a lead no longer hands its runs to the Coordinator's thread")
 
     def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
-        # An owner gate in a lead-started run lands in the lead's thread (ask-owner.ts); the lead forwards it so the Coordinator opens a decision card (S-COORDINATOR-16).
-        self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "decision", "signals the gate's run when Michael answers", "never signal an owner gate yourself"))
+        # An owner gate in a lead-started run lands in the lead's thread (ask-owner.ts); the lead forwards it so the Coordinator records the recommendation with gate-recommend, not a card (S-COORDINATOR-16).
+        self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "gate-recommend", "never a card", "Michael's answer reaches the gate's run by code", "never signal an owner gate yourself"))
         self.need("coordinator", ("lead forwards owner gates here)",))
 
     def test_a_lead_clears_its_own_paused_run_without_waiting_for_the_coordinator(self):

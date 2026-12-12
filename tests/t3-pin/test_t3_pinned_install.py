@@ -45,6 +45,10 @@ case "${FAKE_MODE:-good}" in
   *) [ "$(cat "$dir/.install-complete" 2>/dev/null)" = "$T3CODE_VERSION" ] || unpack "$dir" "downloaded" ;;
 esac
 mkdir -p "$HOME/.local/bin"
+# The real installer replaces only a launcher it wrote (the quoted two-line form into this home's versions) and otherwise stops. FAKE_OWNERSHIP=1 does the same.
+if [ -n "${FAKE_OWNERSHIP:-}" ] && [ -e "$HOME/.local/bin/t3" ]; then
+  case "$(sed -n 2p "$HOME/.local/bin/t3")" in "exec '$h/runtime/versions/"*"/t3' \\"\\$@\\"") ;; *) echo "another t3 is already at $HOME/.local/bin/t3. Remove it and run this again" >&2; exit 1 ;; esac
+fi
 case "${FAKE_MODE:-good}" in
   wrong) printf '#!/bin/sh\\necho "t3 v0.1.9"\\n' > "$HOME/.local/bin/t3" ;;
   suffix) printf "#!/bin/sh\\nexec '%s/t3' \\"\\$@\\" ; true\\n" "$dir" > "$HOME/.local/bin/t3" ;;
@@ -318,6 +322,101 @@ class PinnedInstall(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("could not download", r.stdout)
         self.assertEqual(self.installed(), [])
+
+    def hand_launcher(self, text):
+        write_exec(self.home / ".local/bin/t3", text)
+
+    def test_a_hand_written_launcher_into_our_versions_is_rewritten_so_the_installer_replaces_it(self):
+        # The agent-host pod on 2026-12-10: a newer T3 unpacked into the home and `exec <path> "$@"` written without quotes. The real installer refuses it.
+        newer = self.versions / "0.1.15-nightly.20261207.5864"
+        write_exec(newer / "t3", '#!/bin/sh\necho "t3 v0.1.15"\n')
+        self.hand_launcher(f'#!/bin/sh\nexec {newer}/t3 "$@"\n')
+        r = self.run_script(FAKE_OWNERSHIP="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rewrote the hand-written launcher", r.stdout + r.stderr)
+        self.assertIn(str(newer / "t3"), r.stdout + r.stderr)
+        self.assertEqual(self.installed(), [f"installer version={PIN}"])
+        self.assertEqual(self.version(), f"t3 v{PIN}")
+        self.assertTrue(newer.is_dir(), "an older or newer version folder stays on disk")
+
+    def test_without_the_rewrite_the_same_launcher_stops_the_installer(self):
+        # Proves the stand-in refuses what the real installer refuses, so the test above is not passing for the wrong reason.
+        newer = self.versions / "0.1.15-nightly.20261207.5864"
+        write_exec(newer / "t3", '#!/bin/sh\necho "t3 v0.1.15"\n')
+        self.hand_launcher(f'#!/bin/sh\nexec {newer}/t3 "$@"\n')
+        script = SCRIPT.read_text()
+        start, end = script.index("  # A launcher written by hand"), script.index('log INFO "installing T3')
+        patched = Path(self.tmp.name) / "install_t3_without_rewrite.sh"
+        patched.write_text(script[:start] + "fi\n\n" + script[end:])
+        env = {"PATH": f"{Path(self.tmp.name) / 'bin'}:/usr/bin:/bin", "HOME": str(self.home), "T3CODE_HOME": str(self.home / ".t3"), "CALLS": str(self.calls),
+               "DATE_COUNTER": str(Path(self.tmp.name) / "date-counter"), "T3_PIN_VERSION": PIN, "T3_PIN_SHA256_X64": self.sha, "T3_PIN_SHA256_ARM64": self.sha,
+               "T3CODE_RELEASE_BASE_URL": f"file://{self.mirror}", "T3_INSTALL_URL": f"file://{self.installer}", "FAKE_OWNERSHIP": "1"}
+        r = subprocess.run(["/bin/sh", str(patched)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("another t3 is already at", r.stdout + r.stderr)
+
+    def test_a_launcher_that_is_someone_elses_program_is_left_alone_and_the_install_stops(self):
+        v = self.versions
+        for text in ('#!/bin/sh\nexec /opt/other/t3 "$@"\n',                                          # runs a t3 outside our versions
+                     f'#!/bin/sh\nexec {v}/../outside/t3 "$@"\n',                                   # leaves the versions folder by ..
+                     f'#!/bin/sh\nexec {v}/../t3 "$@"\n',                                           # .. as the folder name
+                     f'#!/bin/sh\nexec {v}/./t3 "$@"\n',                                            # . as the folder name
+                     f'#!/bin/sh\nexec {v}//t3 "$@"\n',                                             # no folder name
+                     f'#!/bin/sh\nexec {v}/a/b/t3 "$@"\n',                                          # a nested path
+                     f'#!/bin/bash\nexec {v}/x/t3 "$@"\n',                                          # not the #!/bin/sh wrapper
+                     f'#!/bin/sh\necho before\nexec {v}/x/t3 "$@"\n',                             # more than the two-line wrapper, exec on line 3
+                     f'#!/bin/sh\nexec {v}/x/t3 "$@"\necho after\n',                              # a third line after the exec
+                     f'#!/bin/sh\nexec {v}/x/t3 "$@" ; true\n',                                    # more on the line
+                     f'#!/bin/sh\nexec {v}/x y/t3 "$@"\n',                                          # a path the installer would quote differently
+                     f'#!/bin/sh\nexec {v}/' + "a" * 5000 + '/t3 "$@"\n'):                          # two lines, but far longer than a wrapper
+            with self.subTest(text=text[:120]):
+                self.hand_launcher(text)
+                self.calls.write_text("")
+                r = self.run_script(FAKE_OWNERSHIP="1")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertNotIn("rewrote", r.stdout + r.stderr)
+                self.assertIn("another t3 is already at", r.stdout + r.stderr)
+                self.assertEqual((self.home / ".local/bin/t3").read_text(), text, "the file was not touched")
+                self.assertFalse(self.rewrite_log().exists(), "no rewrite, no record")
+
+    def test_a_launcher_that_is_a_link_is_left_alone_and_the_install_stops(self):
+        newer = self.versions / "0.1.15-nightly.20261207.5864"
+        write_exec(newer / "t3", '#!/bin/sh\necho "t3 v0.1.15"\n')
+        real = self.home / "elsewhere-t3"
+        write_exec(real, f'#!/bin/sh\nexec {newer}/t3 "$@"\n')
+        link = self.home / ".local/bin/t3"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(real)
+        r = self.run_script(FAKE_OWNERSHIP="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("rewrote", r.stdout + r.stderr)
+        self.assertTrue(link.is_symlink(), "the link was not replaced by a file")
+        self.assertEqual(real.read_text(), f'#!/bin/sh\nexec {newer}/t3 "$@"\n', "what the link points at was not touched")
+
+    def rewrite_log(self):
+        return self.home / ".local/state/t3-pin/log.jsonl"
+
+    def test_a_rewrite_leaves_a_json_line_that_says_which_file_and_which_target(self):
+        newer = self.versions / "0.1.15-nightly.20261207.5864"
+        write_exec(newer / "t3", '#!/bin/sh\necho "t3 v0.1.15"\n')
+        self.hand_launcher(f'#!/bin/sh\nexec {newer}/t3 "$@"\n')
+        r = self.run_script(FAKE_OWNERSHIP="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = [json.loads(x) for x in self.rewrite_log().read_text().splitlines()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual((lines[0]["event"], lines[0]["path"], lines[0]["target"]),
+                         ("launcher_rewritten", str(self.home / ".local/bin/t3"), str(newer / "t3")))
+        self.assertTrue(lines[0]["time"])
+
+    def test_a_launcher_the_installer_wrote_is_not_rewritten(self):
+        self.assertEqual(self.run_script(FAKE_OWNERSHIP="1").returncode, 0)
+        before = (self.home / ".local/bin/t3").read_text()
+        (self.versions / PIN / ".verified-by-install_t3").unlink()   # force the install path again
+        r = self.run_script(FAKE_OWNERSHIP="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("rewrote", r.stdout + r.stderr)
+        self.assertEqual((self.home / ".local/bin/t3").read_text(), before)
 
 
 class PinInTheTools(unittest.TestCase):

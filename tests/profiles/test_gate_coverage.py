@@ -123,6 +123,7 @@ SAMPLES = {
     "shartifacts.internal.cartwmic.com in pull request or issue text": "gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'",
     "a commit status written by an agent": "gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed",
     "poll loops": "until test -f /tmp/x; do sleep 2; done",
+    "a search whose root is the home directory or above it": "find ~ -name x",
     "unquoted heredoc": "cat <<EOF\n`date`\nEOF",
     "credential config": "cat ~/.netrc",
     "live coordinator checkout": "git -C ~/coordinator-work merge origin/main",

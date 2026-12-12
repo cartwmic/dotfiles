@@ -138,6 +138,12 @@ AUTOMATION_BINS = frozenset({"playwright", "puppeteer", "selenium", "selenium-we
 AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_use",
                                 "browser_harness", "stagehand", "webdriver"})
 
+# `python -m MODULE FILE...`: these modules only read or compile the files named after them, so the file's text is not the program that runs.
+# Every other module (unittest, pytest, pdb, runpy, ...) may run the file, so its text is still read as code. An unlisted module stays refused.
+READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes"})
+# `python -m MODULE` modules that write a file named on the command line. `json` is here because `python -m json` runs json.tool on Python 3.14.
+_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool", "json"})
+
 BROWSER_BINS = frozenset({
     "chrome", "Chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta",
     "google-chrome-unstable", "chromium", "chromium-browser", "chrome-headless-shell",
@@ -867,18 +873,45 @@ def _reads_stdin(args):
     return all(a.startswith("-") for a in args)
 
 
+def _python_options(args, j):
+    """Python's single-dash options at args[j], as Python reads them: -c and -m take the rest of the word or the
+    next word, -W and -X do too, every other letter is a flag. Returns (flag, value, next index); flag is "c" or "m"
+    when the word holds one of them, else None. `-Im json.tool`, `-Bmjson.tool` and `-mjson.tool` all give ("m", "json.tool")."""
+    a = args[j]
+    for i in range(1, len(a)):
+        if a[i] in "cmWX":
+            value, nxt = a[i + 1:], j + 1
+            if not value and j + 1 < len(args):
+                value, nxt = args[j + 1], j + 2
+            return (a[i] if a[i] in "cm" else None), value, nxt
+    return None, "", j + 1
+
+
 def _interpreter_texts(exe, args, read_text):
     """(code texts, -m modules) of an interpreter command: inline code and the script file."""
     codes, modules = [], []
+    py = exe.startswith(("python", "pypy"))
+    ended = False       # Python stops reading its own options at -c or -m: later -m words belong to the module or the code
     j = 0
     while j < len(args):
         a = args[j]
-        if a in ("-c", "--command", "-e", "--eval"):
+        if py and not ended and a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            flag, value, j = _python_options(args, j)
+            if flag == "c":
+                codes.append(value)
+                ended = True
+            elif flag == "m":
+                modules.append(value)
+                ended = True
+                if value in READ_ONLY_MODULES:
+                    break           # these modules read their file arguments, they do not run them: the file is not the program
+            continue
+        if a in ("-c", "--command", "-e", "--eval") and not (py and ended):
             if j + 1 < len(args):
                 codes.append(args[j + 1])
             j += 2
             continue
-        if a == "-m":
+        if a == "-m" and not py:
             if j + 1 < len(args):
                 modules.append(args[j + 1])
             j += 2
@@ -898,6 +931,9 @@ def _interpreter_texts(exe, args, read_text):
             content = read_text(a)
             if content:
                 codes.append(content)
+        if py and ended:
+            j += 1          # the module or the code may run any file named after it (pytest -m EXPR FILE): read each one
+            continue
         break
     return codes, modules
 
@@ -1031,7 +1067,7 @@ _REMOVERS = ("rm", "rmdir", "unlink", "shred")
 _ATTR_TOOLS = ("chmod", "chown", "chflags", "chgrp", "setfacl", "xattr")
 
 
-def _check_tamper(exe, args, codes, home, cwd=None):
+def _check_tamper(exe, args, codes, home, cwd=None, modules=()):
     positional = [a for a in args if not a.startswith("-")]
     if exe in _WRITERS:
         for a in positional:
@@ -1080,6 +1116,12 @@ def _check_tamper(exe, args, codes, home, cwd=None):
     elif exe == "chezmoi" and any(a in ("apply", "import") for a in args):
         for a in positional:
             if _live_hit(a, home, cwd):
+                return _refuse("tamper", a)
+    if exe.startswith(("python", "pypy")) and any(m in _WRITING_MODULES for m in modules):
+        # `modules` comes from _interpreter_texts, which reads -m MODULE and -mMODULE only where they are flags: a bare word `json` elsewhere on the line is not a module
+        # these write a compiled copy beside each source file named (and compileall walks a folder), or json.tool writes its second file: a live file, or a folder above one, is refused
+        for a in positional:
+            if _tamper_hit(a, home, cwd):
                 return _refuse("tamper", a)
     if exe in INTERPRETERS and codes and any(_WRITE_MARKERS.search(c) for c in codes):
         # a live path named only in the interpreter's argv, while its code writes or deletes: code
@@ -1153,7 +1195,7 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
                 return _refuse("debug-port", m.group(0))
     if exe == "security" and _SAFE_STORAGE.search(" ".join(args)):
         return _refuse("profile-copy", "security find-generic-password")
-    return _check_tamper(exe, args, codes, home, cwd)
+    return _check_tamper(exe, args, codes, home, cwd, modules)
 
 
 def _change_cwd(args, cwd, prev, home):
