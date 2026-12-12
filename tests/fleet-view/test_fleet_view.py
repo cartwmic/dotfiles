@@ -942,10 +942,13 @@ class NeedsWaitingStuck(unittest.TestCase):
         done = self.view("--gate-measures")
         self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout)
         self.assertEqual(self.rows()[0]["card_item_duplicates"], 1)
+        # the two cards on "plan:x" are two Needs-you lines that share an item: 2 lines; the no-item and blank cards share nothing
+        self.assertEqual(self.rows()[0]["needs_you_dupes"], 2)
         self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
         failed = self.view("--gate-measures")
         self.assertIn("Open cards sharing an item (extra cards): unknown", failed.stdout)
         self.assertIsNone(self.rows()[-1]["card_item_duplicates"])
+        self.assertIsNone(self.rows()[-1]["needs_you_dupes"])
 
     def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
