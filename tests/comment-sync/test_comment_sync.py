@@ -29,8 +29,8 @@ data = json.load(open(os.environ["FAKE_GH_DATA"]))
 if os.environ.get("FAKE_GH_FAIL"):
     sys.exit(4)
 if os.environ.get("FAKE_GH_HANG"):
-    import time
-    time.sleep(30)
+    import signal
+    signal.pause()  # Only the comment checker's timeout should end this fake request.
 if os.environ.get("FAKE_GH_STDERR"):
     sys.stderr.write(os.environ["FAKE_GH_STDERR"] + "\\n")
     sys.exit(1)
