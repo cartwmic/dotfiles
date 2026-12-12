@@ -518,7 +518,7 @@ process.env.MERGE_GATE_WAIT_MS = '300';
 process.env.MERGE_GATE_MERGE_RETRY_MS = '0';
 
 // `comment-sync` and `vouch` stand-ins for change and merge-gate. Each records its arguments (one call per line); the mode file says how it answers.
-// comment-sync: clean (exit 0), unread (lists one comment, exit 1), bad (exit 2), unreadable (exit 3), ackfail (check passes, ack exits 1); ack otherwise exits 0.
+// comment-sync: clean (exit 0), unread (lists one comment, exit 1), bad (exit 2), unreadable (exit 3), unavailable (exit 4: a transient outage), ackfail (check passes, ack exits 1); ack otherwise exits 0.
 // vouch verify: ok (`<file>: passed at level sign-off`), lowered (exit 0 but `let out at a lowered level`), answer (passed at a lighter level), fail (exit 1).
 const csMode = path.join(tmpRoot, 'cs-mode');
 const csCallsFile = path.join(tmpRoot, 'cs-calls.log');
@@ -530,7 +530,7 @@ const csCalls = () => (fs.existsSync(csCallsFile) ? fs.readFileSync(csCallsFile,
 const csBin = fakeBin('comment-sync', [
   `echo "$*" >> '${csCallsFile}'`, `[ "$1" = watch ] && pwd -P >> '${csWatchDirsFile}'`, `mode=$(cat '${csMode}')`,
   `if [ "$1" = ack ]; then [ "$mode" = ackfail ] && exit 1; exit 0; fi`,
-  `case "$mode" in unread) echo "comment-sync: 1 unread comment(s) on pr:o/r#7"; echo "  issue:5  owner  now  please read"; exit 1;; bad) exit 2;; unreadable) exit 3;; esac`, `exit 0`,
+  `case "$mode" in unread) echo "comment-sync: 1 unread comment(s) on pr:o/r#7"; echo "  issue:5  owner  now  please read"; exit 1;; bad) exit 2;; unreadable) exit 3;; unavailable) echo "comment-sync: gh api failed: HTTP 503" >&2; exit 4;; esac`, `exit 0`,
 ].join('\n'));
 const vouchMode = path.join(tmpRoot, 'vouch-mode');
 const vouchCallsFile = path.join(tmpRoot, 'vouch-calls.log');
@@ -1087,6 +1087,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
         if (mode === 'unread') return { code: 1, stdout: 'comment-sync: 1 unread comment(s) on pr:o/r#7\n  issue:5  owner  now  please read\n', stderr: '' };
         if (mode === 'bad') return { code: 2, stdout: '', stderr: '' };
         if (mode === 'unreadable') return { code: 3, stdout: '', stderr: '' };
+        if (mode === 'unavailable') return { code: 4, stdout: '', stderr: 'comment-sync: gh api failed: HTTP 503\n' };
         return { code: 0, stdout: '', stderr: '' };
       });
     }

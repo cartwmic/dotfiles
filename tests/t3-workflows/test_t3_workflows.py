@@ -3039,6 +3039,45 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# #1580 adopt gaps decision: the owner's Continue re-checks the same commit (no fix, no build), and Sign off (with a reason) records that commit only; a blank reason ends the run with no record.
+def adopt_owner_js(body):
+    """One adopt-gaps scenario per run: each needs a fresh fixture, because the branch is checked out in the worktree a run keeps."""
+    return ADOPT_FIXTURE + "runScenario(async () => {\n" + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n"
+
+
+ADOPT_GAPS_CONTINUE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'continue' } : 'approve');
+const cp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const cr = await runAsync('change', cp);
+const ccalls = names(cr.calls);
+same([cr.result.outcome, ccalls.filter((c) => c.startsWith('fix-')).length, ccalls.filter((c) => c.startsWith('checkin-c2-')).length > 0], ['completed', 0, true], 'continue checks the same commit again, with no fix, and completes');
+const crec = recordOf(cr.result);
+same([crec.checkin.state, crec.checkin.head === crec.head], ['passed', true], 'the continued record has a passed check-in on the head');
+same(logRows().filter((x) => x.run === cp.name && x.stage === 'adopt-gaps').map((x) => x.outcome), ['continue'], 'the adopt-gaps row says continue');
+dropWorktree(repo, cr.result);
+""")
+
+ADOPT_GAPS_SIGNOFF_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'sign-off', reason: 'owner accepts the gaps' } : 'approve');
+const sp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const sr = await runAsync('change', sp);
+const scalls = names(sr.calls);
+same([sr.result.outcome, scalls.filter((c) => c.startsWith('fix-')).length, scalls.includes('diff-review-opus')], ['completed', 0, true], 'sign-off goes on to the diff review, with no fix: ' + sr.result.summary);
+const srec = recordOf(sr.result);
+same([srec.checkin, srec.reviewSource.kind], [{ state: 'signed-off', head: srec.head, reason: 'owner accepts the gaps' }, 'adopt'], 'the record holds the sign-off on the reviewed commit and its reason');
+dropWorktree(repo, sr.result);
+""")
+
+ADOPT_GAPS_BLANK_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'sign-off', reason: '   ' } : 'approve');
+const bp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const br = await runAsync('change', bp);
+same([br.result.outcome, fs.existsSync(recordFileFor(bp.name))], ['checkin-failed', false], 'a blank sign-off reason ends checkin-failed with no record');
+""")
+
 # #1580 adopt, no earlier record, shared bar: no intent is refused; the owner's stop ends the run with nothing reviewed or written; the owner's approve runs the checks and records the approval.
 ADOPT_GATE_JS = ADOPT_FIXTURE + r"""
 const adoptNoDrop = async (extra) => {
@@ -3179,7 +3218,7 @@ console.log(JSON.stringify({ ok: true }));
 # #1580 adopt: the dropped-asks check-in finds gaps on the adopted head. An adopt run never fixes code: it ends checkin-failed, with no fix and no record.
 ADOPT_GAPS_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
-script.answer = () => 'approve';
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'stop' } : 'approve');
 scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
 const gp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
 const gr = await runAsync('change', gp);
@@ -3219,6 +3258,15 @@ class ChangeAdoptTests(unittest.TestCase):
     def test_change_adopt_ends_checkin_failed_on_gaps_with_no_fix_and_no_record(self):
         run_harness("adopt-gaps", ADOPT_GAPS_JS)
 
+    def test_change_adopt_gaps_owner_continue_checks_the_same_commit_again_with_no_fix(self):
+        run_harness("adopt-gaps-continue", ADOPT_GAPS_CONTINUE_JS)
+
+    def test_change_adopt_gaps_owner_sign_off_records_the_reviewed_commit_and_reason(self):
+        run_harness("adopt-gaps-signoff", ADOPT_GAPS_SIGNOFF_JS)
+
+    def test_change_adopt_gaps_owner_blank_sign_off_reason_records_nothing(self):
+        run_harness("adopt-gaps-blank", ADOPT_GAPS_BLANK_JS)
+
     def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
         out = run_harness("normal-steps", NORMAL_STEPS_JS)
         self.assertEqual(out["outcome"], "completed")
@@ -3229,6 +3277,243 @@ class ChangeAdoptTests(unittest.TestCase):
         self.assertEqual(out["reviewSource"], {"kind": "full"})
         self.assertFalse(out["hasIntentText"])
         self.assertEqual(out["approvedIntentText"], "NORMAL-INTENT")
+
+
+def repair_note_js(body):
+    """A change run on the normal path (CHANGE_COMMON), one scenario per run: the repair cards' answers and the builder briefs are checked."""
+    return CHANGE_COMMON + "runScenario(async () => {\n" + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n"
+
+
+REPAIR_NOTE_GAPS_JS = repair_note_js(r"""
+const GAPS = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-gaps-r2' ? { choice: 'continue', reason: 'NOTE-GAPS-SENTINEL' } : n === 'repair-stop-gaps-r3' ? { choice: 'continue' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-gaps-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-gaps-f1', 'fix-gaps-f2'], 'two gaps fixes ran');
+same(brief('fix-gaps-f1').includes('NOTE-GAPS-SENTINEL'), false, 'the first fix has no owner note');
+same([brief('fix-gaps-f2').includes('NOTE-GAPS-SENTINEL'), brief('fix-gaps-f2').includes('a.txt:1'), brief('fix-gaps-f2').includes('NOTE-INTENT-SENTINEL')], [true, true, true], 'the Continue fix has the note, the findings and the Owner Intent');
+fixes.filter((c) => c.name !== 'fix-gaps-f2').forEach((c) => { if (c.opts.brief.includes('NOTE-GAPS-SENTINEL')) fail(`${c.name} inherited a note from an earlier round`); });
+dropWorktree(repo, r.result);
+""")
+
+REPAIR_NOTE_REVIEW_JS = repair_note_js(r"""
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-review-r2' ? { choice: 'continue', reason: 'NOTE-REVIEW-SENTINEL' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran');
+same(brief('fix-review-f1').includes('NOTE-REVIEW-SENTINEL'), false, 'the first review fix has no owner note');
+same([brief('fix-review-f2').includes('NOTE-REVIEW-SENTINEL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [true, true], 'the Continue review fix has the note and the Owner Intent');
+dropWorktree(repo, r.result);
+""")
+
+
+# A transient outage at the final owner-comment check pauses the run on a card. Retry reads the comments again; the reviews are not redone and the record is written once.
+CHANGE_OUTAGE_JS = repair_note_js(r"""
+const run = async (answer, mode) => {
+  setCs('clean');
+  scripted({ implement: writes('a.txt'), 'diff-review-*': () => { setCs('unavailable'); return 'VERDICT: PASS'; } });
+  script.answer = (n) => (n.startsWith('comment-sync-outage') ? answer(n) : 'approve');
+  const p = changePayload(repo, { commentSync: { shartifact: 'abc123' } });
+  const r = await runAsync('change', p);
+  return { p, r, calls: names(r.calls) };
+};
+const retryClean = await run(() => (setCs('clean'), { choice: 'retry' }));
+same([retryClean.r.result.outcome, retryClean.calls.filter((c) => c.startsWith('implement')).length, retryClean.calls.filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(retryClean.p.name))], ['completed', 1, 2, true], 'an outage, then Retry reads clean: one record, no second build or review');
+same(logRows().filter((x) => x.run === retryClean.p.name && x.stage === 'comment-sync-outage').map((x) => x.outcome), ['retry'], 'the outage row says retry, once');
+dropWorktree(repo, retryClean.r.result);
+const retryUnread = await run(() => (setCs('unread'), { choice: 'retry' }));
+same([retryUnread.r.result.outcome, fs.existsSync(recordFileFor(retryUnread.p.name))], ['comments-unread', false], 'an outage, then Retry reads unread: comments-unread, no record');
+dropWorktree(repo, retryUnread.r.result);
+const stopped = await run(() => ({ choice: 'stop' }));
+same([stopped.r.result.outcome, fs.existsSync(recordFileFor(stopped.p.name))], ['comment-sync-unavailable', false], 'Stop during an outage: comment-sync-unavailable, no record');
+dropWorktree(repo, stopped.r.result);
+""")
+
+
+class ChangeRepairNoteTests(unittest.TestCase):
+    """The owner's note on a Continue goes to that one repair's builder."""
+
+    def test_continue_note_reaches_the_gaps_repair_brief_and_no_later_round(self):
+        run_harness("repair-note-gaps", REPAIR_NOTE_GAPS_JS)
+
+    def test_final_comment_outage_pauses_on_a_card_and_retry_records_once(self):
+        run_harness("change-outage", CHANGE_OUTAGE_JS)
+
+    def test_continue_note_reaches_the_review_repair_brief(self):
+        run_harness("repair-note-review", REPAIR_NOTE_REVIEW_JS)
+
+
+# The owner-gap cases the dropped-asks check-in found as missing: a moved branch, a tracked edit, an untracked verify cache, a gap card timeout.
+ADOPT_GAPS_MOVE_SIGNOFF_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => {
+  if (!n.startsWith('adopt-gaps')) return 'approve';
+  gitIn(wtDir, 'commit', '-q', '--allow-empty', '-m', 'moved before sign-off');
+  return { choice: 'sign-off', reason: 'owner accepts the gaps' };
+};
+const mp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const mr = await runAsync('change', mp);
+same([mr.result.outcome, names(mr.calls).filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(mp.name))], ['adopt-head-moved', 0, false], 'a branch that moves before sign-off: adopt-head-moved, no review, no record');
+dropWorktree(repo, mr.result);
+""")
+
+ADOPT_GAPS_MOVE_CONTINUE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => {
+  if (!n.startsWith('adopt-gaps')) return 'approve';
+  gitIn(wtDir, 'commit', '-q', '--allow-empty', '-m', 'moved before the re-check');
+  return { choice: 'continue' };
+};
+const mp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const mr = await runAsync('change', mp);
+same([mr.result.outcome, names(mr.calls).filter((c) => c.startsWith('checkin-c2-')).length, fs.existsSync(recordFileFor(mp.name))], ['adopt-head-moved', 0, false], 'a branch that moves before a Continue re-check: adopt-head-moved, no second check-in, no record');
+dropWorktree(repo, mr.result);
+""")
+
+ADOPT_GAPS_TRACKED_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => {
+  if (!n.startsWith('adopt-gaps')) return 'approve';
+  fs.writeFileSync(path.join(wtDir, 'a.txt'), 'tracked edit\n');
+  return { choice: 'sign-off', reason: 'owner accepts the gaps' };
+};
+const tp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const tr = await runAsync('change', tp);
+same([tr.result.outcome, names(tr.calls).filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(tp.name))], ['adopt-head-moved', 0, false], 'a tracked edit before sign-off: adopt-head-moved, no review, no record');
+dropWorktree(repo, tr.result);
+""")
+
+# The verify command leaves an untracked cache in the worktree. The re-checks allow untracked files, so Continue then Sign off still go through; a tracked change would still fail.
+ADOPT_GAPS_CACHE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n === 'adopt-gaps-c1' ? { choice: 'continue' } : n === 'adopt-gaps-c2' ? { choice: 'sign-off', reason: 'cache run accepted' } : 'approve');
+const kp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL', verifyCommand: 'mkdir -p build-cache && echo x > build-cache/x.bin' });
+const kr = await runAsync('change', kp);
+const kcalls = names(kr.calls);
+same([kr.result.outcome, kcalls.includes('checkin-c2-opus'), fs.existsSync(path.join(wtDir, 'build-cache', 'x.bin'))], ['completed', true, true], 'the verify cache is untracked; the re-check still runs: ' + kr.result.summary);
+const krec = recordOf(kr.result);
+same([krec.checkin, krec.head], [{ state: 'signed-off', head: krec.head, reason: 'cache run accepted' }, krec.head], 'sign-off after the cache records the reviewed commit and reason');
+dropWorktree(repo, kr.result);
+""")
+
+ADOPT_GAPS_TIMEOUT_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.timeoutAsks.add('adopt-gaps-c1');
+const tp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const tr = await runAsync('change', tp);
+same([tr.result.outcome, names(tr.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(tp.name))], ['checkin-failed', 0, false], 'an unanswered gap card ends checkin-failed with no fix and no record');
+dropWorktree(repo, tr.result);
+""")
+
+# A repair that calls a builder after a budget card: the owner's note goes into that round's brief only. The budget is 1 ms so the card opens on the second gaps round.
+REPAIR_BUDGET_GAPS_JS = repair_note_js(r"""
+process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'checkin-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1', 'fix-gaps-*': fixWrites });
+queueChurn('progress');
+script.answer = (n) => (n === 'repair-budget-gaps-c2' ? { choice: 'continue', reason: 'BUDGET-GAPS-NOTE' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-gaps-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(asks.map((a) => a.name).includes('repair-budget-gaps-c2'), true, 'the gaps budget card opened');
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-gaps-f1', 'fix-gaps-f2'], 'two gaps fixes ran after the budget card');
+same(brief('fix-gaps-f1').includes('BUDGET-GAPS-NOTE'), false, 'the first gaps fix has no budget note');
+same([brief('fix-gaps-f2').includes('BUDGET-GAPS-NOTE'), brief('fix-gaps-f2').includes('a.txt:1'), brief('fix-gaps-f2').includes('NOTE-INTENT-SENTINEL')], [true, true, true], 'the gaps budget Continue fix has the note, the findings and the Owner Intent');
+dropWorktree(repo, r.result);
+""")
+
+# A review repair after a budget card with Continue and no note: the brief has the findings and the Owner Intent, and no note block.
+REPAIR_BUDGET_REVIEW_JS = repair_note_js(r"""
+process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+queueChurn('progress');
+script.answer = (n) => (n === 'repair-budget-review-f1' ? { choice: 'continue' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(asks.map((a) => a.name).includes('repair-budget-review-f1'), true, 'the review budget card opened');
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran after the budget card');
+same([brief('fix-review-f2').includes("Owner's note"), brief('fix-review-f2').includes('VERDICT: FAIL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [false, true, true], 'Continue with no note: no note block, findings and Owner Intent kept');
+dropWorktree(repo, r.result);
+""")
+
+# The final comment outage: a card timeout re-asks quietly (no second notice), the run stays held, and Retry on the re-ask writes exactly one record.
+CHANGE_OUTAGE_TIMEOUT_JS = repair_note_js(r"""
+setCs('clean');
+scripted({ implement: writes('a.txt'), 'diff-review-*': () => { setCs('unavailable'); return 'VERDICT: PASS'; } });
+script.timeoutAsks.add('comment-sync-outage-n1');
+script.answer = (n) => { if (n === 'comment-sync-outage-n2') { setCs('clean'); return { choice: 'retry' }; } return 'approve'; };
+const p = changePayload(repo, { commentSync: { shartifact: 'abc123' } });
+const r = await runAsync('change', p);
+const calls = names(r.calls);
+same([r.result.outcome, calls.filter((c) => c.startsWith('implement')).length, calls.filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(p.name))], ['completed', 1, 2, true], 'a card timeout re-asks; Retry then clean: one record, no second build or review');
+same(asks.map((a) => a.name).filter((n) => n.startsWith('comment-sync-outage')), ['comment-sync-outage-n1', 'comment-sync-outage-n2'], 'the timed-out card is asked again');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'ask-owner' && x.outcome === 'ask-notified' && String(x.ask).startsWith('comment-sync-outage')).map((x) => [x.ask, x.notifyOff === true]), [['comment-sync-outage-n1', false], ['comment-sync-outage-n2', true]], 'the first card sent its notice; the quiet re-ask sent none');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'comment-sync-outage').map((x) => x.outcome), ['timeout', 'retry'], 'the outage rows: the timeout, then the retry');
+dropWorktree(repo, r.result);
+""")
+
+# Combined targets: a local failure outranks unread, unread outranks an outage, and an outage alone is not a pause at the start check.
+CHANGE_RANK_JS = repair_note_js(r"""
+const rankBin = (prCode, shCode) => fakeBin(`cs-rank-${prCode}-${shCode}`, [
+  'case "$1" in watch) exit 0;; esac',
+  `case "$*" in *--pr*) echo "comment-sync: pr target exit ${prCode}" >&2; exit ${prCode};; *) echo "comment-sync: shartifact target exit ${shCode}" >&2; exit ${shCode};; esac`,
+  'exit 0',
+].join('\n'));
+const outcomeOf = async (prCode, shCode) => {
+  process.env.CHANGE_COMMENT_SYNC_BIN = rankBin(prCode, shCode);
+  const p = changePayload(repo, { commentSync: { pr: 'octo/repo#7', shartifact: 'abc123' } });
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  return [r.result.outcome, names(r.calls).filter((c) => c.startsWith('implement')).length];
+};
+same(await outcomeOf(3, 4), ['comment-sync-failed', 0], 'a local failure (3) with an outage (4): comment-sync-failed, no build');
+same(await outcomeOf(4, 3), ['comment-sync-failed', 0], 'an outage (4) with a local failure (3): comment-sync-failed, no build');
+same(await outcomeOf(1, 4), ['comments-unread', 0], 'unread (1) with an outage (4): comments-unread, no build');
+process.env.CHANGE_COMMENT_SYNC_BIN = csBin;
+""")
+
+
+class ChangeOwnerGapsTests(unittest.TestCase):
+    """The owner-gap cases the dropped-asks check-in found missing (each scenario is one run on its own fixture)."""
+
+    def test_adopt_gaps_sign_off_after_a_moved_branch_records_nothing(self):
+        run_harness("adopt-gaps-move-signoff", ADOPT_GAPS_MOVE_SIGNOFF_JS)
+
+    def test_adopt_gaps_continue_after_a_moved_branch_records_nothing(self):
+        run_harness("adopt-gaps-move-continue", ADOPT_GAPS_MOVE_CONTINUE_JS)
+
+    def test_adopt_gaps_sign_off_after_a_tracked_edit_records_nothing(self):
+        run_harness("adopt-gaps-tracked", ADOPT_GAPS_TRACKED_JS)
+
+    def test_adopt_gaps_untracked_verify_cache_does_not_block_continue_or_sign_off(self):
+        run_harness("adopt-gaps-cache", ADOPT_GAPS_CACHE_JS)
+
+    def test_adopt_gaps_card_timeout_ends_checkin_failed_with_no_record(self):
+        run_harness("adopt-gaps-timeout", ADOPT_GAPS_TIMEOUT_JS)
+
+    def test_continue_note_on_a_gaps_budget_card_reaches_that_brief_only(self):
+        run_harness("repair-budget-gaps", REPAIR_BUDGET_GAPS_JS)
+
+    def test_continue_with_no_note_on_a_review_budget_card_adds_no_note_block(self):
+        run_harness("repair-budget-review", REPAIR_BUDGET_REVIEW_JS)
+
+    def test_final_outage_card_timeout_re_asks_quietly_and_retry_records_once(self):
+        run_harness("change-outage-timeout", CHANGE_OUTAGE_TIMEOUT_JS)
+
+    def test_combined_targets_rank_local_failure_over_unread_over_outage(self):
+        run_harness("change-rank", CHANGE_RANK_JS)
 
 
 class SuiteReceiptTests(unittest.TestCase):

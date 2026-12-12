@@ -7,6 +7,8 @@
     "approve-merge": { "suffix": "", "mover": "owner", "pageBacked": true },
     "plan-blockers": { "suffix": "(-o[0-9]+)?", "mover": "owner", "pageBacked": true },
     "closeout-review-failed": { "suffix": "", "mover": "owner", "pageBacked": false },
+    "adopt-gaps-c": { "suffix": "[0-9]+", "mover": "owner", "pageBacked": false },
+    "comment-sync-outage-n": { "suffix": "[0-9]+", "mover": "owner", "pageBacked": false },
     "repair-budget-": { "suffix": ".+", "mover": "owner", "pageBacked": false },
     "steward-flag": { "suffix": "", "mover": "owner", "pageBacked": false },
     "watchdog-alert": { "suffix": "", "mover": "owner", "pageBacked": false },
