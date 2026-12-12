@@ -280,7 +280,7 @@ def todo_text(label, rec):
     kept = [r for r in rows if r["kept"]]
     out = ["# Coverage to-do (%s): %d of %d facts to add" % (label, len(kept), rec["facts"]), "",
            "Add each fact as one cited line in its section (`references/coverage.md`): the value, default, limit, unit or failure result the code has.",
-           "An `edit [id]` row keeps its old line's id and gains what it lacks. An `after [id]` or `at end` row is a new line with its marker. Steps 8 to 12 check these lines like any other line.", ""]
+           "A PARTIAL fact keeps its old line's id and gains what it lacks. Steps 8 to 12 check these lines like any other line.", ""]
     nums, more_num = section_numbers(rec["guide"])
     for sec in sorted({r["section"] for r in kept}, key=lambda s: int(s[1:])):
         mine = [r for r in kept if r["section"] == sec]
