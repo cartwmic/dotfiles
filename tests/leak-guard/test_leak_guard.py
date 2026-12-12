@@ -1618,10 +1618,12 @@ def _part(text):
 
 class ParallelJudge(Base):
     """run()'s layer 2 for one push of 20 made-up parts, in this process. judge_parts runs them in a pool and the walk reports them in part order.
-    The fakes read each part's number from its PART-<k> marker and answer, sleep, fail or raise as the test says."""
+    The fakes read each part's number from its PART-<k> marker and answer, wait, fail or raise as the test says. No test waits on the clock:
+    a test waits on an event that another part's judge call sets, and each such wait has a name, so a timeout says which one it was."""
     REMOTE = "local"
     PARTS = 20
     SPEED_WORKERS = "8"     # the speed test's pool size; a red control runs it at "1"
+    WAIT_S = 30             # the longest a named wait may block; past it the wait is recorded in self.timeouts and the test fails
 
     CASES = {
         "all pass": {},
@@ -1636,7 +1638,13 @@ class ParallelJudge(Base):
 
     def setUp(self):
         super().setUp()
-        self.answers, self.delay, self.sleep_s, self.called, self.hook, self.gate = {}, {}, 0.0, [], None, None
+        self.answers, self.called = {}, []
+        # on_call[k] runs inside part k's fake judge call; hold[i] runs before part i's skip check; trigger[k] is an event that part k's call must
+        # see set (trigger_seen[k] records whether it was); done[k] is set once part k's worker has returned, after block_at has run for it
+        self.on_call, self.hold, self.trigger, self.trigger_seen = {}, {}, {}, {}
+        self.done = {k: threading.Event() for k in range(1, self.PARTS + 1)}
+        self.timeouts = []      # the names of named waits that timed out
+        self.tls = threading.local()
         self.mod = load_guard()
         old = os.getcwd()
         os.chdir(self.repo)
@@ -1653,12 +1661,20 @@ class ParallelJudge(Base):
     def fake_chunks(self, context, items, limit, intro=None):
         return [("PART-%d\n" % k, "PART-%d\n" % k) for k in range(1, self.PARTS + 1)]
 
+    def wait(self, event, what):
+        """Block until `event` is set, for at most WAIT_S seconds. One named wait, not a loop: a timeout is recorded by name, then raised."""
+        if not event.wait(self.WAIT_S):
+            self.timeouts.append(what)
+            raise AssertionError(what)
+
     def fake_claude(self, prompt):
         k = _part(prompt)
+        self.tls.part = k          # the pool's wrapper reads this: which part's judge call ran in this worker
         self.called.append(k)
-        if k == 2 and self.gate is not None:
-            self.gate.set()
-        time.sleep(self.delay.get(k, self.sleep_s))
+        if k in self.trigger:
+            self.trigger_seen[k] = self.trigger[k].is_set()   # is the event this part had to wait for already set, when its call runs?
+        if k in self.on_call:
+            self.on_call[k]()
         how = self.answers.get(k, "clean")
         one = {"claude_s": 0.5, "cost_usd": 0.0, "judge": "claude"}
         if how == "badjson":
@@ -1682,14 +1698,32 @@ class ParallelJudge(Base):
             raise RuntimeError("made-up split failure")
         return findings, []
 
+    def marking_pool(self):
+        """The guard's pool class, with submit wrapped: a part's worker is marked done (self.done) once the worker function has returned, so
+        after block_at has run for that part. The part is the one its fake judge call saw in its PART-<k> marker, never a submit argument."""
+        base, tls, done = self.mod.ThreadPoolExecutor, self.tls, self.done
+
+        class Marking(base):
+            def submit(pool, fn, /, *a, **kw):
+                def worker():
+                    tls.part = None
+                    try:
+                        return fn(*a, **kw)
+                    finally:
+                        if tls.part is not None:
+                            done[tls.part].set()
+                return super().submit(worker)
+        return Marking
+
     def run_push(self, workers):
         """(exit code, stderr, the log fields that must match, the whole log entry) for the push, with LEAK_GUARD_L2_WORKERS set to `workers`."""
         entries, err = [], io.StringIO()
         with contextlib.ExitStack() as stack:
             for name, fake in (("chunk_prompts", self.fake_chunks), ("claude_layer2", self.fake_claude), ("pi_layer2", self.fake_pi),
                                ("split_findings", self.fake_split), ("log", entries.append),
-                               ("_l2_before", self.hook or (lambda i: None))):
+                               ("_l2_before", lambda i: self.hold.get(i, lambda: None)())):
                 stack.enter_context(mock.patch.object(self.mod, name, fake))
+            stack.enter_context(mock.patch.object(self.mod, "ThreadPoolExecutor", self.marking_pool()))
             stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.home)}))
             os.environ.pop("LEAK_GUARD_L2_WORKERS", None)
             if workers is not None:
@@ -1712,14 +1746,35 @@ class ParallelJudge(Base):
         print("equivalence cases=%d differences=%d" % (len(self.CASES), len(differences)), file=sys.stderr)
         self.assertEqual(differences, [])
 
-    def test_twenty_parts_of_half_a_second_are_judged_in_about_the_pool_time(self):
-        self.sleep_s = 0.5
+    def test_twenty_parts_are_judged_eight_at_a_time(self):
+        gather = threading.Barrier(8, timeout=self.WAIT_S)     # the first 8 judge calls to arrive meet here: all 8 must be in flight at once
+        lock = threading.Lock()
+        state = {"arrived": 0, "inside": 0, "most": 0}
+
+        def rendezvous():
+            with lock:
+                state["arrived"] += 1
+                meets = state["arrived"] <= 8
+                state["inside"] += 1
+                state["most"] = max(state["most"], state["inside"])
+            try:
+                if meets:
+                    gather.wait()
+            except threading.BrokenBarrierError:
+                self.timeouts.append("8 judge calls in flight at once (the barrier of 8)")
+                raise
+            finally:
+                with lock:
+                    state["inside"] -= 1
+
+        self.on_call = {k: rendezvous for k in range(1, self.PARTS + 1)}
         rc, err, keep, entry = self.run_push(self.SPEED_WORKERS)
-        print("speed: wall_s=%s claude_s=%s ideal=1.25 band=2.5" % (entry.get("wall_s"), entry.get("claude_s")), file=sys.stderr)
+        print("speed: wall_s=%s claude_s=%s most_in_flight=%d" % (entry.get("wall_s"), entry.get("claude_s"), state["most"]), file=sys.stderr)
+        self.assertEqual(self.timeouts, [])
         self.assertEqual(rc, 0, err)
         self.assertEqual(entry["chunks"], 20)
-        self.assertLess(entry["wall_s"], 2.5)            # 20 x 0.5 s over 8 workers: three waves, 1.5 s
-        self.assertLess(entry["wall_s"], entry["claude_s"])
+        self.assertEqual(len(self.called), 20)
+        self.assertEqual(state["most"], 8)
 
     def test_a_part_that_blocks_is_the_one_reported_with_its_part_number(self):
         self.answers = {13: "leak"}
@@ -1738,32 +1793,38 @@ class ParallelJudge(Base):
 
     def test_the_lowest_blocking_part_is_reported_not_the_first_to_finish(self):
         self.answers = {3: "leak", 5: "leak"}
-        self.delay = {3: 0.3}
+        self.hold = {3: lambda: self.wait(self.done[5], "part 3 held until part 5 is recorded")}   # part 5 blocks first, then part 3 goes on
+        self.trigger = {3: self.done[5]}
         rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(self.timeouts, [])
+        self.assertIs(self.trigger_seen.get(3), True)     # part 3's judge call ran after part 5 was recorded
         self.assertEqual(rc, 1, err)
         self.assertIn("part 3 of 20", err)
-        self.assertNotIn("part 5 of 20", err)
+        self.assertIn("change.txt:1: PART-3 (made up)", err)     # part 3's own finding is the one reported
+        for gone in ("part 5 of 20", "PART-5", "was not judged"):
+            self.assertNotIn(gone, err)
 
     def test_a_part_below_one_that_failed_is_still_judged_and_its_leak_is_reported(self):
         self.answers = {1: "leak", 2: "badjson"}
-        gate = threading.Event()
-
-        def hold_part_one(i):
-            if i == 1:
-                gate.wait(5)          # part 2 has failed (and set the lowest part to 2) by now; a stop flag would skip part 1 here
-                time.sleep(0.2)
-        self.gate, self.hook = gate, hold_part_one
+        self.hold = {1: lambda: self.wait(self.done[2], "part 1 held until part 2 is recorded")}   # part 2 fails first, then part 1 goes on
+        self.trigger = {1: self.done[2]}
         rc, err, keep, entry = self.run_push("8")
+        self.assertEqual(self.timeouts, [])
+        self.assertIs(self.trigger_seen.get(1), True)     # part 1's judge call ran after part 2 failed and was recorded
         self.assertEqual(rc, 1, err)
         self.assertIn("part 1 of 20", err)
+        self.assertIn("change.txt:1: PART-1 (made up)", err)     # part 1's own finding is reported, so it was judged
         self.assertNotIn("was not judged", err)
 
     def test_after_a_part_fails_the_parts_above_it_are_not_sent(self):
         self.answers = {1: "badjson"}
-        self.delay = {k: 0.3 for k in range(2, self.PARTS + 1)}
+        self.on_call = {2: lambda: self.wait(self.done[1], "part 2 held until part 1 is recorded")}   # part 2 is still in flight when part 1 fails
         rc, err, keep, entry = self.run_push("2")
+        self.assertEqual(self.timeouts, [])
         self.assertEqual(rc, 1, err)
         self.assertIn("layer 2", err)
+        self.assertIn("was not the JSON object", err)     # part 1's own error is the one reported
+        self.assertNotIn("was not judged", err)           # and a part above it is not taken for a gap
         self.assertLessEqual(len(self.called), 2, self.called)
         self.assertFalse([k for k in self.called if k > 2], self.called)
 
