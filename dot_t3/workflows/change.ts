@@ -1833,6 +1833,15 @@ workflow(
         }),
       );
     // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget. `note` is what the owner wrote with that Continue ("" if nothing).
+    // Earlier triage attempts on this change that did not clear. Non-binding: each one is shown tagged with its commit and round, and never clears a later attempt.
+    const triageHistory: Array<{ round: number; head: string; phase: string; attempt: number; result: string; dispositions: Array<{ reviewer: string; outcome: string; reason: string }> }> = [];
+    const historyText = (): string => {
+      if (triageHistory.length === 0) return "";
+      const lines = triageHistory.map((h) => `- ${h.phase} ${h.attempt} at ${h.head.slice(0, 12)} (review round ${h.round}): ${h.result}; ${h.dispositions.map((d) => `${d.reviewer} ${d.outcome}${d.reason ? ` (${d.reason})` : ""}`).join("; ")}`);
+      // The full copy is kept in the record's triageHistory and in the record-triage-* journal steps.
+      const full = cutText(`\n\n## Earlier attempts (non-binding: judge the current commit independently)\n${lines.join("\n")}`, 4000);
+      return full.cut ? `${full.text}\n(Full copy: the change record's triageHistory and the record-triage-* journal steps.)` : full.text;
+    };
     const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
       Effect.gen(function* () {
         const over = yield* step(
@@ -2862,15 +2871,6 @@ workflow(
     const fixLim = stageLimit("fix");
     // The owner's note from a Continue on a repair card goes to that one repair's builder, after the findings. Empty when there is no note.
     const ownerNoteBlock = (note: string) => (note ? `\n\n## Owner's note for this repair round\n${note}` : "");
-    // Earlier triage attempts on this change that did not clear. Non-binding: each one is shown tagged with its commit and round, and never clears a later attempt.
-    const triageHistory: Array<{ round: number; head: string; phase: string; attempt: number; result: string; dispositions: Array<{ reviewer: string; outcome: string; reason: string }> }> = [];
-    const historyText = (): string => {
-      if (triageHistory.length === 0) return "";
-      const lines = triageHistory.map((h) => `- ${h.phase} ${h.attempt} at ${h.head.slice(0, 12)} (review round ${h.round}): ${h.result}; ${h.dispositions.map((d) => `${d.reviewer} ${d.outcome}${d.reason ? ` (${d.reason})` : ""}`).join("; ")}`);
-      // The full copy is kept in the record's triageHistory and in the record-triage-* journal steps.
-      const full = cutText(`\n\n## Earlier attempts (non-binding: judge the current commit independently)\n${lines.join("\n")}`, 4000);
-      return full.cut ? `${full.text}\n(Full copy: the change record's triageHistory and the record-triage-* journal steps.)` : full.text;
-    };
     const fixAgent = (name: string, title: string, goal: string) =>
       Effect.gen(function* () {
         const res = yield* agent(name, {
