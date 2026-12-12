@@ -79,9 +79,14 @@ T0 = 1_800_000_000_000  # a fixed clock; ms
 HOUR = 3_600_000
 
 
-def gate(run_id, name, mover="owner", thread="thread-1", folded=None):
+def gate(run_id, name, mover="owner", thread="thread-1", folded=None, complete=False):
     return {"kind": "gate", "key": "%s:%s" % (run_id, name), "runId": run_id, "name": name, "mover": mover,
-            "thread": thread, "item": "%s:%s" % (run_id, name), "folded_cards": folded or []}
+            "thread": thread, "item": "%s:%s" % (run_id, name), "folded_cards": folded or [], "complete": complete}
+
+
+# Mirrors isWorkflowFailureOutcome (dot_t3/workflows/stewards.ts:1211): a row whose outcome this matches counts as a watchdog failure.
+def trips_watchdog(outcome):
+    return outcome.endswith("-failed") or outcome.startswith("publish-failed") or outcome.startswith("refused-") or outcome == "threads-file-corrupt"
 
 
 def ok(stdout):
@@ -116,6 +121,11 @@ SCENARIOS = {
     "lock_held": {"lockHeld": T0, "scans": [{"now": T0, "list": ok([gate("r1", "ask")])}]},
     # a tick after tracking: processOpenItems keeps the gate item as it is, with the same firstSeen.
     "tick_keeps_gate": {"scans": [{"now": T0, "list": ok([gate("r1", "ask")])}], "tick": True, "tickNow": T0 + HOUR},
+    # a gate listed complete (a card can be opened on it): the first scan sets carded and logs open-carded; the second scan logs nothing more.
+    "carded_on_complete": {"scans": [
+        {"now": T0, "list": ok([gate("r1", "ask", complete=True)])},
+        {"now": T0 + HOUR, "list": ok([gate("r1", "ask", complete=True)])},
+    ]},
 }
 
 
@@ -192,6 +202,31 @@ class GateTracking(unittest.TestCase):
         self.assertFalse(scan["result"]["ok"])
         self.assertEqual(scan["items"], {})
         self.assertEqual(self.actions(scan), ["gates-untracked"])
+
+    def test_a_complete_gate_is_carded_once_and_open_carded_is_logged_once(self):
+        scans = self.out["carded_on_complete"]["scans"]
+        self.assertTrue(scans[0]["items"]["r1:ask"]["carded"])
+        self.assertEqual(self.actions(scans[0]).count("open-carded"), 1)
+        self.assertEqual(self.actions(scans[1]).count("open-carded"), 0)
+        self.assertTrue(scans[1]["items"]["r1:ask"]["carded"])
+        carded_row = [r for r in scans[0]["rows"] if r["action"] == "open-carded"][0]
+        self.assertEqual((carded_row["kind"], carded_row["source"], carded_row["key"]), ("gate", "open-items", "r1:ask"))
+
+    def test_every_tracking_row_has_an_id_a_duration_and_an_outcome_equal_to_its_action(self):
+        rows = [r for name in self.out for scan in self.out[name]["scans"] for r in scan["rows"]]
+        self.assertTrue(rows)
+        for r in rows:
+            self.assertEqual(len(r["id"]), 32, r)
+            self.assertIsInstance(r["duration_ms"], int)
+            self.assertEqual(r["outcome"], r["action"])
+
+    def test_no_tracking_row_trips_the_watchdog_failure_test(self):
+        rows = [r for name in self.out for scan in self.out[name]["scans"] for r in scan["rows"]]
+        actions = [r["action"] for r in rows]
+        self.assertIn("owner-lookup-error", actions)
+        self.assertIn("gates-untracked", actions)
+        self.assertIn("gates-table-missing", actions)
+        self.assertEqual([r["outcome"] for r in rows if trips_watchdog(r["outcome"])], [])
 
     def test_a_processopenitems_tick_after_tracking_keeps_the_gate_item_with_the_same_first_seen(self):
         scan = self.out["tick_keeps_gate"]["scans"][0]

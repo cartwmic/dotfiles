@@ -9,8 +9,10 @@
 // Shared state (exact, do not rename): open-items.json `{ version, updatedAt, items: { <key>: { kind, key, runId, workflow, detail, firstSeen, lastStep, lastStepAt, toldPauseCount, owner, carded } } }`.
 // Log rows (workflows.jsonl): outer `workflow: "watchdog-hourly"`, `run`, `stage: "open-items"`, `action` (open-seen, open-told, open-carded, open-cleared, or a diagnostic), `outcome`,
 // and `itemWorkflow` (the paused run's workflow name). The outer workflow is never the paused run's name, so scanMissedWakes never counts an item row as a wake of that workflow.
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
 
 const HOUR_MS = 3_600_000;
 const LADDER = { step1h: HOUR_MS, step4h: 4 * HOUR_MS, step12h: 12 * HOUR_MS, repeatAfter12h: 12 * HOUR_MS };
@@ -831,7 +833,10 @@ export interface GateTrackResult {
 export function trackGates(now: number, deps: GateTrackDeps): Promise<GateTrackResult> {
   return (async (): Promise<GateTrackResult> => {
     const nowIso = new Date(now).toISOString();
-    const row = (action: string, extra: Record<string, unknown> = {}) => openRow(deps, action, action, { utc: nowIso, ...extra });
+    const started = performance.now();
+    // Every row has an id (as gate-park's rows do) and duration_ms, the real time since this tracking call began.
+    const row = (action: string, extra: Record<string, unknown> = {}) =>
+      openRow(deps, action, action, { id: crypto.randomBytes(16).toString("hex"), duration_ms: Math.round(performance.now() - started), utc: nowIso, ...extra });
     const failed = (reason: string): GateTrackResult => {
       row("gates-untracked", { reason });
       return { ran: true, ok: false, trackedAt: nowIso, tracked: 0, waitingThreads: [], detail: reason };
@@ -891,10 +896,14 @@ export function trackGates(now: number, deps: GateTrackDeps): Promise<GateTrackR
             row("gate-duplicate", { key, gate: key, item: g.item ?? key, card: c.runId, rule: c.rule ?? null });
           }
         }
+        // open-items sets complete when the question is whole (a card can be opened on it). The first scan that sees it sets carded and logs open-carded.
+        const complete = g.complete === true;
+        const carded = old?.carded === true || complete;
+        if (complete && old?.carded !== true) row("open-carded", { kind: "gate", source: "open-items", key, gate: key });
         next[key] = {
           kind: "gate", key, runId: g.runId ?? null, mover: g.mover ?? null, ownerThread,
           resolveThreadId: typeof g.thread === "string" ? g.thread : "",
-          firstSeen: old ? old.firstSeen : nowIso, carded: old ? old.carded === true : false, cardRunIds,
+          firstSeen: old ? old.firstSeen : nowIso, carded, cardRunIds,
         };
       }
       // A gate that left the list is cleared. Paused-run and other entries are not touched.
