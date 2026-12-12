@@ -300,7 +300,6 @@ floor_kb_of() {
   awk -v g="$1" 'BEGIN { printf "%d", g * 1048576 }'
 }
 disk_rule() {
-  floor_kb=${FLOOR_KB:=$(floor_kb_of "$MIN_FREE_GB")}   # MIN_FREE_GB is fixed for the run: worked out once
   broken=0
   v=$(disk_free "$HOME"); kb=${v%% *}; mnt=${v#* }
   FREE_KB=$kb
@@ -774,6 +773,7 @@ give_up() { if [ "$DISK_REFUSED" = 1 ]; then exit "$EXIT_DISK"; fi; exit 75; }
 case $WAIT in '' | *[!0-9]*) log ERROR "--wait takes a whole number of seconds"; exit 2 ;; esac
 if ! number "$CHECK_WINDOW" || ! number "$POLL"; then log ERROR "HEAVY_GATE_CHECK_WINDOW and HEAVY_GATE_POLL must be numbers"; exit 2; fi
 number "$MIN_FREE_GB" || { log ERROR "HEAVY_GATE_MIN_FREE_GB must be a number of GB"; exit 2; }
+floor_kb=$(floor_kb_of "$MIN_FREE_GB")   # MIN_FREE_GB is fixed for the run: worked out once, after it is checked; an inherited FLOOR_KB is not read
 resolve_slots
 resolve_max_load
 [ "$SLOTS_ENV_BAD" = 0 ] || { log ERROR "HEAVY_GATE_SLOTS must be a whole number, 1 or more"; exit 2; }

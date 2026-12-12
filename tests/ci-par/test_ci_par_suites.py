@@ -143,6 +143,11 @@ class CiParSuitesTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return {x["suite"]: x for x in json.loads(r.stdout)}
 
+    def test_a_suite_that_finds_no_tests_fails_with_unittests_exit_5(self):
+        (self.root / "empty").mkdir()
+        res = self.run_suites("empty", jobs=1)
+        self.assertEqual(res["empty"]["rc"], 5, res["empty"]["out"])
+
     def test_each_suite_runs_in_its_own_process_and_nothing_it_changes_reaches_the_next(self):
         self.suite("a", """\
             import os, unittest

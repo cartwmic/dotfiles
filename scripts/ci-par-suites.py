@@ -144,9 +144,8 @@ def run_suite(spec, out_path, resultclass=None):
             sys.path[0:1] = [START_CWD]   # `-m` puts the working directory first, where this script's folder was
             sys.argv = child_argv(spec)
             runner = type("Runner", (unittest.TextTestRunner,), {"resultclass": resultclass}) if resultclass else None   # a class: unittest.main passes it -v
-            prog = unittest.main(module=None, argv=sys.argv, testRunner=runner, exit=False)
-            rc = 0 if prog.result.wasSuccessful() else 1
-    except SystemExit as e:   # unittest's own exit (an argument error): its code, as the new process would exit
+            unittest.main(module=None, argv=sys.argv, testRunner=runner)   # exits as `python3 -m unittest` does: 1 on failure, 5 when no test ran, else 0
+    except SystemExit as e:   # unittest's own exit (its result, or an argument error): its code, as the new process would exit
         rc = e.code if isinstance(e.code, int) else 1
     except BaseException as e:   # anything else is a failure, as a crash of `python3 -m unittest` would be
         sys.stderr.write(f"{type(e).__name__}: {e}\n")
