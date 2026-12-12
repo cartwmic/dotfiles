@@ -94,7 +94,7 @@ When a delegated notice names this file (`delegated-approve-plan` or `delegated-
 | `delegated-approve-plan` | `approve` | `revise`, with the judge's reason as the reason | `escalate` |
 | `delegated-approve-merge` | `merge` | `escalate`, with reason `judge fix at merge: <reason>` (merge has no revise loop) | `escalate` |
 
-6. Answer once with `decision-answer send --run <runId> --wait <name> --id ans-<runId>-1 --choice <choice> --reason-stdin`, the reason on stdin through a quoted heredoc. Start the reason with `Judge under grant <N>:` and keep the judge's words. `<name>` is the card's name from the notice. Exit 0 counts as sent. If the answer is refused, read the error and answer again with a listed choice.
+6. Answer once with `decision-answer send --run <runId> --wait <name> --id ans-<runId>-<name> --choice <choice> --reason-stdin`, the reason on stdin through a quoted heredoc. `<name>` is the card's name from the notice, and it makes the id unique: a run can hold two cards (`delegated-approve-plan`, then `delegated-approve-plan-o1` after a revise), and T3 answers a repeated id in one run `Already delivered.` without delivering it. Start the reason with `Judge under grant <N>:` and keep the judge's words. Exit 0 counts as sent. If the answer is refused, read the error and answer again with a listed choice.
 
 Judge errors, timeouts and malformed answers all become `escalate` with `judge error: <what>`. Never retry a judge to get a better answer. A card the judge does not answer stays open; there is no timer.
 

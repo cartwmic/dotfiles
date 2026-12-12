@@ -430,12 +430,13 @@ export interface AskOpts extends AskBase {
 }
 
 /**
- * The text of the notice that a delegated card is waiting. It names the card's ask name (`delegated-<gate>`, the name the card waits on) and the T3 run id, which is what
- * `decision-answer send --run ... --wait ...` takes. The judge's procedure is in the skill, not here.
+ * The text of the notice that a delegated card is waiting. It names the card's ask name (`delegated-<gate>`, the name the card waits on) and the T3 run id, and it gives the
+ * exact `decision-answer send` command: `--wait` is the card's name and `--id` is `ans-<run>-<card>`, one id per card, so a run's second card is not taken as a repeat.
+ * The judge's procedure is in the skill, not here.
  */
 export function delegatedNoticeText(name: string, grant: string, runId: string): string {
   const card = `${DELEGATED_PREFIX}${name}`;
-  return `Delegated card \`${card}\` under grant ${grant}, T3 run ${runId}: start one fresh judge per \`~/.claude/skills/judging-delegated-gates/SKILL.md\` and answer with \`decision-answer send --run ${runId} --wait ${card}\`.`;
+  return `Delegated card \`${card}\` under grant ${grant}, T3 run ${runId}: start one fresh judge per \`~/.claude/skills/judging-delegated-gates/SKILL.md\` and answer with \`decision-answer send --run ${runId} --wait ${card} --id ans-${runId}-${card}\`.`;
 }
 
 /** The answer's fields for an ask-answered row: the choice ("timeout" when none), T3's raw answeredBy label, and the reason (first 200 characters). */

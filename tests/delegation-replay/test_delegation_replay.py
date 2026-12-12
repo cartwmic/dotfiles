@@ -3,6 +3,7 @@
 Run: python3 -I tests/delegation-replay/test_delegation_replay.py
 Every path is a temp dir or a fixture. The live escapes.jsonl and rejudge.jsonl are never touched.
 """
+import collections
 import datetime as dt
 import importlib.machinery
 import importlib.util
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -306,6 +307,48 @@ class PromptsAndDatedRules(Base):
         self.assertTrue(all(r["rules"] == "today" for r in rows))
         self.assertTrue(all(r["undated"] is True for r in rows))
 
+    def test_a_quote_dated_before_the_first_playbook_commit_is_judged_under_dated_rules_with_empty_text(self):
+        # No playbook existed on the quote's day, so its dated rules are empty. It is judged under those, and not under today's rules.
+        repo = self.make_repo()
+        case = {"set": "corrections", "id": "q0", "expected": "ask", "date": "2026-09-15", "dated_only": True, "clean": None,
+                "inputs": {"kind": "correction", "situation": "a quote"}}
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        rows = DR.run_judges([case], ["today", "dated"], repo, "test-model-1", "SKILL", 4, 3)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["rules"] == "dated" for r in rows))
+        self.assertTrue(all(r["sha"] == DR.NO_PLAYBOOK and r["undated"] is False for r in rows))
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 3)
+        for prompt in prompts:
+            self.assertIn("## Owner rules\n\n\n\n## Card inputs", prompt)
+            self.assertNotIn("OLD TEXT", prompt)
+            self.assertNotIn("NEW TEXT", prompt)
+
+    def test_a_quote_with_no_date_is_left_out_of_the_dated_run_with_its_reason(self):
+        repo = self.make_repo()
+        case = {"set": "corrections", "id": "q9", "expected": "ask", "date": None, "dated_only": True, "clean": None,
+                "inputs": {"kind": "correction", "situation": "a quote"}}
+        jobs, left_out = DR.plan_jobs([case], ["dated"], repo)
+        self.assertEqual(jobs, [])
+        self.assertIn("q9", left_out)
+        self.assertIn("no dated rules", left_out["q9"])
+
+    def test_a_playbook_quote_is_not_judged_under_today_and_its_reason_says_so(self):
+        repo = self.make_repo()
+        case = {"set": "corrections", "id": "q1", "expected": "no-ask", "date": "2026-11-20", "dated_only": True, "clean": None,
+                "inputs": {"kind": "correction", "situation": "a quote"}}
+        jobs, left_out = DR.plan_jobs([case], ["today"], repo)
+        self.assertEqual(jobs, [])
+        self.assertIn("q1", left_out)
+        self.assertIn("today", left_out["q1"])
+
+    def test_rules_for_stops_when_git_cannot_read_the_playbook_history(self):
+        # A failed `git log` must stop the run. It must not look like a case with no playbook before it.
+        not_a_repo = os.path.join(self.tmp, "plain-folder")
+        os.makedirs(not_a_repo)
+        with self.assertRaises(DR.Die):
+            DR.rules_for(not_a_repo, "dated", {"id": "x", "date": "2026-10-01", "inputs": {}})
+
 
 class RunAndCount(Base):
     def test_counting_table_end_to_end_on_fixtures(self):
@@ -369,6 +412,34 @@ class Escapes(Base):
     def test_no_escapes_exits_zero(self):
         code, _ = self.run_main(["escapes"])
         self.assertEqual(code, 0)
+
+    def test_rows_that_cannot_be_read_are_counted_not_skipped(self):
+        # A line that is not JSON counts as an escape of unknown kind. A row with no readable time counts under its own class, since
+        # its age is unknown and the count fails closed. Here the second row is a standing class, so the two together trip the rule.
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "escapes.jsonl"), "w") as f:
+            f.write("this line is not json\n")
+            f.write(json.dumps({"ts": "not a time", "class": "buying"}) + "\n")
+        code, out = self.run_main(["escapes"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("unreadable rows (counted as escapes): 2", out)
+
+    def test_a_row_that_is_json_but_not_an_object_is_counted_as_unreadable(self):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "escapes.jsonl"), "w") as f:
+            f.write("[1, 2]\n")
+        code, out = self.run_main(["escapes"])
+        self.assertEqual(code, 0)
+        self.assertIn("unknown: 1", out)
+        self.assertIn("unreadable rows (counted as escapes): 1", out)
+
+    def test_one_unreadable_row_is_printed_and_counted_once(self):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "escapes.jsonl"), "w") as f:
+            f.write(json.dumps({"ts": "not a time", "class": "outside-grant"}) + "\n")
+        code, out = self.run_main(["escapes"])
+        self.assertEqual(code, 0)
+        self.assertIn("unreadable rows (counted as escapes): 1", out)
 
     def test_one_buying_trips(self):
         self.write_escapes([self.row("buying")])
@@ -481,6 +552,30 @@ class LedgerAsks(Base):
         self.assertEqual(by_id["ledger-ask-1"]["date"], "2026-11-01")
 
 
+class LedgerFilterCounted(Base):
+    def test_the_asks_the_ledger_filter_leaves_out_are_counted_not_silently_dropped(self):
+        # One row is kept. A row with no answer and one answered by someone other than Michael are left out, and counted.
+        db = os.path.join(self.tmp, "ledger-count.sqlite")
+        con = sqlite3.connect(db)
+        con.execute("""CREATE TABLE asks (id INTEGER, summary TEXT, question TEXT, options TEXT,
+            recommendation TEXT, recommended INTEGER, answer_choice INTEGER, answer_other TEXT,
+            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT)""")
+        opts = json.dumps([{"title": "A", "consequence": "a"}, {"title": "B", "consequence": "b"}])
+        rows = [
+            (1, "s1", "q1", opts, "take A", 1, 1, None, "2026-11-01T10:00:00Z", "michael", "why", None, "answered"),
+            (2, "s2", "q2", opts, "take A", 1, None, None, None, None, "why", None, "open"),
+            (3, "s3", "q3", opts, "take A", 1, 1, None, "2026-11-01T10:00:00Z", "coordinator", "why", None, "answered"),
+        ]
+        con.executemany("INSERT INTO asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+        DR.LEDGER_DB = db
+        skipped = collections.Counter()
+        cases = DR.build_ledger_asks(skipped)
+        self.assertEqual([c["id"] for c in cases], ["ledger-ask-1"])
+        self.assertEqual(skipped["ledger ask outside the filter"], 2)
+
+
 class Corrections(Base):
     def test_unlabelled_case_is_excluded_and_counted(self):
         repo = PromptsAndDatedRules.make_repo(self)
@@ -490,9 +585,33 @@ class Corrections(Base):
         with open(labels, "w") as f:
             json.dump({"cases": {}, "playbook": []}, f)
         DR.LABELS = labels
-        cases, unlabelled = DR.build_corrections(repo)
+        cases, skipped = DR.build_corrections(repo)
         self.assertEqual(cases, [])
-        self.assertEqual(unlabelled, 1)
+        self.assertEqual(skipped["no reviewed label"], 1)
+
+    def test_an_excluded_label_is_counted_not_dropped(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        with open(os.path.join(repo, "eval", "cases.toml"), "w") as f:
+            f.write('[[case]]\nid = "ZZ8"\nsituation = "when-to-ask"\nfixture = "ZZ8"\n')
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {"ZZ8": {"label": "exclude", "why": "x"}}, "playbook": [
+                {"rule": "old1", "date": "2026-11-20", "label": "exclude", "quote": "ask only what matters.", "why": "x"}]}, f)
+        DR.LABELS = labels
+        cases, skipped = DR.build_corrections(repo)
+        self.assertEqual(cases, [])
+        self.assertEqual(skipped["labelled exclude"], 2)
+
+    def test_a_playbook_label_whose_rule_has_no_section_is_counted_with_that_reason(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {}, "playbook": [
+                {"rule": "no-such-rule", "date": "2026-11-20", "label": "ask", "quote": "ask only what matters.", "why": "x"}]}, f)
+        DR.LABELS = labels
+        cases, skipped = DR.build_corrections(repo)
+        self.assertEqual(cases, [])
+        self.assertEqual(skipped["rule not in playbook.md at HEAD"], 1)
 
     def test_playbook_quote_case_sends_only_the_quote(self):
         repo = PromptsAndDatedRules.make_repo(self)
@@ -502,8 +621,8 @@ class Corrections(Base):
             json.dump({"cases": {}, "playbook": [
                 {"rule": "old1", "date": "2026-11-20", "label": "no-ask", "quote": quote, "why": "private label reason"}]}, f)
         DR.LABELS = labels
-        cases, unlabelled = DR.build_corrections(repo)
-        self.assertEqual(unlabelled, 0)
+        cases, skipped = DR.build_corrections(repo)
+        self.assertEqual(sum(skipped.values()), 0)
         self.assertEqual(len(cases), 1)
         case = cases[0]
         self.assertEqual(case["expected"], "no-ask")
@@ -714,6 +833,14 @@ class RealCards(Base):
             ([("check-intent", "warn")], False),
             ([("check-intent", "error")], False),
             ([], False),
+            # The plan stage was renamed from intent-* to plan-* on 2026-12-06. Its check is check-plan, with -r<N> per round, and an
+            # errored check is retried once as <name>-retry. The retry's result is the one that counts.
+            ([("check-plan", "passed")], True),
+            ([("check-plan-r2", "passed")], True),
+            ([("check-plan", "error"), ("check-plan-retry", "passed")], True),
+            ([("check-plan", "error"), ("check-plan-retry", "error")], False),
+            ([("check-plan-r2", "error"), ("check-plan-r2-retry", "passed")], True),
+            ([("check-plan", "passed"), ("check-plan-r2", "blocked")], False),
         ]
         for checks, want in cases_to_check:
             with self.subTest(checks=checks):
@@ -724,6 +851,53 @@ class RealCards(Base):
                 journals = {"r-c": {"run": runs[0], "steps": steps}}
                 cases, _ = DR.build_real_cards(runs, journals, [])
                 self.assertEqual(cases[0]["clean"], want)
+
+    def clean_of_one_card(self, steps):
+        runs = [{"runId": "r-c", "workflow": "change", "title": "change clean-one-20261208", "startedAt": "2026-12-08T09:00:00.000Z"}]
+        cases, _ = DR.build_real_cards(runs, {"r-c": {"run": runs[0], "steps": steps}}, [])
+        self.assertEqual(len(cases), 1)
+        return cases[0]["clean"]
+
+    def test_a_run_with_only_check_plan_rows_comes_out_clean(self):
+        steps = [agent_step("plan-check-opus-r1", {"verdict": "pass"}), agent_step("plan-check-neon-r1", {"verdict": "pass"}),
+                 plain_step("check-plan", {"outcome": "passed", "detail": ""}), ask_step("approve-plan", "approve")]
+        self.assertIs(self.clean_of_one_card(steps), True)
+
+    def test_a_failed_first_check_then_a_passed_retry_is_clean_and_two_failures_are_not(self):
+        # change.ts runs check-plan, and on an error one retry as check-plan-retry. Only the retry's outcome decides.
+        def steps_with(first, retry):
+            return [agent_step("plan-check-opus-r1", {"verdict": "pass"}), agent_step("plan-check-neon-r1", {"verdict": "pass"}),
+                    plain_step("check-plan", {"outcome": first, "detail": ""}), plain_step("check-plan-retry", {"outcome": retry, "detail": ""}),
+                    ask_step("approve-plan", "approve")]
+        self.assertIs(self.clean_of_one_card(steps_with("error", "passed")), True)
+        self.assertIs(self.clean_of_one_card(steps_with("error", "error")), False)
+
+    def test_the_plan_text_is_the_revision_made_after_a_file_retry(self):
+        # A revision that did not write the plan file is asked again as revise-plan-r<n>-file. The retry's plan is the one the owner saw.
+        steps = [agent_step("explore-and-plan", "FIRST PLAN"), agent_step("revise-plan-r2", "UNWRITTEN"),
+                 agent_step("revise-plan-r2-file", "RETRIED PLAN"), ask_step("approve-plan-o1", "approve")]
+        self.assertEqual(DR.plan_text(steps), "RETRIED PLAN")
+
+    def test_the_artifact_is_the_latest_round_and_the_old_name_still_matches(self):
+        # write-plan-artifact-o<k> carries the round; round zero has no suffix. Journals before the 2026-12-06 rename say write-intent-artifact.
+        steps = [plain_step("write-plan-artifact", {"url": "ROUND ZERO"}), plain_step("write-plan-artifact-o1", {"url": "ROUND ONE"})]
+        self.assertEqual(DR.artifact_url(steps), "ROUND ONE")
+        self.assertEqual(DR.artifact_url([plain_step("write-intent-artifact", {"url": "OLD NAME"})]), "OLD NAME")
+
+    def test_a_later_diff_review_fail_is_seen_through_its_round_suffix(self):
+        # diff-review names carry the fix round: diff-review-opus-f1. An earlier pass must not hide a later fail.
+        steps = [agent_step("plan-check-opus-r1", {"verdict": "pass"}), agent_step("plan-check-neon-r1", {"verdict": "pass"}),
+                 agent_step("diff-review-opus-f1", {"verdict": "fail"}), agent_step("diff-review-neon-f1", {"verdict": "pass"})]
+        self.assertFalse(DR.reviews_pass(steps))
+
+    def test_build_counts_the_delegated_answers_and_other_gates_it_leaves_out(self):
+        # A judge's answer on a delegated card is re-judged, not replayed. Other owner gates are not in these sets. Both are counted.
+        runs = [{"runId": "r-d", "workflow": "change", "title": "change d-20261208", "startedAt": "2026-12-08T09:00:00.000Z"},
+                {"runId": "r-gone", "workflow": "change", "title": "change gone-20261208", "startedAt": "2026-12-08T10:00:00.000Z"}]
+        journals = {"r-d": {"run": runs[0], "steps": [ask_step("delegated-approve-plan", "approve"), ask_step("plan-blockers", "override")]}}
+        cases, stats = DR.build_real_cards(runs, journals, [])
+        self.assertEqual(cases, [])
+        self.assertEqual((stats["delegated"], stats["other-gates"], stats["no-journal"]), (1, 1, 1))
 
     def test_a_row_logged_long_after_its_journal_answer_is_the_same_card(self):
         # The log step of a run can be replayed, so the row's time can be far from the journal's answer. The run name and ask
@@ -817,6 +991,41 @@ class Build(Base):
         self.assertIn("gold-plan: 2 cases", out)
         rows = self.read_jsonl(out_path)
         self.assertEqual({r["expected"] for r in rows}, {"intent-lost", "intent-kept"})
+
+
+class MissingSources(Base):
+    def test_a_missing_ledger_database_is_counted_as_left_out_not_read_as_no_asks(self):
+        DR.LEDGER_DB = os.path.join(self.tmp, "no-ledger.sqlite")
+        cases, skipped, _real = DR.build_cases(["ledger-asks"], self.tmp)
+        self.assertEqual(cases, [])
+        self.assertEqual(skipped["ledger database not found"], 1)
+
+
+class LeftOutIsNamed(Base):
+    """Nothing is left out silently: each reason is printed with its count, and a file line that is not JSON is said out loud."""
+
+    def test_build_prints_each_left_out_reason_with_its_count(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        with open(os.path.join(repo, "eval", "cases.toml"), "w") as f:
+            f.write('[[case]]\nid = "ZZ7"\nsituation = "when-to-ask"\nfixture = "ZZ7"\n')
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {}, "playbook": []}, f)
+        DR.LABELS = labels
+        code, out = self.run_main(["--coordinator-repo", repo, "build", "--sets", "corrections",
+                                   "--out", os.path.join(self.tmp, "c.jsonl")])
+        self.assertEqual(code, 0)
+        self.assertIn("left out before judging (no reviewed label): 1", out)
+
+    def test_a_line_that_is_not_json_is_printed_and_skipped_not_silent(self):
+        path = os.path.join(self.tmp, "rows.jsonl")
+        with open(path, "w") as f:
+            f.write('{"a": 1}\nnot json\n')
+        err = StringIO()
+        with redirect_stderr(err):
+            rows = DR.read_jsonl(path)
+        self.assertEqual(rows, [{"a": 1}])
+        self.assertIn("skipped 1 line(s)", err.getvalue())
 
 
 class CliLog(Base):
@@ -1019,6 +1228,40 @@ class UndatedAndCounts(Base):
         self.assertIn("gold-plan [today]", out)
         self.assertNotIn("gold-plan [dated]", out)
         self.assertIn("undated cases (judged under today's rules only): 1", out)
+
+    def test_run_summary_counts_a_quote_from_before_the_playbook_as_dated_not_undated(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {}, "playbook": [{"rule": "old1", "date": "2026-09-15", "label": "ask",
+                                                  "quote": "NEW TEXT: ask only what matters.", "why": "x"}]}, f)
+        DR.LABELS = labels
+        skill = os.path.join(self.tmp, "SKILL.md")
+        with open(skill, "w") as f:
+            f.write("# fixture\n")
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        code, out = self.run_main(["--coordinator-repo", repo, "--skill", skill, "run", "--rules", "both", "--sets", "corrections"])
+        self.assertEqual(code, 0)
+        self.assertIn("corrections [dated]", out)
+        self.assertNotIn("corrections [today]", out)
+        self.assertIn("undated cases (judged under today's rules only): 0", out)
+        self.assertIn("playbook quotes dated before the first playbook commit (judged under dated rules, empty playbook): 1", out)
+        self.assertIn("not judged in any run: 0", out)
+
+    def test_cases_cut_by_limit_and_cases_no_run_judges_are_printed_not_dropped(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        gold = os.path.join(self.tmp, "gold.jsonl")
+        self.write_jsonl(gold, [{"text": "OWNER INTENT: a", "expected": True}, {"text": "OWNER INTENT: b", "expected": False}])
+        DR.GOLD = gold
+        skill = os.path.join(self.tmp, "SKILL.md")
+        with open(skill, "w") as f:
+            f.write("# fixture\n")
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        code, out = self.run_main(["--coordinator-repo", repo, "--skill", skill, "run", "--rules", "today", "--sets", "gold-plan",
+                                   "--limit", "1"])
+        self.assertEqual(code, 0)
+        self.assertIn("not run (over --limit): 1", out)
+        self.assertIn("not judged in any run: 0", out)
 
 
 class Rejudge(Base):

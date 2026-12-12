@@ -215,7 +215,7 @@ class Listing(OpenItems):
             run_id, name = footers[index]
             with self.subTest(choice=choice):
                 self.t3_log.unlink(missing_ok=True)
-                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id, "--choice", choice]
+                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--id", "ans-%s-%s" % (run_id, name), "--choice", choice]
                 if reason is not None:
                     cmd.append("--reason-stdin")
                 env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
@@ -224,7 +224,7 @@ class Listing(OpenItems):
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, "Delivered."), done.stderr)
                 args = json.loads(self.t3_log.read_text(encoding="utf-8").splitlines()[-1])
                 expected = {"choice": choice} if reason is None else {"choice": choice, "reason": reason}
-                self.assertEqual(args[:8], ["workflow", "signal", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id])
+                self.assertEqual(args[:8], ["workflow", "signal", "--run", run_id, "--wait", name, "--id", "ans-%s-%s" % (run_id, name)])
                 self.assertEqual(json.loads(args[8]), expected)
                 self.assertEqual(len(args), 9)
 

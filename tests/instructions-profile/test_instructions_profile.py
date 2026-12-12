@@ -95,7 +95,7 @@ MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisi
 MAIN_MOVED_TOKENS = ('**"What\'s open?"**', "decision-answer list", "DECISION_NOTE_END", "coordinator-digest --since", "fleet-view --door main")  # moved out: no render carries them
 MAIN_SKILL = INSTR.parent / "skills" / "main-inbox" / "SKILL.md"
 MAIN_SKILL_TOKENS = (
-    "open-items", "approve-plan", "approve-merge", "revise", "hold", "when `other` is listed", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<n>",
+    "open-items", "approve-plan", "approve-merge", "revise", "hold", "when `other` is listed", "decision-answer send --run <runId> --wait <name> --id ans-<runId>-<name>",
     "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END", "run `open-items` again", "coordinator-digest --since", "fleet-view --door main",
     "What's currently moving?", "catch me up", "**Any general check-in or status question**", "(answered by Main)", "Decision needed [", "DECISION_MSG_END", "never reuse an `--id`", "already answered",
     "needs a reason", "Kept until a run waits for it.", "Delivered.", "Already delivered.", "Nothing is open.", "Never change my choice and never write a reason for me.",
@@ -281,6 +281,20 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertLess(len(skill.split("\n---\n", 1)[0]), 1500)
         # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
+
+    def test_the_main_inbox_answer_id_is_per_card_not_a_per_run_counter(self):
+        # A run can hold two gates (approve-plan, then approve-plan-o1 after a revise). A counter `ans-<runId>-<n>` restarts at 1 for the
+        # second gate, and T3 answers the repeated id `Already delivered.` (exit 0) with nothing delivered. The id must carry the card's name.
+        skill = MAIN_SKILL.read_text(encoding="utf-8")
+        self.assertNotIn("ans-<runId>-<n>", skill)
+        self.assertIn("--id ans-<runId>-<name> --choice", skill)
+        self.assertIn("--id ans-<runId>-<name>-2", skill)
+
+    def test_the_harness_readme_send_example_is_per_card_too(self):
+        # People copy the README's send example, so it must not show the per-run counter that the skill was fixed away from.
+        readme = (ROOT / "dot_local" / "share" / "agent-harness" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("ans-<runId>-<n>", readme)
+        self.assertIn("--id ans-<runId>-<name>", readme)
 
     def test_main_inbox_general_check_in_runs_all_three_in_order_and_keeps_narrow_checks(self):
         # AGENT-204: a general check-in or status question in Main gets open items, finished FYIs and in-flight work together, in that order.

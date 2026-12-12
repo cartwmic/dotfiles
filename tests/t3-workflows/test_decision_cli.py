@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,7 @@ REPO = Path(__file__).resolve().parents[2]
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
+JUDGE_SKILL = REPO / "dot_local/share/agent-harness/canonical/skills/judging-delegated-gates/SKILL.md"
 
 # What a fake t3 does: it logs its argv and stdin as one JSON line, then prints FAKE_REPLY (stdout), FAKE_ERR (stderr) and exits FAKE_EXIT.
 FAKE_HEADER = """#!{python}
@@ -216,14 +218,14 @@ class Answer(Base):
         # The send the judging-delegated-gates skill tells the judge to make (its step 6). A delegated card is named delegated-<gate>, and
         # its choices each need a reason, plus escalate. The run must get the choice and the reason, both as the judge wrote them.
         reason = "Judge under grant 56: the plan stays inside the grant.\n"
-        r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-1",
+        r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-delegated-approve-plan",
                                   "--choice", "approve", "--reason-stdin"], stdin=reason, env=self.replies("Delivered.\n"))
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "Delivered."), r.stderr)
         self.assertEqual(self.t3_calls()[0]["argv"], [
-            "workflow", "signal", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-1",
+            "workflow", "signal", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-delegated-approve-plan",
             '{"choice":"approve","reason":"Judge under grant 56: the plan stays inside the grant."}'])
         self.assertEqual(self.last()["outcome"], "ok")
-        r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-merge", "--id", "ans-run-7-1",
+        r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-merge", "--id", "ans-run-7-delegated-approve-merge",
                                   "--choice", "escalate", "--reason-stdin"], stdin="judge error: missing input diff\n",
                          env=self.replies("Delivered.\n"))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -589,6 +591,61 @@ class Digest(Base):
         self.assertEqual(mod.window_start("30 minutes ago", now), now - datetime.timedelta(minutes=30))
         self.assertEqual(mod.window_start("2026-12-10T08:00:00Z", now), datetime.datetime(2026, 12, 10, 8, tzinfo=utc))
         self.assertIsNone(mod.window_start("yesterday 09:00", now))
+
+
+# A fake T3 signal, as T3 treats an id: the first signal with an id in a run is delivered; a repeat of that id in the same run prints
+# `Already delivered.` (exit 0) and delivers nothing. The delivered answers are kept in FAKE_SIGNAL_STATE, keyed by run and id.
+SIGNAL_T3 = """
+state = os.environ["FAKE_SIGNAL_STATE"]
+run, wait, sid = sys.argv[sys.argv.index("--run") + 1], sys.argv[sys.argv.index("--wait") + 1], sys.argv[sys.argv.index("--id") + 1]
+seen = json.load(open(state)) if os.path.exists(state) else {}
+key = run + " " + sid
+if key in seen:
+    print("Already delivered.")
+    sys.exit(0)
+seen[key] = {"wait": wait, "value": sys.argv[-1]}
+json.dump(seen, open(state, "w"))
+print("Delivered.")
+"""
+
+
+class DelegatedAnswerIds(Base):
+    """Each card in a run needs its own answer id. T3 treats a repeated id in one run as already delivered and drops the answer, so a
+    shared id would lose the second card's answer while decision-answer still exits 0."""
+
+    def skill_send_line(self):
+        lines = [line for line in JUDGE_SKILL.read_text(encoding="utf-8").splitlines() if "decision-answer send" in line]
+        self.assertEqual(len(lines), 1, lines)
+        return lines[0]
+
+    def test_the_skill_names_each_answer_id_by_its_card_not_by_a_counter(self):
+        line = self.skill_send_line()
+        self.assertIn("--id ans-<runId>-<name> ", line)
+        self.assertNotRegex(line, r"--id ans-<runId>-\d")
+
+    def test_t3_refuses_a_repeated_id_in_one_run_so_the_second_card_is_not_delivered(self):
+        env = {"DECISION_T3_BIN": str(self.fake_t3(SIGNAL_T3)), "FAKE_SIGNAL_STATE": str(self.tmp / "signal.json")}
+        first = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-1",
+                                      "--choice", "approve"], env=env)
+        second = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-plan-o1", "--id", "ans-run-7-1",
+                                       "--choice", "revise", "--reason-stdin"], stdin="Judge under grant 56: tighten.\n", env=env)
+        self.assertEqual((first.returncode, first.stdout.strip()), (0, "Delivered."), first.stderr)
+        self.assertEqual((second.returncode, second.stdout.strip()), (0, "Already delivered."), second.stderr)
+        delivered = json.loads((self.tmp / "signal.json").read_text(encoding="utf-8"))
+        self.assertEqual([v["wait"] for v in delivered.values()], ["delegated-approve-plan"])
+
+    def test_two_delegated_cards_in_one_run_are_each_answered_with_the_id_the_skill_builds(self):
+        template = re.search(r"--id (ans-<runId>-<name>)", self.skill_send_line()).group(1)
+        env = {"DECISION_T3_BIN": str(self.fake_t3(SIGNAL_T3)), "FAKE_SIGNAL_STATE": str(self.tmp / "signal.json")}
+        cards = [("delegated-approve-plan", "approve"), ("delegated-approve-plan-o1", "revise")]
+        for name, choice in cards:
+            sid = template.replace("<runId>", "run-7").replace("<name>", name)
+            r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", name, "--id", sid, "--choice", choice, "--reason-stdin"],
+                             stdin="Judge under grant 56: the plan stays in scope.\n", env=env)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "Delivered."), r.stderr)
+        delivered = json.loads((self.tmp / "signal.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(v["wait"] for v in delivered.values()), ["delegated-approve-plan", "delegated-approve-plan-o1"])
+        self.assertEqual(sorted(json.loads(v["value"])["choice"] for v in delivered.values()), ["approve", "revise"])
 
 
 class Logging(Base):

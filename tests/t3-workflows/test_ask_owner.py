@@ -975,7 +975,9 @@ out.runId = ctxE.t3RunId;
         notice = out["notice"]
         run = re.search(r"--run (\S+)", notice).group(1)
         wait = re.search(r"--wait ([^\s`]+)", notice).group(1)
+        ident = re.search(r"--id ([^\s`]+)", notice).group(1)
         self.assertEqual((run, wait), (out["runId"], out["waitName"]), notice)
+        self.assertEqual(ident, f"ans-{run}-{wait}", "the notice gives the answer id the card needs: one per card")
         tmp = Path(tempfile.mkdtemp(prefix="notice-answer-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         fake = tmp / "t3"
@@ -984,19 +986,19 @@ out.runId = ctxE.t3RunId;
         env = {**os.environ, "DECISION_T3_BIN": str(fake), "DECISION_CLI_LOG": str(tmp / "decision-cli.jsonl"), "XDG_STATE_HOME": str(tmp / "state"),
                "WAIT_T3_LOG": str(tmp / "t3-calls.jsonl"), "WAIT_T3_RUN": out["runId"], "WAIT_T3_NAME": out["waitName"]}
 
-        def judge_answers(to_run, to_wait, reason):
-            # The judge's command, as the judging-delegated-gates skill gives it: the reason on stdin.
-            return subprocess.run([sys.executable, str(DECISION_ANSWER), "send", "--run", to_run, "--wait", to_wait, "--id", f"ans-{to_run}-1", "--choice", "approve", "--reason-stdin"],
+        def judge_answers(to_run, to_wait, to_id, reason):
+            # The judge's command, as the notice gives it: the reason on stdin.
+            return subprocess.run([sys.executable, str(DECISION_ANSWER), "send", "--run", to_run, "--wait", to_wait, "--id", to_id, "--choice", "approve", "--reason-stdin"],
                                   input=reason + "\n", capture_output=True, text=True, env=env, timeout=120)
 
         reason = "Judge under grant 56: the plan is in scope."
-        done = judge_answers(run, wait, reason)
+        done = judge_answers(run, wait, ident, reason)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "Delivered."), done.stderr)
         sent = [json.loads(line)["argv"] for line in (tmp / "t3-calls.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sent[-1][:7], ["workflow", "signal", "--run", "T1", "--wait", "delegated-approve-plan", "--id"], sent)
         self.assertEqual(json.loads(sent[-1][-1]), {"choice": "approve", "reason": reason})
         # The owner's card has the bare gate name. A judge aimed at that name is kept, not delivered to the owner's card.
-        kept = judge_answers(run, "approve-plan", reason)
+        kept = judge_answers(run, "approve-plan", ident, reason)
         self.assertEqual((kept.returncode, kept.stdout.strip()), (3, "Kept until a run waits for it."), kept.stderr)
 
     def test_a_judge_escalate_or_a_bad_answer_falls_through_to_the_owner_card_and_escalates_the_run(self):

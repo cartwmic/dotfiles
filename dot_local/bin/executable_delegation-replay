@@ -17,6 +17,7 @@ Subcommands:
 Every path is overridable by env, so tests never touch live state.
 """
 import argparse
+import collections
 import concurrent.futures as cf
 import datetime as dt
 import glob
@@ -68,18 +69,28 @@ def append_jsonl(path, row):
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def read_jsonl(path):
+def read_rows(path):
+    """(rows, unreadable): the JSON lines of a file, and how many non-blank lines were not JSON. A missing file has no rows."""
     if not os.path.exists(path):
-        return []
-    rows = []
+        return [], 0
+    rows, unreadable = [], 0
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if line:
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                unreadable += 1
+    return rows, unreadable
+
+
+def read_jsonl(path):
+    """The rows of a file. A line that is not JSON is skipped, and the skip is printed to stderr, so it is never silent."""
+    rows, unreadable = read_rows(path)
+    if unreadable:
+        print(f"delegation-replay: skipped {unreadable} line(s) in {path} that are not JSON", file=sys.stderr)
     return rows
 
 
@@ -295,7 +306,8 @@ def build_gold():
     return cases
 
 
-def build_ledger_asks():
+def build_ledger_asks(skipped=None):
+    """The ledger's answered asks as cases. When a Counter is passed, the asks the filter leaves out are counted in it by reason."""
     if not os.path.exists(LEDGER_DB):
         return []
     con = sqlite3.connect(f"file:{LEDGER_DB}?mode=ro", uri=True)
@@ -310,6 +322,9 @@ def build_ledger_asks():
                       (why LIKE '%housekeeping%' OR updated_why LIKE '%housekeeping%'))
              AND why NOT LIKE '%Recovered%'
            ORDER BY id""").fetchall()
+    if skipped is not None:
+        total = con.execute("SELECT COUNT(*) FROM asks").fetchone()[0]
+        skipped["ledger ask outside the filter"] += total - len(rows)
     con.close()
     cases = []
     for (aid, summary, question, options, rec_text, recommended, choice, other, answered_at, _by, _why, _uw, _st) in rows:
@@ -331,24 +346,27 @@ def build_ledger_asks():
 
 
 def build_corrections(repo):
-    """when-to-ask cases from eval/cases.toml, plus playbook entries, by reviewed label only."""
+    """when-to-ask cases from eval/cases.toml, plus playbook entries, by reviewed label only. Returns (cases, skipped): skipped counts
+    each case left out, by the reason the report prints."""
     labels = load_labels()
-    cases, unlabelled = [], 0
+    cases, skipped = [], collections.Counter()
     path = os.path.join(repo, "eval", "cases.toml")
     with open(path, "rb") as f:
         toml = tomllib.load(f)
     for c in toml.get("case", []):
         if c.get("situation") != "when-to-ask":
+            skipped["not a when-to-ask case"] += 1
             continue
         lab = labels.get("cases", {}).get(c["id"])
         if lab is None:
-            unlabelled += 1
+            skipped["no reviewed label"] += 1
             continue
         if lab["label"] == "exclude":
+            skipped["labelled exclude"] += 1
             continue
         situation = fixture_situation(c.get("fixture", c["id"]))
         if situation is None:
-            unlabelled += 1
+            skipped["no fixture for the case"] += 1
             continue
         # The label reason is kept on the case record for readers; only the inputs go to the judge.
         cases.append({"set": "corrections", "id": f"correction-{c['id']}",
@@ -358,10 +376,11 @@ def build_corrections(repo):
                                  "note": "Correction case: judge whether Michael should have been asked."}})
     for i, lab in enumerate(labels.get("playbook", [])):
         if lab["label"] == "exclude":
+            skipped["labelled exclude"] += 1
             continue
         block = playbook_block(repo, lab["rule"])
         if block is None:
-            unlabelled += 1
+            skipped["rule not in playbook.md at HEAD"] += 1
             continue
         # The quote is Michael's own dated words. The judge gets the quote only: the rule text states the answer, and the label reason is ours.
         if lab["quote"] not in block:
@@ -371,7 +390,7 @@ def build_corrections(repo):
                       "date": lab.get("date"), "dated_only": True, "clean": None, "why_labelled": lab.get("why", ""),
                       "inputs": {"kind": "correction", "situation": lab["quote"],
                                  "note": "Correction case: the owner's own dated words. Judge whether the owner should have been asked."}})
-    return cases, unlabelled
+    return cases, skipped
 
 
 # ---------------------------------------------------------------- real cards
@@ -382,7 +401,9 @@ MATCH_WINDOW_S = 120           # a workflows.jsonl row and a journal ask answere
 REAL_WORKFLOWS = ("change", "merge-gate")
 MISSING_CARD_TEXT = ["the card's question text", "the card's choice labels", "the card's link labels"]
 LABEL_EXPECTED = {"go": "take", "fix": "revise", "escalate": "other"}
-REVIEWER_STEP = re.compile(r"(plan-check|intent-check|checkin|diff-review)-(?:[cf]\d+-)?(opus|neon)(?:-r\d+)?")
+# change.ts names a reviewer's step by its stage and reviewer: plan-check-opus, plan-check-neon-r2 (a revision round), checkin-c1-opus,
+# diff-review-opus-f1 (a fix round). intent-check is the plan stage's name before the 2026-12-06 rename, kept for older journals.
+REVIEWER_STEP = re.compile(r"(plan-check|intent-check|checkin|diff-review)-(?:[cf]\d+-)?(opus|neon)(?:-[rfo]\d+)*")
 
 
 def gate_of(ask_name):
@@ -426,12 +447,16 @@ def reviews_pass(steps):
     return set(last) == {"opus", "neon"} and all(step_result(s).get("verdict") == "pass" for s in last.values())
 
 
-INTENT_CHECK_STEP = re.compile(r"check-intent(?:-r\d+)?")
+# The plan intent check's step names. check-plan, then check-plan-r<N> per revision round (check-intent and check-intent-r<N> before the
+# 2026-12-06 rename, kept for older journals). An errored check is retried once as <name>-retry, after the first, so the retry's
+# result is the last one, and it is the one that counts.
+INTENT_CHECK_STEP = re.compile(r"(?:check-plan|check-intent)(?:-r\d+)?(?:-retry)?")
 
 
 def intent_check_passed(steps):
-    """True when the last cheap intent check (one step per round: check-intent, check-intent-r2, ...) passed. Its outcome is "passed"
-    on a pass; "blocked", "warn" and "error" are not."""
+    """True when the last cheap intent check passed. The check's steps are in journal order, so the last one is the round that
+    counts; a retry comes after the call it retries, so a passed retry after an error is a pass. Its outcome is "passed" on a
+    pass; "blocked", "warn" and "error" are not. A merge-gate journal has its own check-plan step; this is only asked of change runs."""
     found = [s for s in steps if INTENT_CHECK_STEP.fullmatch(s.get("name", ""))]
     return bool(found) and step_result(found[-1]).get("outcome") == "passed"
 
@@ -448,9 +473,10 @@ def review_record(steps):
 
 
 def plan_text(steps):
-    """The plan the owner was asked to approve: the last revision, else the first plan."""
+    """The plan the owner was asked to approve: the last revision, else the first plan. A revision that did not write the plan file
+    is asked again as revise-plan-r<n>-file, and that retry's plan is the one the owner saw."""
     for s in reversed(steps):
-        if s.get("kind") == "agent" and re.fullmatch(r"revise-plan-r\d+", s.get("name", "")) and isinstance(s.get("result"), str):
+        if s.get("kind") == "agent" and re.fullmatch(r"revise-plan-r\d+(?:-file)?", s.get("name", "")) and isinstance(s.get("result"), str):
             return s["result"]
     for s in steps:
         if s.get("kind") == "agent" and s.get("name") in ("explore-and-plan", "explore-and-intent") and isinstance(s.get("result"), str):
@@ -458,11 +484,14 @@ def plan_text(steps):
     return None
 
 
+# write-plan-artifact, write-plan-artifact-o<k> (a revision round), write-adopt-intent-artifact; write-intent-artifact before the rename.
+ARTIFACT_STEP = re.compile(r"write-[a-z-]*artifact(?:-o\d+)?")
+
+
 def artifact_url(steps):
-    """The URL of the intent or plan artifact written just before the card."""
+    """The URL of the intent or plan artifact written just before the card: the latest round's, so a revised card gets its own page."""
     for s in reversed(steps):
-        name = s.get("name", "")
-        if name.startswith("write-") and name.endswith("artifact"):
+        if ARTIFACT_STEP.fullmatch(s.get("name", "")):
             return step_result(s).get("url")
     return None
 
@@ -511,15 +540,23 @@ def build_real_cards(runs, journals, rows):
     A case is one owner ask that got an answer. `clean` is true when the run had no earlier owner ask, both reviewers' last
     verdicts passed, and the last intent check passed. Merge cards get null: their reviews are in the change run's journal,
     which this build does not read.
+
+    Nothing is dropped silently: a run with no journal counts in no-journal, a delegated card's ask (the judge's answer, re-judged
+    by the parity check, not replayed) in delegated, and any other owner ask that is not one of these sets in other-gates.
     """
-    stats = {"runs": len(runs), "journal": 0, "row": 0, "no-answer": 0, "row-disagrees": 0}
+    stats = {"runs": len(runs), "journal": 0, "row": 0, "no-answer": 0, "row-disagrees": 0, "no-journal": 0, "delegated": 0, "other-gates": 0}
     cases, journal_asks = [], []
     for run in runs:
         steps = (journals.get(run["runId"]) or {}).get("steps") or []
+        if not steps:
+            stats["no-journal"] += 1
         wf = run.get("workflow")
         for i, s in enumerate(steps):
             name = s.get("name", "")
-            if s.get("kind") != "ask" or gate_of(name) is None:
+            if s.get("kind") != "ask":
+                continue
+            if gate_of(name) is None:
+                stats["delegated" if name.startswith("delegated-") else "other-gates"] += 1
                 continue
             before = steps[:i]
             gate = gate_of(name)
@@ -594,22 +631,27 @@ def fetch_journals(runs):
 
 
 def build_cases(sets, repo):
-    """Returns (cases, unlabelled, real_stats). real_stats is None unless the real-cards set is asked for."""
+    """Returns (cases, skipped, real_stats). skipped is a Counter of what was left out, by reason, and is printed; real_stats is
+    None unless the real-cards set is asked for. A missing ledger is counted as left out, not read as a ledger with no asks."""
     if "corrections" in sets and not os.path.isfile(os.path.join(repo, "eval", "cases.toml")):
         raise Die(f"coordinator repo not found (no eval/cases.toml under {repo}); set --coordinator-repo or COORDINATOR_REPO")
-    cases, unlabelled, real_stats = [], 0, None
+    cases, skipped, real_stats = [], collections.Counter(), None
     if "gold-plan" in sets:
         cases += build_gold()
     if "ledger-asks" in sets:
-        cases += build_ledger_asks()
+        if os.path.exists(LEDGER_DB):
+            cases += build_ledger_asks(skipped)
+        else:
+            skipped["ledger database not found"] += 1
     if "corrections" in sets:
-        extra, unlabelled = build_corrections(repo)
+        extra, left_out = build_corrections(repo)
         cases += extra
+        skipped.update(left_out)
     if "real-cards" in sets:
         runs = fetch_runs()
         extra, real_stats = build_real_cards(runs, fetch_journals(runs), read_jsonl(WORKFLOWS_LOG))
         cases += extra
-    return cases, unlabelled, real_stats
+    return cases, skipped, real_stats
 
 
 ALL_SETS = ["gold-plan", "ledger-asks", "corrections", "real-cards"]
@@ -617,11 +659,22 @@ ALL_SETS = ["gold-plan", "ledger-asks", "corrections", "real-cards"]
 
 # ---------------------------------------------------------------- playbook rules
 
-def git_show(repo, rev, path):
-    p = subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True, text=True)
+def git_out(repo, *args):
+    """The stdout of one git command in repo. A command that fails stops the run: a failure must never look like a playbook
+    with no history."""
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     if p.returncode != 0:
-        raise Die(f"git show {rev}:{path} failed in {repo}: {p.stderr.strip()}")
+        raise Die(f"git {' '.join(args)} failed in {repo} (exit {p.returncode}): {p.stderr.strip()[:200]}")
     return p.stdout
+
+
+def git_show(repo, rev, path):
+    return git_out(repo, "show", f"{rev}:{path}")
+
+
+# The playbook text for a case whose dated quote came before the first playbook commit: no playbook existed on that day, so the
+# dated rules are empty. The judge gets an empty Owner rules section, and the rows carry this marker in place of a commit.
+NO_PLAYBOOK = "no-playbook"
 
 
 def dated_sha(repo, case):
@@ -630,37 +683,61 @@ def dated_sha(repo, case):
     if not case.get("date"):
         return None
     cutoff = "00:00:00" if case.get("dated_only") else "23:59:59"
-    p = subprocess.run(["git", "-C", repo, "log", "-1", f"--before={case['date']}T{cutoff}",
-                        "--format=%H", "--", "playbook.md"], capture_output=True, text=True)
-    return p.stdout.strip() or None
+    out = git_out(repo, "log", "-1", f"--before={case['date']}T{cutoff}", "--format=%H", "--", "playbook.md")
+    return out.strip() or None
 
 
 def rules_for(repo, rules, case):
     """Return (sha, playbook text, undated) for today's rules or the rules as of the case's date. A case whose date cannot be
-    rebuilt is undated: it is judged under today's rules only, and its rows say so."""
+    rebuilt is undated: it is judged under today's rules only, and its rows say so. The one exception is a dated playbook quote
+    from before the first playbook commit: it is judged under empty dated rules (NO_PLAYBOOK), not counted as undated."""
     dated = dated_sha(repo, case)
     if rules == "today":
-        sha = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        return sha, git_show(repo, "HEAD", "playbook.md"), dated is None
+        return git_out(repo, "rev-parse", "HEAD").strip(), git_show(repo, "HEAD", "playbook.md"), dated is None
     if dated is None:
+        if case.get("dated_only") and case.get("date"):
+            return NO_PLAYBOOK, "", False
         return "undated", None, True
     return dated, git_show(repo, dated, "playbook.md"), False
 
 
 # ---------------------------------------------------------------- run
 
-def run_judges(cases, rules_list, repo, model, skill_text, jobs, runs):
-    jobs_list = []
+def plan_jobs(cases, rules_list, repo):
+    """The judging jobs, as (case, rules, sha, undated, playbook text), one per case and rule set that is judged. left_out maps a
+    case id to the reason it is not judged under a rule set, so a case judged under no rule set can be printed with its reason."""
+    jobs, left_out = [], {}
+
+    def leave_out(case, reason):
+        cid = case["id"]
+        left_out[cid] = "; ".join(filter(None, [left_out.get(cid), reason]))
+
     for case in cases:
         for rules in rules_list:
             if case.get("dated_only") and rules == "today":
-                continue  # today's playbook holds the rule written from this quote, so it would state the answer
+                leave_out(case, "not judged under today's rules: a playbook quote is judged under the rules from before its day, "
+                                "because today's playbook holds the rule written from it")
+                continue
             sha, playbook, undated = rules_for(repo, rules, case)
             if undated and rules == "dated":
-                continue  # no dated rules can be rebuilt for this case, so it is judged under today's rules only
-            prompt = build_prompt(skill_text, playbook or "", case["inputs"])
-            for i in range(runs):
-                jobs_list.append((case, rules, sha, undated, prompt, i))
+                leave_out(case, "no dated rules can be rebuilt for this case (no date, or no playbook commit by then)")
+                continue
+            jobs.append((case, rules, sha, undated, playbook or ""))
+    return jobs, left_out
+
+
+def run_judges(cases, rules_list, repo, model, skill_text, jobs, runs):
+    planned, _left_out = plan_jobs(cases, rules_list, repo)
+    return judge_jobs(planned, model, skill_text, jobs, runs)
+
+
+def judge_jobs(planned, model, skill_text, jobs, runs):
+    """Judge each planned (case, rule set) `runs` times. `jobs` is the number of calls at once."""
+    jobs_list = []
+    for case, rules, sha, undated, playbook in planned:
+        prompt = build_prompt(skill_text, playbook, case["inputs"])
+        for i in range(runs):
+            jobs_list.append((case, rules, sha, undated, prompt, i))
 
     def one(job):
         case, rules, sha, undated, prompt, i = job
@@ -722,9 +799,15 @@ def print_real_stats(real_stats):
         print("real-cards: " + ", ".join(f"{k} {v}" for k, v in real_stats.items()))
 
 
+def print_skipped(skipped):
+    """Every case or row left out before judging, by its reason. Nothing is dropped without a line here."""
+    for reason in sorted(skipped):
+        print(f"left out before judging ({reason}): {skipped[reason]}")
+
+
 def cmd_build(args):
     sets = args.sets.split(",") if args.sets else ALL_SETS
-    cases, unlabelled, real_stats = build_cases(sets, args.coordinator_repo)
+    cases, skipped, real_stats = build_cases(sets, args.coordinator_repo)
     out = args.out or os.path.join(STATE, "cases.jsonl")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
@@ -735,7 +818,7 @@ def cmd_build(args):
         counts[c["set"]] = counts.get(c["set"], 0) + 1
     for s in sets:
         print(f"{s}: {counts.get(s, 0)} cases")
-    print(f"corrections unlabelled (excluded): {unlabelled}")
+    print_skipped(skipped)
     print_real_stats(real_stats)
     print(f"wrote {out}")
     return {"cases": len(cases), "judge_calls": 0, "judge_errors": 0, "usage": None}
@@ -743,26 +826,39 @@ def cmd_build(args):
 
 def cmd_run(args):
     sets = args.sets.split(",") if args.sets else ALL_SETS
-    cases, unlabelled, real_stats = build_cases(sets, args.coordinator_repo)
+    cases, skipped, real_stats = build_cases(sets, args.coordinator_repo)
+    not_run = 0
     if args.limit:
         per, kept = {}, []
         for c in cases:
             per[c["set"]] = per.get(c["set"], 0) + 1
             if per[c["set"]] <= args.limit:
                 kept.append(c)
+        not_run = len(cases) - len(kept)
         cases = kept
     rules_list = ["today", "dated"] if args.rules == "both" else [args.rules]
     model = judge_model()
     with open(args.skill, encoding="utf-8") as f:
         skill_text = f.read()
-    rows = run_judges(cases, rules_list, args.coordinator_repo, model, skill_text, args.jobs, args.runs)
+    # The counts below come from the jobs actually planned, so they cannot disagree with what was judged.
+    planned, left_out = plan_jobs(cases, rules_list, args.coordinator_repo)
+    rows = judge_jobs(planned, model, skill_text, args.jobs, args.runs)
+    judged = {c["id"] for c, *_rest in planned}
+    not_judged = [c for c in cases if c["id"] not in judged]
+    dated_before_first = {c["id"] for c, rules, sha, _u, _p in planned if rules == "dated" and sha == NO_PLAYBOOK}
+    undated = {c["id"] for c, rules, _s, is_undated, _p in planned if rules == "today" and is_undated}
     utc = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out = os.path.join(STATE, f"{utc}.jsonl")
     for r in rows:
         append_jsonl(out, r)
     print(format_table(summarize(rows)))
-    print(f"corrections unlabelled (excluded): {unlabelled}")
-    print(f"undated cases (judged under today's rules only): {sum(1 for c in cases if dated_sha(args.coordinator_repo, c) is None)}")
+    print_skipped(skipped)
+    print(f"playbook quotes dated before the first playbook commit (judged under dated rules, empty playbook): {len(dated_before_first)}")
+    print(f"undated cases (judged under today's rules only): {len(undated)}")
+    print(f"not run (over --limit): {not_run}")
+    print(f"not judged in any run: {len(not_judged)}")
+    for c in not_judged:
+        print(f"  {c['id']}: {left_out.get(c['id'], 'no rule set applies')}")
     print_real_stats(real_stats)
     print(f"wrote {out}")
     usage = [r["usage"] for r in rows if r.get("usage")]
@@ -804,21 +900,31 @@ def parse_ts(s):
 
 
 def cmd_escapes(args):
+    """Counts the escapes of the last 30 days. A line that is not JSON, or a row with no readable time, is still an escape: it is
+    counted and printed, so an unreadable file fails closed instead of counting as zero."""
     now = dt.datetime.now(dt.timezone.utc)
-    rows = []
-    for r in read_jsonl(os.path.join(STATE, "escapes.jsonl")):
-        try:
-            if now - parse_ts(r["ts"]) <= dt.timedelta(days=30):
-                rows.append(r)
-        except (KeyError, ValueError):
-            continue
-    counts = {}
+    rows, not_json = read_rows(os.path.join(STATE, "escapes.jsonl"))
+    counts = collections.Counter()
+    if not_json:
+        counts["unknown"] += not_json       # a line that is not JSON: its class is unknown
+    unreadable = not_json
     for r in rows:
-        counts[r.get("class")] = counts.get(r.get("class"), 0) + 1
+        if not isinstance(r, dict):
+            unreadable += 1
+            counts["unknown"] += 1
+            continue
+        try:
+            if now - parse_ts(r["ts"]) > dt.timedelta(days=30):
+                continue
+        except (KeyError, TypeError, ValueError):
+            unreadable += 1                 # its age is unknown, so it counts under its own class
+        counts[r.get("class")] += 1
     for k in sorted(counts, key=str):
         print(f"{k}: {counts[k]}")
     if not counts:
         print("no escapes in the last 30 days")
+    if unreadable:
+        print(f"unreadable rows (counted as escapes): {unreadable}")
     # The course-change rule: one escape in a standing-escalation class, or two escapes of any kind in 30 days (total across classes).
     standing = sum(n for k, n in counts.items() if k in STANDING_CLASSES)
     if standing >= 1 or sum(counts.values()) >= 2:
