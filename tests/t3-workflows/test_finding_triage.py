@@ -150,6 +150,20 @@ console.log(JSON.stringify({
 });
 """
 
+# A failed review with a finding and a deferral that cannot be read: the deferral check comes first, so no builder repair runs.
+TRIAGE_PLANE_DOWN_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': () => { setPlaneMode('down'); return { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [{ key: 'WORK-9', text: 'a later change' }] }; },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+setPlaneMode('ok');
+console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) => c.name), endRows: endRows(p.name) }));
+});
+"""
+
 # A first reply that claims a fix, or leaves one open, and edits nothing: the repair stops on the same commit, as a malformed reply does.
 TRIAGE_FIRST_REPLY_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
@@ -463,6 +477,11 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(out["asks"], ["repair-stop-review-nochange-n1"])
         self.assertEqual([r for r in out["notifiedRows"] if r["ask"] == "repair-stop-review-nochange-n1"], [{"ask": "repair-stop-review-nochange-n1", "mover": "agent"}])
         self.assertEqual(out["triageRows"], ["reply-failed"])
+
+    def test_an_unreadable_deferral_with_a_finding_ends_plane_failed_and_no_builder_repairs(self):
+        out = run_harness("finding-triage-plane-down", TRIAGE_PLANE_DOWN_JS)
+        self.assertEqual(out["outcome"], "plane-failed")
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], [])
 
     def test_a_fixed_claim_with_no_edit_stops_on_the_same_commit_with_an_agent_card(self):
         self._assert_same_commit_stop(run_harness("finding-triage-fixed-no-diff", _first_reply_js(FIXED_CLAIM_JS)))
