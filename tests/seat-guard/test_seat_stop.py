@@ -7,12 +7,12 @@ unknown and other seats (allow), a policy that does not check (allow, logged pol
 The lead's refusal is covered with a stub coordinator (LEAD_TURN_END_NODE), with a continued stop on each harness. deployed_stop_checks covers the
 deployed-copy limit-cell proof and two seeded faults: seat_stop importing the kernel from the checkout, and check() swapped for load().
 """
+from contextlib import contextmanager
 import json
 import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,14 +55,7 @@ def main():
     os.makedirs(rw)
     open(os.path.join(rw, "log.jsonl"), "w").close()
     extra = {"RUN_AND_WAKE_STATE": rw, "KGATE_STATE": kg}
-    sleeper = subprocess.Popen(["sleep", "120"], env=dict(os.environ, RUN_AND_WAKE_JOB=JOB, **{}), start_new_session=True)
-    try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not open("/proc/%d/cmdline" % sleeper.pid, "rb").read().startswith(b"sleep"):
-            time.sleep(0.01)
-        with open(os.path.join(rw, "log.jsonl"), "a") as f:
-            f.write(json.dumps({"ts": "2026-11-16T18:00:00.000Z", "job": JOB, "event": "start", "cmd": ["heavy-gate", "--", "npm", "test"], "cwd": "/x",
-                                "pane": None, "session": None, "thread": THREAD, "pid": sleeper.pid, "output": "o.log", "boot": None}) + "\n")
+    with running_job(rw):
         claude = {"stop_hook_active": False}
         anti_stop = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}
 
@@ -97,36 +90,28 @@ def main():
         check(p.returncode == 0 and p.stdout.strip() == "{}", "antigravity lead allows executionNum 1 with {} (%r)" % p.stdout)
         p = stop(home, "lead", ["--harness", "antigravity", "--repo", repo, "--state", state], dict(anti_stop, continuationActive=True), log, lead_extra)
         check(p.returncode == 0 and p.stdout.strip() == "{}", "antigravity lead allows continuationActive with {} (%r)" % p.stdout)
-        # the same job ended: the stop is allowed
-        sleeper.kill()
-        sleeper.wait(timeout=10)
-        p = stop(home, "builder", ["--harness", "claude"], claude, log, extra)
-        check(p.returncode == 0, "claude builder allows once the job has ended (exit %d)" % p.returncode)
-        p = stop(home, "bogus", ["--harness", "claude"], claude, log, extra)
-        check(p.returncode == 0, "an unknown seat allows (exit %d)" % p.returncode)
-        p = stop(home, "coordinator", ["--harness", "claude"], claude, log, extra)
-        check(p.returncode == 0, "the coordinator seat has no turn-end rule here and allows (exit %d)" % p.returncode)
-        p = stop(home, "builder", ["--harness", "claude"], "not json", log, extra)
-        check(p.returncode == 0, "bad stdin never traps a stop (exit %d)" % p.returncode)
-        rows = [r for r in lines(log) if r.get("kind") == "stop"]
-        check(len(rows) >= 7 and all({"id", "ts", "kind", "seat", "resolved_seat", "harness", "outcome", "reason", "duration_ms"} <= set(r) for r in rows),
-              "every stop writes one kind stop line with the fields (%d)" % len(rows))
-        # a policy that does not check: the stop allows and the line says policy_problem
-        seats = os.path.join(home, ".local/share/agent-harness/seats/seats.json")
-        text = open(seats, encoding="utf-8").read()
-        broken = text.replace('"deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"]', '"deny_tool_classes": ["no_such_class"]', 1)
-        check(broken != text, "the seeded policy fault applied to the coordinator seat")
-        open(seats, "w", encoding="utf-8").write(broken)
-        sleeper = subprocess.Popen(["sleep", "120"], env=dict(os.environ, RUN_AND_WAKE_JOB=JOB), start_new_session=True)
-        time.sleep(0.2)
-        with open(os.path.join(rw, "log.jsonl"), "a") as f:
-            f.write(json.dumps({"ts": "2026-11-16T18:00:00.000Z", "job": JOB, "event": "start", "cmd": ["x"], "cwd": "/x", "pane": None, "session": None,
-                                "thread": THREAD, "pid": sleeper.pid, "output": "o.log", "boot": None}) + "\n")
+    # The same job ended, so the stop is allowed.
+    p = stop(home, "builder", ["--harness", "claude"], claude, log, extra)
+    check(p.returncode == 0, "claude builder allows once the job has ended (exit %d)" % p.returncode)
+    p = stop(home, "bogus", ["--harness", "claude"], claude, log, extra)
+    check(p.returncode == 0, "an unknown seat allows (exit %d)" % p.returncode)
+    p = stop(home, "coordinator", ["--harness", "claude"], claude, log, extra)
+    check(p.returncode == 0, "the coordinator seat has no turn-end rule here and allows (exit %d)" % p.returncode)
+    p = stop(home, "builder", ["--harness", "claude"], "not json", log, extra)
+    check(p.returncode == 0, "bad stdin never traps a stop (exit %d)" % p.returncode)
+    rows = [r for r in lines(log) if r.get("kind") == "stop"]
+    check(len(rows) >= 7 and all({"id", "ts", "kind", "seat", "resolved_seat", "harness", "outcome", "reason", "duration_ms"} <= set(r) for r in rows),
+          "every stop writes one kind stop line with the fields (%d)" % len(rows))
+    # a policy that does not check: the stop allows and the line says policy_problem
+    seats = os.path.join(home, ".local/share/agent-harness/seats/seats.json")
+    text = open(seats, encoding="utf-8").read()
+    broken = text.replace('"deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"]', '"deny_tool_classes": ["no_such_class"]', 1)
+    check(broken != text, "the seeded policy fault applied to the coordinator seat")
+    open(seats, "w", encoding="utf-8").write(broken)
+    with running_job(rw):
         p = stop(home, "builder", ["--harness", "claude"], claude, log, extra)
         last = lines(log)[-1]
         check(p.returncode == 0 and last.get("reason", "").startswith("policy_problem"), "a policy that does not check allows and logs policy_problem (%s)" % last.get("reason"))
-    finally:
-        sleeper.kill()
     deployed_stop_checks(parent)
     check(len(RAN) >= 10, "every stop case ran (%d)" % len(RAN))
     print("%d checks, %d failed" % (len(RAN), len(FAILS)))
@@ -138,16 +123,15 @@ SEAT_STOP_PATH = os.path.join(".local", "share", "agent-harness", "seats", "seat
 LIMIT_CELL = {"state": "limit", "doc": "no/such/doc.md", "test": "no/such/test.py"}
 
 
-def start_job(rw):
-    """A live run-and-wake job of THREAD (a sleep process, logged as started in rw). The caller kills it."""
-    proc = subprocess.Popen(["sleep", "120"], env=dict(os.environ, RUN_AND_WAKE_JOB=JOB), start_new_session=True)
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and not open("/proc/%d/cmdline" % proc.pid, "rb").read().startswith(b"sleep"):
-        time.sleep(0.01)
-    with open(os.path.join(rw, "log.jsonl"), "a") as f:
-        f.write(json.dumps({"ts": "2026-11-16T18:00:00.000Z", "job": JOB, "event": "start", "cmd": ["x"], "cwd": "/x", "pane": None, "session": None,
-                            "thread": THREAD, "pid": proc.pid, "output": "o.log", "boot": None}) + "\n")
-    return proc
+@contextmanager
+def running_job(rw):
+    """Keep the job alive on a pipe. Popen closes stdin and reaps the child on exit."""
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          env=dict(os.environ, RUN_AND_WAKE_JOB=JOB), start_new_session=True) as proc:
+        with open(os.path.join(rw, "log.jsonl"), "a") as f:
+            f.write(json.dumps({"ts": "2026-11-16T18:00:00.000Z", "job": JOB, "event": "start", "cmd": ["heavy-gate", "--", "npm", "test"],
+                                "cwd": "/x", "pane": None, "session": None, "thread": THREAD, "pid": proc.pid, "output": "o.log", "boot": None}) + "\n")
+        yield
 
 
 def mutate_json(home, change):
@@ -177,13 +161,9 @@ def builder_small_stop(home, parent, name):
     os.makedirs(rw)
     open(os.path.join(rw, "log.jsonl"), "w").close()
     log = os.path.join(parent, name + ".jsonl")
-    job = start_job(rw)
-    try:
+    with running_job(rw):
         p = stop(home, "builder_small", ["--harness", "claude"], {"stop_hook_active": False}, log,
                  {"RUN_AND_WAKE_STATE": rw, "KGATE_STATE": kg})
-    finally:
-        job.kill()
-        job.wait(timeout=10)
     stops = [r for r in lines(log) if r.get("kind") == "stop"]
     reason = stops[-1].get("reason", "") if stops else ""
     return p.returncode == 2 and JOB in p.stderr, p.returncode, reason
