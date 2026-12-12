@@ -2772,6 +2772,38 @@ workflow(
           return out;
         }),
       );
+    // D3 (finding triage, fix-gaps): the worktree's identity, read-only. `status -z` lists each changed or untracked path NUL-delimited; a rename's source follows its entry and is skipped.
+    // A digest of each path's bytes, or of a symlink's target, catches an edit inside a file that was already untracked. Whole-set comparison: additions, edits and deletions all move it.
+    const treeDigest = (dir: string, rel: string): string => {
+      const abs = path.join(dir, rel);
+      try {
+        const st = fs.lstatSync(abs);
+        if (st.isSymbolicLink()) return `link:${crypto.createHash("sha256").update(fs.readlinkSync(abs)).digest("hex")}`;
+        if (st.isFile()) return `file:${crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex")}`;
+        return `other:${st.mode}`;
+      } catch {
+        return "gone";
+      }
+    };
+    const treeState = async (dir: string): Promise<{ ok: boolean; head: string; snapshot: string; detail: string }> => {
+      const hd = await runCommand("git", ["-C", dir, "rev-parse", "HEAD"], { timeout: 30_000 });
+      if (hd.code !== 0) return { ok: false, head: "", snapshot: "", detail: "HEAD could not be read" };
+      const st = await runCommand("git", ["-C", dir, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { timeout: 30_000 });
+      if (st.code !== 0) return { ok: false, head: "", snapshot: "", detail: "git status could not be read" };
+      const tokens = st.stdout.split("\0");
+      const entries: Array<{ path: string; digest: string }> = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (!t) continue;
+        entries.push({ path: t.slice(3), digest: treeDigest(dir, t.slice(3)) });
+        if (/[RC]/.test(t.slice(0, 2))) i++; // a rename or copy is followed by its source path
+      }
+      entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      const head = hd.stdout.trim();
+      return { ok: true, head, snapshot: JSON.stringify({ head, entries }), detail: "" };
+    };
+    // Set after each successful verify, read by final-tree-check. The worktree must sit on the commit under review with no tracked change; verify's untracked leftovers are in the baseline, so they do not move it.
+    let treeBase = "";
     const baseSha = wt.baseSha;
     const hasIntent = ownerIntentText !== "";
     let fixRounds = 0;
@@ -3107,6 +3139,37 @@ workflow(
         });
       }
 
+      // D3: the worktree must sit on the commit about to be reviewed, with no tracked change, before any reviewer reads it. A failure is verify-failed, so nothing is reviewed.
+      if (!isAdopt) {
+        const base = yield* step(
+          `tree-baseline${sfx}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, snapshot: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              const st = await treeState(workDir);
+              if (!st.ok) return { ok: false, detail: st.detail, snapshot: "" };
+              if (st.head !== head) return { ok: false, detail: `HEAD ${st.head.slice(0, 12)} is not the commit to review ${head.slice(0, 12)}`, snapshot: "" };
+              const tracked = await runCommand("git", ["-C", workDir, "status", "--porcelain=v1", "--untracked-files=no"], { timeout: 30_000 });
+              if (tracked.code !== 0 || tracked.stdout.trim()) return { ok: false, detail: "verify left tracked changes in the worktree: nothing is reviewed", snapshot: "" };
+              return { ok: true, detail: "", snapshot: st.snapshot };
+            });
+            appendStageLog(payload.name, `tree-baseline${sfx}`, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? {} : { detail: out.detail });
+            return out;
+          }),
+        );
+        if (!base.ok) {
+          return yield* finish({
+            name: payload.name,
+            outcome: "verify-failed",
+            worktreePath: workDir,
+            branch: wt.branch,
+            summary: base.detail,
+          });
+        }
+        treeBase = base.snapshot;
+      }
+
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
       const diffLim = stageLimit("diffReview");
@@ -3418,6 +3481,25 @@ workflow(
       if (isAdopt) {
         const fin2 = yield* verifyAdoptHead("check-adopt-head-final", false);
         if (!fin2.ok) return yield* endWith("adopt-head-moved", fin2.detail, workDir, wt.branch);
+      }
+      // D3: the last check before the record is written. A worktree that moved since the review (or a HEAD that did) ends the run with no record.
+      if (!isAdopt) {
+        const fin3 = yield* step(
+          "final-tree-check",
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              const st = await treeState(workDir);
+              if (!st.ok) return { ok: false, detail: st.detail };
+              if (st.snapshot !== treeBase) return { ok: false, detail: `the worktree of ${wt.branch} moved after the review: nothing is recorded` };
+              return { ok: true, detail: "" };
+            });
+            appendStageLog(payload.name, "final-tree-check", out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? {} : { detail: out.detail });
+            return out;
+          }),
+        );
+        if (!fin3.ok) return yield* endWith("tree-moved", fin3.detail, workDir, wt.branch);
       }
       const written = yield* step(
         "write-change-record",
