@@ -236,7 +236,7 @@ class GhJourney(unittest.TestCase):
         self.path = "%s:%s:%s:/usr/bin:/bin" % (self.home / ".local" / "share" / "gh-wrapper" / "bin", self.realbin, self.cbin)
 
     def gh(self, *args):
-        env = {k: v for k, v in os.environ.items() if k not in ("LEAK_GUARD_BIN", "LEAK_GUARD_SKIP", "GH_REPO", "XDG_STATE_HOME", "FAKE_CLAUDE")}
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAK_GUARD_BIN", "LEAK_GUARD_SKIP", "GH_REPO", "XDG_STATE_HOME", "FAKE_CLAUDE", "CLAUDE_CONFIG_DIR")}
         env.update(HOME=str(self.home), FAKE=str(self.fake), PATH=self.path)
         # `gh` is looked up on the PATH, as a person's shell does
         return subprocess.run(["sh", "-c", 'exec gh "$@"', "sh", *args], cwd=str(self.cwd), capture_output=True, text=True, env=env, timeout=60)
