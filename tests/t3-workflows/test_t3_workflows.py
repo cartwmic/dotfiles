@@ -1855,11 +1855,16 @@ const slowSuitesWants = (runName) => ['Slow suites.', 'Finish and commit all edi
   'Never run a whole-repo script such as scripts/ci-linux.sh', 'Your turn is cut off at 30 minutes', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
   'at most 6 at a time', 'run-and-wake --wait <JOB_ID>', 't3_background_wait', 'A bare `run-and-wake --wait` exits 2', 'About 25 minutes', 'start no new suite',
   'arrives after your step has ended, reply in one line and change nothing', '...HEAD'];
+// Test-edit: the fixture repo is the dotfiles remote (shared bar), so its briefs carry the selective-tests prose, not the old step 2. The implement brief picks no suites;
+// a fix brief gets the test turn's text from a fresh selection. The fixture has no scripts/test-changed, so that selection is missing-script: the full check, word for word.
+const dotfilesFullCheck = `SUITE_RECEIPT_RUN=${p.name} run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh`;
+const implBrief = r.calls.find((c) => c.name === 'implement').opts.brief;
+if (!implBrief.includes('Do not pick or run test suites in this turn')) fail('the implement brief lacks the no-suites prose');
 for (const n of ['implement', 'fix-gaps-f1', 'fix-review-f2']) {
   const b = r.calls.find((c) => c.name === n).opts.brief;
-  for (const want of slowSuitesWants(p.name)) if (!b.includes(want)) fail(`the ${n} brief lacks "${want}"`);
+  if (b.includes('scripts/test-changed --list')) fail(`the ${n} brief still tells the builder to pick suites with --list`);
   if (b.includes('origin/main')) fail(`the ${n} brief names origin/main: the base is the run's pinned commit`);
-  if (!new RegExp('git diff --name-only [0-9a-f]{40}\\.\\.\\.HEAD').test(b)) fail(`the ${n} brief does not diff against the pinned base commit`);
+  if (n !== 'implement' && !b.includes(dotfilesFullCheck)) fail(`the ${n} brief lacks the full-check command`);
 }
 
 // the old cap of two fix rounds is gone: while the judge says progress the review loop goes on; the first non-progress verdict asks the owner, and an abort ends it

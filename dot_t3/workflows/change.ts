@@ -2791,7 +2791,9 @@ workflow(
     // Dotfiles only: one test turn. The selector's list, or the full check on any refusal, and one `test-select` row after it (docs/test-select.md).
     if (isDotfiles) {
       const testMark = yield* markStageStart("test-select-mark");
-      const sel = yield* step("test-select-run", { returns: SelectReturns }, Effect.promise(() => selectTests(workDir, wt.baseSha)));
+      const sel = yield* step("test-select-run", { returns: SelectReturns }, Effect.gen(function* () {
+      return yield* Effect.promise(() => selectTests(workDir, wt.baseSha));
+    }));
       const testRes = yield* agent("test", {
         project: payload.project,
         model: modelOf(seats.builder),
@@ -3037,7 +3039,9 @@ workflow(
       Effect.gen(function* () {
         // Dotfiles: the selector runs again on the whole diff to HEAD before each fix, so the list is for this diff. A refusal here means the full check.
         const sel = isDotfiles
-          ? yield* step(`test-reselect-${name}`, { returns: SelectReturns }, Effect.promise(() => selectTests(workDir, wt.baseSha)))
+          ? yield* step(`test-reselect-${name}`, { returns: SelectReturns }, Effect.gen(function* () {
+      return yield* Effect.promise(() => selectTests(workDir, wt.baseSha));
+    }))
           : null;
         const res = yield* agent(name, {
           project: payload.project,
@@ -3638,7 +3642,9 @@ workflow(
           const earlier = yield* historyFor(`fix-f${m}`);
           // Dotfiles: the selector runs again on the whole diff before this fix turn (see fixAgent).
           const reselected = isDotfiles
-            ? yield* step(`test-reselect-fix-review-f${m}`, { returns: SelectReturns }, Effect.promise(() => selectTests(workDir, wt.baseSha)))
+            ? yield* step(`test-reselect-fix-review-f${m}`, { returns: SelectReturns }, Effect.gen(function* () {
+      return yield* Effect.promise(() => selectTests(workDir, wt.baseSha));
+    }))
             : null;
           const triaged = yield* agent.try(`fix-review-f${m}`, {
             project: payload.project,

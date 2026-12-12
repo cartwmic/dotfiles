@@ -1,8 +1,8 @@
 # test-select: row shapes and switch-off
 
-> **Status: nothing reads this yet.** This page is the contract for PR 2, which wires a `test-select` step into `change.ts`. Until PR 2 merges, no change run writes these rows, `CHANGE_TEST_SELECT` does nothing, and the only parts that exist are the tools it will call (`scripts/test-changed --plain` and `--commands`, `scripts/ci-suite`, `scripts/suite-list-check`, the seconds table).
+> **Status: live for dotfiles runs.** `dot_t3/workflows/change.ts` runs the `test-select` step on dotfiles runs (remote `cartwmic/dotfiles`). Other repos get no step and no row. Each change run gets one test turn (`scripts/test-changed --plain`, then `--commands`, or the full check) and one row. Fix and assess turns re-select on the whole diff: a refusal there means the full check.
 
-Once PR 2 lands, dotfiles change runs (`dot_t3/workflows/change.ts`) will run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
+Dotfiles change runs (`dot_t3/workflows/change.ts`) run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
 
 ## Rows
 
@@ -31,9 +31,13 @@ Written by `change.ts` once, after the builder's test turn. It holds the decisio
 | `selected_head` | the commit the list was made for |
 | `head` | `HEAD` after the test turn (a fix the turn commits makes this differ from `selected_head`) |
 
+**Why the turn is the `fix` stage limit, stated:** the intent bans a new stage limit, and no `test-run` key exists; the test turn uses the `fix` limit.
+
 **Deviation from intent item 5, stated:** intent item 5 names one row with `seconds` and `full_baseline_seconds`. This is that one row. Nothing else is written for timing.
 
-**Known gap, stated:** a test turn that times out (the 1,800 s `test-run` limit) or errors never reaches the row write, because no step runs after an agent turn fails. Such a run has no `test-select` row. The existing timeout path handles the run. The report cannot count it. This is the owner's single-row decision; a second row would fix it and is not in this run.
+**Known gap, stated:** a test turn that times out (the `fix` stage limit, 30 min) or errors never reaches the row write, because no step runs after an agent turn fails. Such a run has no `test-select` row. The existing timeout path handles the run. The report cannot count it. This is the owner's single-row decision; a second row would fix it and is not in this run.
+
+**Replay (read-only):** `scripts/test-select-replay -n N` replays the plain selection on the last N commits of origin/main, with and without the docs rule, and prints the docs-only commits and a grep of tests/. It counts commits, not list calls, so it is approximate beside the 40.4% baseline (list calls).
 
 **Saving per row** (read by the report, not written):
 - `selective`: `full_baseline_seconds - seconds`.
