@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
-SETTINGS = REPO / "dot_t3/private_userdata/modify_settings.json.tmpl"
+SETTINGS = REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 FIZZY = {"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}
@@ -58,7 +58,7 @@ class Home:
 
     def settings(self, os_name):
         """(WANT, OWNED) as the rendered modify script holds them."""
-        script = self.render("dot_t3/private_userdata/modify_settings.json.tmpl", os_name)
+        script = self.render("dot_t3/private_userdata/modify_private_settings.json.tmpl", os_name)
         want = re.search(r"^WANT='(.*)'$", script, re.M).group(1)
         owned = re.search(r"^OWNED='(.*)'$", script, re.M).group(1)
         return json.loads(want), json.loads(owned)
@@ -118,7 +118,7 @@ class SeatComputerInstanceTest(unittest.TestCase):
             # the restricted work mode (docs/profiles.md): the settings file only, no other .t3 file
             self.assertEqual({p for p in managed if p.startswith(".t3")}, {".t3", ".t3/userdata", ".t3/userdata/settings.json"})
             # the work mode creates no provider instance at all, so the gate keeps seat-computer out of the code that runs
-            script = h.render("dot_t3/private_userdata/modify_settings.json.tmpl", "darwin")
+            script = h.render("dot_t3/private_userdata/modify_private_settings.json.tmpl", "darwin")
             self.assertNotIn("seat-computer", script[script.index("\nset -eu\n") + 1:], "seat-computer reached the work mode's code")
         finally:
             h.close()

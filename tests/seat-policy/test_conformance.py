@@ -3,7 +3,7 @@
 One data file says what every seat is, in harness-neutral fields. This suite holds each part to it:
   - the conformance matrix: every policy item x every harness (claude, antigravity, pi, codex, cursor) has a state; a `limit` names a doc and a test on disk;
   - the Claude Code adapter (.chezmoitemplates/fleet_seat) renders each seat file's model, advisor, denies and CLAUDE.md exclusion from it;
-  - the T3 instance table (dot_t3/private_userdata/modify_settings.json.tmpl) and the coordinator seat file hold the compaction windows, MCP files and advisor
+  - the T3 instance table (dot_t3/private_userdata/modify_private_settings.json.tmpl) and the coordinator seat file hold the compaction windows, MCP files and advisor
     switches that the policy says (temporary duplication until run 3, pinned here);
   - the Pi adapter (.chezmoitemplates/pi_settings_desired) renders the default model, the subagent model and the thinking levels from it;
 The validator is dot_local/share/agent-harness/seats/seat_policy.py. Which model a seat runs is not in this policy: it is ~/.config/agent-harness/seat-models.json (tests/seat-models).
@@ -496,8 +496,8 @@ class ClaudeAdapterTest(unittest.TestCase):
         coordinator = {"model": opus["model"], "options": [{"id": "effort", "value": opus["effort"]}]}
         self.assertIn("model: %s\n" % scout["model"], (REPO / "dot_claude/agents/reader.md").read_text())
         settings = (REPO / "dot_claude/modify_settings.json.tmpl").read_text()
-        # the T3 instances (dot_t3/private_userdata/modify_settings.json.tmpl) point the sub-agents of the lead, builder and planner at the scout's model
-        self.assertIn('"name" "CLAUDE_CODE_SUBAGENT_MODEL" "value" "%s"' % scout["model"], (REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+        # the T3 instances (dot_t3/private_userdata/modify_private_settings.json.tmpl) point the sub-agents of the lead, builder and planner at the scout's model
+        self.assertIn('"name" "CLAUDE_CODE_SUBAGENT_MODEL" "value" "%s"' % scout["model"], (REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
         self.assertIn('.model = "%s"' % coordinator["model"], settings)
         self.assertIn('.modelSettings["%s"].effortLevel //= "%s"' % (coordinator["model"], coordinator["options"][0]["value"]), settings)
 
@@ -507,7 +507,7 @@ class WiringPinTest(unittest.TestCase):
     """The Claude Code settings the policy's compaction window, advisor and MCP scope name, rendered and held to it.
 
     Temporary: seats.json holds a second copy of these facts until run 3 makes the T3 template and the MCP templates read it. Until then this pins both copies."""
-    T3 = (REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text(encoding="utf-8")
+    T3 = (REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text(encoding="utf-8")
     COORD = (REPO / "dot_claude/fleet/seat-coordinator.json.tmpl").read_text(encoding="utf-8")
     MCP = {"mcp": "dot_claude/fleet/mcp.json.tmpl", "mcp-computer": "dot_claude/fleet/mcp-computer.json.tmpl",
            "mcp-homelab-chat": "dot_claude/fleet/mcp-homelab-chat.json.tmpl", "mcp-scout": "dot_claude/fleet/mcp-scout.json.tmpl"}

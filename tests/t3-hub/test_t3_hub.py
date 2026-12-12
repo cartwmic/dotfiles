@@ -1,4 +1,4 @@
-"""T3 hub provider instances: dot_t3/private_userdata/modify_settings.json.tmpl, the Codex provider block, the Claude settings file.
+"""T3 hub provider instances: dot_t3/private_userdata/modify_private_settings.json.tmpl, the Codex provider block, the Claude settings file.
 
 Everything runs through chezmoi against the real source with a minimal personal config and a throwaway HOME, so it needs
 chezmoi and jq but no 1Password and no network to the hub. settings.live-shape.json is a copy of the real
@@ -37,7 +37,7 @@ def hard_coded(path, pattern):
     return re.search(pattern, (REPO / path).read_text()).group(1)
 
 
-HUB_URL = hard_coded("dot_t3/private_userdata/modify_settings.json.tmpl", r'"ANTHROPIC_BASE_URL" "value" "(https://[^"]+)"')
+HUB_URL = hard_coded("dot_t3/private_userdata/modify_private_settings.json.tmpl", r'"ANTHROPIC_BASE_URL" "value" "(https://[^"]+)"')
 assert re.fullmatch(r"https://[a-z0-9.-]+", HUB_URL), "the template's hub URL changed shape"
 CLAUDE_REF = hard_coded("dot_claude/modify_settings.json.tmpl", r"op_read_cached\.sh '(op://[^'\"]+/laptop-claude-code)'")
 CODEX_REF = hard_coded("dot_codex/modify_private_config.toml.tmpl", r'args = \["(op://[^"]+/laptop-codex)"\]')
@@ -192,7 +192,7 @@ class SettingsScriptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.env = Env()
-        cls.script = cls.env.render("dot_t3/private_userdata/modify_settings.json.tmpl")
+        cls.script = cls.env.render("dot_t3/private_userdata/modify_private_settings.json.tmpl")
 
     @classmethod
     def tearDownClass(cls):
@@ -273,7 +273,7 @@ class SettingsScriptTest(unittest.TestCase):
     def test_without_active_json_binary_path_is_left_out(self):
         env = Env(codex_active=False)
         try:
-            script = env.render("dot_t3/private_userdata/modify_settings.json.tmpl")
+            script = env.render("dot_t3/private_userdata/modify_private_settings.json.tmpl")
         finally:
             env.close()
         cfg = json.loads(run_script(script, FIXTURE))["providerInstances"]["codex-hub"]["config"]
@@ -489,7 +489,7 @@ class LinuxSettingsTest(unittest.TestCase):
             try:
                 data = json.dumps({"chezmoi": {"os": chezmoi_os}})
                 home = str(env.home)
-                script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+                script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
             finally:
                 env.close()
             self._rendered[key] = (script, home)
@@ -612,7 +612,7 @@ class WorkModeTest(unittest.TestCase):
     def setUpClass(cls):
         env = Env(profile="axon-work-computer", codex_active=False)
         try:
-            cls.script = env.chezmoi("execute-template", stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+            cls.script = env.chezmoi("execute-template", stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
         finally:
             env.close()
 
@@ -1181,7 +1181,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
   hub:
     enabled: false
 """)
-                tpl = (Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
+                tpl = (Path(source) / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text()
                 src = source_slice.source_for(tpl) if Path(source) == REPO else source
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                                     "--destination", str(home), "execute-template", "--override-data",
@@ -1415,7 +1415,7 @@ class FizzyGroveTest(unittest.TestCase):
 
     def test_the_hub_instance_has_it_too(self):
         # claude-hub is written on personal macOS only (test_instance_shapes checks its exact shape there); on any OS the template text must carry it.
-        src = (REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
+        src = (REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text()
         self.assertIn('(dict "name" "ANTHROPIC_API_KEY" "value" "" "sensitive" false) $fizzy)', src)
 
 
@@ -1983,7 +1983,7 @@ class HomelabChatSeatTest(unittest.TestCase):
         try:
             env.cfg.write_text(env.cfg.read_text() + "  container:\n    enabled: true\n")
             data = json.dumps({"chezmoi": {"os": "linux"}})
-            script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+            script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
             return script, str(env.home)
         finally:
             env.close()
