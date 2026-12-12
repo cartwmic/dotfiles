@@ -41,7 +41,7 @@
 .config/systemd/user/coordinatord.service.d
 .local/user_scripts/instances_reconcile_systemd.sh
 
-# Retired 2026-12-08: the pi_lead.sh wrapper of the T3 `pi-lead` instance (the instance is gone from modify_settings.json.tmpl). Personal Linux only, as above.
+# Retired 2026-12-08: the pi_lead.sh wrapper of the T3 `pi-lead` instance (the instance is gone from modify_private_settings.json.tmpl). Personal Linux only, as above.
 # Prune once the personal machines have applied.
 .local/user_scripts/pi_lead.sh
 {{ end -}}

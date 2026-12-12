@@ -2,7 +2,7 @@
 
     dot_claude/modify_settings.json.tmpl         env.ANTHROPIC_BASE_URL + apiKeyHelper (and env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE on the work profile)
     dot_codex/modify_private_config.toml.tmpl    top-level model_provider = "cliproxy"
-    dot_t3/private_userdata/modify_settings.json.tmpl   providerInstances.codex -> setupMode existing
+    dot_t3/private_userdata/modify_private_settings.json.tmpl   providerInstances.codex -> setupMode existing
 
 The hub applies to the personal profile on any OS and is n/a on every other profile. Templates are rendered with the real chezmoi and the
 real gate text; the pretend OS (darwin or linux) is `--override-data '{"chezmoi":{"os":...}}'`, which reaches `includeTemplate` too (the
@@ -30,7 +30,7 @@ import source_slice  # noqa: E402  (execute-template reads a slice of the source
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 FIXTURE = (Path(__file__).parent / "settings.live-shape.json").read_text()  # a copy of the real ~/.t3/userdata/settings.json
 CLAUDE, CODEX, T3 = ("dot_claude/modify_settings.json.tmpl", "dot_codex/modify_private_config.toml.tmpl",
-                     "dot_t3/private_userdata/modify_settings.json.tmpl")
+                     "dot_t3/private_userdata/modify_private_settings.json.tmpl")
 HOME = "/Users/hubtest"
 
 

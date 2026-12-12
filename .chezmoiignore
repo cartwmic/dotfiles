@@ -668,7 +668,7 @@ Library/Preferences/pnpm/**
 .config/systemd/user/app-t3code.slice.d/**
 74_t3_service_linux.sh
 .local/user_scripts/install_t3.sh
-# The Pi wrapper behind the T3 pi-lead instance (personal Linux, where modify_settings.json.tmpl owns that instance).
+# The Pi wrapper behind the T3 pi-lead instance (personal Linux, where modify_private_settings.json.tmpl owns that instance).
 .local/user_scripts/pi_lead.sh
 # The portable git credential helpers (personal Linux): GitHub through gh, and the homelab Gitea through git-credential-gitea-op. macOS keeps its own setup; the work profile has no Linux machine.
 76_git_credential_linux.sh

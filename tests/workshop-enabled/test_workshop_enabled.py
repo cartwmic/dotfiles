@@ -90,7 +90,7 @@ class WorkshopEnabledTests(unittest.TestCase):
         self.assertIn("/h/t3-worktrees", self.t3_dir(arg({"enabled": False})))
 
     def t3_dir(self, data):
-        r = render("dot_t3/private_userdata/modify_settings.json.tmpl", dict(data, container={}, t3Hub={}), True)
+        r = render("dot_t3/private_userdata/modify_private_settings.json.tmpl", dict(data, container={}, t3Hub={}), True)
         self.assertEqual(r.returncode, 0, r.stderr)
         line = [l for l in r.stdout.splitlines() if l.startswith("WORKTREES_DIR=")]
         return line[0] if line else r.stdout

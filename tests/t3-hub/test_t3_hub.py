@@ -1,4 +1,4 @@
-"""T3 hub provider instances: dot_t3/private_userdata/modify_settings.json.tmpl, the Codex provider block, the Claude settings file.
+"""T3 hub provider instances: dot_t3/private_userdata/modify_private_settings.json.tmpl, the Codex provider block, the Claude settings file.
 
 Everything runs through chezmoi against the real source with a minimal personal config and a throwaway HOME, so it needs
 chezmoi and jq but no 1Password and no network to the hub. settings.live-shape.json is a copy of the real
@@ -37,7 +37,7 @@ def hard_coded(path, pattern):
     return re.search(pattern, (REPO / path).read_text()).group(1)
 
 
-HUB_URL = hard_coded("dot_t3/private_userdata/modify_settings.json.tmpl", r'"ANTHROPIC_BASE_URL" "value" "(https://[^"]+)"')
+HUB_URL = hard_coded("dot_t3/private_userdata/modify_private_settings.json.tmpl", r'"ANTHROPIC_BASE_URL" "value" "(https://[^"]+)"')
 assert re.fullmatch(r"https://[a-z0-9.-]+", HUB_URL), "the template's hub URL changed shape"
 CLAUDE_REF = hard_coded("dot_claude/modify_settings.json.tmpl", r"op_read_cached\.sh '(op://[^'\"]+/laptop-claude-code)'")
 CODEX_REF = hard_coded("dot_codex/modify_private_config.toml.tmpl", r'args = \["(op://[^"]+/laptop-codex)"\]')
@@ -192,7 +192,7 @@ class SettingsScriptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.env = Env()
-        cls.script = cls.env.render("dot_t3/private_userdata/modify_settings.json.tmpl")
+        cls.script = cls.env.render("dot_t3/private_userdata/modify_private_settings.json.tmpl")
 
     @classmethod
     def tearDownClass(cls):
@@ -273,7 +273,7 @@ class SettingsScriptTest(unittest.TestCase):
     def test_without_active_json_binary_path_is_left_out(self):
         env = Env(codex_active=False)
         try:
-            script = env.render("dot_t3/private_userdata/modify_settings.json.tmpl")
+            script = env.render("dot_t3/private_userdata/modify_private_settings.json.tmpl")
         finally:
             env.close()
         cfg = json.loads(run_script(script, FIXTURE))["providerInstances"]["codex-hub"]["config"]
@@ -489,7 +489,7 @@ class LinuxSettingsTest(unittest.TestCase):
             try:
                 data = json.dumps({"chezmoi": {"os": chezmoi_os}})
                 home = str(env.home)
-                script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+                script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
             finally:
                 env.close()
             self._rendered[key] = (script, home)
@@ -612,7 +612,7 @@ class WorkModeTest(unittest.TestCase):
     def setUpClass(cls):
         env = Env(profile="axon-work-computer", codex_active=False)
         try:
-            cls.script = env.chezmoi("execute-template", stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+            cls.script = env.chezmoi("execute-template", stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
         finally:
             env.close()
 
@@ -1181,7 +1181,9 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
   hub:
     enabled: false
 """)
-                tpl = (Path(source) / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
+                folder = Path(source) / "dot_t3/private_userdata"
+                # The merge base may be older than the rename to modify_private_settings.json.tmpl (the file mode fix): take whichever name it has.
+                tpl = next(f for f in (folder / "modify_private_settings.json.tmpl", folder / "modify_settings.json.tmpl") if f.exists()).read_text()
                 src = source_slice.source_for(tpl) if Path(source) == REPO else source
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                                     "--destination", str(home), "execute-template", "--override-data",
@@ -1415,7 +1417,7 @@ class FizzyGroveTest(unittest.TestCase):
 
     def test_the_hub_instance_has_it_too(self):
         # claude-hub is written on personal macOS only (test_instance_shapes checks its exact shape there); on any OS the template text must carry it.
-        src = (REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text()
+        src = (REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text()
         self.assertIn('(dict "name" "ANTHROPIC_API_KEY" "value" "" "sensitive" false) $fizzy)', src)
 
 
@@ -1983,7 +1985,7 @@ class HomelabChatSeatTest(unittest.TestCase):
         try:
             env.cfg.write_text(env.cfg.read_text() + "  container:\n    enabled: true\n")
             data = json.dumps({"chezmoi": {"os": "linux"}})
-            script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_settings.json.tmpl").read_text())
+            script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
             return script, str(env.home)
         finally:
             env.close()
@@ -2098,23 +2100,23 @@ class SeatInstanceFlagTest(unittest.TestCase):
     def test_container_mode_with_every_flag_on_renders_the_same_as_all_off(self):
         """Container mode (the pod has only Claude) owns and writes nothing for the adapter harnesses, whatever the flags say."""
         flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        off = render_template(REPO, "modify_settings.json.tmpl", container=True)
-        self.assertEqual(render_template(flagged, "modify_settings.json.tmpl", container=True), off)
+        off = render_template(REPO, "modify_private_settings.json.tmpl", container=True)
+        self.assertEqual(render_template(flagged, "modify_private_settings.json.tmpl", container=True), off)
         self.assertEqual([i for i in WorkModeTest.owned_ids(off) if i.startswith(self.ADAPTER_PREFIXES)], [])
 
     def test_work_mode_with_every_flag_on_is_byte_identical(self):
         """The work profile gets no seat instances: its render is the same script whatever the adapter flags are."""
         flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
         work = {"profile": "axon-work-computer"}
-        self.assertEqual(render_template(flagged, "modify_settings.json.tmpl", **work), render_template(REPO, "modify_settings.json.tmpl", **work))
+        self.assertEqual(render_template(flagged, "modify_private_settings.json.tmpl", **work), render_template(REPO, "modify_private_settings.json.tmpl", **work))
 
     def test_macos_with_every_flag_on_writes_and_owns_no_adapter_instance(self):
         """Every adapter lists linux only, so on macOS a flag changes nothing: no pi-seat-*, no codex-seat-*, no agy-seat-*."""
         flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        script = render_template(flagged, "modify_settings.json.tmpl", os_name="darwin")
+        script = render_template(flagged, "modify_private_settings.json.tmpl", os_name="darwin")
         self.assertEqual([k for k in self.want_of(script) if k.startswith(self.ADAPTER_PREFIXES)], [])
         self.assertEqual([i for i in WorkModeTest.owned_ids(script) if i.startswith(self.ADAPTER_PREFIXES)], [])
-        self.assertEqual(script, render_template(REPO, "modify_settings.json.tmpl", os_name="darwin"))
+        self.assertEqual(script, render_template(REPO, "modify_private_settings.json.tmpl", os_name="darwin"))
 
     def test_the_claude_entry_forced_on_owns_nothing_either(self):
         off = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
@@ -2254,7 +2256,7 @@ def run_modify(script, text):
 
 class PickerHidingTest(unittest.TestCase):
     """AGENT-41 run 3: the picker hides the models of each adapter seat instance. T3 keeps that list per instance in client-settings.json
-    (providerModelPreferences[<instanceId>]), so modify_client-settings.json.tmpl owns the same ids as modify_settings.json.tmpl. These
+    (providerModelPreferences[<instanceId>]), so modify_client-settings.json.tmpl owns the same ids as modify_private_settings.json.tmpl. These
     tests render the template from scratch copies (flags on) and from the live tree (flags off)."""
 
     POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
@@ -2338,7 +2340,7 @@ class PickerHidingTest(unittest.TestCase):
         for source, os_name in ((scratch_source(codex=True, pi=True, antigravity=True), "linux"),
                                 (scratch_source(codex=True, pi=True, antigravity=True), "darwin")):
             with self.subTest(os=os_name):
-                settings = WorkModeTest.owned_ids(render_template(source, "modify_settings.json.tmpl", os_name=os_name))
+                settings = WorkModeTest.owned_ids(render_template(source, "modify_private_settings.json.tmpl", os_name=os_name))
                 client = json.loads(re.search(r"(?m)^OWNED_PREFS='(.*)'$", render_template(source, self.CLIENT, os_name=os_name)).group(1))
                 self.assertEqual(sorted(i for i in settings if i.startswith(("codex-seat-", "agy-seat-", "pi-seat-"))), sorted(client))
 

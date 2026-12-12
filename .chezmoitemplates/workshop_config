@@ -3,7 +3,7 @@
             Workshop SSD (the Mac mini): .chezmoiignore then leaves out every Workshop piece (agent scratch, the npm cache variable, the pnpm
             store, the Spotlight and create scripts, heavy-gate's volumes file), and the qmd collections, T3 worktrees directory and coordinator
             checkout default to paths under the home directory. Other profiles and Linux never deploy the Workshop pieces whatever this says.
-Used by .chezmoiignore, dot_config/qmd/index.yml.tmpl, dot_t3/private_userdata/modify_settings.json.tmpl and .chezmoitemplates/instance_repo.
+Used by .chezmoiignore, dot_config/qmd/index.yml.tmpl, dot_t3/private_userdata/modify_private_settings.json.tmpl and .chezmoitemplates/instance_repo.
 Any other key or value fails the whole render, so a typo applies nothing. */ -}}
 {{- $raw := dig "workshop" dict . -}}
 {{- if not (kindIs "map" $raw) -}}

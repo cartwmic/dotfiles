@@ -12,7 +12,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-T = "dot_t3/private_userdata/modify_settings.json.tmpl"
+T = "dot_t3/private_userdata/modify_private_settings.json.tmpl"
 C = "dot_codex/modify_private_config.toml.tmpl"
 F = ".chezmoitemplates/fleet_seat"
 S = "dot_local/share/agent-harness/seats/seats.json"  # the seat policy the seat-file template reads
