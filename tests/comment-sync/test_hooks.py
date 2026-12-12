@@ -164,6 +164,16 @@ class Gate(HookBase):
         self.assertEqual(many.returncode, 0, many.stderr)
         self.assertEqual(self.gate(tool="mcp__shartifacts__get_artifact", tool_input={"id": "abc_1"}, COMMENT_SYNC_BIN=str(stub)).returncode, 0)
 
+    def test_a_transient_outage_at_the_target_is_denied_too_with_exit_4_named(self):
+        # exit 4 is a transient outage: still a failure, so the write-time gate denies it (it passes only 0)
+        down = self.dir / "down-sync"
+        down.write_text("#!/bin/sh\necho 'comment-sync: gh api failed: HTTP 503' >&2\nexit 4\n")
+        down.chmod(0o755)
+        r = self.gate(tool="mcp__shartifacts__update_artifact", tool_input={"id": PAGE, "content": "x"}, COMMENT_SYNC_BIN=str(down))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("could not check", r.stderr)
+        self.assertIn("exit 4", r.stderr)
+
     def test_a_target_that_cannot_be_read_is_denied_with_the_reason(self):
         failing = self.dir / "failing-sync"
         failing.write_text("#!/bin/sh\necho unreachable >&2\nexit 3\n")

@@ -100,6 +100,9 @@ for (const [mode, key] of [['bad', 'comment-sync-failed'], ['unreadable', 'comme
   setCs(mode);
   await blockedWith(`comment-sync ${mode}`, `blocked: ${key}`);
 }
+// a transient outage (exit 4) is a failure too: the gate blocks rather than passing on it
+setCs('unavailable');
+await blockedWith('a transient comment-sync outage', 'blocked: comment-sync-failed');
 setCs('clean');
 process.env.MERGE_GATE_COMMENT_SYNC_BIN = '/nonexistent/comment-sync';
 await blockedWith('a missing comment-sync', 'blocked: comment-sync-failed');
