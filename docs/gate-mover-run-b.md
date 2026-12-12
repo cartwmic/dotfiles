@@ -4,7 +4,7 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 
 ## What this change builds
 
-**B2 only**: `gate-park`, the old `gate-recommend` as a shim, the one-line notice text is NOT done (see below), prose. Steps B1, B3, B4 and B5 are not started: the 30-minute stage could not fit five steps, and B2 is the step with no `stewards.ts`, `ask-owner.ts` or `stalled-items.ts` change, so applying it needs no watchdog restart and no lead warning.
+**B2 only**: `gate-park`, the old `gate-recommend` as a shim, and the one-line Coordinator notice for owner gates (`askNoticeText` in `ask-owner.ts`, gets a `mover` option). Prose is NOT changed (see below). Steps B1, B3, B4 and B5 are not started: the 30-minute stage could not fit them. B1, B3 and B4 change `stewards.ts` and `stalled-items.ts` and need a watchdog restart and a lead warning; B5 needs `decision-open` withdrawal logic and a new `decision-close` CLI. The notice change touches `ask-owner.ts` only, is replay-safe (the step journals `notified`, `reason` and `mover`, not the text), and needs no watchdog restart.
 
 ## What already exists on main (checked at 4e7b7d26d)
 
@@ -12,7 +12,7 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 |---|---|---|
 | B1 tracking | Nothing (no `track-gates`, no `open-items.json` gate items) | All of B1 |
 | B2 `gate-park`, `--recommend` | `gate-recommend` (owner gates only, `--text`, `--by`) | Done here: `gate-park --recommend`, `--list`, the shim, agent gates allowed; `open-items` reads `gate-park` rows |
-| B2 one-line notice (`askNoticeText` + `mover`) | `askNoticeText` in `ask-owner.ts:280-287` | Not done: needs a mover lookup in `askOwner`, a TypeScript change; the notice stays as it is |
+| B2 one-line notice (`askNoticeText` + `mover`) | `askNoticeText` in `ask-owner.ts:280-287` | Done in this change: the mover is already looked up in the notify step; an owner, `null` or `unknown` gate gets one line, agent and card movers keep the full text, and a caller that passes no mover keeps the full text |
 | B2 prose | `coordinator.md`, `lead.md`, `main-inbox/SKILL.md` name `gate-recommend` | Not changed. The rule-tier sidecar (`seats/rule-tiers.json`, S-LEAD-14, S-COORDINATOR-16) and P-26 (read by `test_decision.py`) hash these lines; editing them failed 37 tests. Needs a sidecar re-pin in the same change. `gate-recommend` still works |
 | B3 park, ask, wake | Nothing | All of B3 |
 | B4 remove `pendingAsks` and the ledger check | Both on main (`stewards.ts:1157,2614`; `stewards.ts:1962-2018`) | All of B4, including the writer list for ledger owner-waits (open finding) |
@@ -42,13 +42,18 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 | B4: every writer of ledger owner-waits | Open (B4). Must name each writer and show each is gate- or card-backed, or retire it |
 | `STEWARD_WATCHDOG_GATES` default unstated | Stated above; test is part of B3 |
 | Rows ending in `-failed` trip watchdog failure alerts | Closed for B2: the new outcomes are `gate-park-refused`, `gate-park-error`, `gate-park-usage`. The old `gate-recommend-failed` is gone. B1, B3, B5 must avoid `-failed` too |
-| B3: a `returned` park branch | Open (B3) |
-| B1: per-call timeout on `open-items` | Open (B1). B2's `open-items` call has a 60 s timeout |
+| B3: a `returned` park branch | Open (B3). Amendment: the gate pass wakes `by` once for a `returned` park (same as a `due` park wakes `on`), then nothing until a new recommend or park. Test: a returned park is woken once, then sends nothing |
+| Plan v5 outcome names ending in `-failed` (`owner-lookup-failed` B1, `gate-ask-failed` B3, `supersede-failed` and `card-close-failed` B5) | Open. Amendment: use `owner-lookup-error`, `gate-ask-error`, `supersede-error`, `card-close-error`. `isWorkflowFailureOutcome` (`stewards.ts:1197`) matches only `-failed`, `publish-failed`, `refused-` and `threads-file-corrupt`, so `-error` rows do not trip alerts; a test must prove it |
+| B1: per-call timeout on `open-items` | Open (B1). Amendment: the watchdog's `open-items --json` call has a per-call timeout of 60 s (B2's `gate-park` uses the same) |
+| B4: writer list | Open (B4). Not yet complete. The first grep of `ledger open` callers found the lead hand-up path (`canonical/instructions/profile-work.md:39`, `hooks/lead_turn_end.py:20-21`). The full list of every ledger owner-wait writer (asks and workstreams) is owed before B4 is built |
+| `gate-park --list` run title (neon) | Not added. `open-items` entries carry the question (the ask title) and the key (which holds the run id); no run title field exists to print |
+| Golden digest (`tests/golden-effects/work-mac.jsonl`) | Not regenerated in this change. The capture is a work-Mac run; the digest hand-edited in `d5b9b631` is still there and is still open |
 | `gate-recommend` tests migrated with a Test-edit trailer | Done: `test_gate_recommend.py` renamed to `test_gate_park.py` (commit trailer names both) |
 
 ## B2 detail
 
-- `dot_local/bin/executable_gate-park`: `gate-park <gate> --by <thread> --recommend TEXT`; `gate-park --list`. `<gate>` is a key, or a bare name when one open gate has it (two: exit 2 `ambiguous`, candidates listed).
+- `dot_local/bin/executable_gate-park`: `gate-park <gate> --by <thread> --recommend TEXT`; `gate-park --list` prints each open gate's key, mover, question and age (no run title; see the findings table). `<gate>` is a key, or a bare name when one open gate has it (two: exit 2 `ambiguous`, candidates listed).
+- Notice (`ask-owner.ts`): for an owner gate the Coordinator notice is one line: `[workflow · run] is waiting on the owner (ask "name"). Add your recommendation: gate-park 'name' --by <you> --recommend '…' (if the name is ambiguous, take the key from gate-park --list).` The card in T3 keeps the title and choices. Agent and card gates keep the full notice.
 - `--by`: the Coordinator id (env `AGENT_COORDINATOR_THREAD_ID`, else `agent-ops/coordinator-thread-id`) always passes. Another thread must answer `t3 thread show <id> --messages 0 --json` and not be archived or deleted.
 - Exits: 0 recorded; 2 refused (not an open gate, a decision card, ambiguous, archived thread); 1 could not check (open-items or `t3 thread show` failed); 64 usage (bad arguments, empty `--recommend` or `--by`, and parking flags, which do not exist yet).
 - Rows (`workflows.jsonl`): `{id, duration_ms, utc, stage: "open-items", action, outcome, key, gate, run, ...}`, `action == outcome`, `key == gate`. Outcomes: `gate-recommended` (with `text`, `by`, `source: gate-park`), `gate-park-refused`, `gate-park-error`, `gate-park-usage`. Nothing is sent to any thread.
@@ -60,7 +65,7 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 
 ## Measures and the way back
 
-- Logged: `workflows.jsonl` rows above. Counted by `fleet-view --gate-measures` once that reads these outcomes (not wired in this change; the rows are written now).
+- Logged: `workflows.jsonl` rows above. `fleet-view --gate-measures` does NOT count them yet (no code in this change reads them into `fleet.jsonl`); the rows are written now, so the count can be added later from the same rows.
 - Measures that change course: any `dup-refused` after day 3 (`dup-refused` is written by `decision-open`, unchanged); any `gate-park-error` that is not a T3 outage.
 - Way back: `git revert <B2 merge>`. It also restores `gate-recommend` as the only tool. No watchdog restart and no switch to flip.
 - Harness parity: `gate-park` is a plain CLI and the three prose files are shared, so Claude Code, Cursor and Pi read the same text. Nothing is missing for any of them.
