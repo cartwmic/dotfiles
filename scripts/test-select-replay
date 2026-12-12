@@ -7,6 +7,8 @@ Approximate, and said so: it counts COMMITS, not list calls. The 40.4% baseline 
 It reads the suites and the test files from this checkout, not from each commit, and it reads scripts/ci-linux.sh from this checkout too."""
 import importlib.util
 import importlib.machinery
+import multiprocessing
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -22,11 +24,11 @@ def git(*args):
     return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True).stdout
 
 
-def classify(paths, suites, apart, use_docs):
-    """(reason or None, selected) for one commit's changed paths, as plain mode decides it."""
+def classify(paths, suites, apart, use_docs, picked=None):
+    """(reason or None, selected) for one commit's changed paths, as plain mode decides it. `picked` is select()'s answer, passed in so both rules share one select()."""
     if not paths:
         return "empty", []
-    folders, why, unplaced = tc.select(paths, suites, apart, cwd=ROOT)
+    folders, why, unplaced = picked if picked is not None else tc.select(paths, suites, apart, cwd=ROOT)
     shared, unmapped = tc.refusals(paths, unplaced)
     if use_docs:
         unmapped = [p for p in unmapped if not p.startswith(tc.DOCS_ONLY)]
@@ -41,17 +43,24 @@ def classify(paths, suites, apart, use_docs):
     return None, folders
 
 
+def evaluate(item):
+    """One commit: its changed paths, the two verdicts (with and without the docs rule) and its docs paths. select() runs once for both."""
+    sha, paths, suites, apart = item
+    picked = tc.select(paths, suites, apart, cwd=ROOT) if paths else None
+    with_docs, _ = classify(paths, suites, apart, True, picked)
+    without, _ = classify(paths, suites, apart, False, picked)
+    docs = [p for p in paths if p.startswith(tc.DOCS_ONLY)]
+    return (sha, paths, with_docs, without, docs)
+
+
 def main(argv):
     n = int(argv[argv.index("-n") + 1]) if "-n" in argv else 344
     suites, apart = tc.ci_commands((ROOT / "scripts/ci-linux.sh").read_text())
     shas = git("log", "--no-merges", "--format=%H", f"-n{n}", "origin/main").split()
-    rows = []
-    for sha in shas:
-        paths = [p for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).split("\n") if p]
-        with_docs, _ = classify(paths, suites, apart, True)
-        without, _ = classify(paths, suites, apart, False)
-        docs = [p for p in paths if p.startswith(tc.DOCS_ONLY)]
-        rows.append((sha, paths, with_docs, without, docs))
+    items = [(sha, [p for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).split("\n") if p], suites, apart) for sha in shas]
+    # Commits are independent, so they run in a pool (each worker fills its own test-file cache).
+    with multiprocessing.Pool(min(8, os.cpu_count() or 1)) as pool:
+        rows = pool.map(evaluate, items, chunksize=4)
     total = len(rows)
     for label, idx in (("with the docs rule", 2), ("without the docs rule", 3)):
         refused = [r for r in rows if r[idx] is not None]

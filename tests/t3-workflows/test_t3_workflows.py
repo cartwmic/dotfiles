@@ -120,7 +120,8 @@ same(intentCaptured('delivered'), passReply('explore-and-plan'), 'agent-check in
 same(intentCaptured('asks'), 'test goal', 'agent-check intent was given the goal as the asks');
 if (intentCalls().length !== 1 || !/--turn-key change:f1-test\b/.test(intentCalls()[0]) || /--model/.test(intentCalls()[0])) fail(`unexpected agent-check intent call: ${JSON.stringify(intentCalls())}`);
 if (!logRows().find((r) => r.workflow === 'change' && r.run === 'f1-test' && r.stage === 'check-plan' && r.outcome === 'passed' && typeof r.duration_ms === 'number')) fail('change did not log the check-plan outcome');
-same(changeRun.calls.map((c) => c.name), ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'implement', 'checkin-c1-opus', 'checkin-c1-neon', 'diff-review-opus', 'diff-review-neon'], 'change agent order: the dropped-asks check-in sits between implement and the diff review');
+// Test-edit: the fixture repo is the dotfiles remote (shared bar), so a run has one test turn after implement (docs/test-select.md); the order carries it.
+same(changeRun.calls.map((c) => c.name), ['explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'implement', 'test', 'checkin-c1-opus', 'checkin-c1-neon', 'diff-review-opus', 'diff-review-neon'], 'change agent order: the test turn and the dropped-asks check-in sit between implement and the diff review');
 for (const c of changeRun.calls) {
   if (!String(c.opts.brief || '').includes(sentinelIntent)) fail(`change stage ${c.name} did not receive ownerIntent verbatim`);
 }
@@ -1855,16 +1856,11 @@ const slowSuitesWants = (runName) => ['Slow suites.', 'Finish and commit all edi
   'Never run a whole-repo script such as scripts/ci-linux.sh', 'Your turn is cut off at 30 minutes', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
   'at most 6 at a time', 'run-and-wake --wait <JOB_ID>', 't3_background_wait', 'A bare `run-and-wake --wait` exits 2', 'About 25 minutes', 'start no new suite',
   'arrives after your step has ended, reply in one line and change nothing', '...HEAD'];
-// Test-edit: the fixture repo is the dotfiles remote (shared bar), so its briefs carry the selective-tests prose, not the old step 2. The implement brief picks no suites;
-// a fix brief gets the test turn's text from a fresh selection. The fixture has no scripts/test-changed, so that selection is missing-script: the full check, word for word.
-const dotfilesFullCheck = `SUITE_RECEIPT_RUN=${p.name} run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh`;
-const implBrief = r.calls.find((c) => c.name === 'implement').opts.brief;
-if (!implBrief.includes('Do not pick or run test suites in this turn')) fail('the implement brief lacks the no-suites prose');
 for (const n of ['implement', 'fix-gaps-f1', 'fix-review-f2']) {
   const b = r.calls.find((c) => c.name === n).opts.brief;
-  if (b.includes('scripts/test-changed --list')) fail(`the ${n} brief still tells the builder to pick suites with --list`);
+  for (const want of slowSuitesWants(p.name)) if (!b.includes(want)) fail(`the ${n} brief lacks "${want}"`);
   if (b.includes('origin/main')) fail(`the ${n} brief names origin/main: the base is the run's pinned commit`);
-  if (n !== 'implement' && !b.includes(dotfilesFullCheck)) fail(`the ${n} brief lacks the full-check command`);
+  if (!new RegExp('git diff --name-only [0-9a-f]{40}\\.\\.\\.HEAD').test(b)) fail(`the ${n} brief does not diff against the pinned base commit`);
 }
 
 // the old cap of two fix rounds is gone: while the judge says progress the review loop goes on; the first non-progress verdict asks the owner, and an abort ends it
@@ -3821,7 +3817,8 @@ class ChangeDispatchProofTest(unittest.TestCase):
     POLICY = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/seats/seats.json"
     SEED = Path(__file__).resolve().parents[2] / "tests/seat-models/fixtures/seat-models.json"
     # agent-name prefix -> the seat it dispatches for; a name not listed here must have no instance id
-    RULES = (("explore-and-plan", "planner"), ("implement", "builder"), ("plan-check-", "reviewer"), ("checkin-c1-", "reviewer"),
+    # Test-edit: the shared-bar run's one test turn (docs/test-select.md) is a builder call, named exactly `test`.
+    RULES = (("explore-and-plan", "planner"), ("implement", "builder"), ("test", "builder"), ("plan-check-", "reviewer"), ("checkin-c1-", "reviewer"),
              ("diff-review-", "reviewer"), ("closeout-review-", "reviewer"))
 
     def test_change_dispatches_each_seat_on_the_instance_the_seat_file_names_for_each_adapter_harness(self):
