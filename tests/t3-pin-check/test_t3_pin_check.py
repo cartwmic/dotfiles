@@ -216,7 +216,9 @@ if args[:1] == ["workflow"]:
     if os.path.exists(forced_status):
         status = open(forced_status).read().strip()
         run = {"runId": "run-ended", "workflow": "change"}
-        if status != "-":
+        if status == "running-with-endedAt":
+            run.update({"status": "running", "endedAt": "2026-12-12T20:00:00Z"})
+        elif status != "-":
             run["status"] = status
         print(json.dumps({"run": run, "steps": []}))
         sys.exit(0)
@@ -819,17 +821,50 @@ class OpenPrs(Case):
             self.assertIsInstance(mine[-1]["duration_ms"], int)
             self.assertEqual([r["step"] for r in mine].count("end"), 1)
 
-    def test_a_failing_issue_or_plane_item_opens_no_dotfiles_pr(self):
-        for name in ("issue-open", "plane-item"):
-            with self.subTest(name):
-                (self.dir / ("fake-fail-" + name)).write_text("")
-                r = self.run_check("--open-prs")
-                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-                self.assertEqual([c for c in self.gh_calls() if c.startswith("pr create")], [])
-                self.assertEqual([c for c in self.fake_calls() if c.startswith("t3 ")], [])
-                (self.dir / ("fake-fail-" + name)).unlink()
-                (self.dir / "fake-calls.log").unlink(missing_ok=True)
-                FakeGitea.open_prs, FakeGitea.created = [], []
+    def test_a_failing_issue_opens_no_dotfiles_pr_and_names_the_branch(self):
+        (self.dir / "fake-fail-issue-open").write_text("")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("NOT COMPLETE: filing the issue failed", r.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open"], "the Plane item was not made")
+        self.assertEqual([c for c in self.gh_calls() if c.startswith("pr create")], [])
+
+    def test_a_failing_plane_item_opens_no_dotfiles_pr_and_names_the_issue(self):
+        (self.dir / "fake-fail-plane-item").write_text("")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("NOT COMPLETE: making the Plane item failed", r.stderr)
+        self.assertIn("issue #77", r.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item"], "the Plane helper was called, and nothing after it")
+        self.assertEqual([c for c in self.gh_calls() if c.startswith("pr create")], [])
+
+    def test_a_run_that_says_running_but_has_an_end_time_is_not_started(self):
+        (self.dir / "fake-status").write_text("running-with-endedAt")
+        self.assert_not_started(self.run_check("--open-prs"), "status running, ended at 2026-12-12T20:00:00Z")
+
+    def test_a_record_folder_that_cannot_be_made_is_reported_with_the_open_pr_and_logged(self):
+        review = self.dir / "traces/emitted/review"
+        review.mkdir(parents=True)
+        (review / "dotfiles#100").write_text("a file where the record's folder must go")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("NOT COMPLETE: writing the agent record failed", r.stderr)
+        self.assertIn("https://github.com/cartwmic/dotfiles/pull/100", r.stderr, "the open PR is named")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()].count("t3"), 0, "no run was started")
+        rows = [json.loads(line) for line in (self.dir / "state/t3-pin-check/log.jsonl").read_text().splitlines()]
+        self.assertTrue([r for r in rows if r["step"] == "stopped" or "record" in r["detail"]], "the log has the failure")
+        self.assertEqual(rows[-1]["step"], "end")
+        self.assertEqual(rows[-1]["exit"], 3, "and the closing row")
+
+    def test_an_origin_branch_of_that_name_that_could_be_fast_forwarded_is_left_alone(self):
+        git(self.dotfiles, "push", "-q", "origin", "main:refs/heads/" + branch(NEW))  # the branch exists on origin at main: a plain push would move it forward
+        before = self.remote_head()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("origin already has the branch", r.stderr)
+        self.assertEqual(self.remote_head(), before, "the branch did not move")
+        self.assertEqual(self.fake_calls(), [], "nothing was filed and no run started")
 
     def test_only_the_steward_pr_needed_means_no_issue_no_item_no_run(self):
         (self.dir / "gh-prs.json").write_text(json.dumps([{"number": 5, "url": "https://github.com/cartwmic/dotfiles/pull/5",

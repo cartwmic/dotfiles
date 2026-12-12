@@ -22,7 +22,7 @@ Exit 0: in step (also: --open-prs opened the PRs; the drift stays until they mer
 With --open-prs, when the pins are behind the host, it opens one PR per repo that needs it, and never merges:
   - the sha256s come from the release's SHA256SUMS (the linux lines), not from any file it downloaded;
   - it decides per repo: a repo that already has an open bump PR for that version is done and gets no second one, a repo that is behind and has none gets one
-    (so a run that failed half way is finished by the next run); it refuses (exit 4) only when every repo that is behind already has its PR;
+    (a repo that is done is not made twice; a dotfiles run that failed after it pushed its branch is not finished by the next run, which stops at the kept worktree until a person removes it); it refuses (exit 4) only when every repo that is behind already has its PR;
   - it never downgrades: if a pin is newer than the host's T3, it says so and opens nothing;
   - the dotfiles PR is a shared-bar change, so it goes through the same route as any other: it files an issue (`issue-open`, label `change`), makes a Plane item in the AGENT
     project (`plane-item create`), opens the PR with `Closes #<issue>` first and `Plane: <item>` last, and starts the adopt `change` run for it once (`t3 workflow start change`,
@@ -397,6 +397,8 @@ def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_a
         keep_at = None  # a dry run only reads: it never touches a kept worktree
     if keep_at and Path(keep_at).exists():
         raise Stop(EXIT_NOT_READ, "%s already exists; nothing was removed or changed. Remove it (`git worktree remove`), then run again" % keep_at)
+    if keep_at and git(repo, "ls-remote", "--heads", "origin", "refs/heads/" + branch).stdout.strip():
+        raise Stop(EXIT_NOT_READ, "origin already has the branch %s; nothing was changed. Use or remove that branch, then run again" % branch)
     with Worktree(repo, keep_at) as wt:
         target = wt.path / file
         before = target.read_text()
@@ -514,12 +516,13 @@ def start_adopt_run(source, slug, number, plane_item, host, branch, old=None):
         raise Stop(EXIT_NOT_READ, "t3 workflow start change did not print a run id: %r" % out[-200:])
     result = started.get("result")
     outcome = result.get("outcome") if isinstance(result, dict) else None
-    status = started.get("status")
+    status, ended_at = started.get("status"), started.get("endedAt")
     # A run id is not a started run: an adopt run that cannot start (adopt-not-rebased, adopt-dirty-worktree, adopt-head-moved) ends at once, completed, with the reason as its outcome,
     # and a run can also come back stopped or skipped. Anything that is not plainly live is not started.
-    if not isinstance(status, str) or status in ENDED_RUN_STATUSES or (isinstance(outcome, str) and outcome.startswith("adopt-")):
+    # An endedAt alone marks a run as ended (stalled-items.ts), whatever its status says.
+    if not isinstance(status, str) or status in ENDED_RUN_STATUSES or ended_at or (isinstance(outcome, str) and outcome.startswith("adopt-")):
         reason = (result.get("summary") if isinstance(result, dict) else None) or started.get("detail") or ""
-        raise Stop(EXIT_NOT_READ, "adopt run %s did not start (status %s, outcome %s): %s" % (run_id, status, outcome or "none", str(reason)[:300]))
+        raise Stop(EXIT_NOT_READ, "adopt run %s did not start (status %s, ended at %s, outcome %s): %s" % (run_id, status, ended_at or "no time", outcome or "none", str(reason)[:300]))
     return str(run_id)
 
 
@@ -548,9 +551,11 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_
     def step(name, action):
         try:
             return action()
-        except Stop as stop:
-            log("open-prs", "dotfiles bump %s: %s failed: %s" % (host, name, stop))
-            raise Stop(stop.code, "NOT COMPLETE: %s failed: %s. Made so far: %s. The script does not retry; finish by hand, or remove these and run it again." % (name, stop, "; ".join(made)))
+        except Exception as failure:  # Stop, or anything else a step can raise (a blocked folder, a full disk): all are reported the same way, with what was made
+            problem = failure if isinstance(failure, Stop) else "%s: %s" % (type(failure).__name__, failure)
+            log("open-prs", "dotfiles bump %s: %s failed: %s" % (host, name, problem))
+            raise Stop(failure.code if isinstance(failure, Stop) else EXIT_NOT_READ,
+                       "NOT COMPLETE: %s failed: %s. Made so far: %s. The script does not retry; finish by hand, or remove these and run it again." % (name, problem, "; ".join(made)))
 
     issue = step("filing the issue", lambda: file_issue(slug, title, issue_body(pin["version"], host)))
     made.append("issue #%d" % issue)
@@ -572,9 +577,10 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_
     step("writing the agent record", lambda: write_record("%s#%d" % (slug.split("/")[1], number), BUMP_DECISIONS))
     try:
         run_id = start_adopt_run(source, slug, number, item, host, branch, pin["version"])
-    except Stop as stop:
+    except Exception as failure:
+        stop = failure if isinstance(failure, Stop) else "%s: %s" % (type(failure).__name__, failure)
         log("open-prs", "dotfiles bump %s: PR %s is open but its adopt run did not start: %s" % (host, url, stop))
-        raise Stop(stop.code, "NOT STARTED: the dotfiles PR %s is open (issue #%d, Plane %s) but its adopt run did not start: %s. The script does not retry, and a later --open-prs "
+        raise Stop(failure.code if isinstance(failure, Stop) else EXIT_NOT_READ, "NOT STARTED: the dotfiles PR %s is open (issue #%d, Plane %s) but its adopt run did not start: %s. The script does not retry, and a later --open-prs "
                               "run sees the PR as open and does nothing, so start the run by hand (`t3 workflow start change`; the branch stays checked out at %s)." % (url, issue, item, stop, keep_at))
     log("open-prs", "dotfiles bump %s: adopt run %s started for %s" % (host, run_id, url))
     return "%s (issue #%d, Plane %s, adopt run %s; the branch stays checked out at %s until the merge: remove it then with `git worktree remove`)" % (url, issue, item, run_id, keep_at)
