@@ -186,7 +186,7 @@ async function checkPrinciplesTable(prUrl: string, bar: string, prHead: string, 
     return { ok: true, reason: "not bound" };
   }
   let changesFile = false;
-  if (`${pr.owner}/${pr.repo}` === PRINCIPLES_REPO) {
+  if (`${pr.owner}/${pr.repo}`.toLowerCase() === PRINCIPLES_REPO.toLowerCase()) {
     const files = await runCommand("gh", ["api", "--paginate", "--jq", ".[].filename", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/files`], { timeout: 60_000 });
     if (files.code !== 0) return refuse("sections-unreadable", "the PR's changed files could not be listed");
     changesFile = changesPrinciplesFile(files.stdout.split("\n"));
