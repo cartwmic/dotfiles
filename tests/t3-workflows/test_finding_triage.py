@@ -866,5 +866,80 @@ class ReviewRecordKeepsEachReviewersNotes(unittest.TestCase):
         self.assertIn(["neon", "check this separately"], out["notes"])
 
 
+# The diff review passes, then the worktree moves (the __MOVE__ line runs inside the reviewer, after the tree baseline). final-tree-check must see it.
+TREE_MOVED_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': (n, o, ctx) => {
+    __MOVE__
+    return { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+  },
+});
+const p = changePayload(repo, { name: 'tree-moved-run', ownerIntent: 'TRIAGE-INTENT' });
+const r = await runAsync('change', p);
+const out = { outcome: r.result.outcome, summary: r.result.summary, recordWritten: fs.existsSync(recordFileFor(p.name)), endRows: endRows(p.name) };
+console.log(JSON.stringify(out));
+dropWorktree(repo, r.result);
+});
+"""
+
+NEW_FILE_AFTER_REVIEW = "fs.writeFileSync(path.join(ctx.worktreePath, 'late.txt'), 'x\\n');"
+COMMIT_AFTER_REVIEW = "gitIn(ctx.worktreePath, 'commit', '--allow-empty', '-m', 'late commit');"
+ODD_NAMES_AFTER_REVIEW = (
+    "fs.mkdirSync(path.join(ctx.worktreePath, 'newdir'), { recursive: true });"
+    "fs.writeFileSync(path.join(ctx.worktreePath, 'newdir', 'inner.txt'), 'x\\n');"
+    "fs.writeFileSync(path.join(ctx.worktreePath, 'odd name\\nline.txt'), 'y\\n');"
+)
+
+
+class FinalTreeCheckStopsARunThatMovedAfterTheReview(unittest.TestCase):
+    def _run(self, label, move):
+        return run_harness(label, TREE_MOVED_JS.replace("__MOVE__", move))
+
+    def _assert_stopped(self, out):
+        self.assertEqual(out["outcome"], "tree-moved")
+        self.assertFalse(out["recordWritten"])
+        self.assertEqual(out["endRows"], ["tree-moved"])
+        self.assertIn("moved after the review: nothing is recorded", out["summary"])
+
+    def test_an_untracked_file_written_after_the_review_ends_tree_moved_with_no_record(self):
+        self._assert_stopped(self._run("tree-moved-untracked", NEW_FILE_AFTER_REVIEW))
+
+    def test_a_commit_made_after_the_review_ends_tree_moved_with_no_record(self):
+        self._assert_stopped(self._run("tree-moved-commit", COMMIT_AFTER_REVIEW))
+
+    def test_a_new_directory_and_a_name_with_a_space_and_a_newline_still_move_the_tree(self):
+        self._assert_stopped(self._run("tree-moved-odd-names", ODD_NAMES_AFTER_REVIEW))
+
+
+# A reviewer's turn fails (no vote) beside a reviewer's finding: triage is not eligible, so the repair is the plain one and writes no triage rows.
+PLAIN_PATH_FAILED_REVIEWER_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+script.fails = (n) => (n === "diff-review-neon" ? "the reviewer turn failed" : null);
+scripted({
+  implement: writes("a.txt"),
+  "diff-review-opus": { verdict: "fail", findings: ["the duplicate check already runs in verify"], notes: "", deferrals: [] },
+});
+script.answer = () => "abort";
+const p = changePayload(repo, { name: "plain-path-run", ownerIntent: "TRIAGE-INTENT" });
+const r = await runAsync("change", p);
+const rows = logRows().filter((x) => x.run === p.name);
+console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) => c.name), stages: [...new Set(rows.map((x) => x.stage))].filter((s) => /triage|review/.test(String(s))), triageBriefs: r.calls.filter((c) => String((c.opts && c.opts.brief) || "").includes("finding-triage.md")).map((c) => c.name) }));
+dropWorktree(repo, r.result);
+});
+"""
+
+
+class AFailedReviewerTurnTakesThePlainRepairPath(unittest.TestCase):
+    def test_a_reviewer_turn_that_fails_beside_a_finding_writes_no_triage_rows_and_no_triage_brief(self):
+        out = run_harness("plain-path-failed-reviewer", PLAIN_PATH_FAILED_REVIEWER_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["triageBriefs"], [])
+        self.assertEqual([s for s in out["stages"] if "triage" in s], [])
+        self.assertIn("reviewer-failed", out["stages"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+
+
 if __name__ == "__main__":
     unittest.main()
