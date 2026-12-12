@@ -449,7 +449,7 @@ class BumpTests(Fixture):
         self.assertNotIn("applied to ", pr["body"])  # the import tool's scratch-dir line is not carried into the description
         record = self.record("dotfiles#100")
         self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, record)  # no principles table: the reviewer's table is in the change record (rule ecd63156 as amended)
-        self.assertTrue(record.endswith("\nDecisions: none material\n"))  # rule ccc6c94b
+        self.assertEqual(record, "Decisions: none material\n")  # rule ccc6c94b: the record is the Decisions line and nothing else (item 8)
         sha = pr["mergeCommit"]["oid"]
         changed = self.sh("git", "--git-dir", self.origin, "diff", "--name-only", sha + "^", sha).split()
         self.assertIn("dot_config/mise/config.toml", changed)
