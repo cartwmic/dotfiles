@@ -127,7 +127,29 @@ def _make_externals(root, final=None, tree=REPO):
     (root / "externals.toml").write_text(text)
 
 
+def _dir_id(path):
+    """(st_dev, st_ino) of an existing path, or None when it, or a part of it, does not exist."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _refuse_copy_into_tree(tree, copy):
+    """Raise before a copy whose destination is `tree` or inside it: copytree(dirs_exist_ok=True) would copy the copy into itself without end."""
+    src, dst = Path(tree).resolve(), Path(copy).resolve()   # strict=False: follows symlinks in the part that exists, folds `..`, makes relative paths absolute
+    src_id = _dir_id(src)
+    same_name = dst == src or src in dst.parents
+    # Path parts can differ while naming the same folder (a case-insensitive Mac volume: `Repo` and `repo/tmp`),
+    # so also compare filesystem identity with the destination and every ancestor that exists. Missing parts are skipped.
+    same_dir = src_id is not None and any(_dir_id(p) == src_id for p in (dst, *dst.parents))
+    if same_name or same_dir:
+        raise ValueError("tests/support/source_tree.py refuses to copy %s into %s: the destination is inside the tree it copies (a temp folder under the checkout?)" % (src, dst))
+
+
 def _make_source(copy, externals, tree=REPO):
+    _refuse_copy_into_tree(tree, copy)
     # __pycache__ is left out: git ignores it, so it is not the tracked tree, and a Python that runs without PYTHONPYCACHEPREFIX (a test
     # that clears the environment) writes one into the checkout mid-run, so two copies taken seconds apart could differ by it.
     shutil.copytree(tree, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"), copy_function=_link_or_copy, dirs_exist_ok=True)
