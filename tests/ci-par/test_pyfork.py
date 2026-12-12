@@ -240,10 +240,14 @@ class PyforkContract(ServerCase):
         # Real python3 inherits an ignored SIGHUP; the worker gets the client's dispositions through the call's mask.
         probe = self.script("ignored.py", "import signal\nprint('SIGHUP ignored', signal.getsignal(signal.SIGHUP) is signal.SIG_IGN)\n")
         ignore_hup = lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        ignored = subprocess.run([str(self.shim), probe], env=self.env(), cwd=self.work, capture_output=True, timeout=60, preexec_fn=ignore_hup)
+        default_hup = lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        ignored = subprocess.run([str(self.shim), probe], env=self.env(), cwd=self.work, stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=60, preexec_fn=ignore_hup)
         self.assertEqual(first_line(ignored.stdout), f"ppid {self.server.pid}", "the call was not served")
         self.assertIn(b"SIGHUP ignored True\n", ignored.stdout)
-        plain = subprocess.run([str(self.shim), probe], env=self.env(), cwd=self.work, capture_output=True, timeout=60)
+        plain = subprocess.run([str(self.shim), probe], env=self.env(), cwd=self.work, stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=60, preexec_fn=default_hup)
+        self.assertEqual(first_line(plain.stdout), f"ppid {self.server.pid}", "the plain call was not served")
         self.assertIn(b"SIGHUP ignored False\n", plain.stdout)
 
     def test_calls_do_not_leak_into_each_other(self):
@@ -370,16 +374,17 @@ class PyforkContract(ServerCase):
 
     def test_stdout_and_stderr_share_a_pipe_in_the_order_real_python3_writes_them(self):
         # stderr is written as it is made, stdout when it is flushed: with both on one pipe, real python3's order is the one to match.
-        body = ("import sys\nprint('o1'); print('e1', file=sys.stderr); print('o2')\n"
+        body = ("import os, sys\nprint('ppid', os.getppid(), file=sys.stderr)\n"
+                "print('o1'); print('e1', file=sys.stderr); print('o2')\n"
                 "sys.stderr.write('e2 no newline'); print('o3')\n")
         path = self.work / "merge.py"
         path.write_text(body, encoding="utf-8")
-        got = subprocess.run([str(self.shim), str(path)], env=self.env(), cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             timeout=60)
-        want = subprocess.run([REAL, str(path)], env=BASE, cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
-        self.assertEqual(got.stdout, want.stdout)
-        self.assertIn(b"json True", self.shim_run(["-c", "import sys\nprint('json', 'json' in sys.modules)\n"]).stdout,
-                      "the call was served (a worker preloads json)")
+        got = subprocess.run([str(self.shim), str(path)], env=self.env(), cwd=self.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=60)
+        want = subprocess.run([REAL, str(path)], env=BASE, cwd=self.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(first_line(got.stdout), f"ppid {self.server.pid}", "the merged-pipe call was not served")
+        self.assertEqual(got.stdout.split(b"\n", 1)[1], want.stdout.split(b"\n", 1)[1])
 
     def test_call_the_server_declines_falls_back(self):
         # PYTHONIOENCODING is allowed, but the server's streams were made without it: it declines, and real python3 runs the call.
