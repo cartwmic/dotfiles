@@ -61,7 +61,7 @@ PIN_KINDS = (
 
 # What the coordinator's pr-body-check.ts does that the personal run does not: named so the owner reads the loss, not guesses it.
 LOST = (
-    "principles table in the PR record (needs pr-record)", "bookkeeping and history in the body", "task ids in title, body and diff", "Decisions and Promises lines",
+    "bookkeeping and history in the body", "task ids in title, body and diff", "Decisions and Promises lines",
     "proven-head, description-checked and narrative-fresh rules (need the record or the claims store)", "record jobs and the per-change suite", "intent-review rule",
     "known-limits-record", "claim-token expansion",
 )
