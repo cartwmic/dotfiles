@@ -105,7 +105,7 @@ Start one fresh session per writer; never one session for the whole repo. Each b
 
 A claim taken from a README, a doc or a CONTRACT file cites that line and says so in the sentence ("README", "doc", rule 7); a value taken from a doc says it comes from the doc, and `references/check-brief.md` rules 7 and 8 judge both. The 6-10 sections of step 5 include this one when it runs.
 
-Cut order: when a fix round would take the guide past its whole budget (7,000 words; 3,500 under 30k lines), the lead cuts from this section first, with the coverage lines, then the rest.
+Cut order: when a fix round would take the guide past its whole budget (6,000 words; 3,000 under 30k lines), the lead cuts from this section first, with the coverage lines, then the rest.
 
 Own error, which decides whether the step stays (revert it when the rate is above 6%): count it from the first-pass round only (`slices/` and `reports/`, before any fix round), by hand, because `score.py` has no per-section output. Count appendix slices only: Part 1 sentences also end in `[A<n>.xxxx]` tags, so they stay out. Take the entries of `slices/slices.json` with `"part1": false` (the first-pass cut splits Part 1 from the appendix at the `Part 2` heading, so no such slice holds both). Claims are the lines of those slices' `slice-K.claims.txt` whose tag starts `A<n>.` for this section's `<n>`. Errors are the finding rows in `reports/slice-K.md` of those slices, in the shape `score.py` counts (`id | WRONG`, `OVERSTATED` or `UNSUPPORTED` `|`), whose id is one of those claims' `N.k`, or the bare doc line `N` that holds one. Never read `reports/part1-*.md` for this number. Rate = errors / claims.
 

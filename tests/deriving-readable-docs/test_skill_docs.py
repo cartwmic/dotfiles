@@ -324,7 +324,7 @@ class CoverageWiringTest(unittest.TestCase):
 
     def test_step_4_states_the_whole_guide_budget_and_the_coverage_budget(self):
         step = self.step("4")
-        self.assertIn("Whole guide 7,000 words", step)
+        self.assertIn("Whole guide 6,000 words", step)
         self.assertIn("coverage: appendix 1,000 (step 7b)", step)
 
     def test_step_13_grades_the_shipped_guide_with_the_final_label(self):
