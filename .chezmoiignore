@@ -207,6 +207,8 @@ bin/**
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items). gate-recommend is its old name (a shim).
 .local/bin/gate-park
 .local/bin/gate-recommend
+# decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
+.local/bin/decision-close
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check

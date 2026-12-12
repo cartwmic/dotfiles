@@ -13,6 +13,10 @@ If so it starts nothing: it logs the gate's line as the recommendation (gate-rec
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
 If the check itself fails, the card opens anyway and a dup-check-failed row says so.
 
+After a card opens (outcome ok), it withdraws each other open decision card with the same non-empty `item` (exact after trimming), with
+reason `superseded by KEY` (row card-superseded). A missing or blank item supersedes nothing. A failed list or withdraw is a supersede-error
+row and the exit stays 0. The same key re-run finds only its own card, so it withdraws nothing.
+
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
@@ -166,6 +170,69 @@ def parse_object(text):
         return None
 
 
+def topic_item(value):
+    """The item a card is about, as its topic key: the stripped text, or None when it is missing, not a string or blank. Only an exact match
+    on a non-empty item supersedes or closes a card, so a card with no item never withdraws another card with no item."""
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def card_item(card):
+    """(run id, item) of one card from `t3 workflow questions --json`; the run id and the item are None when they are missing."""
+    if not isinstance(card, dict):
+        return None, None
+    request = card.get("request")
+    data = request.get("data") if isinstance(request, dict) else None
+    run_id = card.get("runId")
+    return (run_id if isinstance(run_id, str) and run_id else None), (topic_item(data.get("item")) if isinstance(data, dict) else None)
+
+
+def open_decision_cards():
+    """(cards, detail): the open decision cards, or None and the reason the list could not be read."""
+    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    if code != 0:
+        return None, one_line(err or out) or "t3 workflow questions exited %s" % code
+    try:
+        cards = json.loads(out)
+    except ValueError:
+        return None, "t3 workflow questions printed no JSON"
+    if not isinstance(cards, list):
+        return None, "t3 workflow questions printed no list"
+    return cards, None
+
+
+def call_row(call, outcome, **fields):
+    """One workflows.jsonl row for this call, with id and duration_ms. No outcome here ends in -failed or starts with refused-: the watchdog counts those as failures."""
+    append_row({"workflow": "decision-open", "stage": "decision-open", "outcome": outcome, "id": call.rec["id"],
+                "duration_ms": int((time.monotonic() - call.started) * 1000), "key": call.rec.get("key"), **fields})
+
+
+def supersede(call, item, key, run_id):
+    """After a card opened: withdraw each other open decision card with the same non-empty item, unless it is this run. A missing or blank
+    item does nothing at all (no list call). A failed list or withdraw is a supersede-error row; the open still exits 0."""
+    if item is None:
+        return
+    if not run_id:
+        call_row(call, "supersede-error", item=item, detail="the new card's run id is not known; nothing withdrawn")
+        return
+    cards, detail = open_decision_cards()
+    if cards is None:
+        call_row(call, "supersede-error", item=item, detail=detail)
+        return
+    for card in cards:
+        other_run, other_item = card_item(card)
+        if other_item != item or other_run is None or other_run == run_id:
+            continue
+        code, out, err = run_t3(["workflow", "withdraw", "--run", other_run, "--wait", "decision",
+                                 "--reason", "superseded by %s" % key, "--json"])
+        if code == 0:
+            call_row(call, "card-superseded", item=item, card=other_run, run=run_id)
+        else:
+            call_row(call, "supersede-error", item=item, card=other_run,
+                     detail=one_line(err or out) or "t3 workflow withdraw exited %s" % code)
+
+
 def run_of(obj):
     """The run: the `run` of a {run, steps} reply, or the reply itself when it is flat. None when it is not an object."""
     if not isinstance(obj, dict):
@@ -242,6 +309,7 @@ def do_open(call, separate=False):
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
     if outcome == "ok":
+        supersede(call, topic_item(payload.get("item")), key, call.rec["run_id"])
         print("Card open: run %s." % call.rec["run_id"])
     elif outcome == "off":
         print("The decision inbox is off: decision sent the question to Main.")

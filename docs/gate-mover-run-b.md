@@ -4,7 +4,11 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 
 ## What this change builds
 
-**B2 only**: `gate-park`, the old `gate-recommend` as a shim, and the one-line Coordinator notice for owner gates (`askNoticeText` in `ask-owner.ts`, gets a `mover` option). Prose is NOT changed (see below). Steps B1, B3, B4 and B5 are not started: the 30-minute stage could not fit them. B1, B3 and B4 change `stewards.ts` and `stalled-items.ts` and need a watchdog restart and a lead warning; B5 needs `decision-open` withdrawal logic and a new `decision-close` CLI. The notice change touches `ask-owner.ts` only, is replay-safe (the step journals `notified`, `reason` and `mover`, not the text), and needs no watchdog restart.
+**B2** (earlier stage): `gate-park`, the old `gate-recommend` as a shim, and the one-line Coordinator notice for owner gates (`askNoticeText` in `ask-owner.ts`, gets a `mover` option). Prose is NOT changed (see below).
+
+**B5** (this stage, fix-gaps): `decision-open` withdraws the other open decision cards with the same `item` after a card opens, and a new `decision-close ITEM --reason R` withdraws the open cards with that item. Rules: a missing, non-string or blank `item` supersedes and closes nothing (no list call at all); matching is exact after trimming; a same-key re-run finds only its own card; a refused open (exit 3) and a failed start withdraw nothing. Outcomes: `card-superseded`, `supersede-error` (the open still exits 0), `card-closed`, `card-close-none`, `card-close-error`, `card-close-usage`. None ends in `-failed` or starts with `refused-` (the watchdog's failure test in `stewards.ts:1197`). Not done in B5: `fleet-view` counts of open cards that share an `item`, and the live probe.
+
+Steps B1, B3 and B4 are not started. B1, B3 and B4 change `stewards.ts` and `stalled-items.ts` and need a watchdog restart and a lead warning. The B2 notice change touches `ask-owner.ts` only, is replay-safe (the step journals `notified`, `reason` and `mover`, not the text), and needs no watchdog restart.
 
 ## What already exists on main (checked at 4e7b7d26d)
 
