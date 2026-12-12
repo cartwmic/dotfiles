@@ -455,6 +455,8 @@ const ghPosts = (kind) => ghState().posts.filter((x) => x.kind === kind);
 // What the stand-in gh merged: one entry per `gh api PUT .../pulls/N/merge` that GitHub would have accepted (the retries that were refused are in `mergeAttempts`)
 const mergeList = () => ghPosts('merge').map(() => 'merge');
 const clearMerges = () => { const st = ghState(); st.posts = st.posts.filter((x) => x.kind !== 'merge'); st.mergeAttempts = []; fs.writeFileSync(ghStatePath, JSON.stringify(st)); };
+// The design-principles.md both gh stands-in serve (defined before the spawned stand-in is written, which embeds it): one `## N.` heading per numbered principle. A scripted diff reply grades every heading in it, so no count is written out by hand.
+const PRINCIPLES_FIXTURE_MD = Array.from({ length: 16 }, (_, i) => '## ' + (i + 1) + '. Principle ' + (i + 1) + '\n\n').join('');
 fs.writeFileSync(path.join(ghDir, 'gh'), `#!${process.execPath}
 const fs = require('fs');
 const a = process.argv.slice(2);
@@ -500,6 +502,15 @@ if (a[0] === 'api') {
     if (reply === 'error-merged') { st.pr.state = 'MERGED'; st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: 0 }); save(); console.error('gh: connection reset'); process.exit(1); }
     console.log(JSON.stringify({ message: refuse[1], status: String(refuse[0]) })); console.error('gh: ' + refuse[1] + ' (HTTP ' + refuse[0] + ')'); process.exit(1);
   }
+  // The principles-table reads (merge-gate's checkPrinciplesTable): dotfiles main is protected with merge-gate/passed required; its design-principles.md has 16 numbered
+  // sections; the PR's changed files are st.pr.files; the head's tree is README.md and src/a.ts.
+  // st.gateRequired: false makes main NOT require merge-gate/passed (a repo the gate does not bind, e.g. a kit-run scenario); default true (dotfiles).
+  if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; console.log(JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } })); process.exit(0); }
+  if (!post && route.endsWith('/rules/branches/main')) { console.log(JSON.stringify([[]])); process.exit(0); }
+  if (!post && st.principlesUnreadable && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { process.stderr.write('HTTP 500\\n'); process.exit(1); }
+  if (!post && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { process.stdout.write((st.principlesHeadMd && !/ref=main$/.test(route)) ? st.principlesHeadMd : (st.principlesMd || ${JSON.stringify(PRINCIPLES_FIXTURE_MD)})); process.exit(0); }
+  if (!post && /\\/pulls\\/\\d+\\/files$/.test(route)) { console.log(st.pr.files.map((f) => f.path).join('\\n')); process.exit(0); }
+  if (!post && /\\/git\\/trees\\/[0-9a-f]+/.test(route)) { console.log(JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts', ...(st.principlesHeadMd ? ['dot_local/share/agent-harness/design-principles.md'] : [])].map((path) => ({ path, type: 'blob' })) })); process.exit(0); }
   if (post && /\\/issues\\/\\d+\\/comments$/.test(route)) {
     if (st.failComment) process.exit(1);
     const id = st.nextId++;
@@ -551,7 +562,8 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', text: 'VERDICT: PASS ok' }],
+  const PRINCIPLES16 = [...PRINCIPLES_FIXTURE_MD.matchAll(/^## (\d+)\. /gm)].map((m) => ({ section: Number(m[1]), result: 'pass', evidence: 'README.md:1' }));
+  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', role: 'diff', head: HEAD, verdict: 'pass', text: 'VERDICT: PASS fine', principles: PRINCIPLES16 }, { name: 'neon', role: 'diff', head: HEAD, verdict: 'pass', text: 'VERDICT: PASS ok', principles: PRINCIPLES16 }],
     checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', ...over };
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;
@@ -836,7 +848,10 @@ function textToStruct(returns, text) {
     return { verdict: allPass ? 'pass' : 'gaps', rows };
   }
   const deferrals = [...text.matchAll(/^\s*DEFER \(([^)]*)\):\s*(.*)$/gm)].map((m) => ({ key: m[1], text: m[2] }));
-  return { verdict: allPass ? 'pass' : 'fail', findings: allPass ? '' : rest.replace(/^[\s:.\-]+/, ''), deferrals };
+  const out = { verdict: allPass ? 'pass' : 'fail', findings: allPass ? '' : rest.replace(/^[\s:.\-]+/, ''), deferrals };
+  // A diff reviewer's reply also carries the principles table: a complete, fault-free one (every row cites README.md:1, which the tree stub serves).
+  if ('principles' in returns) out.principles = [...PRINCIPLES_FIXTURE_MD.matchAll(/^## (\d+)\. /gm)].map((m) => ({ section: Number(m[1]), result: 'pass', evidence: 'README.md:1' }));
+  return out;
 }
 
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
@@ -1028,6 +1043,17 @@ function _runFakeGhInproc(a) {
     const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
     const route = a.find((x) => x.startsWith('repos/')) || '';
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
+    // The principles reads (change's principles-sections, merge-gate's checkPrinciplesTable) go through this in-process stand-in after the first call; it serves the same fixture as the spawned one.
+    if (!post && st.principlesUnreadable && /\/contents\/dot_local\/share\/agent-harness\/design-principles\.md/.test(route)) return { code: 1, stdout: '', stderr: 'HTTP 500' };
+    // st.principlesMd is main's file (a newer main in a scenario); st.principlesHeadMd is the file at a PR head (any ref but main), for a PR that changes it.
+    if (!post && /\/contents\/dot_local\/share\/agent-harness\/design-principles\.md/.test(route)) return { code: 0, stdout: ((st.principlesHeadMd && !/ref=main$/.test(route)) ? st.principlesHeadMd : (st.principlesMd || PRINCIPLES_FIXTURE_MD)), stderr: '' };
+    // The gate's other reads (branch protection, rulesets, the head tree, the PR's file list) answer as the spawned stand-in does; the first gh call of a run is the spawned one, so these must be served here too.
+    if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; return { code: 0, stdout: JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } }) + '\n', stderr: '' }; }
+    if (!post && route.endsWith('/rules/branches/main')) return { code: 0, stdout: '[[]]\n', stderr: '' };
+    // A head with a principles file (st.principlesHeadMd) lists it, so merge-gate reads that file at the head.
+    if (!post && /\/git\/trees\/[0-9a-f]+/.test(route)) return { code: 0, stdout: JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts', ...(st.principlesHeadMd ? ['dot_local/share/agent-harness/design-principles.md'] : [])].map((path) => ({ path, type: 'blob' })) }) + '\n', stderr: '' };
+    // The PR's file list (merge-gate reads it to decide whether the PR changes design-principles.md): the scenario's st.pr.files, as the spawned stand-in prints it.
+    if (!post && /\/pulls\/\d+\/files$/.test(route)) return { code: 0, stdout: ((st.pr && st.pr.files) || []).map((f) => f.path).join('\n') + '\n', stderr: '' };
     const fields = {};
     a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
     if (post && /\/statuses\/[0-9a-f]+$/.test(route)) {

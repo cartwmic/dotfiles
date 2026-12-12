@@ -453,8 +453,8 @@ class OpenPrs(Case):
         for item in ("dotfiles#100", "budget-steward#71"):  # the dotfiles PR as gh numbers it, the steward PR as Gitea does
             record = self.record(item)
             self.assertIsNotNone(record, item)
-            self.assertEqual(record.count("| pass |") + record.count("| n/a |") + record.count("| fail |"), 16)
-            self.assertTrue(record.endswith("\nDecisions: #3685\n"))
+            # The script writes no principles table; the agent record is the Decisions line and nothing else.
+            self.assertEqual(record, "Decisions: #3685\n")
 
     def test_an_existing_record_is_never_overwritten(self):
         existing = self.dir / "traces/emitted/review/dotfiles#100/pr-record.md"
@@ -465,7 +465,7 @@ class OpenPrs(Case):
 
     def test_a_dry_run_prints_the_record_and_writes_none(self):
         r = self.run_check("--open-prs", "--dry-run")
-        self.assertEqual(r.stdout.count("| 16 | Built to last |"), 2)  # one record for the steward PR and one for the dotfiles PR
+        self.assertNotRegex(r.stdout, r"(?m)^\| \d+ \| ")  # no principles table in either record printed (the reviewer's table is in the change record)
         self.assertEqual(r.stdout.count("Decisions: #3685"), 2)
         self.assertFalse((self.dir / "traces").exists())
 

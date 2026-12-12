@@ -12,8 +12,8 @@ anything. The steps, and the step a stop names:
            issue that cannot be written is one line in the log and on the screen, and the bump goes on
   pr       find the PR for branch loop-engine-vX.Y.Z; an open or merged one is resumed
   import   fresh worktree from origin/main; import_release_skills.py import TAG --pins --apply; orphans stop it
-  publish  commit on loop-engine-vX.Y.Z, push, open the PR, then write its agent record (`pr-record path dotfiles#N`: the principles table
-           and the Decisions line; the description carries none of them); the worktree is removed
+  publish  commit on loop-engine-vX.Y.Z, push, open the PR, then write its agent record (`pr-record path dotfiles#N`: the Decisions line;
+           the description carries none of it); the worktree is removed
   checks   wait for the PR's checks; a red one stops it with the PR left open
   gates    ci-main-status --merge-gate dotfiles --pr N (a red main stops it, unless this pin-fix PR is what turns it green)
            and pr-body-check dotfiles N (a bad description or record stops it). It reads the agent record; one is written first if the PR
@@ -81,32 +81,12 @@ ISSUE_REPO = "cartwmic/dotfiles"
 SETTINGS_LABEL = "repo-settings"
 PIN_FIX_RED = re.compile(r"^  pin-fix-red: ([0-9a-f]{40})$", re.M)  # the line ci-main-status --merge-gate dotfiles --pr N prints for each red the pin fix passes
 
-# The design principles (~/.local/share/agent-harness/design-principles.md), one row each: name, result, evidence.
-PRINCIPLES = [
-    ("Composable components", "n/a", "No component is added; the import moves four pins and imports no skill bundle."),
-    ("Kernel and adapters", "n/a", "No component is added or changed."),
-    ("Clean architecture inside each component", "n/a", "No code layer is added or changed."),
-    ("YAGNI and KISS", "pass", "The apply writes only the PR's own targets; the drift check stops on anything else."),
-    ("Written contracts and invariants", "n/a", "No contract changes."),
-    ("Conformance suites", "n/a", "No adapter changes."),
-    ("No cross-component imports", "n/a", "No import is added."),
-    ("Judgment in agents, mechanism in code", "pass", "The import, the pins and the apply are mechanical."),
-    ("Fix the cause; no arbitrary caps or unrequested defense in depth", "n/a", "No cap, threshold or extra guard is added."),
-    ("Good enough for personal software", "pass", "Personal profile only for the apply; the work Mac takes the merged pins with its own chezmoi update."),
-    ("Prior art before building", "n/a", "No new capability; the pins come from the Loop Engine release."),
-    ("Verified from the outside", "pass", "Before the merge the script compared every file it imported with the release tag (the PR description's Proven section); after it, it runs verify-deployed on any changed bundle and reads the active mise versions back."),
-    ("Resolve intent tensions and preserve design freedom", "n/a", "No promised outcome changes; the owner's standing grant lets the script merge a Loop Engine release bump once its checks pass."),
-    ("Logs that replay the user's experience and show how it is used", "pass", "One JSON line per step with its outcome, UTC time and seconds, tied by one run id, in ~/.local/state/loop-engine-bump/log.jsonl."),
-    ("Fast proof", "n/a", "The import runs no journey; the proof is the PR's CI run."),
-    ("Built to last", "pass", "The script replaces the pins in place; nothing old is left behind."),
-]
 
 
 def record_text():
-    """The PR's agent record (playbook rules ecd63156 and ccc6c94b): the design-principles table and the Decisions line the merge check reads."""
-    rows = ["| %d | %s | %s | %s |" % (number, name, result, evidence) for number, (name, result, evidence) in enumerate(PRINCIPLES, 1)]
-    return "\n".join(["Principles (`~/.local/share/agent-harness/design-principles.md`):", "", "| # | Principle | Result | Evidence |",
-                      "|---|---|---|---|", *rows, "", "Decisions: none material", ""])
+    """The PR's agent record (playbook rules ecd63156 and ccc6c94b): the Decisions line the merge check reads. The reviewer's principles table is in the change record, not here."""
+    return "Decisions: none material\n"
+
 
 
 def ensure_record(source, number, step):
@@ -128,7 +108,7 @@ def import_report(stdout):
 
 
 def pr_body(tag, report, head, day):
-    """The PR description: what changes, why, how it was checked, what was proven and the risk. The bookkeeping (principles table, Decisions line)
+    """The PR description: what changes, why, how it was checked, what was proven and the risk. The bookkeeping (Decisions line)
     is the agent record, record_text. The report is cut at the import tool's own "applied to" line (import_report). Proven is prose with no job ids
     or tables (the deployed pr-body-check refuses both): the tag and pins lines the import printed are quoted inline."""
     lines = import_report(report).splitlines()

@@ -493,6 +493,23 @@ class PrOpen(unittest.TestCase):
                 self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
                 self.assertFalse((self.dir / "srcs").exists())
 
+    def test_the_agent_record_note_asks_for_a_principles_table_on_work_only(self):
+        """Intent item 8: pr-open's note on the agent record names the principles table on the work profile (its pr-body-check still asks) and not on personal."""
+        (self.bin / "pr-record").write_text("#!/bin/sh\necho /tmp/agent-record-stub.md\n")
+        (self.bin / "pr-record").chmod(0o755)
+        (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
+        hooks = self.dir / ".local/share/agent-harness/hooks"
+        hooks.mkdir(parents=True, exist_ok=True)
+        self.body.write_text(self.SOURCE)
+        notes = {}
+        for profile in ("personal", "work"):
+            (hooks / "profile").write_text(profile + "\n")
+            created = self.run_open("--title", "T", "--body-file", str(self.body), extra_env={"AGENT_TRACES_DIR": str(self.dir / "traces") + "/", "AGENT_HARNESS_GUARD_LOG": str(self.dir / "guard.jsonl")})
+            self.assertEqual(created.returncode, 0, created.stderr)
+            notes[profile] = [l for l in created.stdout.splitlines() if l.startswith("agent record (")]
+        self.assertEqual(notes["personal"], ["agent record (Decisions: line, job ids go here): /tmp/agent-record-stub.md"])
+        self.assertEqual(notes["work"], ["agent record (principles table, Decisions: line, job ids go here): /tmp/agent-record-stub.md"])
+
     def test_on_the_personal_profile_the_real_pr_record_keeps_the_source_and_a_later_edit_takes_the_claims_form(self):
         """pr-record now answers `path` and `src-path` on personal with no coordinator checkout, so create keeps body.src.md and the edit that follows
         takes the claims form (the source exists). The real pr-record runs here, not the stand-in."""

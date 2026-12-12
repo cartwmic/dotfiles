@@ -330,7 +330,9 @@ class Merge(unittest.TestCase):
                 message = check(text)
                 self.assertIn("merge-pr.sh", message)
                 self.assertIn("ci-main-status --merge-gate <repo> && pr-body-check <repo> <pr> && gh pr merge <pr>", message)
-                self.assertIn("ecd63156, 385acc43, ccc6c94b and 5a05bfe8", message)
+                # The work render names the playbook rules its pr-body-check enforces; the personal render names none of them (intent item 8: it no longer asks for or reads a builder table).
+                if os.environ.get("HOOKS_RENDER_PROFILE", "axon-work-computer") != "personal":
+                    self.assertIn("ecd63156, 385acc43, ccc6c94b and 5a05bfe8", message)
                 self.assertIn("agent record", message)
                 self.assertIn("pr-record path <repo>#N", message)
                 self.assertIn("`Promises:` line", message)
@@ -444,7 +446,9 @@ class Merge(unittest.TestCase):
             with self.subTest(text=text):
                 message = check(text)
                 self.assertIn("ci-main-status --merge-gate <repo> && pr-body-check <repo> <pr> && gh pr merge <pr>", message)
-                self.assertIn("ecd63156, 385acc43, ccc6c94b and 5a05bfe8", message)
+                # The work render names the playbook rules its pr-body-check enforces; the personal render names none of them (intent item 8: it no longer asks for or reads a builder table).
+                if os.environ.get("HOOKS_RENDER_PROFILE", "axon-work-computer") != "personal":
+                    self.assertIn("ecd63156, 385acc43, ccc6c94b and 5a05bfe8", message)
                 self.assertIn("agent record", message)
                 self.assertIn("pr-record path <repo>#N", message)
 

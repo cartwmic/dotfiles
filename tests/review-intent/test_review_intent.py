@@ -610,7 +610,6 @@ class ReviewIntent(unittest.TestCase):
     def test_each_record_defect_refuses_with_the_tools_own_text_and_prints_nothing(self):
         heads = {
             "no record": "the PR has no agent record (the principles table, Decisions line and job ids are read from it)",
-            "principles table": "the PR's agent record has no complete principles table (rule ecd63156)",
             "decisions line": "the PR's agent record has no Decisions line (rule ccc6c94b)",
             "decisions ledger": "pr-decisions-check: cartwmic/coordinator#930 FAILED: the Decisions line is missing a decision whose ledger record names this PR:",
         }
@@ -1031,6 +1030,17 @@ class ReviewIntentPersonal(unittest.TestCase):
         r = self.run_script("--pr", "cartwmic/dotfiles#9")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assert_block(r.stdout)
+
+    def test_a_newer_review_failed_record_for_the_head_is_not_picked(self):
+        # A run that ends review-failed now writes a record too (outcome review-failed). review-intent reads completed records only, so the older completed one is the source.
+        other = self.dir / "other.md"
+        other.write_text("A different intent.\n", encoding="utf-8")
+        self.record("a-completed")
+        self.record("b-review-failed", outcome="review-failed", intentFile=str(other), intentSha=self.sha(other), utc="2026-12-03T00:00:00.000Z")
+        r = self.run_script("--pr", "cartwmic/dotfiles#9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_block(r.stdout)
+        self.assertEqual(self.log()[0]["intent_source"], "change-record")
 
     def test_a_head_no_record_holds_is_refused_with_the_fix_and_counted(self):
         self.record("elsewhere", head="2" * 40)

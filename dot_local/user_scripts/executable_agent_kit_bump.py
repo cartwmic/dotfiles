@@ -9,7 +9,7 @@ The steps, and the step a stop names (the same shape as loop_engine_bump.py):
   profile  chezmoi's profile must be personal (read with dump-config, which runs no hook)
   pr       find the PR for branch agent-kit-vX.Y.Z; an open or merged one is resumed. With --pr N use PR N instead.
   publish  fresh worktree from origin/main: set the exact pin in package.json and regenerate package-lock.json; commit, push and
-           open the PR, then write its agent record (`pr-record path dotfiles#N`: the principles table and the Decisions line; the
+           open the PR, then write its agent record (`pr-record path dotfiles#N`: the Decisions line; the
            description carries none of them). Nothing to do when origin/main already pins X.Y.Z.
            With --pr N: PR N is read first and refused (nothing pushed or merged) if it is from a fork or changes any file other
            than the two pin files and the Loop Engine mise config and skills. Then the same two files go on the head of open PR N
@@ -68,25 +68,6 @@ VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 NAME = "agent_kit_bump"
 PIN_FIX_RED = re.compile(r"^  pin-fix-red: ([0-9a-f]{40})$", re.M)  # the line ci-main-status --merge-gate dotfiles --pr N prints for each red the pin fix passes
 
-# The design principles (~/.local/share/agent-harness/design-principles.md), one row each: name, result, evidence.
-PRINCIPLES = [
-    ("Composable components", "n/a", "No component is added or changed; the bump moves one version pin."),
-    ("Kernel and adapters", "n/a", "No component is added or changed."),
-    ("Clean architecture inside each component", "n/a", "No code layer is added or changed."),
-    ("YAGNI and KISS", "pass", "The diff is the two pin files only: package.json and package-lock.json."),
-    ("Written contracts and invariants", "n/a", "No contract changes."),
-    ("Conformance suites", "n/a", "No adapter changes."),
-    ("No cross-component imports", "n/a", "No import is added."),
-    ("Judgment in agents, mechanism in code", "pass", "Every step is mechanical: the pin, the merge gates, the apply and the install."),
-    ("Fix the cause; no arbitrary caps or unrequested defense in depth", "n/a", "No cap, threshold or extra guard is added."),
-    ("Good enough for personal software", "pass", "Personal profile only; the install reads its registry token at run time."),
-    ("Prior art before building", "n/a", "No new capability; it uses the published agent-kit package and the existing install script."),
-    ("Verified from the outside", "pass", "tests/release-pins/test_agent_kit_bump.py drives the real script to the apply and the version read-back; after the merge the installed version is read back (log step verify)."),
-    ("Resolve intent tensions and preserve design freedom", "n/a", "No promised outcome changes; the owner's standing grant lets the script merge an agent-kit release bump once its checks pass."),
-    ("Logs that replay the user's experience and show how it is used", "pass", "One JSON line per step with its outcome, UTC time and seconds, tied by one run id, in ~/.local/state/agent-kit-bump/log.jsonl."),
-    ("Fast proof", "n/a", "A pin bump runs no journey; the proof is the PR's CI run."),
-    ("Built to last", "pass", "The script changes only the pins; nothing it replaces is left behind."),
-]
 
 
 class Stop(Exception):
@@ -188,7 +169,7 @@ class Worktree:
 
 
 def pr_body(version, head, day):
-    """The PR description: what changes, why, how it was checked, what was proven and the risk. The bookkeeping (principles table, Decisions line) is the agent record, record_text."""
+    """The PR description: what changes, why, how it was checked, what was proven and the risk. The bookkeeping (Decisions line) is the agent record, record_text."""
     return "\n".join([
         "## What changes",
         "",
@@ -218,18 +199,9 @@ def pr_body(version, head, day):
 
 
 def record_text(version):
-    """The PR's agent record (playbook rules ecd63156 and ccc6c94b): the design-principles table and the Decisions line the merge check reads."""
-    rows = ["| %d | %s | %s | %s |" % (number, name, result, evidence) for number, (name, result, evidence) in enumerate(PRINCIPLES, 1)]
-    return "\n".join([
-        "Principles (`~/.local/share/agent-harness/design-principles.md`):",
-        "",
-        "| # | Principle | Result | Evidence |",
-        "|---|---|---|---|",
-        *rows,
-        "",
-        "Decisions: none material",
-        "",
-    ])
+    """The PR's agent record (playbook rules ecd63156 and ccc6c94b): the Decisions line the merge check reads. The reviewer's principles table is in the change record, not here."""
+    return "Decisions: none material\n"
+
 
 
 def ensure_record(source, number, version, step):

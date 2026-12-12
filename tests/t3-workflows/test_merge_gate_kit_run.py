@@ -70,6 +70,9 @@ function kitShow({ answers, findings, dispositions = [], verified = PRHEAD, sche
 const setShow = (show) => fs.writeFileSync(showFile, JSON.stringify(show));
 const PR = 'https://github.com/cartwmic/scratch/pull/7';
 setGh({ pr: { headRefOid: PRHEAD } });
+// These scenarios test the kit mapping on a repo that does not require merge-gate/passed (the gate's table check does not bind it).
+// The bound-repo scenario (KitRunBoundRepo) sets gateRequired back to true.
+setGh({ gateRequired: false });
 const kitGate = async (show, extra = {}) => { delete process.env.KIT_FAKE_MODE; if (extra.mode) process.env.KIT_FAKE_MODE = extra.mode; if (show) setShow(show); clearMerges(); fs.writeFileSync(kitCalls, '');
   const { mode, ...rest } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, kitRun: { id: 'run-1' }, ...rest })).result; };
 const blockedDetail = () => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';
@@ -230,6 +233,78 @@ same([out.merged, out.outcome], [true, 'merged'], 'a T3 change record on the PR 
 same(fs.readFileSync(kitCalls, 'utf8'), '', 'and no kit command ran');
 const bad = mergeGateMod.validateChangeRecord({ outcome: 'completed', head: PRHEAD, reviews: [{ name: 'neon', verdict: 'fail' }], checkin: { state: 'not-applicable' } }, PRHEAD);
 same(bad.reason, 'reviewer(s) did not pass: neon', 'the old refusal text is unchanged');
+""")
+
+
+class KitRunBoundRepo(unittest.TestCase):
+    def test_a_kit_run_on_a_repo_that_requires_the_gate_is_refused_for_having_no_principles_table(self):
+        # intent item 5: a kitRun proof has no reviewer table, so on a bound (shared-bar, gate-required) repo it is refused.
+        scenario("kit-bound", r"""
+setGh({ gateRequired: true });
+const out = await kitGate(kitShow(), { prUrl: 'https://github.com/cartwmic/dotfiles/pull/7' });
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'a kit run on a bound repo is refused');
+same(mergeList(), [], 'nothing merged');
+const detail = blockedDetail();
+if (!detail.includes('principles table (') || !detail.includes('no diff reviewer review on head')) fail(`the refusal does not say the kit run has no diff reviewer table: ${detail}`);
+""")
+
+
+# The gate's table check runs on any change record object (plan step 2): a review-failed record and an incomplete table are refused, and the reason and the log name the rows.
+class ReviewFailedRecordsNameRows(unittest.TestCase):
+    def test_a_review_failed_record_with_a_fail_row_is_refused_and_names_the_row(self):
+        scenario("fail-row", r"""
+setGh({ gateRequired: true });
+const PRD = 'https://github.com/cartwmic/dotfiles/pull/7';
+const table = (over = {}) => [...Array(16)].map((_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1', ...(over[i + 1] || {}) }));
+const diff = (principles, verdict) => ({ name: 'opus', role: 'diff', head: PRHEAD, verdict, reviewerVerdict: 'pass', text: 'VERDICT: PASS', principles });
+const failed = table({ 3: { result: 'fail', evidence: 'README.md:2', obligation: 'o3', consequence: 'c3' } });
+clearMerges();
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRD, changeRecord: writeRecord({ head: PRHEAD, outcome: 'review-failed', checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviews: [diff(failed, 'fail')] }) })).result;
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'a review-failed record with a fail row is refused');
+same(mergeList(), [], 'nothing merged');
+const detail = blockedDetail();
+if (!detail.includes('principle 3: o3')) fail(`the refusal does not name the fail row: ${detail}`);
+const pt = logRows().filter((r) => r.action === 'principles-table').pop() || {};
+same(pt.outcome, 'refused', 'the principles-table log row says refused');
+if (!String(pt.detail).includes('principle 3')) fail(`the principles-table log row does not name the fail row: ${JSON.stringify(pt)}`);
+""")
+
+    def test_an_incomplete_table_on_a_completed_record_is_refused_and_names_the_missing_row(self):
+        scenario("missing-row", r"""
+setGh({ gateRequired: true });
+const PRD = 'https://github.com/cartwmic/dotfiles/pull/7';
+const table = () => [...Array(16)].map((_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+const incomplete = table().filter((r) => r.section !== 9);
+clearMerges();
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRD, changeRecord: writeRecord({ head: PRHEAD, checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviews: [{ name: 'opus', role: 'diff', head: PRHEAD, verdict: 'pass', reviewerVerdict: 'pass', text: 'VERDICT: PASS', principles: incomplete }] }) })).result;
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'an incomplete table is refused');
+if (!blockedDetail().includes('missing rows for principles 9')) fail(`the refusal does not name the missing row: ${blockedDetail()}`);
+""")
+
+    def test_an_incomplete_table_on_a_review_failed_record_is_refused_and_names_the_missing_row(self):
+        # The table check runs on any record object, so a review-failed record is refused with the missing row named, beside the outcome reason.
+        scenario("missing-row-review-failed", r"""
+setGh({ gateRequired: true });
+const PRD = 'https://github.com/cartwmic/dotfiles/pull/7';
+const table = () => [...Array(16)].map((_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+const incomplete = table().filter((r) => r.section !== 9);
+clearMerges();
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRD, changeRecord: writeRecord({ head: PRHEAD, outcome: 'review-failed', checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviews: [{ name: 'opus', role: 'diff', head: PRHEAD, verdict: 'fail', reviewerVerdict: 'pass', text: 'VERDICT: PASS', principles: incomplete }] }) })).result;
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'an incomplete table on a review-failed record is refused');
+if (!blockedDetail().includes('missing rows for principles 9')) fail(`the refusal does not name the missing row: ${blockedDetail()}`);
+""")
+
+    def test_a_pr_that_deletes_design_principles_is_checked_against_main_sections(self):
+        # The head tree has no design-principles.md, so the sections come from main alone (16), and the table passes.
+        scenario("deleted-file", r"""
+setGh({ gateRequired: true, pr: { headRefOid: PRHEAD, files: [{ path: 'dot_local/share/agent-harness/design-principles.md' }] } });
+const PRD = 'https://github.com/cartwmic/dotfiles/pull/7';
+const table = () => [...Array(16)].map((_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+clearMerges();
+await runAsync('merge-gate', { project: '/tmp', prUrl: PRD, changeRecord: writeRecord({ head: PRHEAD, checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviews: [{ name: 'opus', role: 'diff', head: PRHEAD, verdict: 'pass', reviewerVerdict: 'pass', text: 'VERDICT: PASS', principles: table() }] }) });
+const pt = logRows().filter((r) => r.action === 'principles-table').pop() || {};
+same(pt.outcome, 'pass', 'the table is checked against main when the PR deletes the file');
+if (!String(pt.detail).startsWith('16 sections')) fail(`the check did not use main's 16 sections: ${JSON.stringify(pt)}`);
 """)
 
 

@@ -6,7 +6,7 @@
 Turn owner intent and codebase facts into the smallest clean design and staged dogfood plan before implementation starts.
 
 ## Standing Rules
-- Read `~/.local/share/agent-harness/design-principles.md` and include the 16-item design-principles table in every design (`ecd63156`).
+- Read `~/.local/share/agent-harness/design-principles.md` and include the 16-item design-principles table in every design as design notes (`ecd63156`). The planner's table is not grading: the diff reviewers grade the principles in the change record.
 - Run a blind smallest-design pass before hard-run intent approval (`99e725d2`); cut speculative abstraction and unasked security/privacy bloat on personal tools (`b58d1691`).
 - Plan from outside-in proof first (§12): every stage names its observable proof, logged measure, course-change trigger, and one-command undo—never trials or observation periods.
 - Separate owner words from agent-proposed mechanisms (§13) and flag unverified assumptions explicitly before building.
