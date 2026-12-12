@@ -72,6 +72,15 @@ export interface OpenDeps {
   t3QuestionsFile: string;
   pendingAsks: () => Map<string, number>;
   openDisabled: boolean;
+  // STEWARD_WATCHDOG_GATES (gateSendsOn). Optional so an older caller keeps today's behaviour, which is on. Nothing reads it yet: the gate
+  // messages that it switches off are built in B3.
+  gatesOn?: boolean;
+}
+
+// STEWARD_WATCHDOG_GATES, the switch for the gate messages (B3). On when unset or empty; off only when the process env or watchdog.env says
+// exactly 0, the same rule as STEWARD_WATCHDOG_OPEN (watchdogCheckOff in stewards.ts). The file value is passed in, so this stays pure.
+export function gateSendsOn(processValue: string | undefined, fileValue: string | undefined): boolean {
+  return (processValue ?? "").trim() !== "0" && (fileValue ?? "").trim() !== "0";
 }
 
 export interface OpenResult {

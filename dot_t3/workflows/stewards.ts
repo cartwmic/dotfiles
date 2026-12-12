@@ -11,7 +11,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { processOpenItems, trackGates } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
+import { gateSendsOn, processOpenItems, trackGates } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -2730,6 +2730,7 @@ workflow(
               t3QuestionsFile: p.t3QuestionsFile,
               pendingAsks,
               openDisabled: watchdogCheckOff("STEWARD_WATCHDOG_OPEN"),
+              gatesOn: gateSendsOn(process.env.STEWARD_WATCHDOG_GATES, watchdogEnvFile().STEWARD_WATCHDOG_GATES),
             }),
           );
         }),
