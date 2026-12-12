@@ -87,6 +87,13 @@ class PinnedInstall(unittest.TestCase):
         # `date` that never repeats, so two moves-aside in the same second get different names (as they would minutes apart on a restarting pod).
         write_exec(root / "bin" / "date", '#!/bin/sh\nn=$(cat "$DATE_COUNTER" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$DATE_COUNTER"; printf "2026111700%04d\\n" $n\n')
         write_exec(root / "bin" / "uname", '#!/bin/sh\n[ "$1" = -m ] && [ -n "${FAKE_UNAME_M:-}" ] && echo "$FAKE_UNAME_M" || exec /usr/bin/uname "$@"\n')
+        # The installer runs with PATH limited to this bin, /usr/bin and /bin. A tool it needs that sits elsewhere on the test machine (jq under /usr/local/bin
+        # or a mise folder on the cluster test image) is linked in here; without it the installer logs "jq is not on PATH" and the state-file tests fail.
+        for tool in ("jq", "python3"):
+            real = shutil.which(tool)
+            if real and str(Path(real).parent) not in ("/usr/bin", "/bin"):
+                (root / "bin").mkdir(exist_ok=True)
+                (root / "bin" / tool).symlink_to(real)
         self.other = "1" * 64   # a well-formed sha256 that matches nothing
         write_exec(root / "installer.sh", INSTALLER)
         self.installer = root / "installer.sh"
