@@ -462,6 +462,19 @@ class Digest(Base):
         self.assertEqual((r.returncode, r.stdout), (0, "FYI one\n"))
         self.assertIn("could not read the judge's answers", r.stderr)
 
+    def test_a_byte_that_is_not_text_in_the_judge_log_does_not_stop_the_digest(self):
+        # One damaged line must not hide the judge's good answers or crash the digest after the reply is printed.
+        good = {"outcome": "ask-answered", "delegated": True, "run": "run-a", "ask": "delegated-approve-plan",
+                "choice": "approve", "grant": "56", "reason": "Fits the grant.", "utc": self.ago(hours=1)}
+        path = self.tmp / "state" / "agent-ops" / "workflows.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'{"outcome": "x", "reason": "\xff\xfe"}\n' + (json.dumps(good) + "\n").encode("utf-8"))
+        r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\n"})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Answered by the judge", r.stdout)
+        self.assertIn("run run-a, ask delegated-approve-plan", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_a_missing_judge_log_is_not_an_error(self):
         r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\n"})))
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "FYI one\n", ""))

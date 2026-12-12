@@ -186,7 +186,7 @@ def judge_answers(start):
     delegated gate has been answered yet) or cannot be read; a log that cannot be read is named on stderr, not left out silently."""
     rows = []
     try:
-        with open(workflows_path(), encoding="utf-8") as handle:
+        with open(workflows_path(), encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 row = parse_object(line)
                 if not isinstance(row, dict) or row.get("outcome") != "ask-answered" or row.get("delegated") is not True:
