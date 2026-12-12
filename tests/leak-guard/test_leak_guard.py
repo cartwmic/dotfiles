@@ -25,7 +25,7 @@ SCRIPT = ROOT / "dot_local/bin/executable_leak-guard"
 ZERO = "0" * 40
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, stat, sys, time
 fake = os.environ["FAKE"]
 json.dump(sys.argv[1:], open(os.path.join(fake, "args.json"), "w"))
 open(os.path.join(fake, "stdin.txt"), "w").write(sys.stdin.read())
@@ -83,6 +83,31 @@ elif mode == "servererror":
     print(json.dumps([{"type": "system", "subtype": "init"}, {"type": "result", "is_error": True, "api_error_status": 500,
                       "result": "upstream error after 429 ms: the usage limit service was unreachable"}]))
     sys.exit(1)
+elif mode == "auth":
+    # The sign-in check of the layer-2 call. The --settings file is deleted when the guard returns, so it is copied (contents and mode) to
+    # claude-settings-<n>.json and claude-settings-<n>.mode. Signed in only with --setting-sources "" in argv and the sign-in key or token of the HOME
+    # settings file in the --settings file (FAKE_AUTH_KEY / FAKE_AUTH_TOKEN name the value the sign-in needs, when it differs); else the 401 claude gives.
+    argv = sys.argv[1:]
+    home_file = os.path.join(os.environ["HOME"], ".claude", "settings.json")
+    home_settings = json.load(open(home_file)) if os.path.exists(home_file) else {}
+    given = {}
+    if "--settings" in argv:
+        path = argv[argv.index("--settings") + 1]
+        n = len([f for f in os.listdir(fake) if f.startswith("claude-settings-") and f.endswith(".json")]) + 1
+        open(os.path.join(fake, "claude-settings-%d.json" % n), "w").write(open(path).read())
+        open(os.path.join(fake, "claude-settings-%d.mode" % n), "w").write(str(stat.S_IMODE(os.stat(path).st_mode)))
+        given = json.load(open(path))
+    want_key = os.environ.get("FAKE_AUTH_KEY") or home_settings.get("apiKeyHelper")
+    want_tok = os.environ.get("FAKE_AUTH_TOKEN") or (home_settings.get("env") or {}).get("CLAUDE_CODE_OAUTH_TOKEN")
+    no_user_settings = "--setting-sources" in argv and argv[argv.index("--setting-sources") + 1] == ""
+    got_key, got_tok = given.get("apiKeyHelper"), (given.get("env") or {}).get("CLAUDE_CODE_OAUTH_TOKEN")
+    signed_in = no_user_settings and ((want_key is not None and got_key == want_key) or (want_tok is not None and got_tok == want_tok))
+    if signed_in:
+        result('{"leak": false, "findings": []}')
+    else:
+        print(json.dumps([{"type": "system", "subtype": "init"}, {"type": "result", "is_error": True, "api_error_status": 401,
+                          "result": "Invalid API key · Please run /login"}]))
+        sys.exit(1)
 elif mode == "hang":
     sys.exit("fake claude: FAKE_CLAUDE=hang needs the process fake: write FAKE_CLAUDE_PROCESS as claude")
 else:
@@ -180,6 +205,7 @@ class Base(unittest.TestCase):
         e = {**os.environ, "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), **(env or {})}
         e.pop("XDG_STATE_HOME", None)
         e.pop("LEAK_GUARD_SKIP", None)
+        e.pop("CLAUDE_CONFIG_DIR", None)   # a host's own settings dir is never the test's: the guard reads the fake HOME's settings
         e.update(env or {})
         return inproc.run(SCRIPT, *args, input=stdin, env=e, cwd=self.repo)
 
@@ -1228,6 +1254,7 @@ class PrePush(Base):
         env = {**os.environ, "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), "FAKE_CLAUDE": "clean",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         env.pop("LEAK_GUARD_SKIP", None)
+        env.pop("CLAUDE_CONFIG_DIR", None)   # the hooks run the guard: a host's own settings dir is never the test's
         run = lambda *a: subprocess.run(["git", "-C", str(self.repo), *a], capture_output=True, text=True, env=env)
         blocked = run("commit", "-q", "-m", "leaky")
         self.assertNotEqual(blocked.returncode, 0)
