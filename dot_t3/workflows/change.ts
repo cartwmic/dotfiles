@@ -45,7 +45,7 @@ import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_che
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, rosterPassed, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { acceptReviews, findingRef, resolveDispositions, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
@@ -2099,6 +2099,8 @@ workflow(
     // The plan stage offers override or stop, not `continue`, when the loop stops: a plan the judge calls churn or "cannot tell" needs the owner's intent or a new plan, not another identical revise round; the owner can stop and re-run.
     // The plan loop. Round 0 is the first review. Each round: revise, agent-check intent, every reviewer. From the second round on (the first revise has run) the churn judge compares the latest round with the ones before.
     let blockers = blockersOf(agentCheckOutcome, agentCheckRefused, firstReplies, planText);
+    // A blocker at any point means the run stays with Michael from here on, even when a later round clears it.
+    if (blockers.length > 0) delegationEscalated = true;
     let lastReplies = firstReplies;
     let planStop = "";
     // The owner loop: `revise` at the approval sends the owner's reason to the planner and the plan goes through the same gate again. Round 0 keeps every step and ask name it always had; round k adds `-o<k>`.
@@ -2211,6 +2213,7 @@ workflow(
         agentCheckRefused = checkRefused;
         lastReplies = replies;
         blockers = blockersOf(check, checkRefused, replies, planText);
+        if (blockers.length > 0) delegationEscalated = true;
         const delta = yield* step(
           `plan-diff-r${n}`,
           { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
@@ -2369,9 +2372,9 @@ workflow(
               { value: "revise", description: "Needs changes: your reason goes to the planner for another round (comments on the page are not sent to it)", requireReason: true },
               { value: "stop", description: "Stop the run" },
             ],
-            // Clean: no blockers, no override, both reviewers passed, the intent check passed, and no earlier card of the run went to Michael.
+            // Clean: no blockers, no override, every reviewer on the seat roster passed, the intent check really ran and passed (a switched-off check is not a pass), and nothing earlier sent the run to Michael.
             delegate: {
-              clean: blockers.length === 0 && !intentOverride && lastRound.replies.length > 0 && lastRound.replies.every((r) => r.verdict === "pass") && agentCheckOutcome === "passed",
+              clean: blockers.length === 0 && !intentOverride && rosterPassed(seats.reviewers.map((r) => r.name), lastRound.replies) && agentCheckOutcome === "passed" && agentCheckDetail === "pass",
               grant: grantId,
               escalated: delegationEscalated,
               inputs: { intentFile: vouchFile || "", ownerIntentText: ownerIntentText || "", plan: artifact.path, planUrl: artifact.url || "", reviewWhere, verdictLine },
@@ -3145,6 +3148,8 @@ workflow(
           }),
         );
         lastStage = { stage: "checkin", verdict: gapReplies.length === 0 ? "pass" : "gaps" };
+        // A check-in that finds gaps, even ones a fix later closes, keeps the run with Michael.
+        if (gapReplies.length > 0) delegationEscalated = true;
         if (gapReplies.length === 0) {
           checkin = { state: "passed", head, reason: "" };
           lastCheckedHead = head;
@@ -3399,6 +3404,8 @@ workflow(
       adoptVerdicts = reviews.map((r) => ({ name: r.name, verdict: r.verdict }));
       lastStage = reviewersStage("diff-review", reviews);
       const allPassed = reviews.every((r) => r.verdict === "pass");
+      // A failed diff review, even one a repair later clears, keeps the run with Michael.
+      if (!allPassed) delegationEscalated = true;
       // An unreadable Plane key ends the run even when the other reviewers' findings could be declined: nothing clears on a deferral nobody checked. An adopt run keeps its own failed-review end.
       if (deferChecked.unverified.length > 0 && (allPassed || !isAdopt)) {
         return yield* endWith(

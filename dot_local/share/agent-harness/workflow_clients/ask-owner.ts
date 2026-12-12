@@ -89,6 +89,24 @@ export function delegateFacts(f: { clean: boolean; grant: string; escalated: boo
   return "";
 }
 
+/**
+ * True when every reviewer on the roster has a review in the list and every review in the list passed. A roster that is empty, not a list of names, or a reviews list that is
+ * missing a rostered reviewer gives false, so one passing reviewer never stands for the pair the seat file asks for. The roster is the run's own, never a count of two. Pure.
+ */
+export function rosterPassed(roster: unknown, reviews: unknown): boolean {
+  if (!Array.isArray(roster) || roster.length === 0 || !roster.every((n) => typeof n === "string" && n.trim() !== "")) return false;
+  if (!Array.isArray(reviews) || reviews.length === 0) return false;
+  const verdicts = new Map<string, string>();
+  for (const r of reviews) {
+    if (!r || typeof r !== "object" || typeof (r as any).name !== "string") return false;
+    const name = String((r as any).name).trim();
+    if (verdicts.has(name)) return false;
+    verdicts.set(name, String((r as any).verdict ?? ""));
+  }
+  if (![...verdicts.values()].every((v) => v === "pass")) return false;
+  return roster.every((n: string) => verdicts.get(n.trim()) === "pass");
+}
+
 /** The choices of a delegated card: the owner's choices minus `stop` and `hold`, plus `escalate`; every choice needs a reason. Pure. */
 export function deriveDelegatedChoices(choices: unknown): Array<{ value: string; description?: string; requireReason: true }> {
   const out: Array<{ value: string; description?: string; requireReason: true }> = [];
@@ -418,6 +436,8 @@ export function runEndNoticeText(workflow: string, run: string, r: { outcome: st
 
 /** The ask name prefix of a delegated card: `delegated-<gate>`. Its mover row is in gate-movers.json. */
 const DELEGATED_PREFIX = "delegated-";
+/** How long a delegated card waits for its judge before it falls through to the owner. */
+const JUDGE_WAIT = "30 minutes";
 
 /** The options askOwner takes. `delegate` is stripped before the card is opened. */
 export interface AskBase {
@@ -650,6 +670,9 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
           }
           const res = yield* Effect.promise(() => sendToThread(runCommand, target.threadId, delegatedNoticeText(name, delegate.grant, ctx.t3RunId ?? "")));
           if (!res.ok) row(ctx, "notify-failed", { ask: delegatedName, detail: res.detail, ...retryFields(res) });
+          // The same `ask-notified` row an owner card writes: the watchdog counts a paused run as a wait only when it exists, so a judge that never answers is seen as a wait, not a silent stall.
+          const found = gateMover(delegatedName, loadGateMovers(gateMoversPath()));
+          row(ctx, "ask-notified", { ask: delegatedName, notified: res.ok, threadId: target.threadId, threadIdSource: target.source, mover: found ? found.mover : null, linkCount: Array.isArray(askBase.links) ? askBase.links.length : 0 });
           return { ok: res.ok, detail: res.detail, ...cardFacts };
         }),
       );
@@ -660,7 +683,8 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
         title: `Delegated under grant ${delegate.grant}: read the grant words with \`ledger show grant ${delegate.grant}\`\n${askBase.title}`,
         ...(askBase.links ? { links: askBase.links } : {}),
         choices,
-        ...(askBase.timeout !== undefined ? { timeout: askBase.timeout } : {}),
+        // A judge that never answers (a suspended session, a lost notice) must not hold the run for ever: after the wait the card falls through to Michael, and the run stays escalated.
+        timeout: askBase.timeout !== undefined ? askBase.timeout : JUDGE_WAIT,
         data: { grant: delegate.grant, gate: name, ownerChoices: askBase.choices ?? null, inputs: delegate.inputs },
       };
       const answer = yield* T3.ask(delegatedName, card);

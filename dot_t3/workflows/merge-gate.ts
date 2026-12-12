@@ -25,9 +25,10 @@ import * as timers from "node:timers/promises";
 import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, rosterPassed, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { acceptReviews } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -749,6 +750,7 @@ workflow(
     const kitIntentText = typeof record.intentText === "string" ? record.intentText : "";
     // The check's outcome, for the judge's clean fact at approve-merge ("passed" only when the check ran and passed).
     let checkPlanOutcome = "";
+    let checkPlanDetail = ""; // the check's outcome word: only `pass` counts for a delegated card, never `skipped-off`
     if (gateIntentFile || kitIntentText) {
       const intentFile = gateIntentFile;
       const intent = yield* step(
@@ -782,6 +784,7 @@ workflow(
         return yield* blockWith("intent-file-missing", intent.detail);
       }
       checkPlanOutcome = intent.outcome;
+      checkPlanDetail = intent.detail;
       if (isIntentRefusal(intent)) {
         return yield* blockWith("plan-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "plan-blocked");
       }
@@ -831,14 +834,16 @@ workflow(
             { value: "merge", description: `Checks passed (${prInfo.detail}) — ${method} and merge now` },
             { value: "hold", description: "Hold merge for changes", requireReason: true },
           ],
-          // Clean (the stage-2 design): a completed change record with both reviews passed, a check-in not signed off, no overrides, not escalated, a grant, and the intent check passed.
+          // Clean (the stage-2 design): a completed change record with every rostered review passed, a check-in not signed off, no overrides, not escalated, a grant, and the intent check passed.
           // A kit run never qualifies: its record has no escalation history. An inline intent never qualifies either: it has no intent file, and its text sits on the record
           // (`approvedIntentText`, and `intentText` on an adopt record). The check still runs on that inline text, so a passed check does not rule it out by itself.
           delegate: (() => {
-            const reviewsPass = Array.isArray(record.reviews) && record.reviews.length > 0 && record.reviews.every((r: any) => r && r.verdict === "pass");
+            // Every reviewer on the run's roster passed. The record's own roster (`expectedReviewers`) when it has one; an adopt record has none, so the seat file's current reviewers.
+            const roster = Array.isArray(record.expectedReviewers) && record.expectedReviewers.length > 0 ? record.expectedReviewers : (() => { try { return loadSeatModels().reviewers.map((r) => r.name); } catch { return []; } })();
+            const reviewsPass = rosterPassed(roster, record.reviews);
             const grant = typeof record.grant === "string" ? record.grant.trim() : "";
             const inlineIntent = [record.approvedIntentText, record.intentText].some((t: unknown) => typeof t === "string" && t.trim() !== "");
-            const clean = record.outcome === "completed" && reviewsPass && record.checkin?.state !== "signed-off" && !record.intentOverride && !record.closeoutOverride && record.escalated === false && grant !== "" && !record.kitRun && !payload.kitRun && checkPlanOutcome === "passed" && Boolean(gateIntentFile) && !inlineIntent;
+            const clean = record.outcome === "completed" && reviewsPass && record.checkin?.state !== "signed-off" && !record.intentOverride && !record.closeoutOverride && record.escalated === false && grant !== "" && !record.kitRun && !payload.kitRun && checkPlanOutcome === "passed" && checkPlanDetail === "pass" && Boolean(gateIntentFile) && !inlineIntent;
             owner.delegation = { grant: grant || null, isEscalated: () => record.escalated !== false, markEscalated: () => {} };
             return { clean, grant, escalated: record.escalated !== false, inputs: { prUrl: payload.prUrl, changeRecord: payload.changeRecord ?? "", intentFile: gateIntentFile || "", recordHasIntentText: Boolean(record.approvedIntentText), reviews: Array.isArray(record.reviews) ? record.reviews.map((r: any) => ({ name: r?.name, verdict: r?.verdict })) : [] } };
           })(),

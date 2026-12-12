@@ -947,10 +947,30 @@ same(card.links, ownerOpts.links, 'the owner card links are kept');
 same(card.choices.map((c) => c.value), ['approve', 'revise', 'escalate'], 'stop is dropped and escalate added');
 same(card.choices.every((c) => c.requireReason === true), true, 'every choice needs a reason');
 same([card.data.grant, card.data.gate, card.data.inputs.plan], ['56', 'approve-plan', 'p.md'], 'the card data names the grant, the gate and the inputs');
+same(card.timeout, '30 minutes', 'the delegated card has its own wait, so a silent judge falls through to the owner');
+const notified = wrapperRows().filter((r) => r.outcome === 'ask-notified' && r.ask === 'delegated-approve-plan');
+same(notified.length, 1, 'the delegated card writes one ask-notified row, so the watchdog counts the wait');
+same([notified[0].notified, notified[0].threadId], [true, 'coord-thread'], 'the row says the notice was delivered to the Coordinator thread');
 same(esc.flag, false, 'a judge go does not escalate the run');
 const row = answered().pop();
 same([row.ask, row.answeredBy, row.fallthrough, row.delegated, row.grant, row.t3RunId], ['delegated-approve-plan', 'judge', null, true, '56', 'T1'], 'the row');
 same(row.reason, 'Matches grant 56: the plan is in scope.', 'the reason is on the row');
+""")
+
+    def test_a_roster_passes_only_when_every_rostered_reviewer_has_one_passing_review(self):
+        scenario("roster-passed", DELEGATE_SETUP + r"""
+const ok = (n) => ({ name: n, verdict: 'pass' });
+const rp = aoMod.rosterPassed;
+same(rp(['opus', 'neon'], [ok('opus'), ok('neon')]), true, 'both rostered reviewers passed');
+same(rp(['opus'], [ok('opus')]), true, 'a roster of one is one review, not a count of two');
+same(rp(['opus', 'neon'], [ok('opus')]), false, 'one passing review does not stand for the pair');
+same(rp(['opus', 'neon'], [ok('opus'), { name: 'neon', verdict: 'fail' }]), false, 'a failing review');
+same(rp(['opus', 'neon'], [ok('opus'), ok('opus')]), false, 'the same reviewer twice is not two reviewers');
+same(rp(['opus'], [ok('opus'), { name: 'astra', verdict: 'fail' }]), false, 'an unrostered review that failed still blocks');
+same(rp([], [ok('opus')]), false, 'an empty roster');
+same(rp(undefined, [ok('opus')]), false, 'no roster');
+same(rp(['opus'], []), false, 'no reviews');
+same(rp(['opus', 'neon', 'astra'], [ok('opus'), ok('neon')]), false, 'a third rostered reviewer with no review');
 """)
 
     def test_a_card_of_a_run_with_no_t3_run_id_goes_to_the_owner_with_no_notice_and_no_ledger_read(self):

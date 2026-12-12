@@ -720,8 +720,8 @@ resetGh();
 const dlgKeepLedger = process.env.LEDGER_BIN;
 process.env.LEDGER_BIN = fakeBin('ledger-active', "echo '[active] grant 56: GRANT WORDS'");
 script.store.set('standing-delegation', 'on');
-const dlgRun = async (record) => {
-  setIntentMode('pass'); clearMerges(); asks.length = 0;
+const dlgRun = async (record, mode = 'pass') => {
+  setIntentMode(mode); clearMerges(); asks.length = 0;
   script.answer = (n) => (n === 'delegated-approve-merge' ? { choice: 'merge', reason: 'Grant 56 covers this merge.' } : { choice: 'merge', reason: '' });
   const res = (await runAsync('merge-gate', { project: '/tmp', prUrl: SPR, changeRecord: record })).result;
   const answered = logRows().filter((r) => r.stage === 'ask-owner' && r.outcome === 'ask-answered' && r.run === SPR).pop();
@@ -737,8 +737,8 @@ same(fileRun.asked, ['delegated-approve-merge'], 'a real intent file and no inli
 same([fileRun.answered.ask, fileRun.answered.delegated, fileRun.answered.fallthrough], ['delegated-approve-merge', true, null], 'the judge answered the delegated card');
 same([fileRun.res.merged, fileRun.res.outcome], [true, 'merged'], 'the judge merge goes ahead');
 // Each record below is a merge the judge would be offered, but for the one thing it lacks (merge-gate.ts, the `clean` fact of approve-merge). Each one keeps the card with the owner, and the row says unclean.
-const keepsWithOwner = async (what, record) => {
-  const run = await dlgRun(record);
+const keepsWithOwner = async (what, record, mode = 'pass') => {
+  const run = await dlgRun(record, mode);
   same([run.asked, run.answered.ask, run.answered.delegated, run.answered.fallthrough], [['approve-merge'], 'approve-merge', false, 'unclean'], `${what}: the merge card stays with the owner, not the judge`);
 };
 const dlgBase = { grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) };
@@ -748,6 +748,14 @@ await keepsWithOwner('a kit run (the record names one)', writeRecord({ ...dlgBas
 await keepsWithOwner('a record that says it was escalated', writeRecord({ ...dlgBase, escalated: true }));
 await keepsWithOwner('a record with no grant', writeRecord({ escalated: false, intentFile, intentSha: dlgBase.intentSha }));
 await keepsWithOwner('a record with no intent file named', writeRecord({ grant: '56', escalated: false }));
+// Both reviewers: the roster is the record's own list (or, for a record with none, the seat file's), never a count. One passing review does not stand for the pair.
+await keepsWithOwner('only one of the two rostered reviewers has a review (the record has no roster, so the seat file decides)', writeRecord({ ...dlgBase, reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }] }));
+await keepsWithOwner('the record names a third reviewer that has no review', writeRecord({ ...dlgBase, expectedReviewers: ['opus', 'neon', 'astra'] }));
+await keepsWithOwner('the same reviewer twice', writeRecord({ ...dlgBase, reviews: [{ name: 'opus', verdict: 'pass', text: 'a' }, { name: 'opus', verdict: 'pass', text: 'b' }] }));
+const rosterOk = await dlgRun(writeRecord({ ...dlgBase, expectedReviewers: ['opus', 'neon'] }));
+same(rosterOk.asked, ['delegated-approve-merge'], 'a record whose own roster is both reviewers and both passed: the judge is offered the merge');
+// A switched-off intent check never ran: it is not a pass, so the merge goes to the owner.
+await keepsWithOwner('the intent check is switched off (skipped-off)', writeRecord({ ...dlgBase }), 'skipped-off');
 // a triaged record whose review failed: its triage clears the finding, so the record is accepted, but a review did not pass. The head is the fixture's, so its triage refs match.
 const TRIAGED = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tests/t3-workflows/fixtures/finding-triage-record.json'), 'utf8'));
 setGh({ pr: { headRefOid: TRIAGED.head } });
@@ -1738,6 +1746,7 @@ const judgeYes = { choice: 'approve', reason: 'Grant 56 covers this plan.' };
 const overrideIt = { choice: 'override', reason: 'owner accepts the open point' };
 const reviseIt = { choice: 'revise', reason: 'make step 2 smaller' };
 const NO_SUMMARY = 'A plan with no four-label summary.';
+const GAPS_TEXT = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1';
 // (b) each case: the card stays with the owner. The judge is never offered a card, and the approve-plan row says it was not clean.
 const ownerKeeps = (what, p, want) => {
   same(askNames(), want, `(b) ${what}: the questions asked`);
@@ -1788,6 +1797,42 @@ script.answer = () => 'approve';
 p = changePayload(repo, { bar: 'shared', grant: '56' });
 r = await done(p);
 ownerKeeps('the intent check did not run (no owner intent)', p, ['approve-plan']);
+
+// (e) the intent check is switched off (`skipped-off`): it never ran, so the plan is not clean even though nothing blocks it.
+reset();
+setIntentMode('skipped-off');
+script.answer = () => 'approve';
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+ownerKeeps('the intent check was switched off (skipped-off), not passed', p, ['approve-plan']);
+setIntentMode('pass');
+
+// (f) a reviewer fails the plan, the planner repairs it with no owner card, and the next round is clean. The run still carries that blocker: its card goes to Michael, and the row says escalated.
+reset();
+scripted({ 'explore-and-plan': validPlan('PLAN-V1'), 'revise-plan-r1': validPlan('PLAN-V2-REVISED'), 'plan-check-neon': (n) => (n === 'plan-check-neon' ? 'VERDICT: FAIL\nthe plan misses X' : passReply(n)) });
+script.answer = () => 'approve';
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+same(askNames(), ['approve-plan'], '(f) a blocker that a repair cleared: only the plan card is asked, and the owner gets it');
+same(asks.filter((a) => a.name.startsWith('delegated-')).length, 0, '(f) the judge was offered no card');
+same(triple(rowOf(p.name, 'approve-plan')), ['approve-plan', false, 'escalated'], '(f) the row says the run had escalated');
+same(recordOf(r.result).escalated, true, '(f) the record says escalated');
+
+// (g) a check-in that finds gaps, and a diff review that fails, each repaired by the builder with no owner card: the record says escalated, so the merge card goes to Michael.
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-c1-opus': GAPS_TEXT, 'fix-gaps-f1': writes('b.txt') });
+script.answer = () => 'approve';
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+same(r.result.outcome, 'completed', '(g) a check-in gap fixed at once: the run completes');
+same(recordOf(r.result).escalated, true, '(g) a check-in that found gaps leaves the record escalated');
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon-f1': 'VERDICT: FAIL\nneeds more', 'fix-review-f2': writes('c.txt') });
+script.answer = () => 'approve';
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+same(r.result.outcome, 'completed', '(g) a failed diff review fixed at once: the run completes');
+same(recordOf(r.result).escalated, true, '(g) a failed diff review leaves the record escalated');
 
 // (c) Michael answers one plan card herself (a reviewer fails until then, so the first card is not clean and he answers revise). The next round is clean, but its card
 // is never offered to the judge: the run is escalated and stays with him.
