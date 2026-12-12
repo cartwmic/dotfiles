@@ -265,6 +265,55 @@ class PinnedInstall(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.versions / PIN / ".verified-by-install_t3").exists())
 
+    # The pod runs the build service-state.json names (the service launcher reads it), so the pin has to move that file too.
+    def state(self, active, **more):
+        path = self.home / ".t3/runtime/service-state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"protocol": 4, "activeVersion": active, **more}))
+        return path
+
+    def test_the_pin_moves_the_build_the_launcher_runs_and_keeps_the_old_file(self):
+        path = self.state("0.1.9")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text()), {"protocol": 4, "activeVersion": PIN})
+        self.assertEqual(json.loads(path.with_name(f"service-state.json.before-{PIN}").read_text())["activeVersion"], "0.1.9")
+        self.assertIn(f"moved from 0.1.9 to {PIN}", r.stdout)
+
+    def test_a_pod_already_on_the_pin_still_gets_its_state_file_moved(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        path = self.state("0.1.9", update={"id": "x", "status": "committed"})
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.installed(), [f"installer version={PIN}"])   # nothing installed again
+        self.assertEqual(json.loads(path.read_text()), {"protocol": 4, "activeVersion": PIN})   # the finished update record is dropped
+
+    def test_a_state_file_already_on_the_pin_is_not_rewritten(self):
+        path = self.state(PIN)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(path.with_name(f"service-state.json.before-{PIN}").exists())
+
+    def test_a_state_file_newer_than_the_pin_is_never_moved_back(self):
+        newer = "0.1.10-nightly.20261117.4900"
+        path = self.state(newer)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], newer)
+        self.assertIn("newer than the pin", r.stdout)
+
+    def test_a_state_file_with_an_update_in_flight_is_left_alone(self):
+        path = self.state("0.1.9", update={"id": "x", "status": "downloading"})
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], "0.1.9")
+        self.assertIn("update in flight", r.stdout)
+
+    def test_a_pod_with_no_state_file_gets_none_made(self):
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.home / ".t3/runtime/service-state.json").exists())
+
     def test_a_pod_already_on_the_pin_downloads_and_installs_nothing(self):
         self.assertEqual(self.run_script().returncode, 0)
         self.calls.write_text("")

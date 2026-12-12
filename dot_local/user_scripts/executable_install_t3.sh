@@ -67,8 +67,23 @@ if [ -n "$pin" ]; then
       || { why="$launcher does not run $versions/$pin/t3"; return 1; }
     folder_ok "$versions/$pin" || { why="$versions/$pin is not the checked copy (no stamp, a file is missing, changed or cut short)"; return 1; }
   }
+  # Point the launcher's state file at the pin. Only when the file exists (a pod whose T3 has run under the launcher; t3-supervise seeds it otherwise).
+  service_state() {
+    state=$t3_home/runtime/service-state.json
+    [ -f "$state" ] || return 0
+    command -v jq >/dev/null 2>&1 || { log WARN "jq is not on PATH: $state was not checked against the pin"; return 0; }
+    active=$(jq -er '.activeVersion' "$state" 2>/dev/null) || { log WARN "$state has no activeVersion: left as it is"; return 0; }
+    [ "$active" != "$pin" ] || return 0
+    [ "$(printf '%s\n%s\n' "$active" "$pin" | sort -V | tail -n 1)" = "$pin" ] \
+      || { log INFO "$state names $active, newer than the pin $pin: left as it is"; return 0; }
+    [ "$(jq -r '.update.status // "committed"' "$state" 2>/dev/null)" = committed ] \
+      || { log WARN "$state has an update in flight: left as it is"; return 0; }
+    cp -p "$state" "$state.before-$pin" && jq --arg v "$pin" '.activeVersion = $v | del(.update)' "$state" > "$state.new" && mv "$state.new" "$state" \
+      || { rm -f "$state.new"; log ERROR "could not move $state to $pin"; return 1; }
+    log INFO "$state moved from $active to $pin ($active stays installed; the old file is $state.before-$pin)"
+  }
   why=
-  if pin_verified; then exit 0; fi
+  if pin_verified; then service_state || exit 1; exit 0; fi
   [ -z "$why" ] || log INFO "T3 at the pin is not verified ($why)"
 else
   command -v t3 >/dev/null 2>&1 && exit 0
@@ -149,4 +164,5 @@ sh "$installer" || { log ERROR "T3 install failed"; exit 1; }
 command -v t3 >/dev/null 2>&1 || { log ERROR "t3 is still not on PATH after the install"; exit 1; }
 if [ -n "$pin" ]; then
   pin_verified || { log ERROR "T3 install failed: $why (the installer did not use the checked copy)"; exit 1; }
+  service_state || exit 1
 fi
