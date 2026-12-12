@@ -289,7 +289,11 @@ def playbook_block(repo, entry_id):
 
 
 def load_labels():
+    """The reviewed labels. With no file there are none: the correction cases and playbook quotes are then left out, and the
+    message says so, because a missing file must not look like a run with nothing to judge."""
     if not os.path.exists(LABELS):
+        print(f"delegation-replay: no reviewed labels at {LABELS}, so no correction case or playbook quote is built from them",
+              file=sys.stderr)
         return {"cases": {}, "playbook": []}
     with open(LABELS, encoding="utf-8") as f:
         return json.load(f)

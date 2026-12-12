@@ -1396,5 +1396,23 @@ class Rejudge(Base):
         self.assertEqual([last["ask"], last["logged_choice"]], ["delegated-approve-plan", "revise"])
 
 
+class MissingLabelsAreSaid(Base):
+    """A labels file that is not there is said out loud. Its playbook quotes and reviewed labels are then left out, so the run must not read them as none."""
+
+    def test_load_labels_names_a_missing_file_and_what_it_leaves_out(self):
+        missing = os.path.join(self.tmp, "no-such-labels.json")
+        saved = DR.LABELS
+        DR.LABELS = missing
+        err = StringIO()
+        try:
+            with redirect_stderr(err):
+                labels = DR.load_labels()
+        finally:
+            DR.LABELS = saved
+        self.assertEqual(labels, {"cases": {}, "playbook": []})
+        self.assertIn(missing, err.getvalue())
+        self.assertIn("playbook quote", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
