@@ -27,7 +27,7 @@ class Force5mBinaryTest(unittest.TestCase):
             version = "(version unknown)"
         self.assertGreater(count(binary, NAME), 0,
             "Claude Code %s (%s) no longer contains %s. seat-reviewer sets it for 5-minute prompt cache writes. Check how this version picks the cache "
-            "lifetime (settings promptCacheTtl, env CLAUDE_CODE_PROMPT_CACHE_TTL), then replace the variable in modify_settings.json.tmpl and the reviewer "
+            "lifetime (settings promptCacheTtl, env CLAUDE_CODE_PROMPT_CACHE_TTL), then replace the variable in modify_private_settings.json.tmpl and the reviewer "
             "test in test_t3_hub.py." % (version, binary, NAME.decode()))
 
 

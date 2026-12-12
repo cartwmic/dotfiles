@@ -45,7 +45,7 @@ class FizzyGroveBinaryTest(unittest.TestCase):
         self.assertGreater(count(binary, NAME), 0,
             "Claude Code %s (%s) no longer contains %s. The T3 instances set it so a call skipped by T3's interrupt says 'Nothing refused it' "
             "instead of 'The user doesn't want to take this action'. Re-check how this version words that skip (the coordinator repo fix-false-decline notes, "
-            "dotfiles PR for CLAUDE_CODE_FIZZY_GROVE), then remove the variable from modify_settings.json.tmpl or replace it." % (version, binary, NAME.decode()))
+            "dotfiles PR for CLAUDE_CODE_FIZZY_GROVE), then remove the variable from modify_private_settings.json.tmpl or replace it." % (version, binary, NAME.decode()))
         self.assertGreater(count(binary, HONEST_TEXT), 0,
             "Claude Code %s (%s) no longer contains the 'Nothing refused it' skip text that %s selects." % (version, binary, NAME.decode()))
 
