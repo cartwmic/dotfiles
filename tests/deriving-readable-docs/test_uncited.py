@@ -108,11 +108,12 @@ class UncitedTest(unittest.TestCase):
             make(d, repo, files, **work)
             return run(d, repo, "--uncited")
 
-    def test_an_uncited_doc_file_and_an_uncited_code_file_are_listed_docs_first_and_a_cited_file_is_not(self):
+    def test_an_uncited_file_with_surfaces_comes_first_then_docs_by_size_then_code_and_a_cited_file_is_not(self):
         code, out, err = self.uncited()
         self.assertEqual(code, 0, err)
         files, _ = blocks(out)
-        self.assertEqual(files, ["CONTRACT.md", "docs/guide.md", "docs/quote.md", "docs/spec/api.md", "tests/README.md", "scripts2/x.py", "src/util.py"])
+        # rank_files: src/util.py has one surfaces.json row; the docs follow by size (quote > CONTRACT > guide > api), then the code
+        self.assertEqual(files, ["src/util.py", "docs/quote.md", "CONTRACT.md", "docs/guide.md", "docs/spec/api.md", "tests/README.md", "scripts2/x.py"])
         self.assertNotIn("src/cli.py", files)
         self.assertNotIn("README.md", files)
 
@@ -267,6 +268,116 @@ class UncitedTest(unittest.TestCase):
                 self.assertEqual(code, 2, extra)
                 self.assertIn("--uncited writes no guide", err)
         self.assertFalse(Path(self.state, "deriving-readable-docs", "log.jsonl").exists())
+
+    def bulk(self, n):
+        files = dict(REPO)
+        for i in range(n):
+            files["docs/bulk%03d.md" % i] = "# Bulk\n\nLine %d.\n" % i
+        return files
+
+    def test_gap_budget_400_prints_40_paths_and_200_prints_20_with_the_cap_line_on_stderr(self):
+        for budget, keep in (("400", 40), ("200", 20)):
+            with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
+                make(d, repo, self.bulk(60))
+                code, out, err = run(d, repo, "--uncited", "--gap-budget", budget)
+                self.assertEqual(code, 0, err)
+                files, _ = blocks(out)
+                self.assertEqual(len(files), keep)
+                self.assertRegex(err, r"^Cap: kept %d of \d+ files \(gap budget %s\)\n$" % (keep, budget))
+
+    def test_with_the_cap_stdout_keeps_block_one_then_a_blank_line_then_block_two(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
+            make(d, repo, self.bulk(12))
+            code, out, err = run(d, repo, "--uncited")
+            full_files, full_surfaces = blocks(out)
+            code, capped, err = run(d, repo, "--uncited", "--gap-budget", "100")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(capped, "\n".join(full_files[:10]) + "\n" + ("\n" + "\n".join(full_surfaces) + "\n" if full_surfaces else ""))
+            self.assertIn("Cap: kept 10 of %d files" % len(full_files), err)
+            self.assertNotIn("Cap:", capped)
+
+    def test_the_runlog_keeps_the_full_uncapped_list_when_block_one_is_cut(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
+            make(d, repo, self.bulk(60))
+            code, out, err = run(d, repo, "--uncited", "--gap-budget", "400")
+            row = self.log()[-1]
+            self.assertEqual((row["action"], row["outcome"], row["cap"], row["capped"]), ("assemble-uncited", "ok", 40, True))
+            self.assertEqual(row["block1_count"], len(row["block1_files"]))
+            self.assertGreater(row["block1_count"], 40)
+            self.assertEqual(len(blocks(out)[0]), 40)
+            _, full_out, _ = run(d, repo, "--uncited")
+            self.assertEqual(row["block1_files"], blocks(full_out)[0])
+
+    def test_without_a_cap_the_runlog_says_no_cap_and_not_capped(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
+            make(d, repo)
+            run(d, repo, "--uncited")
+            row = self.log()[-1]
+            self.assertEqual((row["cap"], row["capped"]), (None, False))
+
+    def test_gap_budget_exits_2_without_uncited_on_a_non_integer_under_10_or_with_no_value(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
+            make(d, repo)
+            for extra in (["--gap-budget", "400"], ["--uncited", "--gap-budget", "x40"], ["--uncited", "--gap-budget", "9"], ["--uncited", "--gap-budget"]):
+                code, out, err = run(d, repo, *extra)
+                self.assertEqual(code, 2, extra)
+                self.assertEqual(out, "")
+                self.assertIn("--gap-budget N needs --uncited", err)
+
+    def test_rank_files_puts_the_most_surfaces_first_then_docs_then_larger_then_path(self):
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import assemble
+        finally:
+            sys.path.remove(str(SCRIPTS))
+        with tempfile.TemporaryDirectory() as repo:
+            write_all(repo, {"src/a.py": "x\n", "src/b.py": "x" * 50 + "\n", "src/c.py": "x" * 30 + "\n", "docs/z.md": "z\n", "docs/y.md": "y\n"})
+            rows = [{"file": "src/b.py"}, {"file": "./src/b.py"}, {"file": "src/c.py"}]
+            ranked = assemble.rank_files(repo, ["docs/z.md", "docs/y.md", "src/a.py", "src/b.py", "src/c.py"], rows)
+            self.assertEqual(ranked, ["src/b.py", "src/c.py", "docs/y.md", "docs/z.md", "src/a.py"])
+
+
+class LintBriefCapTest(unittest.TestCase):
+    def setUp(self):
+        state = tempfile.TemporaryDirectory(prefix="state-")
+        self.addCleanup(state.cleanup)
+        self.state = state.name
+        patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.state})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def log(self):
+        return [json.loads(l) for l in Path(self.state, "deriving-readable-docs", "log.jsonl").read_text().splitlines()]
+
+    def lint(self, n, *extra, lead=()):
+        paths = ["docs/p%03d.md" % i for i in range(n)]
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
+            write_all(repo, {p: "x\n" for p in paths})
+            brief = Path(d, "brief.md")
+            brief.write_text("Files:\n" + "\n".join("- %s" % p for p in paths) + "\n")
+            r = inproc.run(str(SCRIPTS / "lint_brief.py"), *lead, str(brief), repo, *extra)
+            return r.returncode, r.stdout + r.stderr
+
+    def test_over_the_cap_fails_and_at_the_cap_passes_and_each_run_is_logged(self):
+        code, out = self.lint(41, "--max-files", "40")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL files: 41 paths, over the cap 40", out)
+        self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["files"], self.log()[-1]["max_files"]), ("failed", 41, 40))
+        code, out = self.lint(40, "--max-files", "40")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["files"]), ("ok", 40))
+
+    def test_without_max_files_the_brief_is_not_capped_and_a_bad_value_is_refused_and_logged(self):
+        code, out = self.lint(41)
+        self.assertEqual(code, 0, out)
+        code, out = self.lint(3, "--max-files", "x")
+        self.assertEqual(code, 2)
+        self.assertEqual((self.log()[-1]["script"], self.log()[-1]["outcome"]), ("lint_brief.py", "refused"))
+
+    def test_max_files_before_the_brief_still_reads_and_names_the_brief(self):
+        code, out = self.lint(41, lead=("--max-files", "40"))
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"brief\.md:2: FAIL files: 41 paths, over the cap 40")
 
 
 if __name__ == "__main__":

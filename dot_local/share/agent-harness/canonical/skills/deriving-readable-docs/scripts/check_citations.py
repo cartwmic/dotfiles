@@ -78,6 +78,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
 sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
 import early_exits  # noqa: E402
+from markers import blank_markers  # noqa: E402
 from claims import (SAYS_SOURCE, SPAN, TAG, claims, doc_lines, line_items, prose_sentences, says_source, sentences, split_lines, strip_code, untagged_glossary_lines, word_count, words_of)  # noqa: E402
 
 WINDOW = 5  # lines each side of a cited range (sweep in the commit message)
@@ -548,7 +549,7 @@ def main(argv):
         return 2
     doc, repo = args
     with open(doc, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+        text = blank_markers(f.read())  # a coverage file's placement markers are no prose, no word and no claim
     if opts.get("--sheet"):
         sheet(text, os.path.realpath(repo))
         return 0

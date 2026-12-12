@@ -253,11 +253,12 @@ def appendix_problems(text, repo):
     return unstamped, dups
 
 
-def stamp_text(text):
+def stamp_text(text, avoid=()):
     """(new_text, stamped): give each prose line of a section file that has no id one, at its end: `[A4.3f9a]`, the section number from the nearest `## A<n>`
     heading, then four hex digits taken from the line, moved on until they differ from every id already in the file. Lines that have an id are left alone;
-    headings, fenced code, printed blocks and table rows are not prose lines. Raises ValueError when prose comes before the first `## A<n>` heading."""
-    lines, taken, sec, stamped = split_lines(text), set(TAG.findall(text)), None, 0
+    headings, fenced code, printed blocks and table rows are not prose lines. `avoid` holds tags (`[A4.3f9a]`) that no new line may take, such as the ids of
+    another file the merged lines will sit beside. Raises ValueError when prose comes before the first `## A<n>` heading."""
+    lines, taken, sec, stamped = split_lines(text), set(TAG.findall(text)) | set(avoid), None, 0
     for n, line, header, heading in doc_lines(text):
         if heading:
             m = re.match(r"#+\s+A(\d+)\b", line)

@@ -2,7 +2,7 @@
 """Join the parts of a guide into one GUIDE.md, print its header and evidence block, and list the appendix sentences for the front writer.
 
 usage: assemble.py <work> <repo> [-o GUIDE.md] [--clean] [--index] [--date YYYY-MM-DD]
-       assemble.py <work> <repo> --uncited
+       assemble.py <work> <repo> --uncited [--gap-budget N]
 
 <work> holds the parts, by name:
   part1.md          the front writer's text: `## ` sections only; assemble adds the `# Part 1: In plain English` heading
@@ -22,7 +22,7 @@ read it as claims or count it as words.
 --index prints every appendix line as `A4.3f9a | sentences` (the id the line carries, citations taken out with the space before a stop or comma) and writes nothing: it is what the front writer tags from.
 --uncited writes no guide and needs no part1.md (alone: with -o, --clean or --index it is a usage error). It reads the section drafts A3.md, A4.md and on (not GUIDE.md, not the printed
           A1, A2 and A-last), surfaces.json, and scout.resolved and not-read.txt when present, and prints two blocks and nothing else:
-            1. the files no draft cites a line in, repo-relative, one a line, docs (.md .mdx .rst .txt) first and then code, each sorted: the gap writer's brief takes it under `Files:`. Candidates are the
+            1. the files no draft cites a line in, repo-relative, one a line, ranked by rank_files (most surfaces.json rows first, then docs before code, then larger first, then by path): the gap writer's brief takes it under `Files:`. With `--gap-budget N` (N words, 10 or more; needs --uncited) only the first N // 10 paths are printed, and `Cap: kept K of M files` goes to stderr; the full list stays in the runlog record. Candidates are the
                repo's tracked files. Left out: binary, over 800 KB, empty, lockfiles, generated files (*.min.js, *.map, *_pb2.py, *.pb.go, *.generated.*, or @generated, `Code generated`
                or DO NOT EDIT in the first 5 lines), snapshot docs (a line in the first 10 that starts `Snapshot of ... Not maintained`), docs/snapshots/, and what not-read.txt names (a
                folder name matches by whole path part). A test or fixture file (surfaces.py's TEST) is counted but not printed; a doc by extension counts as one only under a
@@ -230,8 +230,25 @@ def surface_rows(work, rows):
     return out
 
 
+GAP_WORDS_PER_FILE = 10  # the gap writer's Files list: one path a 10 budget words
+
+
+def rank_files(repo, files, rows):
+    """The files of block 1, most surfaces.json rows first, then docs before code, then larger first (bytes), then by path."""
+    rows_of = {}
+    for r in rows:
+        f = posixpath.normpath(r["file"])
+        rows_of[f] = rows_of.get(f, 0) + 1
+
+    def key(f):
+        full = os.path.join(repo, f)
+        size = os.path.getsize(full) if os.path.isfile(full) else 0
+        return (-rows_of.get(f, 0), 0 if DOC_FILE.search(f) else 1, -size, f)
+    return sorted(files, key=key)
+
+
 def uncited(work, repo):
-    """(files, surfaces, counts): the files no draft cites a line in and the surfaces no draft covers, as the --uncited text of assemble.py describes."""
+    """(files, surfaces, counts): the files no draft cites a line in, ranked by rank_files, and the surfaces no draft covers, as the --uncited text of assemble.py describes."""
     secs = sections(work)
     path = os.path.join(work, "surfaces.json")
     if not os.path.isfile(path):
@@ -251,7 +268,7 @@ def uncited(work, repo):
             left.append("%s | %s | %s:%d" % (kind, name, f, line))
     counts = {"candidate_files": len(cands), "cited_files": len(cited), "uncited_files": len(docs) + len(code), "uncited_doc_files": len(docs), "uncited_code_files": len(code),
               "uncited_test_files": sum(1 for f, is_test in cands.items() if f not in cited and is_test), "surfaces": len(surfaces), "uncited_surfaces": len(left), "draft_sections": len(secs)}
-    return docs + code, left, counts
+    return rank_files(repo, docs + code, rows), left, counts
 
 
 def clean(text):
@@ -265,12 +282,14 @@ def clean_path(out):
 
 
 def main(argv):
-    args, out, flags, date, it = [], None, set(), datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"), iter(argv[1:])
+    args, out, flags, date, gap, it = [], None, set(), datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"), None, iter(argv[1:])
     for a in it:
         if a == "-o":
             out = next(it, None)
         elif a == "--date":
             date = next(it, None)
+        elif a == "--gap-budget":
+            gap = next(it, "")  # a missing value is "" and is refused below
         elif a in ("--clean", "--index", "--uncited"):
             flags.add(a)
         else:
@@ -281,6 +300,9 @@ def main(argv):
     if "--uncited" in flags and (len(flags) > 1 or out is not None):
         print("--uncited writes no guide: it takes no -o, --clean or --index", file=sys.stderr)
         return 2
+    if gap is not None and ("--uncited" not in flags or not re.fullmatch(r"\d+", gap) or int(gap) < GAP_WORDS_PER_FILE):
+        print("--gap-budget N needs --uncited, and N is a whole number of words, 10 or more", file=sys.stderr)
+        return 2
     work, repo = args[0], os.path.realpath(args[1])
     if "--uncited" in flags:
         try:
@@ -289,10 +311,14 @@ def main(argv):
             print(e, file=sys.stderr)
             log_run("assemble.py", "assemble-uncited", "refused", reason=str(e))
             return 1
-        lines = files + ([""] + left if left else [])
+        cap = int(gap) // GAP_WORDS_PER_FILE if gap is not None else None
+        shown = files if cap is None else files[:cap]
+        if gap is not None:
+            print("Cap: kept %d of %d files (gap budget %s)" % (len(shown), len(files), gap), file=sys.stderr)
+        lines = shown + ([""] + left if left else [])
         if lines:
             print("\n".join(lines))
-        log_run("assemble.py", "assemble-uncited", "ok", **counts)
+        log_run("assemble.py", "assemble-uncited", "ok", **counts, block1_files=files, block1_count=len(files), cap=cap, capped=len(shown) < len(files))
         return 0
     action = "assemble-index" if "--index" in flags else "assemble"
     try:
