@@ -257,6 +257,8 @@ def main(argv):
 
 
 PLAIN_USAGE = "usage: scripts/test-changed --plain [--slow] [BASE]   |   scripts/test-changed --commands FOLDER..."
+# Docs that no suite reads: a changed one that select() did not place is not "unmapped". A change of only these selects nothing and refuses `empty`.
+DOCS_ONLY = ("docs/plans/", "tests/README.md")
 # Pool suites that need a tool scripts/ci-suite does not set up (ci-linux.sh installs it): run by the full check only.
 NEEDS_FULL_SETUP = ("tests/agent-desktop",)
 
@@ -325,6 +327,7 @@ def plain_run(base, slow):
     suites, apart = ci_commands(runner_text)
     folders, why, unplaced = select(changed, suites, apart)
     shared, unmapped = refusals(changed, unplaced)
+    unmapped = [p for p in unmapped if not p.startswith(DOCS_ONLY)]
     if shared:
         return plain_refuse(record, started, "shared", shared)
     if unmapped:

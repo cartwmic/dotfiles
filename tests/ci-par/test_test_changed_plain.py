@@ -102,6 +102,27 @@ class TestPlain(PlainFixture):
         self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
         self.assertEqual(got.stderr.splitlines()[0], "refused: empty")
 
+    def test_docs_plan_beside_a_suite_change_selects_the_suite(self):
+        for path, text in (("tests/alpha/data.txt", "b\n"), ("docs/plans/x.md", "plan\n")):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "mixed")
+        got = self.plain()
+        self.assertEqual((got.returncode, got.stdout), (0, "tests/alpha\n"), got.stderr)
+
+    def test_docs_only_change_refuses_empty(self):
+        self.change("docs/plans/x.md", "plan\n")
+        got = self.plain()
+        self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
+        self.assertEqual(got.stderr.splitlines()[0], "refused: empty")
+
+    def test_other_docs_file_still_refuses_unmapped(self):
+        self.change("docs/other.md", "x\n")
+        got = self.plain()
+        self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
+        self.assertEqual(got.stderr.splitlines()[0], "refused: unmapped docs/other.md")
+
     def test_agent_desktop_is_full_setup_only(self):
         self.change("tests/agent-desktop/test_ad.py", "# edit\n")
         got = self.plain()
