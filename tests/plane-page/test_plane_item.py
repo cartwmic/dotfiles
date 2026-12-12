@@ -351,6 +351,13 @@ class PlaneItemTests(unittest.TestCase):
         row = self.rows()[-1]
         self.assertEqual((row["command"], row["item"], row["outcome"]), ("create", "WORK-6", "created"))
 
+    def test_a_command_line_argparse_refuses_is_logged_as_failed_with_no_values(self):
+        done = self.run_script("create", "WORK")  # no --title
+        self.assertEqual(done.returncode, 2)
+        row = self.rows()[-1]
+        self.assertEqual((row["command"], row["outcome"]), ("create", "failed"))
+        self.assertNotIn("WORK", json.dumps(row))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

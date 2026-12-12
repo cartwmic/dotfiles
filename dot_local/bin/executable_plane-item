@@ -291,6 +291,9 @@ def log(args, started, outcome, error):
         pass
 
 
+COMMANDS = ("transition", "create", "exists", "show", "comment")
+
+
 def parser():
     top = argparse.ArgumentParser(prog="plane-item", description=__doc__.split("\n\n")[0])
     sub = top.add_subparsers(dest="command", required=True)
@@ -319,8 +322,14 @@ def parser():
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
     started, error, logged = time.monotonic(), None, None
+    try:
+        args = parser().parse_args(argv)
+    except SystemExit as refusal:  # argparse refused the command line (a missing --title, an unknown command): count it, with no argument values
+        if refusal.code:
+            named = [a for a in (argv if argv is not None else sys.argv[1:]) if a in COMMANDS]
+            log(argparse.Namespace(command=named[0] if named else None, item=None), started, "failed", "usage: the command line was refused")
+        raise
     try:
         if args.command == "create":
             if not PROJECT.fullmatch(args.item):

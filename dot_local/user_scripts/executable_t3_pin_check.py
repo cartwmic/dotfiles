@@ -50,9 +50,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -374,11 +376,32 @@ def drop_worktree(repo, path):
     git(repo, "worktree", "prune", check=False)
 
 
-def free_branch(repo, branch):
-    """Removes any worktree that has the branch checked out (an earlier bump's kept worktree), so the branch can be made again."""
-    for path, held in worktrees_of(repo):
-        if held == branch:
-            drop_worktree(repo, path)
+def clear_kept(repo, path, branch):
+    """Makes `path` free for the bump branch's kept worktree, and deletes only what is ours and has nothing to lose: an earlier kept worktree at `path` that is clean.
+    It stops, and removes nothing, when the branch is checked out anywhere else (the primary checkout included), when the kept worktree has uncommitted changes, or when
+    `path` holds something that is not a worktree of this repo."""
+    path = Path(path).resolve()
+    listed = worktrees_of(repo)
+    primary = Path(listed[0][0]).resolve()
+    for held, held_branch in listed:
+        here = Path(held).resolve()
+        if here != path:
+            if held_branch == branch:
+                raise Stop(EXIT_NOT_READ, "%s is checked out at %s%s; this script keeps it at %s and will not remove another checkout. Move that checkout off the branch and run again" % (
+                    branch, here, " (the primary checkout)" if here == primary else "", path))
+            continue
+        if here == primary:
+            raise Stop(EXIT_NOT_READ, "the kept worktree path %s is the primary checkout; nothing was removed" % here)
+        if here.exists():
+            if git(here, "status", "--porcelain").stdout.strip():
+                raise Stop(EXIT_NOT_READ, "the kept worktree %s has uncommitted changes; nothing was removed. Commit or discard them, or remove the worktree, and run again" % here)
+            if git(repo, "worktree", "remove", str(here), check=False).returncode:
+                raise Stop(EXIT_NOT_READ, "git would not remove the kept worktree %s; nothing was forced" % here)
+    git(repo, "worktree", "prune", check=False)
+    if path.exists():
+        if not path.is_dir() or any(path.iterdir()):
+            raise Stop(EXIT_NOT_READ, "%s exists and is not a worktree of %s; nothing was removed" % (path, repo))
+        path.rmdir()
 
 
 class Worktree:
@@ -394,7 +417,6 @@ class Worktree:
     def __enter__(self):
         if self.keep_at:
             self.keep_at.parent.mkdir(parents=True, exist_ok=True)
-            drop_worktree(self.repo, self.keep_at)
         git(self.repo, "worktree", "add", "-q", "--detach", self.path, "origin/main")
         return self
 
@@ -411,8 +433,10 @@ def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_a
     """Commit the edit on t3-pin/<version> in a fresh worktree of origin/main and push it. Returns the branch. A dry run prints the diff and pushes nothing.
     With keep_at the branch stays checked out, clean, in a worktree there (an adopt run needs both); without it the worktree and the local branch are removed."""
     branch = bump_branch(version)
-    if keep_at and not dry_run:
-        free_branch(repo, branch)
+    if dry_run:
+        keep_at = None  # a dry run only reads: it never touches a kept worktree
+    if keep_at:
+        clear_kept(repo, keep_at, branch)
     with Worktree(repo, keep_at) as wt:
         target = wt.path / file
         before = target.read_text()
@@ -592,17 +616,22 @@ def launch_adopt_run(source, slug, host, branch, record, log):
         url, issue, item, run_id, worktree_at(branch))
 
 
-def resume_dotfiles_run(source, slug, host, dry_run, log):
-    """The dotfiles PR is open but its adopt run never started: check its branch out again and start the run."""
+def resume_dotfiles_run(source, slug, host, url, dry_run, log):
+    """The dotfiles PR is open but its adopt run never started (the run failed to start, or the PR was made and its answer was lost): check its branch out again, clean, and start the run."""
     record, branch = load_open_state(host), bump_branch(host)
     if dry_run:
-        return "(dry run) would start the adopt run for the open PR %s" % record["pr"]
-    free_branch(source, branch)
+        return "(dry run) would start the adopt run for the open PR %s" % url
+    record.update({"pr": url, "number": int(url.rsplit("/", 1)[1])})
+    save_open_state(host, record)
     git(source, "fetch", "-q", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch))
     keep_at = worktree_at(branch)
-    drop_worktree(source, keep_at)
-    keep_at.parent.mkdir(parents=True, exist_ok=True)
-    git(source, "worktree", "add", "-q", "-B", branch, keep_at, "origin/" + branch)
+    kept = [b for p, b in worktrees_of(source) if Path(p).resolve() == keep_at.resolve()]
+    reuse = (kept == [branch] and not git(keep_at, "status", "--porcelain").stdout.strip()
+             and git(keep_at, "rev-parse", "HEAD").stdout == git(source, "rev-parse", "origin/" + branch).stdout)
+    if not reuse:
+        clear_kept(source, keep_at, branch)
+        keep_at.parent.mkdir(parents=True, exist_ok=True)
+        git(source, "worktree", "add", "-q", "-B", branch, keep_at, "origin/" + branch)
     return launch_adopt_run(source, slug, host, branch, record, log)
 
 
@@ -640,7 +669,8 @@ def open_prs(args, host, pins, report, log):
     # Decide per repo. A repo that already has its open bump PR for this version is done (a half-finished earlier run leaves exactly that); a repo that is
     # behind and has none gets one. Only when every behind repo already has its PR is there nothing to do, and that is the refusal (exit 4).
     saved = load_open_state(host)
-    resumable = bool(already["dotfiles"]) and saved.get("pr") in already["dotfiles"] and not saved.get("run")  # its PR is open but its adopt run never started
+    # Its PR is open and an earlier run of this script made the issue and item for it but never started its adopt run. That covers a failed start and a PR made whose answer was lost. A PR opened by hand has no saved issue: it is done.
+    resumable = bool(already["dotfiles"]) and bool(saved.get("issue") and saved.get("item")) and not saved.get("run")
     states = {r: "PR open %s" % already[r][0] for r in todo if already[r] and not (r == "dotfiles" and resumable)}
     missing = [r for r in ("steward", "dotfiles") if r in todo and r not in states]
     if not missing:
@@ -651,7 +681,7 @@ def open_prs(args, host, pins, report, log):
     # The Gitea call needs a token from the credential helper, so it goes first: a failure there leaves no GitHub PR. If the GitHub call then fails, the next run
     # sees the steward PR as done and opens only the dotfiles one. Each result is printed as soon as it exists, so a later failure does not hide it.
     openers = {"steward": lambda: open_steward_pr(args.steward_repo, api, token, host, pins["steward"], sums, args.dry_run),
-               "dotfiles": (lambda: resume_dotfiles_run(args.dotfiles_source, slug, host, args.dry_run, log)) if resumable
+               "dotfiles": (lambda: resume_dotfiles_run(args.dotfiles_source, slug, host, already["dotfiles"][0], args.dry_run, log)) if resumable
                else (lambda: open_dotfiles_pr(args.dotfiles_source, slug, host, pins["dotfiles"], sums, args.dry_run, log))}
     for repo in missing:
         url = openers[repo]()
@@ -686,12 +716,24 @@ def notify_inbox(state_dir, text, signature):
 
 
 def make_log():
+    """One row per step, each carrying `run` (the id of this invocation) so an invocation's rows can be told apart and counted. `write.finish(code)` adds the closing row: exit code and duration."""
     state = state_root() / "log.jsonl"
+    run_id = "%s-%s" % (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), uuid.uuid4().hex[:6])
+    started = time.monotonic()
 
-    def write(step, detail):
+    def write(step, detail, **extra):
+        write.used = True
         state.parent.mkdir(parents=True, exist_ok=True)
+        row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "run": run_id, "step": step, "detail": detail}
+        row.update(extra)
         with state.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "step": step, "detail": detail}) + "\n")
+            handle.write(json.dumps(row) + "\n")
+
+    def finish(code):
+        if write.used:  # an invocation that logged nothing (--compare) adds no row
+            write("end", "exit %d" % code, exit=code, duration_ms=round((time.monotonic() - started) * 1000))
+    write.used = False
+    write.finish = finish
     return write
 
 
@@ -715,6 +757,12 @@ def main(argv=None):
             print("[%s] stopped: %s" % (NAME, stop), file=sys.stderr)
             return stop.code
     log = make_log()
+    code = run_checked(args, log)
+    log.finish(code)
+    return code
+
+
+def run_checked(args, log):
     try:
         host = read_host()
         pins = {"dotfiles": read_dotfiles_pin(args.dotfiles_source), "steward": read_steward_pin(args.steward_repo)}

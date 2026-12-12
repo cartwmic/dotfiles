@@ -56,6 +56,9 @@ elif args[:2] == ["pr", "create"]:
     current.append({"number": number, "url": "https://github.com/cartwmic/dotfiles/pull/%d" % number, "title": args[args.index("--title") + 1],
                     "headRefName": args[args.index("--head") + 1]})
     json.dump(current, open(prs, "w"))
+    if os.path.exists(os.path.join(os.path.dirname(prs), "gh-lose")):  # the PR is made but the answer is lost
+        print("gh: connection reset", file=sys.stderr)
+        sys.exit(1)
     print("https://github.com/cartwmic/dotfiles/pull/%d" % number)
 else:
     print("unexpected gh call: " + " ".join(args), file=sys.stderr)
@@ -617,6 +620,80 @@ class OpenPrs(Case):
         text = " ".join(r["detail"] for r in rows)
         for part in ("issue #77", "AGENT-300", "adopt run run-abc123"):
             self.assertIn(part, text)
+
+    def kept_worktree(self):
+        (path,) = list((self.dir / "state/t3-pin-check/worktrees").iterdir())
+        return path
+
+    def test_a_checkout_that_has_the_bump_branch_is_never_deleted(self):
+        git(self.dotfiles, "switch", "-q", "-c", branch(NEW))
+        (self.dotfiles / "mine.txt").write_text("local work")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("primary checkout", r.stderr)
+        self.assertEqual((self.dotfiles / "mine.txt").read_text(), "local work")
+        self.assertEqual(self.fake_calls(), [], "nothing was filed before the refusal")
+
+    def test_a_retry_never_erases_a_kept_worktree_with_uncommitted_changes(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        self.run_check("--open-prs")
+        (self.dir / "fake-fail-t3").unlink()
+        path = self.kept_worktree()
+        (path / "mine.txt").write_text("staged")
+        git(path, "add", "mine.txt")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("uncommitted changes", r.stderr)
+        self.assertEqual((path / "mine.txt").read_text(), "staged")
+        self.assertEqual(git(path, "status", "--porcelain").strip(), "A  mine.txt")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"], "no run was started over the dirty worktree")
+
+    def test_a_dry_run_leaves_a_kept_worktree_and_its_edits_alone(self):
+        (self.dir / "gh-fail").write_text("")
+        self.run_check("--open-prs")
+        path = self.kept_worktree()
+        (path / "mine.txt").write_text("staged")
+        git(path, "add", "mine.txt")
+        r = self.run_check("--open-prs", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((path / "mine.txt").read_text(), "staged")
+        self.assertEqual(git(path, "status", "--porcelain").strip(), "A  mine.txt")
+
+    def test_a_pr_made_whose_answer_was_lost_gets_its_run_and_no_second_pr_issue_or_item(self):
+        (self.dir / "gh-lose").write_text("")
+        r1 = self.run_check("--open-prs")
+        self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
+        self.assertEqual(len(json.loads((self.dir / "gh-prs.json").read_text())), 1, "the PR exists")
+        (self.dir / "gh-lose").unlink()
+        r2 = self.run_check("--open-prs")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"])
+        self.assertEqual(self.adopt_payload()["commentSync"], {"pr": "cartwmic/dotfiles#100"})
+        self.assertEqual(self.adopt_payload()["planeItem"], "AGENT-300")
+        self.assertEqual(len(self.creates()), 1, "no second PR")
+        self.assertEqual(self.run_check("--open-prs").returncode, 4)
+
+    def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
+        # (already covered for the steward order above; this one names the no-state case for the resume rule)
+        (self.dir / "gh-prs.json").write_text(json.dumps([{"number": 5, "url": "https://github.com/cartwmic/dotfiles/pull/5", "title": "t3 pin: " + NEW, "headRefName": branch(NEW)}]))
+        self.run_check("--open-prs")
+        self.assertEqual([c for c in self.fake_calls() if c.startswith("t3 ")], [])
+
+    def test_each_invocation_logs_one_run_id_on_every_row_and_a_closing_row_with_exit_and_duration(self):
+        self.run_check("--open-prs")
+        self.run_check("--open-prs")  # the second invocation is the refusal: both PRs are open
+        rows = [json.loads(line) for line in (self.dir / "state/t3-pin-check/log.jsonl").read_text().splitlines()]
+        ids = []
+        for row in rows:
+            if row["run"] not in ids:
+                ids.append(row["run"])
+        self.assertEqual(len(ids), 2)
+        for run_id in ids:
+            mine = [r for r in rows if r["run"] == run_id]
+            self.assertEqual(mine[-1]["step"], "end")
+            self.assertIn("exit", mine[-1])
+            self.assertIsInstance(mine[-1]["duration_ms"], int)
+            self.assertEqual([r["step"] for r in mine].count("end"), 1)
 
     def test_a_failing_issue_or_plane_item_opens_no_dotfiles_pr(self):
         for name in ("issue-open", "plane-item"):
