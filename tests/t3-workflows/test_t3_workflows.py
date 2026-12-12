@@ -973,6 +973,15 @@ same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1
 same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['plan', 2], ['plan', 2], ['plan', 3]], 'the error and its retry see the same rounds, then the next round is judged');
 same(asks.map((a) => a.name), ['plan-blockers'], 'the only question is the one at round 3, where the judge says churn');
 if (!asks[0].opts.title.includes('the repair loop stopped: churn: stub churn')) fail(`the question must name the churn verdict, not the error: ${asks[0].opts.title}`);
+// an older journal: round 2's first churn call is journaled as an error and has no -retry step. The replay returns that error, the retry runs live and says progress, and the loop goes on
+reset();
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => validPlan(`PLAN-${n}`) });
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+queueChurn('progress');
+script.replayJournal = { 'churn-plan-r2': { verdict: 'uncertain', summary: 'churn judge unavailable: exit 1', source: 'error', error: 'HTTP 429 journaled' } };
+try { r = await runAsync('change', changePayload(repo, { ownerIntent: INTENT_TEXT })); } finally { script.replayJournal = null; }
+same(churnInputs().map((c) => c.input.rounds.length), [2, 3], 'the journaled error is replayed without a call; the retry runs live, then round 3 is judged');
+same(asks.map((a) => a.name), ['plan-blockers'], 'an older journal still reaches the one question, at round 3');
 // the budget stops a plan loop the judge keeps calling progress
 {
   const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
