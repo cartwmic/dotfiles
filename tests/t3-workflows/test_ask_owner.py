@@ -947,7 +947,7 @@ same(card.links, ownerOpts.links, 'the owner card links are kept');
 same(card.choices.map((c) => c.value), ['approve', 'revise', 'escalate'], 'stop is dropped and escalate added');
 same(card.choices.every((c) => c.requireReason === true), true, 'every choice needs a reason');
 same([card.data.grant, card.data.gate, card.data.inputs.plan], ['56', 'approve-plan', 'p.md'], 'the card data names the grant, the gate and the inputs');
-same(card.timeout, '30 minutes', 'the delegated card has its own wait, so a silent judge falls through to the owner');
+same(card.timeout, undefined, 'the delegated card has no timer of its own: a silent judge waits as an owner card waits (ask 1551)');
 const notified = wrapperRows().filter((r) => r.outcome === 'ask-notified' && r.ask === 'delegated-approve-plan');
 same(notified.length, 1, 'the delegated card writes one ask-notified row, so the watchdog counts the wait');
 same([notified[0].notified, notified[0].threadId], [true, 'coord-thread'], 'the row says the notice was delivered to the Coordinator thread');

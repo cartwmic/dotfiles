@@ -2213,6 +2213,8 @@ workflow(
         agentCheckRefused = checkRefused;
         lastReplies = replies;
         blockers = blockersOf(check, checkRefused, replies, planText);
+        // A blocker in a later round (after a revise) also keeps the run with Michael, even when a later round clears it.
+        if (blockers.length > 0) delegationEscalated = true;
         const delta = yield* step(
           `plan-diff-r${n}`,
           { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },

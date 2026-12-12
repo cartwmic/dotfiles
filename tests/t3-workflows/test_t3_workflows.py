@@ -1815,6 +1815,15 @@ same(asks.filter((a) => a.name.startsWith('delegated-')).length, 0, '(f) the jud
 same(triple(rowOf(p.name, 'approve-plan')), ['approve-plan', false, 'escalated'], '(f) the row says the run had escalated');
 same(recordOf(r.result).escalated, true, '(f) the record says escalated');
 
+// (f2) the judge asks for a revise; a reviewer fails the revised plan; the planner repairs it with no owner card. The blocker came after the first round, and still keeps the run with Michael: the next plan card is his.
+reset();
+scripted({ 'revise-plan-r1': validPlan('PLAN-V2-AFTER-JUDGE'), 'revise-plan-r2': validPlan('PLAN-V3-REPAIRED'), 'plan-check-neon-r1': (n) => (n === 'plan-check-neon-r1' ? 'VERDICT: FAIL\nthe revised plan misses X' : passReply(n)) });
+script.answer = (n) => (n === 'delegated-approve-plan' ? { choice: 'revise', reason: 'make step 2 smaller' } : n.startsWith('delegated-') ? { choice: 'approve', reason: 'Grant 56 covers this plan.' } : 'approve');
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+same(askNames(), ['delegated-approve-plan', 'approve-plan-o1'], '(f2) after a blocker in a later round the next plan card is Michael\'s, not the judge\'s');
+same(recordOf(r.result).escalated, true, '(f2) the record says escalated');
+
 // (g) a check-in that finds gaps, and a diff review that fails, each repaired by the builder with no owner card: the record says escalated, so the merge card goes to Michael.
 reset();
 scripted({ implement: writes('a.txt'), 'checkin-c1-opus': GAPS_TEXT, 'fix-gaps-f1': writes('b.txt') });
