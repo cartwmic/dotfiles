@@ -430,6 +430,10 @@ class RunAndCount(Base):
         log = self.read_jsonl(self.cli_log)
         self.assertEqual(log[-1]["cmd"], "run")
         self.assertEqual(log[-1]["judge_calls"], 3)
+        # The caveats are saved beside the results, so the numbers are never read without them.
+        caveat_file = os.path.join(self.state, files[0][: -len(".jsonl")] + ".caveats.txt")
+        with open(caveat_file) as f:
+            self.assertIn("stand-in grant words", f.read())
 
     def make_skill(self):
         path = os.path.join(self.tmp, "SKILL.md")

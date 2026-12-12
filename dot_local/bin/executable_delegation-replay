@@ -1111,13 +1111,17 @@ def print_real_stats(real_stats):
 
 def print_caveats(cases):
     """Caveats the report carries: which cases were given the stand-in grant words, and which plan or merge cases have no approved
-    intent to show the judge."""
+    intent to show the judge. Printed, and returned so a run can save them next to its results."""
+    lines = []
     stand_in = sum(1 for c in cases if c.get("note") == STAND_IN_CASE_NOTE)
     if stand_in:
-        print(f"caveat: {stand_in} case(s) were given the stand-in grant words, because past cards recorded no grant: {STAND_IN_GRANT_WORDS}")
+        lines.append(f"caveat: {stand_in} case(s) were given the stand-in grant words, because past cards recorded no grant: {STAND_IN_GRANT_WORDS}")
     no_intent = sum(1 for c in cases if APPROVED_INTENT_MISSING in (c.get("inputs") or {}).get("missing", []))
     if no_intent:
-        print(f"caveat: {no_intent} case(s) have no approved intent in their journal or record, so the judge is told it is missing")
+        lines.append(f"caveat: {no_intent} case(s) have no approved intent in their journal or record, so the judge is told it is missing")
+    for line in lines:
+        print(line)
+    return lines
 
 
 def print_skipped(skipped):
@@ -1182,7 +1186,11 @@ def cmd_run(args):
     for c in not_judged:
         print(f"  {c['id']}: {left_out.get(c['id'], 'no rule set applies')}")
     print_real_stats(real_stats)
-    print_caveats(cases)
+    caveats = print_caveats(cases)
+    if caveats:
+        # Next to the results, so the numbers are never read without them (a .txt, so `count` and the run listing skip it).
+        with open(out[: -len(".jsonl")] + ".caveats.txt", "w", encoding="utf-8") as f:
+            f.write("\n".join(caveats) + "\n")
     print(f"wrote {out}")
     usage = [r["usage"] for r in rows if r.get("usage")]
     cost = sum(u["total_cost_usd"] or 0 for u in usage) if usage else None
