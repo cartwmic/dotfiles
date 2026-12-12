@@ -960,7 +960,7 @@
    "id": "S-PLANNER-03",
    "file": "seats/planner.md",
    "kind": "item",
-   "text_sha256": "9a98670aa58dd71dca5d767404e68aeb0ff40683d8628506fde5eb42ec49caff",
+   "text_sha256": "a6a122d5e623117a75a4a00ccca1798c444d4031de93a0562de008ff7ad779bc",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,

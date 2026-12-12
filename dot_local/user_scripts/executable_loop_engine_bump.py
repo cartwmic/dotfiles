@@ -12,8 +12,8 @@ anything. The steps, and the step a stop names:
            issue that cannot be written is one line in the log and on the screen, and the bump goes on
   pr       find the PR for branch loop-engine-vX.Y.Z; an open or merged one is resumed
   import   fresh worktree from origin/main; import_release_skills.py import TAG --pins --apply; orphans stop it
-  publish  commit on loop-engine-vX.Y.Z, push, open the PR, then write its agent record (`pr-record path dotfiles#N`: the Decisions line
-           and the Decisions line; the description carries none of them); the worktree is removed
+  publish  commit on loop-engine-vX.Y.Z, push, open the PR, then write its agent record (`pr-record path dotfiles#N`: the Decisions line;
+           the description carries none of it); the worktree is removed
   checks   wait for the PR's checks; a red one stops it with the PR left open
   gates    ci-main-status --merge-gate dotfiles --pr N (a red main stops it, unless this pin-fix PR is what turns it green)
            and pr-body-check dotfiles N (a bad description or record stops it). It reads the agent record; one is written first if the PR
