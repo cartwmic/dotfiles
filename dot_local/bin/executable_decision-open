@@ -11,7 +11,7 @@ stdin is one JSON object with a non-empty string key; the rest is passed on unch
 Before it starts a card, it asks `open-items --match` whether the card is about an open owner gate (same item, or same link).
 If so it starts nothing: it logs the gate's line as the recommendation (gate-recommended, source decision-refused) and exits 3.
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
-If the check itself fails, the card opens anyway and a dup-check-failed row says so.
+If the check itself fails, the card opens anyway and a dup-check-error row says so (not a -failed name: the watchdog counts those as failures).
 
 After a card opens (outcome ok), it withdraws each other open decision card with the same non-empty `item` (exact after trimming), with
 reason `superseded by KEY` (row card-superseded). A missing or blank item supersedes nothing. A failed list or withdraw is a supersede-error
@@ -280,7 +280,7 @@ def do_open(call, separate=False):
     if not separate:
         gate, rule, detail = match_gate(payload)
         if detail is not None:
-            append_row({"workflow": "decision-open", "run": None, "stage": "decision-open", "outcome": "dup-check-failed", "item": item, "detail": detail})
+            append_row({"workflow": "decision-open", "run": None, "stage": "decision-open", "outcome": "dup-check-error", "item": item, "detail": detail})
         elif gate is not None:
             run_of_gate = gate.rpartition(":")[0] or None
             recommendation = payload.get("recommendation") if isinstance(payload.get("recommendation"), str) else ""

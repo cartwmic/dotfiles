@@ -86,10 +86,12 @@ closed_24h, merged_24h, and the error for a failure. Plus the gate fields (each 
   gate_table_missing   bool   the table is missing (measures or --json exit 2); null when both reads failed
   gate_measures_error  string the failed reads' errors, joined by `; `; null when both read fine
   gate_fold_errors    int    failed `--match` calls (never null)
+  card_item_duplicates int   open cards beyond the first on each item, from open-items --json: two cards on one item give 1. Blank or missing
+                              items never count (null if `open-items --json` failed)
   open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
   (when it cannot be read). The old unmatched-gate field is gone.
 Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
-after day 3; any gate_unmapped above 0; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
+after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
 A failure to write the log never changes the outcome.
 Exit 0 printed the list, 1 the workflow runs (the bare list or a status read) or questions could not be read (nothing but the error is
 printed), 2 bad arguments. With --gate-measures: 0 when every read succeeded, else 1.
@@ -980,6 +982,19 @@ def read_gates():
     return read
 
 
+def card_item_duplicates(entries):
+    """Open cards beyond the first for each item, counted from open-items --json: two open cards on one item count 1. The item is compared
+    after trimming; a card with no item, or a blank one, never counts. None when the open-items --json read failed (entries is None)."""
+    if entries is None:
+        return None
+    per_item = {}
+    for entry in entries:
+        item = entry.get("item")
+        if entry.get("kind") == "card" and isinstance(item, str) and item.strip():
+            per_item[item.strip()] = per_item.get(item.strip(), 0) + 1
+    return sum(n - 1 for n in per_item.values() if n > 1)
+
+
 def gate_fields(read, top_dups):
     """The gate_* log fields. A value is null when the read it comes from failed, never 0."""
     m = read["measures"]
@@ -993,6 +1008,7 @@ def gate_fields(read, top_dups):
     else:
         table = read["table_missing"] if ok_json else None
     return {
+        "card_item_duplicates": card_item_duplicates(read["entries"]),
         "gate_missed": primary.get("missed_count") if ok_measures else None,
         "gate_missed_max_age_h": primary.get("max_age_h") if ok_measures else None,
         "gate_unmapped": (unmapped.get("log_rows", 0) + unmapped.get("open_gates_without_row", 0)) if ok_measures else None,
@@ -1027,6 +1043,8 @@ def gate_measures_text(read, top_dups, fields):
     table = fields["gate_table_missing"]
     lines.append("Gate table missing: %s" % ("unknown" if table is None else ("yes" if table else "no")))
     lines.append("Fleet view top block duplicates: %s" % (top_dups if top_dups is not None else "unknown: %s" % read["json_error"]))
+    shared = fields["card_item_duplicates"]
+    lines.append("Open cards sharing an item (extra cards): %s" % ("unknown" if shared is None else shared))
     return "\n".join(lines) + "\n"
 
 
@@ -1047,7 +1065,7 @@ def main(argv=None):
         text, counts = build(data, now, needs_you_above=args.needs_you_above and data["gate_read"]["entries"] is not None)
     except Failure as error:
         unread = {k: None for k in ("gate_missed", "gate_missed_max_age_h", "gate_unmapped", "gate_duplicates", "gate_duplicates_top_block",
-                                    "gate_table_missing", "gate_measures_error")}
+                                    "gate_table_missing", "gate_measures_error", "card_item_duplicates")}
         log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300], **unread, "gate_fold_errors": 0})
         print("fleet-view: T3 could not be read: %s" % error, file=sys.stderr)
         return 1
