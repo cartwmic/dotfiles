@@ -789,7 +789,19 @@ if a[:2] == ["get", "namespace"]:
 if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
-    for n in os.environ.get("FAKE_NODES", FAKE_NODE_NAMES).split():
+    names = os.environ.get("FAKE_NODES", FAKE_NODE_NAMES).split()
+    if "json" in a:   # kgate nodes reads the nodes as JSON: FAKE_NODES_ARM names the arm64 ones, FAKE_NODES_TAINTED the ones with a NoSchedule taint
+        arm, tainted = set(os.environ.get("FAKE_NODES_ARM", "").split()), set(os.environ.get("FAKE_NODES_TAINTED", "").split())
+        items = []
+        for n in names:
+            node = {"metadata": {"name": n, "labels": {"kubernetes.io/arch": "arm64" if n in arm else "amd64"}}, "spec": {},
+                    "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+            if n in tainted:
+                node["spec"]["taints"] = [{"key": "homelab.cartwmic.com/omarchy", "value": "true", "effect": "NoSchedule"}]
+            items.append(node)
+        print(json.dumps({"items": items}))
+        sys.exit(0)
+    for n in names:
         print("node/" + n)
     sys.exit(0)
 if a[0] == "delete":
@@ -2280,6 +2292,34 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("memory_limit must be at least memory", done.stdout)
         self.assertFalse(any("manifest" in c for c in self.calls()))
+
+    # --- kgate nodes
+
+    def test_nodes_lists_the_schedulable_nodes_minus_the_excluded_ones(self):
+        done = self.kgate("nodes", env={"FAKE_NODES": "ubuntu-server-k8s-agent-1 ubuntu-server-k8s-agent-2 ubuntu-server-k8s-agent-3 cartwmic-g14-wsl "
+                                                       "mac-mini-worker ubuntu-server-k8s-agent-4 ubuntu-server-k8s-master-1"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.stdout.split(), ["ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])
+        self.assertIn(["get", "nodes", "-o", "json"], [c.get("kubectl") for c in self.calls()])
+
+    def test_nodes_leaves_out_a_node_a_kgate_pod_cannot_land_on(self):
+        # omarchy is listed but is arm64 and carries homelab.cartwmic.com/omarchy NoSchedule: no kgate pod can run there (2026-12-10)
+        done = self.kgate("nodes", env={"FAKE_NODES": "ubuntu-server-k8s-agent-1 omarchy ubuntu-server-k8s-agent-2 tainted-amd64",
+                                        "FAKE_NODES_ARM": "omarchy", "FAKE_NODES_TAINTED": "omarchy tainted-amd64"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.stdout.split(), ["ubuntu-server-k8s-agent-1", "ubuntu-server-k8s-agent-2"])
+
+    def test_nodes_with_no_node_a_pod_can_take_is_69(self):
+        done = self.kgate("nodes", env={"FAKE_NODES": "omarchy", "FAKE_NODES_ARM": "omarchy"})
+        self.assertEqual(done.returncode, 69, done.stdout)
+
+    def test_nodes_that_cannot_be_read_is_69(self):
+        done = self.kgate("nodes", env={"FAKE_NODES_FAIL": "1"})
+        self.assertEqual(done.returncode, 69, done.stdout)
+
+    def test_nodes_takes_no_arguments(self):
+        done = self.kgate("nodes", "extra")
+        self.assertEqual(done.returncode, 64, done.stdout)
 
     # --- kgate cancel
 
@@ -7150,6 +7190,32 @@ class SshMuxHomelab(SshMux, unittest.TestCase):
     test_a_waiting_job_polls_over_the_one_connection = pruned(SshMux.test_a_waiting_job_polls_over_the_one_connection)
     test_kgate_cancel_closes_the_connection_it_used = pruned(SshMux.test_kgate_cancel_closes_the_connection_it_used)
     test_with_two_hosts_the_one_that_answers_gets_the_connection = pruned(SshMux.test_with_two_hosts_the_one_that_answers_gets_the_connection)
+
+
+class GithubReceiptTree(unittest.TestCase):
+    """github_receipt asks GitHub only for a clean tree: a dirty tree returns before any gh call."""
+
+    def gh_calls(self, dirty):
+        tmp = Path(tempfile.mkdtemp(prefix="gh-receipt-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+        subprocess.run(["git", "-C", str(tmp), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "one"], check=True)
+        if dirty:
+            (tmp / "dirty.txt").write_text("x", encoding="utf-8")
+        calls = []
+        real = K.gh_runs
+        K.gh_runs = lambda *args: calls.append(args) or []
+        self.addCleanup(setattr, K, "gh_runs", real)
+        job = K.Job.__new__(K.Job)   # github_receipt reads only self.rec here
+        job.rec = {"head": "a" * 40, "cmd": "python3 -m unittest discover -s tests/kgate"}
+        job.github_receipt(str(tmp), {"workflow": "ci.yml", "suites": ["tests/kgate"]})
+        return calls
+
+    def test_a_dirty_tree_makes_no_gh_call(self):
+        self.assertEqual(self.gh_calls(dirty=True), [])
+
+    def test_a_clean_tree_with_the_same_suite_does_ask_gh(self):   # positive control: the same call reaches gh when the tree is clean
+        self.assertEqual(len(self.gh_calls(dirty=False)), 1)
 
 
 if __name__ == "__main__":

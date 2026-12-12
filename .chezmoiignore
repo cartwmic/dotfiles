@@ -773,3 +773,9 @@ Library/Preferences/pnpm/**
 # The agent host pod's Coordinator thread id (container mode and STEWARD_HOSTNAME=agent-host only): omarchy keeps its own coordinator-thread-id file.
 95_agent_host_coordinator_thread_id.sh
 {{- end }}
+# test-ledger: the no-skip gate's runner and its Python recording hook (docs/no-skip-gate.md). Cluster test runs are personal only.
+{{- if ne .profile "personal" }}
+.local/bin/test-ledger
+.local/share/test-ledger
+.local/share/test-ledger/**
+{{- end }}
