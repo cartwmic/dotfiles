@@ -344,8 +344,8 @@ console.log(JSON.stringify({ ok: true }));
 
 STAGE_LIMITS = r"""
 runScenario(async () => {
-// workflow_clients/stage-limits.ts, loaded by the workflow loader. The 13 values are written here a third time, as plain numbers: a limit changes only when this table says so.
-const want = { explore: 15, planCheck: 10, revise: 15, prepare: 5, implement: 30, slice: 30, checkin: 15, diffReview: 15, closeoutReview: 15, fix: 30, vouchRead: 20, vouchRepair: 20, vouchSecondRead: 20 };
+// workflow_clients/stage-limits.ts, loaded by the workflow loader. The 14 values are written here a third time, as plain numbers: a limit changes only when this table says so.
+const want = { explore: 15, planCheck: 10, revise: 15, prepare: 5, implement: 30, slice: 30, checkin: 15, diffReview: 15, closeoutReview: 15, fix: 30, assess: 15, vouchRead: 20, vouchRepair: 20, vouchSecondRead: 20 };
 for (const [key, minutes] of Object.entries(want)) {
   const lim = stageLimitsMod.stageLimit(key);
   same([lim.minutes, lim.timeout, lim.ms], [minutes, `${minutes} minutes`, minutes * 60000], `stage ${key}`);
@@ -356,7 +356,7 @@ try { stageLimitsMod.stageLimit('nope'); } catch (e) { threw = String(e.message)
 if (!threw.includes('unknown stage nope')) fail(`an unknown stage must throw, got "${threw}"`);
 // a builder is told to start no new suite 5 minutes before its limit: 30 gives 25
 same([stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('implement')), stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('fix'))], [25, 25], 'suite stop minutes');
-// the table in the harness (EXPECTED_STAGE_LIMITS) has the same 13 keys, so no stage escapes the per-call check
+// the table in the harness (EXPECTED_STAGE_LIMITS) has the same 14 keys, so no stage escapes the per-call check
 same(EXPECTED_STAGE_LIMITS.map(([, k, m]) => [k, m]).sort(), Object.entries(want).sort(), 'the per-call table and this table agree');
 console.log(JSON.stringify({ ok: true }));
 });
@@ -3286,7 +3286,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 # The step names and agent calls of a normal full run on origin/main (captured before the adopt change): the normal path must not change.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 
@@ -3660,7 +3660,7 @@ class T3WorkflowsTests(unittest.TestCase):
         code = "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))
         self.assertNotRegex(code, r"worktree[\"', ]+(add|remove|prune)\b")
         # a reply is read through a schema
-        self.assertIn("returns: ReviewReturns", source)
+        self.assertIn("returns: diff ? DiffReviewReturns : ReviewReturns", source)
         self.assertIn("returns: CheckinReturns", source)
         self.assertRegex(source, r"workspace: \{ type: \"worktree\"")
         # a requirement row is `requirement`, never the banned bare word

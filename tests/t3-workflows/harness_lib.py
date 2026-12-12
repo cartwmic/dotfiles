@@ -728,7 +728,7 @@ const NEW_THREAD_OPTIONS = ['project', 'environment', 'model', 'title', 'workspa
 // `limitSeen` holds the stage keys this run has called, so a scenario can say which stages it covers.
 const EXPECTED_STAGE_LIMITS = [
   [/^explore-and-plan$/, 'explore', 15], [/^plan-check-/, 'planCheck', 10], [/^revise-plan-r\d+(?:-file)?$/, 'revise', 15], [/^prepare-run-branch$/, 'prepare', 5], [/^implement$/, 'implement', 30],
-  [/^implement-slice-/, 'slice', 30], [/^checkin-c\d+-/, 'checkin', 15], [/^diff-review-/, 'diffReview', 15], [/^closeout-review-/, 'closeoutReview', 15], [/^fix-/, 'fix', 30],
+  [/^implement-slice-/, 'slice', 30], [/^checkin-c\d+-/, 'checkin', 15], [/^diff-review-/, 'diffReview', 15], [/^closeout-review-/, 'closeoutReview', 15], [/^fix-/, 'fix', 30], [/^assess-review-r\d+$/, 'assess', 15],
   [/^read-r\d+-/, 'vouchRead', 20], [/^repair-r\d+$/, 'vouchRepair', 20], [/^second-read-r\d+$/, 'vouchSecondRead', 20],
 ];
 const limitSeen = new Set();
@@ -836,7 +836,10 @@ function textToStruct(returns, text) {
     return { verdict: allPass ? 'pass' : 'gaps', rows };
   }
   const deferrals = [...text.matchAll(/^\s*DEFER \(([^)]*)\):\s*(.*)$/gm)].map((m) => ({ key: m[1], text: m[2] }));
-  return { verdict: allPass ? 'pass' : 'fail', findings: allPass ? '' : rest.replace(/^[\s:.\-]+/, ''), deferrals };
+  const findingText = allPass ? '' : rest.replace(/^[\s:.\-]+/, '');
+  // An ordinary diff review's findings are an array (DiffReviewReturns): the text is one finding, and a pass has none.
+  if (returns.findings && returns.findings._arr) return { verdict: allPass ? 'pass' : 'fail', findings: findingText ? [findingText] : [], notes: '', deferrals };
+  return { verdict: allPass ? 'pass' : 'fail', findings: findingText, deferrals };
 }
 
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).

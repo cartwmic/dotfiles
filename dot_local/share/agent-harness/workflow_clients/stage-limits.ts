@@ -18,6 +18,7 @@ const STAGE_LIMIT_MINUTES = {
   diffReview: 15,
   closeoutReview: 15,
   fix: 30,
+  assess: 15,
   vouchRead: 20,
   vouchRepair: 20,
   vouchSecondRead: 20,
