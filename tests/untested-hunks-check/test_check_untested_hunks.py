@@ -19,6 +19,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -888,6 +889,44 @@ class CheckUntestedHunks(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             code = chk.main(["check-untested-hunks.py", "--reached", base, "HEAD"])
         self.assertEqual((code, "NOT CHECKED scripts/lookup.py: it could not be run under the recorder (OSError: no room for a copy)" in out.getvalue()), (0, True), out.getvalue())
+
+    def test_the_copies_held_at_once_fit_the_free_space_with_half_left_for_the_tests(self):
+        chk = self.load_check()
+        mib = 1 << 20
+        self.assertEqual(chk.fit_workers(256 * mib, 30 * mib, workers=8), 4)  # the kgate pod: 256 MiB folder, 30 MB tree (dotfiles#1791)
+        self.assertEqual(chk.fit_workers(10_000 * mib, 30 * mib, workers=8), 8)  # a disk: the cap does not bite
+        self.assertEqual(chk.fit_workers(10 * mib, 30 * mib, workers=8), 1)  # too small for even one: one, which then fails loudly
+        self.assertEqual(chk.fit_workers(0, 30 * mib, workers=8), 1)
+        self.assertEqual(chk.fit_workers(256 * mib, 0, workers=8), 8)  # an empty tree takes no room
+
+    def pool_size(self, base, free):
+        """The size of the thread pool a run of the check on base..HEAD opens when the scratch folder has `free` bytes (as asked of shutil)."""
+        chk = self.load_check()
+        sizes = []
+        real = chk.ThreadPoolExecutor
+
+        def recording(size):
+            sizes.append(size)
+            return real(size)
+        chk.ThreadPoolExecutor = recording
+        patcher = mock.patch.object(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(free * 2, free, free))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        self.addCleanup(os.environ.__setitem__, "XDG_STATE_HOME", os.environ.get("XDG_STATE_HOME", ""))
+        os.environ["XDG_STATE_HOME"] = str(self.state)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = chk.main(["check-untested-hunks.py", base, "HEAD"])
+        self.assertEqual(code, 1, out.getvalue())  # the fix's test does not cover `counts`: a finding, which is not what these tests are about
+        (size,) = sizes
+        return size
+
+    def test_a_scratch_folder_too_small_for_every_copy_gets_fewer_workers(self):
+        base = self.pr({CODE: TOOL_FIXED, TEST: TESTS_FOR_LABEL})
+        self.assertEqual(self.pool_size(base, free=3 * 8192), 1)  # a 2-file tree holds 8 KiB: room for one copy, with half left over
+        self.assertEqual(self.pool_size(base, free=1 << 40), self.load_check().WORKERS)  # plenty of room: as before
 
     def test_the_recorder_goes_below_a_last_line_with_no_newline(self):
         chk = self.load_check()
