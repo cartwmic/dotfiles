@@ -16,17 +16,22 @@ import json
 import os
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
-from pathlib import Path
 
-sys.dont_write_bytecode = True  # a __pycache__ here would land in a chezmoi-managed folder
+# No pathlib, uuid or datetime at import time: the guard runs on every tool call and these add measurable start-up (the warm p95 gate).
+sys.dont_write_bytecode = sys.pycache_prefix is None  # bytecode is written only under the hook's -X pycache_prefix (outside the deployed folder)
 
-HERE = Path(__file__).resolve().parent
+
+def _up(path, levels):
+    for _ in range(levels):
+        path = os.path.dirname(path)
+    return path
+
+
+HERE = os.path.dirname(os.path.realpath(__file__))
 # The checkout root, when this file runs from the source tree (dot_local/share/agent-harness/seats). None when deployed.
-REPO = HERE.parents[3] if len(HERE.parents) > 3 and HERE.parents[2].name == "dot_local" else None
+REPO = _up(HERE, 4) if os.path.basename(_up(HERE, 3)) == "dot_local" else None
 SEATS_DIR = HERE
-SEATS_JSON = SEATS_DIR / "seats.json"
+SEATS_JSON = os.path.join(SEATS_DIR, "seats.json")
 HARNESSES = ("claude", "antigravity", "pi", "codex", "cursor")
 REQUIRED_POLICY_ITEMS = ("tool_classes", "mcp_scope", "skills", "compaction_window", "advisor", "effort")
 CELL_STATES = ("supported", "limit", "todo")
@@ -44,7 +49,8 @@ class PolicyError(ValueError):
 
 
 def load(path=SEATS_JSON):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    with open(path, encoding="utf-8") as f:
+        return json.loads(f.read())
 
 
 def _unset(value):
@@ -70,9 +76,12 @@ def _harnesses(policy, problems):
         problems.append("harnesses must have exactly the keys %s" % ", ".join(HARNESSES))
         return
     for name, block in table.items():
-        option = block.get("effort_option") if isinstance(block, dict) and set(block) == {"effort_option"} else "bad"
+        keys = set(block) if isinstance(block, dict) else set()
+        option = block.get("effort_option") if keys <= {"effort_option", "native_deny"} and "effort_option" in keys else "bad"
         if option == "bad" or (option is None and name not in NO_EFFORT_OPTION) or (option is not None and not _text(option)):
             problems.append("harnesses.%s.effort_option must be a name (null only for %s)" % (name, ", ".join(NO_EFFORT_OPTION)))
+        if "native_deny" in keys and not isinstance(block["native_deny"], bool):
+            problems.append("harnesses.%s.native_deny must be true or false" % name)
 
 
 def _policy_items(policy, problems):
@@ -96,7 +105,7 @@ def _cell(where, cell, repo_root):
         rel = cell[field]
         if not _relpath(rel):
             problems.append("%s.%s %r must be a relative path inside the repo" % (where, field, rel))
-        elif repo_root is not None and not (Path(repo_root) / rel).is_file():
+        elif repo_root is not None and not os.path.isfile(os.path.join(repo_root, rel)):
             problems.append("%s.%s: %s does not exist" % (where, field, rel))
     return problems
 
@@ -127,6 +136,7 @@ def _tool_classes(policy, problems):
     if not isinstance(classes, dict) or not classes:
         problems.append("tool_classes must be a non-empty object")
         return
+    seen = {}  # (harness, tool name) -> class, to refuse one name in two classes for the same harness
     for name, c in classes.items():
         where = "tool_classes.%s" % name
         harnesses = c.get("harnesses") if isinstance(c, dict) else None
@@ -136,6 +146,15 @@ def _tool_classes(policy, problems):
         tools = harnesses.get("claude")
         if not isinstance(tools, list) or not tools or not all(_text(t) for t in tools):
             problems.append("%s.harnesses.claude must be a non-empty list of tool names" % where)
+        for harness, names in harnesses.items():
+            # claude is required above; the other harnesses' lists are optional and read by nothing yet
+            if not isinstance(names, list) or not names or not all(_text(t) for t in names) or len(set(names)) != len(names):
+                problems.append("%s.harnesses.%s must be a non-empty list of unique tool names" % (where, harness))
+                continue
+            for tool in names:
+                if (harness, tool) in seen:
+                    problems.append("%s: %s is in %s and %s for %s" % (where, tool, seen[(harness, tool)], name, harness))
+                seen[(harness, tool)] = name
 
 
 def _mcp_scopes(policy, problems):
@@ -225,7 +244,7 @@ def _seat(where, s, seats_dir, seats, models, policy, problems):
     playbook = s.get("playbook", "")
     if not _text(playbook):
         problems.append("%s needs a playbook (a path, or none: and the reason)" % where)
-    elif not playbook.startswith("none:") and not (Path(seats_dir) / playbook).is_file():
+    elif not playbook.startswith("none:") and not os.path.isfile(os.path.join(seats_dir, playbook)):
         problems.append("%s.playbook %s does not exist" % (where, playbook))
     # The model a seat runs is in the seat models file, not here. A seat names a model in this file only when a template renders from it.
     if "model" in s:
@@ -246,6 +265,12 @@ def _seat(where, s, seats_dir, seats, models, policy, problems):
     deny = s.get("deny_tool_classes")
     if not isinstance(deny, list) or len(set(deny)) != len(deny) or not all(c in classes for c in deny):
         problems.append("%s.deny_tool_classes must be unique keys of tool_classes" % where)
+    if "allow_tool_classes" in s:
+        allow = s["allow_tool_classes"]
+        if not isinstance(allow, list) or not allow or len(set(allow)) != len(allow) or not all(c in classes for c in allow):
+            problems.append("%s.allow_tool_classes must be a non-empty list of unique keys of tool_classes" % where)
+        elif isinstance(deny, list) and set(allow) & set(deny):
+            problems.append("%s.allow_tool_classes and deny_tool_classes overlap" % where)
     if s.get("mcp_scope") not in (policy.get("mcp_scopes") or {}):
         problems.append("%s.mcp_scope must be a key of mcp_scopes" % where)
     skills = s.get("skills")
@@ -315,6 +340,47 @@ def claude_seats(policy):
 def claude_deny(policy, seat):
     """The Claude Code tool names a seat denies: the tool classes it lists, in its order."""
     return [tool for cls in policy["seats"][seat]["deny_tool_classes"] for tool in policy["tool_classes"][cls]["harnesses"]["claude"]]
+
+
+def resolve_seat(policy, seat):
+    """The seat whose contract applies: a variant_of seat resolves to its base (builder_small -> builder). None when the seat is unknown."""
+    seats = policy.get("seats") or {}
+    if seat not in seats:
+        return None
+    return seats[seat]["variant_of"] if "variant_of" in seats[seat] else seat
+
+
+def tool_class(policy, tool):
+    """The tool class a Claude Code tool name is in, or None. A bare server prefix (mcp__t3-code) covers only that server's tools (mcp__t3-code__*)."""
+    for name, c in policy["tool_classes"].items():
+        for entry in c["harnesses"]["claude"]:
+            if tool == entry or (entry.startswith("mcp__") and "__" not in entry[5:] and tool.startswith(entry + "__")):
+                return name
+    return None
+
+
+def decide(policy, seat, harness, tool):
+    """(outcome, class, reason) for one tool call. The reason starts with the rule name (unknown_seat, not_allowed_class, allowed_class, deny_class, default_allow)."""
+    base = resolve_seat(policy, seat)
+    if base is None:
+        return "deny", None, "unknown_seat: %r is not a seat" % seat
+    s = policy["seats"][base]
+    cls = tool_class(policy, tool)
+    if "allow_tool_classes" in s:
+        if cls in s["allow_tool_classes"]:
+            return "allow", cls, "allowed_class: %s is in %s's allow_tool_classes" % (tool, seat)
+        return "deny", cls, "not_allowed_class: %s (%s) is not in %s's allow_tool_classes" % (tool, cls or "no class", seat)
+    native = bool(((policy.get("harnesses") or {}).get(harness) or {}).get("native_deny"))
+    if cls in s.get("deny_tool_classes", []) and not native:
+        return "deny", cls, "deny_class: %s is in %s's deny_tool_classes" % (tool, cls)
+    return "allow", cls, "default_allow: %s is not restricted for %s" % (tool, seat)
+
+
+def policy_sha(path=SEATS_JSON):
+    """sha256 of the seats.json bytes: a log line names the file it was decided from."""
+    import hashlib  # lazy: only the log needs it
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def conformance_summary(policy):
@@ -391,10 +457,13 @@ def project(harness, seat, profile="personal", policy=None):
 
 
 def log_path():
+    from pathlib import Path  # lazy: only the CLI's run log uses it
     return Path(os.environ.get("SEAT_POLICY_LOG") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-harness", "seat-policy.jsonl"))
 
 
 def _log_run(started, outcome, exit_code, policy_path, summary=None, problems=None):
+    import uuid  # lazy, as with pathlib above
+    from datetime import datetime, timezone
     record = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "run_id": str(uuid.uuid4()), "script": "seat_policy.py", "action": "project",
               "outcome": outcome, "exit_code": exit_code, "duration_ms": round((time.monotonic() - started) * 1000), "policy_path": str(policy_path),
               "cells_by_state": (summary or {}).get("cells_by_state"), "problems": problems or []}
@@ -416,7 +485,7 @@ def main(argv=None):
     if argv == []:
         path = SEATS_JSON
     elif len(argv) == 2 and argv[0] == "--policy":
-        path = Path(argv[1])
+        path = argv[1]
     else:
         _log_run(started, "refused", 2, "", problems=[USAGE])
         print(USAGE, file=sys.stderr)

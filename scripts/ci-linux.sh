@@ -282,6 +282,7 @@ python3 scripts/ci-par.py \
   tests/leak-guard \
   tests/t3-hub \
   tests/seat-policy \
+  tests/seat-guard \
   tests/seat-models \
   tests/worktree-reap \
   tests/prior-art-clone \

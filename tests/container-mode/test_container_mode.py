@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
+from work_data import WORK_DATA  # noqa: E402
 LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "bookends-check", "policy-document", "aqua:1password/cli"}
 SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
@@ -33,9 +34,6 @@ HOOK_PRINT = json.dumps({"schema": 1, "entries": [{"event": "PreToolUse", "match
 HOOK = "console.log(process.argv.includes('--print-settings-json') ? %s : '');\n" % json.dumps(HOOK_PRINT)
 IMAGE_TOOLS = ("sh bash cat sed awk grep egrep tr head tail cut sort uniq dirname basename mktemp rm mkdir cp mv chmod ln wc tee uname env date sleep tar gzip find xargs "
                "readlink realpath expr test true false printf echo id whoami printenv diff cmp od sha256sum stat touch rmdir ls git curl jq unzip chezmoi mise").split()
-# The local data keys the work profile requires (docs/profiles.md, "Local data keys"); placeholder values.
-WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
-             "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 CONFIG = "data:\n  profile: %s\n  container:\n    enabled: true\n%s"
 
 
@@ -76,6 +74,10 @@ class ContainerHome(Scratch):
         self.assertNotIn("ANTHROPIC_API_KEY", self.settings["env"])
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", self.settings["env"])
         self.assertFalse((self.home / ".claude/.credentials.json").exists())
+
+    def test_the_seat_policy_guard_and_stop_files_are_on_the_pod(self):   # AGENT-41 run 2: the scout hook imports these from the deployed seats folder
+        for rel in ("seat_policy.py", "seat_guard.py", "seat_stop.py", "mappers/claude.py", "mappers/cursor.py"):
+            self.assertTrue((self.home / ".local/share/agent-harness/seats" / rel).is_file(), rel)
 
     def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
