@@ -77,6 +77,42 @@ console.log(JSON.stringify({
 });
 """
 
+TRIAGE_MIXED_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'diff-review-neon-f1': FAIL,
+  'diff-review-opus': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
+  'diff-review-opus-f1': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
+  // round 1: one real fix (a commit of a new file) and one decline; the tree moves, so the new commit is reviewed again
+  'fix-review-f1': (n, o, ctx) => {
+    writes('b.txt')(n, o, ctx);
+    const refs = refsOf(o.brief);
+    return { dispositions: refs.map((ref, i) => (i === 0
+      ? { ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the new file is written and the check runs' }
+      : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence for the second finding', check: '' })) };
+  },
+  // round 2: the same invalid finding comes back on the new head; a read-only assessment declines it
+  'assess-review-r2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'the check already runs in verify', check: '' })) }),
+  'fix-review-f2': () => { throw new Error('no second edit may run after a clearing assessment'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+const rec = recordOf(r.result);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  triageRound: rec && rec.triage ? rec.triage.round : null,
+  outcomes: rec && rec.triage ? rec.triage.dispositions.map((d) => d.outcome) : [],
+  stageLimitsSeen: typeof expectLimitsSeen === 'function' ? undefined : undefined,
+}));
+});
+"""
+
 
 class FindingTriageTests(unittest.TestCase):
     def test_main_case_two_declines_clear_the_unchanged_commit_with_no_second_review(self):
@@ -136,6 +172,17 @@ class FindingTriageTests(unittest.TestCase):
         # the note is used once: on the second builder call only
         self.assertFalse(out["noteInF1"])
         self.assertTrue(out["noteInF2"])
+
+    def test_mixed_round_two_assessment_declines_the_invalid_finding_and_finishes_with_no_third_review(self):
+        out = run_harness("finding-triage-mixed", TRIAGE_MIXED_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["endRows"], ["completed"])
+        calls = out["calls"]
+        self.assertEqual([c for c in calls if c.startswith("fix-")], ["fix-review-f1"])
+        self.assertEqual(sorted(c for c in calls if c.startswith("assess")), ["assess-review-r2"])
+        self.assertEqual(sorted(c for c in calls if c.startswith("diff-review-neon")), ["diff-review-neon", "diff-review-neon-f1"])
+        self.assertEqual(out["triageRound"], 2)
+        self.assertEqual(out["outcomes"], ["declined", "declined"])
 
 
 if __name__ == "__main__":

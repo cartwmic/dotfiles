@@ -2867,6 +2867,70 @@ workflow(
         return res;
       });
 
+    // Read-only tree check against the reviewed baseline: HEAD and the whole tree (the same treeState as observe-tree).
+    const treeCheck = (name: string) =>
+      step(
+        name,
+        { returns: Schema.Struct({ unchanged: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(async () => {
+            const st = await treeState(workDir);
+            if (!st.ok) return { unchanged: false, detail: st.detail };
+            return { unchanged: st.snapshot === treeBase && st.head.toLowerCase() === head.toLowerCase(), detail: "" };
+          });
+        }),
+      );
+    const assessLim = stageLimit("assess");
+    // Read-only assessment of a later failed diff review, with the same builder in plan mode and no edits. It may clear the reviewed commit only when every finding is already declined or followed up with evidence. Any move of HEAD or the tree stops it as "changed".
+    const assessReview = (round: number, failingNow: Reviewed[]) =>
+      Effect.gen(function* () {
+        const slug = slugify(payload.name);
+        const refs = failingNow.flatMap((x) => (x.findings ?? []).map((finding, i) => ({ ref: findingRef(slug, head, round, x.name, i + 1), reviewer: x.name, finding })));
+        const list = refs.map((x) => `- ${x.ref} (${x.reviewer}): ${x.finding}`).join("\n");
+        const before = yield* treeCheck(`assess-tree-before-r${round}`);
+        if (!before.unchanged) return { status: "changed" as const, dispositions: [] as Array<Record<string, string>>, counts: null };
+        const assessed = yield* agent.try(`assess-review-r${round}`, {
+          project: payload.project,
+          model: modelOf(seats.builder),
+          title: `Assess review findings: ${payload.name}`,
+          workspace: { type: "existing_worktree", worktreePath: workDir },
+          interactionMode: "plan",
+          brief: builderBrief(
+            workDir,
+            wt.branch,
+            `Assess the review findings below. Do not edit files and do not commit. Read ~/.local/share/agent-harness/finding-triage.md first. For each ref, answer declined (failed test, evidence, reason; section for maintainability) or follow-up (test in-intent, scope, reason) only when the evidence already shows it. Use unresolved with a reason when a real fix is needed. Never answer fixed here. Reply with exactly one disposition per ref, with the fields ref, outcome, test, section, scope, reason and check; use "" for a field that does not apply.\n\n${list}`,
+            "",
+            assessLim,
+            `assess-review-r${round}`,
+          ),
+          returns: TriageReturns,
+          timeout: assessLim.timeout,
+        });
+        yield* agentUsage(`assess-review-r${round}`, assessed);
+        const replies = (assessed.outcome === "done" ? ((assessed.value as { dispositions?: Array<Record<string, string>> }).dispositions ?? []) : []) as Array<Record<string, string>>;
+        const judged = resolveDispositions(refs.map((x) => x.ref), replies, "assess");
+        const after = yield* treeCheck(`assess-tree-after-r${round}`);
+        const moved = !after.unchanged;
+        const status = moved ? "changed" : judged.clear ? "cleared" : "open";
+        const c = judged.counts;
+        yield* step(
+          `log-triage-assess-r${round}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const result = moved ? "changed" : judged.clear ? "cleared" : assessed.outcome !== "done" ? "reply-failed" : "incomplete";
+            appendStageLog(payload.name, "review-triage", result, undefined, { head, round, assess: true, counts: c, outstanding: judged.unresolved.concat(judged.invalid.map((i) => i.ref)) });
+            return { ok: true };
+          }),
+        );
+        if (status !== "cleared") return { status, dispositions: [] as Array<Record<string, string>>, counts: c };
+        const byRef = new Map(replies.map((d) => [String(d.ref), d]));
+        const dispositions = refs.map((x) => {
+          const d = byRef.get(x.ref) ?? {};
+          return { ref: x.ref, reviewer: x.reviewer, finding: x.finding, outcome: String(d.outcome ?? ""), test: String(d.test ?? ""), section: String(d.section ?? ""), scope: String(d.scope ?? ""), reason: String(d.reason ?? ""), check: String(d.check ?? "") };
+        });
+        return { status: "cleared" as const, dispositions, counts: c };
+      });
+
     for (;;) {
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
       // An adopt run that checks the same commit again (the owner chose Continue on its gaps) gets its own step names, so T3 does not replay the first pass.
@@ -3246,6 +3310,7 @@ workflow(
         );
       }
       let willFix = false;
+      let assessCleared = false; // the read-only assessment cleared every finding (no repair, no review)
       // An adopt run never sends the builder back: a failed review ends the run as review-failed (the log row and the verdicts still show it).
       if (!allPassed && !isAdopt) {
         // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous review saw and this head).
@@ -3253,9 +3318,20 @@ workflow(
         reviewRounds.push({ round: reviewRounds.length + 1, findings: findingLines(reviews), diff: reviewDelta.diff, diffStat: reviewDelta.diffStat });
         reviewPrevHead = head;
         const r = reviewRounds.length;
+        // A later eligible round is assessed first (read-only, the same rule as the repair below): before the judge, the budget or any stop question.
+        const failingNow = reviews.filter((x) => x.verdict !== "pass");
+        const eligibleNow = !isAdopt && deferChecked.unverified.length === 0 && failingNow.every((x) => !x.failed && !x.invalidDeferral && (x.findings?.length ?? 0) > 0);
+        const assessed = r > 1 && eligibleNow ? yield* assessReview(r, failingNow) : null;
         if (r === 1) {
           yield* startRepairClock("review", "");
           willFix = true;
+        } else if (assessed?.status === "cleared") {
+          // Every finding is declined or followed up with evidence on the reviewed commit: the run goes on to the final checks, with no repair and no review.
+          triageCleared = { round: r, head, dispositions: assessed.dispositions };
+          triageLine = `${reviews.length - failingNow.length} passed, ${failingNow.length} failed with ${assessed.dispositions.length} finding(s): ${assessed.counts?.declined ?? 0} declined, ${assessed.counts?.followUp ?? 0} follow-up`;
+          assessCleared = true;
+        } else if (assessed?.status === "changed") {
+          // The tree moved during the read-only assessment: the run ends review-failed below, with nothing committed.
         } else {
           const verdict = yield* judgeRepair("review", `f${fixRounds}`, reviewRounds);
           if (verdict.verdict === "progress") {
@@ -3290,15 +3366,15 @@ workflow(
         `log-review${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "diff-review", allPassed ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds, limit_ms: diffLim.ms });
+          appendStageLog(payload.name, "diff-review", allPassed || assessCleared ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds, limit_ms: diffLim.ms });
           return { ok: true };
         }),
       );
       yield* planeProgress(
         `diff-review${sfx}`,
-        `diff review round ${fixRounds + 1}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed ? "" : willFix ? " (fixing)" : " (stopped)"}`,
+        `diff review round ${fixRounds + 1}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed || assessCleared ? "" : willFix ? " (fixing)" : " (stopped)"}`,
       );
-      if (allPassed) {
+      if (allPassed || assessCleared) {
         finalOutcome = "completed";
         break;
       }
