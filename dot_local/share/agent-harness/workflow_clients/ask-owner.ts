@@ -53,7 +53,7 @@ export interface DelegateOpts {
 
 const LEDGER_TIMEOUT_MS = 15_000;
 
-/** The ledger binary, as ci-main-status resolves it: LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger when it exists, else `ledger` on PATH, else ~/.local/share/coordinator/pane-bin/ledger. */
+/** The ledger binary, as ci-main-status resolves it: LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger when it exists, else `ledger` on PATH. With none of these the bare name `ledger` is run and fails, so the grant fact is unavailable and the card goes to the owner. */
 export function ledgerBin(): string {
   if (process.env.LEDGER_BIN) return process.env.LEDGER_BIN;
   const stateDir = process.env.COORDINATOR_STATE_DIR;
@@ -67,7 +67,7 @@ export function ledgerBin(): string {
       // not here
     }
   }
-  return path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger");
+  return "ledger";
 }
 
 /** The status word of `ledger show grant N` (its first `[word]`), or "" when there is none. The exit code is not read: a revoked grant exits 0 and prints [revoked]. Pure. */

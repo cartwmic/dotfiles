@@ -283,6 +283,19 @@ class PromptsAndDatedRules(Base):
         _s, _t, undated2 = DR.rules_for(repo, "dated", {"id": "c3", "date": None, "inputs": {}})
         self.assertTrue(undated2)
 
+    def test_a_playbook_quote_is_judged_only_under_rules_from_before_its_day(self):
+        repo = self.make_repo()
+        case = {"set": "corrections", "id": "q1", "expected": "no-ask", "date": "2026-11-20", "dated_only": True, "clean": None,
+                "inputs": {"kind": "correction", "situation": "a quote"}}
+        sha, text, undated = DR.rules_for(repo, "dated", case)
+        self.assertFalse(undated)
+        self.assertIn("OLD TEXT", text)      # the 11-20 commit holds the rule written from the quote: it must not be shown
+        self.assertNotIn("NEW TEXT", text)
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        rows = DR.run_judges([case], ["today", "dated"], repo, "test-model-1", "SKILL", 4, 3)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["rules"] == "dated" for r in rows))
+
     def test_run_marks_undated_and_judges_today_only(self):
         repo = self.make_repo()
         cases = [{"set": "gold-plan", "id": "g1", "expected": "intent-kept", "date": None, "clean": None,

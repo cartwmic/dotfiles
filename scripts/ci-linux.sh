@@ -263,6 +263,7 @@ python3 scripts/ci-par.py \
   tests/agent-browser \
   tests/run-and-wake \
   tests/t3-workflows \
+  tests/delegation-replay \
   tests/session-keepalive \
   tests/comment-sync \
   tests/kgate-split \

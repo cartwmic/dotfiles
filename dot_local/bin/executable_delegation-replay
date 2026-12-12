@@ -368,7 +368,7 @@ def build_corrections(repo):
             raise Die(f"quote for rule {lab['rule']} ({lab.get('date')}) is not in playbook.md at HEAD: {lab['quote'][:60]!r}")
         cases.append({"set": "corrections", "id": f"correction-quote-{i:02d}-{lab['rule']}",
                       "expected": "ask" if lab["label"] == "ask" else "no-ask",
-                      "date": lab.get("date"), "clean": None, "why_labelled": lab.get("why", ""),
+                      "date": lab.get("date"), "dated_only": True, "clean": None, "why_labelled": lab.get("why", ""),
                       "inputs": {"kind": "correction", "situation": lab["quote"],
                                  "note": "Correction case: the owner's own dated words. Judge whether the owner should have been asked."}})
     return cases, unlabelled
@@ -625,10 +625,12 @@ def git_show(repo, rev, path):
 
 
 def dated_sha(repo, case):
-    """The last playbook commit at or before the case's date, or None when the case has no date or no commit is that early."""
+    """The last playbook commit at or before the case's date, or None when the case has no date or no commit is that early.
+    A dated-only case (a playbook quote) takes the last commit before its date began: the rule written from the quote is on or just after that day, and the judge must not see it."""
     if not case.get("date"):
         return None
-    p = subprocess.run(["git", "-C", repo, "log", "-1", f"--before={case['date']}T23:59:59",
+    cutoff = "00:00:00" if case.get("dated_only") else "23:59:59"
+    p = subprocess.run(["git", "-C", repo, "log", "-1", f"--before={case['date']}T{cutoff}",
                         "--format=%H", "--", "playbook.md"], capture_output=True, text=True)
     return p.stdout.strip() or None
 
@@ -651,6 +653,8 @@ def run_judges(cases, rules_list, repo, model, skill_text, jobs, runs):
     jobs_list = []
     for case in cases:
         for rules in rules_list:
+            if case.get("dated_only") and rules == "today":
+                continue  # today's playbook holds the rule written from this quote, so it would state the answer
             sha, playbook, undated = rules_for(repo, rules, case)
             if undated and rules == "dated":
                 continue  # no dated rules can be rebuilt for this case, so it is judged under today's rules only
