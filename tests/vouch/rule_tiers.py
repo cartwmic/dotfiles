@@ -14,6 +14,13 @@ What a unit is (one parser, `units()`, for every file): a block of text between 
   - each data row of a table, one unit each (the header and the separator row are not rules).
 The `**Model:**` line and the Role paragraph of a seat are paragraphs, so they are units like any other.
 
+Principles (dot_local/share/agent-harness/design-principles.md) are the one exception to `units()`: one unit per `## ` section, from its heading to the line before the next heading
+(`section_units`). The text above the first heading is not a unit. The ids are DP-01 (section 1) ... DP-16 (section 16) and DP-ENF (the closing Enforcement section); the code
+reads the numbers from the headings and holds no count. Each principle carries `actual`, `should_be` and an `enforcer` by these rules: tiers 1-3 a `path:line` that exists;
+tier 4 null, or exactly `review:change-record principles row N (merge-gate.ts)` for the section's own number N (the Enforcement section is null); tier 5 null, or `human:<step>`
+where the step is a `path:line` that exists or a playbook rule id. Every principle needs a one-line reason in the sidecar's notes (a REJUSTIFY: note, written by a rekey, is not a
+reason). Principle lag is counted apart from the playbook's lag: `max_principle_lag` caps it, and `max_lag` is unchanged by principles.
+
 Where the label lives: only in the sidecar `seats/rule-tiers.json`. Each rule is keyed by its file and the unit's whitespace-normalised full-text sha256. No rule file
 carries a tag; a `[tier:` anywhere in one fails the check. Editing a rule's text changes its hash, so the entry is orphaned and the unit unlabelled: the check fails
 until the label is moved with `rekey` (which shows the proposed pair and writes only when confirmed) or by hand.
@@ -54,7 +61,8 @@ BASE = "dot_local/share/agent-harness"
 SIDECAR = "seats/rule-tiers.json"
 PLAYBOOK_FILES = ("seats/builder.md", "seats/computer.md", "seats/coordinator.md", "seats/lead.md", "seats/planner.md", "seats/reviewer.md", "seats/scout.md",
                   "canonical/instructions/profile-personal.md")
-RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md", "canonical/skills/main-inbox/SKILL.md")
+PRINCIPLES_FILE = "design-principles.md"
+RULE_FILES = PLAYBOOK_FILES + ("canonical/instructions/AGENTS.md", "canonical/skills/main-inbox/SKILL.md", PRINCIPLES_FILE)
 NO_TAG_FILES = RULE_FILES + ("canonical/instructions/profile-work.md",)
 SIDECAR_PATH = BASE + "/" + SIDECAR
 RULE_PATHS = [BASE + "/" + name for name in RULE_FILES] + [SIDECAR_PATH]  # the window's pathspec: the labelled files and the sidecar
@@ -62,8 +70,10 @@ sys.path.insert(0, str(REPO / "scripts"))
 import commit_range  # noqa: E402  the git helper the other commit-range checks use (scripts/commit_range.py)
 REQUIRED_AUDITS = {"R16": ("**Model:** `seat-models get scout`",), "L22": ("harness's question tool",), "L23": ("about 120 words",)}
 TIERS = (1, 2, 3, 4, 5)
-KINDS = ("paragraph", "item", "table-row")
-TOP_KEYS = {"version", "definition", "max_lag", "notes", "rules"}
+KINDS = ("paragraph", "item", "table-row", "section")
+TOP_KEYS = {"version", "definition", "max_lag", "max_principle_lag", "notes", "rules"}
+SECTION = re.compile(r"## (?:([0-9]+)\. )?(.+)")
+REVIEW_ROW = "review:change-record principles row %d (merge-gate.ts)"
 ENTRY_KEYS = {"id", "file", "kind", "text_sha256", "actual", "should_be", "enforcer", "audit_id"}
 ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -124,9 +134,35 @@ def units(file, text):
     return out
 
 
+def section_units(file, text):
+    """One unit per `## ` section of the principles file: from its heading line to the line before the next `## ` heading, with trailing blank lines
+    trimmed. The text above the first heading is not a unit."""
+    lines = text.split("\n")
+    starts = [k for k, line in enumerate(lines) if line.startswith("## ")]
+    out = []
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        last = end - 1
+        while last > start and not lines[last].strip():
+            last -= 1
+        out.append(Unit(file, "section", "\n".join(lines[start:last + 1]), start + 1, last))
+    return out
+
+
+def parse(file, text):
+    """The rule units of one file: sections for the principles, `units()` for every other file."""
+    return section_units(file, text) if file == PRINCIPLES_FILE else units(file, text)
+
+
+def section_heading(text):
+    """(number, name) of a principles section from its heading line: `## 4. YAGNI and KISS` is (4, "YAGNI and KISS"); the Enforcement section is (None, its heading)."""
+    match = SECTION.match(text.split("\n")[0])
+    return (int(match.group(1)) if match.group(1) else None), match.group(2).strip()
+
+
 def load(repo):
     base = Path(repo) / BASE
-    found = {name: units(name, (base / name).read_text(encoding="utf-8")) for name in RULE_FILES}
+    found = {name: parse(name, (base / name).read_text(encoding="utf-8")) for name in RULE_FILES}
     sidecar = json.loads((base / SIDECAR).read_text(encoding="utf-8"))
     return found, sidecar
 
@@ -138,6 +174,9 @@ def schema_problems(sidecar):
         problems.append("%s: unknown top-level key(s) %s" % (SIDECAR, ", ".join(sorted(set(sidecar) - TOP_KEYS))))
     if TOP_KEYS - set(sidecar):
         problems.append("%s: missing top-level key(s) %s" % (SIDECAR, ", ".join(sorted(TOP_KEYS - set(sidecar)))))
+    cap = sidecar.get("max_principle_lag")
+    if "max_principle_lag" in sidecar and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
+        problems.append("%s: max_principle_lag must be a whole number 0 or more (got %r)" % (SIDECAR, cap))
     for entry in sidecar.get("rules", []):
         name = entry.get("id", "?")
         if set(entry) - ENTRY_KEYS:
@@ -176,8 +215,9 @@ def records(repo):
                 unlabelled.setdefault(name, []).append(unit)
                 continue
             used.add((name, unit.sha))
+            number, section = section_heading(unit.text) if name == PRINCIPLES_FILE else (None, None)
             rows.append(dict(id=entry.get("id"), file=name, label=unit.label(), actual=entry.get("actual"), should=entry.get("should_be"),
-                             enforcer=entry.get("enforcer"), audit=entry.get("audit_id"), text=unit.text))
+                             enforcer=entry.get("enforcer"), audit=entry.get("audit_id"), text=unit.text, number=number, section=section))
     orphans = {}
     for key, entry in entries.items():
         if key not in used:
@@ -232,8 +272,45 @@ def citation_problems(repo, sidecar):
     return problems
 
 
+def principle_problems(repo, row, playbook_ids, notes):
+    """A principle's owning check (tier 1-3: a path:line; tier 4: null or its own change-record row; tier 5: null or human:<step>) and its one-line reason."""
+    name, tier, value = row["label"], row["actual"], row["enforcer"]
+    out = []
+    if not str(row["id"]).startswith("DP-"):
+        out.append("%s: a principle's id must start with DP- (got %r)" % (name, row["id"]))
+    note = notes.get(row["id"])
+    if not isinstance(note, str) or not note.strip() or note.strip().startswith("REJUSTIFY:"):
+        out.append("%s: no reason in notes for %s (one line on why this tier; a REJUSTIFY: note is a rekey still waiting for a reason)" % (name, row["id"]))
+    if tier <= 3:
+        where = ENFORCER.fullmatch(value or "")
+        if not where:
+            out.append("%s: actual=%d needs an enforcer path:line in %s (a principle at tier 1-3 cites the check that refuses it)" % (name, tier, SIDECAR))
+        elif not (Path(repo) / where.group(1)).is_file():
+            out.append("%s: enforcer %s: no such file" % (name, value))
+        elif not 1 <= int(where.group(2)) <= len((Path(repo) / where.group(1)).read_text(encoding="utf-8", errors="replace").split("\n")):
+            out.append("%s: enforcer %s: the file has no such line" % (name, value))
+    elif tier == 4:
+        want = REVIEW_ROW % row["number"] if row["number"] is not None else None
+        if value is not None and value != want:
+            out.append("%s: a tier 4 principle's enforcer is null or %s (got %r)" % (name, want or "null, because the Enforcement section has no row", value))
+    else:
+        step = value[len("human:"):] if isinstance(value, str) and value.startswith("human:") else None
+        if value is not None and step is None:
+            out.append("%s: a tier 5 principle's enforcer is null or human:<step> (got %r)" % (name, value))
+        elif step is not None and step not in playbook_ids:
+            where = ENFORCER.fullmatch(step)
+            if not where:
+                out.append("%s: enforcer %s: human: names a playbook rule id or a path:line (got %r)" % (name, value, step))
+            elif not (Path(repo) / where.group(1)).is_file():
+                out.append("%s: enforcer %s: no such file" % (name, value))
+            elif not 1 <= int(where.group(2)) <= len((Path(repo) / where.group(1)).read_text(encoding="utf-8", errors="replace").split("\n")):
+                out.append("%s: enforcer %s: the file has no such line" % (name, value))
+    return out
+
+
 def check_rows(repo, rows, sidecar):
     problems, seen = [], Counter()
+    playbook_ids = {r["id"] for r in rows if r["file"] != PRINCIPLES_FILE}  # before the loop: a human: step may name any of these
     for row in rows:
         name = row["label"]
         seen[row["id"]] += 1
@@ -244,7 +321,9 @@ def check_rows(repo, rows, sidecar):
             continue
         if row["should"] > row["actual"]:
             problems.append("%s: the target (should=%d) is worse than today (actual=%d)" % (name, row["should"], row["actual"]))
-        if row["actual"] <= 3:
+        if row["file"] == PRINCIPLES_FILE:
+            problems += principle_problems(repo, row, playbook_ids, sidecar.get("notes", {}))
+        elif row["actual"] <= 3:
             where = ENFORCER.fullmatch(row["enforcer"] or "")
             path = Path(repo) / where.group(1) if where else None
             if not where:
@@ -258,15 +337,19 @@ def check_rows(repo, rows, sidecar):
     problems += ["a note names %s, which no rule has" % i for i in sorted(set(sidecar.get("notes", {})) - ids)]
     for audit, phrases in REQUIRED_AUDITS.items():
         for phrase in phrases:
-            hits = [r for r in rows if phrase in r["text"]]
+            hits = [r for r in rows if phrase in r["text"] and r["file"] != PRINCIPLES_FILE]  # a principle never carries an audit id
             if not hits:
                 problems.append("audit %s: no unit holds %r any more (move the label with the text)" % (audit, phrase))
             for r in hits:
                 if r["audit"] != audit:
                     problems.append("%s: holds %r, so it needs audit_id=%s in %s" % (r["label"], phrase, audit, SIDECAR))
-    lag = lagging(rows)
+    lag = lagging([r for r in rows if r["file"] != PRINCIPLES_FILE])
     if len(lag) > sidecar.get("max_lag", 0):
         problems.append("lag is %d, above max_lag %d in %s: a rule's target moved away from its tier (or a new rule starts below its target)" % (len(lag), sidecar.get("max_lag", 0), SIDECAR))
+    cap = sidecar.get("max_principle_lag")
+    principle_lag = lagging([r for r in rows if r["file"] == PRINCIPLES_FILE])
+    if isinstance(cap, int) and not isinstance(cap, bool) and len(principle_lag) > cap:
+        problems.append("principle lag is %d, above max_principle_lag %d in %s: a principle's should_be moved away from its tier, or a new principle starts below its target" % (len(principle_lag), cap, SIDECAR))
     return problems
 
 
@@ -320,16 +403,34 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-REPORT_FIELDS = ("total", "lag", "matrix", "tags_in_files", "playbook_bytes")
+REPORT_FIELDS = ("total", "lag", "matrix", "tags_in_files", "playbook_bytes", "principle_lag")
+
+
+def tier_counts(rows, key):
+    count = Counter(r[key] for r in rows if r[key] in TIERS)
+    return ", ".join("%d x%d" % (tier, count[tier]) for tier in TIERS if count[tier]) or "none"
 
 
 def report_text(rows, sidecar):
-    lag = lagging(rows)
-    lines = ["rules: %d   lag (actual worse than should_be): %d   max_lag: %s" % (len(rows), len(lag), sidecar.get("max_lag"))]
-    lines.append("actual>should_be: " + ", ".join("%s x%d" % kv for kv in matrix(rows).items()))
+    playbook = [r for r in rows if r["file"] != PRINCIPLES_FILE]
+    principles = [r for r in rows if r["file"] == PRINCIPLES_FILE]
+    lag = lagging(playbook)
+    lines = ["rules: %d   lag (actual worse than should_be): %d   max_lag: %s" % (len(playbook), len(lag), sidecar.get("max_lag"))]
+    lines.append("actual>should_be: " + ", ".join("%s x%d" % kv for kv in matrix(playbook).items()))
     lines += ["  lag  %s  actual=%d should=%d  %s" % (r["id"], r["actual"], r["should"], r["label"]) for r in lag]
     if lag and len(lag) < sidecar.get("max_lag", 0):
         lines.append("lag is below max_lag: lower max_lag in %s to %d" % (SIDECAR, len(lag)))
+    principle_lag = lagging(principles)
+    cap = sidecar.get("max_principle_lag")
+    lines += ["", "principles: %d   lag: %d   max_principle_lag: %s" % (len(principles), len(principle_lag), cap)]
+    lines.append("principles actual tiers: %s   should_be tiers: %s" % (tier_counts(principles, "actual"), tier_counts(principles, "should")))
+    for r in principles:
+        label = "§%d %s" % (r["number"], r["section"]) if r["number"] is not None else r["section"]
+        lines.append("  %s  actual=%d should=%d  check=%s%s" % (label, r["actual"], r["should"], r["enforcer"] or "none", " LAG" if r in principle_lag else ""))
+    unchecked = [("§%d" % r["number"]) if r["number"] is not None else r["section"] for r in principles if r["enforcer"] is None]
+    lines.append("Principles: lag %d of cap %s; unchecked: %s" % (len(principle_lag), cap, ", ".join(unchecked) or "none"))
+    if isinstance(cap, int) and not isinstance(cap, bool) and len(principle_lag) < cap:
+        lines.append("principle lag is below max_principle_lag: lower max_principle_lag in %s to %d" % (SIDECAR, len(principle_lag)))
     return "\n".join(lines)
 
 
@@ -351,7 +452,10 @@ def run_report(repo=REPO):
         playbook = sum(len((base / name).read_bytes()) for name in PLAYBOOK_FILES)
     except (OSError, ValueError) as error:
         return finish(record, started, "error", 2, error=str(error))
-    record.update(total=len(rows), lag=len(lagging(rows)), matrix=matrix(rows), tags_in_files=tags, playbook_bytes=playbook)
+    playbook_rows = [r for r in rows if r["file"] != PRINCIPLES_FILE]
+    principle_rows = [r for r in rows if r["file"] == PRINCIPLES_FILE]
+    record.update(total=len(playbook_rows), lag=len(lagging(playbook_rows)), matrix=matrix(playbook_rows), tags_in_files=tags, playbook_bytes=playbook,
+                  principle_lag=len(lagging(principle_rows)))
     return finish(record, started, "ok", 0, text=report_text(rows, sidecar))
 
 
@@ -373,6 +477,17 @@ def rekey_candidates(repo):
         else:
             ambiguous.append((name, orphans, unlabelled))
     return sidecar, pairs, ambiguous
+
+
+def rejustify(sidecar, rule_id):
+    """A rekeyed principle's reason is out of date: its note says REJUSTIFY: and the old reason, so the check fails until someone writes a new one. A note already
+    marked REJUSTIFY: is left alone (one prefix only)."""
+    notes = sidecar.setdefault("notes", {})
+    old = notes.get(rule_id)
+    if isinstance(old, str) and old.strip().startswith("REJUSTIFY:"):
+        return
+    reason = old.strip() if isinstance(old, str) and old.strip() else "(no reason)"
+    notes[rule_id] = "REJUSTIFY: " + reason
 
 
 def write_sidecar(repo, sidecar):
@@ -413,6 +528,8 @@ def rekey(repo=REPO, yes=False, pair_ids=()):
         for orphan, unit in selected:
             rekeyed.append({"file": orphan.get("file"), "id": orphan.get("id"), "old_sha": orphan.get("text_sha256"), "new_sha": unit.sha})
             orphan["text_sha256"], orphan["kind"] = unit.sha, unit.kind
+            if orphan.get("file") == PRINCIPLES_FILE:
+                rejustify(sidecar, orphan.get("id"))
         try:
             write_sidecar(repo, sidecar)
         except OSError as error:

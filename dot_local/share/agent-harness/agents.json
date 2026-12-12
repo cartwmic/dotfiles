@@ -385,6 +385,11 @@
     },
     {
       "kind": "approval-row",
+      "id": "steward-retro-principles",
+      "reason": "Seat none: model-free weekly principles report (git archive of origin/main, then rule_tiers.py report). It wakes no model and has no thread of its own; its one message goes to the Coordinator thread."
+    },
+    {
+      "kind": "approval-row",
       "id": "watchdog-hourly",
       "reason": "Runs a triage model only when it finds candidates; no durable thread or pod of its own."
     },
