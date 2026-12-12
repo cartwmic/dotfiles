@@ -913,6 +913,7 @@ const ReviewReturns = Schema.Struct({
 const DiffReviewReturns = Schema.Struct({
   verdict: Schema.Literals(["pass", "fail"]),
   findings: Schema.Array(Schema.String),
+  notes: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
 });
 // The dropped-asks check-in: one row per ask of the Owner Intent. The workflow decides the pass itself (see `checkinPassed`), not the reviewer's verdict word alone.
@@ -935,6 +936,7 @@ interface ReviewValue {
 interface DiffReviewValue {
   verdict: "pass" | "fail";
   findings: string[];
+  notes: string;
   deferrals: Array<{ key: string; text: string }>;
 }
 interface CheckinValue {
@@ -947,9 +949,15 @@ interface Reviewed {
   verdict: "pass" | "fail";
   text: string;
   failed: boolean;
+  // Ordinary diff reviews only. `originalVerdict` is the reviewer's own vote, kept when a bad deferral turns `verdict` into a fail. `findings` is the uncut array and `findingCount` its length.
+  originalVerdict?: "pass" | "fail";
+  findings?: string[];
+  findingCount?: number;
+  notes?: string;
 }
-function renderReview(v: ReviewValue): string {
-  return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
+function renderReview(v: ReviewValue & { notes?: string }): string {
+  const notes = String(v.notes ?? "").trim();
+  return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), ...(notes ? [`Notes: ${notes}`] : []), ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
 }
 /** A reviewer that ran `agent.try`: its decoded reply, or (T3 gave up after two re-asks, or the turn failed) a fail whose reason is never empty, so no loop is handed an empty finding list. */
 function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
@@ -958,7 +966,7 @@ function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; re
     const why = cutText(String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim(), 300).text;
     return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
   }
-  return { name, verdict: v.verdict, failed: false, text: renderReview(v) };
+  return { name, verdict: v.verdict, failed: false, originalVerdict: v.verdict, text: renderReview(v) };
 }
 /** An ordinary diff reviewer's answer. A pass has no findings. A fail has at least one finding, and every finding is a nonblank string unique after trimming. Any other shape is a failed review with the reason, never a silent filter. The rendered text is the one `reviewedFrom` gives. */
 function diffReviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
@@ -971,7 +979,17 @@ function diffReviewedFrom(name: string, res: { outcome?: string; value?: unknown
   const trimmed = findings.map((f) => String(f).trim());
   if (trimmed.some((f) => f === "")) return bad("a finding is blank");
   if (new Set(trimmed).size !== trimmed.length) return bad("a finding is listed twice");
-  return { name, verdict: v.verdict, failed: false, text: renderReview({ verdict: v.verdict, findings: trimmed.join("\n"), deferrals: v.deferrals }) };
+  const notes = String(v.notes ?? "").trim();
+  return {
+    name,
+    verdict: v.verdict,
+    failed: false,
+    originalVerdict: v.verdict,
+    findings: trimmed,
+    findingCount: trimmed.length,
+    notes,
+    text: renderReview({ verdict: v.verdict, findings: trimmed.join("\n"), notes, deferrals: v.deferrals }),
+  };
 }
 interface CheckinReviewed {
   name: string;
@@ -3096,11 +3114,11 @@ workflow(
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} \`notes\` is anything else the builder should know that is not a finding (empty string if none). A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, true)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt)),
       );
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.

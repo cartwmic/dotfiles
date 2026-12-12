@@ -344,8 +344,8 @@ console.log(JSON.stringify({ ok: true }));
 
 STAGE_LIMITS = r"""
 runScenario(async () => {
-// workflow_clients/stage-limits.ts, loaded by the workflow loader. The 13 values are written here a third time, as plain numbers: a limit changes only when this table says so.
-const want = { explore: 15, planCheck: 10, revise: 15, prepare: 5, implement: 30, slice: 30, checkin: 15, diffReview: 15, closeoutReview: 15, fix: 30, vouchRead: 20, vouchRepair: 20, vouchSecondRead: 20 };
+// workflow_clients/stage-limits.ts, loaded by the workflow loader. The 14 values are written here a third time, as plain numbers: a limit changes only when this table says so.
+const want = { explore: 15, planCheck: 10, revise: 15, prepare: 5, implement: 30, slice: 30, checkin: 15, diffReview: 15, closeoutReview: 15, fix: 30, assess: 15, vouchRead: 20, vouchRepair: 20, vouchSecondRead: 20 };
 for (const [key, minutes] of Object.entries(want)) {
   const lim = stageLimitsMod.stageLimit(key);
   same([lim.minutes, lim.timeout, lim.ms], [minutes, `${minutes} minutes`, minutes * 60000], `stage ${key}`);
@@ -356,7 +356,7 @@ try { stageLimitsMod.stageLimit('nope'); } catch (e) { threw = String(e.message)
 if (!threw.includes('unknown stage nope')) fail(`an unknown stage must throw, got "${threw}"`);
 // a builder is told to start no new suite 5 minutes before its limit: 30 gives 25
 same([stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('implement')), stageLimitsMod.suiteStopMinutes(stageLimitsMod.stageLimit('fix'))], [25, 25], 'suite stop minutes');
-// the table in the harness (EXPECTED_STAGE_LIMITS) has the same 13 keys, so no stage escapes the per-call check
+// the table in the harness (EXPECTED_STAGE_LIMITS) has the same 14 keys, so no stage escapes the per-call check
 same(EXPECTED_STAGE_LIMITS.map(([, k, m]) => [k, m]).sort(), Object.entries(want).sort(), 'the per-call table and this table agree');
 console.log(JSON.stringify({ ok: true }));
 });
