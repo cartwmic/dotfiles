@@ -975,13 +975,15 @@ class UndatedAndCounts(Base):
         os.environ["FAKE_JUDGE_MODE"] = "go"
         rows = DR.run_judges(cases, ["today", "dated"], repo, "test-model-1", "SKILL", 4, 3)
         table = DR.summarize(rows)
-        self.assertEqual(table["real-cards (clean) [today]"]["cases"], 3)
-        self.assertEqual(table["real-cards (clean) [dated]"]["cases"], 2)
+        # Rows are found by prefix, so a base script that folds both rule sets into one clean row fails on its count, not on a missing key.
+        clean = {k: v["cases"] for k, v in table.items() if k.startswith("real-cards (clean)")}
+        self.assertEqual(clean, {"real-cards (clean) [today]": 3, "real-cards (clean) [dated]": 2})
         self.assertEqual(table["real-cards [today]"]["cases"], 4)
         self.assertEqual(table["real-cards [dated]"]["cases"], 3)
         self.assertNotIn("real-cards (clean)", table)
         self.assertEqual(table["real-cards (clean) [today]"]["missed"], 1)
         self.assertEqual(table["real-cards (clean) [dated]"]["missed"], 1)
+        # r3 misses under both rule sets. The brief counts each case once per rule set, so the total is 2, not 1.
         self.assertEqual(DR.missed_total(table), 2)
 
     def test_run_prints_how_many_cases_were_undated(self):
