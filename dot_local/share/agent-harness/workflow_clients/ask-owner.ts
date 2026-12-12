@@ -276,8 +276,16 @@ function choicesText(choices: unknown): string {
   return choices.map((c: any) => `${typeof c === "string" ? c : c?.value}${typeof c === "object" && c?.description ? ` — ${String(c.description).slice(0, 160)}` : ""}`).join("; ");
 }
 
-/** The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices. */
-export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown }): string {
+/**
+ * The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices.
+ * An owner gate (mover "owner", or null: no table row or no table, which counts as owner) gets one line that names the
+ * gate-park command for a recommendation; the card in T3 keeps the title. An agent or card mover, and a caller that passes
+ * no mover (`mover` undefined), keep the full notice.
+ */
+export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown; mover?: string | null }): string {
+  if (opts.mover !== undefined && (opts.mover === null || opts.mover === "owner" || opts.mover === "unknown")) {
+    return `[${workflow} · ${run}] is waiting on the owner (ask "${name}"). Add your recommendation: gate-park '${name}' --by <you> --recommend '…' (if the name is ambiguous, take the key from gate-park --list).`;
+  }
   const links = Array.isArray(opts.links) ? opts.links.map((l) => `${l.label}: ${l.url}`) : [];
   return [
     `[${workflow} · ${run}] is waiting on the owner (ask "${name}").`,
@@ -394,7 +402,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             reason = "no Coordinator thread id";
             row(ctx, "notify-skipped", { ask: name, detail: reason });
           } else {
-            const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, askBase)));
+            const res = yield* Effect.promise(() => sendToThread(runCommand, ctx.threadId, askNoticeText(cfg.workflow, ctx.run, name, { ...askBase, mover: found ? found.mover : null })));
             notified = res.ok;
             retried = retryFields(res);
             if (!res.ok) {
