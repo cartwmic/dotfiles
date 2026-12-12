@@ -9,8 +9,8 @@ anywhere under ROOT (default: the repository root), apart from .git, node_module
 
 What CI runs is read from the runner itself, not from a second list:
   scripts/ci-linux.sh      the `scripts/ci-par.py` arguments (SUITE[:PATTERN], --per-test DIR and --split N DIR), the DIR of a `scripts/ci-par.py --shards|--split N DIR`, every
-                           `python3 -m unittest discover -s DIR [-p PATTERN]`, and every file named on a `node ... --test FILE ...` or `bun test FILE ...` line
-  .github/workflows/ci.yml every `python3 -m unittest discover -s DIR [-p PATTERN]` (the macOS job)
+                           `python3 -m unittest discover -s DIR [-p PATTERN]` (or `scripts/unittest-ids.py discover ...`, the same command with the test ids recorded), and every file named on a `node ... --test FILE ...` or `bun test FILE ...` line
+  .github/workflows/ci.yml every `python3 -m unittest discover -s DIR [-p PATTERN]` or `python3 scripts/unittest-ids.py discover -s DIR [-p PATTERN]` (the macOS job)
 A suite runs the files `unittest discover` finds there: PATTERN (default test*.py) in DIR and in each package below it (a folder with an
 __init__.py), the way unittest finds them (a file whose name is not an importable module name, such as test-x.py, is not found). A command that is
 commented out runs nothing.
@@ -93,7 +93,7 @@ def runner_specs(root):
     with open(os.path.join(root, ".github/workflows/ci.yml"), encoding="utf-8") as f:
         yml = uncommented(f.read())
     specs = list(_runlist().linux_suites(raw, root))
-    for m in re.finditer(r"unittest discover -s (\S+)(?: -p (\S+))?", yml):
+    for m in re.finditer(r"unittest(?:-ids\.py)? discover -s (\S+)(?: -p (\S+))?", yml):
         specs.append((m.group(1), m.group(2) or "test*.py"))
     nodes = []
     for line in sh.replace("\\\n", " ").splitlines():  # a command continued with a backslash is one line

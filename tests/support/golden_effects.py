@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,27 @@ TMPROOTS = {tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir())}
 _seen = {}
 _installed = False
 WORK_MODE_MARK = "# Work mode (axon-work-computer)"
+
+
+_DEV_GIT = []
+
+
+def exec_git(real_git):
+    """The git binary the logging shim should exec. On macOS /usr/bin/git is Apple's launcher, which looks up the developer directory and then execs
+    the git inside it, on every call; the shim runs it directly (found once per process). Anything else, or a git that cannot be found there: as given."""
+    if sys.platform != "darwin" or real_git != "/usr/bin/git":
+        return real_git
+    if not _DEV_GIT:
+        found = real_git
+        try:
+            dev = os.environ.get("DEVELOPER_DIR") or _real_run(["/usr/bin/xcode-select", "-p"], capture_output=True, text=True, timeout=30).stdout.strip()
+            cand = os.path.join(dev, "usr/bin/git")
+            if dev and os.access(cand, os.X_OK) and not os.path.islink(cand):
+                found = cand
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _DEV_GIT.append(found)
+    return _DEV_GIT[0]
 
 
 def family(argv):
@@ -118,7 +140,7 @@ def _run(*a, **kw):
     root = home.parent if fam == "work-mac" else home
     shim = Path(tempfile.mkdtemp(prefix="golden-shim."))
     log = shim / "log"
-    real_git = shutil.which("git", path=env.get("PATH", ""))
+    real_git = exec_git(shutil.which("git", path=env.get("PATH", "")))
     if real_git:
         (shim / "git").write_text("#!/bin/sh\n{ printf git; for a in \"$@\"; do printf '\\037%%s' \"$a\"; done; printf '\\n'; } >> '%s'\nexec '%s' \"$@\"\n" % (log, real_git))
         (shim / "git").chmod(0o755)

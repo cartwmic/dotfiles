@@ -9,7 +9,6 @@ import os
 import shutil
 import sqlite3
 import weakref
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,7 +31,7 @@ def iso(dt, ms="000"):
 
 def stand(*args, env=None):
     e = {**os.environ, "STANDING_SESSION_COST_BIN": "/bin/false", **(env or {})}
-    return subprocess.run([sys.executable, "-I", str(SCRIPT), *map(str, args)], capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL)
+    return support.run(SCRIPT, *map(str, args), env=e)
 
 
 def tsv_rows(path):
@@ -116,7 +115,7 @@ class World:
         rows = [["", src or f"{out}/threads/t-lead.md", "L1", "2030-01-01T05:00:00Z", "ask", "explicit", f"Do: {t}", t, "read the live state"] for t, src in new]
         extract.write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r_) + "\n" for r_ in rows))
         files = ([str(Path(out) / "carry.tsv")] if merge_carry else []) + [str(extract)]
-        m = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), *files, "--out", str(Path(out) / "OBLIGATIONS.tsv")], capture_output=True, text=True)
+        m = support.run(support.SCRIPTS / "merge_obligations.py", *files, "--out", str(Path(out) / "OBLIGATIONS.tsv"))
         if m.returncode != 0:
             return out, m, []
         self.verdicts(out, verdicts or {})
@@ -177,7 +176,7 @@ class T(unittest.TestCase):
         self.assertEqual((win["start"], win["end"]), (iso(w.window(0)[0]), iso(w.window(0)[1])))
         stand("carry", "--out", info["out"])
         Path(info["out"], "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(["", "s", "L1", "no time", "ask", "explicit", "w", "t", "c"]) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(info["out"]) / "extract.tsv"), "--out", str(Path(info["out"]) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        support.run(support.SCRIPTS / "merge_obligations.py", str(Path(info["out"]) / "extract.tsv"), "--out", str(Path(info["out"]) / "OBLIGATIONS.tsv")).check_returncode()
         (Path(info["out"]) / "VERDICTS.tsv").write_text("\t".join(obligations.VERDICT_COLUMNS) + "\n")   # no verdict for O1
         bad = stand("settle", "--out", info["out"], "--now", w.day(0))
         self.assertEqual(bad.returncode, 1)
@@ -342,7 +341,7 @@ class T(unittest.TestCase):
         for out in (a, b_info["out"]):
             stand("carry", "--out", out)
             Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(["", "s", "L1", "no time", "ask", "explicit", "w", "t", "c"]) + "\n")
-            subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+            support.run(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")).check_returncode()
             w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", b_info["out"], "--now", w.day(1)).returncode, 0)
         before = (STATE / "standing" / "open.tsv").read_bytes()
@@ -362,7 +361,7 @@ class T(unittest.TestCase):
         stand("carry", "--out", out)
         self.assertEqual(stand("close", "F20300103-1", "--why", "declined", "--false").returncode, 0)
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "carry.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        support.run(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "carry.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")).check_returncode()
         w.verdicts(out, {})
         s = stand("settle", "--out", out, "--now", w.day(1))
         self.assertEqual(s.returncode, 0, s.stderr)
@@ -405,7 +404,7 @@ class T(unittest.TestCase):
         out = w.inputs(0)["out"]
         row[1] = f"{out}/threads/t-lead.md"
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        support.run(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")).check_returncode()
         w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).returncode, 0)
         self.assertEqual(len(tsv_rows(Path(out) / "NEW.tsv")), 1)
@@ -440,7 +439,7 @@ class T(unittest.TestCase):
         info = w.inputs(0)
         out = info["out"]
         import shlex
-        a = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "adapt_inputs.py"), out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text())], capture_output=True, text=True)
+        a = support.run(support.SCRIPTS / "adapt_inputs.py", out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text()))
         self.assertEqual(a.returncode, 0, a.stderr)
         src = tsv_rows(Path(out) / "SOURCES.tsv")
         threads = {r["thread_id"]: r for r in tsv_rows(Path(out) / "THREADS.tsv")}
@@ -465,7 +464,7 @@ class T(unittest.TestCase):
         w.watchdog_row("2030-01-02T00:00:00.000Z", "t-claude")
         row = ["", cut_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n" + "\t".join(["", "https://shartifacts.internal.cartwmic.com/view/abc", "c1", "no time", "ask", "explicit", "w2", "t2", "c"]) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        support.run(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")).check_returncode()
         w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).returncode, 0)
         self.assertEqual([r["target"] for r in tsv_rows(Path(out) / "NEW.tsv")], ["t2"])   # t is held as already noticed; the page-comment row is not

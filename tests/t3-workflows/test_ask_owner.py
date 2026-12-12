@@ -54,6 +54,17 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
 });
 `, { mode: 0o755 });
   const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  // The same answers in this process after the first call of a stand-in in the worker (which runs the script above): a node start per send costs more than the answer.
+  _inprocBins.set(bin, Object.assign((argv, inp) => {
+    const id = argv[2];
+    fs.appendFileSync(log, JSON.stringify({ id, stdin: inp, argv }) + '\n');
+    if (relay && argv.includes('--wait')) {
+      const nonce = (/^NONCE: (.*)$/m.exec(inp) || [])[1] || '';
+      return { code: relay.code || 0, stdout: String(relay.stdout || '').split('__NONCE__').join(nonce), stderr: relay.stderr || '' };
+    }
+    if (Object.prototype.hasOwnProperty.call(rules, id)) return { code: 1, stdout: '', stderr: rules[id] + '\nsecond line\n' };
+    return { code: 0, stdout: '', stderr: '' };
+  }, { kind: 'fake-t3' }));
   return { bin, calls };
 };
 const withT3 = async (rules, fn, relay) => {

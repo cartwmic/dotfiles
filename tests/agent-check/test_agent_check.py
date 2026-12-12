@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -23,6 +25,25 @@ import inproc  # noqa: E402  (the CLI in this process after one real start)
 REPO = Path(__file__).resolve().parents[2]
 CLI = REPO / "dot_local/bin/executable_agent-check"
 PKG = REPO / "dot_local/share/agent-harness/agent_check"
+
+
+def cli_in_process(*args, **kw):
+    """`inproc.run` of the CLI, with the agent_check package left loaded between calls.
+
+    The CLI script is run afresh each call (new globals, its own argv, input and environment), but the package it imports is the one this process has
+    loaded: a call that hid it from the script would run its ~25 modules (and every dataclass in them) again, about 50 ms of CPU a call, 300 calls a
+    run. The package reads its environment, argv and streams when a command runs, not when it is imported (its one import-time read is the fallback
+    folder of the vouch adapter, which the source tree's own hooks folder wins over).
+    """
+    if "agent_check.adapters.cli" not in sys.modules:
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            importlib.import_module("agent_check.adapters.cli")
+        finally:
+            sys.path.remove(str(PKG.parent))
+    shared = inproc._user_modules
+    with mock.patch.object(inproc, "_user_modules", lambda: {n: m for n, m in shared().items() if n != "agent_check" and not n.startswith("agent_check.")}):
+        return inproc.run(CLI, *args, isolated=False, **kw)
 
 
 class _StubHandler(BaseHTTPRequestHandler):
@@ -182,7 +203,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _run(self, *args, env=None, stdin_text=None):
-        return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=10, isolated=False)
+        return cli_in_process(*args, env=env or self.env, input=stdin_text, timeout=10)
 
     def _action_logs(self):
         p = self.root / "state/agent-check.jsonl"
@@ -1328,7 +1349,7 @@ class UnvouchedArtifactTests(unittest.TestCase):
     def run_cli(self, *args, stdin=None, env=None):
         if old_suite.OLD:
             return subprocess.run([str(CLI), *args], env=env or self.env, input=stdin, capture_output=True, text=True, timeout=30)
-        return inproc.run(CLI, *args, env=env or self.env, input=stdin, timeout=30, isolated=False)
+        return cli_in_process(*args, env=env or self.env, input=stdin, timeout=30)
 
     def stop(self, reply, *, mode="once", turn="t1", extra=(), payload=None, env=None):
         if mode:

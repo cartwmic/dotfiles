@@ -73,7 +73,7 @@ class TestChanged(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.template = Path(cls.tmp.name) / "template"
-        for name in ("test-changed", "check-untested-hunks.py", "commit_range.py", "ci-par.py", "ci-par-fork.py", "ci-par-suites.py"):
+        for name in ("test-changed", "check-untested-hunks.py", "commit_range.py", "ci-par.py", "ci-par-fork.py", "ci-par-suites.py", "ci_ids.py", "ci_pyfork.py", "unittest-ids.py"):
             (cls.template / "scripts").mkdir(parents=True, exist_ok=True)
             shutil.copy(REPO / "scripts" / name, cls.template / "scripts" / name)
         (cls.template / "scripts/ci-linux.sh").write_text(RUNNER)

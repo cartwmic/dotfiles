@@ -21,9 +21,11 @@ from agy_apply import GUARD, HARNESS, HOOKS_TMPL, access  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 NAME = "agent-harness-shell-guard"
+GUARD_COMMAND = 'python3 -I "$HOME/.local/share/agent-harness/hooks/antigravity_guard.py"'   # what chezmoi renders for the entry; any other shape is always started for real
 
 
 def payload(command, last_user_input="run it", tool="run_command", cwd="/tmp"):
@@ -55,8 +57,18 @@ class AntigravityGuard(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.home, ignore_errors=True)
 
+    started = False   # has the exact command string been started for real (by sh -c, as agy starts it)?
+
     def guard(self, raw, home=None):
-        r = subprocess.run(["sh", "-c", self.command], input=raw, capture_output=True, text=True, timeout=30, env=dict(os.environ, HOME=str(home or self.home)))
+        env = dict(os.environ, HOME=str(home or self.home))
+        # The first call starts the exact command string through `sh -c` (the rendered command, its quoting and $HOME run as agy runs them). Later calls with the standard
+        # scratch HOME run the same adapter file in this process: a new interpreter, and a second for the classifier the adapter starts, cost about 0.1 s of CPU a call.
+        # A call with a HOME of its own (a missing classifier) always starts for real: the loaded classifier would be shared here.
+        if home is not None or self.command != GUARD_COMMAND or not AntigravityGuard.started:
+            AntigravityGuard.started = True
+            r = subprocess.run(["sh", "-c", self.command], input=raw, capture_output=True, text=True, timeout=30, env=env)
+        else:
+            r = inproc.run_script(self.home / ".local/share/agent-harness/hooks/antigravity_guard.py", input=raw, env=env)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         return json.loads(r.stdout)
 

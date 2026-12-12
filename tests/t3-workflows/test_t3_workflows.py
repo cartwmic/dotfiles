@@ -8,8 +8,11 @@ a third of the time. Each runs the workflows against the strict stand-in for the
 """
 from __future__ import annotations
 
+import atexit
 import json
 import re
+import shutil
+import signal
 import sys
 import tempfile
 import unittest
@@ -17,6 +20,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+import gitcopy  # noqa: E402
+import inproc  # noqa: E402
 import suite_receipt_fixture as SRF  # noqa: E402
 import node_worker  # noqa: E402
 from harness_lib import AGENT_CHECK_DIR, CHANGE_COMMON, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LIFECYCLE, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
@@ -2832,6 +2837,44 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+_TEMPLATE = []
+
+
+def _template_repo():
+    """The scratch repo every SuiteReceiptTests case starts from, made once (git init, add, commit) and copied for each case (the same one tests/suite-receipt copies)."""
+    if not _TEMPLATE:
+        root = Path(tempfile.mkdtemp(prefix="sr-template-"))
+        atexit.register(shutil.rmtree, root, True)
+        repo = root / "repo"
+        repo.mkdir()
+        SRF.git(repo, "init", "-q", "-b", "main")
+        SRF.git(repo, "config", "gc.auto", "0")   # git's own background maintenance can write objects/maintenance.lock mid-test and change the object listing
+        SRF.git(repo, "config", "maintenance.auto", "false")
+        (repo / ".gitignore").write_text("ignored.txt\n")
+        (repo / "a.txt").write_text("a\n")
+        (repo / "b.txt").write_text("b\n")
+        SRF.git(repo, "add", "-A")
+        SRF.git(repo, "commit", "-qm", "init")
+        _TEMPLATE.append(repo)
+    return _TEMPLATE[0]
+
+
+class _InprocFixture(SRF.Fixture):
+    """The shared fixture with a copy of the template repo, and `run` answered in this process after the first real start of the helper (tests/support/inproc.py).
+    The first case to run the helper starts it for real; the later calls run the same file with the same argv, environment and working folder, and the handlers it installs are undone after."""
+
+    def make_repo(self):
+        gitcopy.copytree(_template_repo(), self.repo, dirs_exist_ok=True)
+
+    def run(self, suite="tests/x", command=("true",), cwd=None, flags=(), extra=(), **env):
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        try:
+            return inproc.run(SRF.HELPER, *self.cmd_args(suite, command, flags, extra=extra), env=self.env(**env), cwd=str(cwd or self.repo), timeout=120)
+        finally:
+            for s, h in handlers.items():
+                signal.signal(s, h)
+
+
 # The intent-review page (plan-page-readability): unit cases for the pure helpers, and the outside-in change runs that write it.
 CHANGE_PAGE_UNIT = r"""
 runScenario(async () => {
@@ -3578,7 +3621,7 @@ class SuiteReceiptTests(unittest.TestCase):
     The full contract (lock, signals, key, parsing, log) is tests/suite-receipt."""
 
     def setUp(self):
-        self.f = SRF.Fixture()
+        self.f = _InprocFixture()
         self.addCleanup(self.f.close)
 
     def test_a_pass_is_written_down(self):

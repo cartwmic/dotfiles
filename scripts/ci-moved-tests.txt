@@ -1,0 +1,4 @@
+# Tests the owner moved from one platform to the other (scripts/check-test-ids.py --moved reads this; used only by the one-time `--baseline` migration proof, never in CI).
+# One a line: ID FROM TO REASON. ID is `suite::test id` as in scripts/ci-expected-skips.txt; FROM and TO are linux or macos; the reason names the owner decision.
+# Empty on purpose: the CI-time climb moved nothing between platforms (owner decision 4 of the plan: each move is the owner's call, one row each).
+# A row is forgiven by the proof only when the TO platform's --dump holds the id, so a move cannot hide a dropped test.

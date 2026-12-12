@@ -22,11 +22,13 @@ import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+import inproc  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_antigravity_agent_check.py"
 HOOKS_TMPL = ROOT / "dot_gemini/config/modify_hooks.json.tmpl"
 IGNORE = (ROOT / ".chezmoiignore").read_text()
 NAME = "agent-check-stop"
+STOP_COMMAND = 'python3 -I "$HOME/.local/share/agent-harness/hooks/antigravity_agent_check.py"'   # what chezmoi renders for the entry; any other shape is always started for real
 
 
 def step(index, source, kind, content=None):
@@ -68,9 +70,17 @@ class AntigravityStop(unittest.TestCase):
                 "conversationId": "c-1", "transcriptPath": transcript, "lastUserInput": "go", "cwd": "/tmp"}
         return json.dumps(dict(base, **over))
 
+    started = False   # has the exact command string been started for real (by sh -c, as agy starts it)?
+
     def run_hook(self, raw, env=None):
-        r = subprocess.run(["sh", "-c", self.command], input=raw, capture_output=True, text=True, timeout=30,
-                           env=dict(os.environ, HOME=str(self.home), **(env or {})))
+        env = dict(os.environ, HOME=str(self.home), **(env or {}))
+        # The first call starts the exact command string through `sh -c`; later calls run the same adapter file in this process (a new interpreter is about 0.1 s of CPU).
+        # What the adapter starts itself (the stand-in agent-check, a shell script) is still a real process each time.
+        if self.command != STOP_COMMAND or not AntigravityStop.started:
+            AntigravityStop.started = True
+            r = subprocess.run(["sh", "-c", self.command], input=raw, capture_output=True, text=True, timeout=30, env=env)
+        else:
+            r = inproc.run_script(self.home / ".local/share/agent-harness/hooks/antigravity_agent_check.py", input=raw, env=env)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         return json.loads(r.stdout)
 

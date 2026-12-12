@@ -175,7 +175,7 @@ class VouchGate(AdapterBase):
             (folder / "shartifact_vouch_gate.py").write_text("import sys\nsys.exit(1)\n")
             payload = {"tool_name": "mcp__shartifacts__create_artifact", "tool_input": self.unvouched_create(), "cwd": str(self.work)}
             env = self.hook_env(HOME=str(self.dir))
-            r = subprocess.run([sys.executable, "-I", str(folder / "executable_comment_sync_adapter.py"), "--harness", "codex"], input=json.dumps(payload), capture_output=True, text=True, env=env, cwd=self.work, timeout=60)
+            r = inproc.run_script(folder / "executable_comment_sync_adapter.py", "--harness", "codex", input=json.dumps(payload), env=env, cwd=self.work)
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("refused", r.stderr)
 
@@ -188,8 +188,7 @@ class VouchGate(AdapterBase):
             (folder / "shartifact_vouch_gate.py").unlink()
             (folder / "comment_sync_gate.py").unlink()
             payload = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(self.work)}
-            r = subprocess.run([sys.executable, "-I", str(folder / "executable_comment_sync_adapter.py"), "--harness", "codex"], input=json.dumps(payload), capture_output=True, text=True,
-                               env=self.hook_env(HOME=str(self.dir)), cwd=self.work, timeout=60)
+            r = inproc.run_script(folder / "executable_comment_sync_adapter.py", "--harness", "codex", input=json.dumps(payload), env=self.hook_env(HOME=str(self.dir)), cwd=self.work)
             self.assertEqual(r.returncode, 0, r.stderr)
 
 
@@ -266,6 +265,11 @@ class MissQuery(AdapterBase):
         super().setUp()
         self.run_script("watch", "--pr", PR)
 
+    def deployed(self, *args, cwd=None):
+        """The comment-sync command as the hooks name it (the wrapper in self.bin, which python runs by its shebang, so without -I). The first run of it in the process is a real
+        start; later ones run in this process."""
+        return inproc.run(self.bin, *args, env=self.env(), cwd=cwd, timeout=60, isolated=False, command="comment-sync wrapper")
+
     def test_it_finds_each_kind_of_miss_and_passes_a_delivered_comment(self):
         log = seeded([surfaced("a", "1"), INJECTED,                                           # delivered: clean
                       surfaced("b", "2"), dict(INJECTED, outcome="failed"),                   # the injector failed: miss
@@ -287,21 +291,21 @@ class MissQuery(AdapterBase):
         self.assertEqual(misses(self.log), [])
 
     def test_a_real_check_all_that_no_hook_delivered_is_a_miss(self):
-        subprocess.run([str(self.bin), "check-all", "--cwd", str(self.work)], env=self.env(), capture_output=True, text=True, timeout=60, cwd=self.work)
+        self.deployed("check-all", "--cwd", str(self.work), cwd=self.work)
         found = misses(self.log)
         self.assertEqual([m["unread_ids"] for m in found], [["pr:%s:issue:%s" % (PR, COMMENT["id"])]])
 
     def test_a_single_target_check_logs_the_unread_ids_too(self):
         """`check --pr` (not only `check-all`) names the unread ids in its row, so a miss on it can be found."""
-        done = subprocess.run([str(self.bin), "check", "--pr", PR], env=self.env(), capture_output=True, text=True, timeout=60)
+        done = self.deployed("check", "--pr", PR)
         self.assertEqual(done.returncode, 1, done.stderr)
         row = next(r for r in self.log_rows() if r.get("command") == "check" and r.get("outcome") == "unread")
         self.assertEqual(row["unread_ids"], ["pr:%s:issue:%s" % (PR, COMMENT["id"])])
         self.assertNotIn(COMMENT["body"], json.dumps(row))
 
     def test_an_ack_row_names_the_acked_ids(self):
-        subprocess.run([str(self.bin), "check", "--pr", PR], env=self.env(), capture_output=True, text=True, timeout=60)
-        subprocess.run([str(self.bin), "ack", "--pr", PR], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.deployed("check", "--pr", PR)
+        self.deployed("ack", "--pr", PR)
         ack = next(r for r in self.log_rows() if r.get("command") == "ack")
         self.assertEqual(ack["acked_ids"], ["pr:%s:issue:%s" % (PR, COMMENT["id"])])
 

@@ -119,6 +119,10 @@ def without_codex_guard(text):
     return text.rstrip("\n") + "\n" if dropped and text.strip() else text
 
 
+# chezmoi reads the whole source tree and a run here is short: the Go collector (about a fifth of a start) only costs CPU. It stays off until the heap nears the cap.
+GO_COLLECTOR = {"GOGC": "off", "GOMEMLIMIT": "512MiB"}
+
+
 class Env:
     """A throwaway HOME plus a chezmoi config for one profile."""
 
@@ -147,7 +151,7 @@ class Env:
         source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), *args],
-                           input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=120)
+                           input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(self.home, **GO_COLLECTOR), timeout=120)
         if r.returncode:
             raise AssertionError("chezmoi %s failed: %s" % (" ".join(args), r.stderr))
         return r.stdout
@@ -1465,7 +1469,7 @@ class SeatFilesRefreshTest(unittest.TestCase):
         return seats
 
     def refresh(self, env):
-        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(source_tree.source()), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
+        run_env = source_tree.chezmoi_env(env.home, **GO_COLLECTOR, CHEZMOI_SOURCE_DIR=str(source_tree.source()), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
         # the config file is YAML but chezmoi infers the format from the name, which here is chezmoi.yaml
         return subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_refresh_seat_files.sh")], capture_output=True, text=True, env=run_env, timeout=120)
 
