@@ -199,6 +199,9 @@ bin/**
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch
+.local/bin/delegation-replay
+.local/share/delegation-replay
+.local/share/delegation-replay/**
 .local/bin/decision-answer
 .local/bin/decision-open
 .local/bin/coordinator-digest
