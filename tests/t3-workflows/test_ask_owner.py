@@ -1114,8 +1114,15 @@ delete process.env.LEDGER_BIN; delete process.env.COORDINATOR_STATE_DIR; process
 const found = aoMod.ledgerBin();
 process.env.HOME = px.join(home, 'nothing-here');
 const none = aoMod.ledgerBin();
+const workHome = fsx.mkdtempSync(px.join(osx.tmpdir(), 'ao-work-'));
+const workBin = px.join(workHome, '.local', 'share', 'coordinator-work', 'pane-bin');
+fsx.mkdirSync(workBin, { recursive: true });
+fsx.writeFileSync(px.join(workBin, 'ledger'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+process.env.HOME = workHome;
+const work = aoMod.ledgerBin();
 Object.assign(process.env, keep);
 same(found, px.join(bin, 'ledger'), 'the home-folder ledger is found');
+same(work, px.join(workBin, 'ledger'), 'the work Mac state folder is found too');
 same(none, 'ledger', 'with no ledger anywhere the bare name is returned');
 """)
 

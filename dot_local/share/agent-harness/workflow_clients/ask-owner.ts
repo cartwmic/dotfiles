@@ -53,7 +53,7 @@ export interface DelegateOpts {
 
 const LEDGER_TIMEOUT_MS = 15_000;
 
-/** The ledger binary: LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger when it exists, else `ledger` on PATH, else ~/.local/share/coordinator/pane-bin/ledger (where it lives on the T3 server host, which sets none of the others, as stewards.ts also assumes). With none of these the bare name `ledger` is run and fails, so the grant fact is unavailable and the card goes to the owner. */
+/** The ledger binary: LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger when it exists, else `ledger` on PATH, else `<state dir>/pane-bin/ledger` under the home folder, where <state dir> is `coordinator` (personal) or `coordinator-work` (work Mac): the T3 server host sets none of the variables above. With none of these the bare name `ledger` is run and fails, so the grant fact is unavailable and the card goes to the owner. */
 export function ledgerBin(): string {
   if (process.env.LEDGER_BIN) return process.env.LEDGER_BIN;
   const stateDir = process.env.COORDINATOR_STATE_DIR;
@@ -67,8 +67,10 @@ export function ledgerBin(): string {
       // not here
     }
   }
-  const home = path.join(os.homedir(), ".local", "share", "coordinator", "pane-bin", "ledger");
-  if (fs.existsSync(home)) return home;
+  for (const dir of ["coordinator", "coordinator-work"]) {
+    const file = path.join(os.homedir(), ".local", "share", dir, "pane-bin", "ledger");
+    if (fs.existsSync(file)) return file;
+  }
   return "ledger";
 }
 

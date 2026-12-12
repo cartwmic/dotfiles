@@ -34,6 +34,8 @@ COORDINATOR_PATHS = re.compile(r"git/coordinator|share/coordinator|\.local/state
 ALLOWLIST = {
     # the approval-judge replay reads the coordinator's playbook repo and ledger database as data (personal only); it runs no coordinator code
     "dot_local/bin/executable_delegation-replay": "reads the coordinator's playbook git history, eval cases and ledger database as data; runs no coordinator code",
+    # the approval judge finds the ledger under the home folder when the T3 server sets no variable for it
+    "dot_local/share/agent-harness/workflow_clients/ask-owner.ts": "looks for the ledger binary in the coordinator state folder (coordinator or coordinator-work); runs no coordinator code but the ledger command",
     # the NAS backup backs up the coordinator's state and workspace folders; it runs no coordinator code
     "dot_local/share/mac-backup/executable_mac_backup.py": "backs up the coordinator's state and workspace folders as data; runs no coordinator code",
     "dot_local/share/mac-backup/executable_rustic.toml.tmpl": "lists the coordinator's state and workspace folders as backup sources; runs no coordinator code",
