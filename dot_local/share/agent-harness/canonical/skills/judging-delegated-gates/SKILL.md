@@ -37,6 +37,7 @@ Reply with one JSON object and nothing else:
 
 - **go**: the plan or diff does what the approved work says, nothing extra, and every sentence of the grant that applies is met. The findings have no open blocker.
 - **fix**: the work is right in shape, but the plan or diff needs a change, and every sentence of the grant stays true after it. Scope does not change. The reason says exactly what to change. A fix that changes scope is not a fix: answer `escalate`.
+- A plan or diff that drops, weakens or changes a requirement the approved work names is never a fix, even when the fix looks obvious. Escalate with `outside-grant`: the plan no longer matches the work the grant covers, and Michael decides.
 - **escalate**: Michael must decide. Use this whenever `go` or `fix` is not clearly right.
 
 Rules that apply to every verdict:
