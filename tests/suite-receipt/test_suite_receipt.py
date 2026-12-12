@@ -206,6 +206,20 @@ class KeySensitivity(Base):
         self.assertNotIn("HIT", self.f.run(flags=flags).stdout)
         self.assertEqual(self.f.calls(), 2)
 
+    def test_an_ignored_default_kgate_toml_is_in_the_key(self):
+        (self.f.repo / ".gitignore").write_text("ignored.txt\nkgate.toml\n")
+        F.git(self.f.repo, "add", "-A")
+        profile = self.f.repo / "kgate.toml"
+        profile.write_text('image = "a"\n')
+        self.f.run()
+        self.assertIn("HIT", self.f.run().stdout)
+        profile.write_text('image = "b"\n')
+        self.assertNotIn("HIT", self.f.run().stdout)
+        self.assertEqual(self.f.calls(), 2)
+        recs = [json.loads(p.read_text()) for p in self.f.receipts()]
+        self.assertEqual(len({r["key"] for r in recs}), 2)
+        self.assertEqual(len({r["tree"] for r in recs}), 1)
+
 
 class HashAgreement(Base):
     def test_the_helper_hashes_the_tree_the_way_kgate_does(self):
