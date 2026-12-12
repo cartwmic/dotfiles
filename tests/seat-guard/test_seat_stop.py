@@ -10,6 +10,7 @@ deployed-copy limit-cell proof and two seeded faults: seat_stop importing the ke
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -104,10 +105,10 @@ def main():
           "every stop writes one kind stop line with the fields (%d)" % len(rows))
     # a policy that does not check: the stop allows and the line says policy_problem
     seats = os.path.join(home, ".local/share/agent-harness/seats/seats.json")
-    text = open(seats, encoding="utf-8").read()
+    text = Path(seats).read_text(encoding="utf-8")
     broken = text.replace('"deny_tool_classes": ["artifact", "unused_orchestration", "user_question", "file_write"]', '"deny_tool_classes": ["no_such_class"]', 1)
     check(broken != text, "the seeded policy fault applied to the coordinator seat")
-    open(seats, "w", encoding="utf-8").write(broken)
+    Path(seats).write_text(broken, encoding="utf-8")
     with running_job(rw):
         p = stop(home, "builder", ["--harness", "claude"], claude, log, extra)
         last = lines(log)[-1]
@@ -136,7 +137,7 @@ def running_job(rw):
 
 def mutate_json(home, change):
     path = os.path.join(home, ".local/share/agent-harness/seats/seats.json")
-    data = json.load(open(path, encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
     change(data)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f)
@@ -145,7 +146,7 @@ def mutate_json(home, change):
 def seed_stop_fault(home, old, new):
     """Swap one line of the deployed seat_stop.py; True only when the old text occurs exactly once."""
     path = os.path.join(home, SEAT_STOP_PATH)
-    text = open(path, encoding="utf-8").read()
+    text = Path(path).read_text(encoding="utf-8")
     if text.count(old) != 1:
         return False
     with open(path, "w", encoding="utf-8") as f:

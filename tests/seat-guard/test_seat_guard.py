@@ -8,6 +8,7 @@ hook host to enforce the latency budget. Suite discovery reports the same measur
 """
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -71,7 +72,7 @@ def main(*, enforce_latency):
     log = os.path.join(parent, "log.jsonl")
     scout_cmd = render_scout_command(parent)
     check("--seat scout" in scout_cmd and "seat_guard.py" in scout_cmd, "the rendered scout hook runs the guard with --seat scout")
-    cases = json.load(open(os.path.join(HERE, "cases.json"), encoding="utf-8"))
+    cases = json.loads((Path(HERE) / "cases.json").read_text(encoding="utf-8"))
     check(len(cases) >= 20, "the cases file has its cases (%d)" % len(cases))
     check(all(SENTINEL in json.dumps(c["payload"]) for c in cases), "the sentinel is in every case payload (the no-bodies check has a subject in each case)")
     for case in cases:
@@ -229,7 +230,7 @@ def main(*, enforce_latency):
         else:
             cmd = scout_cmd
             payload = json.dumps({"tool_name": "Read" if i % 2 else "Write", "tool_input": {"content": SENTINEL}})
-        procs.append(subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        procs.append(subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
                                       env={"PATH": os.environ["PATH"], "HOME": home, "SEAT_GUARD_LOG": clog, "COORDINATOR_SEAT": "scout"}))
         procs[-1].stdin.write(payload)
         procs[-1].stdin.close()
@@ -238,7 +239,7 @@ def main(*, enforce_latency):
     crows = lines(clog)
     check(len(crows) == 32 and len({r["id"] for r in crows}) == 32, "32 concurrent guards write 32 lines with 32 distinct ids (%d)" % len(crows))
     # No bodies or secrets logged.
-    check(os.path.exists(log) and os.path.getsize(log) > 0 and SENTINEL not in open(log, encoding="utf-8").read(), "the sentinel in tool input never reaches the log")
+    check(os.path.exists(log) and os.path.getsize(log) > 0 and SENTINEL not in Path(log).read_text(encoding="utf-8"), "the sentinel in tool input never reaches the log")
     # Latency: 50 warm runs of the whole hook command; the first run is cold and reported, not gated.
     lat_log = os.path.join(parent, "lat.jsonl")
     times = []
@@ -281,7 +282,7 @@ def inventory_check(home):
         "sys.path.insert(0, %r)\n"
         "import seat_policy as k\n"
         "p = k.check()\n"
-        "names = json.load(open(%r))\n"
+        "with open(%r) as f: names = json.load(f)\n"
         "print(json.dumps({'names': names, 'unclassed': [n for n in names if k.tool_class(p, n) is None]}))\n"
     ) % (seats_dir, inv)
     out = subprocess.run(["python3", "-I", "-c", probe], capture_output=True, text=True, timeout=60)
@@ -303,7 +304,7 @@ def deployed_repo_check(parent):
                           capture_output=True, text=True, timeout=60)
     check(repo.stdout.strip() == "None", "the deployed kernel has REPO None (%r)" % repo.stdout.strip())
     path = os.path.join(seats_dir, "seats.json")
-    data = json.load(open(path, encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
     data["conformance"]["claude"]["tool_classes"] = {"state": "limit", "doc": "no/such/doc.md", "test": "no/such/test.py"}
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f)
@@ -319,7 +320,7 @@ def deployed_repo_check(parent):
     faulty = make_home(tempfile.mkdtemp(prefix="seat-guard-checkout-", dir=parent))
     mutate_policy(faulty, lambda d: d["conformance"]["claude"].__setitem__("tool_classes", {"state": "limit", "doc": "no/such/doc.md", "test": "no/such/test.py"}))
     gpath = guard_path(faulty)
-    text = open(gpath, encoding="utf-8").read()
+    text = Path(gpath).read_text(encoding="utf-8")
     marker = "    sys.path.insert(0, HERE)\n"
     check(text.count(marker) == 1, "the checkout-import fault applies to the deployed seat_guard.py (marker count %d)" % text.count(marker))
     text = text.replace(marker, marker + "    sys.path.insert(0, %r)\n" % os.path.join(REPO, "dot_local", "share", "agent-harness", "seats"))
@@ -334,7 +335,7 @@ def deployed_repo_check(parent):
 
 def mutate_policy(home, change):
     path = os.path.join(home, ".local/share/agent-harness/seats/seats.json")
-    data = json.load(open(path, encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
     change(data)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f)
@@ -398,7 +399,7 @@ def applied_check(parent):
     cmd = 'python3 -I "%s" --harness claude --seat scout' % os.path.join(seats, "seat_guard.py")
     env = {"PATH": os.environ["PATH"], "HOME": home, "XDG_STATE_HOME": state, "COORDINATOR_SEAT": "scout"}
     p = subprocess.run(["sh", "-c", cmd], input=json.dumps({"tool_name": "Read"}), capture_output=True, text=True, env=env, timeout=60)
-    rows = [json.loads(x) for x in open(log, encoding="utf-8").read().splitlines()] if os.path.isfile(log) else []
+    rows = lines(log)
     check(p.returncode == 0 and rows and rows[-1]["rule"] == "allowed_class",
           "the applied guard allows scout Read and logs it under XDG_STATE_HOME (exit %d, log %s)" % (p.returncode, os.path.isfile(log)))
 
