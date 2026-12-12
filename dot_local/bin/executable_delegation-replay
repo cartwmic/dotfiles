@@ -49,6 +49,7 @@ GOLD = env_or("DELEGATION_REPLAY_GOLD", os.path.join(HOME, ".local/share/agent-h
 SKILL = env_or("DELEGATION_REPLAY_SKILL", os.path.join(HOME, ".claude/skills/judging-delegated-gates/SKILL.md"))
 LABELS = env_or("DELEGATION_REPLAY_LABELS", os.path.join(HOME, ".local/share/delegation-replay/correction-labels.json"))
 LEDGER_DB = env_or("DELEGATION_REPLAY_LEDGER_DB", os.path.join(HOME, ".local/share/coordinator/ledger.sqlite"))
+CHANGE_RECORDS = env_or("DELEGATION_REPLAY_CHANGE_RECORDS", os.path.join(HOME, ".local/state/agent-ops/change-records"))
 JUDGE_TIMEOUT = 300
 
 GATE_CLASSES = ["one-way-door", "security-privacy", "buying", "deleting-data", "visible-to-others",
@@ -615,8 +616,14 @@ def last_result(steps, name, key):
     return None
 
 
-def card_inputs(gate, name, workflow, title, before):
-    """What the judge sees for one card: the approved work and the review findings. Never the answer, its reason or who gave it."""
+# The facts a merge card's journal does not hold: the change record's review summary, the PR diff, and what is missing without them.
+NO_MERGE_FACTS = {"reviews": None, "diff": None, "approved_work": None,
+                  "missing": ["the PR diff", "review findings (they are in the change run's journal, not this one)"]}
+
+
+def card_inputs(gate, name, workflow, title, before, facts=None):
+    """What the judge sees for one card: the approved work and the review findings. Never the answer, its reason or who gave it.
+    `facts` is what merge_facts read for a merge card; None means nothing was read."""
     inputs = {"kind": "real-card", "gate": gate, "ask": name, "workflow": workflow, "title": title,
               "artifact_url": artifact_url(before), "reviews": review_record(before)}
     if gate == "run-intent":
@@ -631,7 +638,12 @@ def card_inputs(gate, name, workflow, title, before):
     else:
         pr = last_result_dict(before, "read-and-verify-pr")
         inputs["pr"] = {k: pr.get(k) for k in ("title", "body", "head")}
-        inputs["missing"] = MISSING_CARD_TEXT + ["the PR diff", "review findings (they are in the change run's journal, not this one)"]
+        facts = NO_MERGE_FACTS if facts is None else facts
+        if facts["reviews"] is not None:
+            inputs["reviews"] = facts["reviews"]
+        if facts["diff"] is not None:
+            inputs["diff"] = facts["diff"]
+        inputs["missing"] = MISSING_CARD_TEXT + facts["missing"]
     return inputs
 
 
@@ -642,6 +654,100 @@ def last_result_dict(steps, name):
     return {}
 
 
+# ---------------------------------------------------------------- merge facts (files and gh, read before a merge case is built)
+
+def slugify(name):
+    """A run name's change-record file name: the same rule as the change workflow's (lowercase, runs of other characters to one
+    dash, ends trimmed, forty characters at most)."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "run"
+
+
+# The record's name is its first field. It is found in the check-record text whether that text is the record itself or the JSON of
+# the step's result (where the quotes are escaped), so it still shows when T3 has cut the text.
+CHECK_RECORD_NAME = re.compile(r'\\?"name\\?"\s*:\s*\\?"([^"\\]+)\\?"')
+
+
+def record_name(steps):
+    """The name of the change record the merge run checked, or None when the run checked none."""
+    for s in reversed(steps):
+        if s.get("name") == "check-record":
+            r = s.get("result")
+            text = r.get("json") if isinstance(r, dict) else r
+            m = CHECK_RECORD_NAME.search(text) if isinstance(text, str) else None
+            return m.group(1) if m else None
+    return None
+
+
+def read_change_record(name):
+    """The change record a run wrote, or None when its file is gone or is not JSON."""
+    path = os.path.join(CHANGE_RECORDS, slugify(name) + ".json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def record_reviews(record):
+    """The review summary a judge sees: each reviewer's name and verdict, the check-in state, and whether the record has an intent or
+    closeout override. The check-in reason and the override reasons are left out: they can hold the owner's words."""
+    out = {}
+    reviews = record.get("reviews") if isinstance(record.get("reviews"), list) else []
+    for r in reviews:
+        if isinstance(r, dict) and r.get("name"):
+            out[str(r["name"])] = {"verdict": r.get("verdict")}
+    checkin = record.get("checkin") if isinstance(record.get("checkin"), dict) else {}
+    out["checkin"] = {"state": checkin.get("state")}
+    out["overrides"] = {"intent": bool(record.get("intentOverride")), "closeout": bool(record.get("closeoutOverride"))}
+    return out
+
+
+def pr_diff(pr_url):
+    """The PR's diff from `gh pr diff`. Fetched once per PR and kept in the state folder. Returns (text, None), or (None, reason)."""
+    path = os.path.join(STATE, "pr-diffs", hashlib.sha256(pr_url.encode("utf-8")).hexdigest()[:24] + ".diff")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read(), None
+    try:
+        p = subprocess.run(["gh", "pr", "diff", pr_url], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"gh could not run: {e}"
+    if p.returncode != 0:
+        return None, f"gh pr diff exited {p.returncode}: {p.stderr.strip()[-120:]}"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(p.stdout)
+    os.replace(tmp, path)
+    return p.stdout, None
+
+
+def merge_facts(run, steps):
+    """What a merge card's journal does not hold, read from the change record the run checked and from `gh pr diff`. A part that
+    cannot be read is None, and its reason goes in `missing`. Nothing is written but the diff cache."""
+    facts = {"reviews": None, "diff": None, "approved_work": None, "missing": []}
+    name = record_name(steps)
+    record = read_change_record(name) if name else None
+    if record is None:
+        why = "no change record was checked" if name is None else "the change record file is gone"
+        facts["missing"].append(f"review findings and check-in state ({why})")
+    else:
+        facts["reviews"] = record_reviews(record)
+    url = result_of(run).get("prUrl")
+    if not url:
+        facts["missing"].append("the PR diff (the run names no PR)")
+    else:
+        diff, why = pr_diff(url)
+        if diff is None:
+            facts["missing"].append(f"the PR diff ({why})")
+        else:
+            facts["diff"] = cut_text(diff)
+    return facts
+
+
 def real_case(case_id, gate, workflow, title, answer, clean, inputs):
     label = card_label(answer["choice"])
     return {"set": "real-cards", "id": case_id, "expected": LABEL_EXPECTED[label], "label": label,
@@ -649,12 +755,13 @@ def real_case(case_id, gate, workflow, title, answer, clean, inputs):
             "inputs": inputs}
 
 
-def build_real_cards(runs, journals, rows):
-    """Cases from T3 journals, then from workflows.jsonl rows that no journal ask already holds. Pure: the data comes in as arguments.
+def build_real_cards(runs, journals, rows, merge_facts_for=None):
+    """Cases from T3 journals, then from workflows.jsonl rows that no journal ask already holds. The data comes in as arguments.
+    `merge_facts_for(run, steps)` reads what a merge card's journal lacks (see merge_facts); without it a merge card has none.
 
     A case is one owner ask that got an answer. `clean` is true when the run had no earlier owner ask, both reviewers' last
-    verdicts passed, and the last intent check passed. Merge cards get null: their reviews are in the change run's journal,
-    which this build does not read.
+    verdicts passed, and the last intent check passed. Merge cards get `clean` as null. Their reviews and diff come from
+    merge_facts, which build_cases passes in.
 
     Nothing is dropped silently: a run with no journal counts in no-journal, a delegated card's ask (the judge's answer, re-judged
     by the parity check, not replayed) in delegated, and any other owner ask that is not one of these sets in other-gates.
@@ -685,8 +792,9 @@ def build_real_cards(runs, journals, rows):
                 not any(x.get("kind") == "ask" for x in before) and reviews_pass(before) and intent_check_passed(before))
             answer = {"choice": choice, "answeredBy": res.get("answeredBy"), "answeredAt": when,
                       "reason": res.get("reason"), "source": "journal"}
+            facts = merge_facts_for(run, before) if gate == "merge" and merge_facts_for else None
             cases.append(real_case(f"real-{run['runId']}-{name}", gate, wf, run.get("title", ""), answer, clean,
-                                   card_inputs(gate, name, wf, run.get("title", ""), before)))
+                                   card_inputs(gate, name, wf, run.get("title", ""), before, facts)))
             stats["journal"] += 1
             journal_asks.append((wf, name, run, parse_ts(when) if when else None, choice))
     for r in rows:
@@ -781,7 +889,7 @@ def build_cases(sets, repo):
         skipped.update(left_out)
     if "real-cards" in sets:
         runs = fetch_runs(skipped)
-        extra, real_stats = build_real_cards(runs, fetch_journals(runs), read_jsonl(WORKFLOWS_LOG))
+        extra, real_stats = build_real_cards(runs, fetch_journals(runs), read_jsonl(WORKFLOWS_LOG), merge_facts)
         cases += extra
     return cases, skipped, real_stats
 
@@ -1149,10 +1257,10 @@ def cmd_rejudge(args):
                 inputs[key] = read_input_file(inputs[key])
         gate = card.get("gate")
         if base_gate(gate) == "approve-merge" and inputs.get("prUrl"):
-            diff = subprocess.run(["gh", "pr", "diff", inputs["prUrl"]], capture_output=True, text=True, timeout=120)
-            if diff.returncode != 0:
-                raise Die("gh pr diff failed")
-            inputs["diff"] = cut_text(diff.stdout)
+            diff, why = pr_diff(inputs["prUrl"])
+            if diff is None:
+                raise Die(f"gh pr diff failed: {why}")
+            inputs["diff"] = cut_text(diff)
         with open(args.skill, encoding="utf-8") as f:
             skill_text = f.read()
         prompt = build_prompt(skill_text, rules_for(args.coordinator_repo, "today", {})[1] or "",

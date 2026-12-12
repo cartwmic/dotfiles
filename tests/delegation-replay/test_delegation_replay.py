@@ -75,7 +75,7 @@ class Base(unittest.TestCase):
         self.workflows = os.path.join(self.tmp, "workflows.jsonl")
         self.env_keys = ["DELEGATION_REPLAY_STATE", "DELEGATION_REPLAY_LOG", "DELEGATION_REPLAY_SEAT_MODELS",
                          "DELEGATION_REPLAY_JUDGE_BIN", "FAKE_JUDGE_MODE", "FAKE_JUDGE_ARGV", "FAKE_JUDGE_PROMPTS",
-                         "T3_BIN", "FAKE_T3_DATA", "LEDGER_BIN", "PATH"]
+                         "T3_BIN", "FAKE_T3_DATA", "LEDGER_BIN", "PATH", "FAKE_GH_LOG", "FAKE_GH_MODE", "FAKE_GH_DIFF"]
         self.saved_env = {k: os.environ.get(k) for k in self.env_keys}
         os.environ["DELEGATION_REPLAY_STATE"] = self.state
         os.environ["DELEGATION_REPLAY_LOG"] = self.cli_log
@@ -95,6 +95,7 @@ class Base(unittest.TestCase):
         DR.CLI_LOG = self.cli_log
         DR.WORKFLOWS_LOG = self.workflows
         DR.LABELS = LABELS
+        DR.CHANGE_RECORDS = os.path.join(self.tmp, "change-records")
 
     def tearDown(self):
         for k, v in self.saved_env.items():
@@ -1052,6 +1053,130 @@ class RealCards(Base):
         os.environ["FAKE_T3_DATA"] = data_path
         code, _ = self.run_main(["build", "--sets", "real-cards", "--out", os.path.join(self.tmp, "c.jsonl")])
         self.assertEqual(code, 2)
+
+
+FAKE_GH = r'''#!{python}
+import os, sys
+with open(os.environ["FAKE_GH_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_GH_MODE") == "fail":
+    print("no such pull request", file=sys.stderr)
+    sys.exit(1)
+sys.stdout.write(os.environ.get("FAKE_GH_DIFF", "FAKE DIFF TEXT"))
+'''
+
+MERGE_URL = "https://example.test/pull/9"
+MERGE_RECORD = "ship-it-one"
+
+
+def merge_run():
+    return {"runId": "r-merge-facts", "workflow": "merge-gate", "title": "merge-gate ship-it-20261208",
+            "startedAt": "2026-12-08T09:00:00.000Z", "result": {"merged": True, "prUrl": MERGE_URL}}
+
+
+class MergeFacts(Base):
+    """A merge card's record summary and PR diff come from the change record file and from gh. Both are faked here; nothing
+    reaches the network."""
+
+    def setup_gh(self, mode="ok", diff=None):
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        write_exec(os.path.join(bindir, "gh"), FAKE_GH.format(python=sys.executable))
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        os.environ["FAKE_GH_LOG"] = os.path.join(self.tmp, "gh.log")
+        os.environ["FAKE_GH_MODE"] = mode
+        if diff is not None:
+            os.environ["FAKE_GH_DIFF"] = diff
+
+    def gh_calls(self):
+        path = os.environ["FAKE_GH_LOG"]
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [line.strip() for line in f if line.strip()]
+
+    def write_record(self, doc):
+        os.makedirs(DR.CHANGE_RECORDS, exist_ok=True)
+        with open(os.path.join(DR.CHANGE_RECORDS, MERGE_RECORD + ".json"), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+
+    def record_doc(self, **extra):
+        doc = {"schema": 1, "name": MERGE_RECORD, "outcome": "completed",
+               "reviews": [{"name": "opus", "verdict": "pass", "text": "VERDICT: PASS"},
+                           {"name": "neon", "verdict": "pass", "text": "VERDICT: PASS"}],
+               "checkin": {"state": "passed", "head": "abc123", "reason": "CHECKIN REASON"},
+               "intentOverride": {"reason": "OWNER WORDS"}}
+        doc.update(extra)
+        return doc
+
+    def check_record_step(self, doc, cut=False):
+        """The check-record step as the journal holds it: a string, the JSON of {ok, reason, json, intentFile}, cut at 8,000 characters
+        when cut is true, as T3 cuts a long result."""
+        text = json.dumps({"ok": True, "reason": "record ok", "json": json.dumps(doc), "intentFile": ""})
+        return plain_step("check-record", text[:8000] + "…" if cut else text)
+
+    def build_merge(self, steps):
+        runs = [merge_run()]
+        journals = {runs[0]["runId"]: {"run": runs[0], "steps": steps}}
+        cases, stats = DR.build_real_cards(runs, journals, [], DR.merge_facts)
+        self.assertEqual(len(cases), 1)
+        return cases[0]["inputs"]
+
+    def merge_steps(self, check_step):
+        return [plain_step("read-and-verify-pr", {"ok": True, "title": "T", "body": "B", "head": "abc123"}), check_step,
+                ask_step("approve-merge", "merge")]
+
+    def test_a_merge_card_gets_the_record_summary_and_the_diff(self):
+        self.setup_gh()
+        self.write_record(self.record_doc())
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(self.record_doc())))
+        self.assertEqual(inputs["diff"], "FAKE DIFF TEXT")
+        self.assertEqual(inputs["reviews"], {"opus": {"verdict": "pass"}, "neon": {"verdict": "pass"},
+                                             "checkin": {"state": "passed"}, "overrides": {"intent": True, "closeout": False}})
+        self.assertFalse([m for m in inputs["missing"] if m.startswith(("the PR diff", "review findings"))], inputs["missing"])
+        self.assertEqual(self.gh_calls(), ["pr diff " + MERGE_URL])
+
+    def test_the_record_summary_leaves_out_the_check_in_reason_and_the_override_reasons(self):
+        self.setup_gh()
+        self.write_record(self.record_doc())
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(self.record_doc())))
+        text = json.dumps(inputs["reviews"])
+        self.assertNotIn("CHECKIN REASON", text)
+        self.assertNotIn("OWNER WORDS", text)
+
+    def test_the_diff_is_fetched_once_per_pr(self):
+        self.setup_gh()
+        self.write_record(self.record_doc())
+        steps = self.merge_steps(self.check_record_step(self.record_doc()))
+        self.build_merge(steps)
+        self.build_merge(steps)
+        self.assertEqual(len(self.gh_calls()), 1)
+
+    def test_the_record_is_found_by_its_name_when_the_journal_cut_it(self):
+        # A record with a long field: the journal's copy is cut, but the name is its first field, so the file is still read.
+        self.setup_gh()
+        self.write_record(self.record_doc(approvedIntentText="x" * 9000))
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(self.record_doc(approvedIntentText="x" * 9000), cut=True)))
+        self.assertEqual(inputs["reviews"]["opus"], {"verdict": "pass"})
+
+    def test_a_missing_record_and_a_failed_diff_are_named_in_missing_and_the_build_goes_on(self):
+        self.setup_gh(mode="fail")
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(self.record_doc())))
+        self.assertIn("review findings and check-in state (the change record file is gone)", inputs["missing"])
+        self.assertTrue(any(m.startswith("the PR diff (gh pr diff exited 1") for m in inputs["missing"]), inputs["missing"])
+        self.assertNotIn("diff", inputs)
+
+    def test_a_long_diff_is_cut_at_sixty_thousand_characters_and_says_so(self):
+        self.setup_gh(diff="D" * 70000)
+        self.write_record(self.record_doc())
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(self.record_doc())))
+        self.assertEqual(inputs["diff"].count("D"), 60000)
+        self.assertIn("cut at 60000 characters", inputs["diff"])
+
+    def test_a_merge_run_that_checked_no_record_says_so(self):
+        self.setup_gh()
+        inputs = self.build_merge(self.merge_steps(plain_step("check-record", {"ok": False, "reason": "no change record"})))
+        self.assertIn("review findings and check-in state (no change record was checked)", inputs["missing"])
 
 
 FAKE_T3 = r'''#!{python}
