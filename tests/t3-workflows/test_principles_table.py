@@ -220,5 +220,22 @@ class Stage2Rules(unittest.TestCase):
         self.assertEqual(run([["citesOf", ["step:3 done"]]])[0]["files"], [])
 
 
+class SharedPrinciplesSource(unittest.TestCase):
+    """Intent item 2: change.ts and merge-gate.ts read design-principles.md and decide whether a PR changes it through one module (principles_source.ts): the same path, repo and changed-file predicate."""
+
+    ROOT = Path(__file__).resolve().parents[2]
+
+    def test_both_workflows_take_the_path_repo_and_predicate_from_the_shared_module_and_call_it(self):
+        source = (self.ROOT / "dot_local/share/agent-harness/principles/principles_source.ts").read_text(encoding="utf-8")
+        self.assertIn("export function changesPrinciplesFile", source)
+        self.assertIn("export { PRINCIPLES_REPO, PRINCIPLES_PATH };", source)
+        for name in ("dot_t3/workflows/change.ts", "dot_t3/workflows/merge-gate.ts"):
+            text = (self.ROOT / name).read_text(encoding="utf-8")
+            line = next(l for l in text.splitlines() if l.startswith("import") and "principles_source.ts" in l)
+            for symbol in ("PRINCIPLES_PATH", "PRINCIPLES_REPO", "changesPrinciplesFile"):
+                self.assertIn(symbol, line, name)
+            self.assertIn("changesPrinciplesFile(", text.split(line, 1)[1], name)
+
+
 if __name__ == "__main__":
     unittest.main()
