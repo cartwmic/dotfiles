@@ -1,6 +1,6 @@
 """The installed Claude Code binary still reads FORCE_PROMPT_CACHING_5M.
 
-dot_t3/private_userdata/modify_settings.json.tmpl sets that variable on the seat-reviewer instance so reviewer sessions write their prompt cache with the
+dot_t3/private_userdata/modify_private_settings.json.tmpl sets that variable on the seat-reviewer instance so reviewer sessions write their prompt cache with the
 5-minute lifetime (audit-1116 proposal 2.2). In Claude Code 2.1.325 it is read in the cache-TTL chooser and forces "5m" for every request of the session.
 It is not in the settings docs. If a later Claude Code drops the name, reviewers silently go back to 1-hour writes, so this test fails with a message
 instead. It skips when no claude binary is found (CI has none). CLAUDE_BINARY names one explicitly.
