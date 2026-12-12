@@ -2933,6 +2933,45 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# #1580 adopt gaps decision: the owner's Continue re-checks the same commit (no fix, no build), and Sign off (with a reason) records that commit only; a blank reason ends the run with no record.
+def adopt_owner_js(body):
+    """One adopt-gaps scenario per run: each needs a fresh fixture, because the branch is checked out in the worktree a run keeps."""
+    return ADOPT_FIXTURE + "runScenario(async () => {\n" + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n"
+
+
+ADOPT_GAPS_CONTINUE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'continue' } : 'approve');
+const cp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const cr = await runAsync('change', cp);
+const ccalls = names(cr.calls);
+same([cr.result.outcome, ccalls.filter((c) => c.startsWith('fix-')).length, ccalls.filter((c) => c.startsWith('checkin-c2-')).length > 0], ['completed', 0, true], 'continue checks the same commit again, with no fix, and completes');
+const crec = recordOf(cr.result);
+same([crec.checkin.state, crec.checkin.head === crec.head], ['passed', true], 'the continued record has a passed check-in on the head');
+same(logRows().filter((x) => x.run === cp.name && x.stage === 'adopt-gaps').map((x) => x.outcome), ['continue'], 'the adopt-gaps row says continue');
+dropWorktree(repo, cr.result);
+""")
+
+ADOPT_GAPS_SIGNOFF_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'sign-off', reason: 'owner accepts the gaps' } : 'approve');
+const sp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const sr = await runAsync('change', sp);
+const scalls = names(sr.calls);
+same([sr.result.outcome, scalls.filter((c) => c.startsWith('fix-')).length, scalls.includes('diff-review-opus')], ['completed', 0, true], 'sign-off goes on to the diff review, with no fix: ' + sr.result.summary);
+const srec = recordOf(sr.result);
+same([srec.checkin, srec.reviewSource.kind], [{ state: 'signed-off', head: srec.head, reason: 'owner accepts the gaps' }, 'adopt'], 'the record holds the sign-off on the reviewed commit and its reason');
+dropWorktree(repo, sr.result);
+""")
+
+ADOPT_GAPS_BLANK_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'sign-off', reason: '   ' } : 'approve');
+const bp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const br = await runAsync('change', bp);
+same([br.result.outcome, fs.existsSync(recordFileFor(bp.name))], ['checkin-failed', false], 'a blank sign-off reason ends checkin-failed with no record');
+""")
+
 # #1580 adopt, no earlier record, shared bar: no intent is refused; the owner's stop ends the run with nothing reviewed or written; the owner's approve runs the checks and records the approval.
 ADOPT_GATE_JS = ADOPT_FIXTURE + r"""
 const adoptNoDrop = async (extra) => {
@@ -3073,7 +3112,7 @@ console.log(JSON.stringify({ ok: true }));
 # #1580 adopt: the dropped-asks check-in finds gaps on the adopted head. An adopt run never fixes code: it ends checkin-failed, with no fix and no record.
 ADOPT_GAPS_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
-script.answer = () => 'approve';
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'stop' } : 'approve');
 scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
 const gp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
 const gr = await runAsync('change', gp);
@@ -3112,6 +3151,15 @@ class ChangeAdoptTests(unittest.TestCase):
 
     def test_change_adopt_ends_checkin_failed_on_gaps_with_no_fix_and_no_record(self):
         run_harness("adopt-gaps", ADOPT_GAPS_JS)
+
+    def test_change_adopt_gaps_owner_continue_checks_the_same_commit_again_with_no_fix(self):
+        run_harness("adopt-gaps-continue", ADOPT_GAPS_CONTINUE_JS)
+
+    def test_change_adopt_gaps_owner_sign_off_records_the_reviewed_commit_and_reason(self):
+        run_harness("adopt-gaps-signoff", ADOPT_GAPS_SIGNOFF_JS)
+
+    def test_change_adopt_gaps_owner_blank_sign_off_reason_records_nothing(self):
+        run_harness("adopt-gaps-blank", ADOPT_GAPS_BLANK_JS)
 
     def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
         out = run_harness("normal-steps", NORMAL_STEPS_JS)

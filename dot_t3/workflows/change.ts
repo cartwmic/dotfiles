@@ -2721,11 +2721,14 @@ workflow(
 
     for (;;) {
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
+      // An adopt run that checks the same commit again (the owner chose Continue on its gaps) gets its own step names, so T3 does not replay the first pass.
+      const reSfx = isAdopt && checkinSeq > 0 ? `-c${checkinSeq}` : "";
 
       // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
       // An adopt run reads its pinned head and changes nothing (no add, no commit): see verifyAdoptHead.
+      // After the first pass the verify command has run, so untracked build caches are allowed (`checkUntracked` false); a tracked change or a moved head still fails.
       if (isAdopt) {
-        const pin = yield* verifyAdoptHead("check-adopt-head", true);
+        const pin = yield* verifyAdoptHead(`check-adopt-head${reSfx}`, checkinSeq === 0);
         if (!pin.ok) return yield* endWith("adopt-head-moved", pin.detail, workDir, wt.branch);
       }
       const committed = isAdopt ? { ok: true, head: adoptHead, detail: "" } : yield* step(
@@ -2754,7 +2757,7 @@ workflow(
 
       // The proof the check-in reads: the diff stat and what the verify command printed. Not a gate (verify-change below is); the reader judges it against the asks.
       const proof = yield* step(
-        `capture-proof${sfx}`,
+        `capture-proof${sfx}${reSfx}`,
         { returns: Schema.Struct({ diffStat: Schema.String, code: Schema.Number, tail: Schema.String }) },
         Effect.gen(function* () {
           return yield* Effect.promise(async () => {
@@ -2833,10 +2836,56 @@ workflow(
         if (gapReplies.length === 0) {
           checkin = { state: "passed", head, reason: "" };
           lastCheckedHead = head;
+        } else if (isAdopt) {
+          // An adopt run never fixes code, so the owner decides. Continue checks the same commit again (no fix, no record). Sign off, with a reason, accepts the gaps for this commit only:
+          // the head is re-verified first, then the run goes on to verify, review and record as it does for a pass. Stop, a timeout, a blank reason or a moved head ends the run with nothing recorded.
+          const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+          const gapsMark = yield* markStageStart(`mark-adopt-gaps-c${c}`);
+          const gapsOpt = yield* askOwner(
+            `adopt-gaps-c${c}`,
+            {
+              title:
+                `The dropped-asks check-in of adopt run "${payload.name}" finds gaps at ${head.slice(0, 12)} (${gapReplies.map((r) => `${r.name}: ${r.failed ? "reviewer failed" : r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). ` +
+                `Continue checks the same commit again. Sign off accepts the gaps for this commit only, with your reason recorded. Stop ends the run with nothing recorded. Findings: ${gapText.slice(0, 1500)}`,
+              choices: [
+                { value: "continue", description: "Check the same commit again" },
+                { value: "sign-off", description: "Accept the gaps for this commit only; your reason is recorded", requireReason: true },
+                { value: "stop", description: "Stop the run; nothing is recorded" },
+              ],
+            },
+            owner,
+          );
+          const gapsChoice = Option.isSome(gapsOpt) ? String(gapsOpt.value.choice ?? "") : "timeout";
+          const gapsReason = Option.isSome(gapsOpt) ? String(gapsOpt.value.reason ?? gapsOpt.value.note ?? "").trim() : "";
+          // The wait is measured inside a journaled step, so a replay logs the same owner_wait_ms.
+          const gapsWaited = yield* step(
+            `log-adopt-gaps-c${c}`,
+            { returns: Schema.Struct({ ownerWaitMs: Schema.Number }) },
+            Effect.gen(function* () {
+              const ownerWaitMs = Math.max(0, Date.now() - gapsMark.startedAtMs);
+              appendStageLog(payload.name, "adopt-gaps", gapsChoice || "none", undefined, { seq: c, head, choice: gapsChoice, reason: gapsReason.slice(0, 200), owner_wait_ms: ownerWaitMs });
+              return { ownerWaitMs };
+            }),
+          );
+          adoptOwnerWaitMs += gapsWaited.ownerWaitMs;
+          if (gapsChoice === "continue") continue;
+          if (gapsChoice !== "sign-off" || !gapsReason) {
+            return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)} and the owner chose ${gapsChoice || "none"}${gapsChoice === "sign-off" ? " with no reason" : ""}; nothing was recorded.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
+          }
+          const signed = yield* verifyAdoptHead(`check-adopt-head-signoff-c${c}`, false);
+          if (!signed.ok) return yield* endWith("adopt-head-moved", signed.detail, workDir, wt.branch);
+          checkin = { state: "signed-off", head, reason: gapsReason };
+          lastCheckedHead = head;
+          yield* step(
+            `log-checkin-signoff-c${c}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "checkin", "signed-off", undefined, { seq: c, head, reason: gapsReason.slice(0, 200) });
+              return { ok: true };
+            }),
+          );
         } else {
           const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
-          // An adopt run never fixes code: its gaps end the run here, with nothing recorded (the fix is made by hand, then the run is rerun).
-          if (isAdopt) return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)}; an adopt run does not fix code, so nothing was recorded. Fix the branch by hand, then rerun.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
           // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous gaps round saw and this head).
           const gapDelta = yield* deltaStep(`gaps-delta-c${c}`, gapsPrevHead, head);
           gapsRounds.push({ round: gapsRounds.length + 1, findings: findingLines(gapReplies), diff: gapDelta.diff, diffStat: gapDelta.diffStat });

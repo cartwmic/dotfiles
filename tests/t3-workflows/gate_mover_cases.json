@@ -9,6 +9,8 @@
     { "name": "approve-adopt-intent", "key": "approve-adopt-intent", "mover": "owner", "pageBacked": true },
     { "name": "approve-merge", "key": "approve-merge", "mover": "owner", "pageBacked": true },
     { "name": "closeout-review-failed", "key": "closeout-review-failed", "mover": "owner", "pageBacked": false },
+    { "name": "adopt-gaps-c1", "key": "adopt-gaps-c", "mover": "owner", "pageBacked": false },
+    { "name": "adopt-gaps-c12", "key": "adopt-gaps-c", "mover": "owner", "pageBacked": false },
     { "name": "repair-budget-tokens-abc", "key": "repair-budget-", "mover": "owner", "pageBacked": false },
     { "name": "repair-budget-1-1", "key": "repair-budget-", "mover": "owner", "pageBacked": false },
     { "name": "repair-stop-gaps-r1", "key": "repair-stop-gaps-r", "mover": "agent", "pageBacked": false },
