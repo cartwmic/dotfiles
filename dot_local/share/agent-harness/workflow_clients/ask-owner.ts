@@ -631,18 +631,21 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       );
       if (check.fallthrough) return { accepted: false, asked: false, fallthrough: check.fallthrough, answer: null as any };
 
+      // The notice's journaled result is where a later reader finds the card's facts: `t3 workflow show --json` keeps a step's result but never an ask's request or data.
+      // `ask` is the card's name, which tells apart the cards of one run (a run can ask the same gate again as `-o1`, `-o2`).
+      const cardFacts = { gate: name, grant: delegate.grant, inputs: delegate.inputs, ask: delegatedName };
       const notice = yield* step(
         `notify-delegated-${name}`,
-        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, gate: Schema.String, grant: Schema.String, inputs: Schema.Unknown, ask: Schema.String }) },
         Effect.gen(function* () {
           const target = readThreadId(undefined);
           if (!target.threadId) {
             row(ctx, "notify-failed", { ask: delegatedName, detail: "no Coordinator thread id" });
-            return { ok: false, detail: "no Coordinator thread id" };
+            return { ok: false, detail: "no Coordinator thread id", ...cardFacts };
           }
           const res = yield* Effect.promise(() => sendToThread(runCommand, target.threadId, delegatedNoticeText(name, delegate.grant, ctx.t3RunId ?? "")));
           if (!res.ok) row(ctx, "notify-failed", { ask: delegatedName, detail: res.detail, ...retryFields(res) });
-          return { ok: res.ok, detail: res.detail };
+          return { ok: res.ok, detail: res.detail, ...cardFacts };
         }),
       );
       if (!notice.ok) return { accepted: false, asked: false, fallthrough: "notice failed", answer: null as any };

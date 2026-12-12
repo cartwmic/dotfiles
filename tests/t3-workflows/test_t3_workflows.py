@@ -713,6 +713,31 @@ setGh({ pr: { files: [] } });
 const emptyBefore = gateRows().length;
 same(await gate({ intentFile }), { merged: true, outcome: 'merged', prUrl: PR }, 'an unreadable diff does not block');
 same(gateRows().slice(emptyBefore).map((r) => [r.outcome, r.detail]), [['error', 'diff stat unavailable']], 'an unreadable diff is logged as an error');
+// A shared PR's merge is offered to the judge only for a clean change with an intent file (the stage-2 design). An inline intent has no file, so it is never offered to the judge,
+// even though its check runs on the inline text. The switch is on and the grant is active, so the only thing that can keep a card with the owner is the clean fact.
+// The PR's files are read back as the default stand-in gives them: the diff-unreadable case above leaves them empty, and an empty diff is an error, not a pass.
+resetGh();
+const dlgKeepLedger = process.env.LEDGER_BIN;
+process.env.LEDGER_BIN = fakeBin('ledger-active', "echo '[active] grant 56: GRANT WORDS'");
+script.store.set('standing-delegation', 'on');
+const dlgRun = async (record) => {
+  setIntentMode('pass'); clearMerges(); asks.length = 0;
+  script.answer = (n) => (n === 'delegated-approve-merge' ? { choice: 'merge', reason: 'Grant 56 covers this merge.' } : { choice: 'merge', reason: '' });
+  const res = (await runAsync('merge-gate', { project: '/tmp', prUrl: SPR, changeRecord: record })).result;
+  const answered = logRows().filter((r) => r.stage === 'ask-owner' && r.outcome === 'ask-answered' && r.run === SPR).pop();
+  return { res, asked: asks.map((a) => a.name), answered };
+};
+const inlineIntentRecord = writeRecord({ grant: '56', escalated: false, intentFile: '', intentSha: '', intentText: INTENT, approvedIntentText: INTENT });
+const inlineRun = await dlgRun(inlineIntentRecord);
+same(inlineRun.asked, ['approve-merge'], 'an inline intent with no intent file: the merge goes to the owner, not the judge');
+same([inlineRun.answered.ask, inlineRun.answered.delegated, inlineRun.answered.fallthrough], ['approve-merge', false, 'unclean'], 'the row says the card was not clean');
+const fileIntentRecord = writeRecord({ grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) });
+const fileRun = await dlgRun(fileIntentRecord);
+same(fileRun.asked, ['delegated-approve-merge'], 'a real intent file and no inline text: the merge is offered to the judge');
+same([fileRun.answered.ask, fileRun.answered.delegated, fileRun.answered.fallthrough], ['delegated-approve-merge', true, null], 'the judge answered the delegated card');
+same([fileRun.res.merged, fileRun.res.outcome], [true, 'merged'], 'the judge merge goes ahead');
+script.store.clear();
+if (dlgKeepLedger === undefined) delete process.env.LEDGER_BIN; else process.env.LEDGER_BIN = dlgKeepLedger;
 console.log(JSON.stringify({ ok: true }));
 });
 """

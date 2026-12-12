@@ -1067,6 +1067,23 @@ same(answered().pop().fallthrough, 'grant revoked after answer', 'grant revoked 
 same(answered().filter((r) => r.delegated).pop().answeredBy, 'judge-rejected', 'the row says the judge was rejected');
 """)
 
+    def test_the_notice_step_result_holds_the_gate_grant_inputs_and_card_name_so_a_later_reader_can_find_the_card(self):
+        # `t3 workflow show --json` keeps only a step's result, and an ask step's result is the answer alone. So the notice step carries the card's facts.
+        # The check reads the result the way T3 keeps it: the fields the step declares, nothing else.
+        scenario("delegate-notice-result", DELEGATE_SETUP + r"""
+setSwitch('on'); esc.flag = false;
+script.journal = {};
+script.answer = (n) => (n === 'delegated-approve-plan' ? { choice: 'approve', reason: 'Matches grant 56.' } : { choice: 'approve', reason: '' });
+const inputs = { intentFile: 'i.md', plan: 'p.md', reviews: [{ name: 'opus', verdict: 'pass' }] };
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate({ inputs }) }, ctxE); });
+const journaled = script.journal['notify-delegated-approve-plan'];
+if (!journaled) fail('the notice step has no journaled result');
+const kept = decodeReply(stepReturns['notify-delegated-approve-plan'], journaled);
+same([kept.gate, kept.grant, kept.ask], ['approve-plan', '56', 'delegated-approve-plan'], 'the notice result names the gate, the grant and the card');
+same(kept.inputs, inputs, 'the notice result holds the card inputs');
+same(kept.ok, true, 'the notice result still says the notice went out');
+""")
+
     def test_michael_answering_an_owner_card_escalates_a_granted_run_but_an_agent_gate_does_not(self):
         scenario("delegate-escalation", DELEGATE_SETUP + r"""
 setSwitch('on'); esc.flag = false;

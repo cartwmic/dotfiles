@@ -866,29 +866,32 @@ def ledger_bin():
     return os.path.join(HOME, ".local/share/coordinator/pane-bin/ledger")
 
 
-def find_inputs(obj):
-    """Find the delegated card's data.inputs: a dict holding both 'gate' and 'inputs'."""
-    if isinstance(obj, dict):
-        if "gate" in obj and "inputs" in obj and isinstance(obj["inputs"], dict):
-            return obj
-        for v in obj.values():
-            found = find_inputs(v)
-            if found:
-                return found
-    elif isinstance(obj, list):
-        for v in obj:
-            found = find_inputs(v)
-            if found:
-                return found
+DELEGATED_PREFIX = "delegated-"
+
+
+def card_name(name):
+    """A delegated card's ask name, `delegated-<gate>`. The bare gate name (`approve-plan-o1`) names the same card."""
+    return name if name.startswith(DELEGATED_PREFIX) else DELEGATED_PREFIX + name
+
+
+def find_card(doc, ask):
+    """The result of the notice step for one delegated card, from `t3 workflow show --json`. The notice step (`notify-delegated-<gate>`) keeps
+    gate, grant, inputs and ask in its result; `ask` is the card's name, so a run with several cards gives the right one. Null when no step does."""
+    steps = doc.get("steps") if isinstance(doc, dict) else None
+    for step in steps if isinstance(steps, list) else []:
+        result = step.get("result") if isinstance(step, dict) else None
+        if isinstance(result, dict) and result.get("ask") == ask and isinstance(result.get("inputs"), dict):
+            return result
     return None
 
 
 def cmd_rejudge(args):
-    rows = [r for r in delegated_asks() if r.get("t3RunId") == args.t3_run_id and r.get("ask") == args.ask]
+    ask = card_name(args.ask)
+    rows = [r for r in delegated_asks() if r.get("t3RunId") == args.t3_run_id and r.get("ask") == ask]
     if not rows:
-        raise Die(f"no delegated ask-answered row for {args.t3_run_id} {args.ask}")
+        raise Die(f"no delegated ask-answered row for {args.t3_run_id} {ask}")
     row = rows[-1]
-    out_row = {"ts": utc_now(), "t3RunId": args.t3_run_id, "run": row.get("run"), "ask": args.ask,
+    out_row = {"ts": utc_now(), "t3RunId": args.t3_run_id, "run": row.get("run"), "ask": ask,
                "grant": row.get("grant"), "logged_choice": row.get("choice"), "verdicts": None,
                "escalation_classes": None, "agree": None, "error": None}
     model = judge_model()
@@ -899,9 +902,9 @@ def cmd_rejudge(args):
             raise Die("ledger show grant printed nothing")
         tp = subprocess.run([env_or("T3_BIN", "t3"), "workflow", "show", args.t3_run_id, "--json"],
                             capture_output=True, text=True, timeout=120)
-        card = find_inputs(json.loads(tp.stdout))
+        card = find_card(json.loads(tp.stdout), ask)
         if card is None:
-            raise Die("delegated card inputs not found in t3 workflow show")
+            raise Die(f"delegated card {ask} inputs not found in t3 workflow show")
         inputs = dict(card["inputs"])
         for key in FILE_INPUT_KEYS:
             if key in inputs:
@@ -938,7 +941,7 @@ def cmd_rejudge(args):
         disagreeing = [v for v in verdicts if gmap.get(v["verdict"]) != logged]
         cls = next((v["escalation_class"] for v in disagreeing if v["escalation_class"]), "unsure")
         append_jsonl(os.path.join(STATE, "escapes.jsonl"), {
-            "ts": utc_now(), "t3RunId": args.t3_run_id, "run": row.get("run"), "ask": args.ask,
+            "ts": utc_now(), "t3RunId": args.t3_run_id, "run": row.get("run"), "ask": ask,
             "grant": row.get("grant"), "logged_choice": logged,
             "verdicts": [v["verdict"] for v in verdicts], "reasons": [v["reason"] for v in verdicts],
             "class": cls, "source": "rejudge"})

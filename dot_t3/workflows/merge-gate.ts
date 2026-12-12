@@ -832,11 +832,13 @@ workflow(
             { value: "hold", description: "Hold merge for changes", requireReason: true },
           ],
           // Clean (the stage-2 design): a completed change record with both reviews passed, a check-in not signed off, no overrides, not escalated, a grant, and the intent check passed.
-          // A kit run and an inline intent never qualify: a kit run's record has no escalation history, and an inline intent's check does not run (see check-plan above).
+          // A kit run never qualifies: its record has no escalation history. An inline intent never qualifies either: it has no intent file, and its text sits on the record
+          // (`approvedIntentText`, and `intentText` on an adopt record). The check still runs on that inline text, so a passed check does not rule it out by itself.
           delegate: (() => {
             const reviewsPass = Array.isArray(record.reviews) && record.reviews.length > 0 && record.reviews.every((r: any) => r && r.verdict === "pass");
             const grant = typeof record.grant === "string" ? record.grant.trim() : "";
-            const clean = record.outcome === "completed" && reviewsPass && record.checkin?.state !== "signed-off" && !record.intentOverride && !record.closeoutOverride && record.escalated === false && grant !== "" && !record.kitRun && !payload.kitRun && checkPlanOutcome === "passed";
+            const inlineIntent = [record.approvedIntentText, record.intentText].some((t: unknown) => typeof t === "string" && t.trim() !== "");
+            const clean = record.outcome === "completed" && reviewsPass && record.checkin?.state !== "signed-off" && !record.intentOverride && !record.closeoutOverride && record.escalated === false && grant !== "" && !record.kitRun && !payload.kitRun && checkPlanOutcome === "passed" && Boolean(gateIntentFile) && !inlineIntent;
             owner.delegation = { grant: grant || null, isEscalated: () => record.escalated !== false, markEscalated: () => {} };
             return { clean, grant, escalated: record.escalated !== false, inputs: { prUrl: payload.prUrl, changeRecord: payload.changeRecord ?? "", intentFile: gateIntentFile || "", recordHasIntentText: Boolean(record.approvedIntentText), reviews: Array.isArray(record.reviews) ? record.reviews.map((r: any) => ({ name: r?.name, verdict: r?.verdict })) : [] } };
           })(),

@@ -1037,8 +1037,14 @@ class Rejudge(Base):
         return path
 
     def world(self, gate, inputs, choice, ask, skill=None, judge="go"):
-        """One delegated card in the fake T3 journal, its grant in the fake ledger, a fake gh for the PR diff.
-        Returns (exit code, stdout, the prompts the judge was sent)."""
+        """One delegated card. See world_cards."""
+        return self.world_cards([(gate, inputs, choice, ask)], ask, skill=skill, judge=judge)
+
+    def world_cards(self, cards, rejudge_as, skill=None, judge="go"):
+        """A run with one delegated card per (gate, inputs, choice, ask) in `cards`, in the order they were asked.
+        The journal is what `t3 workflow show --json` prints: each card's notice step holds gate, grant, inputs and ask
+        in its `result`, and the card's own ask step holds only the answer. The grants are in the fake ledger and a fake gh
+        gives the PR diff. Runs `rejudge T-1 <rejudge_as>`. Returns (exit code, stdout, the prompts the judge was sent)."""
         repo = PromptsAndDatedRules.make_repo(self)
         bindir = os.path.join(self.tmp, "bin")
         os.makedirs(bindir, exist_ok=True)
@@ -1048,18 +1054,22 @@ class Rejudge(Base):
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
         os.environ["LEDGER_BIN"] = os.path.join(bindir, "ledger")
         os.environ["T3_BIN"] = os.path.join(bindir, "fake-t3")
-        data = {"runs": [], "journals": {"T-1": {"steps": [{"name": ask, "kind": "ask", "status": "completed",
-                "result": {"choice": choice, "data": {"grant": "56", "gate": gate, "inputs": inputs}}}]}}}
+        steps, rows = [], []
+        for gate, inputs, choice, ask in cards:
+            steps.append(plain_step("notify-" + ask, {"ok": True, "detail": "", "gate": gate, "grant": "56",
+                                                      "inputs": inputs, "ask": ask}))
+            steps.append(ask_step(ask, choice))
+            rows.append({"outcome": "ask-answered", "workflow": "change", "run": "plan-run", "ask": ask,
+                         "choice": choice, "delegated": True, "fallthrough": None, "t3RunId": "T-1", "grant": "56"})
+        data = {"runs": [], "journals": {"T-1": {"run": {"runId": "T-1", "workflow": "change"}, "steps": steps}}}
         data_path = os.path.join(self.tmp, "t3-data.json")
         with open(data_path, "w") as f:
             json.dump(data, f)
         os.environ["FAKE_T3_DATA"] = data_path
-        self.write_jsonl(self.workflows, [{"outcome": "ask-answered", "workflow": "change", "run": "plan-run",
-                                           "ask": ask, "choice": choice, "delegated": True, "fallthrough": None,
-                                           "t3RunId": "T-1", "grant": "56"}])
+        self.write_jsonl(self.workflows, rows)
         os.environ["FAKE_JUDGE_MODE"] = judge
         code, out = self.run_main(["--coordinator-repo", repo, "--skill", skill or self.fixture_skill(),
-                                   "rejudge", "T-1", ask])
+                                   "rejudge", "T-1", rejudge_as])
         return code, out, self.prompts()
 
     def test_suffixed_plan_card_agrees_and_its_files_are_read(self):
@@ -1067,7 +1077,7 @@ class Rejudge(Base):
         plan = self.text_file("plan.md", "PLAN FILE TEXT: one button.")
         code, out, prompts = self.world("approve-plan-o1", {"intentFile": intent, "ownerIntentText": "", "plan": plan,
                                                            "planUrl": "https://example.test/plan"},
-                                        "approve", "approve-plan-o1")
+                                        "approve", "delegated-approve-plan-o1")
         self.assertEqual(code, 0)
         self.assertIn("agree: True", out)
         self.assertFalse(os.path.exists(os.path.join(self.state, "escapes.jsonl")))
@@ -1081,7 +1091,7 @@ class Rejudge(Base):
         record = self.text_file("change.json", "CHANGE RECORD TEXT: both reviews passed.")
         code, out, prompts = self.world("approve-merge-o2", {"prUrl": "https://example.test/pull/9",
                                                            "changeRecord": record, "intentFile": ""},
-                                        "merge", "approve-merge-o2")
+                                        "merge", "delegated-approve-merge-o2")
         self.assertIn("agree: True", out)
         self.assertIn("PR DIFF TEXT", prompts[0])
         self.assertIn("CHANGE RECORD TEXT", prompts[0])
@@ -1091,7 +1101,7 @@ class Rejudge(Base):
         missing = os.path.join(self.tmp, "gone", "change.json")
         code, out, prompts = self.world("approve-merge-o1", {"prUrl": "https://example.test/pull/9",
                                                            "changeRecord": missing, "intentFile": ""},
-                                        "merge", "approve-merge-o1")
+                                        "merge", "delegated-approve-merge-o1")
         inputs = card_block(prompts[0])["inputs"]
         self.assertEqual(inputs["changeRecord"], "(unreadable: %s)" % missing)
         self.assertEqual(inputs["intentFile"], "")
@@ -1099,14 +1109,14 @@ class Rejudge(Base):
     def test_a_long_file_is_cut_and_the_prompt_says_so(self):
         long_file = self.text_file("intent.md", "Q" * 70000)
         code, out, prompts = self.world("approve-plan-o1", {"intentFile": long_file, "ownerIntentText": "",
-                                                           "plan": "", "planUrl": ""}, "approve", "approve-plan-o1")
+                                                           "plan": "", "planUrl": ""}, "approve", "delegated-approve-plan-o1")
         self.assertEqual(prompts[0].count("Q"), 60000)
         self.assertIn("cut at 60000 characters", prompts[0])
 
     def test_prompt_matches_the_launch_text_in_the_skill(self):
         intent = self.text_file("intent.md", "INTENT FILE TEXT: add a CSV export.")
         code, out, prompts = self.world("approve-plan-o1", {"intentFile": intent, "ownerIntentText": "", "plan": "",
-                                                           "planUrl": ""}, "approve", "approve-plan-o1",
+                                                           "planUrl": ""}, "approve", "delegated-approve-plan-o1",
                                         skill=SKILL_PATH)
         prompt = prompts[0]
         self.assertTrue(prompt.startswith(skill_text().rstrip()))
@@ -1119,6 +1129,28 @@ class Rejudge(Base):
         for key in ("gate", "grant_words", "inputs"):
             self.assertIn("`%s`" % key, launch)
         self.assertIn("(unreadable:", launch)
+
+    def two_rounds(self):
+        round0 = self.text_file("plan-round0.md", "ROUND ZERO PLAN: the first draft.")
+        round1 = self.text_file("plan-round1.md", "ROUND ONE PLAN: the revised draft.")
+        return [("approve-plan", {"intentFile": "", "plan": round0, "planUrl": ""}, "revise", "delegated-approve-plan"),
+                ("approve-plan-o1", {"intentFile": "", "plan": round1, "planUrl": ""}, "approve", "delegated-approve-plan-o1")]
+
+    def test_a_two_round_run_rejudges_the_named_round_with_its_own_inputs_and_answer(self):
+        code, out, prompts = self.world_cards(self.two_rounds(), "delegated-approve-plan-o1")
+        self.assertEqual(code, 0)
+        self.assertIn("ROUND ONE PLAN", prompts[0])
+        self.assertNotIn("ROUND ZERO PLAN", prompts[0])
+        last = self.read_jsonl(os.path.join(self.state, "rejudge.jsonl"))[-1]
+        self.assertEqual([last["ask"], last["logged_choice"]], ["delegated-approve-plan-o1", "approve"])
+
+    def test_a_bare_name_without_the_delegated_prefix_finds_the_same_round(self):
+        code, out, prompts = self.world_cards(self.two_rounds(), "approve-plan")
+        self.assertEqual(code, 0)
+        self.assertIn("ROUND ZERO PLAN", prompts[0])
+        self.assertNotIn("ROUND ONE PLAN", prompts[0])
+        last = self.read_jsonl(os.path.join(self.state, "rejudge.jsonl"))[-1]
+        self.assertEqual([last["ask"], last["logged_choice"]], ["delegated-approve-plan", "revise"])
 
 
 if __name__ == "__main__":
