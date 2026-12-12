@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""decision-close: withdraw the open decision cards about one item, when the thing they ask about is settled (gate-mover run B, step B5).
+
+    decision-close ITEM --reason 'why it is settled'
+
+ITEM is the card's `item` (its topic key). Every open decision card whose `request.data.item` is the same text, after trimming, is withdrawn
+with `t3 workflow withdraw --run RUN --wait decision --reason R --json`. An empty ITEM is a usage error (64): a card with no item is never
+closed by this command.
+
+Exit codes: 0 closed (one card-closed row per card), 4 none open (card-close-none), 1 error (the card list or a withdraw failed:
+card-close-error; cards that did close stay closed), 64 usage (card-close-usage). Every outcome writes one row to workflows.jsonl with
+`id` and `duration_ms`. No outcome ends in -failed: the watchdog counts those as failures.
+t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH.
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+EXIT_OK, EXIT_ERROR, EXIT_NONE, EXIT_USAGE = 0, 1, 4, 64
+PROG = "decision-close"
+
+
+def state_dir():
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+
+
+def workflow_log():
+    return os.path.join(state_dir(), "workflows.jsonl")
+
+
+def t3_bin():
+    return os.environ.get("DECISION_T3_BIN") or os.environ.get("T3CODE_CLI_PATH") or "t3"
+
+
+def run_t3(args):
+    """The one place t3 is called: (exit code, stdout, stderr). The code is None when t3 cannot be started."""
+    try:
+        done = subprocess.run([t3_bin()] + args, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return None, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+def append_row(row):
+    """One row to workflows.jsonl. A row that cannot be written warns; the exit code is kept."""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(workflow_log(), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"utc": stamp, **row}, sort_keys=True) + "\n")
+    except OSError as error:
+        print("%s: could not write workflows.jsonl (%s); the exit code is unchanged" % (PROG, error), file=sys.stderr)
+
+
+def one_line(text):
+    return " ".join(text.split())[:200] if text and text.strip() else ""
+
+
+def topic_item(value):
+    """The item as its topic key: the stripped text, or None when it is blank. Only an exact match on a non-empty item closes a card."""
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def card_item(card):
+    """(run id, item) of one card from `t3 workflow questions --json`; either is None when it is missing."""
+    if not isinstance(card, dict):
+        return None, None
+    request = card.get("request")
+    data = request.get("data") if isinstance(request, dict) else None
+    run_id = card.get("runId")
+    return (run_id if isinstance(run_id, str) and run_id else None), (topic_item(data.get("item")) if isinstance(data, dict) else None)
+
+
+def open_decision_cards():
+    """(cards, detail): the open decision cards, or None and the reason the list could not be read."""
+    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    if code != 0:
+        return None, one_line(err or out) or "t3 workflow questions exited %s" % code
+    try:
+        cards = json.loads(out)
+    except ValueError:
+        return None, "t3 workflow questions printed no JSON"
+    if not isinstance(cards, list):
+        return None, "t3 workflow questions printed no list"
+    return cards, None
+
+
+class Usage(Exception):
+    """A wrong call: argparse's refusal comes here through Parser.error."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def main(argv=None):
+    started = time.monotonic()
+    row_id = uuid.uuid4().hex
+
+    def record(outcome, **fields):
+        append_row({"workflow": PROG, "stage": PROG, "outcome": outcome, "id": row_id,
+                    "duration_ms": int((time.monotonic() - started) * 1000), **fields})
+
+    parser = Parser(prog=PROG, description="Withdraw the open decision cards that have one item.")
+    parser.add_argument("item", help="the card's item: the same text decision-open was given")
+    parser.add_argument("--reason", required=True, help="why it is settled; kept on each card")
+    try:
+        args = parser.parse_args(argv)
+    except Usage as error:
+        print("%s: %s" % (PROG, error), file=sys.stderr)
+        record("card-close-usage", detail=str(error)[:200])
+        return EXIT_USAGE
+    item = topic_item(args.item)
+    reason = args.reason.strip()
+    if item is None or not reason:
+        print("%s: the item and the reason must not be empty; a card with no item is not closed by this command." % PROG, file=sys.stderr)
+        record("card-close-usage", detail="empty item or reason")
+        return EXIT_USAGE
+    cards, detail = open_decision_cards()
+    if cards is None:
+        print("%s: %s; nothing closed." % (PROG, detail), file=sys.stderr)
+        record("card-close-error", item=item, detail=detail)
+        return EXIT_ERROR
+    matches = [run for run, other in (card_item(card) for card in cards) if other == item and run is not None]
+    if not matches:
+        print("%s: no open decision card has item %r." % (PROG, item), file=sys.stderr)
+        record("card-close-none", item=item)
+        return EXIT_NONE
+    failed = 0
+    for run in matches:
+        code, out, err = run_t3(["workflow", "withdraw", "--run", run, "--wait", "decision", "--reason", reason, "--json"])
+        if code == 0:
+            record("card-closed", item=item, card=run)
+            print("Closed card %s." % run)
+        else:
+            failed += 1
+            detail = one_line(err or out) or "t3 workflow withdraw exited %s" % code
+            record("card-close-error", item=item, card=run, detail=detail)
+            print("%s: could not close card %s: %s" % (PROG, run, detail), file=sys.stderr)
+    return EXIT_ERROR if failed else EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -304,13 +304,15 @@ class Open(Base):
         override = next(row for row in self.workflow_rows() if row["outcome"] == "dup-override")
         self.assertEqual((override["card"], override["run"], override["stage"]), ("run-2", "run-2", "decision-open"))
 
-    def test_a_failing_match_opens_the_card_and_writes_dup_check_failed(self):
+    def test_a_failing_match_opens_the_card_and_writes_dup_check_error(self):
         env = self.match_stub("echo 'open-items broke' >&2; exit 1")
         r = self.open(env={**self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), **env})
         self.assertEqual((r.returncode, len(self.t3_calls())), (0, 1), r.stderr)
-        failed = next(row for row in self.workflow_rows() if row["outcome"] == "dup-check-failed")
+        failed = next(row for row in self.workflow_rows() if row["outcome"] == "dup-check-error")
         self.assertEqual((failed["run"], failed["stage"], failed["item"]), (None, "decision-open", None))
         self.assertIn("open-items broke", failed["detail"])
+        # the watchdog counts any outcome ending in -failed as a workflow failure; this row must not be one of them
+        self.assertFalse(failed["outcome"].endswith("-failed"))
 
     def test_off_exits_0_and_off_undelivered_exits_1(self):
         off = json.dumps({"run": {"status": "completed", "endedAt": "2026-12-09T00:00:00Z", "result": {"outcome": "off"}}})
@@ -516,6 +518,200 @@ class Logging(Base):
             self.assertTrue({"id", "ts", "cmd", "action", "key", "run_id", "wait", "signal_id", "choice", "has_reason", "t3_exit",
                              "t3_reply", "outcome", "exit", "duration_ms"} <= set(rec), rec)
         self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error", "usage-error"])
+
+
+# gate-mover run B, step B5: decision-open supersedes and decision-close closes cards by item. A fake t3 that answers each subcommand
+# from the environment, so one test can make the start, the list or a withdraw fail on its own.
+DISPATCH = """argv = sys.argv[1:]
+if argv[:2] == ["workflow", "start"]:
+    sys.stdout.write(os.environ.get("FAKE_START", "{}"))
+    sys.exit(int(os.environ.get("FAKE_START_EXIT", "0")))
+if argv[:2] == ["workflow", "questions"]:
+    sys.stdout.write(os.environ.get("FAKE_QUESTIONS", "[]"))
+    sys.exit(int(os.environ.get("FAKE_QUESTIONS_EXIT", "0")))
+if argv[:2] == ["workflow", "withdraw"]:
+    sys.stderr.write(os.environ.get("FAKE_WITHDRAW_ERR", ""))
+    sys.stdout.write("{}")
+    sys.exit(int(os.environ.get("FAKE_WITHDRAW_EXIT", "0")))
+sys.exit(9)
+"""
+CLOSE = REPO / "dot_local/bin/executable_decision-close"
+
+
+def watchdog_failure(outcome):
+    """The rule stewards.ts isWorkflowFailureOutcome applies to a workflows.jsonl outcome."""
+    return outcome.endswith("-failed") or outcome.startswith("publish-failed") or outcome.startswith("refused-") or outcome == "threads-file-corrupt"
+
+
+def open_card_payload(key, item=None):
+    payload = {"key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
+    if item is not None:
+        payload["item"] = item
+    return payload
+
+
+def listed_card(run, item=None):
+    data = {} if item is None else {"item": item}
+    return {"runId": run, "name": "decision", "request": {"title": run, "data": data}}
+
+
+class SupersedeBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.env["DECISION_T3_BIN"] = str(self.fake_t3(DISPATCH))
+        self.env["FAKE_START"] = json.dumps({"id": "new-run", "status": "waiting"})
+        self.cards = []
+
+    def argv_calls(self):
+        return [json.loads(line)["argv"] for line in self.calls.read_text(encoding="utf-8").splitlines()] if self.calls.exists() else []
+
+    def workflow_rows(self):
+        path = self.tmp / "state" / "agent-ops" / "workflows.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def subcommands(self):
+        return [argv[:2] for argv in self.argv_calls()]
+
+    def withdraws(self):
+        return [argv for argv in self.argv_calls() if argv[:2] == ["workflow", "withdraw"]]
+
+    def open_card(self, payload, extra=None):
+        env = {"FAKE_QUESTIONS": json.dumps(self.cards), **(extra or {})}
+        return self.run_cmd(OPEN, [], stdin=json.dumps(payload), env=env)
+
+
+class Supersede(SupersedeBase):
+    def test_a_card_with_no_item_or_a_blank_one_withdraws_nothing_and_lists_nothing(self):
+        self.cards = [listed_card("a"), listed_card("b", item=""), listed_card("c", item="   ")]
+        for payload in (open_card_payload("k9"), open_card_payload("k10", item="  ")):
+            proc = self.open_card(payload)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.subcommands(), [["workflow", "start"], ["workflow", "start"]], "no list and no withdraw")
+        self.assertEqual(self.workflow_rows(), [])
+
+    def test_a_card_with_the_same_item_withdraws_the_older_card_and_writes_one_row(self):
+        self.cards = [listed_card("old-run", item="pr-12"), listed_card("other-run", item="pr-13"), listed_card("no-item")]
+        proc = self.open_card(open_card_payload("k2", item="pr-12"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.withdraws(), [["workflow", "withdraw", "--run", "old-run", "--wait", "decision",
+                                             "--reason", "superseded by k2", "--json"]])
+        rows = self.workflow_rows()
+        self.assertEqual([(r["outcome"], r["card"], r["item"]) for r in rows], [("card-superseded", "old-run", "pr-12")])
+        self.assertTrue(rows[0]["id"] and isinstance(rows[0]["duration_ms"], int), rows[0])
+
+    def test_a_same_key_rerun_finds_only_its_own_card_and_withdraws_nothing(self):
+        self.cards = [listed_card("k2-run", item="pr-12")]
+        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_START": json.dumps({"id": "k2-run", "status": "waiting"})})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.withdraws(), [])
+        self.assertEqual(self.workflow_rows(), [])
+
+    def test_a_failed_start_withdraws_nothing(self):
+        self.cards = [listed_card("old-run", item="pr-12")]
+        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_START_EXIT": "1", "FAKE_START": "boom"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.subcommands(), [["workflow", "start"]])
+
+    def test_a_gate_refusal_withdraws_nothing(self):
+        stub = self.tmp / "gate-stub"
+        stub.write_text("#!/bin/sh\necho '{\"gate\":\"r1:gate\"}'\n", encoding="utf-8")
+        stub.chmod(0o755)
+        self.cards = [listed_card("old-run", item="pr-12")]
+        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"OPEN_ITEMS_BIN": str(stub)})
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(self.argv_calls(), [], "the refusal calls t3 not at all")
+
+    def test_a_failed_list_is_a_supersede_error_row_and_the_open_still_exits_0(self):
+        self.cards = [listed_card("old-run", item="pr-12")]
+        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_QUESTIONS_EXIT": "1", "FAKE_QUESTIONS": "boom"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.withdraws(), [])
+        self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["supersede-error"])
+
+    def test_a_failed_withdraw_is_a_supersede_error_row_and_the_open_still_exits_0(self):
+        self.cards = [listed_card("old-run", item="pr-12")]
+        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_WITHDRAW_EXIT": "1", "FAKE_WITHDRAW_ERR": "no such run"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = self.workflow_rows()
+        self.assertEqual([(r["outcome"], r["card"]) for r in rows], [("supersede-error", "old-run")])
+        self.assertIn("no such run", rows[0]["detail"])
+
+
+class Close(SupersedeBase):
+    def close(self, args, extra=None):
+        env = {"FAKE_QUESTIONS": json.dumps(self.cards), **(extra or {})}
+        return self.run_cmd(CLOSE, args, env=env)
+
+    def test_closes_each_open_card_with_the_item_after_trimming_and_writes_a_row_each(self):
+        self.cards = [listed_card("a", item="pr-12"), listed_card("b", item=" pr-12 "), listed_card("c", item="pr-13"), listed_card("d")]
+        proc = self.close(["pr-12", "--reason", "merged"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.withdraws(), [
+            ["workflow", "withdraw", "--run", "a", "--wait", "decision", "--reason", "merged", "--json"],
+            ["workflow", "withdraw", "--run", "b", "--wait", "decision", "--reason", "merged", "--json"],
+        ])
+        rows = self.workflow_rows()
+        self.assertEqual([(r["outcome"], r["card"]) for r in rows], [("card-closed", "a"), ("card-closed", "b")])
+        for row in rows:
+            self.assertTrue(row["id"] and isinstance(row["duration_ms"], int), row)
+
+    def test_no_open_card_with_that_item_exits_4_and_withdraws_nothing(self):
+        self.cards = [listed_card("c", item="pr-13"), listed_card("d")]
+        proc = self.close(["pr-12", "--reason", "merged"])
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(self.withdraws(), [])
+        self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-none"])
+
+    def test_cards_with_no_item_are_never_closed_by_a_blank_item_or_any_other_item(self):
+        self.cards = [listed_card("a"), listed_card("b", item="")]
+        self.assertEqual(self.close(["   ", "--reason", "x"]).returncode, 64)
+        self.assertEqual(self.close(["pr-12", "--reason", "x"]).returncode, 4)
+        self.assertEqual(self.withdraws(), [])
+
+    def test_a_failed_withdraw_exits_1_and_the_row_names_the_card(self):
+        self.cards = [listed_card("a", item="pr-12")]
+        proc = self.close(["pr-12", "--reason", "merged"], {"FAKE_WITHDRAW_EXIT": "1", "FAKE_WITHDRAW_ERR": "no such run"})
+        self.assertEqual(proc.returncode, 1)
+        rows = self.workflow_rows()
+        self.assertEqual([(r["outcome"], r["card"]) for r in rows], [("card-close-error", "a")])
+        self.assertIn("no such run", rows[0]["detail"])
+
+    def test_a_failed_list_exits_1_and_closes_nothing(self):
+        self.cards = [listed_card("a", item="pr-12")]
+        proc = self.close(["pr-12", "--reason", "merged"], {"FAKE_QUESTIONS_EXIT": "1", "FAKE_QUESTIONS": "boom"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.withdraws(), [])
+        self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-error"])
+
+    def test_an_empty_item_or_a_missing_reason_is_a_usage_error_64_and_t3_is_not_called(self):
+        self.cards = [listed_card("a", item="pr-12")]
+        self.assertEqual(self.close(["  ", "--reason", "x"]).returncode, 64)
+        self.assertEqual(self.close(["pr-12"]).returncode, 64)
+        self.assertEqual(self.argv_calls(), [])
+        self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-usage", "card-close-usage"])
+
+    def test_no_outcome_of_either_command_is_one_the_watchdog_counts_as_a_failure(self):
+        self.cards = [listed_card("a", item="pr-12")]
+        self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_WITHDRAW_EXIT": "1"})
+        self.open_card(open_card_payload("k3", item="pr-12"), {"FAKE_QUESTIONS_EXIT": "1"})
+        self.close(["pr-12", "--reason", "merged"], {"FAKE_WITHDRAW_EXIT": "1"})
+        self.close(["pr-12", "--reason", "merged"], {"FAKE_QUESTIONS_EXIT": "1"})
+        self.close(["pr-13", "--reason", "merged"])
+        self.close(["  ", "--reason", "merged"])
+        outcomes = [r["outcome"] for r in self.workflow_rows()]
+        self.assertGreaterEqual(len(outcomes), 6, outcomes)
+        self.assertEqual([o for o in outcomes if watchdog_failure(o)], [], outcomes)
+
+
+class DecisionCloseProfile(unittest.TestCase):
+    def test_decision_close_is_personal_only_like_decision_open(self):
+        sys.path.insert(0, str(REPO / "tests/profiles"))
+        import test_coverage
+
+        personal = test_coverage.managed("personal")
+        work = test_coverage.managed("axon-work-computer")
+        self.assertIn(".local/bin/decision-close", personal)
+        self.assertNotIn(".local/bin/decision-close", work)
 
 
 class WorkMacBoundary(unittest.TestCase):
