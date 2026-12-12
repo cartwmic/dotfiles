@@ -723,6 +723,13 @@ p = await principlesRun('fail');
 same([p.outcome, p.calls, p.sent.length], ['report-failed', 0, 0], 'a report that exits non-zero: no model, no message');
 if (!fs.readFileSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), 'utf8').includes('report broke')) fail('the failed report must say why in the log');
 same(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('rule-tiers-main-')).length, 0, 'the report folder is removed after every run');
+// the row switched off in a disabled copy of the approvals file: on a Monday it still starts nothing, and no report folder is made
+const pCfg = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+fs.writeFileSync(pCfg, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  steward-retro-principles:\n[\s\S]*?)    enabled: true\n/, '$1    enabled: false\n'));
+p = await principlesRun('flagged');
+same([p.outcome, p.calls, p.sent.length], ['skipped-disabled', 0, 0], 'a disabled principles row on a Monday: no report, no model, no message');
+same(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('rule-tiers-main-')).length, 0, 'a disabled principles row makes no report folder');
+fs.copyFileSync(runtimeApprovalsPath, pCfg);
 Date.prototype.getDay = realGetDay;
 delete process.env.STEWARD_CHEZMOI_REPO;
 
@@ -1055,14 +1062,14 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
-        # only steward-retro-principles is off: it waits for the owner's approval (no approved_by yet)
-        self.assertEqual(text.count("    enabled: false\n"), 1)
-        self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
+        # every row is on: the steward-obligations pause ended when its settle fix (#1645) shipped
+        self.assertNotIn("    enabled: false\n", text)
+        self.assertEqual(text.count("    enabled: true\n"), len(names))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
         for part in ("    hosts: [omarchy]\n", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n'):
             self.assertIn(part, blocks["qmd-refresh"])
         for n, b in blocks.items():
-            self.assertIn("    enabled: false\n" if n == "steward-retro-principles" else "    enabled: true\n", b, n)
+            self.assertIn("    enabled: true\n", b, n)
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
@@ -1081,7 +1088,7 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 3)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS) - 1 - len(PRINCIPLES))   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent; minus the principles row, which has no approval yet
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS) - 1 - len(PRINCIPLES))   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent; minus the principles row, which is approved on its own decision card, not the Phase 4 intent
         # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09); on when the PR is applied
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)

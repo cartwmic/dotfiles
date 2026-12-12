@@ -71,9 +71,11 @@ schedules:
   steward-retro-principles:
     kind: t3-workflow
     schedule: "daily 07:45"
-    enabled: false
+    enabled: true
     hosts: [agent-host]
-    notes: "Weekly design-principle tier report on origin/main (model-free; Mondays only, other days log a skip; messages the Coordinator only when a principle lags or is unchecked). Off until the owner approves it: no approved_by yet."
+    approved_by: michael
+    approved_at: "2026-12-12"
+    notes: "Weekly design-principle tier report on origin/main (model-free; Mondays only, other days log a skip; messages the Coordinator only when a principle lags or is unchecked). Owner approved 2026-12-12, decision card principles-weekly-report-schedule-20261211."
   steward-retro-token-audit:
     kind: t3-workflow
     schedule: "daily 07:00"
