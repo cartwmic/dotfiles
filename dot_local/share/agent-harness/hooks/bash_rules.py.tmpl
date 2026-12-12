@@ -40,8 +40,8 @@
               sets `--title T`, that check was given the same `--title T` (it reads the title for task ids). Refused: an inline
               `--body`/`-b`, `--fill`, a create with no body flag, a body from stdin (`-F -`), a different file. The refusal names
               `pr-open --title T --body-file F` (create) or `pr-open --edit N --body-file F` (edit) as the shortest path, then the chained form
-              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description (the principles table,
-              a table in a Proven section, a Decisions: line, {{ if eq .profile "personal" }}ask/decision/grant{{ else }}ledger{{ end }} or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a
+              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description ({{ if ne .profile "personal" }}the principles table,
+              {{ end }}a table in a Proven section, a Decisions: line, {{ if eq .profile "personal" }}ask/decision/grant{{ else }}ledger{{ end }} or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a
               Proven section as plain prose stays, playbook f5a367b5) fails when the body is written, not at merge. `gh pr edit` with no
               body flag and no title (labels, reviewers) passes; one that sets only a title needs the chained check given the same title. One check must see both the file and the title. A REST or graphql write of a pull request's or an issue's title or body is refused outright, whatever the and-list: `gh api` on `repos/<o>/<r>/pulls` (POST, PATCH, PUT),
               a PATCH on `pulls/<n>` or `issues/<n>` (a PR is an issue) with a `title` or `body` field, a `--input` body the hook cannot read, and the graphql `createPullRequest`, `updatePullRequest` and `updateIssue`.
@@ -217,12 +217,12 @@ MERGE_BARE = (
     "For cartwmic/coordinator use `" + MERGE_PR + " PR`; for other repos run "
     "`ci-main-status --merge-gate <repo> && pr-body-check <repo> <pr> && gh pr merge <pr> --match-head-commit <head sha> ...` "
     "(--merge-gate lets an untested tip merge and stops only red, except in dotfiles and agent-kit, where a red main only prints a WARNING line; `--pr <pr>` after it passes a red main only for the PR that fixes it: one that names the red with a `Handles: <full sha>` line "
-    "(in a commit message of the PR; in its description for a repo that squashes from the PR body) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads the principles table, the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR's agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "
+    "(in a commit message of the PR; in its description for a repo that squashes from the PR body) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads {{ if ne .profile "personal" }}the principles table, {{ end }}the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR's agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "
     "a one-time admin merge Michael approved (an answered ledger ask naming this PR) adds `--owner-approved ASK` to both checks, and `gh pr merge <pr> --admin`; the ledger decides whether the ask holds; "
     + MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK
 )
 PR_BODY = (
-    "`gh pr %s` without a checked body file is refused in agent sessions: a description with agent bookkeeping (the principles table or a table in the Proven section, a Decisions: line, "
+    "`gh pr %s` without a checked body file is refused in agent sessions: a description with agent bookkeeping ({{ if ne .profile "personal" }}the principles table or {{ end }}a table in the Proven section, a Decisions: line, "
     "ask/decision/grant ids, job ids, Rewinds:, Break-glass:) or a task id is otherwise found only when `gh pr merge` runs. Shortest path: %s. "
     "Or run `pr-body-check --body-file F --title T && gh pr %s --title T ... --body-file F` (the same file F and the same title T in both: the check reads the title for task ids, which become part of the commit text on main; an edit that keeps the title leaves `--title T` out of both). "
     "A playbook-only PR (no code to check) passes the body check with `--files-file F`, `--pr N [--repo R]` or `--base REF` added to it. The description keeps what changes, why, how it was checked "

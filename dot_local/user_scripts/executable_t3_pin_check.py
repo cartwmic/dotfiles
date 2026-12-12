@@ -24,8 +24,7 @@ With --open-prs, when the pins are behind the host, it opens one PR per repo tha
   - it decides per repo: a repo that already has an open bump PR for that version is done and gets no second one, a repo that is behind and has none gets one
     (so a run that failed half way is finished by the next run); it refuses (exit 4) only when every repo that is behind already has its PR;
   - it never downgrades: if a pin is newer than the host's T3, it says so and opens nothing.
---dry-run prints each diff and PR body and pushes and opens nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
-and the Decisions line go in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
+--dry-run prints each diff and PR body and pushes and opens nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The Decisions line goes in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
 
 With --notify, drift (and a source that cannot be read) is also posted once a day to the coordinator inbox (source t3-pin-drift) when COORDINATOR_STATE_DIR or --coordinator-state names its folder; with none it says nothing was posted (no default folder).
 Every run appends one JSON line to $XDG_STATE_HOME/t3-pin-check/log.jsonl (default ~/.local/state).
@@ -203,31 +202,12 @@ def release_sums(version, base):
 
 # --- the PRs -------------------------------------------------------------------------------------
 
-PRINCIPLES = [
-    ("Composable components", "n/a", "No component is added; one pin value is moved."),
-    ("Kernel and adapters", "n/a", "No component is added or changed."),
-    ("Clean architecture inside each component", "n/a", "No code layer is added or changed."),
-    ("YAGNI and KISS", "pass", "Only the version and two sha256s change."),
-    ("Written contracts and invariants", "n/a", "No contract changes."),
-    ("Conformance suites", "n/a", "No adapter changes."),
-    ("No cross-component imports", "n/a", "No import is added."),
-    ("Judgment in agents, mechanism in code", "pass", "The values come from the checker, not from a person's copy."),
-    ("Fix the cause; no arbitrary caps or unrequested defense in depth", "pass", "It stops the pods and the host drifting apart."),
-    ("Good enough for personal software", "pass", "A one-value change, merged by the owner or the standing grant."),
-    ("Prior art before building", "n/a", "No new capability."),
-    ("Verified from the outside", "pass", "The sha256s are the linux lines of the release's SHA256SUMS; the install checks the archive against them."),
-    ("Resolve intent tensions and preserve design freedom", "n/a", "No promised outcome changes."),
-    ("Logs that replay the user's experience and show how it is used", "n/a", "No user action is added or changed."),
-    ("Fast proof", "n/a", "The proof is the next pod start (dotfiles) or image build (steward)."),
-    ("Built to last", "pass", "The old values are replaced in place."),
-]
 
 
 def record_text(decisions):
-    """A bump PR's agent record (playbook rules ecd63156 and ccc6c94b): the design-principles table and the Decisions line. The PR description carries none of it."""
-    rows = ["| %d | %s | %s | %s |" % (n, name, result, evidence) for n, (name, result, evidence) in enumerate(PRINCIPLES, 1)]
-    return "\n".join(["Principles (`~/.local/share/agent-harness/design-principles.md`):", "", "| # | Principle | Result | Evidence |",
-                      "|---|---|---|---|", *rows, "", "Decisions: " + decisions, ""])
+    """A bump PR's agent record (playbook rules ecd63156 and ccc6c94b): the Decisions line. The reviewer's principles table is in the change record, not here."""
+    return "Decisions: " + decisions + "\n"
+
 
 
 def write_record(item, decisions):

@@ -252,6 +252,14 @@ number=${pr_url##*/pull/}
 pr=$number
 write_src "$number"
 if command -v pr-record >/dev/null 2>&1; then
-  record=$(pr-record path "$repo#$number" 2>/dev/null) && { printf 'agent record (principles table, Decisions: line, job ids go here): %s\n' "$record"
+  # The same profile sources as pr-record. The personal profile no longer asks the builder for a principles table (the reviewer's table
+  # lives in the change record); the work profile keeps the ask until its pr-body-check stops requiring one.
+  pr_open_profile="${AGENT_HARNESS_PROFILE:-}"
+  if [ -z "$pr_open_profile" ] && [ -f "$HOME/.local/share/agent-harness/hooks/profile" ]; then
+    pr_open_profile="$(tr -d ' \t\r\n' < "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null || true)"
+  fi
+  pr_open_record_note="principles table, "
+  if [ "$pr_open_profile" = personal ]; then pr_open_record_note=""; fi
+  record=$(pr-record path "$repo#$number" 2>/dev/null) && { printf 'agent record (%sDecisions: line, job ids go here): %s\n' "$pr_open_record_note" "$record"
     printf 'before you report, run: pr-body-check %s %s --skip-intent-review (the --body-file form pr-open ran does not read the agent record; this run reads it and also judges the Known limits section against it, so a permanent limit needs its Permanent limits: line first)\n' "$repo" "$number"; } || true
 fi

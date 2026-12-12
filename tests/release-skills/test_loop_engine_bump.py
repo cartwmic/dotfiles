@@ -448,7 +448,7 @@ class BumpTests(Fixture):
         assert_clean_body(self, pr["body"], str(self.dir))
         self.assertNotIn("applied to ", pr["body"])  # the import tool's scratch-dir line is not carried into the description
         record = self.record("dotfiles#100")
-        self.assertIn("| %d | %s |" % LAST_PRINCIPLE, record)  # the principles table pr-body-check reads (rule ecd63156)
+        self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, record)  # no principles table: the reviewer's table is in the change record (rule ecd63156 as amended)
         self.assertTrue(record.endswith("\nDecisions: none material\n"))  # rule ccc6c94b
         sha = pr["mergeCommit"]["oid"]
         changed = self.sh("git", "--git-dir", self.origin, "diff", "--name-only", sha + "^", sha).split()
