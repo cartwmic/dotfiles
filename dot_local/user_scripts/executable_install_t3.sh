@@ -74,13 +74,17 @@ if [ -n "$pin" ]; then
     command -v jq >/dev/null 2>&1 || { log WARN "jq is not on PATH: $state was not checked against the pin"; return 0; }
     active=$(jq -er '.activeVersion' "$state" 2>/dev/null) || { log WARN "$state has no activeVersion: left as it is"; return 0; }
     [ "$active" != "$pin" ] || return 0
-    [ "$(printf '%s\n%s\n' "$active" "$pin" | sort -V | tail -n 1)" = "$pin" ] \
-      || { log INFO "$state names $active, newer than the pin $pin: left as it is"; return 0; }
+    # The comparison is t3_pin_check.py's (semver: a release is newer than its own nightlies), the one rule for T3 versions. When it cannot answer, nothing moves.
+    checker=${T3_PIN_CHECK:-$(dirname "$0")/t3_pin_check.py}
+    order=$(python3 "$checker" --compare "$active" "$pin" 2>/dev/null) \
+      || { log WARN "could not compare $active with $pin ($checker --compare failed): $state left as it is"; return 0; }
+    [ "$order" = -1 ] || { log INFO "$state names $active, not older than the pin $pin: left as it is"; return 0; }
     [ "$(jq -r '.update.status // "committed"' "$state" 2>/dev/null)" = committed ] \
       || { log WARN "$state has an update in flight: left as it is"; return 0; }
     cp -p "$state" "$state.before-$pin" && jq --arg v "$pin" '.activeVersion = $v | del(.update)' "$state" > "$state.new" && mv "$state.new" "$state" \
       || { rm -f "$state.new"; log ERROR "could not move $state to $pin"; return 1; }
     log INFO "$state moved from $active to $pin ($active stays installed; the old file is $state.before-$pin)"
+    record service_state_moved "$state" "$pin"
   }
   why=
   if pin_verified; then service_state || exit 1; exit 0; fi
