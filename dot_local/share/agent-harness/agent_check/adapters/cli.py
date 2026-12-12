@@ -352,6 +352,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if outcome.exit_code != 0:
                 print(outcome.message, file=sys.stderr)
                 return outcome.exit_code
+            # The cause of a failed check (error-let-through) goes to stderr; the stdout word stays the same, so the TS client reads the same outcome.
+            if outcome.message:
+                print(f"error: {outcome.message}", file=sys.stderr)
             print(f"intent-preservation: {outcome.outcome}")
             return 0
 
