@@ -27,6 +27,7 @@ scripted({
   implement: writes('a.txt'),
   'diff-review-neon': (n, o) => { briefs.neon = o.brief; return { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] }; },
   'fix-review-f1': (n, o) => {
+    briefs.fix = o.brief;
     // The refs are in the brief as `- <ref> (<reviewer>): <finding>` lines. Each one gets a decline and the tree is left alone.
     const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
     return { dispositions: refs.map((ref, i) => ({ ref, outcome: 'declined', test: i === 0 ? 'useful' : 'real', section: '', scope: '', reason: `evidence for finding ${i + 1}`, check: '' })) };
@@ -40,6 +41,7 @@ console.log(JSON.stringify({
   calls: r.calls.map((c) => c.name),
   summary: r.result.summary,
   neonBrief: briefs.neon,
+  fixBrief: briefs.fix,
   endRows: endRows(p.name),
   record: {
     triageSchema: rec.triageSchema,
@@ -75,6 +77,7 @@ console.log(JSON.stringify({
   noteInF1: String(briefs.f1 ?? '').includes('NOTE-ONE'),
   noteInF2: String(briefs.f2 ?? '').includes('NOTE-ONE'),
   reviewRows: logRows().filter((x) => x.run === p.name && x.stage === 'diff-review').map((x) => x.outcome),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => x.outcome),
 }));
 });
 """
@@ -174,6 +177,8 @@ class FindingTriageTests(unittest.TestCase):
         # the note is used once: on the second builder call only
         self.assertFalse(out["noteInF1"])
         self.assertTrue(out["noteInF2"])
+        # one review-triage row per builder attempt (no duplicate row on the unchanged replies), each labelled incomplete
+        self.assertEqual(out["triageRows"], ["incomplete", "incomplete"])
 
     def test_mixed_round_two_assessment_declines_the_invalid_finding_and_finishes_with_no_third_review(self):
         out = run_harness("finding-triage-mixed", TRIAGE_MIXED_JS)
@@ -185,6 +190,12 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(sorted(c for c in calls if c.startswith("diff-review-neon")), ["diff-review-neon", "diff-review-neon-f1"])
         self.assertEqual(out["triageRound"], 2)
         self.assertEqual(out["outcomes"], ["declined", "declined"])
+
+    def test_the_repair_brief_asks_for_the_sweep_and_says_regressions_are_in_scope(self):
+        out = run_harness("finding-triage-fix-brief", TRIAGE_MAIN_JS)
+        brief = out["fixBrief"]
+        self.assertIn("Reproduce and sweep", brief)
+        self.assertIn("Regressions are in scope", brief)
 
     def test_ordinary_diff_reviewers_are_asked_for_findings_as_an_array_with_notes_apart(self):
         out = run_harness("finding-triage-brief", TRIAGE_MAIN_JS)
