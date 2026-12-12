@@ -2796,6 +2796,9 @@ workflow(
     let lastCheckedHead = "";
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
     let reviews: Reviewed[] = [];
+    // Earlier rounds' diff reviews (intent item 4): each new round moves the last round's entries here before it replaces `reviews`, so the record keeps every round.
+    let reviewHistory: ReturnType<typeof diffRecordReviews> = [];
+    let reviewsRound = { head: "", round: 0 };
     let finalOutcome = "review-failed";
     let head = "";
     // Per kind: the rounds the churn judge sees (findings, and the change since the round before) and the head the latest round's findings were made at. Never reset, never shared between kinds.
@@ -3158,6 +3161,8 @@ workflow(
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
         `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item. ${principlesTableHelp}`;
 
+      if (reviews.length > 0) reviewHistory = [...reviewHistory, ...diffRecordReviews(reviews, reviewsRound.head, reviewsRound.round)];
+      reviewsRound = { head, round: fixRounds + 1 };
       reviews = yield* runAll<Reviewed>(
         payload,
         seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, DiffReviewReturns)),
@@ -3502,6 +3507,7 @@ workflow(
             branch: wt.branch,
             worktreePath: workDir,
             reviews: diffRecordReviews(reviews, head, fixRounds + 1),
+            reviewHistory,
             checkin,
             fixRounds,
             intentFile: vouchFile,
@@ -3566,6 +3572,7 @@ workflow(
             branch: wt.branch,
             worktreePath: workDir,
             reviews: diffRecordReviews(reviews, head, fixRounds + 1),
+            reviewHistory,
             checkin: { state: checkin.state, head: checkin.head },
             fixRounds,
           };
