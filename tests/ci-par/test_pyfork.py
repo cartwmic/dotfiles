@@ -202,6 +202,17 @@ class PyforkContract(ServerCase):
             with self.subTest(pythonpath=pp):
                 self.compare([path], env={"PYTHONPATH": pp}, served=False)
 
+    def test_pythonpath_with_sitecustomize_falls_back(self):
+        # The server already ran site.main() before forking, so a PYTHONPATH carrying sitecustomize/usercustomize must run real python3.
+        path = self.script("sc_probe.py", "import sys\nprint('sc', 'sitecustomize' in sys.modules, 'uc', 'usercustomize' in sys.modules)\n")
+        for rel in ("sitecustomize.py", "sitecustomize/__init__.py", "usercustomize.py", "usercustomize/__init__.py"):
+            with self.subTest(hook=rel):
+                hook_dir = self.work / f"hook_{rel.replace('/', '_').replace('.', '_')}"
+                target = hook_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("# startup hook\n", encoding="utf-8")
+                self.compare([path], env={"PYTHONPATH": str(hook_dir)}, served=False)
+
     def test_exit_statuses(self):
         cases = {"sys.exit(0)": 0, "sys.exit(7)": 7, "sys.exit('boom')": 1, "sys.exit()": 0, "sys.exit(-1)": 255, "sys.exit(256)": 0}
         for i, (stmt, rc) in enumerate(cases.items()):

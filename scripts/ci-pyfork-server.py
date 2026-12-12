@@ -249,12 +249,18 @@ def _parse_call(payload):
             "limits": limits}
 
 
+_SITE_HOOKS = ("sitecustomize.py", os.path.join("sitecustomize", "__init__.py"),
+               "usercustomize.py", os.path.join("usercustomize", "__init__.py"))
+
+
 def _plain_pythonpath(pp, base):
     """True when real python3 puts PYTHONPATH's entries in sys.path exactly as they are: each one absolute and clean, none repeated, none
-    already on the base path. Real python3 rewrites the others (an empty entry becomes the working directory, a repeat is dropped)."""
+    already on the base path, and none carrying sitecustomize/usercustomize (the server already ran site.main() before forking, so a worker
+    would not execute a caller's startup hook)."""
     entries = pp.split(os.pathsep) if pp else []
     return (len(set(entries)) == len(entries)
-            and all(os.path.isabs(e) and os.path.normpath(e) == e and e not in base for e in entries))
+            and all(os.path.isabs(e) and os.path.normpath(e) == e and e not in base
+                    and not any(os.path.isfile(os.path.join(e, h)) for h in _SITE_HOOKS) for e in entries))
 
 
 def _plan(call, cfg):

@@ -7,3 +7,4 @@ tests/ci-par                # checks the CPU a job reports for its own children:
 tests/leak-guard            # gh's in-process parity test compares the chain of parent processes of each call
 tests/mcp-ticket-lookup     # a timeout must kill the claude process and its own child: a process-tree check
 tests/pi-mcp-lazy           # lifecycle tests walk the server's helper processes and process groups
+tests/test-ledger           # checks sys.modules at Python start-up and compares spawned proc.pid against worker PIDs in row files
