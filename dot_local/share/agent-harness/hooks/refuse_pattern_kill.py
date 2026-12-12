@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Refuse `pkill` and `killall` in an agent's shell command, then run the seventeen checks of bash_rules.py (sleep-poll, heredoc, kube context, kubectl rollout restart of agent-host, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, a token-usage refresh (`session-cost --refresh`, the token-efficiency `collect.py`), git in the live coordinator checkout, a shartifacts link in pull request or issue text, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit, a commit status written with `gh api`).
+"""Refuse `pkill` and `killall` in an agent's shell command, then run the eighteen checks of bash_rules.py (sleep-poll, heredoc, kube context, kubectl rollout restart of agent-host, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, a search rooted at the home directory or above it, git stash, a token-usage refresh (`session-cost --refresh`, the token-efficiency `collect.py`), git in the live coordinator checkout, a shartifacts link in pull request or issue text, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit, a commit status written with `gh api`).
 
 A pattern kill can hit another agent's jobs (three incidents in two days). This is the one classifier; the harness adapters call it:
-  Claude Code  PreToolUse hook on Bash (and Monitor):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
+  Claude Code  PreToolUse hook on Bash (and Monitor, Glob and Grep):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
   Pi           extension refuse-pattern-kill, which runs this script the same way
   Codex        PreToolUse hook on its Bash tool (dot_codex/modify_hooks.json.tmpl), which runs this script the same way; a rules file
                (dot_codex/rules/agent-guard.rules) is the backup while the hook is untrusted
@@ -47,7 +47,8 @@ WRAPPERS = {
     "xargs": ({"-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a", "-J", "-R", "-S", "--max-args", "--max-procs", "--delimiter", "--max-lines",
         "--arg-file", "--eof", "--max-chars"}, 0),
     "unbuffer": (set(), 0), "chronic": (set(), 0), "watch": ({"-n", "-d", "--interval"}, 0), "arch": ({"-arch"}, 0), "script": ({"-t"}, 1),
-    "run-and-wake": (set(), 0), "heavy-gate": ({"--wait"}, 0),
+    "run-and-wake": (set(), 0), "heavy-gate": ({"--wait"}, 0), "busybox": (set(), 0),
+    "parallel": ({"-j", "-n", "-N", "-a", "-S", "--jobs", "--max-args", "--arg-file", "--sshlogin"}, 0),
 }
 # Options whose argument is itself a command string (env -S "pkill x").
 STRING_OPTIONS = {"-S", "--split-string"}
@@ -194,6 +195,14 @@ class Scan:
                 ops += "\n"
                 i = self._take_heredocs(i + 1)
                 continue
+            if c == "<" and t.startswith("<<<", i):  # a here-string: its own word, and the text after it is the next word (`<<< x` is not a heredoc whose delimiter is x)
+                fd = "".join(cur) if in_word and "".join(cur).isdigit() else ""
+                if fd:
+                    cur, in_word = [], False
+                end_word()
+                words.append(fd + "<<<")
+                i += 3
+                continue
             if c in "<>":
                 m = HEREDOC.match(t, i) if t.startswith("<<", i) and not t.startswith("<<<", i) else None
                 if m:
@@ -203,6 +212,11 @@ class Scan:
                     end_word()
                     words.append("<<")
                     i = m.end()
+                    continue
+                if c == ">" and t[i + 1:i + 2] == "|":  # `>|` is one redirect operator (noclobber override), not a redirect followed by a pipe
+                    cur.append(">|")
+                    in_word = True
+                    i += 2
                     continue
                 cur.append(c)
                 in_word = True
@@ -222,6 +236,7 @@ class Scan:
             in_word = True
             i += 1
         end_command()
+        self.tail = ops  # the operators after the last command (`)` of `ps | (rg foo)`)
 
     def _take_heredocs(self, i):
         t, n = self.text, len(self.text)
@@ -251,8 +266,8 @@ def _command_words(words):
         w = words[i]
         if ASSIGN.match(w) or w in SKIP:
             i += 1
-        elif REDIRECT.match(w):
-            i += 2 if w in (">", ">>", "<", "<<", "<<<") or re.fullmatch(r"[0-9]*[<>]{1,2}", w) else 1
+        elif REDIRECT.match(w) or w.startswith("&>"):
+            i += 2 if re.fullmatch(r"[0-9]*(<<<|>>|<>|<&|>&|>\||&>>|&>|>|<)", w) else 1  # an operator word alone takes the next word as its target; a heredoc `<<` has already taken its delimiter
         else:
             break
     return words[i:]
@@ -615,6 +630,78 @@ def bash_rules_message(command, raw):
         return None
 
 
+HOME_SEARCH = (
+    "`%s` is refused in agent sessions: it searches the whole home directory, which holds every checkout, worktree, cache and job log, so one search reads the disk for minutes and slows every agent on the host. "
+    "Search the repository you work in: `git ls-files` or `git grep` there, or `rg` / `fd` / `find` with a path under it (`<repo>/src`). Name the directory; do not search `~`, `$HOME` or the home path. To filter a stream, pipe it straight into rg (`cmd | rg x`) or give rg a file (`rg x < file`)."
+)  # bash_rules imports this text too: the fallback below refuses with the same message
+
+
+def home_search_refused(tool, params, cwd, env):
+    """True when a Glob or Grep call searches the home directory or above it. This is the one judge: bash_rules.search_tool_refusal calls it, and so does search_tool_message when bash_rules cannot load or errors, so the two never disagree.
+    The root is `path` (`~`, `$HOME` and `${HOME}` expanded; a relative path joined to the session directory `cwd`, never to the hook's own directory), or `cwd` when there is no `path`. Home is the real HOME, so a home outside /home (macOS) is caught.
+    A Glob `pattern` also counts the directory its walk starts in: the directory holding its first wildcard (`~/**/*.py` is home, `~/proj/**/*.py` is not). With no wildcard, the directory holding the pattern's last name. A relative pattern is walked from the root too.
+    A malformed (non-text) `path` is refused: the search cannot be placed."""
+    home = os.path.realpath(env.get("HOME") or os.path.expanduser("~"))
+
+    def expand(text):
+        for form in ("${HOME}", "$HOME"):
+            if text == form or text.startswith(form + "/"):
+                text = home + text[len(form):]  # `${HOME}` before the wildcard is looked for, or its `{` would split the pattern
+                break
+        if text == "~" or text.startswith("~/"):
+            text = home + text[1:]
+        return text
+
+    def above(target):
+        target = os.path.realpath(target)
+        return target == "/" or home == target or home.startswith(target.rstrip("/") + "/")
+
+    path = params.get("path")
+    if path is not None and not isinstance(path, str):
+        return True
+    root = os.path.join(cwd, expand(path)) if path else cwd  # os.path.join keeps an absolute path as it is and joins a relative one to the session directory
+    pattern = params.get("pattern") if tool == "Glob" else None
+    if not isinstance(pattern, str) or not pattern:
+        return above(root)
+    expanded = expand(pattern)
+    wildcard = re.search(r"[*?\[{]", expanded)
+    fixed = expanded[:wildcard.start()] if wildcard else expanded
+    walk = os.path.dirname(fixed + "x")  # the directory holding the first wildcard's name, or the last name when there is none
+    targets = [os.path.join(root, walk)]  # os.path.join keeps an absolute walk as it is
+    if path or not os.path.isabs(expanded):  # a path, or a relative pattern, is walked from the root; an absolute pattern is not walked from the session directory
+        targets.append(root)
+    return any(above(target) for target in targets)
+
+
+def search_tool_message(raw):
+    """The refusal for a Glob or Grep call whose search root is the home directory or above it, else None. bash_rules decides it. If bash_rules cannot load or errors, the same judge
+    (home_search_refused) decides it alone; if that errors too, the call is allowed. A refusal writes its guard.jsonl line, as the other rules do."""
+    try:
+        data = json.loads(raw)
+        tool, cwd, params = data.get("tool_name"), data.get("cwd"), data.get("tool_input")
+        if tool not in ("Glob", "Grep") or not isinstance(params, dict):
+            return None
+        cwd = cwd if isinstance(cwd, str) else os.getcwd()
+    except Exception:
+        return None
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import bash_rules
+        found = bash_rules.search_tool_refusal(tool, params, bash_rules.Context(tool=tool, env=dict(os.environ), cwd=cwd))
+    except Exception:
+        try:
+            refused = home_search_refused(tool, params, cwd, os.environ)
+        except Exception:
+            refused = False
+        found = HOME_SEARCH % (tool + " over the home directory") if refused else None
+    if not found:
+        return None
+    log_refusal("home_search", tool, os.environ, cwd, tool, None)
+    return str(found)
+
+
 def main(argv):
     raw = ""
     if len(argv) >= 3 and argv[1] == "--command":
@@ -626,6 +713,10 @@ def main(argv):
         except Exception:
             command = None
     if not command:
+        message = search_tool_message(raw) if raw else None
+        if message:
+            sys.stderr.write(message + "\n")
+            return 2
         return 0
     try:
         hit = find_refused(command)

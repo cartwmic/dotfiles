@@ -50,7 +50,7 @@ class PersonalRender(unittest.TestCase):
             with self.subTest(profile=profile):
                 text = hooks_render.render(profile)
                 self.assertIn("def bash_engine_rule", text)
-                self.assertRegex(text, r"credential_rule, bash_engine_rule, apply_rule")
+                self.assertRegex(text, r"credential_rule, home_search_rule, bash_engine_rule, apply_rule")
         self.assertEqual(hooks_render.render("work"), self.work)
 
     def test_the_personal_render_compiles_and_keeps_every_other_rule(self):
@@ -129,6 +129,7 @@ class PersonalRender(unittest.TestCase):
                 ("heavy", "npm test", {"container": True}),
                 ("heavy", "npm test", {"container": False}),
                 ("stash", "git stash push -m x", {}),
+                ("home_search", "find ~ -name x", {}),
                 ("token_refresh", "session-cost --refresh", {}),
                 ("live_git", "git reset --hard origin/main", {"cwd": live, "container": True}),
                 ("credential", "cat ~/.netrc", {}),
@@ -152,7 +153,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
-            self.assertEqual(len(active), 17)
+            self.assertEqual(len(active), 18)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

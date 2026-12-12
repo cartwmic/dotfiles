@@ -252,7 +252,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     if $t3mode == "keep" then .
     else (t3_strip | if $t3mode == "set" then t3_add else . end)
     end;
-  # Pattern-kill guard: one PreToolUse group on Bash and Monitor. Strip every handler of ours (other handlers and groups stay), then append the current one.
+  # Pattern-kill guard: one PreToolUse group on Bash, Monitor, Glob and Grep. Strip every handler of ours (other handlers and groups stay), then append the current one.
   def guard_ours: (.command? // "") | startswith($guardmarker);
   def guard_group_has: type == "object" and (.hooks // [] | any(guard_ours));
   def guard_strip:
@@ -264,7 +264,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     else . end;
   def ensure_guard:
     guard_strip
-    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor", hooks: [{type: "command", command: $guardcmd}]}]);
+    | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: "Bash|Monitor|Glob|Grep", hooks: [{type: "command", command: $guardcmd}]}]);
   # Browse-only guard: one PreToolUse group on Bash, Monitor, the file tools, Read and every mcp__ tool. Strip every handler of ours
   # (other handlers and groups stay), then append the current one.
   def browse_ours: (.command? // "") | startswith($browsemarker);
