@@ -29,6 +29,7 @@ import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/s
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { checkRecordTables, requiredSections, sectionsOf } from "../../.local/share/agent-harness/principles/principles_table.ts";
+import { PRINCIPLES_PATH, PRINCIPLES_REPO, changesPrinciplesFile } from "../../.local/share/agent-harness/principles/principles_source.ts";
 
 const { workflow, step, pullRequests } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -112,8 +113,6 @@ export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolea
 // the live inputs: dotfiles main's design-principles.md (plus the head's, when the PR changes it), the head's tree, and whether `merge-gate/passed` is required on main.
 // Way back: PRINCIPLES_TABLE_ENFORCED = false turns every refusal of this check, read errors included, into a logged warning (action `principles-table`, outcome `warn`).
 const PRINCIPLES_TABLE_ENFORCED = true;
-const PRINCIPLES_REPO = "cartwmic/dotfiles";
-const PRINCIPLES_PATH = "dot_local/share/agent-harness/design-principles.md";
 
 type Read<T> = { ok: true; value: T } | { ok: false; detail: string };
 
@@ -123,11 +122,12 @@ async function ghRead(args: string[]): Promise<Read<string>> {
   return { ok: true, value: res.stdout };
 }
 
-async function principlesSections(prHead: string, prNumber: string, changesFile: boolean): Promise<Read<number[]>> {
+// `headHasFile`: the file is in the head tree. A PR that deletes it has no head copy, so its sections come from main only (the same as change.ts).
+async function principlesSections(prHead: string, changesFile: boolean, headHasFile: boolean): Promise<Read<number[]>> {
   const mainMd = await ghRead(["-H", "Accept: application/vnd.github.raw+json", `repos/${PRINCIPLES_REPO}/contents/${PRINCIPLES_PATH}?ref=main`]);
   if (!mainMd.ok) return { ok: false, detail: `design-principles.md on main unreadable: ${mainMd.detail}` };
   let headMd: string | null = null;
-  if (changesFile) {
+  if (changesFile && headHasFile) {
     const headRead = await ghRead(["-H", "Accept: application/vnd.github.raw+json", `repos/${PRINCIPLES_REPO}/contents/${PRINCIPLES_PATH}?ref=${prHead}`]);
     if (!headRead.ok) return { ok: false, detail: `design-principles.md at the head unreadable: ${headRead.detail}` };
     headMd = headRead.value;
@@ -189,10 +189,8 @@ async function checkPrinciplesTable(prUrl: string, bar: string, prHead: string, 
   if (`${pr.owner}/${pr.repo}` === PRINCIPLES_REPO) {
     const files = await runCommand("gh", ["api", "--paginate", "--jq", ".[].filename", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/files`], { timeout: 60_000 });
     if (files.code !== 0) return refuse("sections-unreadable", "the PR's changed files could not be listed");
-    changesFile = files.stdout.split("\n").map((s) => s.trim()).includes(PRINCIPLES_PATH);
+    changesFile = changesPrinciplesFile(files.stdout.split("\n"));
   }
-  const sections = await principlesSections(prHead, pr.number, changesFile);
-  if (!sections.ok) return refuse("sections-unreadable", sections.detail);
   const tree = await runCommand("gh", ["api", `repos/${pr.owner}/${pr.repo}/git/trees/${prHead}?recursive=1`], { timeout: 120_000 });
   let paths: string[] = [];
   try {
@@ -202,6 +200,8 @@ async function checkPrinciplesTable(prUrl: string, bar: string, prHead: string, 
   } catch {
     return refuse("tree-unreadable", `the tree at ${prHead} could not be read (or is truncated)`);
   }
+  const sections = await principlesSections(prHead, changesFile, paths.includes(PRINCIPLES_PATH));
+  if (!sections.ok) return refuse("sections-unreadable", sections.detail);
   const res = checkRecordTables(Array.isArray(record.reviews) ? record.reviews : [], Array.isArray(record.reviewHistory) ? record.reviewHistory : [], prHead, sections.value, paths);
   if (!res.ok) return refuse("table", res.reasons.join(" | "));
   log("pass", `${sections.value.length} sections, ${Array.isArray(record.reviews) ? record.reviews.length : 0} reviewer(s) on the head`);
@@ -715,9 +715,9 @@ workflow(
             }
           }
           const valid = validateChangeRecord(record, prInfo.head);
-          if (!valid.ok) return fail(valid.reason);
-          const table = await checkPrinciplesTable(payload.prUrl, bar, prInfo.head, record);
-          if (!table.ok) return fail(table.reason);
+          // The table check runs on any record object, so a refusal names the rows even when the record also fails its outcome or a verdict.
+          const table = record && typeof record === "object" ? await checkPrinciplesTable(payload.prUrl, bar, prInfo.head, record) : { ok: true, reason: "" };
+          if (!valid.ok || !table.ok) return fail([valid.ok ? "" : valid.reason, table.ok ? "" : table.reason].filter(Boolean).join("; "));
           const file = payload.intentFile?.trim() || String(record.intentFile ?? "");
           if (payload.intentFile?.trim() && !record.intentSha) return fail("an intent file was named but the change record holds no intent digest");
           if (file || record.intentSha) {

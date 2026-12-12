@@ -38,8 +38,9 @@ export interface RecordCheck {
   reasons: string[]; // one line per refused reviewer, naming the head and the rows
 }
 
-const FILE_CITE = /(?:^|[\s(,;])((?:\.\/)?[A-Za-z0-9_][\w.\/-]*[.\/][\w.\/-]*):(\d+)(?:-(\d+))?(?=$|[\s),;.])/g;
-const RUN_CITE = /(?:^|[\s(,;])(run:[A-Za-z0-9][A-Za-z0-9._-]{5,}|gha:\d+)(?=$|[\s),;.])/g;
+// A cite may sit in plain text or in backticks. A file cite may start with `.` (`.chezmoiignore:10`) or `./`; a name with no dot and no slash is not a file.
+const FILE_CITE = /(?:^|[\s(,;`])(\/?(?:\.\/)?\.?[A-Za-z0-9_][\w.\/-]*):(\d+)(?:-(\d+))?(?=$|[\s),;.`])/g;
+const RUN_CITE = /(?:^|[\s(,;`])(run:[A-Za-z0-9][A-Za-z0-9._-]{5,}|gha:\d+)(?=$|[\s),;.`])/g;
 
 // Numbered sections of design-principles.md, from its `## N.` headings. Empty means the file had none (the caller treats that as a read failure).
 export function sectionsOf(markdown: string): number[] {
@@ -63,6 +64,7 @@ export function citesOf(evidence: string): { files: { path: string; from: number
   for (const m of evidence.matchAll(FILE_CITE)) {
     const raw = m[1];
     const path = raw.replace(/^\.\//, "");
+    if (!/[./]/.test(path)) continue; // a bare word with a colon and a number is not a file
     const from = Number(m[2]);
     const to = m[3] === undefined ? from : Number(m[3]);
     if (path.startsWith("/") || path.split("/").includes("..") || to < from) {
@@ -100,6 +102,13 @@ export function checkTable(rows: unknown, sections: number[], existingPaths: str
       out.findings.push(`principle ${section}: result must be pass, fail or n/a`);
       continue;
     }
+    // A fail row is counted as a fail row before any evidence check, so a fail row with bad evidence still shows in failRows.
+    if (result === "fail") {
+      out.failRows.push(section);
+      const missingParts = ["obligation", "consequence"].filter((k) => typeof (row as Record<string, unknown>)[k] !== "string" || ((row as Record<string, string>)[k]).trim() === "");
+      const label = missingParts.length ? ` (missing ${missingParts.join(" and ")})` : "";
+      out.findings.push(`[BLOCKING] principle ${section}: ${row.obligation ?? "(no obligation)"} / ${evidence} / ${row.consequence ?? "(no consequence)"}${label}`);
+    }
     if (result === "n/a") {
       if (evidence.length === 0 || /[\r\n]/.test(evidence)) {
         out.badEvidence.push(section);
@@ -124,12 +133,6 @@ export function checkTable(rows: unknown, sections: number[], existingPaths: str
         out.findings.push(`principle ${section}: cites ${f.path}, which is not in the reviewed head`);
       }
     }
-    if (result === "fail") {
-      out.failRows.push(section);
-      const missingParts = ["obligation", "consequence"].filter((k) => typeof (row as Record<string, unknown>)[k] !== "string" || ((row as Record<string, string>)[k]).trim() === "");
-      const label = missingParts.length ? ` (missing ${missingParts.join(" and ")})` : "";
-      out.findings.push(`[BLOCKING] principle ${section}: ${row.obligation ?? "(no obligation)"} / ${evidence} / ${row.consequence ?? "(no consequence)"}${label}`);
-    }
   }
   for (const s of sections) {
     const n = have.get(s) ?? 0;
@@ -148,25 +151,26 @@ export function checkTable(rows: unknown, sections: number[], existingPaths: str
 
 // The gate's decision over the record. `reviews` is the last round (all on one head). `history` is every earlier round. Only `role: "diff"` entries count.
 // Rules: at least one diff review in `reviews` on the head; every `reviews` entry on the head must have a complete, fail-free table; every `history` entry
-// on the head must too, except a no-reply entry (a timeout or decode failure), which is skipped only there. An entry on another head in `reviews` is refused.
+// on the head must too. A no-reply entry (`noReply`, a timeout or decode failure) has no table and so refuses; the flag only labels it for logs. An entry on
+// another head in `reviews` is refused. Heads compare lower-cased, as validateChangeRecord does.
 export function checkRecordTables(reviews: RecordEntry[], history: RecordEntry[], prHead: string, sections: number[], existingPaths: string[]): RecordCheck {
   const reasons: string[] = [];
+  const same = (h: unknown) => typeof h === "string" && h.toLowerCase() === prHead.toLowerCase();
   const diffNow = reviews.filter((r) => r && r.role === "diff");
-  if (!diffNow.some((r) => r.head === prHead)) reasons.push(`no diff reviewer review on head ${prHead}`);
+  if (!diffNow.some((r) => same(r.head))) reasons.push(`no diff reviewer review on head ${prHead}`);
   for (const r of reviews) {
     if (!r || r.role !== "diff") continue;
-    if (r.head !== prHead) {
+    if (!same(r.head)) {
       reasons.push(`${r.name ?? "reviewer"}: its review is for head ${r.head}, not ${prHead}`);
       continue;
     }
     const c = checkTable(r.principles, sections, existingPaths);
-    if (!c.ok) reasons.push(`${r.name ?? "reviewer"} on ${prHead}: ${c.reason}: ${c.findings.join("; ")}`);
+    if (!c.ok) reasons.push(`${r.name ?? "reviewer"} on ${prHead}${r.noReply ? " (no reply)" : ""}: ${c.reason}: ${c.findings.join("; ")}`);
   }
   for (const r of history) {
-    if (!r || r.role !== "diff" || r.head !== prHead) continue;
-    if (r.noReply === true) continue;
+    if (!r || r.role !== "diff" || !same(r.head)) continue;
     const c = checkTable(r.principles, sections, existingPaths);
-    if (!c.ok) reasons.push(`${r.name ?? "reviewer"} on ${prHead} in round ${r.round ?? "?"} of history: ${c.reason}: ${c.findings.join("; ")}`);
+    if (!c.ok) reasons.push(`${r.name ?? "reviewer"} on ${prHead} in round ${r.round ?? "?"} of history${r.noReply ? " (no reply)" : ""}: ${c.reason}: ${c.findings.join("; ")}`);
   }
   return { ok: reasons.length === 0, reasons };
 }

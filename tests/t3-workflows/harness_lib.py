@@ -558,7 +558,7 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const PRINCIPLES16 = Array.from({ length: 16 }, (_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+  const PRINCIPLES16 = Array.from({ length: PRINCIPLE_COUNT }, (_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
   const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', role: 'diff', head: HEAD, verdict: 'pass', text: 'VERDICT: PASS fine', principles: PRINCIPLES16 }, { name: 'neon', role: 'diff', head: HEAD, verdict: 'pass', text: 'VERDICT: PASS ok', principles: PRINCIPLES16 }],
     checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', ...over };
   fs.writeFileSync(f, JSON.stringify(rec));
@@ -844,8 +844,13 @@ function textToStruct(returns, text) {
     return { verdict: allPass ? 'pass' : 'gaps', rows };
   }
   const deferrals = [...text.matchAll(/^\s*DEFER \(([^)]*)\):\s*(.*)$/gm)].map((m) => ({ key: m[1], text: m[2] }));
-  return { verdict: allPass ? 'pass' : 'fail', findings: allPass ? '' : rest.replace(/^[\s:.\-]+/, ''), deferrals };
+  const out = { verdict: allPass ? 'pass' : 'fail', findings: allPass ? '' : rest.replace(/^[\s:.\-]+/, ''), deferrals };
+  // A diff reviewer's reply also carries the principles table: a complete, fault-free one (every row cites README.md:1, which the tree stub serves).
+  if ('principles' in returns) out.principles = Array.from({ length: PRINCIPLE_COUNT }, (_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+  return out;
 }
+// The fixture design-principles.md the gh stub serves has this many `## N.` sections; a scripted diff reply grades all of them.
+const PRINCIPLE_COUNT = 16;
 
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
 function runAgent(name, opts) {

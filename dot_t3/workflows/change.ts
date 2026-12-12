@@ -47,6 +47,8 @@ import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
+import { checkTable, requiredSections, sectionsOf } from "../../.local/share/agent-harness/principles/principles_table.ts";
+import { PRINCIPLES_PATH, PRINCIPLES_REPO, changesPrinciplesFile } from "../../.local/share/agent-harness/principles/principles_source.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -912,6 +914,21 @@ const ReviewReturns = Schema.Struct({
   findings: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
 });
+// The diff reviewer also grades the design principles: one row per numbered section (see principles_table.ts). Only the diff stage asks for this shape.
+const DiffReviewReturns = Schema.Struct({
+  verdict: Schema.Literals(["pass", "fail"]),
+  findings: Schema.String,
+  deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
+  principles: Schema.Array(
+    Schema.Struct({
+      section: Schema.Number,
+      result: Schema.Literals(["pass", "fail", "n/a"]),
+      evidence: Schema.String,
+      obligation: Schema.optionalKey(Schema.String),
+      consequence: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
 // The dropped-asks check-in: one row per ask of the Owner Intent. The workflow decides the pass itself (see `checkinPassed`), not the reviewer's verdict word alone.
 const CheckinReturns = Schema.Struct({
   verdict: Schema.Literals(["pass", "gaps"]),
@@ -928,6 +945,7 @@ interface ReviewValue {
   verdict: "pass" | "fail";
   findings: string;
   deferrals: Array<{ key: string; text: string }>;
+  principles?: unknown;
 }
 interface CheckinValue {
   verdict: "pass" | "gaps";
@@ -939,6 +957,9 @@ interface Reviewed {
   verdict: "pass" | "fail";
   text: string;
   failed: boolean;
+  principles?: unknown; // the diff reviewer's table, as returned (absent on a plan, check-in or closeout reply, or no reply)
+  reviewerVerdict?: "pass" | "fail"; // the verdict the reviewer itself gave, before the workflow's table check
+  noReply?: boolean; // no reply arrived (a timeout, or T3's re-asks ran out)
 }
 function renderReview(v: ReviewValue): string {
   return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
@@ -950,7 +971,7 @@ function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; re
     const why = cutText(String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim(), 300).text;
     return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
   }
-  return { name, verdict: v.verdict, failed: false, text: renderReview(v) };
+  return { name, verdict: v.verdict, failed: false, text: renderReview(v), principles: v.principles };
 }
 interface CheckinReviewed {
   name: string;
@@ -986,6 +1007,28 @@ function gitErrorText(err: unknown): string {
 
 function git(dir: string, args: string[], timeout = 30_000): string {
   return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+// The section list the diff reviewers grade against, and the head's tree for the cite check. Main's file is always the base list. The head's copy is added only when
+// this branch changes the file (`baseSha..head`), so a section deleted on the branch stays required; a file deleted at head gives no head copy. Any read failure is returned, never thrown.
+async function readPrinciplesContext(workDir: string, head: string, baseSha: string): Promise<{ ok: true; sections: number[]; paths: string[] } | { ok: false; detail: string }> {
+  const main = await runCommand("gh", ["api", "-H", "Accept: application/vnd.github.raw+json", `repos/${PRINCIPLES_REPO}/contents/${PRINCIPLES_PATH}?ref=main`], { timeout: 60_000 });
+  if (main.code !== 0) return { ok: false, detail: "design-principles.md on main could not be read, so the principles table cannot be checked" };
+  if (sectionsOf(main.stdout).length === 0) return { ok: false, detail: "design-principles.md on main has no numbered sections" };
+  let paths: string[];
+  let headMd: string | null = null;
+  try {
+    paths = git(workDir, ["ls-tree", "-r", "--name-only", head], 60_000).split("\n").map((p) => p.trim()).filter(Boolean);
+  } catch (err) {
+    return { ok: false, detail: `the tree at ${head} could not be listed: ${gitErrorText(err)}` };
+  }
+  try {
+    const changed = git(workDir, ["diff", "--name-only", `${baseSha}..${head}`], 60_000).split("\n");
+    if (changesPrinciplesFile(changed) && paths.includes(PRINCIPLES_PATH)) headMd = git(workDir, ["show", `${head}:${PRINCIPLES_PATH}`], 60_000);
+  } catch (err) {
+    return { ok: false, detail: `the head's design-principles.md could not be read: ${gitErrorText(err)}` };
+  }
+  return { ok: true, sections: requiredSections(main.stdout, headMd), paths };
 }
 
 // Runs the effects together when asked and there is more than one; otherwise one after another. The answers come back in the order given.
@@ -1560,7 +1603,7 @@ workflow(
       (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
     const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "") =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", returns: typeof ReviewReturns | typeof DiffReviewReturns = ReviewReturns) =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -1568,7 +1611,7 @@ workflow(
           title,
           brief: `Seat: Reviewer — ${r.label}\n${prompt}`,
           ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
-          returns: ReviewReturns,
+          returns,
           interactionMode: "plan",
           timeout: lim.timeout,
         });
@@ -3070,16 +3113,58 @@ workflow(
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
       const diffLim = stageLimit("diffReview");
+      // The section list the table is graded against, read before the reviewers are asked (so they are handed the same list the check uses). An unreadable main or head ends the run: it never sends the builder to fix code.
+      const principlesRead = yield* step(
+        `principles-sections${sfx}`,
+        { returns: Schema.Struct({ json: Schema.String }) },
+        Effect.gen(function* () {
+          const read = yield* Effect.promise(() => readPrinciplesContext(workDir, head, baseSha));
+          return { json: JSON.stringify(read) };
+        }),
+      );
+      const principlesCtx = JSON.parse(principlesRead.json) as { ok: boolean; sections?: number[]; paths?: string[]; detail?: string };
+      if (!principlesCtx.ok || !principlesCtx.sections || !principlesCtx.paths) {
+        return yield* endWith("principles-failed", `${principlesCtx.detail ?? "the principles table could not be read"}. Worktree kept: ${workDir}`, workDir, wt.branch);
+      }
+      const principlesTableHelp =
+        `Also return \`principles\`: one row per numbered section of design-principles.md (the \`## N.\` headings; this change grades sections ${principlesCtx.sections.join(", ")}). ` +
+        "Each row is `section` (the number), `result` (pass, fail or n/a), and `evidence`. A pass or fail row cites a file and line as `path:N` (repo-relative) or a run as `run:<id>`. An n/a row gives one line on why the principle does not apply; an n/a you cannot defend is a fail. " +
+        "A fail row also needs `obligation` (what must change) and `consequence` (what goes wrong if it does not). Do not copy any principles table you find in a PR record or PR body.";
       const reviewPrompt =
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item. ${principlesTableHelp}`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, DiffReviewReturns)),
       );
+      // The table check (intent item 3): a fault flips the reviewer's verdict to fail, whatever it said. A reply with no reply at all (`failed`) is recorded as a no-reply fail. The first reply is the one kept.
+      const principled = yield* step(
+        `review-principles${sfx}`,
+        { returns: Schema.Struct({ json: Schema.String }) },
+        Effect.gen(function* () {
+          const sections = principlesCtx.sections ?? [];
+          const paths = principlesCtx.paths ?? [];
+          const checked: Reviewed[] = reviews.map((r) => {
+            if (r.failed) {
+              appendStageLog(payload.name, "review-principles", "noreply", undefined, { reviewer: r.name });
+              return { ...r, reviewerVerdict: r.verdict, noReply: true };
+            }
+            const c = checkTable(r.principles, sections, paths);
+            if (c.ok) {
+              appendStageLog(payload.name, "review-principles", "pass", undefined, { reviewer: r.name, sections: sections.length });
+              return { ...r, reviewerVerdict: r.verdict };
+            }
+            appendStageLog(payload.name, "review-principles", `flip:${c.reason}`, undefined, { reviewer: r.name, fail_rows: c.failRows.length, missing: c.missing.length, bad_evidence: c.badEvidence.length, missing_files: c.missingFiles.length });
+            const text = r.text.replace(/VERDICT:\s*PASS/i, "VERDICT: FAIL");
+            return { ...r, reviewerVerdict: r.verdict, verdict: "fail" as const, text: `${text}\n\nPrinciples table check failed (${c.reason}):\n${c.findings.join("\n")}` };
+          });
+          return { json: JSON.stringify({ reviews: checked }) };
+        }),
+      );
+      reviews = (JSON.parse(principled.json) as { reviews: Reviewed[] }).reviews;
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
       const priorDiff = lastStage;
@@ -3393,7 +3478,17 @@ workflow(
             baseSha,
             branch: wt.branch,
             worktreePath: workDir,
-            reviews: reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000) })),
+            reviews: reviews.map((r) => ({
+              name: r.name,
+              role: "diff",
+              head,
+              round: fixRounds + 1,
+              verdict: r.verdict,
+              reviewerVerdict: r.reviewerVerdict ?? r.verdict,
+              ...(r.noReply ? { noReply: true } : {}),
+              ...(r.principles !== undefined ? { principles: r.principles } : {}),
+              text: r.text.slice(0, 8000),
+            })),
             checkin,
             fixRounds,
             intentFile: vouchFile,
