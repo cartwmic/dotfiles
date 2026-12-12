@@ -15,13 +15,14 @@ from __future__ import annotations
 import copy
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from harness_lib import CHANGE_COMMON  # noqa: E402
+from harness_lib import CHANGE_COMMON, MODELS  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
-from test_merge_gate_triage import scenario  # noqa: E402
+from test_merge_gate_triage import PRELUDE_JS, scenario  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
@@ -46,6 +47,9 @@ console.log(JSON.stringify({
   neonBrief: briefs.neon,
   fixBrief: briefs.fix,
   endRows: endRows(p.name),
+  recordHead: rec.head,
+  recordRefs: rec.triage ? rec.triage.dispositions.map((d) => d.ref) : [],
+  decisionRows: logRows().filter((x) => x.run === p.name && (x.stage === 'triage-decision' || x.stage === 'review-triage')).map((x) => ({ stage: x.stage, outcome: x.outcome, phase: x.phase, attempt: x.attempt, review_round: x.review_round, head: x.head, ref: x.ref ?? null, outstanding: x.outstanding ?? null })),
   record: {
     triageSchema: rec.triageSchema,
     reviewRound: rec.reviewRound,
@@ -81,6 +85,7 @@ console.log(JSON.stringify({
   noteInF2: String(briefs.f2 ?? '').includes('NOTE-ONE'),
   reviewRows: logRows().filter((x) => x.run === p.name && x.stage === 'diff-review').map((x) => x.outcome),
   triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => x.outcome),
+  reviewTriageOutstanding: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => x.outstanding),
 }));
 });
 """
@@ -311,8 +316,10 @@ script.agentReplay = agents;
 let second;
 try { second = await runAsync('change', p); } finally { script.replayJournal = null; script.agentReplay = null; }
 const rowsAfter = logRows().filter((x) => x.run === p.name && x.stage === 'triage-decision').length;
+const joinRows = () => logRows().filter((x) => x.run === p.name && (x.stage === 'triage-decision' || x.stage === 'review-triage')).map((x) => JSON.stringify([x.stage, x.outcome, x.phase, x.attempt, x.review_round, x.head, x.ref ?? null, x.outstanding ?? null]));
+const joinBefore = joinRows();
 dropWorktree(repo, second.result);
-console.log(JSON.stringify({ firstOutcome: first.result.outcome, secondOutcome: second.result.outcome, rowsBefore, rowsAfter }));
+console.log(JSON.stringify({ firstOutcome: first.result.outcome, secondOutcome: second.result.outcome, rowsBefore, rowsAfter, joinBefore, joinAfter: joinRows() }));
 });
 """
 
@@ -428,6 +435,9 @@ class FindingTriageTests(unittest.TestCase):
         self.assertTrue(out["noteInF2"])
         # one review-triage row per builder attempt (no duplicate row on the unchanged replies), each labelled incomplete
         self.assertEqual(out["triageRows"], ["incomplete", "incomplete"])
+        # each unchanged attempt lists both refs as outstanding: neither was settled
+        self.assertEqual([len(x) for x in out["reviewTriageOutstanding"]], [2, 2])
+        self.assertEqual(out["reviewTriageOutstanding"][0], out["reviewTriageOutstanding"][1])
 
     def test_mixed_round_two_assessment_declines_the_invalid_finding_and_finishes_with_no_third_review(self):
         out = run_harness("finding-triage-mixed", TRIAGE_MIXED_JS)
@@ -533,6 +543,8 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(out["secondOutcome"], "completed")
         self.assertGreater(out["rowsBefore"], 0)
         self.assertEqual(out["rowsAfter"], out["rowsBefore"])
+        # the replay leaves every review-triage and triage-decision row identical: same phase, attempt, round, head, ref and outstanding
+        self.assertEqual(out["joinAfter"], out["joinBefore"])
 
     def test_a_shared_bar_summary_is_counts_only_and_carries_no_reason(self):
         out = run_harness("finding-triage-shared", TRIAGE_SHARED_JS)
@@ -543,6 +555,75 @@ class FindingTriageTests(unittest.TestCase):
         self.assertNotIn("evidence for finding", summary)
         self.assertNotIn("private reasons", summary)
         self.assertNotIn("all reviewers passed", summary.lower())
+
+
+
+# The tail of the shared three-reviewer case: the writer record goes to merge-gate and to the adopt priorRecord reader, both with and without a blanked reason.
+BOTH_READERS_TAIL_JS = r"""
+const rec=recordOf(r.result);
+same(rec.reviews.length,3,'three votes');
+rec.checkin={state:'passed',head:rec.head};
+rec.planeItem='PROJ-41';
+const good=await gate(rec,{choice:'hold',reason:'test'});
+const title=approve()[0].opts.title;
+const reasons=rec.triage.dispositions.map(d=>d.reason);
+same(reasons.length,2,'two reasons');
+for(const reason of reasons) if(!title.includes(reason))fail('a reason is missing from the card');
+const bad=JSON.parse(JSON.stringify(rec));
+bad.triage.dispositions[1].reason='';
+const refused=await gate(bad,{choice:'hold'});
+same(approve().length,0,'no card for the refused record');
+same(mergeList(),[],'nothing merged');
+reset();
+const prior=recordFileFor(p.name);
+fs.writeFileSync(prior,JSON.stringify(bad));
+const ad=await runAsync('change',changePayload(repo,{bar:'shared',adoptBranch:r.result.branch,priorRecord:prior,planeItem:p.planeItem}));
+const row=logRows().find(x=>x.stage==='load-prior-record' && x.outcome==='adopt-failed');
+if(!row) fail('the adopt reader wrote no refusal row');
+console.log(JSON.stringify({writer:r.result.outcome,votes:rec.reviews.map(v=>v.verdict),reasonsOnCard:reasons.length,gate:good.outcome,missingReasonGate:refused.outcome,adoptOutcome:ad.result.outcome,missingReasonAdopt:String(row.detail),adoptAgentCalls:ad.calls.length}));
+});
+"""
+
+
+class ThreeReviewersBothReaders(unittest.TestCase):
+    """The shared three-reviewer case on a temporary models fixture with a third reviewer: two pass, one flags two findings.
+    Both reasons reach the owner card and Hold works. With one reason blanked, merge-gate refuses before any card, and the adopt
+    priorRecord reader refuses the same record before any agent call."""
+
+    def test_both_reasons_reach_the_card_hold_works_and_a_blank_reason_is_refused_by_both_readers(self):
+        with tempfile.TemporaryDirectory() as td:
+            models = json.loads(MODELS.read_text(encoding="utf-8"))
+            if len(models["reviewers"]) == 2:
+                models["reviewers"].append(dict(models["reviewers"][0], name="third", label="Scratch reviewer"))
+            fixture = Path(td) / "models.json"
+            fixture.write_text(json.dumps(models), encoding="utf-8")
+            body = TRIAGE_FULL_JS.split("console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord:")[0].replace(
+                "ownerIntent: 'TRIAGE-INTENT'", "ownerIntent: 'TRIAGE-INTENT', bar: 'shared', planeItem: 'PROJ-41'")
+            out = run_harness("finding-triage-three-reviewers", body + PRELUDE_JS + BOTH_READERS_TAIL_JS, models=fixture)
+        self.assertEqual(out["writer"], "completed")
+        self.assertEqual(sorted(out["votes"]), ["fail", "pass", "pass"])
+        self.assertEqual(out["reasonsOnCard"], 2)
+        self.assertEqual(out["gate"], "held:hold")
+        self.assertTrue(out["missingReasonGate"].startswith("blocked: change-record"), out["missingReasonGate"])
+        self.assertEqual(out["adoptOutcome"], "adopt-failed")
+        self.assertIn("pass from every reviewer", out["missingReasonAdopt"])
+        self.assertEqual(out["adoptAgentCalls"], 0)
+
+
+class CleanedFixRowsJoinTheRecord(unittest.TestCase):
+    """A cleared fix attempt: its review-triage row has no outstanding refs, and each triage-decision row joins it on phase, attempt, round and head."""
+
+    def test_a_cleared_fix_writes_fix_phase_rows_joined_to_the_record_with_no_outstanding_refs(self):
+        out = run_harness("finding-triage-rows-cleared", TRIAGE_MAIN_JS)
+        review = [x for x in out["decisionRows"] if x["stage"] == "review-triage"]
+        decisions = [x for x in out["decisionRows"] if x["stage"] == "triage-decision"]
+        self.assertEqual([(x["phase"], x["attempt"], x["outcome"], x["outstanding"]) for x in review], [("fix", 1, "cleared", [])])
+        self.assertEqual((review[0]["review_round"], review[0]["head"]), (1, out["recordHead"]))
+        self.assertEqual(len(decisions), 2)
+        for x in decisions:
+            self.assertEqual((x["phase"], x["attempt"], x["review_round"], x["head"]), ("fix", 1, 1, out["recordHead"]))
+        self.assertEqual(sorted(x["ref"] for x in decisions), sorted(out["recordRefs"]))
+        self.assertEqual(sorted(x["outcome"] for x in decisions), ["declined", "declined"])
 
 
 if __name__ == "__main__":

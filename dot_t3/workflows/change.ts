@@ -3440,7 +3440,7 @@ workflow(
       );
       yield* planeProgress(
         `diff-review${sfx}`,
-        `diff review round ${fixRounds + 1}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed || assessCleared ? "" : willFix ? " (fixing)" : " (stopped)"}`,
+        `diff review round ${reviewRounds.length}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed || assessCleared ? "" : willFix ? " (fixing)" : " (stopped)"}`,
       );
       if (allPassed || assessCleared) {
         finalOutcome = "completed";
@@ -3527,7 +3527,7 @@ workflow(
                 fixed: c.fixed,
                 unresolved: c.unresolved,
                 invalid: c.invalid,
-                outstanding: stuck.length ? stuck : refs.map((x) => x.ref),
+                outstanding: stuck,
               });
               for (const x of refs) {
                 const answer = byRefAnswer.get(x.ref);
@@ -3537,6 +3537,7 @@ workflow(
                   head,
                   review_round: reviewRounds.length,
                   attempt: m,
+                  phase: "fix",
                 });
               }
               return { ok: true, answers: answersJson };
