@@ -1,0 +1,13 @@
+{
+  "source": "jq '[.models[].slug]' ~/.t3/caches/antigravity.json (T3 0.1.16-nightly.20261210.6017, cache written 2026-12-10 09:52; probe output, source-read run 3)",
+  "models": [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5"
+  ]
+}

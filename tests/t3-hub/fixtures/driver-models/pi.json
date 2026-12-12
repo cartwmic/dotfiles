@@ -1,0 +1,29 @@
+{
+  "source": "jq '[.models[].slug]' ~/.t3/caches/pi.json (T3 0.1.16-nightly.20261210.6017, cache written 2026-12-10 09:52; probe output, source-read run 3)",
+  "models": [
+    "default",
+    "deepseek/deepseek-flash",
+    "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4-flash",
+    "claude-compat/claude-fable-5",
+    "claude-compat/claude-fable-5-1",
+    "claude-compat/claude-haiku-4-5",
+    "claude-compat/claude-haiku-4-5-20251001",
+    "claude-compat/claude-opus-4-5",
+    "claude-compat/claude-opus-4-5-20251101",
+    "claude-compat/claude-opus-4-6",
+    "claude-compat/claude-opus-4-7",
+    "claude-compat/claude-opus-4-8",
+    "claude-compat/claude-opus-5",
+    "claude-compat/claude-opus-5-5",
+    "claude-compat/claude-sonnet-4-5",
+    "claude-compat/claude-sonnet-4-5-20250929",
+    "claude-compat/claude-sonnet-4-6",
+    "claude-compat/claude-sonnet-5",
+    "claude-compat/claude-sonnet-5-5",
+    "claude-compat/claude-haiku-5-5",
+    "cliproxy/gpt-6.1-terra",
+    "cliproxy/gpt-6.1-sol",
+    "cliproxy/gpt-6-astra"
+  ]
+}

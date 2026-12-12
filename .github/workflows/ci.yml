@@ -627,6 +627,7 @@ jobs:
           python3 scripts/unittest-ids.py discover -s tests/work-mac-instances -k SeedTests -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
           python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
+          python3 scripts/unittest-ids.py discover -s tests/t3-hub -p test_t3_hub.py -k PickerHidingTest -k SeatInstanceFlagTest -v
           python3 scripts/unittest-ids.py discover -s tests/hub -v
           python3 scripts/unittest-ids.py discover -s tests/profiles -v
           python3 scripts/unittest-ids.py discover -s tests/agent-scratch -v

@@ -1009,7 +1009,36 @@ class SeatModelsFile(unittest.TestCase):
         self.assertEqual((m["swarm_synthesis"]["instanceId"], m["swarm_synthesis"]["model"], m["swarm_synthesis"]["options"]), ("seat-planner", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
 
 
+# AGENT-41 run 3: a steward runs on the scout seat entry of the seat file, and dispatches on whatever instance that entry names.
+# process.argv[6] is the instance the test expects (a <prefix>scout id of an adapter harness).
+STEWARD_SCOUT_DISPATCH = r"""
+runScenario(async () => {
+const expected = process.argv[6];
+const run = await runAsync('steward-x-list', {});
+same(run.calls.map((c) => c.name), ['run-steward'], 'one agent call: the steward');
+same(run.calls[0].opts.model, modelOf(seatModels.scout), 'the steward runs on the scout seat entry from the seat file');
+same(run.calls[0].opts.model.instanceId, expected, 'the steward dispatches on the instance the scout entry names');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 class T3WorkflowsTests(unittest.TestCase):
+    def test_a_steward_dispatches_on_each_adapter_scout_instance_named_by_the_seat_file(self):
+        """Stewards level of the dispatch proof. Codex, antigravity and Pi: the scout entry names <prefix>scout, and the steward dispatches on it.
+        Only the scout seat is checked here; change (the other five seats) is not covered by this test."""
+        repo = Path(__file__).resolve().parents[2]
+        policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
+        base = json.loads(MODELS.read_text(encoding="utf-8"))
+        for harness in ("codex", "antigravity", "pi"):
+            instance = policy["t3_adapters"][harness]["prefix"] + "scout"
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
+                models = json.loads(json.dumps(base))
+                models["scout"]["instanceId"] = instance
+                path = Path(td) / "seat-models.json"
+                path.write_text(json.dumps(models), encoding="utf-8")
+                run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,))
+
     def test_stewards_are_the_four_requested_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)
         self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, *PRINCIPLES, "watchdog-hourly")))

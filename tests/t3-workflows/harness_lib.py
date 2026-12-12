@@ -385,7 +385,7 @@ const intentBin = fakeBin('agent-check-intent', [
 process.env.CHANGE_AGENT_CHECK_BIN = intentBin;
 
 // `agent-check churn` as change calls it (CHANGE_CHURN_BIN). It records the stdin each call got (churn-calls.jsonl), then answers from the queue (churn-queue, one verdict per line, used up
-// in order) and, when the queue is empty, from churn-default. A verdict word is progress, churn or uncertain; `error` exits 1; `garbage` prints nothing known. The default is churn so a run that
+// in order) and, when the queue is empty, from churn-default. A verdict word is progress, churn or uncertain; `error` exits 1 with an `error:` line on stderr; `softerror` exits 0 with source error (the CLI's soft failure); `garbage` prints nothing known. The default is churn so a run that
 // keeps failing always ends; a scenario that wants a longer loop queues `progress` lines first.
 const churnDir = path.join(tmpRoot, 'churn-bin');
 fs.mkdirSync(churnDir);
@@ -402,7 +402,8 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   const q = fs.readFileSync(${JSON.stringify(churnQueue)}, 'utf8').split('\\n').filter(Boolean);
   const word = q.length ? q.shift() : fs.readFileSync(${JSON.stringify(churnDefault)}, 'utf8').trim();
   fs.writeFileSync(${JSON.stringify(churnQueue)}, q.map((x) => x + '\\n').join(''));
-  if (word === 'error') process.exit(1);
+  if (word === 'error') { console.error('error: HTTP 429 stub rate limit'); process.exit(1); }
+  if (word === 'softerror') { console.log(JSON.stringify({ verdict: 'uncertain', summary: 'classifier-error: HTTP 429 stub', source: 'error' })); process.exit(0); }
   if (word === 'garbage') { console.log('hello'); process.exit(0); }
   console.log(JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }));
 });
@@ -729,7 +730,7 @@ const Effect = {
 };
 const allCalls = [];
 // Literals and Array keep what they were given, so `returns` can really reject a reply (decodeReply below); Struct is its plain field map.
-const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
+const Schema = { Struct: (x) => x, Unknown: 'unknown', String: 'string', Boolean: 'boolean', Number: 'number', Literals: (x) => ({ _lits: x }), NullOr: (x) => x, optionalKey: (x) => ({ _opt: x }), Array: (x) => ({ _arr: x }), middlewareEncoding: () => (s) => s };
 
 let inStep = false;
 const registered = [];
@@ -3626,7 +3627,7 @@ def run_harness(scenario, body, models=MODELS, extra=()):
         # A private TMPDIR: a scenario that counts the temp files its client left must not count another run's (a run killed on its timeout leaves its own)
         private_tmp = Path(td) / "tmp"
         private_tmp.mkdir()
-        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
+        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
     if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])

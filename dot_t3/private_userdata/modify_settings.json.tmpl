@@ -412,6 +412,16 @@ fi
 {{-   $want = set $want (printf "seat-%s" $seat.id) $inst }}
 {{-   $owned = append $owned (printf "seat-%s" $seat.id) }}
 {{- end }}
+{{- /* AGENT-41 run 3: one T3 instance per seat for each harness with an adapter in seats.json (t3_adapters; contract: seats/CONTRACT.md, "T3 adapters"). The gate and the seat list are in .chezmoitemplates/t3_adapter_seats, shared with modify_client-settings.json.tmpl. Every <prefix><seat> id is owned whatever its flag, so turning a flag off, or reverting an adapter run, deletes the instance on the next apply; an owned id that T3 does not hold deletes nothing. An instance is written only while its flag is on. The seat name is carried by the instance environment (seat_env "T3_SEAT") or by a launch argument (seat_env "--name"). Claude is skipped by name (its seat-<id> instances are above). Container mode and the work profile own and write nothing here. Picker hiding is in modify_client-settings.json.tmpl. */}}
+{{- $adapterSeats := includeTemplate "t3_adapter_seats" . | fromJson }}
+{{- range $id := $adapterSeats.owned }}{{ $owned = append $owned $id }}{{ end }}
+{{- range $id, $w := $adapterSeats.wanted }}
+{{-   if eq (toString $w.seat_env) "T3_SEAT" }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
+{{-   else }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" (printf "%s %s" $w.seat_env $w.seat))) }}
+{{-   end }}
+{{- end }}
 {{- if eq $hub "on" }}
 {{- $want = set (set $want "claude-hub" $claude) "codex-hub" $codex }}
 {{- end }}
