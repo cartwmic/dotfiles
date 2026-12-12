@@ -502,6 +502,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0 # The T3 settings comparisons need origin/main on manual branch runs.
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
