@@ -23,14 +23,18 @@ With --open-prs, when the pins are behind the host, it opens one PR per repo tha
   - the sha256s come from the release's SHA256SUMS (the linux lines), not from any file it downloaded;
   - it decides per repo: a repo that already has an open bump PR for that version is done and gets no second one, a repo that is behind and has none gets one
     (so a run that failed half way is finished by the next run); it refuses (exit 4) only when every repo that is behind already has its PR;
-  - it never downgrades: if a pin is newer than the host's T3, it says so and opens nothing.
---dry-run prints each diff and PR body and pushes and opens nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
+  - it never downgrades: if a pin is newer than the host's T3, it says so and opens nothing;
+  - the dotfiles PR is a shared-bar change, so it goes through the same route as any other: it files an issue (`issue-open`, label `change`), makes a Plane item in the AGENT
+    project (`plane-item create`), opens the PR with `Closes #<issue>` first and `Plane: <item>` last, and starts the adopt `change` run for it (`t3 workflow start change`,
+    key `t3-pin-<version>-<PR number>`, notices to the coordinator thread the environment names). It prints the run id. The run stops at its intent gate for the owner; the merge gate follows.
+    If the run does not start, the PR stays open, the exit is 3 and the message names the PR and the run to start by hand; the next --open-prs sees the PR as done.
+--dry-run prints each diff and PR body and pushes, files, makes and starts nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
 and the Decisions line go in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
 
 With --notify, drift (and a source that cannot be read) is also posted once a day to the coordinator inbox (source t3-pin-drift) when COORDINATOR_STATE_DIR or --coordinator-state names its folder; with none it says nothing was posted (no default folder).
 Every run appends one JSON line to $XDG_STATE_HOME/t3-pin-check/log.jsonl (default ~/.local/state).
 
-Needs git, t3 and, for --open-prs, an authenticated gh and a git credential for the Gitea host. Python 3 standard library.
+Needs git, t3 and, for --open-prs, an authenticated gh, `issue-open`, `plane-item` and a git credential for the Gitea host. Python 3 standard library.
 """
 
 import argparse
@@ -392,27 +396,92 @@ def sums_text(version, sums):
 BUMP_DECISIONS = "#3685"  # the decision that has the checker open these PRs
 
 
+PLANE_PROJECT = "AGENT"  # the Plane project the pin work items are made in
+DOTFILES_T3_PROJECT = "730d83a2-1058-4a12-a481-611a938243bc"  # the dotfiles project's id in T3, which the `change` workflow wants as its `project`
+
+
+def file_issue(slug, title, body):
+    """The open issue the PR closes (the dotfiles PR body must begin `Closes #N`). Returns N."""
+    handle = write_temp(body)
+    try:
+        out = run(["issue-open", "--title", title, "--body-file", handle, "--repo", slug, "--label", "change"]).stdout.strip()
+    finally:
+        os.unlink(handle)
+    found = re.search(r"/issues/([0-9]+)\s*$", out.splitlines()[-1] if out else "")
+    if not found:
+        raise Stop(EXIT_NOT_READ, "issue-open did not print the new issue's URL: %r" % out[-200:])
+    return int(found.group(1))
+
+
+def make_plane_item(title, text):
+    """The Plane item the adopt run holds for this PR (a run holds one item; no PR shares one). Returns its key, for example AGENT-248."""
+    out = run(["plane-item", "create", PLANE_PROJECT, "--title", title, "--text", text]).stdout.strip()
+    found = re.match(r"([A-Za-z][A-Za-z0-9]*-[0-9]+) created$", out)
+    if not found:
+        raise Stop(EXIT_NOT_READ, "plane-item did not print the new item's key: %r" % out[-200:])
+    return found.group(1)
+
+
+def write_temp(text):
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
+        handle.write(text)
+    return handle.name
+
+
+def adopt_input(source, slug, number, plane_item, host, branch):
+    """The `change` workflow's input for a bump PR: adopt the branch, shared bar, the intent signed by the owner. Its notices go to the coordinator thread the environment names."""
+    return {"name": "t3-pin-%s-adopt" % re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), "project": os.environ.get("T3_PIN_CHECK_T3_PROJECT", DOTFILES_T3_PROJECT),
+            "projectPath": str(source), "planeItem": plane_item, "adoptBranch": branch,
+            "goal": "The agent pods run the same T3 as the host (%s), so T3 accepts a link between them." % host,
+            "ownerIntent": ("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin behind this host's T3 (%s) and moved [t3Pin] and [t3PinNext] to it, with the sha256s "
+                            "read from the release's SHA256SUMS (decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS)),
+            "commentSync": {"pr": "%s#%d" % (slug, number)}}
+
+
+def start_adopt_run(source, slug, number, plane_item, host, branch):
+    """Starts the adopt `change` run for the PR and returns its run id; the PR is not merged until that run and the merge gate pass."""
+    payload = json.dumps(adopt_input(source, slug, number, plane_item, host, branch))
+    key = "t3-pin-%s-%d" % (re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), number)
+    out = run(["t3", "workflow", "start", "change", "--key", key, "--json", "--input", payload]).stdout
+    try:
+        run_id = json.loads(out)["run"]["runId"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Stop(EXIT_NOT_READ, "t3 workflow start change did not print a run id: %r" % out[-200:])
+    return str(run_id)
+
+
 def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
     title = "t3 pin: %s" % host
-    body = ("## What changes\n\nMoves `[t3Pin]` (and `[t3PinNext]` when it is older) from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
-            "Made by `t3_pin_check.py --open-prs`; it does not merge.\n\n"
-            "## Why\n\nThe agent pods and the host must run one T3 release. The budget-steward image pin moves in a matching PR in that repo.\n\n"
-            "## How it was checked\n\nThe sha256s are the linux lines of the release's `SHA256SUMS` (%s), not a copy by hand. The install checks the archive against them, "
-            "so the next pod start is the proof.\n\n"
-            "## Risk and rollback\n\nLow. Both profiles get the pin; script 05 reads it on the agent pods, and hosts with no pin behave as before. Revert the merge to go back.\n"
-            % (pin["version"], host, sums_text(host, sums)))
+    shared = ("## What changes\n\nMoves `[t3Pin]` from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
+              "Made by `t3_pin_check.py --open-prs`; it does not merge.\n\n"
+              "## Why\n\nThe agent pods and the host must run one T3 release. The budget-steward image pin moves in a matching PR in that repo.\n\n"
+              "## How it was checked\n\nThe sha256s are the linux lines of the release's `SHA256SUMS` (%s), not a copy by hand. The install checks the archive against them, "
+              "so the next pod start is the proof.\n\n"
+              "## Risk and rollback\n\nLow. Both profiles get the pin; script 05 reads it on the agent pods, and hosts with no pin behave as before. Revert the merge to go back.\n\n"
+              "## Known limits\n\nNone\n\n"
+              "## Proven\n\nNot run by hand: the pin checker made this change by script. The release's SHA256SUMS is the source of the hashes, and the install checks them at the next pod start.\n"
+              % (pin["version"], host, sums_text(host, sums)))
     branch = publish(source, DOTFILES_PIN_FILE, dotfiles_edit, host, sums, title, "sha256s: " + sums_text(host, sums), dry_run)
     if dry_run:
-        return "(dry run) would open dotfiles PR %r from %s\n%s\nand write its agent record:\n%s" % (title, branch, body, record_text(BUMP_DECISIONS))
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
-        handle.write(body)
+        return ("(dry run) would file an issue, make a Plane item in %s, open dotfiles PR %r from %s (first line `Closes #<issue>`, last line `Plane: <item>`), and start "
+                "the adopt `change` run for it\n%s\nand write its agent record:\n%s" % (PLANE_PROJECT, title, branch, shared, record_text(BUMP_DECISIONS)))
+    issue = file_issue(slug, title, shared.split("## Why")[0].strip() + "\n\nMade by `t3_pin_check.py --open-prs`.\n")
+    item = make_plane_item(title, "Pin bump to T3 %s. Opened by t3_pin_check.py --open-prs; merged through the adopt change run and the merge gate." % host)
+    body = "Closes #%d\n\n%s\nPlane: %s\n" % (issue, shared, item)
+    handle = write_temp(body)
     try:
-        url = run(["gh", "pr", "create", "--repo", slug, "--base", "main", "--head", branch, "--title", title, "--body-file", handle.name]).stdout.strip()
+        url = run(["gh", "pr", "create", "--repo", slug, "--base", "main", "--head", branch, "--title", title, "--body-file", handle]).stdout.strip()
     finally:
-        os.unlink(handle.name)
+        os.unlink(handle)
     url = url.splitlines()[-1]
-    write_record("%s#%s" % (slug.split("/")[1], url.rsplit("/", 1)[1]), BUMP_DECISIONS)
-    return url
+    number = int(url.rsplit("/", 1)[1])
+    write_record("%s#%d" % (slug.split("/")[1], number), BUMP_DECISIONS)
+    try:
+        run_id = start_adopt_run(source, slug, number, item, host, branch)
+    except Stop as stop:
+        raise Stop(stop.code, "the dotfiles PR is open (%s, issue #%d, Plane %s) but its adopt run did not start: %s. Start it by hand with `t3 workflow start change` "
+                              "(adoptBranch %s); the next --open-prs run sees this PR as done." % (url, issue, item, stop, branch))
+    return "%s (issue #%d, Plane %s, adopt run %s)" % (url, issue, item, run_id)
 
 
 def open_steward_pr(repo, api, token, host, pin, sums, dry_run=False):
