@@ -77,6 +77,7 @@ d=$(dirname "$FAKE_GH_PRS")
 echo "issue-open $*" >> "$d/fake-calls.log"
 [ ! -e "$d/fake-fail-issue-open" ] || { echo "issue-open: no" >&2; exit 2; }
 while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cp "$2" "$d/issue-body.md"; shift; done
+for part in Problem Wanted "Done when"; do grep -qi "^## $part" "$d/issue-body.md" || { echo "issue-open: no $part" >&2; exit 2; }; done
 echo "https://github.com/cartwmic/dotfiles/issues/77"
 """
 FAKE_PLANE_ITEM = """#!/bin/sh
@@ -463,6 +464,9 @@ class OpenPrs(Case):
         self.assertTrue(calls[1].startswith("plane-item create AGENT --title"), calls[1])
         body = self.gh_create_body()
         self.assertTrue(body.startswith("Closes #77\n"), body[:40])
+        issue = (self.dir / "issue-body.md").read_text()
+        for part in ("## Problem", "## Wanted", "## Done when"):
+            self.assertIn(part, issue)
         self.assertTrue(body.rstrip().endswith("Plane: AGENT-300"), body[-60:])
         for heading in ("## Known limits", "## Proven", "## Risk and rollback"):
             self.assertIn(heading, body)
