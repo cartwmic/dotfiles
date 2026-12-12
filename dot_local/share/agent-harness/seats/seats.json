@@ -2,7 +2,7 @@
   "version": 2,
   "policy_items": ["tool_classes", "mcp_scope", "skills", "compaction_window", "advisor", "effort"],
   "harnesses": {
-    "claude": { "effort_option": "effort" },
+    "claude": { "effort_option": "effort", "native_deny": true },
     "antigravity": { "effort_option": "thought_level" },
     "pi": { "effort_option": "thinking" },
     "codex": { "effort_option": "reasoningEffort" },
@@ -60,7 +60,17 @@
     "schedule": { "description": "cron jobs", "harnesses": { "claude": ["CronCreate", "CronDelete"] } },
     "agent_control": { "description": "messages to and stops of other agents", "harnesses": { "claude": ["SendMessage", "TaskStop"] } },
     "design_sync": { "description": "design sync", "harnesses": { "claude": ["DesignSync"] } },
-    "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads", "harnesses": { "claude": ["mcp__t3-code"] } }
+    "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads", "harnesses": { "claude": ["mcp__t3-code"] } },
+    "read": { "description": "read-only tools: read files, list and search folders and files, fetch and search the web", "harnesses": { "claude": ["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch"] } },
+    "shell": { "description": "the shell and the job monitor (a read-only seat keeps Bash; its command text is not screened, see CONTRACT.md Limits)", "harnesses": { "claude": ["Bash", "Monitor"] } },
+    "helper": { "description": "the subagent tool (the reader helper)", "harnesses": { "claude": ["Agent", "Task"] } },
+    "skill": { "description": "the Skill tool", "harnesses": { "claude": ["Skill"] } },
+    "tool_search": { "description": "the ToolSearch tool, which loads deferred tool schemas", "harnesses": { "claude": ["ToolSearch"] } },
+    "tracking": { "description": "the task checklist tool; writes no files", "harnesses": { "claude": ["TodoWrite"] } },
+    "session": { "description": "plan mode on and off; writes no files", "harnesses": { "claude": ["EnterPlanMode", "ExitPlanMode"] } },
+    "schedule_read": { "description": "lists cron jobs; creates and deletes none (those are the schedule class)", "harnesses": { "claude": ["CronList"] } },
+    "notify": { "description": "sends a push notification to the owner's device; changes no files", "harnesses": { "claude": ["PushNotification"] } },
+    "advisor": { "description": "the advisor tool, a stronger reviewer that reads the transcript; writes no files", "harnesses": { "claude": ["advisor"] } }
   },
   "mcp_scopes": {
     "standard": { "servers": ["hindsight", "shartifacts", "plane"], "harnesses": { "claude": { "file": "mcp" } } },
@@ -324,6 +334,7 @@
       "instance": "seat-scout",
       "instructions": "worker",
       "deny_tool_classes": ["artifact", "unused_orchestration", "file_write", "notebook_write", "worktree", "schedule", "agent_control", "design_sync", "t3_orchestration"],
+      "allow_tool_classes": ["read", "shell", "helper", "skill", "tool_search", "advisor", "tracking", "session", "schedule_read"],
       "mcp_scope": "none",
       "skills": { "keep": ["correcting-repeated-mistakes", "hindsight-memory"] },
       "compaction_window": 200000,
