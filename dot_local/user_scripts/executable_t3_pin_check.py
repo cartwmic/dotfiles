@@ -247,15 +247,20 @@ def sub_once(text, pattern, value, what):
     return text[:m.start("value")] + value + text[m.end("value"):]
 
 
-def dotfiles_edit(text, version, sums):
-    header = re.search(r"(?m)^\[t3Pin\][ \t]*$", text)
+def pin_table_edit(text, table, version, sums):
+    header = re.search(r"(?m)^\[%s\][ \t]*$" % table, text)
     if not header:
-        raise Stop(EXIT_NOT_READ, "no [t3Pin] table in %s" % DOTFILES_PIN_FILE)
+        raise Stop(EXIT_NOT_READ, "no [%s] table in %s" % (table, DOTFILES_PIN_FILE))
     head, sep, rest = text[:header.start()], header.group(0), text[header.end():]
     body, nxt, tail = re.split(r"(?m)^(\[)", rest, maxsplit=1) if re.search(r"(?m)^\[", rest) else (rest, "", "")
     for key, value in (("version", version), ("sha256X64", sums["x64"]), ("sha256Arm64", sums["arm64"])):
-        body = sub_once(body, re.compile(r'(?m)^(?P<head>%s = ")(?P<value>[^"]*)(?P<tail>")' % key), value, "[t3Pin] " + key)
+        body = sub_once(body, re.compile(r'(?m)^(?P<head>%s = ")(?P<value>[^"]*)(?P<tail>")' % key), value, "[%s] %s" % (table, key))
     return head + sep + body + nxt + tail
+
+
+def dotfiles_edit(text, version, sums):
+    """Both tables move: [t3PinNext] may not be older than [t3Pin] (tests/t3-pin-check SecondTable), and a bump is the newest build."""
+    return pin_table_edit(pin_table_edit(text, "t3Pin", version, sums), "t3PinNext", version, sums)
 
 
 def steward_edit(text, version, sums):
