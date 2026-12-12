@@ -349,13 +349,13 @@ class LintBriefCapTest(unittest.TestCase):
     def log(self):
         return [json.loads(l) for l in Path(self.state, "deriving-readable-docs", "log.jsonl").read_text().splitlines()]
 
-    def lint(self, n, *extra):
+    def lint(self, n, *extra, lead=()):
         paths = ["docs/p%03d.md" % i for i in range(n)]
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as repo:
             write_all(repo, {p: "x\n" for p in paths})
             brief = Path(d, "brief.md")
             brief.write_text("Files:\n" + "\n".join("- %s" % p for p in paths) + "\n")
-            r = inproc.run(str(SCRIPTS / "lint_brief.py"), str(brief), repo, *extra)
+            r = inproc.run(str(SCRIPTS / "lint_brief.py"), *lead, str(brief), repo, *extra)
             return r.returncode, r.stdout + r.stderr
 
     def test_over_the_cap_fails_and_at_the_cap_passes_and_each_run_is_logged(self):
@@ -373,6 +373,11 @@ class LintBriefCapTest(unittest.TestCase):
         code, out = self.lint(3, "--max-files", "x")
         self.assertEqual(code, 2)
         self.assertEqual((self.log()[-1]["script"], self.log()[-1]["outcome"]), ("lint_brief.py", "refused"))
+
+    def test_max_files_before_the_brief_still_reads_and_names_the_brief(self):
+        code, out = self.lint(41, lead=("--max-files", "40"))
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"brief\.md:2: FAIL files: 41 paths, over the cap 40")
 
 
 if __name__ == "__main__":
