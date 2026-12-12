@@ -3251,6 +3251,69 @@ same(logRows().filter((r) => r.run === x.p.name && r.stage === 'review-principle
 console.log(JSON.stringify({ ok: true }));
 });
 """
+# Full change run on a personal bar (no approval asked): a diff reviewer's fail row flips its pass to fail, the fix loop runs, and the next round reviews the new head.
+CHANGE_PERSONAL_FAIL_ROW_JS = CHANGE_COMMON + r"""
+const sectionNumbers = [...PRINCIPLES_FIXTURE_MD.matchAll(/^## (\d+)\. /gm)].map((m) => Number(m[1]));
+const fullTable = () => sectionNumbers.map((section) => ({ section, result: 'pass', evidence: 'README.md:1' }));
+runScenario(async () => {
+reset();
+const withFailRow = fullTable().map((row) => (row.section === 5 ? { ...row, result: 'fail', obligation: 'move the check', consequence: 'the rule is broken' } : row));
+scripted({ implement: writes('a.txt'), 'diff-review-neon': { verdict: 'pass', findings: '', deferrals: [], principles: withFailRow }, 'fix-review-f1': writes('b.txt') });
+const p = changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'a personal-bar run with a fail row completes after a fix');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'a fail row on the personal bar runs the fix loop once');
+same(names(r.calls).includes('diff-review-neon-f1'), true, 'the new head is reviewed again');
+const first = recordOf(r.result).reviewHistory.find((e) => e.role === 'diff' && e.name === 'neon');
+same([first.verdict, first.reviewerVerdict], ['fail', 'pass'], 'the first round keeps the flipped verdict beside the reviewer own pass');
+same(logRows().filter((x) => x.run === p.name && x.outcome === 'review-verdict' && x.stage === 'diff-review' && x.reviewer === 'neon').map((x) => x.verdict), ['fail', 'pass'], 'the review-verdict log rows carry the flipped verdict, then the next round pass');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# Full change run on a personal bar: a diff reviewer that never replies (its turn fails) is recorded as a no-reply fail with no table, and the fix loop runs.
+CHANGE_NO_REPLY_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+reset();
+script.fails = (n) => (n === 'diff-review-neon' ? 'the agent turn timed out' : null);
+scripted({ implement: writes('a.txt'), 'fix-review-f1': writes('b.txt') });
+const r = await done(changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' }));
+same(r.result.outcome, 'completed', 'a run whose reviewer never replied completes after a fix');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'a no-reply fail runs the fix loop once');
+const first = recordOf(r.result).reviewHistory.find((e) => e.role === 'diff' && e.name === 'neon');
+same([first.verdict, first.noReply === true, 'principles' in first], ['fail', true, false], 'the no-reply entry is a fail with noReply and no table');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# Full change run: a builder fix left uncommitted is committed by the run, so the fixed head is a new head and it is reviewed again.
+CHANGE_UNCOMMITTED_FIX_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon': 'VERDICT: FAIL\nneeds more', 'fix-review-f1': writes('b.txt', 'x\n', false) });
+const r = await done(changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' }));
+same(r.result.outcome, 'completed', 'an uncommitted fix completes after the review round');
+same(names(r.calls).includes('diff-review-neon-f1'), true, 'the uncommitted fix is reviewed in the next round');
+const rec = recordOf(r.result);
+const first = rec.reviewHistory.find((e) => e.role === 'diff' && e.name === 'neon');
+same([first.head !== rec.head, first.round, rec.reviews.every((e) => e.head === rec.head)], [true, 1, true], 'the fix got a new head, and the round-1 entry keeps the head it reviewed');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# Full change run on a personal bar: main's design-principles.md cannot be read, so the run ends principles-failed before any diff reviewer is asked, and no fix runs.
+CHANGE_PRINCIPLES_UNREADABLE_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+reset();
+setGh({ principlesUnreadable: true });
+scripted({ implement: writes('a.txt'), 'fix-review-*': writes('b.txt') });
+const r = await done(changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' }));
+same(r.result.outcome, 'principles-failed', 'an unreadable main ends the run principles-failed');
+same(names(r.calls).filter((n) => n.startsWith('fix-') || n.startsWith('diff-review-')), [], 'no review and no fix is asked once the table cannot be checked');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 # #1580 adopt: an earlier record is trusted only when it proves itself. Each untrusted record, and a name that is already a record, ends before any agent with no record written.
 ADOPT_REFUSE_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
@@ -3344,6 +3407,18 @@ class ChangeAdoptTests(unittest.TestCase):
 
     def test_change_adopt_flips_a_pass_with_a_fail_row_or_a_missing_row_and_keeps_the_reviewers_verdict(self):
         run_harness("adopt-principles", ADOPT_PRINCIPLES_JS)
+
+    def test_change_personal_bar_fail_row_flips_the_verdict_and_runs_the_fix_loop(self):
+        run_harness("personal-fail-row", CHANGE_PERSONAL_FAIL_ROW_JS)
+
+    def test_change_reviewer_that_never_replies_is_recorded_as_a_no_reply_fail_and_the_fix_loop_runs(self):
+        run_harness("no-reply", CHANGE_NO_REPLY_JS)
+
+    def test_change_unreadable_main_principles_file_ends_the_run_principles_failed_with_no_review_or_fix(self):
+        run_harness("principles-unreadable", CHANGE_PRINCIPLES_UNREADABLE_JS)
+
+    def test_change_uncommitted_builder_fix_gets_a_new_head_and_is_reviewed_again(self):
+        run_harness("uncommitted-fix", CHANGE_UNCOMMITTED_FIX_JS)
 
     def test_change_adopt_refuses_an_earlier_record_it_cannot_trust_and_a_name_already_taken(self):
         run_harness("adopt-refuse", ADOPT_REFUSE_JS)
