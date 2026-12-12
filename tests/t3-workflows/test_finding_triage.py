@@ -119,7 +119,78 @@ console.log(JSON.stringify({
   outcomes: rec && rec.triage ? rec.triage.dispositions.map((d) => d.outcome) : [],
   history: rec && rec.triageHistory ? rec.triageHistory.map((h) => h.result) : [],
   round2Prompt: String(briefs.round2 ?? ''),
+  assessDecisionRows: logRows().filter((x) => x.run === p.name && x.stage === 'triage-decision' && x.phase === 'assess').map((x) => x.outcome),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => [x.phase, x.attempt, x.outcome]),
 }));
+});
+"""
+
+
+# A first reply that is not a disposition list: the repair stops on the same commit, with Abort, and no second review.
+TRIAGE_MALFORMED_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': () => ({ dispositions: 'not a list' }),
+  'fix-review-f2': () => { throw new Error('a second edit must not run after Abort'); },
+});
+script.answer = (name) => (name === 'repair-stop-review-nochange-n1' ? { choice: 'abort' } : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  asks: asks.filter((a) => a.name.startsWith('repair-stop-review-nochange')).map((a) => a.name),
+  notifiedRows: logRows().filter((x) => x.run === p.name && x.outcome === 'ask-notified').map((x) => ({ ask: x.ask, mover: x.mover })),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => x.outcome),
+}));
+});
+"""
+
+# The verify command leaves an untracked cache each run. A repair that fixes one finding must commit only the builder's file.
+TRIAGE_CACHE_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'diff-review-neon-f1': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
+  'diff-review-opus-f1': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o, ctx) => {
+    writes('b.txt', 'x\n', false)(n, o, ctx);
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref, i) => (i === 0
+      ? { ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'b.txt is written' }
+      : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' })) };
+  },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT', verifyCommand: 'echo cache > .verify-cache.txt' });
+const r = await done(p);
+const rec = r.result.outcome === 'completed' ? recordOf(r.result) : null;
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  files: rec ? gitIn(repo, 'show', '--name-only', '--format=', rec.head).trim().split('\n').filter(Boolean) : [],
+}));
+});
+"""
+
+# The builder removes only the verify cache (a file that was already in the baseline). Nothing real changed: review-failed, no second review.
+TRIAGE_BASELINE_ONLY_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o, ctx) => {
+    fs.unlinkSync(path.join(ctx.worktreePath, '.verify-cache.txt'));
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' })) };
+  },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT', verifyCommand: 'echo cache > .verify-cache.txt' });
+const r = await done(p);
+console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) => c.name), endRows: endRows(p.name) }));
 });
 """
 
@@ -270,6 +341,35 @@ class FindingTriageTests(unittest.TestCase):
         self.assertIn("Change record:", head)
         self.assertLess(summary.index("2 declined"), summary.index(marker))
         self.assertIn("evidence for finding 1", summary[summary.index(marker):])
+
+
+    def test_a_malformed_first_reply_stops_on_the_same_commit_with_an_agent_card_and_no_second_review(self):
+        out = run_harness("finding-triage-malformed", TRIAGE_MALFORMED_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        calls = out["calls"]
+        self.assertEqual(sorted(c for c in calls if c.startswith("diff-review")), ["diff-review-neon", "diff-review-opus"])
+        self.assertEqual([c for c in calls if c.startswith("fix-")], ["fix-review-f1"])
+        self.assertEqual(out["asks"], ["repair-stop-review-nochange-n1"])
+        self.assertEqual([r for r in out["notifiedRows"] if r["ask"] == "repair-stop-review-nochange-n1"], [{"ask": "repair-stop-review-nochange-n1", "mover": "agent"}])
+        self.assertEqual(out["triageRows"], ["reply-failed"])
+
+    def test_a_verify_cache_left_in_the_tree_never_enters_the_repair_commit(self):
+        out = run_harness("finding-triage-cache", TRIAGE_CACHE_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["files"], ["b.txt"])
+
+    def test_a_repair_that_only_removes_a_baseline_file_ends_review_failed_with_no_second_review(self):
+        out = run_harness("finding-triage-baseline-only", TRIAGE_BASELINE_ONLY_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        self.assertFalse(any(c.startswith("diff-review") and c.endswith("-f1") for c in out["calls"]))
+
+    def test_assessment_and_repair_attempts_write_triage_decision_rows_and_review_triage_rows_with_phase(self):
+        out = run_harness("finding-triage-rows", TRIAGE_MIXED_JS)
+        self.assertEqual(out["assessDecisionRows"], ["declined", "declined"])  # one row per ref: both round-2 findings
+        self.assertIn(["fix", 1, "changed"], out["triageRows"])
+        self.assertIn(["assess", 2, "cleared"], out["triageRows"])
 
 
 if __name__ == "__main__":
