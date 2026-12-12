@@ -273,7 +273,7 @@ class FleetView(unittest.TestCase):
         self.assertNotIn("Closed last week", out)
 
         (row,) = self.rows()
-        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms") and not k.startswith("gate_")}, {
+        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms", "card_item_duplicates") and not k.startswith("gate_")}, {
             "action": "fleet-view", "door": "main", "outcome": "ok", "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
             "coordinator_runs": 3, "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
         })
@@ -933,6 +933,62 @@ class NeedsWaitingStuck(unittest.TestCase):
         bad = self.view("--gate-measures")
         self.assertEqual(bad.returncode, 1)
         self.assertIsNone(self.rows()[-1]["gate_missed"])
+
+    def test_open_cards_sharing_an_item_count_the_extra_cards_and_blank_or_missing_items_never_count(self):
+        # two cards on "plan:x" (one spelled with spaces) give 1 extra card; the two cards with no item and the blank one give nothing
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "Same", "plan:x"), card_entry("r-2", "Same again", " plan:x "),
+                                                 card_entry("r-3", "No item", None), card_entry("r-4", "No item too", None),
+                                                 card_entry("r-5", "Blank", "   ")])
+        done = self.view("--gate-measures")
+        self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout)
+        self.assertEqual(self.rows()[0]["card_item_duplicates"], 1)
+        # the two cards on "plan:x" are two Needs-you lines that share an item: 2 lines; the no-item and blank cards share nothing
+        self.assertEqual(self.rows()[0]["needs_you_dupes"], 2)
+        self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        failed = self.view("--gate-measures")
+        self.assertIn("Open cards sharing an item (extra cards): unknown", failed.stdout)
+        self.assertIsNone(self.rows()[-1]["card_item_duplicates"])
+        self.assertIsNone(self.rows()[-1]["needs_you_dupes"])
+
+    def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
+        rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
+                {"utc": "2026-12-08T19:30:00Z", "outcome": "card-superseded"},
+                {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
+                {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
+                {"utc": "2026-12-08T19:32:00Z", "outcome": "watchdog-something-failed"},
+                {"utc": "2026-12-08T19:33:00Z", "outcome": ["not", "a", "string"]}]
+        (self.state / "workflows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        counts = self.rows()[0]["workflow_rows_24h"]
+        self.assertEqual((counts["dup-refused"], counts["card-superseded"], counts["gate-park-refused"], counts["card-closed"]), (1, 1, 1, 0))
+        self.assertNotIn("watchdog-something-failed", counts)
+        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-superseded 1", done.stdout)
+
+    def test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age(self):
+        rows = [{"utc": "2026-12-08T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 3600000},
+                {"utc": "2026-12-08T19:10:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 7200000},
+                {"utc": "2026-12-08T19:20:00Z", "outcome": "open-cleared", "kind": "gate"},
+                {"utc": "2026-12-08T19:30:00Z", "outcome": "open-cleared", "kind": "paused", "ageMs": 999999999},
+                {"utc": "2026-12-06T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 1}]
+        (self.state / "workflows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        logged = self.rows()[0]
+        self.assertEqual((logged["gates_cleared_24h"], logged["gates_cleared_median_age_ms"]), (3, 5400000))
+        self.assertIn("Gates cleared from open-items, last 24 h: 3 (median age 1.5 h)", done.stdout)
+
+    def test_gate_measures_with_no_workflows_jsonl_counts_zero_rows_and_an_unreadable_one_is_unknown_and_partial(self):
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sum(self.rows()[0]["workflow_rows_24h"].values()), 0)
+        self.assertIn("last 24 h: none", done.stdout)
+        (self.state / "workflows.jsonl").mkdir()
+        bad = self.view("--gate-measures")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIsNone(self.rows()[-1]["workflow_rows_24h"])
+        self.assertEqual(self.rows()[-1]["outcome"], "partial")
+        self.assertIn("last 24 h: unknown", bad.stdout)
 
     def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),

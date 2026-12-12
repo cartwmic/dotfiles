@@ -86,10 +86,12 @@ closed_24h, merged_24h, and the error for a failure. Plus the gate fields (each 
   gate_table_missing   bool   the table is missing (measures or --json exit 2); null when both reads failed
   gate_measures_error  string the failed reads' errors, joined by `; `; null when both read fine
   gate_fold_errors    int    failed `--match` calls (never null)
+  card_item_duplicates int   open cards beyond the first on each item, from open-items --json: two cards on one item give 1. Blank or missing
+                              items never count (null if `open-items --json` failed)
   open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
   (when it cannot be read). The old unmatched-gate field is gone.
 Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
-after day 3; any gate_unmapped above 0; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
+after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
 A failure to write the log never changes the outcome.
 Exit 0 printed the list, 1 the workflow runs (the bare list or a status read) or questions could not be read (nothing but the error is
 printed), 2 bad arguments. With --gate-measures: 0 when every read succeeded, else 1.
@@ -514,14 +516,14 @@ def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_abov
         return sorted((r for r in rows if r["section"] == section), key=lambda r: (entry_ts(r) is not None, entry_ts(r) or EPOCH, handle_of(r)[1]))
 
     needs, waiting, stuck = oldest_first("needs"), oldest_first("waiting"), oldest_first("stuck")
+    needs_lines = [needs_line(row) for row in needs] if fallback is None else []
     out = ["**Needs you (%d)**" % (len(needs) if fallback is None else 0)]
     if fallback is not None:
         out.append("Unknown: Main's list failed, see Stuck.")
     elif needs_you_above:
         out.append("%d listed above by open-items." % len(needs) if needs else "Nothing.")
     else:
-        for n, row in enumerate(needs, 1):
-            line, ids = needs_line(row)
+        for n, (line, ids) in enumerate(needs_lines, 1):
             out.append("%d. %s" % (n, line))
             lines_on.append(ids)
         if not needs:
@@ -572,7 +574,13 @@ def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_abov
     for ids in lines_on:
         for identity in ids:
             counts[identity] = counts.get(identity, 0) + 1
-    return out, sum(1 for n in counts.values() if n > 1)
+    # needs_you_dupes: Needs-you lines that share a gate key or card with another Needs-you line (the lines Michael reads, not the other sections).
+    def needs_keys(row, ids):
+        item = row.get("item")
+        return set(ids) | ({"item %s" % item.strip()} if isinstance(item, str) and item.strip() else set())
+    keyed = [needs_keys(row, ids) for row, (_, ids) in zip(needs, needs_lines)]
+    needs_dups = sum(1 for i, keys in enumerate(keyed) if any(keys & other for j, other in enumerate(keyed) if j != i))
+    return out, sum(1 for n in counts.values() if n > 1), needs_dups
 
 
 def build(data, now, needs_you_above=False):
@@ -674,12 +682,13 @@ def build(data, now, needs_you_above=False):
                 % (n, "" if n == 1 else "s", where, "Main for any still open" if outcome == "off" else "the Coordinator thread")
             )
 
-    block, top_dups = top_block(rows, now, ctx, notices, gate_read["table_missing"], gate_read["table_path"], needs_you_above and not json_failed, fallback)
+    block, top_dups, needs_dups = top_block(rows, now, ctx, notices, gate_read["table_missing"], gate_read["table_path"], needs_you_above and not json_failed, fallback)
     top_counts = {
         "needs_you": sum(1 for r in rows if r["section"] == "needs"),
         "waiting": sum(1 for r in rows if r["section"] == "waiting"),
         "stuck": sum(1 for r in rows if r["section"] == "stuck") + (len(fallback) if fallback else 0),
         "gate_duplicates_top_block": None if json_failed else top_dups,
+        "needs_you_dupes": None if json_failed else needs_dups,
     }
 
     hq = data.get("hq_threads")
@@ -980,6 +989,19 @@ def read_gates():
     return read
 
 
+def card_item_duplicates(entries):
+    """Open cards beyond the first for each item, counted from open-items --json: two open cards on one item count 1. The item is compared
+    after trimming; a card with no item, or a blank one, never counts. None when the open-items --json read failed (entries is None)."""
+    if entries is None:
+        return None
+    per_item = {}
+    for entry in entries:
+        item = entry.get("item")
+        if entry.get("kind") == "card" and isinstance(item, str) and item.strip():
+            per_item[item.strip()] = per_item.get(item.strip(), 0) + 1
+    return sum(n - 1 for n in per_item.values() if n > 1)
+
+
 def gate_fields(read, top_dups):
     """The gate_* log fields. A value is null when the read it comes from failed, never 0."""
     m = read["measures"]
@@ -993,6 +1015,7 @@ def gate_fields(read, top_dups):
     else:
         table = read["table_missing"] if ok_json else None
     return {
+        "card_item_duplicates": card_item_duplicates(read["entries"]),
         "gate_missed": primary.get("missed_count") if ok_measures else None,
         "gate_missed_max_age_h": primary.get("max_age_h") if ok_measures else None,
         "gate_unmapped": (unmapped.get("log_rows", 0) + unmapped.get("open_gates_without_row", 0)) if ok_measures else None,
@@ -1014,6 +1037,76 @@ def log_row(row):
         pass
 
 
+# The B1, B2 and B5 outcomes that gate tracking, gate-park, decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
+# does not count them). open-cleared and open-carded are left out: paused runs write them too, so a count would not be about gates.
+WORKFLOW_OUTCOMES = ("gate-recommended", "gate-park-refused", "gate-park-error", "gate-park-usage", "dup-refused", "dup-check-error",
+                     "card-superseded", "supersede-error", "card-closed", "card-close-none", "card-close-error", "card-close-usage",
+                     "gate-track-miss", "gates-untracked", "gates-table-missing", "gate-duplicate", "owner-lookup-error")
+
+
+def workflow_rows_24h(now):
+    """(counts, error): how many rows of each WORKFLOW_OUTCOMES outcome were written in the 24 hours up to `now`, from workflows.jsonl in the
+    state dir. A missing file is no rows. A file that cannot be read gives (None, why). A line that is not a row with a readable utc is skipped."""
+    counts = {name: 0 for name in WORKFLOW_OUTCOMES}
+    path = state_dir() / "workflows.jsonl"
+    if not path.exists():
+        return counts, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        return None, "workflows.jsonl: %s" % one_line(str(error), 200)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(hours=24)
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            when = parse_time(row.get("utc"))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < cutoff or row.get("outcome") not in counts:
+                continue
+        except (ValueError, TypeError, AttributeError):
+            continue
+        counts[row["outcome"]] += 1
+    return counts, None
+
+
+def gates_cleared_24h(now):
+    """(count, median ageMs, error): the open-cleared rows of kind gate in the 24 hours up to `now`, from workflows.jsonl (B1 writes one when a gate
+    leaves open-items). The median is over the rows that carry a numeric ageMs, and is None when there are none. A missing file is none; an unreadable
+    one gives (None, None, why)."""
+    path = state_dir() / "workflows.jsonl"
+    if not path.exists():
+        return 0, None, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        return None, None, "workflows.jsonl: %s" % one_line(str(error), 200)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(hours=24)
+    count, ages = 0, []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            when = parse_time(row.get("utc"))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < cutoff or row.get("outcome") != "open-cleared" or row.get("kind") != "gate":
+                continue
+        except (ValueError, TypeError, AttributeError):
+            continue
+        count += 1
+        age = row.get("ageMs")
+        if isinstance(age, (int, float)) and not isinstance(age, bool):
+            ages.append(age)
+    ages.sort()
+    n = len(ages)
+    median = None if n == 0 else (ages[n // 2] if n % 2 else (ages[n // 2 - 1] + ages[n // 2]) / 2)
+    return count, median, None
+
+
 def gate_measures_text(read, top_dups, fields):
     """The --gate-measures text: the numbers from the one --measures read, then this view's own duplicates. A failed read says unknown."""
     m = read["measures"]
@@ -1027,6 +1120,19 @@ def gate_measures_text(read, top_dups, fields):
     table = fields["gate_table_missing"]
     lines.append("Gate table missing: %s" % ("unknown" if table is None else ("yes" if table else "no")))
     lines.append("Fleet view top block duplicates: %s" % (top_dups if top_dups is not None else "unknown: %s" % read["json_error"]))
+    shared = fields["card_item_duplicates"]
+    lines.append("Open cards sharing an item (extra cards): %s" % ("unknown" if shared is None else shared))
+    rows = fields.get("workflow_rows_24h")
+    if rows is None:
+        lines.append("Gate and card rows in workflows.jsonl, last 24 h: unknown")
+    else:
+        seen = ", ".join("%s %d" % (name, n) for name, n in rows.items() if n)
+        lines.append("Gate and card rows in workflows.jsonl, last 24 h: %s" % (seen or "none"))
+    cleared, median = fields.get("gates_cleared_24h"), fields.get("gates_cleared_median_age_ms")
+    if cleared is None:
+        lines.append("Gates cleared from open-items, last 24 h: unknown")
+    else:
+        lines.append("Gates cleared from open-items, last 24 h: %d%s" % (cleared, "" if median is None else " (median age %.1f h)" % (median / 3600000)))
     return "\n".join(lines) + "\n"
 
 
@@ -1047,16 +1153,25 @@ def main(argv=None):
         text, counts = build(data, now, needs_you_above=args.needs_you_above and data["gate_read"]["entries"] is not None)
     except Failure as error:
         unread = {k: None for k in ("gate_missed", "gate_missed_max_age_h", "gate_unmapped", "gate_duplicates", "gate_duplicates_top_block",
-                                    "gate_table_missing", "gate_measures_error")}
+                                    "gate_table_missing", "gate_measures_error", "card_item_duplicates", "needs_you_dupes")}
         log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300], **unread, "gate_fold_errors": 0})
         print("fleet-view: T3 could not be read: %s" % error, file=sys.stderr)
         return 1
     read = data["gate_read"]
     top_dups = counts.pop("gate_duplicates_top_block")
+    needs_dups = counts.pop("needs_you_dupes")
     fields = gate_fields(read, top_dups)
-    read_failed = bool(misses or counts["projects_unread"] or data.get("open_items_error") or read["json_error"] or read["measures_error"] or read["fold_errors"])
+    workflow_error = None
+    if args.gate_measures:
+        fields["needs_you_dupes"] = needs_dups
+        fields["workflow_rows_24h"], workflow_error = workflow_rows_24h(now)
+        fields["gates_cleared_24h"], fields["gates_cleared_median_age_ms"], cleared_error = gates_cleared_24h(now)
+        workflow_error = workflow_error or cleared_error
+    read_failed = bool(misses or counts["projects_unread"] or data.get("open_items_error") or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     if args.gate_measures:
         sys.stdout.write(gate_measures_text(read, top_dups, fields))
+        if workflow_error:
+            fields["workflow_rows_error"] = workflow_error
         log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000), **counts, **fields})
         return 1 if read_failed else 0
     if misses:
