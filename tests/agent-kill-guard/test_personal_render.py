@@ -61,8 +61,10 @@ class PersonalRender(unittest.TestCase):
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
         self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
-    # The five lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
+    # The six lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
+        '    "`gh pr %s` without a checked body file is refused in agent sessions: a description with agent bookkeeping (a table in the Proven section, a Decisions: line, "':
+            '    "`gh pr %s` without a checked body file is refused in agent sessions: a description with agent bookkeeping (the principles table or a table in the Proven section, a Decisions: line, "',
         '    "(in a commit message of the PR; in its description for a repo that squashes from the PR body) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR\'s agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "':
             '    "(in a commit message of the PR; in its description for a repo that squashes from the PR body) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads the principles table, the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR\'s agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "',
         "              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description (":
@@ -76,7 +78,7 @@ class PersonalRender(unittest.TestCase):
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
-        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the five REWORDED lines."""
+        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the six REWORDED lines."""
         work = set(self.work.splitlines())
         personal = set(self.personal.splitlines())
         for personal_line, work_line in self.REWORDED.items():
