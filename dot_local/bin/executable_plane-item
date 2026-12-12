@@ -281,7 +281,7 @@ def read_text(args):
 
 def log(args, started, outcome, error):
     path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": getattr(args, "created", None) or args.item,
               "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,6 +336,7 @@ def main(argv=None):
             description = read_text(args) if (args.text or args.text_file) else ""
             key = create(plane, args.item, args.title.strip(), args.state, None, description)
             outcome = "created"
+            args.created = key  # the log records the item that was made (WORK-6), not the project it was made in (WORK)
             print("%s %s" % (key, outcome))
         elif args.command == "exists":
             outcome = exists(plane, args.item)

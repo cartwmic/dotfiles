@@ -27,7 +27,10 @@ With --open-prs, when the pins are behind the host, it opens one PR per repo tha
   - the dotfiles PR is a shared-bar change, so it goes through the same route as any other: it files an issue (`issue-open`, label `change`), makes a Plane item in the AGENT
     project (`plane-item create`), opens the PR with `Closes #<issue>` first and `Plane: <item>` last, and starts the adopt `change` run for it (`t3 workflow start change`,
     key `t3-pin-<version>-<PR number>`, notices to the coordinator thread the environment names). It prints the run id. The run stops at its intent gate for the owner; the merge gate follows.
-    If the run does not start, the PR stays open, the exit is 3 and the message names the PR and the run to start by hand; the next --open-prs sees the PR as done.
+    The run needs the branch as a local branch, checked out clean in a worktree at its head, so the script keeps it that way (under $XDG_STATE_HOME/t3-pin-check/worktrees/)
+    and leaves it for you to remove after the merge (`git worktree remove <path>`). What it made is saved in $XDG_STATE_HOME/t3-pin-check/open-prs-<version>.json (issue, Plane item,
+    PR, run). If `gh pr create` fails, the next --open-prs run reuses that issue and item instead of making a second set. If the run does not start, the PR stays open, the exit is 3
+    and the message names the PR; the next --open-prs run sees the PR open with no run, checks the branch out again and starts the run (it is not counted as done).
 --dry-run prints each diff and PR body and pushes, files, makes and starts nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
 and the Decisions line go in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
 
@@ -351,26 +354,66 @@ def open_bump_steward(api, token, version):
     return [p["html_url"] for p in prs if is_bump(version, p["head"]["ref"])]
 
 
+def worktrees_of(repo):
+    """[(path, branch or None)] for every worktree of repo, from `git worktree list --porcelain`."""
+    found, path, branch = [], None, None
+    for line in git(repo, "worktree", "list", "--porcelain").stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line.startswith("branch refs/heads/"):
+            branch = line[len("branch refs/heads/"):]
+        elif not line and path:
+            found.append((path, branch))
+            path, branch = None, None
+    return found
+
+
+def drop_worktree(repo, path):
+    git(repo, "worktree", "remove", "--force", path, check=False)
+    shutil.rmtree(path, ignore_errors=True)
+    git(repo, "worktree", "prune", check=False)
+
+
+def free_branch(repo, branch):
+    """Removes any worktree that has the branch checked out (an earlier bump's kept worktree), so the branch can be made again."""
+    for path, held in worktrees_of(repo):
+        if held == branch:
+            drop_worktree(repo, path)
+
+
 class Worktree:
-    def __init__(self, repo):
+    """A worktree of origin/main. With keep_at it lives there and, once `keep` is set, outlives the block: the adopt run needs the branch checked out in a clean worktree."""
+
+    def __init__(self, repo, keep_at=None):
         self.repo = repo
-        self.parent = Path(tempfile.mkdtemp(prefix=NAME + "-"))
-        self.path = self.parent / "wt"
+        self.keep = False
+        self.keep_at = Path(keep_at) if keep_at else None
+        self.parent = None if self.keep_at else Path(tempfile.mkdtemp(prefix=NAME + "-"))
+        self.path = self.keep_at or self.parent / "wt"
 
     def __enter__(self):
+        if self.keep_at:
+            self.keep_at.parent.mkdir(parents=True, exist_ok=True)
+            drop_worktree(self.repo, self.keep_at)
         git(self.repo, "worktree", "add", "-q", "--detach", self.path, "origin/main")
         return self
 
     def __exit__(self, *_exc):
-        git(self.repo, "worktree", "remove", "--force", self.path, check=False)
-        shutil.rmtree(self.parent, ignore_errors=True)
+        if self.keep:
+            return False
+        drop_worktree(self.repo, self.path) if self.keep_at else git(self.repo, "worktree", "remove", "--force", self.path, check=False)
+        if self.parent:
+            shutil.rmtree(self.parent, ignore_errors=True)
         return False
 
 
-def publish(repo, file, edit, version, sums, title, extra, dry_run=False):
-    """Commit the edit on t3-pin/<version> in a fresh worktree of origin/main and push it. Returns the branch. A dry run prints the diff and pushes nothing."""
+def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_at=None):
+    """Commit the edit on t3-pin/<version> in a fresh worktree of origin/main and push it. Returns the branch. A dry run prints the diff and pushes nothing.
+    With keep_at the branch stays checked out, clean, in a worktree there (an adopt run needs both); without it the worktree and the local branch are removed."""
     branch = bump_branch(version)
-    with Worktree(repo) as wt:
+    if keep_at and not dry_run:
+        free_branch(repo, branch)
+    with Worktree(repo, keep_at) as wt:
         target = wt.path / file
         before = target.read_text()
         after = edit(before, version, sums)
@@ -384,6 +427,9 @@ def publish(repo, file, edit, version, sums, title, extra, dry_run=False):
         git(wt.path, "add", file)
         git(wt.path, "commit", "-q", "-m", title + "\n\n" + extra)
         git(wt.path, "push", "-q", "--force", "origin", "HEAD:refs/heads/" + branch)
+        if keep_at:
+            wt.keep = True
+            return branch
         git(wt.path, "switch", "-q", "--detach", "origin/main")
         git(repo, "branch", "-D", branch, check=False)
     return branch
@@ -398,6 +444,34 @@ BUMP_DECISIONS = "#3685"  # the decision that has the checker open these PRs
 
 PLANE_PROJECT = "AGENT"  # the Plane project the pin work items are made in
 DOTFILES_T3_PROJECT = "730d83a2-1058-4a12-a481-611a938243bc"  # the dotfiles project's id in T3, which the `change` workflow wants as its `project`
+
+
+def state_root():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "t3-pin-check"
+
+
+def worktree_at(branch):
+    """Where the dotfiles bump branch is kept checked out for its adopt run."""
+    return state_root() / "worktrees" / re.sub(r"[^A-Za-z0-9.]+", "-", branch).strip("-")
+
+
+def open_state_path(host):
+    return state_root() / ("open-prs-%s.json" % re.sub(r"[^A-Za-z0-9.]+", "-", host).strip("-"))
+
+
+def load_open_state(host):
+    """What an earlier --open-prs run for this host made: the issue, the Plane item, the PR and the adopt run. A rerun reuses it instead of making a second set."""
+    try:
+        found = json.loads(open_state_path(host).read_text(encoding="utf-8"))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_open_state(host, record):
+    path = open_state_path(host)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def file_issue(slug, title, body):
@@ -440,8 +514,8 @@ def adopt_input(source, slug, number, plane_item, host, branch):
     return {"name": "t3-pin-%s-adopt" % re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), "project": os.environ.get("T3_PIN_CHECK_T3_PROJECT", DOTFILES_T3_PROJECT),
             "projectPath": str(source), "planeItem": plane_item, "adoptBranch": branch,
             "goal": "The agent pods run the same T3 as the host (%s), so T3 accepts a link between them." % host,
-            "ownerIntent": ("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin behind this host's T3 (%s) and moved [t3Pin] and [t3PinNext] to it, with the sha256s "
-                            "read from the release's SHA256SUMS (decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS)),
+            "ownerIntent": ("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin behind this host's T3 (%s) and moved [t3Pin] to it (and [t3PinNext] too, unless it is "
+                            "already newer), with the sha256s read from the release's SHA256SUMS (decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS)),
             "commentSync": {"pr": "%s#%d" % (slug, number)}}
 
 
@@ -457,7 +531,7 @@ def start_adopt_run(source, slug, number, plane_item, host, branch):
     return str(run_id)
 
 
-def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
+def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_: None):
     title = "t3 pin: %s" % host
     shared = ("## What changes\n\nMoves `[t3Pin]` from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
               "Made by `t3_pin_check.py --open-prs`; it does not merge.\n\n"
@@ -468,27 +542,68 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
               "## Known limits\n\nNone\n\n"
               "## Proven\n\nNot run by hand: the pin checker made this change by script. The release's SHA256SUMS is the source of the hashes, and the install checks them at the next pod start.\n"
               % (pin["version"], host, sums_text(host, sums)))
-    branch = publish(source, DOTFILES_PIN_FILE, dotfiles_edit, host, sums, title, "sha256s: " + sums_text(host, sums), dry_run)
+    keep_at = worktree_at(bump_branch(host))
+    branch = publish(source, DOTFILES_PIN_FILE, dotfiles_edit, host, sums, title, "sha256s: " + sums_text(host, sums), dry_run, keep_at=keep_at)
     if dry_run:
         return ("(dry run) would file an issue, make a Plane item in %s, open dotfiles PR %r from %s (first line `Closes #<issue>`, last line `Plane: <item>`), and start "
                 "the adopt `change` run for it\n%s\nand write its agent record:\n%s" % (PLANE_PROJECT, title, branch, shared, record_text(BUMP_DECISIONS)))
-    issue = file_issue(slug, title, issue_body(pin["version"], host))
-    item = make_plane_item(title, "Pin bump to T3 %s. Opened by t3_pin_check.py --open-prs; merged through the adopt change run and the merge gate." % host)
+    record = load_open_state(host)
+    if record.get("pr"):  # an earlier bump for this host reached a PR that is no longer open (an open one is resumed, not remade), so start over
+        record = {}
+    if "issue" not in record:
+        record["issue"] = file_issue(slug, title, issue_body(pin["version"], host))
+        save_open_state(host, record)
+        log("open-prs", "dotfiles bump %s: filed issue #%d" % (host, record["issue"]))
+    if "item" not in record:
+        record["item"] = make_plane_item(title, "Pin bump to T3 %s. Opened by t3_pin_check.py --open-prs; merged through the adopt change run and the merge gate." % host)
+        save_open_state(host, record)
+        log("open-prs", "dotfiles bump %s: made Plane item %s" % (host, record["item"]))
+    issue, item = record["issue"], record["item"]
     body = "Closes #%d\n\n%s\nPlane: %s\n" % (issue, shared, item)
     handle = write_temp(body)
     try:
         url = run(["gh", "pr", "create", "--repo", slug, "--base", "main", "--head", branch, "--title", title, "--body-file", handle]).stdout.strip()
+    except Stop as stop:
+        log("open-prs", "dotfiles bump %s: PR not opened; kept issue #%d and Plane %s for the next run" % (host, issue, item))
+        raise Stop(stop.code, "%s. Issue #%d and Plane item %s are kept; the next --open-prs run reuses them." % (stop, issue, item))
     finally:
         os.unlink(handle)
     url = url.splitlines()[-1]
     number = int(url.rsplit("/", 1)[1])
+    record.update({"pr": url, "number": number})
+    save_open_state(host, record)
     write_record("%s#%d" % (slug.split("/")[1], number), BUMP_DECISIONS)
+    return launch_adopt_run(source, slug, host, branch, record, log)
+
+
+def launch_adopt_run(source, slug, host, branch, record, log):
+    """Starts the adopt run for the PR in the state record and keeps its id there. The branch is checked out, clean, at keep_at: the run needs that."""
+    url, issue, item = record["pr"], record["issue"], record["item"]
     try:
-        run_id = start_adopt_run(source, slug, number, item, host, branch)
+        run_id = start_adopt_run(source, slug, record["number"], item, host, branch)
     except Stop as stop:
-        raise Stop(stop.code, "the dotfiles PR is open (%s, issue #%d, Plane %s) but its adopt run did not start: %s. Start it by hand with `t3 workflow start change` "
-                              "(adoptBranch %s); the next --open-prs run sees this PR as done." % (url, issue, item, stop, branch))
-    return "%s (issue #%d, Plane %s, adopt run %s)" % (url, issue, item, run_id)
+        log("open-prs", "dotfiles bump %s: PR %s is open but its adopt run did not start" % (host, url))
+        raise Stop(stop.code, "the dotfiles PR is open (%s, issue #%d, Plane %s) but its adopt run did not start: %s. The next --open-prs run starts it (the branch is kept "
+                              "checked out at %s)." % (url, issue, item, stop, worktree_at(branch)))
+    record["run"] = run_id
+    save_open_state(host, record)
+    log("open-prs", "dotfiles bump %s: adopt run %s started for %s" % (host, run_id, url))
+    return "%s (issue #%d, Plane %s, adopt run %s; the branch stays checked out at %s until the merge: remove it then with `git worktree remove`)" % (
+        url, issue, item, run_id, worktree_at(branch))
+
+
+def resume_dotfiles_run(source, slug, host, dry_run, log):
+    """The dotfiles PR is open but its adopt run never started: check its branch out again and start the run."""
+    record, branch = load_open_state(host), bump_branch(host)
+    if dry_run:
+        return "(dry run) would start the adopt run for the open PR %s" % record["pr"]
+    free_branch(source, branch)
+    git(source, "fetch", "-q", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch))
+    keep_at = worktree_at(branch)
+    drop_worktree(source, keep_at)
+    keep_at.parent.mkdir(parents=True, exist_ok=True)
+    git(source, "worktree", "add", "-q", "-B", branch, keep_at, "origin/" + branch)
+    return launch_adopt_run(source, slug, host, branch, record, log)
 
 
 def open_steward_pr(repo, api, token, host, pin, sums, dry_run=False):
@@ -524,7 +639,9 @@ def open_prs(args, host, pins, report, log):
     already = {"dotfiles": open_bump_dotfiles(slug, host), "steward": open_bump_steward(api, token, host)}
     # Decide per repo. A repo that already has its open bump PR for this version is done (a half-finished earlier run leaves exactly that); a repo that is
     # behind and has none gets one. Only when every behind repo already has its PR is there nothing to do, and that is the refusal (exit 4).
-    states = {r: "PR open %s" % already[r][0] for r in todo if already[r]}
+    saved = load_open_state(host)
+    resumable = bool(already["dotfiles"]) and saved.get("pr") in already["dotfiles"] and not saved.get("run")  # its PR is open but its adopt run never started
+    states = {r: "PR open %s" % already[r][0] for r in todo if already[r] and not (r == "dotfiles" and resumable)}
     missing = [r for r in ("steward", "dotfiles") if r in todo and r not in states]
     if not missing:
         summary = "; ".join("%s: %s" % (r, states[r]) for r in sorted(states))
@@ -534,7 +651,8 @@ def open_prs(args, host, pins, report, log):
     # The Gitea call needs a token from the credential helper, so it goes first: a failure there leaves no GitHub PR. If the GitHub call then fails, the next run
     # sees the steward PR as done and opens only the dotfiles one. Each result is printed as soon as it exists, so a later failure does not hide it.
     openers = {"steward": lambda: open_steward_pr(args.steward_repo, api, token, host, pins["steward"], sums, args.dry_run),
-               "dotfiles": lambda: open_dotfiles_pr(args.dotfiles_source, slug, host, pins["dotfiles"], sums, args.dry_run)}
+               "dotfiles": (lambda: resume_dotfiles_run(args.dotfiles_source, slug, host, args.dry_run, log)) if resumable
+               else (lambda: open_dotfiles_pr(args.dotfiles_source, slug, host, pins["dotfiles"], sums, args.dry_run, log))}
     for repo in missing:
         url = openers[repo]()
         states[repo] = ("would open: " if args.dry_run else "opened ") + url
@@ -568,7 +686,7 @@ def notify_inbox(state_dir, text, signature):
 
 
 def make_log():
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "t3-pin-check" / "log.jsonl"
+    state = state_root() / "log.jsonl"
 
     def write(step, detail):
         state.parent.mkdir(parents=True, exist_ok=True)

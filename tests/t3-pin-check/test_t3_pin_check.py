@@ -185,9 +185,44 @@ class Case(unittest.TestCase):
         self.release(NEW, NEW_X64, NEW_ARM)
 
     def set_host(self, version):
-        write_exec(self.dir / "bin/t3", '#!/bin/sh\nd=$(dirname "$FAKE_GH_PRS")\nif [ "$1" = workflow ]; then\n  echo "t3 $*" >> "$d/fake-calls.log"\n'
-                   '  [ ! -e "$d/fake-fail-t3" ] || { echo "t3: no" >&2; exit 1; }\n  echo \'{"run":{"runId":"run-abc123","workflow":"change","status":"running"},"steps":[]}\'\n  exit 0\nfi\n'
-                   'echo "t3 v%s"\n' % version)
+        """The stand-in `t3`. `t3 workflow start change` enforces what the real `change` workflow does for an adopt run (dot_t3/workflows/change.ts, adopt-failed and
+        adopt-dirty-worktree): adoptBranch must be a local branch of projectPath, checked out in a clean worktree whose HEAD is the branch head. Otherwise it fails."""
+        write_exec(self.dir / "bin/t3", """#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+if args[:1] == ["workflow"]:
+    d = os.path.dirname(os.environ["FAKE_GH_PRS"])
+    open(os.path.join(d, "fake-calls.log"), "a").write("t3 " + " ".join(args) + "\\n")
+    if os.path.exists(os.path.join(d, "fake-fail-t3")):
+        print("t3: no", file=sys.stderr)
+        sys.exit(1)
+    given = json.loads(args[args.index("--input") + 1])
+    repo, branch = given["projectPath"], given["adoptBranch"]
+    def git(*a, cwd=repo):
+        return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True)
+    head = git("rev-parse", "--verify", "refs/heads/" + branch)
+    if head.returncode:
+        print("adopt-failed: %s is not a local branch of %s" % (branch, repo), file=sys.stderr)
+        sys.exit(1)
+    held = None
+    listing = git("worktree", "list", "--porcelain").stdout.split("\\n\\n")
+    for block in listing:
+        fields = dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
+        if fields.get("branch") == "refs/heads/" + branch:
+            held = fields["worktree"]
+    if not held:
+        print("adopt-failed: %s is not checked out in any worktree of %s" % (branch, repo), file=sys.stderr)
+        sys.exit(1)
+    if git("status", "--porcelain", cwd=held).stdout.strip():
+        print("adopt-dirty-worktree: %s" % held, file=sys.stderr)
+        sys.exit(1)
+    if git("rev-parse", "HEAD", cwd=held).stdout != head.stdout:
+        print("adopt-head-moved: %s" % held, file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"run": {"runId": "run-abc123", "workflow": "change", "status": "running"}, "steps": []}))
+    sys.exit(0)
+print("t3 v@VERSION@")
+""".replace("@VERSION@", version))
 
     def release(self, version, x64, arm64):
         out = self.dir / "release" / ("v" + version)
@@ -493,6 +528,95 @@ class OpenPrs(Case):
         self.assertIn("adopt run did not start", r.stderr)
         self.assertIn("t3 workflow start change", r.stderr)
         self.assertEqual(len([c for c in self.gh_calls() if c.startswith("pr create")]), 1)
+
+    def adopt_payload(self):
+        call = [c for c in self.fake_calls() if c.startswith("t3 workflow start")][-1]
+        return json.loads(call.split(" --input ", 1)[1])
+
+    def run_stand_in_t3(self, payload):
+        return subprocess.run(["t3", "workflow", "start", "change", "--key", "k", "--json", "--input", json.dumps(payload)], capture_output=True, text=True,
+                              env=dict(os.environ, **self.env))
+
+    def test_the_stand_in_t3_refuses_a_missing_branch_a_missing_worktree_and_a_dirty_one(self):
+        # The stand-in must refuse what the real adopt run refuses, or a script that deletes the branch or worktree before the run would pass.
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        good = self.adopt_payload()
+        self.assertEqual(self.run_stand_in_t3(good).returncode, 0)
+        gone = self.run_stand_in_t3(dict(good, adoptBranch="t3-pin/no-such-branch"))
+        self.assertEqual(gone.returncode, 1)
+        self.assertIn("not a local branch", gone.stderr)
+        kept = Path(self.dir / "state/t3-pin-check/worktrees")
+        (path,) = list(kept.iterdir())
+        (path / "scratch.txt").write_text("dirty")
+        self.assertIn("adopt-dirty-worktree", self.run_stand_in_t3(good).stderr)
+        (path / "scratch.txt").unlink()
+        git(self.dotfiles, "worktree", "remove", "--force", str(path))
+        self.assertIn("not checked out in any worktree", self.run_stand_in_t3(good).stderr)
+
+    def test_the_run_gets_a_local_branch_checked_out_clean_at_its_head(self):
+        # The stand-in t3 already refused the start if not; this names what it checked.
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        br = branch(NEW)
+        self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + br).strip(), git(self.dir / "dotfiles.git", "rev-parse", br).strip())
+        (path,) = list((self.dir / "state/t3-pin-check/worktrees").iterdir())
+        self.assertEqual(git(path, "status", "--porcelain"), "")
+        self.assertEqual(git(path, "rev-parse", "--abbrev-ref", "HEAD").strip(), br)
+        self.assertIn(str(path), r.stdout, "the kept worktree is named so it can be removed after the merge")
+
+    def test_the_owner_text_says_t3pinnext_moves_only_when_it_is_not_already_newer(self):
+        self.run_check("--open-prs")
+        intent = self.adopt_payload()["ownerIntent"]
+        self.assertIn("[t3Pin]", intent)
+        self.assertIn("unless it is already newer", intent)
+
+    def test_a_failed_pr_create_keeps_the_issue_and_item_and_the_next_run_reuses_them(self):
+        (self.dir / "gh-fail").write_text("")
+        r1 = self.run_check("--open-prs")
+        self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
+        self.assertIn("#77", r1.stderr)
+        self.assertIn("AGENT-300", r1.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item"])
+        (self.dir / "gh-fail").unlink()
+        r2 = self.run_check("--open-prs")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"], "no second issue and no second Plane item")
+        self.assertTrue(self.gh_create_body().startswith("Closes #77\n"))
+        self.assertTrue(self.gh_create_body().rstrip().endswith("Plane: AGENT-300"))
+        self.assertEqual(self.adopt_payload()["planeItem"], "AGENT-300")
+
+    def test_a_pr_whose_run_did_not_start_gets_its_run_on_the_next_run_and_no_second_pr_issue_or_item(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        r1 = self.run_check("--open-prs")
+        self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
+        self.assertIn("next --open-prs run starts it", r1.stderr)
+        (self.dir / "fake-fail-t3").unlink()
+        r2 = self.run_check("--open-prs")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("adopt run run-abc123", r2.stdout)
+        self.assertEqual(len(self.creates()), 1, "one PR only")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3", "t3"])
+        self.assertEqual(self.adopt_payload()["commentSync"], {"pr": "cartwmic/dotfiles#100"})
+        r3 = self.run_check("--open-prs")  # the run is started now: the PR is done
+        self.assertEqual(r3.returncode, 4, r3.stdout + r3.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3", "t3"])
+
+    def test_a_dry_run_does_not_start_a_pending_run(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        self.run_check("--open-prs")
+        (self.dir / "fake-fail-t3").unlink()
+        before = self.fake_calls()
+        r = self.run_check("--open-prs", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.fake_calls(), before)
+
+    def test_what_was_made_is_logged(self):
+        self.run_check("--open-prs")
+        rows = [json.loads(line) for line in (self.dir / "state/t3-pin-check/log.jsonl").read_text().splitlines()]
+        text = " ".join(r["detail"] for r in rows)
+        for part in ("issue #77", "AGENT-300", "adopt run run-abc123"):
+            self.assertIn(part, text)
 
     def test_a_failing_issue_or_plane_item_opens_no_dotfiles_pr(self):
         for name in ("issue-open", "plane-item"):

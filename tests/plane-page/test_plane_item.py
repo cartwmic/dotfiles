@@ -346,6 +346,11 @@ class PlaneItemTests(unittest.TestCase):
             self.assertNotIn(secret, logged)
         self.assertEqual(self.rows()[-1]["outcome"], "created")
 
+    def test_the_log_row_of_a_create_names_the_item_that_was_made_not_the_project(self):
+        self.run_script("create", "WORK", "--title", "x")
+        row = self.rows()[-1]
+        self.assertEqual((row["command"], row["item"], row["outcome"]), ("create", "WORK-6", "created"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
