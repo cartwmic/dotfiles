@@ -229,8 +229,7 @@ class CheckDesignTest(unittest.TestCase):
 
     def test_with_a_real_browser_every_load_found_in_review_fails_and_every_valid_page_passes(self):
         real = {"HOME": support.REAL_HOME}
-        if support.run("shoot.py", "--find", env=real).returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         folder = support.scratch_dir()
         loads, valid = {}, {}
         for n, (name, body) in enumerate(RUNS_AND_LOADS.items()):
@@ -250,8 +249,7 @@ class CheckDesignTest(unittest.TestCase):
 
     def test_with_a_real_browser_a_folder_with_a_hash_and_a_question_mark_in_its_name_is_still_read(self):
         real = {"HOME": support.REAL_HOME}
-        if support.run("shoot.py", "--find", env=real).returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         folder = support.scratch_dir() / "trial #1 what?"
         folder.mkdir()
         good = folder / "design.html"
@@ -263,8 +261,7 @@ class CheckDesignTest(unittest.TestCase):
 
     def test_with_a_real_browser_a_page_that_never_finishes_does_not_spoil_the_next_design(self):
         real = {"HOME": support.REAL_HOME}
-        if support.run("shoot.py", "--find", env=real).returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         hang = self.write(page("<script>while (true) {}</script>"), "hang.html")
         asks = self.write(page("<script>var i = new Image(); i.src = 'http://192.0.2.1/a.png'; document.body.append(i);</script>"), "asks.html")
         good = self.write(page(), "good.html")

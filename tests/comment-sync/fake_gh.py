@@ -16,7 +16,7 @@ if [ "$1 $2" = "pr view" ]; then
   exit 0
 fi
 if [ -n "$FAKE_GH_FAIL" ]; then exit 4; fi
-if [ -n "$FAKE_GH_HANG" ]; then exec sleep 30; fi
+if [ -n "$FAKE_GH_HANG" ]; then exec tail -f /dev/null; fi
 if [ -n "$FAKE_GH_STDERR" ]; then printf '%s\n' "$FAKE_GH_STDERR" >&2; exit 1; fi
 for path; do :; done
 file="$FAKE_GH_DATA/$path"
