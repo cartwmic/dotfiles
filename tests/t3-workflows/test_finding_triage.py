@@ -111,6 +111,7 @@ scripted({
 const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
 const r = await done(p);
 const rec = recordOf(r.result);
+expectLimitsSeen(['assess'], 'the mixed run');
 console.log(JSON.stringify({
   outcome: r.result.outcome,
   calls: r.calls.map((c) => c.name),
@@ -148,6 +149,38 @@ console.log(JSON.stringify({
 }));
 });
 """
+
+# A first reply that claims a fix, or leaves one open, and edits nothing: the repair stops on the same commit, as a malformed reply does.
+TRIAGE_FIRST_REPLY_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o) => {
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref, i) => (i === 0 ? __FIRST__ : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' })) };
+  },
+  'fix-review-f2': () => { throw new Error('a second edit must not run after Abort'); },
+});
+script.answer = (name) => (name === 'repair-stop-review-nochange-n1' ? { choice: 'abort' } : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  asks: asks.filter((a) => a.name.startsWith('repair-stop-review-nochange')).map((a) => a.name),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => x.outcome),
+}));
+});
+"""
+FIXED_CLAIM_JS = "{ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the check passes' }"
+UNRESOLVED_CLAIM_JS = "{ ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: 'a real fix is needed: the guard is missing', check: '' }"
+
+
+def _first_reply_js(first: str) -> str:
+    return TRIAGE_FIRST_REPLY_JS.replace("__FIRST__", first)
+
 
 # The verify command leaves an untracked cache each run. A repair that fixes one finding must commit only the builder's file.
 TRIAGE_CACHE_JS = CHANGE_COMMON + r"""
@@ -194,6 +227,83 @@ console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) =
 });
 """
 
+
+# Round 2 is assessed read-only, and that assessment leaves a new untracked file behind: the tree moved, so the run ends review-failed.
+TRIAGE_ASSESS_MOVES_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'diff-review-neon-f1': FAIL,
+  'diff-review-opus': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
+  'diff-review-opus-f1': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o, ctx) => {
+    writes('b.txt')(n, o, ctx);
+    return { dispositions: refsOf(o.brief).map((ref, i) => (i === 0
+      ? { ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the new file is written' }
+      : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence for the second finding', check: '' })) };
+  },
+  'assess-review-r2': (n, o, ctx) => {
+    fs.writeFileSync(path.join(ctx.worktreePath, 'c.txt'), 'moved\n');
+    return { dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'the check already runs in verify', check: '' })) };
+  },
+  'fix-review-f2': () => { throw new Error('no second edit may run after a moved assessment'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => [x.phase, x.attempt, x.outcome]),
+}));
+});
+"""
+
+# verify leaves a tracked file dirty: the tree-baseline step stops the run before any review.
+TRIAGE_VERIFY_DIRTY_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT', verifyCommand: 'echo dirty >> a.txt' });
+const r = await done(p);
+console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) => c.name), endRows: endRows(p.name) }));
+});
+"""
+
+# The first run completes; a second run that replays its journal must not write the triage-decision rows again.
+TRIAGE_REPLAY_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'fix-review-f1': (n, o) => {
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref, i) => ({ ref, outcome: 'declined', test: i === 0 ? 'useful' : 'real', section: '', scope: '', reason: `evidence for finding ${i + 1}`, check: '' })) };
+  },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const first = await runAsync('change', p);
+const journal = JSON.parse(JSON.stringify(script.journal));
+const agents = JSON.parse(JSON.stringify(script.agentOutcomes));
+const rowsBefore = logRows().filter((x) => x.run === p.name && x.stage === 'triage-decision').length;
+script.replayJournal = journal;
+script.agentReplay = agents;
+let second;
+try { second = await runAsync('change', p); } finally { script.replayJournal = null; script.agentReplay = null; }
+const rowsAfter = logRows().filter((x) => x.run === p.name && x.stage === 'triage-decision').length;
+dropWorktree(repo, second.result);
+console.log(JSON.stringify({ firstOutcome: first.result.outcome, secondOutcome: second.result.outcome, rowsBefore, rowsAfter }));
+});
+"""
+
+# The same main case on the shared bar: the summary must carry counts and the record pointer, never a reason.
+TRIAGE_SHARED_JS = TRIAGE_MAIN_JS.replace("changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' })", "changePayload(repo, { ownerIntent: 'TRIAGE-INTENT', bar: 'shared' })")
 
 # The writer's full record for the main case, handed to merge-gate below (the record itself, not a fixture).
 TRIAGE_FULL_JS = CHANGE_COMMON + r"""
@@ -354,6 +464,20 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual([r for r in out["notifiedRows"] if r["ask"] == "repair-stop-review-nochange-n1"], [{"ask": "repair-stop-review-nochange-n1", "mover": "agent"}])
         self.assertEqual(out["triageRows"], ["reply-failed"])
 
+    def test_a_fixed_claim_with_no_edit_stops_on_the_same_commit_with_an_agent_card(self):
+        self._assert_same_commit_stop(run_harness("finding-triage-fixed-no-diff", _first_reply_js(FIXED_CLAIM_JS)))
+
+    def test_an_unresolved_first_reply_with_no_edit_stops_on_the_same_commit_with_an_agent_card(self):
+        self._assert_same_commit_stop(run_harness("finding-triage-unresolved", _first_reply_js(UNRESOLVED_CLAIM_JS)))
+
+    def _assert_same_commit_stop(self, out):
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("diff-review")), ["diff-review-neon", "diff-review-opus"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+        self.assertEqual(out["asks"], ["repair-stop-review-nochange-n1"])
+        self.assertEqual(out["triageRows"], ["incomplete"])
+
     def test_a_verify_cache_left_in_the_tree_never_enters_the_repair_commit(self):
         out = run_harness("finding-triage-cache", TRIAGE_CACHE_JS)
         self.assertEqual(out["outcome"], "completed")
@@ -370,6 +494,36 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(out["assessDecisionRows"], ["declined", "declined"])  # one row per ref: both round-2 findings
         self.assertIn(["fix", 1, "changed"], out["triageRows"])
         self.assertIn(["assess", 2, "cleared"], out["triageRows"])
+
+    def test_an_assessment_that_moves_the_tree_ends_review_failed_with_no_further_edit(self):
+        out = run_harness("finding-triage-assess-moves", TRIAGE_ASSESS_MOVES_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+        self.assertIn(["assess", 2, "changed"], out["triageRows"])
+
+    def test_a_tracked_change_left_by_verify_ends_verify_failed_before_any_review(self):
+        out = run_harness("finding-triage-verify-dirty", TRIAGE_VERIFY_DIRTY_JS)
+        # finish() writes no end row on this path, so the outcome and the absence of any review are the proof
+        self.assertEqual(out["outcome"], "verify-failed")
+        self.assertFalse(any(c.startswith("diff-review") for c in out["calls"]))
+
+    def test_replaying_the_same_journal_writes_no_second_set_of_triage_decision_rows(self):
+        out = run_harness("finding-triage-replay", TRIAGE_REPLAY_JS)
+        self.assertEqual(out["firstOutcome"], "completed")
+        self.assertEqual(out["secondOutcome"], "completed")
+        self.assertGreater(out["rowsBefore"], 0)
+        self.assertEqual(out["rowsAfter"], out["rowsBefore"])
+
+    def test_a_shared_bar_summary_is_counts_only_and_carries_no_reason(self):
+        out = run_harness("finding-triage-shared", TRIAGE_SHARED_JS)
+        summary = out["summary"]
+        self.assertEqual(out["outcome"], "completed")
+        self.assertIn("2 declined", summary)
+        self.assertIn("Change record:", summary)
+        self.assertNotIn("evidence for finding", summary)
+        self.assertNotIn("private reasons", summary)
+        self.assertNotIn("all reviewers passed", summary.lower())
 
 
 if __name__ == "__main__":
