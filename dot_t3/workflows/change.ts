@@ -866,7 +866,12 @@ async function verifyVouchSignOff(file: string): Promise<boolean> {
   return v.code === 0 && v.stdout.trim() === `${file}: passed at level sign-off`;
 }
 
-/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
+/** How bad one target's code is when targets are combined: a local failure (2, 3 or any unknown code) beats unread (1), which beats an outage (4), which beats clean (0). A local failure is never hidden behind an outage. */
+function worstSeverity(c: number): number {
+  return c === 0 ? 0 : c === 4 ? 1 : c === 1 ? 2 : 3;
+}
+
+/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, 4 a transient outage (the service could not be reached), anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
 async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promise<{ code: number; detail: string }> {
   const targets: string[][] = [];
   if (cs.pr?.trim()) targets.push(["--pr", cs.pr.trim()]);
@@ -875,9 +880,13 @@ async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promis
   const detail: string[] = [];
   for (const t of targets) {
     const res = await runCommand(commentSyncBin(), ["check", ...t], { timeout: 120_000 });
-    const c = res.code === null ? 3 : res.code;
-    if (c !== 0) detail.push(res.stdout.trim().slice(0, 300) || `comment-sync ${t.join(" ")} exit ${c}`);
-    if (c >= 2 || (c === 1 && code === 0)) code = Math.max(code, c);
+    // A 120 s hang is most likely a stalled remote (comment-sync's own calls time out sooner), so it reads as an outage; the detail says it timed out.
+    const c = res.code === null ? (res.timedOut ? 4 : 3) : res.code;
+    if (c !== 0) {
+      const text = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n").slice(0, 300);
+      detail.push(res.timedOut ? `${text} comment-sync ${t.join(" ")} timed out after 120 s`.trim() : text || `comment-sync ${t.join(" ")} exit ${c}`);
+    }
+    if (worstSeverity(c) > worstSeverity(code)) code = c;
   }
   return { code, detail: detail.join("\n") };
 }
@@ -1638,7 +1647,7 @@ workflow(
           Effect.gen(function* () {
             const t0 = Date.now();
             const out = yield* Effect.promise(() => checkComments({ pr: csPr, shartifacts: [...shartifactIds] }));
-            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : "failed", Date.now() - t0);
+            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : out.code === 4 ? "unavailable" : "failed", Date.now() - t0);
             return out;
           }),
         );
@@ -1744,7 +1753,7 @@ workflow(
           return { ok: true };
         }),
       );
-    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
+    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget. `note` is what the owner wrote with that Continue ("" if nothing).
     const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
       Effect.gen(function* () {
         const over = yield* step(
@@ -1754,7 +1763,7 @@ workflow(
             return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
           }),
         );
-        if (!over.over) return true;
+        if (!over.over) return { ok: true, note: "" };
         const opt = yield* askOwner(
           `repair-budget-${kind}-${tag}`,
           {
@@ -1768,9 +1777,9 @@ workflow(
         );
         const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
         yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
-        if (choice !== "continue") return false;
+        if (choice !== "continue") return { ok: false, note: "" };
         yield* startRepairClock(kind, `-${tag}`);
-        return true;
+        return { ok: true, note: String(opt.value.note ?? opt.value.reason ?? "").trim() };
       });
 
     // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
@@ -2005,7 +2014,7 @@ workflow(
             yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
             break;
           }
-          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1))) {
+          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1)).ok) {
             planStop = "budget: the repair loop ran past its time budget";
             break;
           }
@@ -2731,6 +2740,8 @@ workflow(
         }),
       );
     const fixLim = stageLimit("fix");
+    // The owner's note from a Continue on a repair card goes to that one repair's builder, after the findings. Empty when there is no note.
+    const ownerNoteBlock = (note: string) => (note ? `\n\n## Owner's note for this repair round\n${note}` : "");
     const fixAgent = (name: string, title: string, goal: string) =>
       Effect.gen(function* () {
         const res = yield* agent(name, {
@@ -2747,11 +2758,17 @@ workflow(
 
     for (;;) {
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
+      // An adopt run that checks the same commit again (the owner chose Continue on its gaps) gets its own step names, so T3 does not replay the first pass.
+      const reSfx = isAdopt && checkinSeq > 0 ? `-c${checkinSeq}` : "";
+      // The owner's notes for the repair this round may make. Declared per round, so a later round never inherits one.
+      let gapsNote = "";
+      let reviewNote = "";
 
       // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
       // An adopt run reads its pinned head and changes nothing (no add, no commit): see verifyAdoptHead.
+      // After the first pass the verify command has run, so untracked build caches are allowed (`checkUntracked` false); a tracked change or a moved head still fails.
       if (isAdopt) {
-        const pin = yield* verifyAdoptHead("check-adopt-head", true);
+        const pin = yield* verifyAdoptHead(`check-adopt-head${reSfx}`, checkinSeq === 0);
         if (!pin.ok) return yield* endWith("adopt-head-moved", pin.detail, workDir, wt.branch);
       }
       const committed = isAdopt ? { ok: true, head: adoptHead, detail: "" } : yield* step(
@@ -2780,7 +2797,7 @@ workflow(
 
       // The proof the check-in reads: the diff stat and what the verify command printed. Not a gate (verify-change below is); the reader judges it against the asks.
       const proof = yield* step(
-        `capture-proof${sfx}`,
+        `capture-proof${sfx}${reSfx}`,
         { returns: Schema.Struct({ diffStat: Schema.String, code: Schema.Number, tail: Schema.String }) },
         Effect.gen(function* () {
           return yield* Effect.promise(async () => {
@@ -2859,10 +2876,56 @@ workflow(
         if (gapReplies.length === 0) {
           checkin = { state: "passed", head, reason: "" };
           lastCheckedHead = head;
+        } else if (isAdopt) {
+          // An adopt run never fixes code, so the owner decides. Continue checks the same commit again (no fix, no record). Sign off, with a reason, accepts the gaps for this commit only:
+          // the head is re-verified first, then the run goes on to verify, review and record as it does for a pass. Stop, a timeout, a blank reason or a moved head ends the run with nothing recorded.
+          const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+          const gapsMark = yield* markStageStart(`mark-adopt-gaps-c${c}`);
+          const gapsOpt = yield* askOwner(
+            `adopt-gaps-c${c}`,
+            {
+              title:
+                `The dropped-asks check-in of adopt run "${payload.name}" finds gaps at ${head.slice(0, 12)} (${gapReplies.map((r) => `${r.name}: ${r.failed ? "reviewer failed" : r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). ` +
+                `Continue checks the same commit again. Sign off accepts the gaps for this commit only, with your reason recorded. Stop ends the run with nothing recorded. Findings: ${gapText.slice(0, 1500)}`,
+              choices: [
+                { value: "continue", description: "Check the same commit again" },
+                { value: "sign-off", description: "Accept the gaps for this commit only; your reason is recorded", requireReason: true },
+                { value: "stop", description: "Stop the run; nothing is recorded" },
+              ],
+            },
+            owner,
+          );
+          const gapsChoice = Option.isSome(gapsOpt) ? String(gapsOpt.value.choice ?? "") : "timeout";
+          const gapsReason = Option.isSome(gapsOpt) ? String(gapsOpt.value.reason ?? gapsOpt.value.note ?? "").trim() : "";
+          // The wait is measured inside a journaled step, so a replay logs the same owner_wait_ms.
+          const gapsWaited = yield* step(
+            `log-adopt-gaps-c${c}`,
+            { returns: Schema.Struct({ ownerWaitMs: Schema.Number }) },
+            Effect.gen(function* () {
+              const ownerWaitMs = Math.max(0, Date.now() - gapsMark.startedAtMs);
+              appendStageLog(payload.name, "adopt-gaps", gapsChoice || "none", undefined, { seq: c, head, choice: gapsChoice, reason: gapsReason.slice(0, 200), owner_wait_ms: ownerWaitMs });
+              return { ownerWaitMs };
+            }),
+          );
+          adoptOwnerWaitMs += gapsWaited.ownerWaitMs;
+          if (gapsChoice === "continue") continue;
+          if (gapsChoice !== "sign-off" || !gapsReason) {
+            return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)} and the owner chose ${gapsChoice || "none"}${gapsChoice === "sign-off" ? " with no reason" : ""}; nothing was recorded.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
+          }
+          const signed = yield* verifyAdoptHead(`check-adopt-head-signoff-c${c}`, false);
+          if (!signed.ok) return yield* endWith("adopt-head-moved", signed.detail, workDir, wt.branch);
+          checkin = { state: "signed-off", head, reason: gapsReason };
+          lastCheckedHead = head;
+          yield* step(
+            `log-checkin-signoff-c${c}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "checkin", "signed-off", undefined, { seq: c, head, reason: gapsReason.slice(0, 200) });
+              return { ok: true };
+            }),
+          );
         } else {
           const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
-          // An adopt run never fixes code: its gaps end the run here, with nothing recorded (the fix is made by hand, then the run is rerun).
-          if (isAdopt) return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)}; an adopt run does not fix code, so nothing was recorded. Fix the branch by hand, then rerun.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
           // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous gaps round saw and this head).
           const gapDelta = yield* deltaStep(`gaps-delta-c${c}`, gapsPrevHead, head);
           gapsRounds.push({ round: gapsRounds.length + 1, findings: findingLines(gapReplies), diff: gapDelta.diff, diffStat: gapDelta.diffStat });
@@ -2876,9 +2939,12 @@ workflow(
           } else {
             const verdict = yield* judgeRepair("gaps", `c${c}`, gapsRounds);
             if (verdict.verdict !== "progress") fixIt = false;
-            else if (!(yield* mayRepairMore("gaps", `c${c}`, g - 1))) {
-              fixIt = false;
-              gapChoice = "abort";
+            else {
+              const more = yield* mayRepairMore("gaps", `c${c}`, g - 1);
+              if (!more.ok) {
+                fixIt = false;
+                gapChoice = "abort";
+              } else gapsNote = more.note;
             }
             if (!fixIt && gapChoice !== "abort") {
               const gapOpt = yield* askOwner(
@@ -2899,12 +2965,16 @@ workflow(
               gapReason = Option.isSome(gapOpt) ? String(gapOpt.value.reason ?? gapOpt.value.note ?? "").trim() : "";
               yield* logRepairStop("gaps", `r${g}`, verdict.verdict, gapChoice, g - 1);
               fixIt = gapChoice === "continue";
-              if (fixIt) yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
+              if (fixIt) {
+                gapsNote = gapReason;
+                yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
+              }
             }
           }
           if (fixIt) {
             const n = fixRounds + 1;
-            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}`);
+            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}${ownerNoteBlock(gapsNote)}`);
+            gapsNote = "";
             fixRounds = n;
             implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
             continue;
@@ -3046,7 +3116,9 @@ workflow(
         } else {
           const verdict = yield* judgeRepair("review", `f${fixRounds}`, reviewRounds);
           if (verdict.verdict === "progress") {
-            willFix = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            const more = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            willFix = more.ok;
+            if (more.ok) reviewNote = more.note;
           } else {
             const stopOpt = yield* askOwner(
               `repair-stop-review-r${r}`,
@@ -3064,7 +3136,10 @@ workflow(
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
             yield* logRepairStop("review", `r${r}`, verdict.verdict, stopChoice, r - 1);
             willFix = stopChoice === "continue";
-            if (willFix) yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
+            if (willFix) {
+              reviewNote = Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "";
+              yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
+            }
           }
         }
       }
@@ -3090,7 +3165,8 @@ workflow(
       }
       const n = fixRounds + 1;
       const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
-      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}`);
+      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}${ownerNoteBlock(reviewNote)}`);
+      reviewNote = "";
       fixRounds = n;
       implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
     }
@@ -3236,7 +3312,45 @@ workflow(
         yield* planeProgress("closeout", "closeout published", /^https?:\/\//.test(closeout.detail) ? [{ label: "Closeout", url: closeout.detail }] : []);
       }
       if (hasCommentTargets()) {
-        const cs = yield* commentGate("comment-sync-final");
+        let cs = yield* commentGate("comment-sync-final");
+        // A transient outage pauses the run here, on an owner card: Retry reads the comments again (the reviews are journaled, so nothing is redone); Stop ends the run with nothing recorded.
+        // A card timeout asks again with no second notice, so the run stays held at this check; only the owner's Stop ends it. Nothing is recorded while the check is unavailable.
+        let outageAsks = 0;
+        let quiet = false;
+        while (cs.code === 4) {
+          outageAsks += 1;
+          const k = outageAsks;
+          const outageOpt = yield* askOwner(
+            `comment-sync-outage-n${k}`,
+            {
+              title:
+                `comment-sync could not reach its service while checking the owner comments of "${payload.name}" (attempt ${k}): ${cs.detail.slice(0, 400)}. ` +
+                `Retry reads the comments again; Stop ends the run with nothing recorded.`,
+              choices: [
+                { value: "retry", description: "Read the comments again" },
+                { value: "stop", description: "Stop the run; nothing is recorded" },
+              ],
+              notify: !quiet,
+            },
+            owner,
+          );
+          const outageChoice = Option.isSome(outageOpt) ? String(outageOpt.value.choice ?? "") : "timeout";
+          yield* step(
+            `log-comment-sync-outage-n${k}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "comment-sync-outage", outageChoice || "none", undefined, { attempt: k });
+              return { ok: true };
+            }),
+          );
+          if (outageChoice === "timeout") {
+            quiet = true;
+            continue;
+          }
+          if (outageChoice !== "retry") return yield* endWith("comment-sync-unavailable", `comment-sync could not reach its service and the owner chose ${outageChoice || "none"}; nothing was recorded.\n${cs.detail}`, workDir, wt.branch);
+          quiet = false;
+          cs = yield* commentGate(`comment-sync-final-r${k}`);
+        }
         if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
         if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
       }

@@ -111,6 +111,12 @@ def run(script, *args, env=None, cwd=None):
     return inproc.run_script(SCRIPTS / script, *args, env=e, cwd=cwd)
 
 
+def require_browser(test):
+    """A real-browser test never skips: where no headless browser is found it fails (design-principles §12, fail closed). The kgate image carries Chromium; the GitHub runners have Chrome."""
+    found = run("shoot.py", "--find", env={"HOME": REAL_HOME})
+    test.assertEqual(found.returncode, 0, "no headless browser on this machine, and a real-browser test does not skip. Install one, or run this in the kgate image (kgate.toml).\n" + found.stderr)
+
+
 def log_lines():
     return [json.loads(l) for l in LOG.read_text().splitlines()] if LOG.exists() else []
 
