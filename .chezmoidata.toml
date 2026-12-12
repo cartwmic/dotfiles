@@ -36,9 +36,9 @@ sha256Arm64 = "bfe6961213541c341788bdf56c1b5ee626647dee3605f2db63132c27a6f53a1f"
 
 # Equal to [t3Pin] until a newer build is wanted ahead of it (the test allows equal, not older).
 [t3PinNext]
-version = "0.1.16-nightly.20261210.6017"
-sha256X64 = "ae534ffce43542a36423c6826280dc778bb3e7fba50bbc566a5ff42719064c38"
-sha256Arm64 = "9386c9eff54f3c8111da9e6b036a79ee3ea241836c47b294a643c69a05df351f"
+version = "0.1.16-nightly.20261211.6068"
+sha256X64 = "e24598c0ec86f54252e9a713a17dad847b64d073830b678edf113dd62c7838d1"
+sha256Arm64 = "bfe6961213541c341788bdf56c1b5ee626647dee3605f2db63132c27a6f53a1f"
 
 # The Coordinator thread the stewards on the agent host pod notify. `run_onchange_after_95_agent_host_coordinator_thread_id.sh.tmpl` writes it to
 # ~/.local/state/agent-ops/coordinator-thread-id, which `workflow_clients/ask-owner.ts` (`readThreadId`) reads, so a steward ask there reaches this thread
