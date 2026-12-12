@@ -414,7 +414,8 @@ _inprocBins.set(path.join(churnDir, 'churn'), Object.assign((argv, inp) => {
   const q = fs.readFileSync(churnQueue, 'utf8').split('\n').filter(Boolean);
   const word = q.length ? q.shift() : fs.readFileSync(churnDefault, 'utf8').trim();
   fs.writeFileSync(churnQueue, q.map((x) => x + '\n').join(''));
-  if (word === 'error') return { code: 1, stdout: '', stderr: '' };
+  if (word === 'error') return { code: 1, stdout: '', stderr: 'error: HTTP 429 stub rate limit\n' };
+  if (word === 'softerror') return { code: 0, stdout: JSON.stringify({ verdict: 'uncertain', summary: 'classifier-error: HTTP 429 stub', source: 'error' }) + '\n', stderr: '' };
   if (word === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
   return { code: 0, stdout: JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }) + '\n', stderr: '' };
 }, { kind: 'churn' }));
