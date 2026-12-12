@@ -113,6 +113,106 @@ function appendStageLog(runName: string, stage: string, outcome: string, duratio
   appendWorkflowRow(row);
 }
 
+// Selective tests (dotfiles runs only, docs/test-select.md). The full check is one constant: the brief and the fixture tests both hold it word for word.
+const FULL_CHECK = "kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh";
+const NO_SUITES = "Test suites. Do not pick or run test suites in this turn. A later test turn is given the exact list (or the full check) and runs it.\n\n";
+const SelectReturns = Schema.Struct({
+  outcome: Schema.String,
+  mode: Schema.String,
+  selected: Schema.Array(Schema.String),
+  commands: Schema.Array(Schema.String),
+  refused: Schema.Boolean,
+  reason: Schema.String,
+  reason_paths: Schema.Array(Schema.String),
+  skipped_slow: Schema.Array(Schema.String),
+  slow_kept: Schema.Array(Schema.String),
+  unmeasured: Schema.Array(Schema.String),
+  select_seconds: Schema.Number,
+  selected_head: Schema.String,
+});
+interface SelectResult {
+  outcome: string;
+  mode: string;
+  selected: string[];
+  commands: string[];
+  refused: boolean;
+  reason: string;
+  reason_paths: string[];
+  skipped_slow: string[];
+  slow_kept: string[];
+  unmeasured: string[];
+  select_seconds: number;
+  selected_head: string;
+}
+
+/** Runs `scripts/test-changed --plain BASE` (then `--commands`) in the worktree. Exit 0 with a list is `selective`; any refusal, error or missing script is `full`, with the reason from the refused line. */
+async function selectTests(workDir: string, baseSha: string): Promise<SelectResult> {
+  const t0 = Date.now();
+  let head = "";
+  try {
+    head = git(workDir, ["rev-parse", "HEAD"]).trim();
+  } catch {
+    head = "";
+  }
+  const done = (o: Partial<SelectResult>): SelectResult => ({
+    outcome: "full", mode: "on", selected: [], commands: [], refused: false, reason: "", reason_paths: [], skipped_slow: [], slow_kept: [], unmeasured: [],
+    select_seconds: Math.round((Date.now() - t0) / 100) / 10, selected_head: head, ...o,
+  });
+  const full = (reason: string, paths: string[] = []) => done({ refused: true, reason, reason_paths: paths });
+  if (process.env.CHANGE_TEST_SELECT === "off") return done({ outcome: "off", mode: "off" });
+  const script = path.join(workDir, "scripts/test-changed");
+  if (!fs.existsSync(script)) return full("missing-script");
+  const plain = await runCommand("python3", [script, "--plain", baseSha], { cwd: workDir, timeout: 120_000 });
+  const notes = (prefix: string) => plain.stderr.split("\n").filter((l) => l.startsWith(prefix)).map((l) => l.slice(prefix.length).split(" (")[0].trim());
+  if (plain.code === 0) {
+    const folders = plain.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    if (folders.length === 0) return full("error");
+    const cmds = await runCommand("python3", [script, "--commands", ...folders], { cwd: workDir, timeout: 120_000 });
+    if (cmds.code !== 0) return full("error");
+    return done({ outcome: "selective", selected: folders, commands: cmds.stdout.split("\n").filter(Boolean), skipped_slow: notes("slow-skipped: "), slow_kept: notes("slow-kept: "), unmeasured: notes("unmeasured: ") });
+  }
+  const lines = plain.stderr.split("\n");
+  const first = lines.find((l) => l.startsWith("refused: "));
+  if (!first) return full("error");
+  const reason = first.slice("refused: ".length).split(" ")[0];
+  const paths = [first.slice("refused: ".length + reason.length).trim(), ...lines.filter((l) => l.startsWith("  also ")).map((l) => l.slice(l.indexOf(": ") + 2).trim())].filter(Boolean);
+  return full(reason, paths);
+}
+
+/** The test-turn text for a selection: the exact suite jobs, or the full check. Read-only: it names what to run. */
+function suiteTurnText(sel: SelectResult, run: string): string {
+  const wait = "Then wait for every job: run `run-and-wake --wait <JOB_ID>` with Bash run_in_background, then call t3_background_wait with those task ids. Fix any failure and commit it.\n\n";
+  if (sel.outcome !== "selective") {
+    return `Test suites. Run the full check, exactly this command and no other, from your working folder:\n  SUITE_RECEIPT_RUN=${run} run-and-wake -- ${FULL_CHECK}\n` + wait;
+  }
+  const jobs = sel.commands.map((line) => {
+    const [folder, cmd] = line.split("\t");
+    return `  SUITE_RECEIPT_RUN=${run} run-and-wake -- suite-receipt run --suite ${folder} -- kgate -- ${cmd}`;
+  });
+  const skipped = sel.skipped_slow.length ? `Slow suites not run here (named, not dropped): ${sel.skipped_slow.join(", ")}.\n` : "";
+  return `Test suites. Run exactly these suites and no others, each as its own job, in parallel, at most 6 at a time:\n${jobs.join("\n")}\n${skipped}` + wait;
+}
+
+/** Median `seconds` of the last 3 earlier test-select rows that ran the full check (outcome full or off), read from workflows.jsonl; "unknown" when there are none. */
+function fullBaselineSeconds(): number | "unknown" {
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    rows = fs.readFileSync(workflowLogPath(), "utf8").split("\n").filter(Boolean).flatMap((l) => {
+      try {
+        return [JSON.parse(l) as Record<string, unknown>];
+      } catch {
+        return [];
+      }
+    });
+  } catch {
+    return "unknown";
+  }
+  const secs = rows.filter((r) => r.stage === "test-select" && (r.outcome === "full" || r.outcome === "off") && typeof r.seconds === "number").slice(-3).map((r) => r.seconds as number).sort((a, b) => a - b);
+  if (secs.length === 0) return "unknown";
+  const mid = Math.floor(secs.length / 2);
+  return secs.length % 2 ? secs[mid] : (secs[mid - 1] + secs[mid]) / 2;
+}
+
 /** The stage a review-verdict row says ran before it: its name and its one verdict. `null` when no stage has run yet. */
 type LastStage = { stage: string; verdict: string };
 
@@ -1423,6 +1523,8 @@ workflow(
     if (barRes.kind !== "ok") return yield* endWith("bar-unknown", barRes.detail);
     const bar = barRes.bar as "personal" | "shared";
     const barLine = `Bar: ${barRes.repo} = ${bar}`;
+    // Selective tests apply to dotfiles runs only (the brief and the test steps read this). Other repos keep the old suite prose.
+    const isDotfiles = barRes.repo === "cartwmic/dotfiles";
     // One line in each builder brief: report a problem you can work around, then carry on. The run name and stage are filled in so the agent looks nothing up; the log is read later, nobody answers it.
     const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
     const reportLine = (stage: string) =>
@@ -1896,7 +1998,8 @@ workflow(
       `5. For each job id run \`run-and-wake --wait <JOB_ID>\` with Bash run_in_background, then call t3_background_wait with those task ids. A bare \`run-and-wake --wait\` exits 2.\n` +
       `6. About ${suiteStopMinutes(lim)} minutes after your first \`date\`, start no new suite: commit, and end the turn saying which suites passed and which are still running. The jobs go on and write their own receipts; the retry re-issues the same commands and gets hits.\n` +
       `7. If a wake message arrives after your step has ended, reply in one line and change nothing.\n\n`;
-    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string) =>
+    // Dotfiles: no builder picks or runs suites. A test turn or a fix turn gets its list (`dotfilesTests`, from test-select-run or test-reselect-*); every other turn gets NO_SUITES.
+    const builderBrief = (where: string, branch: string, goal: string, extra: string, lim: StageLimit, stage: string, dotfilesTests?: string) =>
       `Seat: Builder — ${seats.builder.label}\n${barLine}\n${lim.line}\n` +
       `Isolated worktree: ${where || "your working folder, made for you by T3"} (branch ${branch})\n\n` +
       `Edit files only inside ${where || "your working folder"}. Do not touch main directly. Commit your finished work on branch ${branch}.\n\n` +
@@ -1905,7 +2008,7 @@ workflow(
       `\nApproved plan:\n${planText}\n\n` +
       extra +
       reportLine(stage) +
-      slowSuites(lim) +
+      (isDotfiles ? (dotfilesTests ?? NO_SUITES) : slowSuites(lim)) +
       `Address these intent-check notes and run all verification checks:\n` +
       intentNotes.join("\n");
     if (!isAdopt) {
@@ -2685,6 +2788,50 @@ workflow(
         return { ok: true };
       }),
     );
+    // Dotfiles only: one test turn. The selector's list, or the full check on any refusal, and one `test-select` row after it (docs/test-select.md).
+    if (isDotfiles) {
+      const testMark = yield* markStageStart("test-select-mark");
+      const sel = yield* step("test-select-run", { returns: SelectReturns }, Effect.promise(() => selectTests(workDir, wt.baseSha)));
+      const testRes = yield* agent("test", {
+        project: payload.project,
+        model: modelOf(seats.builder),
+        title: `Run the tests: ${payload.name}`,
+        workspace: { type: "existing_worktree", worktreePath: workDir },
+        brief: builderBrief(workDir, wt.branch, "Run the tests named below for this change, and fix any failure you find. Do not change what already passes.", "", stageLimit("fix"), "test", suiteTurnText(sel, payload.name)),
+        timeout: stageLimit("fix").timeout,
+      });
+      yield* agentUsage("test", testRes);
+      yield* step(
+        "test-select-row",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const seconds = Math.round((Date.now() - testMark.startedAtMs) / 100) / 10;
+          let head = sel.selected_head;
+          try {
+            head = git(workDir, ["rev-parse", "HEAD"]).trim();
+          } catch {
+            // keep the selected head
+          }
+          appendStageLog(payload.name, "test-select", sel.outcome, undefined, {
+            mode: sel.mode,
+            selected: sel.selected,
+            commands: sel.commands,
+            refused: sel.refused,
+            reason: sel.reason || null,
+            reason_paths: sel.reason_paths,
+            skipped_slow: sel.skipped_slow,
+            slow_kept: sel.slow_kept,
+            unmeasured: sel.unmeasured,
+            select_seconds: sel.select_seconds,
+            seconds,
+            full_baseline_seconds: fullBaselineSeconds(),
+            selected_head: sel.selected_head,
+            head,
+          });
+          return { ok: true };
+        }),
+      );
+    }
 
     } else {
       // #1580 adopt: the branch is the run's work. Nothing is planned or built; the base, worktree and head come from the preconditions, which read them once.
@@ -2888,12 +3035,16 @@ workflow(
     const ownerNoteBlock = (note: string) => (note ? `\n\n## Owner's note for this repair round\n${note}` : "");
     const fixAgent = (name: string, title: string, goal: string) =>
       Effect.gen(function* () {
+        // Dotfiles: the selector runs again on the whole diff to HEAD before each fix, so the list is for this diff. A refusal here means the full check.
+        const sel = isDotfiles
+          ? yield* step(`test-reselect-${name}`, { returns: SelectReturns }, Effect.promise(() => selectTests(workDir, wt.baseSha)))
+          : null;
         const res = yield* agent(name, {
           project: payload.project,
           model: modelOf(seats.builder),
           title,
           workspace: { type: "existing_worktree", worktreePath: workDir },
-          brief: builderBrief(workDir, wt.branch, goal, "", fixLim, name),
+          brief: builderBrief(workDir, wt.branch, goal, "", fixLim, name, sel ? suiteTurnText(sel, payload.name) : undefined),
           timeout: fixLim.timeout,
         });
         yield* agentUsage(name, res);
@@ -3485,6 +3636,10 @@ workflow(
           const m = fixRounds + 1;
           const fixT0 = Date.now();
           const earlier = yield* historyFor(`fix-f${m}`);
+          // Dotfiles: the selector runs again on the whole diff before this fix turn (see fixAgent).
+          const reselected = isDotfiles
+            ? yield* step(`test-reselect-fix-review-f${m}`, { returns: SelectReturns }, Effect.promise(() => selectTests(workDir, wt.baseSha)))
+            : null;
           const triaged = yield* agent.try(`fix-review-f${m}`, {
             project: payload.project,
             model: modelOf(seats.builder),
@@ -3497,6 +3652,7 @@ workflow(
               "",
               fixLim,
               `fix-review-f${m}`,
+              reselected ? suiteTurnText(reselected, payload.name) : undefined,
             ),
             returns: TriageReturns,
             timeout: fixLim.timeout,
