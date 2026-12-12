@@ -89,11 +89,11 @@ def record(harness, seat, outcome, rule, reason, raw, mapped, cls, sha, started)
 
 
 def parse_args(argv):
-    opts = {"harness": None, "seat": None, "replay": None}
+    opts = {"harness": None, "seat": None}
     i = 0
     while i < len(argv):
         flag = argv[i]
-        if flag not in ("--harness", "--seat", "--replay") or i + 1 >= len(argv):
+        if flag not in ("--harness", "--seat") or i + 1 >= len(argv):
             raise ValueError("usage: seat_guard.py --harness claude|cursor [--seat S] | --replay ID")
         opts[flag[2:]] = argv[i + 1]
         i += 2
@@ -140,8 +140,6 @@ def deny(harness, seat, rule, reason, raw, mapped, cls, sha, started, mod):
 
 def run(argv, started):
     opts = parse_args(argv)
-    if opts["replay"] is not None:
-        return replay(opts["replay"])
     harness = opts["harness"]
     CTX["harness"], CTX["seat_flag"] = harness, opts["seat"]
     env_seat = CTX["env_seat"]
@@ -224,6 +222,16 @@ def crash(error):
 
 
 def main(argv):
+    # Replay is a diagnostic command. Only a matching decision can return success.
+    if any(arg == "--replay" or arg.startswith("--replay=") for arg in argv):
+        if len(argv) != 2 or argv[0] != "--replay" or not argv[1].strip() or argv[1].startswith("--"):
+            print("usage: seat_guard.py --replay ID", file=sys.stderr)
+            return 4
+        try:
+            return replay(argv[1])
+        except Exception as error:
+            print("cannot replay decision: %s" % type(error).__name__, file=sys.stderr)
+            return 4
     CTX["started"] = time.monotonic()
     CTX["env_seat"] = os.environ.get("COORDINATOR_SEAT") or ""
     try:

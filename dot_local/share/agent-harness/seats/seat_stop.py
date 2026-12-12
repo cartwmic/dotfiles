@@ -71,11 +71,6 @@ def decide(harness, seat, args, payload):
     return ("refuse", resolved, reason) if refused else ("allow", resolved, "turn end stands")
 
 
-def log(record):
-    import seat_guard
-    seat_guard.write_log(record)
-
-
 def main(argv):
     started = time.monotonic()
     harness = None

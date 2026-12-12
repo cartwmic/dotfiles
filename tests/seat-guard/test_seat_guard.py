@@ -209,13 +209,23 @@ def main(*, enforce_latency):
     env["SEAT_GUARD_LOG"] = tampered
     check(replay(allow_rows[0]["id"]) == 1, "replay of a tampered outcome exits 1")
     env["SEAT_GUARD_LOG"] = log
+    pl = os.path.join(parent, "policy-problem.jsonl")
+    pfault = make_home(tempfile.mkdtemp(prefix="seat-guard-pp-"))
+    os.remove(os.path.join(pfault, ".local/share/agent-harness/seats/seats.json"))
+    # Replay from an owner shell must never turn an error into a successful match.
+    for script, args, label in (
+        (guard, ["--replay"], "missing replay ID"),
+        (guard, ["--replay=bad"], "malformed replay option"),
+        (guard, ["--replay", allow_rows[0]["id"], "--seat", "scout"], "mixed replay and hook options"),
+        (guard_path(pfault), ["--replay", allow_rows[0]["id"]], "missing policy during replay"),
+    ):
+        result = subprocess.run(["python3", "-I", script, *args], capture_output=True, text=True, env=env, timeout=60)
+        check(result.returncode == 4 and result.stderr.strip() and not result.stdout,
+              "%s reports a replay error on stderr and exits 4 (exit %d)" % (label, result.returncode))
     seats_path = os.path.join(home, ".local/share/agent-harness/seats/seats.json")
     with open(seats_path, "a") as f:
         f.write("\n")
     check(replay(allow_rows[0]["id"]) == 3, "replay after seats.json changed exits 3")
-    pl = os.path.join(parent, "policy-problem.jsonl")
-    pfault = make_home(tempfile.mkdtemp(prefix="seat-guard-pp-"))
-    os.remove(os.path.join(pfault, ".local/share/agent-harness/seats/seats.json"))
     run(harness_cmd(scout_cmd, "claude", pfault), {"COORDINATOR_SEAT": "scout"}, json.dumps({"tool_name": "Read"}), pfault, pl)
     pp = [r for r in lines(pl) if r["rule"] == "policy_problem"]
     check(len(pp) == 1 and subprocess.run(["python3", "-I", guard_path(pfault), "--replay", pp[0]["id"]], capture_output=True, text=True,
