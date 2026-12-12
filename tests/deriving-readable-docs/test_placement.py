@@ -130,6 +130,18 @@ class RoutingTest(Repo):
         self.assertEqual((rows["F2"]["section"], rows["F2"]["op"], rows["F2"]["anchor"]), ("A1", "new", "A1.aaaa"))
         self.assertEqual((rec["partial_located"], rec["partial_unlocated"]), (0, 1))
 
+    def test_an_unlocated_partial_reads_in_the_to_do_as_a_new_line_row_not_a_partial_edit(self):
+        # the writer gets the to-do, so its row must say MISSING and name an after-anchor, never PARTIAL
+        rows, rec = self.route("F2 | detail | run | the engine reads input | src/b.py:1\n", "F2 | PARTIAL | \"Plain text.\"\n")
+        self.assertEqual((rows["F2"]["state"], rec["partial"], rec["missing"]), ("MISSING", 0, 1))
+        rec["guide"] = GUIDE
+        row = [l for l in coverage.todo_text("first", rec).split("\n") if l.startswith("- F2 ")][0]
+        self.assertIn("- F2 MISSING detail", row)
+        self.assertIn("| after [A1.aaaa] |", row)
+        self.assertIn('partial, unlocated: guide has "Plain text."', row)
+        self.assertNotIn("PARTIAL", row)
+        self.assertNotIn("edit [", row)
+
     def test_a_missing_fact_is_anchored_after_the_nearest_line_citing_its_file_and_a_range_uses_its_start(self):
         rows, _ = self.route("F1 | core | limit | the limit is five | src/a.py:5\n", "F1 | MISSING | -\n")
         self.assertEqual((rows["F1"]["section"], rows["F1"]["op"], rows["F1"]["anchor"]), ("A4", "new", "A4.dddd"))
