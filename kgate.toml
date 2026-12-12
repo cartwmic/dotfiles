@@ -8,6 +8,10 @@ image  = "ghcr.io/cartwmic/kgate@sha256:f7ea78b1ba79b114d0c0e3ce7ce103aa4a8123c9
 cpu    = 1
 memory = "512Mi"
 memory_limit = "1Gi"
+# TMPDIR on the pod's disk, not a 256Mi memory folder (the default): scripts/check-untested-hunks.py checks out one full
+# copy of the repo (about 30 MB) per worker, and os.cpu_count() in the pod sees the node's 48 CPUs, so it runs 8 workers. Eight copies
+# measured 250 of 256 MiB; one more tracked file and every check failed with "unable to write file". Disk has 50 GB free.
+scratch_tmpfs = false
 
 [tools]
 python3 = "3.14.6"
