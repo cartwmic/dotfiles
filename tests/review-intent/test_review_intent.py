@@ -610,7 +610,6 @@ class ReviewIntent(unittest.TestCase):
     def test_each_record_defect_refuses_with_the_tools_own_text_and_prints_nothing(self):
         heads = {
             "no record": "the PR has no agent record (the principles table, Decisions line and job ids are read from it)",
-            "principles table": "the PR's agent record has no complete principles table (rule ecd63156)",
             "decisions line": "the PR's agent record has no Decisions line (rule ccc6c94b)",
             "decisions ledger": "pr-decisions-check: cartwmic/coordinator#930 FAILED: the Decisions line is missing a decision whose ledger record names this PR:",
         }

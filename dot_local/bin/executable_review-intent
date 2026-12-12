@@ -22,8 +22,7 @@ An id the ledger does not know is an error (exit 1, each id named): fix the cita
 creation why, where `ask 870` needs no `#`, is left out if no such ask exists.)
 For each ask the block also quotes what he wrote in the Other box after answering (his follow-ups), which `ledger show --json` leaves out: they are read from `ledger show ask N --history`.
 Record check (--pr only): before anything is read, the PR's agent record is checked with `pr-body-check OWNER/REPO N --skip-intent-review` (the merge check, minus the review
-that has not happened yet). The run is refused (exit 3, nothing on stdout, pr-body-check's own output on stderr) when that check reports a record defect: no record, no complete
-principles table, no Decisions line, or a Decisions line the ledger does not match. Fix the record, then build the brief. A round is not spent on what a tool already finds.
+that has not happened yet). The run is refused (exit 3, nothing on stdout, pr-body-check's own output on stderr) when that check reports a record defect: no record, no Decisions line, or a Decisions line the ledger does not match. Fix the record, then build the brief. A round is not spent on what a tool already finds.
 Only record defects refuse. The check's other findings (ids or bookkeeping in the description, a Proven section that misses the head, a red or running head run) are printed as a
 note and do not stop the run: a review can still find them useful to see, and some cannot pass until the review is done. If `pr-body-check` is not on PATH (neither desktop profile lacks it; a machine such as Termux does),
 cannot reach GitHub or the ledger, or times out, the run goes on with a warning: a broken tool never blocks a review. --skip-record-check turns the check off.
@@ -531,9 +530,9 @@ def build(texts, asks_given, decisions_given, ledger, approvals=(), linked=(), p
 
 # The first line of each block pr-body-check prints for a defect in the PR's agent record (scripts/pr-body-check.ts problemBlocks; src/ledger/pr-decisions.ts for the last).
 # Every other block it prints is about the description, the commits, the head or its runs: reported, not refused. test_record_heads_match_pr_body_check keeps these in step.
+# The principles table is not one of them: the diff reviewers grade it in the change record (intent item 8), so a builder's table is no reason to refuse here.
 RECORD_HEADS = (
     "the PR has no agent record",
-    "the PR's agent record has no complete principles table",
     "the PR's agent record has no Decisions line",
     "pr-decisions-check:",
 )

@@ -159,10 +159,15 @@ class RecordCheck(unittest.TestCase):
         c = self.check([entry(principles=full())], [entry(rnd=1, principles=[row(1)])])
         self.assertFalse(c["ok"])
 
-    def test_no_reply_in_history_is_skipped_only_there(self):
-        self.assertTrue(self.check([entry(principles=full())], [entry(rnd=1, noReply=True)])["ok"])
-        c = self.check([entry(principles=None, noReply=True)])
+    def test_no_reply_in_history_refuses_too(self):
+        # A no-reply entry has no table, so it refuses; the flag only labels it. Intent item 5: every diff review on the head needs a complete table.
+        c = self.check([entry(principles=full())], [entry(rnd=1, noReply=True)])
         self.assertFalse(c["ok"])
+        self.assertIn("(no reply)", c["reasons"][0])
+        self.assertFalse(self.check([entry(principles=None, noReply=True)])["ok"])
+
+    def test_head_compares_lower_case(self):
+        self.assertTrue(self.check([entry(head="H1", principles=full())], head="h1")["ok"])
 
     def test_history_on_an_older_head_is_ignored(self):
         old = [row(1, "fail", "README.md:2", obligation="o", consequence="c"), row(2), row(3)]
@@ -179,6 +184,40 @@ class RecordCheck(unittest.TestCase):
 
     def test_empty_record_refuses(self):
         self.assertFalse(self.check([])["ok"])
+
+
+class Stage2Rules(unittest.TestCase):
+    def table(self, rows):
+        return run([["checkTable", [rows, SECTIONS, PATHS]]])[0]
+
+    def test_fail_row_with_bad_evidence_still_counts_as_a_fail_row(self):
+        c = self.table([row(1), row(2), row(3, "fail", "/etc/hosts.ts:3", obligation="o", consequence="c")])
+        self.assertIn(3, c["failRows"])
+        self.assertIn(3, c["badEvidence"])
+        self.assertEqual(c["reason"], "incomplete")
+
+    def test_fail_row_with_no_cite_still_counts_as_a_fail_row(self):
+        c = self.table([row(1), row(2), row(3, "fail", "looks wrong", obligation="o", consequence="c")])
+        self.assertIn(3, c["failRows"])
+        self.assertIn(3, c["badEvidence"])
+
+    def test_dot_prefixed_and_backtick_cites_are_accepted(self):
+        got = run([
+            ["citesOf", ["see `dot_t3/workflows/change.ts:42`"]],
+            ["citesOf", [".chezmoiignore:10"]],
+            ["citesOf", [".github/workflows/ci.yml:15"]],
+        ])
+        self.assertEqual(got[0]["files"], [{"path": "dot_t3/workflows/change.ts", "from": 42, "to": 42}])
+        self.assertEqual(got[1]["files"], [{"path": ".chezmoiignore", "from": 10, "to": 10}])
+        self.assertEqual(got[2]["files"], [{"path": ".github/workflows/ci.yml", "from": 15, "to": 15}])
+
+    def test_absolute_and_parent_cites_in_backticks_are_still_bad(self):
+        got = run([["citesOf", ["`/etc/hosts:3`"]], ["citesOf", ["`a/../b.ts:3`"]]])
+        self.assertTrue(got[0]["bad"])
+        self.assertTrue(got[1]["bad"])
+
+    def test_a_bare_word_with_a_number_is_not_a_file(self):
+        self.assertEqual(run([["citesOf", ["step:3 done"]]])[0]["files"], [])
 
 
 if __name__ == "__main__":
