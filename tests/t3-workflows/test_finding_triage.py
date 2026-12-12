@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -624,6 +625,245 @@ class CleanedFixRowsJoinTheRecord(unittest.TestCase):
             self.assertEqual((x["phase"], x["attempt"], x["review_round"], x["head"]), ("fix", 1, 1, out["recordHead"]))
         self.assertEqual(sorted(x["ref"] for x in decisions), sorted(out["recordRefs"]))
         self.assertEqual(sorted(x["outcome"] for x in decisions), ["declined", "declined"])
+
+
+# An ordinary pass prints the same summary and Plane texts as before finding triage. The vote is the only thing that varies:
+# with notes, the notes stay on their own line, without a "Notes:" prefix.
+ALL_PASS_JS = CHANGE_COMMON + r"""
+const vote = __VOTE__;
+runScenario(async () => {
+  scripted({ implement: writes('a.txt'), 'diff-review-neon': vote });
+  const p = changePayload(repo, { name: 'baseline-proof', ownerIntent: 'Compare ordinary passes' });
+  const r = await done(p);
+  same(r.result.outcome, 'completed', 'expected pass');
+  const rec = recordOf(r.result);
+  const clean = (s) => s.replaceAll(r.result.worktreePath, '<tree>').replaceAll(recordFileFor(p.name), '<record>').replaceAll(rec.head.slice(0, 12), '<head>');
+  console.log(JSON.stringify({ summary: clean(r.result.summary), comments: planeTexts(p.planeItem).map(clean) }));
+});
+"""
+
+# The base commit 56dfa7f8d, captured by running this same scenario on it. Only the generated run id differs between runs.
+BASE_ALL_PASS = {
+    "plain": {
+        "summary": "Worktree: <tree> (change/baseline-proof) | Impl: built a.txt | opus: VERDICT: PASS | neon: VERDICT: PASS | Change record: <record>",
+        "comments": [
+            "[plane-lifecycle] run=baseline-proof id=baseline-proof-<id> event=started\nRun baseline-proof-<id> started.",
+            "Run baseline-proof-<id>: intent review published",
+            "Run baseline-proof-<id>: intent approved, building on branch change/baseline-proof",
+            "Run baseline-proof-<id>: diff review round 1: opus PASS, neon PASS",
+            "Run baseline-proof-<id>: completed: all reviewers passed on branch change/baseline-proof at <head>; change record <record>. The item stays In Progress until merge-gate merges the PR.",
+            "[plane-lifecycle] run=baseline-proof id=baseline-proof-<id> event=ended outcome=completed\nRun baseline-proof-<id> ended: completed.",
+        ],
+    },
+    "notes": {
+        "summary": "Worktree: <tree> (change/baseline-proof) | Impl: built a.txt | opus: VERDICT: PASS | neon: VERDICT: PASS\ncheck this separately | Change record: <record>",
+        "comments": [
+            "[plane-lifecycle] run=baseline-proof id=baseline-proof-<id> event=started\nRun baseline-proof-<id> started.",
+            "Run baseline-proof-<id>: intent review published",
+            "Run baseline-proof-<id>: intent approved, building on branch change/baseline-proof",
+            "Run baseline-proof-<id>: diff review round 1: opus PASS, neon PASS",
+            "Run baseline-proof-<id>: completed: all reviewers passed on branch change/baseline-proof at <head>; change record <record>. The item stays In Progress until merge-gate merges the PR.",
+            "[plane-lifecycle] run=baseline-proof id=baseline-proof-<id> event=ended outcome=completed\nRun baseline-proof-<id> ended: completed.",
+        ],
+    },
+}
+
+
+def _normal_run_id(text: str) -> str:
+    return re.sub(r"baseline-proof-[0-9a-f]{8}", "baseline-proof-<id>", text)
+
+
+class AllPassIsByteIdenticalToTheBase(unittest.TestCase):
+    """An all-pass run prints exactly what the base printed: the summary and every Plane comment, with and without reviewer notes."""
+
+    def _run(self, label, vote):
+        out = run_harness(label, ALL_PASS_JS.replace("__VOTE__", json.dumps(vote)))
+        return {"summary": _normal_run_id(out["summary"]), "comments": [_normal_run_id(c) for c in out["comments"]]}
+
+    def test_a_plain_pass_prints_the_base_summary_and_plane_comments(self):
+        got = self._run("all-pass-plain", {"verdict": "pass", "deferrals": [], "findings": [], "notes": ""})
+        self.assertEqual(got, BASE_ALL_PASS["plain"])
+
+    def test_a_pass_with_notes_prints_the_base_summary_with_the_notes_on_their_own_line(self):
+        got = self._run("all-pass-notes", {"verdict": "pass", "deferrals": [], "findings": [], "notes": "check this separately"})
+        self.assertEqual(got, BASE_ALL_PASS["notes"])
+
+
+# The number a Plane progress line gives a diff review: the actual review, counted from one, whatever the fixes and gap repairs before it.
+DIFF_ROUND_RE = re.compile(r"diff review round (\d+): ")
+
+
+def _review_rounds(comments):
+    return [m.group(1) for c in comments for m in [DIFF_ROUND_RE.search(c)] if m]
+
+
+FAIL_THEN_PASS_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] };
+const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'diff-review-neon-f1': PASS,
+  'diff-review-opus-f1': PASS,
+  'fix-review-f1': (n, o, ctx) => {
+    writes('b.txt')(n, o, ctx);
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref) => ({ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'b.txt is written' })) };
+  },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({ outcome: r.result.outcome, comments: planeTexts(p.planeItem) }));
+});
+"""
+
+# The check-in finds a gap and a repair fixes it before any diff review. The first review is still review round 1.
+GAP_FIRST_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1',
+  'fix-gaps-f1': writes('b.txt'),
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) => c.name), comments: planeTexts(p.planeItem) }));
+});
+"""
+
+
+class PlaneReviewRoundCountsActualReviews(unittest.TestCase):
+    def test_an_ordinary_pass_is_review_round_one(self):
+        out = run_harness("round-pass", ALL_PASS_JS.replace("__VOTE__", json.dumps({"verdict": "pass", "deferrals": [], "findings": [], "notes": ""})))
+        self.assertEqual(_review_rounds(out["comments"]), ["1"])
+
+    def test_a_failed_review_then_a_pass_after_a_fix_is_round_one_then_round_two(self):
+        out = run_harness("round-fail-then-pass", FAIL_THEN_PASS_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(_review_rounds(out["comments"]), ["1", "2"])
+
+    def test_a_gap_repair_before_the_first_review_leaves_that_review_at_round_one(self):
+        out = run_harness("round-gap-first", GAP_FIRST_JS)
+        self.assertIn("fix-gaps-f1", out["calls"])
+        self.assertEqual(_review_rounds(out["comments"]), ["1"])
+
+
+# Two unchanged replies in a row. Each one claims a fix it did not make, and declines the other finding with a reason.
+FIXED_CLAIM_NO_EDIT_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const LONG = 'L'.repeat(2500);
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o) => {
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: [
+      { ref: refs[0], outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the check passes' },
+      { ref: refs[1], outcome: 'declined', test: 'useful', section: '', scope: '', reason: LONG + ' first', check: '' },
+    ] };
+  },
+  'fix-review-f2': (n, o) => {
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: [
+      { ref: refs[0], outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the check passes' },
+      { ref: refs[1], outcome: 'declined', test: 'useful', section: '', scope: '', reason: LONG + ' second', check: '' },
+    ] };
+  },
+  'fix-review-f3': () => { throw new Error('a third edit must not run'); },
+});
+script.answer = (name) => (name === 'repair-stop-review-nochange-n1' ? { choice: 'continue', note: '' } : name === 'repair-stop-review-nochange-n2' ? { choice: 'abort' } : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const first = await runAsync('change', p);
+const cuts = () => logRows().filter((x) => x.run === p.name && x.stage === 'input-cut').map((x) => ({ field: x.field, limit: x.limit, original: x.original }));
+const cutRows = cuts();
+const reviewRows = logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => ({ attempt: x.attempt, outstanding: x.outstanding }));
+const stopTitles = asks.filter((a) => a.name.startsWith('repair-stop-review-nochange')).map((a) => a.opts.title);
+const endsFirst = endRows(p.name);
+// Replay the same journal: the history cut is written once, from inside its journaled step.
+const journal = JSON.parse(JSON.stringify(script.journal));
+const agents = JSON.parse(JSON.stringify(script.agentOutcomes));
+script.replayJournal = journal;
+script.agentReplay = agents;
+let second;
+try { second = await runAsync('change', p); } finally { script.replayJournal = null; script.agentReplay = null; }
+dropWorktree(repo, second.result);
+console.log(JSON.stringify({ outcome: first.result.outcome, calls: first.calls.map((c) => c.name), cutRows, cutRowsAfterReplay: cuts(), reviewRows, stopTitles, endRows: endsFirst }));
+});
+"""
+
+
+class UnchangedRepliesKeepOutstandingRefsAndLogTheHistoryCut(unittest.TestCase):
+    def test_a_claimed_fix_with_no_edit_stays_outstanding_on_the_card_and_the_row_and_a_long_history_cut_is_logged_once(self):
+        out = run_harness("finding-triage-outstanding-history", FIXED_CLAIM_NO_EDIT_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1", "fix-review-f2"])
+        # the claimed fix is not a decline: its ref stays outstanding on each unchanged attempt, the declined ref is settled
+        self.assertEqual([len(r["outstanding"]) for r in out["reviewRows"]], [1, 1])
+        self.assertIn(out["reviewRows"][0]["outstanding"][0], out["stopTitles"][0])
+        self.assertNotIn("the reply was not usable", out["stopTitles"][0])
+        # the history held two long reasons, so the copy shown to the card was cut: one input-cut row, and none more after a replay
+        self.assertTrue(any(c["field"] == "triage-history" and c["original"] > 4000 for c in out["cutRows"]), out["cutRows"])
+        self.assertEqual(out["cutRowsAfterReplay"], out["cutRows"])
+
+
+# A review repair whose first attempt leaves its finding unresolved; the churn judge says progress, so the owner is asked whether to go on past the budget (1 ms here).
+BUDGET_HISTORY_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+const REASON = 'a real fix is needed: the guard is missing';
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o) => {
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref) => ({ ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: REASON, check: '' })) };
+  },
+  'fix-review-f2': () => { throw new Error('the owner stopped the repair: no second edit'); },
+});
+queueChurn('progress');
+script.answer = (name) => (name.startsWith('repair-budget-review') ? { choice: 'abort' } : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await runAsync('change', p);
+const cards = asks.filter((a) => a.name.startsWith('repair-budget-review'));
+const title = cards.length ? cards[0].opts.title : '';
+const marker = '\n--- private reasons (not for notices) ---\n';
+const at = title.indexOf(marker);
+console.log(JSON.stringify({ outcome: r.result.outcome, calls: r.calls.map((c) => c.name), budgetCards: cards.map((a) => a.name), publicPart: at < 0 ? title : title.slice(0, at), privatePart: at < 0 ? '' : title.slice(at + marker.length) }));
+dropWorktree(repo, r.result);
+});
+"""
+
+# A reviewer's notes reach the change record beside its vote, on an ordinary run that passes.
+NOTES_RECORD_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+  scripted({ implement: writes('a.txt'), 'diff-review-neon': { verdict: 'pass', findings: [], notes: 'check this separately', deferrals: [] } });
+  const p = changePayload(repo, { name: 'notes-record', ownerIntent: 'Keep the reviewers notes in the record' });
+  const r = await done(p);
+  const rec = recordOf(r.result);
+  console.log(JSON.stringify({ outcome: r.result.outcome, notes: rec.reviews.map((x) => [x.name, x.notes]) }));
+});
+"""
+
+
+class BudgetCardCarriesEarlierAttemptsBehindTheMarker(unittest.TestCase):
+    def test_the_review_budget_card_keeps_earlier_attempts_behind_the_private_marker_and_they_clear_nothing(self):
+        out = run_harness("finding-triage-budget-history", BUDGET_HISTORY_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["budgetCards"], ["repair-budget-review-nochange-f1"])
+        self.assertNotIn("Earlier attempts", out["publicPart"])
+        self.assertIn("Earlier attempts (non-binding", out["privatePart"])
+        self.assertIn("- fix 1 at ", out["privatePart"])
+        self.assertIn("(review round 1)", out["privatePart"])
+        self.assertNotIn("fix-review-f2", out["calls"])
+
+
+class ReviewRecordKeepsEachReviewersNotes(unittest.TestCase):
+    def test_the_change_record_keeps_a_reviewers_notes_beside_its_vote(self):
+        out = run_harness("record-keeps-notes", NOTES_RECORD_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertIn(["neon", "check this separately"], out["notes"])
 
 
 if __name__ == "__main__":
