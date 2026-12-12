@@ -27,6 +27,8 @@ class TestSuiteListFormat(unittest.TestCase):
         self.assertEqual(got.returncode, 1, got.stderr)
         self.assertIn("line 2: not a suite folder", got.stderr)
         self.assertIn("no such folder", got.stderr)
+        for number in (6, 7, 8):   # an absolute path, "..", and a path that climbs out and back in
+            self.assertIn("line %d: not a suite folder" % number, got.stderr)
 
     def test_plain_output_of_a_fixture_repo_passes(self):
         fixture = PlainFixture

@@ -13,6 +13,7 @@ CI_LINUX = """#!/bin/sh
 set -eu
 python3 scripts/ci-par.py \\
   tests/alpha \\
+  tests/t3-workflows \\
   --per-test tests/heavy \\
   'dot_local/x/tests:test_*.py' \\
   tests/agent-desktop \\
@@ -41,11 +42,13 @@ class PlainFixture(unittest.TestCase):
         for name in ("test-changed", "check-untested-hunks.py", "commit_range.py"):
             shutil.copy(REPO / "scripts" / name, root / "scripts" / name)
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
-        (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 99\n")
+        (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 99\ntests/t3-workflows 99\n")
         files = {
             "tests/alpha/test_alpha.py": PASS, "tests/alpha/data.txt": "a\n",
             "tests/heavy/test_heavy.py": PASS,
             "tests/beta/test_beta.py": PASS,
+            "tests/t3-workflows/test_t3.py": PASS + "# reads dot_t3/workflows/change.ts\n",
+            "dot_t3/workflows/change.ts": "export {};\n",
             "tests/agent-desktop/test_ad.py": PASS,
             "tests/kgate/test_k.py": PASS,
             "tests/support/shared_lib.py": "X = 1\n",
@@ -127,6 +130,21 @@ class TestPlain(PlainFixture):
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(got.stdout, "tests/alpha\ntests/beta\n")
 
+    def test_t3_workflows_is_not_slow_skipped_when_a_workflow_file_changes(self):
+        self.change("dot_t3/workflows/change.ts", "export const x = 1;\n")
+        self.change("tests/alpha/data.txt", "e\n")
+        got = self.plain()
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(got.stdout, "tests/alpha\ntests/t3-workflows\n")
+        self.assertNotIn("slow-skipped: tests/t3-workflows", got.stderr)
+
+    def test_slow_t3_workflows_is_skipped_when_no_workflow_file_changes(self):
+        self.change("tests/t3-workflows/test_t3.py", PASS + "# edit\n")
+        self.change("tests/alpha/data.txt", "f\n")
+        got = self.plain()
+        self.assertEqual(got.stdout, "tests/alpha\n")
+        self.assertIn("slow-skipped: tests/t3-workflows (99 s)", got.stderr)
+
     def test_unmeasured_is_listed_and_named(self):
         self.change("tests/heavy/test_heavy.py", PASS + "# edit\n")
         got = self.plain()
@@ -160,6 +178,31 @@ class TestCommands(unittest.TestCase):
         got = self.commands("tests/agent-desktop")
         self.assertEqual((got.returncode, got.stdout), (2, ""))
         self.assertEqual(got.stderr.strip(), "refused: only-full tests/agent-desktop")
+
+    def test_a_pool_folder_with_no_group_is_refused_not_printed_empty(self):
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        spec = importlib.util.spec_from_loader("test_changed_mod", SourceFileLoader("test_changed_mod", str(REPO / "scripts/test-changed")))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.ci_par_groups = lambda text: []   # the second parser drifts and finds no groups
+        import contextlib
+        import io
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            code = mod.commands_mode(["dot_local/share/session-recap"])
+        self.assertEqual((code, out.getvalue()), (2, ""))
+        self.assertEqual(err.getvalue().strip(), "refused: no-group dot_local/share/session-recap")
+
+    def test_the_two_parsers_agree_on_this_repos_pool(self):
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        spec = importlib.util.spec_from_loader("test_changed_mod2", SourceFileLoader("test_changed_mod2", str(REPO / "scripts/test-changed")))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        text = (REPO / "scripts/ci-linux.sh").read_text()
+        suites, _ = mod.ci_commands(text)
+        self.assertEqual({name for name, _ in mod.ci_par_groups(text)}, set(suites))
 
     def test_non_pool_folder_refused(self):
         got = self.commands("tests/kgate")

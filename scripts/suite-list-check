@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """suite-list-check [--root DIR]: reads a suite list on stdin, one suite folder per line, and exits 0 only if it is one. A line passes when it
-matches ^[A-Za-z0-9_./-]+$ and names a folder under the root (this repo, or DIR). A blank line, other text or a missing folder exits 1 and names the
-line on stderr. This is the shared contract: `scripts/test-changed --plain` produces the list and `test-ledger --suites` reads it."""
+matches ^[A-Za-z0-9_./-]+$ and names a folder under the root (this repo, or DIR). A blank line, other text, an absolute path, a "." or ".." segment
+or a missing folder exits 1 and names the line on stderr. This is the shared contract: `scripts/test-changed --plain` produces the list and `test-ledger --suites` reads it."""
 import re
 import sys
 from pathlib import Path
@@ -17,7 +17,7 @@ def check(text, root=ROOT):
         return ["empty list"]
     problems = []
     for number, line in enumerate(lines, 1):
-        if not LINE.match(line):
+        if not LINE.match(line) or line.startswith("/") or any(part in ("", ".", "..") for part in line.split("/")):
             problems.append("line %d: not a suite folder: %r" % (number, line))
         elif not (root / line).is_dir():
             problems.append("line %d: no such folder: %s" % (number, line))

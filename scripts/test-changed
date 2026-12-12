@@ -372,10 +372,14 @@ def commands_mode(folders):
         if folder not in suites:
             print("refused: not-pool %s" % folder, file=sys.stderr)
             return 2
+    lines = []
     for folder in folders:
-        for name, args in groups:
-            if name == folder:
-                print("%s\t%s" % (folder, "scripts/ci-suite " + " ".join(shlex.quote(a) for a in args)))
+        found = [args for name, args in groups if name == folder]
+        if not found:   # a pool folder with no group would print nothing and exit 0: a selected suite that runs no tests
+            print("refused: no-group %s" % folder, file=sys.stderr)
+            return 2
+        lines += ["%s\t%s" % (folder, "scripts/ci-suite " + " ".join(shlex.quote(a) for a in args)) for args in found]
+    print("\n".join(lines))
     return 0
 
 
