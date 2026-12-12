@@ -25,12 +25,13 @@ With --open-prs, when the pins are behind the host, it opens one PR per repo tha
     (so a run that failed half way is finished by the next run); it refuses (exit 4) only when every repo that is behind already has its PR;
   - it never downgrades: if a pin is newer than the host's T3, it says so and opens nothing;
   - the dotfiles PR is a shared-bar change, so it goes through the same route as any other: it files an issue (`issue-open`, label `change`), makes a Plane item in the AGENT
-    project (`plane-item create`), opens the PR with `Closes #<issue>` first and `Plane: <item>` last, and starts the adopt `change` run for it (`t3 workflow start change`,
+    project (`plane-item create`), opens the PR with `Closes #<issue>` first and `Plane: <item>` last, and starts the adopt `change` run for it once (`t3 workflow start change`,
     key `t3-pin-<version>-<PR number>`, notices to the coordinator thread the environment names). It prints the run id. The run stops at its intent gate for the owner; the merge gate follows.
     The run needs the branch as a local branch, checked out clean in a worktree at its head, so the script keeps it that way (under $XDG_STATE_HOME/t3-pin-check/worktrees/)
-    and leaves it for you to remove after the merge (`git worktree remove <path>`). What it made is saved in $XDG_STATE_HOME/t3-pin-check/open-prs-<version>.json (issue, Plane item,
-    PR, run). If `gh pr create` fails, the next --open-prs run reuses that issue and item instead of making a second set. If the run does not start, the PR stays open, the exit is 3
-    and the message names the PR; the next --open-prs run sees the PR open with no run, checks the branch out again and starts the run (it is not counted as done).
+    and leaves it for you to remove after the merge (`git worktree remove <path>`).
+    One pass, no retry, nothing overwritten. If a step fails, the script stops (exit 3) with "NOT COMPLETE" or "NOT STARTED" and names everything made so far (branch, issue, Plane item,
+    PR); a run that ends at once or is refused (completed, failed, cancelled, error, stopped, skipped, or an adopt-* outcome) is "NOT STARTED", not a started run. A kept worktree, a local branch
+    or an origin branch of the same name stops it before it changes anything. A later --open-prs run sees an open PR as done, so it does not start a missing run: do that by hand.
 --dry-run prints each diff and PR body and pushes, files, makes and starts nothing. Each PR is made in a fresh worktree of origin/main, so a dirty checkout is not touched. The PR description says what changes, why, how it was checked and the risk. The design-principles table
 and the Decisions line go in each PR's agent record (`pr-record path REPO#N`, the budget-steward PR included), which the merge checks read; a dry run prints the record too.
 
@@ -356,71 +357,10 @@ def open_bump_steward(api, token, version):
     return [p["html_url"] for p in prs if is_bump(version, p["head"]["ref"])]
 
 
-def worktrees_of(repo):
-    """[(path, branch or None)] for every worktree of repo, from `git worktree list --porcelain`."""
-    found, path, branch = [], None, None
-    for line in git(repo, "worktree", "list", "--porcelain").stdout.splitlines() + [""]:
-        if line.startswith("worktree "):
-            path = line[len("worktree "):]
-        elif line.startswith("branch refs/heads/"):
-            branch = line[len("branch refs/heads/"):]
-        elif not line and path:
-            found.append((path, branch))
-            path, branch = None, None
-    return found
-
-
 def drop_worktree(repo, path):
     git(repo, "worktree", "remove", "--force", path, check=False)
     shutil.rmtree(path, ignore_errors=True)
     git(repo, "worktree", "prune", check=False)
-
-
-def clear_kept(repo, path, branch):
-    """Makes `path` free for the bump branch's kept worktree, and deletes only what is ours and has nothing to lose: an earlier kept worktree at `path` that is clean.
-    It stops, and removes nothing, when the branch is checked out anywhere else (the primary checkout included), when the kept worktree has uncommitted changes, or when
-    `path` holds something that is not a worktree of this repo."""
-    path = Path(path).resolve()
-    listed = worktrees_of(repo)
-    primary = Path(listed[0][0]).resolve()
-    git(repo, "fetch", "-q", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch), check=False)
-    safe = [r for r in ("origin/" + branch, "origin/main") if git(repo, "rev-parse", "--verify", "-q", r, check=False).returncode == 0]
-
-    def unique_commits(where, ref):
-        """True when `ref` (read in `where`) has a commit that neither origin/<branch> nor origin/main holds and that this script did not make: removing or resetting it
-        would lose someone's work. A commit counts as ours only when its exact id was recorded when the script made it (record_generated); an amended commit has a new id,
-        so it is not ours. When git or the record cannot be read, nothing counts as ours."""
-        if git(where, "rev-parse", "--verify", "-q", ref, check=False).returncode:
-            return False
-        listed = git(where, "rev-list", ref, "--not", *safe, check=False)
-        ours = generated_commits(branch)
-        if listed.returncode or ours is None:
-            return True
-        return any(c not in ours for c in listed.stdout.split())
-
-    if unique_commits(repo, "refs/heads/" + branch):
-        raise Stop(EXIT_NOT_READ, "the local branch %s has commits that are not on origin; nothing was removed or reset. Push them or move them to another branch, then run again" % branch)
-    if (path / ".git").exists() and unique_commits(path, "HEAD"):
-        raise Stop(EXIT_NOT_READ, "the kept worktree %s has commits that are not on origin; nothing was removed. Push them or move them to another branch, then run again" % path)
-    for held, held_branch in listed:
-        here = Path(held).resolve()
-        if here != path:
-            if held_branch == branch:
-                raise Stop(EXIT_NOT_READ, "%s is checked out at %s%s; this script keeps it at %s and will not remove another checkout. Move that checkout off the branch and run again" % (
-                    branch, here, " (the primary checkout)" if here == primary else "", path))
-            continue
-        if here == primary:
-            raise Stop(EXIT_NOT_READ, "the kept worktree path %s is the primary checkout; nothing was removed" % here)
-        if here.exists():
-            if git(here, "status", "--porcelain").stdout.strip():
-                raise Stop(EXIT_NOT_READ, "the kept worktree %s has uncommitted changes; nothing was removed. Commit or discard them, or remove the worktree, and run again" % here)
-            if git(repo, "worktree", "remove", str(here), check=False).returncode:
-                raise Stop(EXIT_NOT_READ, "git would not remove the kept worktree %s; nothing was forced" % here)
-    git(repo, "worktree", "prune", check=False)
-    if path.exists():
-        if not path.is_dir() or any(path.iterdir()):
-            raise Stop(EXIT_NOT_READ, "%s exists and is not a worktree of %s; nothing was removed" % (path, repo))
-        path.rmdir()
 
 
 class Worktree:
@@ -448,28 +388,15 @@ class Worktree:
         return False
 
 
-def push_bump(path, branch):
-    """Pushes the new commit to origin/<branch> without overwriting anything it cannot prove it made. A branch that is not there is created by a normal push. A branch that is
-    there is replaced only when its head is a commit this script recorded (an earlier bump that was closed), and only if it is still that commit when the push lands
-    (`--force-with-lease` with that exact id). Any other head is someone else's work: the script stops and leaves it."""
-    found = git(path, "ls-remote", "origin", "refs/heads/" + branch).stdout.split()
-    if not found:
-        git(path, "push", "-q", "origin", "HEAD:refs/heads/" + branch)
-        return
-    head, ours = found[0], generated_commits(branch)
-    if ours is None or head not in ours:
-        raise Stop(EXIT_NOT_READ, "origin already has %s at %s, which this script did not make (or cannot show it made); nothing was overwritten. Use or remove that branch, then run again" % (branch, head[:12]))
-    git(path, "push", "-q", "--force-with-lease=refs/heads/%s:%s" % (branch, head), "origin", "HEAD:refs/heads/" + branch)
-
-
 def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_at=None):
     """Commit the edit on t3-pin/<version> in a fresh worktree of origin/main and push it. Returns the branch. A dry run prints the diff and pushes nothing.
-    With keep_at the branch stays checked out, clean, in a worktree there (an adopt run needs both); without it the worktree and the local branch are removed."""
+    With keep_at (the dotfiles PR) the branch stays checked out, clean, in a worktree there (an adopt run needs both), and nothing that already exists is touched: a kept
+    worktree at that path, a local branch of that name or a branch of that name on origin stops the script with the reason. Without keep_at the worktree and local branch are removed."""
     branch = bump_branch(version)
     if dry_run:
         keep_at = None  # a dry run only reads: it never touches a kept worktree
-    if keep_at:
-        clear_kept(repo, keep_at, branch)
+    if keep_at and Path(keep_at).exists():
+        raise Stop(EXIT_NOT_READ, "%s already exists; nothing was removed or changed. Remove it (`git worktree remove`), then run again" % keep_at)
     with Worktree(repo, keep_at) as wt:
         target = wt.path / file
         before = target.read_text()
@@ -480,11 +407,16 @@ def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_a
         if dry_run:
             print(git(wt.path, "diff", "--", file).stdout, end="")
             return branch
-        git(wt.path, "switch", "-q", "-C", branch)
-        git(wt.path, "add", file)
-        git(wt.path, "commit", "-q", "-m", title + "\n\n" + extra)
-        record_generated(branch, git(wt.path, "rev-parse", "HEAD").stdout)
-        push_bump(wt.path, branch)
+        git(wt.path, "switch", "-q", "-c" if keep_at else "-C", branch)  # -c refuses a branch that exists: it is never reset
+        try:
+            git(wt.path, "add", file)
+            git(wt.path, "commit", "-q", "-m", title + "\n\n" + extra)
+            git(wt.path, "push", "-q", *(() if keep_at else ("--force",)), "origin", "HEAD:refs/heads/" + branch)  # a kept branch is pushed plainly: origin's own branch is never replaced
+        except Stop:
+            if keep_at:
+                git(wt.path, "switch", "-q", "--detach", "origin/main", check=False)
+                git(repo, "branch", "-D", branch, check=False)  # the branch this call just made, whose commit never reached origin
+            raise
         if keep_at:
             wt.keep = True
             return branch
@@ -508,52 +440,9 @@ def state_root():
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "t3-pin-check"
 
 
-def generated_path():
-    return state_root() / "generated-commits.txt"
-
-
-def record_generated(branch, commit):
-    """Writes down the exact id of a commit this script just made, before it is pushed. Only a commit named here counts as ours: a trailer in the message does not, because
-    `git commit --amend` keeps the message while the commit becomes someone's work."""
-    path = generated_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write("%s %s\n" % (branch, commit.strip()))
-
-
-def generated_commits(branch):
-    """The ids recorded for `branch`. None when the file cannot be read: with no proof of what is ours, nothing counts as ours."""
-    try:
-        lines = generated_path().read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return set()
-    except (OSError, ValueError):
-        return None
-    return {line.split(" ", 1)[1] for line in lines if line.startswith(branch + " ")}
-
-
 def worktree_at(branch):
     """Where the dotfiles bump branch is kept checked out for its adopt run."""
     return state_root() / "worktrees" / re.sub(r"[^A-Za-z0-9.]+", "-", branch).strip("-")
-
-
-def open_state_path(host):
-    return state_root() / ("open-prs-%s.json" % re.sub(r"[^A-Za-z0-9.]+", "-", host).strip("-"))
-
-
-def load_open_state(host):
-    """What an earlier --open-prs run for this host made: the issue, the Plane item, the PR and the adopt run. A rerun reuses it instead of making a second set."""
-    try:
-        found = json.loads(open_state_path(host).read_text(encoding="utf-8"))
-        return found if isinstance(found, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def save_open_state(host, record):
-    path = open_state_path(host)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def file_issue(slug, title, body):
@@ -609,8 +498,12 @@ def adopt_input(source, slug, number, plane_item, host, branch, old=None):
             "commentSync": {"pr": "%s#%d" % (slug, number)}}
 
 
+ENDED_RUN_STATUSES = ("completed", "failed", "cancelled", "error", "stopped", "skipped")  # a run in any of these has ended: T3's own list (stalled-items.ts ENDED_STATUSES) and "error"
+
+
 def start_adopt_run(source, slug, number, plane_item, host, branch, old=None):
-    """Starts the adopt `change` run for the PR and returns its run id; the PR is not merged until that run and the merge gate pass."""
+    """Starts the adopt `change` run for the PR once and returns its run id; the PR is not merged until that run and the merge gate pass. There is no retry: a run that ended
+    at once, or that was refused, is a Stop that says so."""
     payload = json.dumps(adopt_input(source, slug, number, plane_item, host, branch, old))
     key = "t3-pin-%s-%d" % (re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), number)
     out = run(["t3", "workflow", "start", "change", "--key", key, "--json", "--input", payload]).stdout
@@ -619,12 +512,14 @@ def start_adopt_run(source, slug, number, plane_item, host, branch, old=None):
         run_id = started["runId"]
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Stop(EXIT_NOT_READ, "t3 workflow start change did not print a run id: %r" % out[-200:])
-    result = started.get("result") if isinstance(started, dict) else None
+    result = started.get("result")
     outcome = result.get("outcome") if isinstance(result, dict) else None
-    # A run id is not a started run: an adopt run that cannot start (adopt-not-rebased, adopt-dirty-worktree, adopt-head-moved) ends at once, completed, with the reason as its outcome.
-    if started.get("status") in ("completed", "failed", "cancelled", "error") or (isinstance(outcome, str) and outcome.startswith("adopt-")):
+    status = started.get("status")
+    # A run id is not a started run: an adopt run that cannot start (adopt-not-rebased, adopt-dirty-worktree, adopt-head-moved) ends at once, completed, with the reason as its outcome,
+    # and a run can also come back stopped or skipped. Anything that is not plainly live is not started.
+    if not isinstance(status, str) or status in ENDED_RUN_STATUSES or (isinstance(outcome, str) and outcome.startswith("adopt-")):
         reason = (result.get("summary") if isinstance(result, dict) else None) or started.get("detail") or ""
-        raise Stop(EXIT_NOT_READ, "adopt run %s ended at once (%s %s): %s" % (run_id, started.get("status"), outcome or "no outcome", str(reason)[:300]))
+        raise Stop(EXIT_NOT_READ, "adopt run %s did not start (status %s, outcome %s): %s" % (run_id, status, outcome or "none", str(reason)[:300]))
     return str(run_id)
 
 
@@ -647,85 +542,42 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_
     if dry_run:
         return ("(dry run) would file an issue, make a Plane item in %s, open dotfiles PR %r from %s (first line `Closes #<issue>`, last line `Plane: <item>`), and start "
                 "the adopt `change` run for it\n%s\nand write its agent record:\n%s" % (PLANE_PROJECT, title, branch, shared, record_text(BUMP_DECISIONS)))
-    record = load_open_state(host)
-    if record.get("pr"):  # an earlier bump for this host reached a PR that is no longer open (an open one is resumed, not remade), so start over
-        record = {}
-    if "issue" not in record:
-        record["issue"] = file_issue(slug, title, issue_body(pin["version"], host))
-        save_open_state(host, record)
-        log("open-prs", "dotfiles bump %s: filed issue #%d" % (host, record["issue"]))
-    if "item" not in record:
-        record["item"] = make_plane_item(title, "Pin bump to T3 %s. Opened by t3_pin_check.py --open-prs; merged through the adopt change run and the merge gate." % host)
-        save_open_state(host, record)
-        log("open-prs", "dotfiles bump %s: made Plane item %s" % (host, record["item"]))
-    issue, item = record["issue"], record["item"]
-    body = "Closes #%d\n\n%s\nPlane: %s\n" % (issue, shared, item)
-    handle = write_temp(body)
-    try:
-        url = run(["gh", "pr", "create", "--repo", slug, "--base", "main", "--head", branch, "--title", title, "--body-file", handle]).stdout.strip()
-    except Stop as stop:
-        log("open-prs", "dotfiles bump %s: PR not opened; kept issue #%d and Plane %s for the next run" % (host, issue, item))
-        raise Stop(stop.code, "%s. Issue #%d and Plane item %s are kept; the next --open-prs run reuses them." % (stop, issue, item))
-    finally:
-        os.unlink(handle)
-    url = url.splitlines()[-1]
+    # One pass, no retry. Each step that works is written down in `made`; a step that fails stops the script with everything made so far named, so a person can finish by hand.
+    made = ["branch %s (pushed; kept checked out at %s)" % (branch, keep_at)]
+
+    def step(name, action):
+        try:
+            return action()
+        except Stop as stop:
+            log("open-prs", "dotfiles bump %s: %s failed: %s" % (host, name, stop))
+            raise Stop(stop.code, "NOT COMPLETE: %s failed: %s. Made so far: %s. The script does not retry; finish by hand, or remove these and run it again." % (name, stop, "; ".join(made)))
+
+    issue = step("filing the issue", lambda: file_issue(slug, title, issue_body(pin["version"], host)))
+    made.append("issue #%d" % issue)
+    log("open-prs", "dotfiles bump %s: filed issue #%d" % (host, issue))
+    item = step("making the Plane item", lambda: make_plane_item(title, "Pin bump to T3 %s. Opened by t3_pin_check.py --open-prs; merged through the adopt change run and the merge gate." % host))
+    made.append("Plane item %s" % item)
+    log("open-prs", "dotfiles bump %s: made Plane item %s" % (host, item))
+
+    def create_pr():
+        handle = write_temp("Closes #%d\n\n%s\nPlane: %s\n" % (issue, shared, item))
+        try:
+            return run(["gh", "pr", "create", "--repo", slug, "--base", "main", "--head", branch, "--title", title, "--body-file", handle]).stdout.strip().splitlines()[-1]
+        finally:
+            os.unlink(handle)
+
+    url = step("opening the PR", create_pr)
     number = int(url.rsplit("/", 1)[1])
-    record.update({"pr": url, "number": number})
-    save_open_state(host, record)
-    write_record("%s#%d" % (slug.split("/")[1], number), BUMP_DECISIONS)
-    return launch_adopt_run(source, slug, host, branch, record, log, pin["version"])
-
-
-def launch_adopt_run(source, slug, host, branch, record, log, old=None):
-    """Starts the adopt run for the PR in the state record and keeps its id there. The branch is checked out, clean, at keep_at: the run needs that."""
-    url, issue, item = record["pr"], record["issue"], record["item"]
+    made.append("PR %s" % url)
+    step("writing the agent record", lambda: write_record("%s#%d" % (slug.split("/")[1], number), BUMP_DECISIONS))
     try:
-        run_id = start_adopt_run(source, slug, record["number"], item, host, branch, old)
+        run_id = start_adopt_run(source, slug, number, item, host, branch, pin["version"])
     except Stop as stop:
-        log("open-prs", "dotfiles bump %s: PR %s is open but its adopt run did not start" % (host, url))
-        raise Stop(stop.code, "the dotfiles PR is open (%s, issue #%d, Plane %s) but its adopt run did not start: %s. The next --open-prs run starts it (the branch is kept "
-                              "checked out at %s)." % (url, issue, item, stop, worktree_at(branch)))
-    record["run"] = run_id
-    save_open_state(host, record)
+        log("open-prs", "dotfiles bump %s: PR %s is open but its adopt run did not start: %s" % (host, url, stop))
+        raise Stop(stop.code, "NOT STARTED: the dotfiles PR %s is open (issue #%d, Plane %s) but its adopt run did not start: %s. The script does not retry, and a later --open-prs "
+                              "run sees the PR as open and does nothing, so start the run by hand (`t3 workflow start change`; the branch stays checked out at %s)." % (url, issue, item, stop, keep_at))
     log("open-prs", "dotfiles bump %s: adopt run %s started for %s" % (host, run_id, url))
-    return "%s (issue #%d, Plane %s, adopt run %s; the branch stays checked out at %s until the merge: remove it then with `git worktree remove`)" % (
-        url, issue, item, run_id, worktree_at(branch))
-
-
-def bring_up_to_date(path, branch):
-    """The adopt run needs the branch to hold everything on origin/main. When main has moved since the branch was made, merge it in (a normal merge and a normal push: no
-    history is rewritten, and the PR squashes anyway). A conflict stops the run with nothing changed."""
-    git(path, "fetch", "-q", "origin", "main")
-    if git(path, "merge-base", "--is-ancestor", "origin/main", "HEAD", check=False).returncode == 0:
-        return
-    merged = git(path, "-c", "user.name=t3_pin_check", "-c", "user.email=t3-pin-check@localhost", "merge", "-q", "--no-edit", "-m",
-                 "Merge origin/main into %s" % branch, "origin/main", check=False)
-    if merged.returncode:
-        git(path, "merge", "--abort", check=False)
-        raise Stop(EXIT_NOT_READ, "origin/main moved and does not merge into %s cleanly; nothing was changed. Close the PR and run again to make a new one" % branch)
-    record_generated(branch, git(path, "rev-parse", "HEAD").stdout)
-    git(path, "push", "-q", "origin", "HEAD:refs/heads/" + branch)
-
-
-def resume_dotfiles_run(source, slug, host, url, old, dry_run, log):
-    """The dotfiles PR is open but its adopt run never started (the run failed to start, or the PR was made and its answer was lost): check its branch out again, clean, and start the run."""
-    record, branch = load_open_state(host), bump_branch(host)
-    if dry_run:
-        return "(dry run) would start the adopt run for the open PR %s" % url
-    record.update({"pr": url, "number": int(url.rsplit("/", 1)[1])})
-    save_open_state(host, record)
-    write_record("%s#%d" % (slug.split("/")[1], record["number"]), BUMP_DECISIONS)  # the first run may have died before it wrote the record; an existing one is never overwritten
-    git(source, "fetch", "-q", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch))
-    keep_at = worktree_at(branch)
-    kept = [b for p, b in worktrees_of(source) if Path(p).resolve() == keep_at.resolve()]
-    reuse = (kept == [branch] and not git(keep_at, "status", "--porcelain").stdout.strip()
-             and git(keep_at, "rev-parse", "HEAD").stdout == git(source, "rev-parse", "origin/" + branch).stdout)
-    if not reuse:
-        clear_kept(source, keep_at, branch)
-        keep_at.parent.mkdir(parents=True, exist_ok=True)
-        git(source, "worktree", "add", "-q", "-B", branch, keep_at, "origin/" + branch)
-    bring_up_to_date(keep_at, branch)
-    return launch_adopt_run(source, slug, host, branch, record, log, old)
+    return "%s (issue #%d, Plane %s, adopt run %s; the branch stays checked out at %s until the merge: remove it then with `git worktree remove`)" % (url, issue, item, run_id, keep_at)
 
 
 def open_steward_pr(repo, api, token, host, pin, sums, dry_run=False):
@@ -762,10 +614,7 @@ def open_prs(args, host, pins, report, log):
     already = {"dotfiles": open_bump_dotfiles(slug, host), "steward": open_bump_steward(api, token, host)}
     # Decide per repo. A repo that already has its open bump PR for this version is done (a half-finished earlier run leaves exactly that); a repo that is
     # behind and has none gets one. Only when every behind repo already has its PR is there nothing to do, and that is the refusal (exit 4).
-    saved = load_open_state(host)
-    # Its PR is open and an earlier run of this script made the issue and item for it but never started its adopt run. That covers a failed start and a PR made whose answer was lost. A PR opened by hand has no saved issue: it is done.
-    resumable = bool(already["dotfiles"]) and bool(saved.get("issue") and saved.get("item")) and not saved.get("run")
-    states = {r: "PR open %s" % already[r][0] for r in todo if already[r] and not (r == "dotfiles" and resumable)}
+    states = {r: "PR open %s" % already[r][0] for r in todo if already[r]}
     missing = [r for r in ("steward", "dotfiles") if r in todo and r not in states]
     if not missing:
         summary = "; ".join("%s: %s" % (r, states[r]) for r in sorted(states))
@@ -775,8 +624,7 @@ def open_prs(args, host, pins, report, log):
     # The Gitea call needs a token from the credential helper, so it goes first: a failure there leaves no GitHub PR. If the GitHub call then fails, the next run
     # sees the steward PR as done and opens only the dotfiles one. Each result is printed as soon as it exists, so a later failure does not hide it.
     openers = {"steward": lambda: open_steward_pr(args.steward_repo, api, token, host, pins["steward"], sums, args.dry_run),
-               "dotfiles": (lambda: resume_dotfiles_run(args.dotfiles_source, slug, host, already["dotfiles"][0], pins["dotfiles"]["version"], args.dry_run, log)) if resumable
-               else (lambda: open_dotfiles_pr(args.dotfiles_source, slug, host, pins["dotfiles"], sums, args.dry_run, log))}
+               "dotfiles": lambda: open_dotfiles_pr(args.dotfiles_source, slug, host, pins["dotfiles"], sums, args.dry_run, log)}
     for repo in missing:
         url = openers[repo]()
         states[repo] = ("would open: " if args.dry_run else "opened ") + url

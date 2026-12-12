@@ -212,6 +212,14 @@ if args[:1] == ["workflow"]:
     forced = os.path.join(d, "fake-refuse")  # a test names the outcome the run should end with
     if os.path.exists(forced):
         refuse(open(forced).read().strip(), "refused by the test")
+    forced_status = os.path.join(d, "fake-status")  # a test names the status the run comes back in ("-" for none)
+    if os.path.exists(forced_status):
+        status = open(forced_status).read().strip()
+        run = {"runId": "run-ended", "workflow": "change"}
+        if status != "-":
+            run["status"] = status
+        print(json.dumps({"run": run, "steps": []}))
+        sys.exit(0)
     head = git("rev-parse", "--verify", "refs/heads/" + branch)
     if head.returncode:
         refuse("adopt-failed", "%s is not a local branch of %s" % (branch, repo))
@@ -597,45 +605,16 @@ class OpenPrs(Case):
         self.assertIn("[t3Pin]", intent)
         self.assertIn("unless it is already newer", intent)
 
-    def test_a_failed_pr_create_keeps_the_issue_and_item_and_the_next_run_reuses_them(self):
+    def test_a_failed_pr_create_stops_loudly_names_what_was_made_and_retries_nothing(self):
         (self.dir / "gh-fail").write_text("")
-        r1 = self.run_check("--open-prs")
-        self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
-        self.assertIn("#77", r1.stderr)
-        self.assertIn("AGENT-300", r1.stderr)
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item"])
-        (self.dir / "gh-fail").unlink()
-        r2 = self.run_check("--open-prs")
-        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"], "no second issue and no second Plane item")
-        self.assertTrue(self.gh_create_body().startswith("Closes #77\n"))
-        self.assertTrue(self.gh_create_body().rstrip().endswith("Plane: AGENT-300"))
-        self.assertEqual(self.adopt_payload()["planeItem"], "AGENT-300")
-
-    def test_a_pr_whose_run_did_not_start_gets_its_run_on_the_next_run_and_no_second_pr_issue_or_item(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        r1 = self.run_check("--open-prs")
-        self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
-        self.assertIn("next --open-prs run starts it", r1.stderr)
-        (self.dir / "fake-fail-t3").unlink()
-        r2 = self.run_check("--open-prs")
-        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-        self.assertIn("adopt run run-abc123", r2.stdout)
-        self.assertEqual(len(self.creates()), 1, "one PR only")
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3", "t3"])
-        self.assertEqual(self.adopt_payload()["commentSync"], {"pr": "cartwmic/dotfiles#100"})
-        r3 = self.run_check("--open-prs")  # the run is started now: the PR is done
-        self.assertEqual(r3.returncode, 4, r3.stdout + r3.stderr)
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3", "t3"])
-
-    def test_a_dry_run_does_not_start_a_pending_run(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        self.run_check("--open-prs")
-        (self.dir / "fake-fail-t3").unlink()
-        before = self.fake_calls()
-        r = self.run_check("--open-prs", "--dry-run")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.fake_calls(), before)
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("NOT COMPLETE", r.stderr)
+        self.assertIn("opening the PR failed", r.stderr)
+        for made in ("issue #77", "Plane item AGENT-300", "branch " + branch(NEW)):
+            self.assertIn(made, r.stderr)
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item"], "no run, and nothing was tried a second time")
+        self.assertEqual(len(self.creates()), 1, "one attempt at the PR")
 
     def logged(self):
         return [json.loads(line) for line in (self.dir / "state/t3-pin-check/log.jsonl").read_text().splitlines()]
@@ -668,23 +647,20 @@ class OpenPrs(Case):
         (self.dotfiles / "mine.txt").write_text("local work")
         r = self.run_check("--open-prs")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("primary checkout", r.stderr)
         self.assertEqual((self.dotfiles / "mine.txt").read_text(), "local work")
+        self.assertEqual(git(self.dotfiles, "rev-parse", "--abbrev-ref", "HEAD").strip(), branch(NEW), "the checkout is still on its branch")
         self.assertEqual(self.fake_calls(), [], "nothing was filed before the refusal")
 
-    def test_a_retry_never_erases_a_kept_worktree_with_uncommitted_changes(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        self.run_check("--open-prs")
-        (self.dir / "fake-fail-t3").unlink()
-        path = self.kept_worktree()
-        (path / "mine.txt").write_text("staged")
-        git(path, "add", "mine.txt")
+    def test_a_kept_worktree_that_already_exists_is_left_alone_and_nothing_is_filed(self):
+        kept = self.dir / "state/t3-pin-check/worktrees" / re.sub(r"[^A-Za-z0-9.]+", "-", branch(NEW)).strip("-")
+        kept.mkdir(parents=True)
+        (kept / "mine.txt").write_text("someone's files")
         r = self.run_check("--open-prs")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("uncommitted changes", r.stderr)
-        self.assertEqual((path / "mine.txt").read_text(), "staged")
-        self.assertEqual(git(path, "status", "--porcelain").strip(), "A  mine.txt")
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"], "no run was started over the dirty worktree")
+        self.assertIn("already exists", r.stderr)
+        self.assertEqual((kept / "mine.txt").read_text(), "someone's files")
+        self.assertEqual(self.fake_calls(), [])
+        self.assertNotIn(branch(NEW), self.branches("dotfiles.git"), "nothing was pushed")
 
     def test_a_dry_run_leaves_a_kept_worktree_and_its_edits_alone(self):
         (self.dir / "gh-fail").write_text("")
@@ -697,151 +673,8 @@ class OpenPrs(Case):
         self.assertEqual((path / "mine.txt").read_text(), "staged")
         self.assertEqual(git(path, "status", "--porcelain").strip(), "A  mine.txt")
 
-    def test_a_pr_made_whose_answer_was_lost_gets_its_run_and_no_second_pr_issue_or_item(self):
-        (self.dir / "gh-lose").write_text("")
-        r1 = self.run_check("--open-prs")
-        self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
-        self.assertEqual(len(json.loads((self.dir / "gh-prs.json").read_text())), 1, "the PR exists")
-        (self.dir / "gh-lose").unlink()
-        r2 = self.run_check("--open-prs")
-        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"])
-        self.assertEqual(self.adopt_payload()["commentSync"], {"pr": "cartwmic/dotfiles#100"})
-        self.assertEqual(self.adopt_payload()["planeItem"], "AGENT-300")
-        self.assertEqual(len(self.creates()), 1, "no second PR")
-        self.assertEqual(self.run_check("--open-prs").returncode, 4)
-
-    def test_a_resumed_pr_gets_its_agent_record_and_an_existing_record_is_kept(self):
-        (self.dir / "gh-lose").write_text("")
-        self.run_check("--open-prs")
-        record = self.dir / "traces/emitted/review/dotfiles#100/pr-record.md"
-        self.assertFalse(record.exists(), "the first run died before it wrote the record")
-        (self.dir / "gh-lose").unlink()
-        self.assertEqual(self.run_check("--open-prs").returncode, 0)
-        self.assertIn("Decisions: #3685", record.read_text())
-        record.write_text("edited by hand\n")
-        (self.dir / "fake-fail-t3").write_text("")  # a later resume must not overwrite it
-        self.assertEqual(self.run_check("--open-prs").returncode, 4)
-        self.assertEqual(record.read_text(), "edited by hand\n")
-
-    def test_a_commit_made_in_the_kept_worktree_is_never_discarded_by_a_retry(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        self.run_check("--open-prs")
-        (self.dir / "fake-fail-t3").unlink()
-        path = self.kept_worktree()
-        (path / "mine.txt").write_text("my work")
-        git(path, "add", "mine.txt")
-        git(path, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "mine")
-        mine = git(path, "rev-parse", "HEAD").strip()
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("commits that are not on origin", r.stderr)
-        self.assertEqual(git(path, "rev-parse", "HEAD").strip(), mine)
-        self.assertEqual((path / "mine.txt").read_text(), "my work")
-        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"], "no run was started over it")
-
-    def test_a_commit_on_the_local_branch_with_no_worktree_is_never_reset_by_a_retry(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        self.run_check("--open-prs")
-        (self.dir / "fake-fail-t3").unlink()
-        path = self.kept_worktree()
-        (path / "mine.txt").write_text("my work")
-        git(path, "add", "mine.txt")
-        git(path, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "mine")
-        mine = git(path, "rev-parse", "HEAD").strip()
-        git(self.dotfiles, "worktree", "remove", str(path))  # clean: git lets it go; the branch is left holding the commit
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("commits that are not on origin", r.stderr)
-        self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip(), mine)
-
     def adopt_names(self):
         return [json.loads(c.split(" --input ", 1)[1])["name"] for c in self.fake_calls() if c.startswith("t3 workflow start")]
-
-    def test_a_replacement_pr_for_the_same_version_gets_its_own_record_name(self):
-        self.assertEqual(self.run_check("--open-prs").returncode, 0)
-        prs = json.loads((self.dir / "gh-prs.json").read_text())
-        prs[0]["state"] = "closed"  # reviewed and closed without merging
-        (self.dir / "gh-prs.json").write_text(json.dumps(prs))
-        git(self.steward, "push", "-q", "origin", "--delete", branch(NEW))
-        self.assertEqual(self.run_check("--open-prs").returncode, 0)
-        names = self.adopt_names()
-        self.assertEqual(len(names), 2, names)
-        self.assertEqual(len(set(names)), 2, "change.ts rejects a record name it has already used: %s" % names)
-
-    def test_a_resumed_branch_is_brought_up_to_date_when_main_has_moved(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        self.assertEqual(self.run_check("--open-prs").returncode, 3)
-        (self.dir / "fake-fail-t3").unlink()
-        (self.dotfiles / "elsewhere.txt").write_text("someone else's merge")
-        git(self.dotfiles, "add", "elsewhere.txt")
-        git(self.dotfiles, "commit", "-qm", "unrelated")
-        git(self.dotfiles, "push", "-q", "origin", "main")
-        pushed = git(self.dir / "dotfiles.git", "rev-parse", branch(NEW)).strip()
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len(self.adopt_names()), 2, "the run started the second time")
-        bare = self.dir / "dotfiles.git"
-        self.assertEqual(subprocess.run(["git", "-C", str(bare), "merge-base", "--is-ancestor", "main", branch(NEW)]).returncode, 0, "the branch holds main's new commit")
-        self.assertEqual(subprocess.run(["git", "-C", str(bare), "merge-base", "--is-ancestor", pushed, branch(NEW)]).returncode, 0, "the earlier head is kept: no force push")
-        self.assertEqual(git(self.kept_worktree(), "status", "--porcelain").strip(), "")
-
-    def test_a_resumed_branch_that_cannot_merge_main_is_left_alone(self):
-        (self.dir / "fake-fail-t3").write_text("")
-        self.run_check("--open-prs")
-        (self.dir / "fake-fail-t3").unlink()
-        text = (self.dotfiles / ".chezmoidata.toml").read_text().replace('sha256X64 = "%s"' % ("1" * 64), 'sha256X64 = "%s"' % ("f" * 64))
-        (self.dotfiles / ".chezmoidata.toml").write_text(text)
-        git(self.dotfiles, "commit", "-qam", "conflicting")
-        git(self.dotfiles, "push", "-q", "origin", "main")
-        pushed = git(self.dir / "dotfiles.git", "rev-parse", branch(NEW)).strip()
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("does not merge", r.stderr)
-        self.assertEqual(git(self.dir / "dotfiles.git", "rev-parse", branch(NEW)).strip(), pushed)
-        self.assertEqual(git(self.kept_worktree(), "status", "--porcelain").strip(), "", "no half-done merge is left")
-
-    def test_a_failed_push_leaves_nothing_that_blocks_the_retry(self):
-        hook = self.dir / "dotfiles.git/hooks/pre-receive"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        self.assertEqual(self.run_check("--open-prs").returncode, 3, "the push was refused")
-        self.assertEqual(self.fake_calls(), [], "nothing was filed before the push")
-        hook.unlink()
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len(self.creates()), 1)
-
-    def refuse_push(self):
-        hook = self.dir / "dotfiles.git/hooks/pre-receive"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        self.assertEqual(self.run_check("--open-prs").returncode, 3, "the push was refused")
-        hook.unlink()
-
-    def test_a_generated_commit_that_was_amended_with_someones_work_is_never_discarded(self):
-        self.refuse_push()
-        git(self.dotfiles, "switch", "-q", branch(NEW))
-        (self.dotfiles / "my-work.txt").write_text("mine")
-        git(self.dotfiles, "add", "my-work.txt")
-        git(self.dotfiles, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--amend", "--no-edit")  # the message, trailer or not, is unchanged
-        amended = git(self.dotfiles, "rev-parse", "HEAD").strip()
-        git(self.dotfiles, "switch", "-q", "main")
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("commits that are not on origin", r.stderr)
-        self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip(), amended)
-        self.assertIn("my-work.txt", git(self.dotfiles, "show", "--stat", "--format=", amended))
-        self.assertEqual(self.fake_calls(), [], "nothing was filed over it")
-
-    def test_when_the_record_of_generated_commits_cannot_be_read_nothing_is_discarded(self):
-        self.refuse_push()
-        record = self.dir / "state/t3-pin-check/generated-commits.txt"
-        record.unlink()
-        record.mkdir()  # unreadable as a file
-        r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual(self.fake_calls(), [])
 
     def remote_head(self):
         return git(self.dir / "dotfiles.git", "rev-parse", "refs/heads/" + branch(NEW)).strip()
@@ -857,52 +690,43 @@ class OpenPrs(Case):
         theirs = self.remote_head()
         r = self.run_check("--open-prs")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("did not make", r.stderr)
         self.assertEqual(self.remote_head(), theirs, "their commit is still the branch head")
-        self.assertEqual(self.fake_calls(), [], "nothing was filed")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], [], "nothing was filed")
+        self.assertEqual(self.branches("dotfiles.git").count(branch(NEW)), 1)
+
+    def test_a_local_branch_of_that_name_is_never_reset(self):
+        git(self.dotfiles, "branch", branch(NEW), "main")
+        git(self.dotfiles, "-c", "user.name=me", "-c", "user.email=me@example.test", "commit", "-q", "--allow-empty", "-m", "unused")  # main moves; the branch must not follow
+        before = git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip(), before)
+        self.assertEqual(self.fake_calls(), [])
 
     def test_a_push_to_the_branch_that_lands_first_is_not_overwritten(self):
         import importlib.util
         from unittest import mock
-        self.assertEqual(self.run_check("--open-prs").returncode, 0)
-        first = self.remote_head()  # the script's own, recorded
-        prs = json.loads((self.dir / "gh-prs.json").read_text())
-        prs[0]["state"] = "closed"
-        (self.dir / "gh-prs.json").write_text(json.dumps(prs))
         spec = importlib.util.spec_from_file_location("t3_pin_check_race", SCRIPT)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         bare, real, landed = self.dir / "dotfiles.git", mod.git, []
 
         def racing(repo, *args, **kw):
-            if "push" in args and not landed:  # someone pushes to the branch between the script's look and its push
-                tree = git(bare, "rev-parse", first + "^{tree}").strip()
-                new = git(bare, "-c", "user.name=them", "-c", "user.email=them@example.test", "commit-tree", tree, "-p", first, "-m", "their work").strip()
+            if "push" in args and not landed:  # someone pushes to the branch between the script's commit and its push
+                tree = git(bare, "rev-parse", "main^{tree}").strip()
+                parent = git(bare, "rev-parse", "main").strip()
+                new = git(bare, "-c", "user.name=them", "-c", "user.email=them@example.test", "commit-tree", tree, "-p", parent, "-m", "their work").strip()
                 git(bare, "update-ref", "refs/heads/" + branch(NEW), new)
                 landed.append(new)
             return real(repo, *args, **kw)
         mod.git = racing
         cli = ["--open-prs", "--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--coordinator-state", str(self.dir / "no-coordinator")]
-        before = self.fake_calls()
         with mock.patch.dict(os.environ, self.env):
             code = mod.main(cli)
         self.assertTrue(landed, "the push by someone else landed")
         self.assertNotEqual(code, 0)
         self.assertEqual(self.remote_head(), landed[0], "the push that landed first is still the head")
-        self.assertEqual(self.fake_calls(), before, "no second issue, item or run")
-
-    def test_a_replacement_replaces_only_the_closed_bumps_own_head(self):
-        self.assertEqual(self.run_check("--open-prs").returncode, 0)
-        first = self.remote_head()
-        prs = json.loads((self.dir / "gh-prs.json").read_text())
-        prs[0]["state"] = "closed"
-        (self.dir / "gh-prs.json").write_text(json.dumps(prs))
-        self.assertEqual(self.run_check("--open-prs").returncode, 0)
-        self.assertEqual(len(self.creates()), 2, "the replacement PR was opened over the closed bump's own head")
-        self.assertEqual(git(self.dir / "dotfiles.git", "show", "-s", "--format=%an", self.remote_head()).strip(), git(self.dir / "dotfiles.git", "show", "-s", "--format=%an", first).strip())
-
-    def saved_state(self):
-        return json.loads(next((self.dir / "state/t3-pin-check").glob("open-prs-*.json")).read_text())
+        self.assertEqual(self.fake_calls(), [], "nothing was filed")
 
     def test_a_relative_dotfiles_source_reaches_the_workflow_as_an_absolute_path(self):
         here = os.getcwd()
@@ -911,21 +735,67 @@ class OpenPrs(Case):
         r = self.run_check("--open-prs", dotfiles_source="dotfiles")  # the workflow runs elsewhere and reads the path from there
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.adopt_payload()["projectPath"], str(self.dotfiles.resolve()))
-        self.assertEqual(self.saved_state()["run"], "run-abc123")
+        self.assertIn("adopt run run-abc123", r.stdout)
 
-    def test_a_run_that_ends_at_once_is_not_a_started_run_and_the_retry_starts_it(self):
-        (self.dir / "fake-refuse").write_text("adopt-not-rebased")
-        r = self.run_check("--open-prs")
+    def assert_not_started(self, r, what):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("ended at once", r.stderr)
-        self.assertIn("adopt-not-rebased", r.stderr)
-        self.assertNotIn("run", self.saved_state(), "the failed run is not saved as the PR's run")
-        (self.dir / "fake-refuse").unlink()
+        self.assertIn("NOT STARTED", r.stderr)
+        self.assertIn(what, r.stderr)
+        self.assertIn("https://github.com/cartwmic/dotfiles/pull/100", r.stderr, "the open PR is named")
+        self.assertNotIn("adopt run run-", r.stdout, "it is not reported as a started run")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()].count("t3"), 1, "one start, no retry")
+        self.assertEqual(len(self.creates()), 1)
+
+    def refused_with(self, outcome):
+        (self.dir / "fake-refuse").write_text(outcome)
+        self.assert_not_started(self.run_check("--open-prs"), outcome)
+
+    def ended_as(self, status):
+        (self.dir / "fake-status").write_text(status)
+        self.assert_not_started(self.run_check("--open-prs"), "status " + status)
+
+    def test_a_run_refused_at_once_as_not_rebased_is_not_started_and_is_not_retried(self):
+        self.refused_with("adopt-not-rebased")
+
+    def test_a_run_refused_at_once_as_a_dirty_worktree_is_not_started_and_is_not_retried(self):
+        self.refused_with("adopt-dirty-worktree")
+
+    def test_a_run_refused_at_once_as_head_moved_is_not_started_and_is_not_retried(self):
+        self.refused_with("adopt-head-moved")
+
+    def test_a_run_refused_at_once_as_failed_is_not_started_and_is_not_retried(self):
+        self.refused_with("adopt-failed")
+
+    def test_a_run_that_comes_back_completed_is_not_started(self):
+        self.ended_as("completed")
+
+    def test_a_run_that_comes_back_failed_is_not_started(self):
+        self.ended_as("failed")
+
+    def test_a_run_that_comes_back_cancelled_is_not_started(self):
+        self.ended_as("cancelled")
+
+    def test_a_run_that_comes_back_in_error_is_not_started(self):
+        self.ended_as("error")
+
+    def test_a_run_that_comes_back_stopped_is_not_started(self):
+        self.ended_as("stopped")
+
+    def test_a_run_that_comes_back_skipped_is_not_started(self):
+        self.ended_as("skipped")
+
+    def test_a_run_with_no_status_is_not_a_started_run(self):
+        (self.dir / "fake-status").write_text("-")
+        self.assert_not_started(self.run_check("--open-prs"), "status None")
+
+    def test_the_not_started_message_says_the_script_does_not_retry_and_a_rerun_does_nothing(self):
+        (self.dir / "fake-status").write_text("skipped")
         r = self.run_check("--open-prs")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.saved_state()["run"], "run-abc123")
-        self.assertEqual(len(self.creates()), 1, "no second PR")
-        self.assertEqual(len(self.adopt_names()), 2, "the retry started the run")
+        self.assertIn("does not retry", r.stderr)
+        self.assertIn("by hand", r.stderr)
+        again = self.run_check("--open-prs")
+        self.assertEqual(again.returncode, 4, "a rerun sees the PR as open and does nothing")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()].count("t3"), 1)
 
     def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
         # (already covered for the steward order above; this one names the no-state case for the resume rule)
@@ -1077,23 +947,20 @@ class OpenPrs(Case):
         self.assertEqual(self.creates(), [])
         self.assertEqual(FakeGitea.created, [])
 
-    def test_half_state_gitea_opened_then_github_fails_is_finished_by_the_next_run_then_refused(self):
+    def test_half_state_gitea_opened_then_github_fails_is_reported_and_a_rerun_changes_nothing(self):
         (self.dir / "gh-fail").write_text("")
         r1 = self.run_check("--open-prs")
         self.assertEqual(r1.returncode, 3, r1.stdout + r1.stderr)
         self.assertEqual(len(FakeGitea.created), 1)
         self.assertIn("steward: opened ", r1.stdout, "what was opened before the failure is still reported")
+        self.assertIn("NOT COMPLETE", r1.stderr)
         (self.dir / "gh-fail").unlink()
-        r2 = self.run_check("--open-prs")
-        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-        self.assertIn("steward: PR open", r2.stdout)
-        self.assertIn("dotfiles: opened ", r2.stdout)
+        calls = self.fake_calls()
+        r2 = self.run_check("--open-prs")  # the kept worktree from the first run is still there: the script stops before it files or pushes anything
+        self.assertEqual(r2.returncode, 3, r2.stdout + r2.stderr)
+        self.assertIn("already exists", r2.stderr)
+        self.assertEqual(self.fake_calls(), calls, "no second issue, item or run")
         self.assertEqual(len(FakeGitea.created), 1, "the steward PR is not opened twice")
-        r3 = self.run_check("--open-prs")
-        self.assertEqual(r3.returncode, 4, r3.stdout + r3.stderr)
-        self.assertEqual(len(FakeGitea.created), 1)
-        self.assertEqual(len([c for c in self.creates()]), 2, "one failed create and one good one; nothing after")
-        self.assertEqual(len(json.loads((self.dir / "gh-prs.json").read_text())), 1)
 
     def test_half_state_the_other_order_dotfiles_open_steward_missing(self):
         # the dotfiles PR exists (opened by hand, or by an earlier run); the steward one was never made
