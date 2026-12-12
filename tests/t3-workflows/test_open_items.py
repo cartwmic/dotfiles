@@ -237,7 +237,7 @@ class Faults(OpenItems):
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["exit"], row["failed_step"], row["decision_answer_exit"], row["t3_exit"]),
-                         ("cli-error", 1, "decision-answer", 1, None))
+                         ("cli-error", 1, "decision-answer", 1, 0))
         self.assertIn("t3 workflow questions failed", row["error"])
 
     def test_decision_answer_that_cannot_start_is_logged_with_no_exit_code(self):
@@ -253,7 +253,7 @@ class Faults(OpenItems):
         r = self.run_open_items()
         self.assertEqual((r.returncode, r.stdout, len(r.stderr.strip().splitlines())), (1, "", 1))
         row = self.log_rows()[-1]
-        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", 0, 2))
+        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", None, 2))
 
     def test_t3_that_cannot_start_is_logged_with_no_exit_code(self):
         self.fixture_with()
@@ -263,7 +263,7 @@ class Faults(OpenItems):
         r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(ok_list)}, t3=self.tmp / "no-such-t3")
         self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
         row = self.log_rows()[-1]
-        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", 0, None))
+        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", None, None))
         self.assertTrue(row["error"])
 
     def test_t3_that_prints_no_json_array_is_the_t3_parse_step(self):
@@ -407,8 +407,8 @@ class Movers(OpenItems):
         r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entries = {e["key"]: e for e in json.loads(r.stdout)}
-        self.assertEqual(sorted(entries), ["run-a:repair-stop-review-r2", "run-c:decision", "run-p2:approve-plan-o1", "run-p:approve-plan"])
-        self.assertEqual((entries["run-c:decision"]["kind"], entries["run-c:decision"]["item"]), ("card", "run-p:approve-plan"))
+        self.assertEqual(sorted(entries), ["run-a:repair-stop-review-r2", "run-p2:approve-plan-o1", "run-p:approve-plan"])
+        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "item", "question": "k-one: A decision?"}])
         self.assertEqual((entries["run-p:approve-plan"]["mover"], entries["run-p:approve-plan"]["item"]), ("owner", "run-p:approve-plan"))
         self.assertFalse(entries["run-p:approve-plan"]["complete"], "a page-backed gate with no link is incomplete")
         self.assertTrue(entries["run-p2:approve-plan-o1"]["complete"])
@@ -539,7 +539,7 @@ class Gaps(OpenItems):
         plan = self.aged(gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link), 1)
         same = card("k-same", "Plan again?", links=self.link, run_id="run-card-same")
         same["request"]["data"]["item"] = "run-plan:approve-plan"
-        self.assertEqual(self.measures(plan, same)["duplicates"], 1, "the gate and its card both show")
+        self.assertEqual(self.measures(plan, same)["duplicates"], 0, "a card folded onto its gate is one line, so it is not a duplicate")
         env = self.workflows([{"utc": ago(1), "workflow": "decision", "stage": "decision-open", "outcome": "dup-override", "card": "run-card-same",
                                "item": "run-plan:approve-plan"}])
         self.assertEqual(self.measures(plan, same, env_extra=env)["duplicates"], 0, "a separate, overridden card is never folded")
@@ -682,6 +682,120 @@ class Measures(unittest.TestCase):
             r = self.run_open_items(args=args)
             self.assertEqual(r.returncode, 64, (args, r.stderr))
         self.assertEqual(self.log_rows()[-1]["outcome"], "usage-error")
+
+
+
+class Fold(OpenItems):
+    """Step 3: a card about an owner gate shows on the gate's line only. Text, --json, the duplicate measure and the cutoff are checked here."""
+
+    def test_text_shows_a_folded_card_as_a_note_on_its_gate_and_not_as_its_own_card(self):
+        c = card("k-one", "A decision?", run_id="run-c")
+        c["request"]["data"]["item"] = "run-p:approve-plan"
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
+        self.fixture_with(decision=[c], all_items=[c, plan])
+        r = self.run_open_items()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        self.assertIn("(card run-c, same gate)", r.stdout)
+        self.assertNotIn("k-one: A decision?", r.stdout, "the folded card has no line of its own")
+        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan")])
+
+    def test_an_also_row_that_repeats_the_gates_recommendation_is_dropped(self):
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
+
+        def refused(text):
+            return {"utc": ago(1), "workflow": "gate-recommend", "run": "run-p", "stage": "gate-recommend", "outcome": "gate-recommended",
+                    "gate": "run-p:approve-plan", "text": text, "by": "t1", "source": "decision-refused"}
+        self.fixture_with(all_items=[plan])
+        same = self.run_open_items(env_extra=self.workflows([refused("Approve: the intent matches.")]))
+        self.assertNotIn("also (from a refused card", same.stdout, "identical text is one entry")
+        other = self.run_open_items(env_extra=self.workflows([refused("Revise the second step.")]))
+        self.assertIn("also (from a refused card by t1): Revise the second step.", other.stdout, "different text still shows as also")
+
+    def test_a_refused_card_is_an_also_row_in_json_and_an_identical_one_is_dropped(self):
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
+        self.fixture_with(all_items=[plan])
+        other = self.run_open_items(args=["--json"], env_extra=self.workflows([self.refused_row("Revise the second step.")]))
+        self.assertEqual((other.returncode, other.stderr), (0, ""), other.stderr)
+        entries = {e["key"]: e for e in json.loads(other.stdout)}
+        self.assertEqual(entries["run-p:approve-plan"]["also_recommended"], [{"text": "Revise the second step.", "by": "t1"}])
+        same = self.run_open_items(args=["--json"], env_extra=self.workflows([self.refused_row("Approve: the intent matches.")]))
+        entries = {e["key"]: e for e in json.loads(same.stdout)}
+        self.assertEqual(entries["run-p:approve-plan"]["also_recommended"], [], "identical text is one entry, so no also row")
+
+    def test_an_old_card_with_a_free_text_item_folds_by_its_link(self):
+        url = "https://example.test/plan"
+        c = card("k-old", "A decision?", run_id="run-c", links=[{"label": "Plan", "url": url}])
+        c["request"]["data"]["item"] = "a free-text item that names no gate"
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": url}])
+        self.fixture_with(decision=[c], all_items=[c, plan])
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        entries = {e["key"]: e for e in json.loads(r.stdout)}
+        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "link", "question": "k-old: A decision?"}])
+        self.assertEqual([e for e in json.loads(r.stdout) if e.get("runId") == "run-c"], [], "the folded card has no entry of its own")
+        text = self.run_open_items()
+        self.assertIn("(card run-c, same gate)", text.stdout)
+        self.assertNotIn("k-old: A decision?", text.stdout, "the folded card has no line of its own")
+
+    def refused_row(self, text, by="t1"):
+        """A gate-recommend row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""
+        return {"utc": ago(1), "workflow": "gate-recommend", "run": "run-p", "stage": "gate-recommend", "outcome": "gate-recommended",
+                "gate": "run-p:approve-plan", "text": text, "by": by, "source": "decision-refused"}
+
+    def workflows(self, rows):
+        state = self.tmp / "state"
+        (state / "agent-ops").mkdir(parents=True, exist_ok=True)
+        (state / "agent-ops" / "workflows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return {"XDG_STATE_HOME": str(state)}
+
+
+def load_open_items():
+    """The open-items module, loaded from its source file, for the pure fold and duplicate rules."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("open_items_under_test", str(OPEN_ITEMS))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class FoldRules(unittest.TestCase):
+    def setUp(self):
+        self.oi = load_open_items()
+        gate_item = {"key": "run-p:approve-plan", "kind": "gate", "mover": "owner", "item": "run-p:approve-plan", "links": [], "runId": "run-p", "askedAt": "2026-12-09T18:00:00.000Z"}
+        self.gate_item = gate_item
+
+    def card_item(self, run_id="run-c", asked="2026-12-09T19:00:00.000Z", item="run-p:approve-plan", links=()):
+        return {"key": "%s:decision" % run_id, "kind": "card", "mover": "card", "item": item, "links": list(links), "runId": run_id, "askedAt": asked}
+
+    def test_a_matching_card_folds_and_an_overridden_one_does_not(self):
+        entries = [self.gate_item, self.card_item()]
+        self.assertEqual(self.oi.fold(entries, set(), None), {"run-c": ("run-p:approve-plan", "item")})
+        self.assertEqual(self.oi.fold(entries, {"run-c"}, None), {})
+        self.assertEqual(self.oi.duplicate_lines(entries, set(), None), 0, "a folded card is one line")
+        self.assertEqual(self.oi.duplicate_lines(entries, {"run-c"}, None), 0, "an overridden card is never a duplicate")
+
+    def test_a_card_that_names_only_its_run_is_not_folded(self):
+        entries = [self.gate_item, self.card_item(item="run-p")]
+        self.assertEqual(self.oi.fold(entries, set(), None), {})
+
+    def test_a_cutoff_leaves_an_older_or_undated_card_on_its_own_line_and_counts_it(self):
+        cutoff = "2026-12-10T00:00:00Z"
+        old = [self.gate_item, self.card_item(asked="2026-12-09T19:00:00.000Z")]
+        self.assertEqual(self.oi.fold(old, set(), cutoff), {}, "asked before the cutoff: not folded")
+        self.assertEqual(self.oi.duplicate_lines(old, set(), cutoff), 1, "cutoff-skipped cards count as duplicates until they close")
+        undated = [self.gate_item, self.card_item(asked=None)]
+        self.assertEqual(self.oi.fold(undated, set(), cutoff), {}, "no askedAt with a cutoff: not folded")
+        new = [self.gate_item, self.card_item(asked="2026-12-11T09:00:00.000Z")]
+        self.assertEqual(self.oi.fold(new, set(), cutoff), {"run-c": ("run-p:approve-plan", "item")})
+        self.assertEqual(self.oi.duplicate_lines(new, set(), cutoff), 0)
+
+    def test_two_cards_fold_onto_one_gate(self):
+        entries = [self.gate_item, self.card_item("run-c1"), self.card_item("run-c2")]
+        folded = self.oi.fold(entries, set(), None)
+        self.assertEqual(sorted(folded), ["run-c1", "run-c2"])
+        self.assertEqual(self.oi.duplicate_lines(entries, set(), None), 0)
 
 
 if __name__ == "__main__":

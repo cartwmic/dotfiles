@@ -8,11 +8,18 @@
 stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
+Before it starts a card, it asks `open-items --match` whether the card is about an open owner gate (same item, or same link).
+If so it starts nothing: it logs the gate's line as the recommendation (gate-recommended, source decision-refused) and exits 3.
+`--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
+If the check itself fails, the card opens anyway and a dup-check-failed row says so.
+
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
-before: bump n and open a new card), 64 usage-error.
+before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-recommend, or --separate),
+64 usage-error.
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON.
+open-items is OPEN_ITEMS_BIN, else the sibling open-items, else open-items on PATH.
 """
 import argparse
 import datetime
@@ -23,7 +30,7 @@ import sys
 import time
 import uuid
 
-EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_USAGE = 0, 1, 2, 64
+EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3, 64
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
@@ -48,6 +55,67 @@ def run_t3(args):
     except OSError as error:
         return None, "", str(error)
     return done.returncode, done.stdout, done.stderr
+
+
+def open_items_bin():
+    """The open-items to run: OPEN_ITEMS_BIN, else the sibling open-items (installed or in the source tree), else open-items on PATH."""
+    override = os.environ.get("OPEN_ITEMS_BIN")
+    if override:
+        return override
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("open-items", "executable_open-items"):
+        sibling = os.path.join(here, name)
+        if os.path.isfile(sibling):
+            return sibling
+    return "open-items"
+
+
+def run_bin(argv, stdin_text):
+    """(exit code, stdout, stderr) of one command that reads stdin_text. The code is None when it cannot be started."""
+    try:
+        done = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return None, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+def workflow_log():
+    return os.path.join(state_dir(), "workflows.jsonl")
+
+
+def append_row(row):
+    """One row to workflows.jsonl: {utc, workflow, run, stage, outcome, ...}. A row that cannot be written warns; the exit code is kept."""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(workflow_log(), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"utc": stamp, **row}, sort_keys=True) + "\n")
+    except OSError as error:
+        print("%s: could not write workflows.jsonl (%s); the exit code is unchanged" % (PROG, error), file=sys.stderr)
+
+
+def match_gate(payload):
+    """(gate key, rule, detail). The gate key and rule are None when the card matches no open owner gate. detail is set when the check
+    itself failed (open-items could not run, exited non-zero, or printed no {gate, rule} object): then nothing matched and the card may open."""
+    code, out, err = run_bin([open_items_bin(), "--match"], json.dumps(payload, separators=(",", ":")))
+    if code != 0:
+        return None, None, (one_line(err or out) or "open-items --match exited %s" % code) if code is not None else "open-items --match could not start"
+    try:
+        found = json.loads(out)
+    except ValueError:
+        return None, None, "open-items --match printed no JSON"
+    if not isinstance(found, dict):
+        return None, None, "open-items --match printed no object"
+    gate = found.get("gate")
+    if gate is None:
+        return None, None, None
+    if isinstance(gate, str) and gate:
+        return gate, found.get("rule") if isinstance(found.get("rule"), str) else "item", None
+    return None, None, "open-items --match printed a gate that is not a key"
+
+
+def one_line(text):
+    return " ".join(text.split())[:200] if text and text.strip() else ""
 
 
 class Call:
@@ -136,11 +204,27 @@ def read_input():
 
 # ---- the command ----
 
-def do_open(call):
+def do_open(call, separate=False):
     payload, key = read_input()
     if payload is None:
         return usage(call, "stdin must be one JSON object with a non-empty string key (use a quoted heredoc)")
     call.rec.update(action="open", key=key)
+    item = payload.get("item") if isinstance(payload.get("item"), str) else None
+    if not separate:
+        gate, rule, detail = match_gate(payload)
+        if detail is not None:
+            append_row({"workflow": "decision-open", "run": None, "stage": "decision-open", "outcome": "dup-check-failed", "item": item, "detail": detail})
+        elif gate is not None:
+            run_of_gate = gate.rpartition(":")[0] or None
+            recommendation = payload.get("recommendation") if isinstance(payload.get("recommendation"), str) else ""
+            by = payload.get("replyThreadId") if isinstance(payload.get("replyThreadId"), str) else ""
+            append_row({"workflow": "decision-open", "run": run_of_gate, "stage": "decision-open", "outcome": "dup-refused",
+                        "item": item, "gate": gate, "rule": rule})
+            append_row({"workflow": "gate-recommend", "run": run_of_gate, "stage": "gate-recommend", "outcome": "gate-recommended",
+                        "gate": gate, "text": recommendation, "by": by, "source": "decision-refused"})
+            print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-recommend, or for a different question pass --separate." % gate,
+                  file=sys.stderr)
+            return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -154,6 +238,9 @@ def do_open(call):
     status = run.get("status")
     call.rec.update(run_id=run.get("id") or run.get("runId"), t3_reply=status if isinstance(status, str) else None)
     exit_code, outcome = classify_open(run)
+    if outcome == "ok" and separate:
+        append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
+                    "card": call.rec["run_id"], "item": item})
     if outcome == "ok":
         print("Card open: run %s." % call.rec["run_id"])
     elif outcome == "off":
@@ -168,11 +255,13 @@ def do_open(call):
 def main(argv=None):
     call = Call(PROG)
     parser = Parser(prog=PROG, description="Start one decision card from a JSON object on stdin.")
+    parser.add_argument("--separate", action="store_true",
+                        help="open the card even when its item or link is an open owner gate (a different question)")
     try:
-        parser.parse_args(argv)
+        args = parser.parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
-    return do_open(call)
+    return do_open(call, separate=args.separate)
 
 
 if __name__ == "__main__":

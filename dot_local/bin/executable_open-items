@@ -56,6 +56,9 @@ NOTHING = "Nothing is open."
 LISTED_MOVERS = ("owner", None, "unknown")
 CARD_FOOTER, NAME_MARK = "   runId: ", "   name: "
 OTHER = "other (say what you want, needs a reason)"
+# Step 3 (gate movers): a card asked before this ISO time is never folded onto its gate, so it stays on its own line. Left None: every matching card folds.
+# Set only when a card run paused before decision-open's refusal landed resumes on old code and cannot forward its answer.
+FOLD_CUTOFF = None
 
 
 def state_dir():
@@ -188,13 +191,12 @@ def link_line(link):
     return shown(url)
 
 
-def format_gate(number, question, note=None, recommendation=None, also=()):
+def format_gate(number, question, notes=(), recommendation=None, also=()):
     request = question.get("request") if isinstance(question.get("request"), dict) else {}
     name = shown(question.get("name"))
     handle = "%s:%s" % (shown(question.get("runId")), name)
     lines = ["%d. [%s] %s" % (number, handle, shown(request.get("title")))]
-    if note:
-        lines.append("   %s" % note)
+    lines += ["   %s" % note for note in notes if note]
     if isinstance(recommendation, str) and recommendation.strip():
         lines.append("   Recommendation: %s" % recommendation.strip())
     for other in also:
@@ -290,7 +292,9 @@ def ranked_recommendation(key, card_text):
     mine = [row for row in rows if row.get("source") == "gate-recommend" and isinstance(row.get("text"), str) and row["text"].strip()]
     also = [{"text": row["text"].strip(), "by": str(row.get("by") or "")} for row in rows
             if row.get("source") == "decision-refused" and isinstance(row.get("text"), str) and row["text"].strip()]
-    return (mine[-1]["text"].strip() if mine else card_text), also
+    winner = mine[-1]["text"].strip() if mine else card_text
+    # Same text twice is one entry: an "also" row that repeats the recommendation shown is dropped (a refused card that restates the gate's text).
+    return winner, [row for row in also if row["text"] != (winner or "").strip()]
 
 
 def entry(question, table):
@@ -350,6 +354,28 @@ def match_card(card, gates):
     return None, None
 
 
+def fold(entries, overrides, cutoff):
+    """{card runId: (gate key, rule)} for each card that match_card puts on a listed open owner gate. An overridden card never folds. With a cutoff (an ISO
+    time), a card asked before it, or with no readable askedAt, does not fold: it stays on its own line. Pure."""
+    gates = [item for item in entries if item["kind"] == "gate" and item["mover"] in LISTED_MOVERS]
+    folded = {}
+    for item in entries:
+        if item["kind"] != "card" or item["runId"] in overrides:
+            continue
+        key, rule = match_card({"item": item["item"], "links": item["links"]}, gates)
+        if key is None:
+            continue
+        if cutoff is not None and not asked_after(item, cutoff):
+            continue
+        folded[item["runId"]] = (key, rule)
+    return folded
+
+
+def asked_after(item, cutoff):
+    asked, limit = utc_seconds(item.get("askedAt")), utc_seconds(cutoff)
+    return asked is not None and limit is not None and asked >= limit
+
+
 # ---- the commands ----
 
 # The ended values T3's `workflow list --status` accepts. T3 rejects "failed" as a filter, so it is not read; a run with no ended value stays open.
@@ -405,19 +431,24 @@ def gate_note(item):
 
 
 def text_mode(call, table, table_path):
-    code, out, err = run([decision_answer_bin(), "list"])
-    if code != 0:
-        return fail(call, "decision-answer", err or out or "decision-answer list failed with exit %s." % code, decision_answer_exit=code)
-    cards_text = "" if out.strip() == NOTHING else out.rstrip("\n")
-
-    questions, failed = read_questions(call, decision_answer_exit=0)
+    questions, failed = read_questions(call)
     if failed is not None:
         return failed
+    entries = [entry(question, table) for question in questions if usable(question)]
+    folded = fold(entries, override_runs(), FOLD_CUTOFF)
+    exclude = [flag for run_id in folded for flag in ("--exclude-run", run_id)]
+    code, out, err = run([decision_answer_bin(), "list"] + exclude)
+    if code != 0:
+        return fail(call, "decision-answer", err or out or "decision-answer list failed with exit %s." % code, decision_answer_exit=code, t3_exit=0)
+    cards_text = "" if out.strip() == NOTHING else out.rstrip("\n")
+
     gates = [(question, entry(question, table)) for question in questions if usable(question) and not is_card(question)]
     gates = [(question, item) for question, item in gates if item["mover"] in LISTED_MOVERS]
     card_count = count_cards(cards_text)
-    formatted = [format_gate(card_count + number, question, gate_note(item), item["recommendation"], item["also_recommended"])
-                 for number, (question, item) in enumerate(gates, 1)]
+    formatted = []
+    for number, (question, item) in enumerate(gates, 1):
+        notes = [gate_note(item)] + ["(card %s, same gate)" % run_id for run_id, (key, _) in folded.items() if key == item["key"]]
+        formatted.append(format_gate(card_count + number, question, notes, item["recommendation"], item["also_recommended"]))
     counts = dict(cards=card_count, gates=len(gates), total=card_count + len(gates), decision_answer_exit=0, t3_exit=0)
     if table is None:
         missing = "Gate table missing: %s (every gate below has mover unknown)" % table_path
@@ -430,11 +461,22 @@ def text_mode(call, table, table_path):
     return call.finish(EXIT_OK, "ok", failed_step=None, error=None, **counts)
 
 
+def attach_folds(entries, folded):
+    """The entries with each folded card dropped from the list and listed on its gate as folded_cards [{runId, rule, question}]."""
+    by_run = {item["runId"]: item for item in entries if item["kind"] == "card"}
+    for item in entries:
+        if item["kind"] == "gate":
+            item["folded_cards"] = [{"runId": run_id, "rule": rule, "question": by_run[run_id]["question"]}
+                                    for run_id, (key, rule) in folded.items() if key == item["key"]]
+    return [item for item in entries if not (item["kind"] == "card" and item["runId"] in folded)]
+
+
 def json_mode(call, table, table_path):
     questions, failed = read_questions(call)
     if failed is not None:
         return failed
     entries = [entry(question, table) for question in questions if usable(question)]
+    entries = attach_folds(entries, fold(entries, override_runs(), FOLD_CUTOFF))
     cards = sum(1 for item in entries if item["kind"] == "card")
     gates = sum(1 for item in entries if item["kind"] == "gate" and item["mover"] in LISTED_MOVERS)
     counts = dict(cards=cards, gates=gates, total=cards + gates, t3_exit=0)
@@ -607,18 +649,14 @@ def baseline_measure(table, now, days, ended_rows, ended_failed, path):
             "open_and_status_unknown": len(over) if ended_failed else 0, "unmapped_rows": unmapped}
 
 
-def duplicate_lines(entries, overrides):
-    """Lines that show one gate twice: a gate key listed more than once, plus each card that match_card folds onto a listed gate (the gate and its card both show).
-    A card whose run is overridden never folds. Pure."""
+def duplicate_lines(entries, overrides, cutoff):
+    """Lines that show one gate twice: a gate key listed more than once, plus each card that matches a listed gate and is not folded onto it (a card the
+    cutoff leaves on its own line, which is a duplicate until it closes). Folded and overridden cards count 0. Pure."""
     gates = [item for item in entries if item["kind"] == "gate" and item["mover"] in LISTED_MOVERS]
     keys = [item["key"] for item in gates]
-    folded = 0
-    for item in entries:
-        if item["kind"] == "card" and item["runId"] not in overrides:
-            key, _ = match_card({"item": item["item"], "links": item["links"]}, gates)
-            if key:
-                folded += 1
-    return (len(keys) - len(set(keys))) + folded
+    matched = sum(1 for item in entries if item["kind"] == "card" and item["runId"] not in overrides
+                  and match_card({"item": item["item"], "links": item["links"]}, gates)[0] is not None)
+    return (len(keys) - len(set(keys))) + (matched - len(fold(entries, overrides, cutoff)))
 
 
 def unmapped_rows(path):
@@ -646,7 +684,7 @@ def measures_mode(call, table, table_path, opts):
         return failed
     entries = [entry(question, table) for question in questions if usable(question)]
     result = {"primary": primary_measure(questions, table, now)}
-    result["duplicates"] = duplicate_lines(entries, override_runs())
+    result["duplicates"] = duplicate_lines(entries, override_runs(), FOLD_CUTOFF)
     result["unmapped"] = {"log_rows": unmapped_rows(os.path.join(state_dir(), WORKFLOWS)), "open_gates_without_row": result["primary"]["no_row"]}
     if opts["baseline"]:
         result["baseline"] = baseline_measure(table, now, opts["days"], state["ended_rows"], state["ended_failed"], os.path.join(state_dir(), WORKFLOWS))
