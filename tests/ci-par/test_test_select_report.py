@@ -1,0 +1,59 @@
+"""scripts/test-select-report: the two switch-off numbers from workflows.jsonl (and the refusal rate from runs.jsonl). Read-only: the test checks the
+input files are unchanged. Fixture rows only; the real logs are never read."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts/test-select-report"
+
+
+def row(stage, run, **fields):
+    return dict(workflow="change", stage=stage, run=run, **fields)
+
+
+class TestSelectReport(unittest.TestCase):
+    def report(self, workflows, runs=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, rn = Path(tmp) / "workflows.jsonl", Path(tmp) / "runs.jsonl"
+            wf.write_text("".join(json.dumps(r) + "\n" for r in workflows))
+            rn.write_text("".join(json.dumps(r) + "\n" for r in runs))
+            before = (wf.read_bytes(), rn.read_bytes())
+            got = subprocess.run([str(SCRIPT), "--workflows", str(wf), "--runs", str(rn)], capture_output=True, text=True)
+            self.assertEqual(before, (wf.read_bytes(), rn.read_bytes()), "the report must not write")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        return got.stdout
+
+    def test_empty_logs_say_unknown(self):
+        out = self.report([])
+        self.assertIn("proven coupling misses: unknown", out)
+        self.assertIn("median saving: unknown", out)
+
+    def test_proven_misses_in_the_window_are_counted(self):
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0) for i in range(3)]
+        rows += [row("select-miss", "r0", outcome="proven", proven=True), row("select-miss", "r1", outcome="proven", proven=True),
+                 row("select-miss", "r2", outcome="dismissed", proven=False),
+                 row("select-miss", "old", outcome="proven", proven=True)]   # not in the window: its run is not listed
+        out = self.report(rows)
+        self.assertIn("proven coupling misses in the last 3 selective changes: 2 (switch off at 2)", out)
+
+    def test_median_saving_uses_the_doc_formula_and_leaves_out_off_and_unknown(self):
+        rows = [
+            row("test-select", "a", outcome="selective", seconds=100, full_baseline_seconds=300, select_seconds=1.0),   # 200
+            row("test-select", "b", outcome="selective", seconds=150, full_baseline_seconds=300, select_seconds=1.0),   # 150
+            row("test-select", "c", outcome="full", seconds=290, full_baseline_seconds=300, select_seconds=2.0),        # min(0,10)-2 = -2
+            row("test-select", "d", outcome="off", seconds=290, full_baseline_seconds=300, select_seconds=0.0),         # left out
+            row("test-select", "e", outcome="selective", seconds=10, full_baseline_seconds="unknown", select_seconds=1.0),  # left out
+        ]
+        out = self.report(rows)
+        self.assertIn("median saving over the last 5 test-select rows: 150 s from 3 rows", out)
+
+    def test_refusal_rate_comes_from_plain_runs(self):
+        runs = [{"mode": "plain", "outcome": "refused"}, {"mode": "plain", "outcome": "selected"}, {"mode": "plain", "outcome": "selected"}, {"mode": "plain", "outcome": "selected"}]
+        self.assertIn("plain-mode refusal rate: 25.0% (1 of 4 list calls", self.report([], runs))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""test-select-report [--workflows FILE] [--runs FILE]: read-only. Prints the two switch-off numbers in docs/test-select.md and writes nothing.
+
+1. Proven coupling misses: `select-miss` rows with proven true, for the runs in the last 20 `selective` test-select rows.
+2. Median saving: over the last 20 `test-select` rows, using the doc's formula. `off` rows and rows with an `unknown` baseline are left out.
+Also the plain-mode refusal rate from runs.jsonl (scripts/test-changed's log), for context.
+A number that cannot be computed prints as `unknown`."""
+import json
+import os
+import statistics
+import sys
+from pathlib import Path
+
+WINDOW = 20
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+
+
+def read_rows(path):
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows
+
+
+def saving(row):
+    """The doc's saving per row, or None when it is left out (off, or an unknown baseline)."""
+    base, secs = row.get("full_baseline_seconds"), row.get("seconds")
+    if not isinstance(base, (int, float)) or not isinstance(secs, (int, float)):
+        return None
+    if row.get("outcome") == "selective":
+        return base - secs
+    if row.get("outcome") == "full":
+        return min(0, base - secs) - (row.get("select_seconds") or 0)
+    return None
+
+
+def main(argv):
+    def opt(name, default):
+        return argv[argv.index(name) + 1] if name in argv else default
+
+    workflows = read_rows(opt("--workflows", STATE / "agent-ops/workflows.jsonl"))
+    runs = read_rows(opt("--runs", STATE / "test-changed/runs.jsonl"))
+
+    tests = [r for r in workflows if r.get("stage") == "test-select"]
+    selective = [r for r in tests if r.get("outcome") == "selective"][-WINDOW:]
+    if selective:
+        runs_in_window = {r.get("run") for r in selective}
+        proven = [r for r in workflows if r.get("stage") == "select-miss" and r.get("proven") is True and r.get("run") in runs_in_window]
+        print(f"proven coupling misses in the last {len(selective)} selective changes: {len(proven)} (switch off at 2)")
+    else:
+        print("proven coupling misses: unknown (no selective test-select rows)")
+
+    window = tests[-WINDOW:]
+    savings = [s for s in (saving(r) for r in window) if s is not None]
+    if savings:
+        print(f"median saving over the last {len(window)} test-select rows: {statistics.median(savings):.0f} s from {len(savings)} rows (switch off under 60 s)")
+    else:
+        print("median saving: unknown (no test-select row has a known baseline)")
+
+    plain = [r for r in runs if r.get("mode") == "plain" and r.get("outcome") in ("selected", "refused")]
+    if plain:
+        refused = sum(1 for r in plain if r["outcome"] == "refused")
+        print(f"plain-mode refusal rate: {100 * refused / len(plain):.1f}% ({refused} of {len(plain)} list calls, runs.jsonl)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

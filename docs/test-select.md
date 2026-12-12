@@ -1,6 +1,6 @@
 # test-select: row shapes and switch-off
 
-> **Status: live for dotfiles runs.** `dot_t3/workflows/change.ts` runs the `test-select` step on dotfiles runs (remote `cartwmic/dotfiles`). Other repos get no step and no row. Each change run gets one test turn (`scripts/test-changed --plain`, then `--commands`, or the full check) and one row. Fix and assess turns re-select on the whole diff: a refusal there means the full check.
+> **Status: live for dotfiles runs.** `dot_t3/workflows/change.ts` runs the `test-select` step on dotfiles runs (remote `cartwmic/dotfiles`). Other repos get no step and no row. Each change run gets one test turn (`scripts/test-changed --plain`, then `--commands`, or the full check) and one row. Fix and assess turns re-select on the whole diff: a refusal there means the full check. The full check is one command, word for word: `kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh` (docs/kgate.md lines 77-80; `ci-linux.sh` shards inside the pod). The builder does not choose its form.
 
 Dotfiles change runs (`dot_t3/workflows/change.ts`) run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
 
@@ -59,7 +59,7 @@ A triage agent appends this row when a full run fails on something the selective
 
 ## Switch-off numbers
 
-Read them with `scripts/test-select-report`, when it exists. Otherwise read the rows above by hand.
+Read them with `scripts/test-select-report` (read-only; it prints both numbers, or `unknown`). It reads `workflows.jsonl` and the plain-mode refusal rate from `runs.jsonl`.
 
 - **Coupling misses:** 2 or more `select-miss` rows with `proven: true` in any 20 consecutive `selective` changes: switch off.
 - **Saving:** median saving over the last 20 `test-select` rows under 60 s: switch off. Refusals count as negative.

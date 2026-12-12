@@ -47,7 +47,7 @@ def main(argv):
     shas = git("log", "--no-merges", "--format=%H", f"-n{n}", "origin/main").split()
     rows = []
     for sha in shas:
-        paths = [p for p in git("diff", "--name-only", f"{sha}^", sha).split("\n") if p]
+        paths = [p for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha).split("\n") if p]
         with_docs, _ = classify(paths, suites, apart, True)
         without, _ = classify(paths, suites, apart, False)
         docs = [p for p in paths if p.startswith(tc.DOCS_ONLY)]
