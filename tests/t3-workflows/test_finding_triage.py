@@ -86,10 +86,11 @@ TRIAGE_MIXED_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
 const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
 const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+const briefs = {};
 scripted({
   implement: writes('a.txt'),
   'diff-review-neon': FAIL,
-  'diff-review-neon-f1': FAIL,
+  'diff-review-neon-f1': (n, o) => { briefs.round2 = o.brief; return FAIL; },
   'diff-review-opus': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
   'diff-review-opus-f1': { verdict: 'pass', findings: [], notes: '', deferrals: [] },
   // round 1: one real fix (a commit of a new file) and one decline; the tree moves, so the new commit is reviewed again
@@ -113,7 +114,8 @@ console.log(JSON.stringify({
   endRows: endRows(p.name),
   triageRound: rec && rec.triage ? rec.triage.round : null,
   outcomes: rec && rec.triage ? rec.triage.dispositions.map((d) => d.outcome) : [],
-  stageLimitsSeen: typeof expectLimitsSeen === 'function' ? undefined : undefined,
+  history: rec && rec.triageHistory ? rec.triageHistory.map((h) => h.result) : [],
+  round2Prompt: String(briefs.round2 ?? ''),
 }));
 });
 """
@@ -190,6 +192,10 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(sorted(c for c in calls if c.startswith("diff-review-neon")), ["diff-review-neon", "diff-review-neon-f1"])
         self.assertEqual(out["triageRound"], 2)
         self.assertEqual(out["outcomes"], ["declined", "declined"])
+        # the round-1 attempt that changed the tree is kept as non-binding history, and shown to the next review
+        self.assertEqual(out["history"], ["changed"])
+        self.assertIn("Earlier attempts (non-binding", out["round2Prompt"])
+        self.assertIn("fix 1 at", out["round2Prompt"])
 
     def test_the_repair_brief_asks_for_the_sweep_and_says_regressions_are_in_scope(self):
         out = run_harness("finding-triage-fix-brief", TRIAGE_MAIN_JS)

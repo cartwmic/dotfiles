@@ -2859,6 +2859,13 @@ workflow(
     const fixLim = stageLimit("fix");
     // The owner's note from a Continue on a repair card goes to that one repair's builder, after the findings. Empty when there is no note.
     const ownerNoteBlock = (note: string) => (note ? `\n\n## Owner's note for this repair round\n${note}` : "");
+    // Earlier triage attempts on this change that did not clear. Non-binding: each one is shown tagged with its commit and round, and never clears a later attempt.
+    const triageHistory: Array<{ round: number; head: string; phase: string; attempt: number; result: string; dispositions: Array<{ reviewer: string; outcome: string; reason: string }> }> = [];
+    const historyText = (): string => {
+      if (triageHistory.length === 0) return "";
+      const lines = triageHistory.map((h) => `- ${h.phase} ${h.attempt} at ${h.head.slice(0, 12)} (review round ${h.round}): ${h.result}; ${h.dispositions.map((d) => `${d.reviewer} ${d.outcome}${d.reason ? ` (${d.reason})` : ""}`).join("; ")}`);
+      return cutText(`\n\n## Earlier attempts (non-binding: judge the current commit independently)\n${lines.join("\n")}`, 4000).text;
+    };
     const fixAgent = (name: string, title: string, goal: string) =>
       Effect.gen(function* () {
         const res = yield* agent(name, {
@@ -3266,7 +3273,7 @@ workflow(
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.${isAdopt ? "" : historyText()}`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
@@ -3411,7 +3418,7 @@ workflow(
             brief: builderBrief(
               workDir,
               wt.branch,
-              `Fix what the diff review found. Do not change what already passes.\n\nRead ~/.local/share/agent-harness/finding-triage.md first. Then take each finding below in order and test it: is it real? would fixing it help? is the fix maintainable under the design principles (cite the section)? is it part of this change? Fix each finding that passes all four tests. Decline a finding that fails one of the first three, with the failed test, the evidence and a reason; for maintainability, cite the principle section. Never decline a real defect because the proposed remedy is poor: fix the defect. Reproduce and sweep for the same pattern when applicable. Regressions are in scope: a regression caused by this change is always fixed. A genuine problem outside this change is a follow-up. Reply with exactly one disposition per ref below. Use "fixed" only for a change you made. Every disposition has the fields ref, outcome, test, section, scope, reason and check; use "" for a field that does not apply.\n\n${list}${ownerNoteBlock(reviewNote)}`,
+              `Fix what the diff review found. Do not change what already passes.\n\nRead ~/.local/share/agent-harness/finding-triage.md first. Then take each finding below in order and test it: is it real? would fixing it help? is the fix maintainable under the design principles (cite the section)? is it part of this change? Fix each finding that passes all four tests. Decline a finding that fails one of the first three, with the failed test, the evidence and a reason; for maintainability, cite the principle section. Never decline a real defect because the proposed remedy is poor: fix the defect. Reproduce and sweep for the same pattern when applicable. Regressions are in scope: a regression caused by this change is always fixed. A genuine problem outside this change is a follow-up. Reply with exactly one disposition per ref below. Use "fixed" only for a change you made. Every disposition has the fields ref, outcome, test, section, scope, reason and check; use "" for a field that does not apply.\n\n${list}${historyText()}${ownerNoteBlock(reviewNote)}`,
               "",
               fixLim,
               `fix-review-f${m}`,
@@ -3476,6 +3483,17 @@ workflow(
             }),
           );
           implSummary += ` | fix ${m}:${c.declined} declined, ${c.followUp} follow-up, ${c.fixed} fixed, ${c.unresolved + c.invalid} unanswered`;
+          // Every attempt that does not clear is kept as history (in memory and in the record). Outside the journaled step, so a replay rebuilds it the same way.
+          if (attemptResult !== "cleared") {
+            triageHistory.push({
+              round,
+              head,
+              phase: "fix",
+              attempt: m,
+              result: attemptResult,
+              dispositions: refs.map((x) => ({ reviewer: x.reviewer, outcome: String(byRefAnswer.get(x.ref)?.outcome ?? "unanswered"), reason: String(byRefAnswer.get(x.ref)?.reason ?? "") })),
+            });
+          }
           if (seen.unchanged && judged.clear) {
             const byRef = new Map(replies.map((d) => [String(d.ref), d]));
             const dispositions = refs.map((x) => {
@@ -3509,7 +3527,7 @@ workflow(
                 title:
                   `The diff review of "${payload.name}" still fails at ${head.slice(0, 12)}. The builder's fix ${m} left the commit unchanged and did not settle every finding ` +
                   `(unsettled: ${stuck.length ? stuck.join(", ") : "the reply was not usable"}). ${didNotRun(verdict) ?? `The churn judge says ${verdict.verdict}: ${verdict.summary}`} ` +
-                  `Failing: ${failing.map((x) => x.name).join(", ")}.${privateReasonsMarker()}${outstandingLines.join(" | ")}`,
+                  `Failing: ${failing.map((x) => x.name).join(", ")}.${privateReasonsMarker()}${outstandingLines.join(" | ")}${historyText()}`,
                 choices: [
                   { value: "continue", description: "One more repair attempt on the same commit, with the same findings and your note" },
                   { value: "abort", description: "Stop with the review failed" },
@@ -3779,6 +3797,8 @@ workflow(
                   reviewRound: triageCleared ? reviewRounds.length : reviewRounds.length + 1,
                   expectedReviewers: seats.reviewers.map((r) => r.name),
                   ...(triageCleared ? { triage: { head: triageCleared.head, round: triageCleared.round, dispositions: triageCleared.dispositions } } : {}),
+                  // Earlier attempts that did not clear: history only, never counted by merge-gate or the adopt reader.
+                  ...(triageHistory.length > 0 ? { triageHistory } : {}),
                 }),
             checkin,
             fixRounds,
