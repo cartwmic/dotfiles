@@ -3429,6 +3429,8 @@ reset();
 scripted({ implement: writes('a.txt'), 'checkin-*': (name, opts, ctx) => { try { deleteHeadTree(ctx.worktreePath); } catch { /* already removed by the first check-in reviewer */ } return passReply(name); }, 'fix-review-*': writes('b.txt') });
 const r = await done(changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' }));
 same(r.result.outcome, 'principles-failed', 'a failed ls-tree ends the run principles-failed');
+// The summary names the read that failed: the head tree listing, which is the first head read the principles step makes.
+if (!r.result.summary.includes('could not be listed')) fail(`the end summary does not name the failed ls-tree: ${r.result.summary}`);
 same(names(r.calls).filter((n) => n.startsWith('fix-') || n.startsWith('diff-review-')), [], 'no review and no fix once the head tree cannot be listed');
 console.log(JSON.stringify({ ok: true }));
 });
