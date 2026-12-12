@@ -305,8 +305,6 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("PASS", done.stdout)
 
-
-class CreateTests(PlaneItemTests):
     def test_create_makes_one_item_in_todo_and_prints_its_key(self):
         done = self.run_script("create", "WORK", "--title", "Bump the pin")
         self.assertEqual(done.returncode, 0, done.stderr)
