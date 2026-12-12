@@ -3314,6 +3314,126 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# Shared helpers for the principles scenarios below: the Section list is read from the file on each side, so these build tables of any length.
+PRINCIPLES_SCENARIO_HELPERS = r"""
+const PRINCIPLE_FILE = 'dot_local/share/agent-harness/design-principles.md';
+const upTo = (n) => Array.from({ length: n }, (_, i) => i + 1);
+const tableOf = (sections, over = {}) => sections.map((section) => ({ section, result: 'pass', evidence: 'README.md:1', ...(over[section] || {}) }));
+const blockedDetailOf = () => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';
+const deleteHeadTree = (dir) => {
+  const tree = gitIn(dir, 'rev-parse', 'HEAD^{tree}').trim();
+  const objects = path.resolve(dir, gitIn(dir, 'rev-parse', '--git-common-dir').trim(), 'objects');
+  fs.unlinkSync(path.join(objects, tree.slice(0, 2), tree.slice(2)));
+};
+"""
+
+# Branch-wide section tracking: round 1 adds section 17 to design-principles.md on the branch; the round-2 fix does not touch that file, but the branch still changes it, so round 2's reviewers are still handed section 17. Merge-gate on the final head passes with section 17 graded.
+CHANGE_BRANCH_SECTIONS_JS = CHANGE_COMMON + PRINCIPLES_SCENARIO_HELPERS + r"""
+const seventeen = PRINCIPLES_FIXTURE_MD + '## 17. Added on the branch\n\n';
+const addSection = (name, opts, ctx) => {
+  const file = path.join(ctx.worktreePath, PRINCIPLE_FILE);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, seventeen);
+  gitIn(ctx.worktreePath, 'add', '-A'); gitIn(ctx.worktreePath, 'commit', '-m', 'add principle 17');
+  return 'built the section';
+};
+runScenario(async () => {
+reset();
+setGh({ principlesHeadMd: seventeen, gateRequired: true });
+scripted({
+  implement: addSection,
+  'diff-review-opus': { verdict: 'fail', findings: 'needs a fix', deferrals: [], principles: tableOf(upTo(17)) },
+  'diff-review-neon': { verdict: 'fail', findings: 'needs a fix', deferrals: [], principles: tableOf(upTo(17)) },
+  'fix-review-f1': writes('b.txt'),
+  'diff-review-opus-f1': { verdict: 'pass', findings: '', deferrals: [], principles: tableOf(upTo(17)) },
+  'diff-review-neon-f1': { verdict: 'pass', findings: '', deferrals: [], principles: tableOf(upTo(17)) },
+});
+const p = changePayload(repo, { bar: 'shared', ownerIntent: 'BRANCH-INTENT' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'a round-1 fix that leaves the principles file alone completes');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'one fix ran');
+const round2 = r.calls.filter((c) => c.name === 'diff-review-opus-f1' || c.name === 'diff-review-neon-f1');
+same(round2.map((c) => c.name), ['diff-review-opus-f1', 'diff-review-neon-f1'], 'both reviewers ran in round 2');
+for (const c of round2) if (!String(c.opts.brief).includes('grades sections ' + upTo(17).join(', '))) fail(`${c.name} was not handed section 17`);
+const rec = recordOf(r.result);
+same(rec.reviews.filter((e) => e.role === 'diff').every((e) => e.head === rec.head), true, 'the final record holds round-2 diff reviews on the final head');
+setGh({ pr: { headRefOid: rec.head, files: [{ path: PRINCIPLE_FILE }], body: `Plane: ${p.planeItem}\n` } });
+clearMerges();
+script.answer = (name) => (name === 'approve-merge' ? 'merge' : 'approve'); // a shared-bar merge needs the owner's merge choice
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/dotfiles/pull/7', changeRecord: recordFileFor(p.name) })).result;
+if (out.merged !== true) fail(`merge-gate refused the final head: ${out.outcome}: ${blockedDetailOf()}`);
+same([out.merged, out.outcome], [true, 'merged'], 'merge-gate passes on the final head, graded against section 17 from the head');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# An incomplete table from a reviewer that said pass: the first reply is recorded as a fail with the reviewer's own pass beside it, the fix loop runs, and the next round's complete table passes.
+CHANGE_INCOMPLETE_RECOVERS_JS = CHANGE_COMMON + PRINCIPLES_SCENARIO_HELPERS + r"""
+runScenario(async () => {
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon': { verdict: 'pass', findings: '', deferrals: [], principles: tableOf(upTo(16).filter((n) => n !== 9)) }, 'fix-review-f1': writes('b.txt') });
+const p = changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'an incomplete table that the fix loop repairs completes');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'the incomplete table ran the fix loop once');
+same(names(r.calls).includes('diff-review-neon-f1'), true, 'the new head is reviewed again');
+const first = recordOf(r.result).reviewHistory.find((e) => e.role === 'diff' && e.name === 'neon');
+same([first.verdict, first.reviewerVerdict, first.principles.length], ['fail', 'pass', 15], 'round 1 is recorded fail beside the reviewer own pass, with its 15 rows kept');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'review-principles').map((x) => x.outcome).includes('flip:incomplete'), true, 'the stage log names the incomplete table');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# A reviewer's fail verdict with its own blocking finding and an incomplete table: the finding is kept, the shape fault is added, the verdict stays fail, and the fix loop runs once.
+CHANGE_FAIL_PLUS_INCOMPLETE_JS = CHANGE_COMMON + PRINCIPLES_SCENARIO_HELPERS + r"""
+runScenario(async () => {
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon': { verdict: 'fail', findings: 'NEON-BLOCK-SENTINEL fix the thing', deferrals: [], principles: tableOf(upTo(16).filter((n) => n !== 9)) }, 'fix-review-f1': writes('b.txt') });
+const p = changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'a fail verdict with an incomplete table completes after the fix');
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], 'the blocking finding and the shape fault run the fix loop once');
+const first = recordOf(r.result).reviewHistory.find((e) => e.role === 'diff' && e.name === 'neon');
+same([first.verdict, first.reviewerVerdict, first.principles.length], ['fail', 'fail', 15], 'round 1 stays fail, and the table it gave is kept as given');
+if (!JSON.stringify(first).includes('NEON-BLOCK-SENTINEL')) fail('the reviewer own blocking finding was dropped');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'review-principles').map((x) => x.outcome).includes('flip:incomplete'), true, 'the stage log names the incomplete table');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# A section added on main after the round: the round completes against main as it was read, and merge-gate then reads main with section 17 and refuses the table as incomplete, naming row 17.
+CHANGE_NEWER_MAIN_JS = CHANGE_COMMON + PRINCIPLES_SCENARIO_HELPERS + r"""
+const seventeen = PRINCIPLES_FIXTURE_MD + '## 17. Added on main after the round\n\n';
+runScenario(async () => {
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon': (name) => { setGh({ principlesMd: seventeen }); return passReply(name); } });
+const p = changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'the round read sixteen sections and completes');
+const rec = recordOf(r.result);
+setGh({ gateRequired: true, principlesMd: seventeen, pr: { headRefOid: rec.head } });
+clearMerges();
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/dotfiles/pull/7', changeRecord: recordFileFor(p.name) })).result;
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'a section added on main after the round: the table is incomplete and refused');
+if (!blockedDetailOf().includes('principles 17')) fail(`the refusal does not name row 17: ${blockedDetailOf()}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# A failed ls-tree of the head: the run ends principles-failed before any diff reviewer is asked, and no fix runs. The builder's commit loses its tree object after it is made, so the listing fails.
+CHANGE_LS_TREE_FAILS_JS = CHANGE_COMMON + PRINCIPLES_SCENARIO_HELPERS + r"""
+runScenario(async () => {
+reset();
+// The tree goes after commit-work (which needs it) and before the principles read, at the check-in step.
+// Two check-in reviewers ask in turn; the first one removes the tree, so the second finds it gone and says nothing.
+scripted({ implement: writes('a.txt'), 'checkin-*': (name, opts, ctx) => { try { deleteHeadTree(ctx.worktreePath); } catch { /* already removed by the first check-in reviewer */ } return passReply(name); }, 'fix-review-*': writes('b.txt') });
+const r = await done(changePayload(repo, { bar: 'personal', ownerIntent: 'PERSONAL-INTENT' }));
+same(r.result.outcome, 'principles-failed', 'a failed ls-tree ends the run principles-failed');
+same(names(r.calls).filter((n) => n.startsWith('fix-') || n.startsWith('diff-review-')), [], 'no review and no fix once the head tree cannot be listed');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 # #1580 adopt: an earlier record is trusted only when it proves itself. Each untrusted record, and a name that is already a record, ends before any agent with no record written.
 ADOPT_REFUSE_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
@@ -3416,6 +3536,21 @@ class ChangeAdoptTests(unittest.TestCase):
 
     def test_change_unreadable_main_principles_file_ends_the_run_principles_failed_with_no_review_or_fix(self):
         run_harness("principles-unreadable", CHANGE_PRINCIPLES_UNREADABLE_JS)
+
+    def test_change_section_added_on_the_branch_is_still_graded_after_a_fix_that_leaves_the_file_alone_and_merge_gate_passes(self):
+        run_harness("branch-wide-sections", CHANGE_BRANCH_SECTIONS_JS)
+
+    def test_change_incomplete_table_from_a_reviewer_that_said_pass_recovers_through_the_fix_loop(self):
+        run_harness("incomplete-recovers", CHANGE_INCOMPLETE_RECOVERS_JS)
+
+    def test_change_fail_verdict_with_blocking_findings_and_an_incomplete_table_keeps_both_and_runs_the_fix_loop_once(self):
+        run_harness("fail-plus-incomplete", CHANGE_FAIL_PLUS_INCOMPLETE_JS)
+
+    def test_change_section_added_on_main_after_the_round_makes_merge_gate_refuse_the_table_as_incomplete(self):
+        run_harness("newer-main", CHANGE_NEWER_MAIN_JS)
+
+    def test_change_failed_ls_tree_of_the_head_ends_principles_failed_with_no_review_or_fix(self):
+        run_harness("ls-tree-fails", CHANGE_LS_TREE_FAILS_JS)
 
     def test_change_uncommitted_builder_fix_gets_a_new_head_and_is_reviewed_again(self):
         run_harness("uncommitted-fix", CHANGE_UNCOMMITTED_FIX_JS)

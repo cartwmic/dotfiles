@@ -281,6 +281,19 @@ same([out.merged, out.outcome], [false, 'blocked: change-record'], 'an incomplet
 if (!blockedDetail().includes('missing rows for principles 9')) fail(`the refusal does not name the missing row: ${blockedDetail()}`);
 """)
 
+    def test_an_incomplete_table_on_a_review_failed_record_is_refused_and_names_the_missing_row(self):
+        # The table check runs on any record object, so a review-failed record is refused with the missing row named, beside the outcome reason.
+        scenario("missing-row-review-failed", r"""
+setGh({ gateRequired: true });
+const PRD = 'https://github.com/cartwmic/dotfiles/pull/7';
+const table = () => [...Array(16)].map((_, i) => ({ section: i + 1, result: 'pass', evidence: 'README.md:1' }));
+const incomplete = table().filter((r) => r.section !== 9);
+clearMerges();
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRD, changeRecord: writeRecord({ head: PRHEAD, outcome: 'review-failed', checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviews: [{ name: 'opus', role: 'diff', head: PRHEAD, verdict: 'fail', reviewerVerdict: 'pass', text: 'VERDICT: PASS', principles: incomplete }] }) })).result;
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'an incomplete table on a review-failed record is refused');
+if (!blockedDetail().includes('missing rows for principles 9')) fail(`the refusal does not name the missing row: ${blockedDetail()}`);
+""")
+
     def test_a_pr_that_deletes_design_principles_is_checked_against_main_sections(self):
         # The head tree has no design-principles.md, so the sections come from main alone (16), and the table passes.
         scenario("deleted-file", r"""
