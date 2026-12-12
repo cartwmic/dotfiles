@@ -507,6 +507,7 @@ if (a[0] === 'api') {
   // st.gateRequired: false makes main NOT require merge-gate/passed (a repo the gate does not bind, e.g. a kit-run scenario); default true (dotfiles).
   if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; console.log(JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } })); process.exit(0); }
   if (!post && route.endsWith('/rules/branches/main')) { console.log(JSON.stringify([[]])); process.exit(0); }
+  if (!post && st.principlesUnreadable && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { process.stderr.write('HTTP 500\\n'); process.exit(1); }
   if (!post && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { process.stdout.write(${JSON.stringify(PRINCIPLES_FIXTURE_MD)}); process.exit(0); }
   if (!post && /\\/pulls\\/\\d+\\/files$/.test(route)) { console.log(st.pr.files.map((f) => f.path).join('\\n')); process.exit(0); }
   if (!post && /\\/git\\/trees\\/[0-9a-f]+/.test(route)) { console.log(JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts'].map((path) => ({ path, type: 'blob' })) })); process.exit(0); }
@@ -1043,6 +1044,7 @@ function _runFakeGhInproc(a) {
     const route = a.find((x) => x.startsWith('repos/')) || '';
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
     // The principles reads (change's principles-sections, merge-gate's checkPrinciplesTable) go through this in-process stand-in after the first call; it serves the same fixture as the spawned one.
+    if (!post && st.principlesUnreadable && /\/contents\/dot_local\/share\/agent-harness\/design-principles\.md/.test(route)) return { code: 1, stdout: '', stderr: 'HTTP 500' };
     if (!post && /\/contents\/dot_local\/share\/agent-harness\/design-principles\.md/.test(route)) return { code: 0, stdout: PRINCIPLES_FIXTURE_MD, stderr: '' };
     // The gate's other reads (branch protection, rulesets, the head tree, the PR's file list) answer as the spawned stand-in does; the first gh call of a run is the spawned one, so these must be served here too.
     if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; return { code: 0, stdout: JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } }) + '\n', stderr: '' }; }
