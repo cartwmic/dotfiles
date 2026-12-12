@@ -20,6 +20,7 @@
     { "name": "watchdog-alert", "key": "watchdog-alert", "mover": "owner", "pageBacked": false },
     { "name": "repair-stop-gaps-r3", "key": "repair-stop-gaps-r", "mover": "agent", "pageBacked": false },
     { "name": "repair-stop-review-r1", "key": "repair-stop-review-r", "mover": "agent", "pageBacked": false },
+    { "name": "repair-stop-review-nochange-n1", "key": "repair-stop-review-nochange-n", "mover": "agent", "pageBacked": false },
     { "name": "decision", "key": "decision", "mover": "card", "pageBacked": false },
     { "name": "approve-planx", "key": null, "mover": null, "pageBacked": null },
     { "name": "approve-plan-extra", "key": null, "mover": null, "pageBacked": null },

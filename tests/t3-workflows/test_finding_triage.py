@@ -50,6 +50,33 @@ console.log(JSON.stringify({
 });
 """
 
+TRIAGE_UNCHANGED_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const briefs = {};
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  // both replies leave the tree alone and settle nothing: an empty list of dispositions
+  'fix-review-f1': (n, o) => { briefs.f1 = o.brief; return { dispositions: [] }; },
+  'fix-review-f2': (n, o) => { briefs.f2 = o.brief; return { dispositions: [] }; },
+  'fix-review-f3': () => { throw new Error('a third edit must not run'); },
+});
+script.answer = (name) => (name === 'repair-stop-review-nochange-n1' ? { choice: 'continue', note: 'NOTE-ONE' } : name === 'repair-stop-review-nochange-n2' ? { choice: 'abort' } : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  asks: asks.filter((a) => a.name.startsWith('repair-stop-review-nochange')).map((a) => ({ name: a.name, title: a.opts.title })),
+  notifiedRows: logRows().filter((x) => x.run === p.name && x.outcome === 'ask-notified').map((x) => ({ ask: x.ask, mover: x.mover })),
+  noteInF1: String(briefs.f1 ?? '').includes('NOTE-ONE'),
+  noteInF2: String(briefs.f2 ?? '').includes('NOTE-ONE'),
+  reviewRows: logRows().filter((x) => x.run === p.name && x.stage === 'diff-review').map((x) => x.outcome),
+}));
+});
+"""
+
 
 class FindingTriageTests(unittest.TestCase):
     def test_main_case_two_declines_clear_the_unchanged_commit_with_no_second_review(self):
@@ -87,6 +114,28 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(len({d["ref"] for d in dispositions}), 2)
         self.assertEqual([d["reason"] for d in dispositions], ["evidence for finding 1", "evidence for finding 2"])
         self.assertEqual(out["endRows"], ["completed"])
+
+    def test_two_unchanged_incomplete_replies_stop_on_distinct_agent_cards_without_a_third_edit(self):
+        out = run_harness("finding-triage-unchanged", TRIAGE_UNCHANGED_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        calls = out["calls"]
+        # one review of each reviewer, two builder replies (the second after Continue), and no third edit or review
+        self.assertEqual(sorted(c for c in calls if c.startswith("diff-review")), ["diff-review-neon", "diff-review-opus"])
+        self.assertEqual([c for c in calls if c.startswith("fix-")], ["fix-review-f1", "fix-review-f2"])
+        self.assertFalse(any("assess" in c for c in calls))
+        # two distinct stop cards, each routed to the agent gate and titled as one
+        self.assertEqual([a["name"] for a in out["asks"]], ["repair-stop-review-nochange-n1", "repair-stop-review-nochange-n2"])
+        for a in out["asks"]:
+            self.assertTrue(a["title"].startswith("Agent gate, not yours: "), a["title"])
+        self.assertEqual([r["ask"] for r in out["notifiedRows"] if r["ask"].startswith("repair-stop-review-nochange")],
+                         ["repair-stop-review-nochange-n1", "repair-stop-review-nochange-n2"])
+        for r in out["notifiedRows"]:
+            if r["ask"].startswith("repair-stop-review-nochange"):
+                self.assertEqual(r["mover"], "agent")
+        # the note is used once: on the second builder call only
+        self.assertFalse(out["noteInF1"])
+        self.assertTrue(out["noteInF2"])
 
 
 if __name__ == "__main__":
