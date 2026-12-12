@@ -352,8 +352,8 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertNotIn("|", prs[0]["body"])
         self.assertNotIn("Decisions:", prs[0]["body"])
         record = self.record("dotfiles#100")
-        self.assertIn("| %d | %s |" % LAST_PRINCIPLE, record)
-        self.assertTrue(record.endswith("\nDecisions: none material\n"))
+        self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, record)  # no principles table: the reviewer's table is in the change record
+        self.assertEqual(record, "Decisions: none material\n")
         self.assertEqual(body_problems(prs[0]["body"], str(self.dir)), [], "the PR body carries script bookkeeping")
 
         # Checks, then the two gates in order, then the squash merge, which must name the head the checks ran on.
@@ -448,7 +448,8 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertIn("resuming PR #100 (OPEN)", again.stdout)
         self.assertEqual(len([c for c in self.calls() if c.startswith("gh pr merge")]), 1)
         # The gates step wrote the missing record, said so in its log line, and the merge check then read it.
-        self.assertIn("| %d | %s |" % LAST_PRINCIPLE, self.record("dotfiles#100"))
+        self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, self.record("dotfiles#100"))  # no principles table in the agent record
+        self.assertEqual(self.record("dotfiles#100"), "Decisions: none material\n")
         gates = [line for line in self.log_lines() if line["step"] == "gates"][-1]
         self.assertTrue(gates["detail"].endswith("passed (the agent record was missing; wrote it)"), gates["detail"])
 
@@ -669,7 +670,8 @@ class AgentKitBumpTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c.startswith("ci-main-status --merge-gate")], ["ci-main-status --merge-gate dotfiles --pr 7"])
 
         # The PR had no record, so the gates step wrote one before the body check; the PR's description is not touched.
-        self.assertIn("| %d | %s |" % LAST_PRINCIPLE, self.record("dotfiles#7"))
+        self.assertNotIn("| %d | %s |" % LAST_PRINCIPLE, self.record("dotfiles#7"))  # no principles table in the agent record
+        self.assertEqual(self.record("dotfiles#7"), "Decisions: none material\n")
 
         # The kit pin is applied and installed; the Loop Engine files in the same PR are left to loop_engine_bump.py.
         self.assertEqual(json.loads(self.live(KIT_DEST + "/package.json"))["dependencies"][PACKAGE], NEW)
@@ -875,14 +877,11 @@ class BodyTests(unittest.TestCase):
                "(playbook rule 7c57de5a).\n\n| 13 | Resolve | n/a | the merge runs under the standing dotfiles grant (playbook rule 7c57de5a). |\n")
         self.assertEqual(sorted({p.split(":")[0] for p in body_problems(old)}), ["a rule id", "a table row", "no Proven section"])
 
-    def test_the_record_has_the_principles_table_and_a_decisions_line(self):
+    def test_the_record_is_the_decisions_line_and_no_principles_table(self):
+        # The script writes no principles table (the reviewer's table is in the change record); the agent record is the Decisions line and nothing else.
         record = self.module().record_text(NEW)
-        rows = {int(m.group(1)) for m in re.finditer(r"^\| (\d+) \| .+ \| (?:pass|fail|n/a) \| .+ \|$", record, re.M)}
-        self.assertEqual(rows, set(range(1, LAST_PRINCIPLE[0] + 1)))
-        self.assertRegex(record, r"(?m)^Decisions: none material$")
-        # Nothing else is in the record: the heading, the table and the Decisions line.
-        stray = [line for line in record.splitlines() if line and not line.startswith(("Principles (", "|", "Decisions: "))]
-        self.assertEqual(stray, [])
+        self.assertEqual(record, "Decisions: none material\n")
+        self.assertNotRegex(record, r"(?m)^\| \d+ \|")
 
 
 if __name__ == "__main__":
