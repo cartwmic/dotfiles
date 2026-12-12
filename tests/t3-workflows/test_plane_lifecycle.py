@@ -326,7 +326,7 @@ console.log(JSON.stringify({ ok: true }));
 runScenario(async () => {
 const repo = newRepo();
 let round = 0;
-script.reply = (name, opts, ctx) => { if (name.startsWith('diff-review-neon') && !name.includes('-f')) return 'VERDICT: FAIL\nfix this'; if (name.startsWith('fix-')) return writes('fix.txt', name + '\n')(name, opts, ctx); return passReply(name); };
+script.reply = (name, opts, ctx) => { if (name.startsWith('diff-review-neon') && !name.includes('-f')) return 'VERDICT: FAIL\nfix this'; if (name.startsWith('fix-')) { const fsx = require('node:fs'); const cp = require('node:child_process'); fsx.writeFileSync(require('node:path').join(ctx.worktreePath, 'fix.txt'), name + '\n'); cp.execFileSync('git', ['-C', ctx.worktreePath, 'add', '-A']); cp.execFileSync('git', ['-C', ctx.worktreePath, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'fix ' + name]); return 'built fix.txt'; } return passReply(name); };
 const p = changePayload(repo, {});
 const r = await runAsync('change', p);
 dropWorktree(repo, r.result);
