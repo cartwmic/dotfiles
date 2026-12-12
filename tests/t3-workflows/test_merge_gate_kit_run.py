@@ -241,7 +241,7 @@ class KitRunBoundRepo(unittest.TestCase):
         # intent item 5: a kitRun proof has no reviewer table, so on a bound (shared-bar, gate-required) repo it is refused.
         scenario("kit-bound", r"""
 setGh({ gateRequired: true });
-const out = await kitGate(kitShow(), {});
+const out = await kitGate(kitShow(), { prUrl: 'https://github.com/cartwmic/dotfiles/pull/7' });
 same([out.merged, out.outcome], [false, 'blocked: change-record'], 'a kit run on a bound repo is refused');
 same(mergeList(), [], 'nothing merged');
 const detail = blockedDetail();
