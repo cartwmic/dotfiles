@@ -455,6 +455,8 @@ const ghPosts = (kind) => ghState().posts.filter((x) => x.kind === kind);
 // What the stand-in gh merged: one entry per `gh api PUT .../pulls/N/merge` that GitHub would have accepted (the retries that were refused are in `mergeAttempts`)
 const mergeList = () => ghPosts('merge').map(() => 'merge');
 const clearMerges = () => { const st = ghState(); st.posts = st.posts.filter((x) => x.kind !== 'merge'); st.mergeAttempts = []; fs.writeFileSync(ghStatePath, JSON.stringify(st)); };
+// The design-principles.md both gh stands-in serve (defined before the spawned stand-in is written, which embeds it): one `## N.` heading per numbered principle. A scripted diff reply grades every heading in it, so no count is written out by hand.
+const PRINCIPLES_FIXTURE_MD = Array.from({ length: 16 }, (_, i) => '## ' + (i + 1) + '. Principle ' + (i + 1) + '\n\n').join('');
 fs.writeFileSync(path.join(ghDir, 'gh'), `#!${process.execPath}
 const fs = require('fs');
 const a = process.argv.slice(2);
@@ -505,7 +507,7 @@ if (a[0] === 'api') {
   // st.gateRequired: false makes main NOT require merge-gate/passed (a repo the gate does not bind, e.g. a kit-run scenario); default true (dotfiles).
   if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; console.log(JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } })); process.exit(0); }
   if (!post && route.endsWith('/rules/branches/main')) { console.log(JSON.stringify([[]])); process.exit(0); }
-  if (!post && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { console.log(Array.from({ length: 16 }, (_, i) => '## ' + (i + 1) + '. Principle ' + (i + 1) + '\\n').join('\\n')); process.exit(0); }
+  if (!post && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { process.stdout.write(${JSON.stringify(PRINCIPLES_FIXTURE_MD)}); process.exit(0); }
   if (!post && /\\/pulls\\/\\d+\\/files$/.test(route)) { console.log(st.pr.files.map((f) => f.path).join('\\n')); process.exit(0); }
   if (!post && /\\/git\\/trees\\/[0-9a-f]+/.test(route)) { console.log(JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts'].map((path) => ({ path, type: 'blob' })) })); process.exit(0); }
   if (post && /\\/issues\\/\\d+\\/comments$/.test(route)) {
@@ -850,8 +852,6 @@ function textToStruct(returns, text) {
   if ('principles' in returns) out.principles = [...PRINCIPLES_FIXTURE_MD.matchAll(/^## (\d+)\. /gm)].map((m) => ({ section: Number(m[1]), result: 'pass', evidence: 'README.md:1' }));
   return out;
 }
-// The design-principles.md both gh stands-in serve: one `## N.` heading per numbered principle. A scripted diff reply grades every heading in it, so no count is written out by hand.
-const PRINCIPLES_FIXTURE_MD = Array.from({ length: 16 }, (_, i) => '## ' + (i + 1) + '. Principle ' + (i + 1) + '\n\n').join('');
 
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
 function runAgent(name, opts) {
