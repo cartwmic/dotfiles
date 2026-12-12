@@ -202,13 +202,19 @@ if args[:1] == ["workflow"]:
         print("t3: no", file=sys.stderr)
         sys.exit(1)
     given = json.loads(args[args.index("--input") + 1])
+    os.chdir("/")  # the workflow runs in its own process, in its own working directory: a relative projectPath names another place
     repo, branch = given["projectPath"], given["adoptBranch"]
+    def refuse(outcome, summary):  # what the real change workflow does: the run ends at once, completed, with the reason as its outcome (dot_t3/workflows/change.ts, adopt-*)
+        print(json.dumps({"run": {"runId": "run-refused", "workflow": "change", "status": "completed", "result": {"name": given["name"], "outcome": outcome, "summary": summary}}, "steps": []}))
+        sys.exit(0)
     def git(*a, cwd=repo):
         return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True)
+    forced = os.path.join(d, "fake-refuse")  # a test names the outcome the run should end with
+    if os.path.exists(forced):
+        refuse(open(forced).read().strip(), "refused by the test")
     head = git("rev-parse", "--verify", "refs/heads/" + branch)
     if head.returncode:
-        print("adopt-failed: %s is not a local branch of %s" % (branch, repo), file=sys.stderr)
-        sys.exit(1)
+        refuse("adopt-failed", "%s is not a local branch of %s" % (branch, repo))
     held = None
     listing = git("worktree", "list", "--porcelain").stdout.split("\\n\\n")
     for block in listing:
@@ -216,18 +222,14 @@ if args[:1] == ["workflow"]:
         if fields.get("branch") == "refs/heads/" + branch:
             held = fields["worktree"]
     if not held:
-        print("adopt-failed: %s is not checked out in any worktree of %s" % (branch, repo), file=sys.stderr)
-        sys.exit(1)
+        refuse("adopt-failed", "%s is not checked out in any worktree of %s" % (branch, repo))
     if git("status", "--porcelain", cwd=held).stdout.strip():
-        print("adopt-dirty-worktree: %s" % held, file=sys.stderr)
-        sys.exit(1)
+        refuse("adopt-dirty-worktree", "%s" % held)
     if git("rev-parse", "HEAD", cwd=held).stdout != head.stdout:
-        print("adopt-head-moved: %s" % held, file=sys.stderr)
-        sys.exit(1)
+        refuse("adopt-head-moved", "%s" % held)
     git("fetch", "-q", "origin", "main")
     if git("merge-base", "--is-ancestor", "origin/main", branch).returncode:
-        print("adopt-not-rebased: %s does not descend from origin/main" % branch, file=sys.stderr)
-        sys.exit(1)
+        refuse("adopt-not-rebased", "%s does not descend from origin/main" % branch)
     print(json.dumps({"run": {"runId": "run-abc123", "workflow": "change", "status": "running"}, "steps": []}))
     sys.exit(0)
 print("t3 v@VERSION@")
@@ -297,8 +299,8 @@ print("t3 v@VERSION@")
         git(clone, "fetch", "-q", "origin")
         return clone
 
-    def run_check(self, *flags, state=None):
-        cli_args = ("--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward),
+    def run_check(self, *flags, state=None, dotfiles_source=None):
+        cli_args = ("--dotfiles-source", str(dotfiles_source or self.dotfiles), "--steward-repo", str(self.steward),
                     "--coordinator-state", str(state or self.dir / "no-coordinator"), *flags)
         if os.environ.get("CI_OLD_SUITE") == "1":
             return subprocess.run(["python3", str(SCRIPT), *cli_args], capture_output=True, text=True, env=self.env, timeout=120)
@@ -563,17 +565,20 @@ class OpenPrs(Case):
         r = self.run_check("--open-prs")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         good = self.adopt_payload()
-        self.assertEqual(self.run_stand_in_t3(good).returncode, 0)
-        gone = self.run_stand_in_t3(dict(good, adoptBranch="t3-pin/no-such-branch"))
-        self.assertEqual(gone.returncode, 1)
-        self.assertIn("not a local branch", gone.stderr)
+        self.assertEqual(json.loads(self.run_stand_in_t3(good).stdout)["run"]["status"], "running")
+
+        def refused(given):  # like the real workflow: the run ends at once, completed, with the reason as its outcome
+            run = json.loads(self.run_stand_in_t3(given).stdout)["run"]
+            self.assertEqual(run["status"], "completed")
+            return run["result"]["outcome"] + " " + run["result"]["summary"]
+        self.assertIn("not a local branch", refused(dict(good, adoptBranch="t3-pin/no-such-branch")))
         kept = Path(self.dir / "state/t3-pin-check/worktrees")
         (path,) = list(kept.iterdir())
         (path / "scratch.txt").write_text("dirty")
-        self.assertIn("adopt-dirty-worktree", self.run_stand_in_t3(good).stderr)
+        self.assertIn("adopt-dirty-worktree", refused(good))
         (path / "scratch.txt").unlink()
         git(self.dotfiles, "worktree", "remove", "--force", str(path))
-        self.assertIn("not checked out in any worktree", self.run_stand_in_t3(good).stderr)
+        self.assertIn("not checked out in any worktree", refused(good))
 
     def test_the_run_gets_a_local_branch_checked_out_clean_at_its_head(self):
         # The stand-in t3 already refused the start if not; this names what it checked.
@@ -895,6 +900,32 @@ class OpenPrs(Case):
         self.assertEqual(self.run_check("--open-prs").returncode, 0)
         self.assertEqual(len(self.creates()), 2, "the replacement PR was opened over the closed bump's own head")
         self.assertEqual(git(self.dir / "dotfiles.git", "show", "-s", "--format=%an", self.remote_head()).strip(), git(self.dir / "dotfiles.git", "show", "-s", "--format=%an", first).strip())
+
+    def saved_state(self):
+        return json.loads(next((self.dir / "state/t3-pin-check").glob("open-prs-*.json")).read_text())
+
+    def test_a_relative_dotfiles_source_reaches_the_workflow_as_an_absolute_path(self):
+        here = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, here)
+        r = self.run_check("--open-prs", dotfiles_source="dotfiles")  # the workflow runs elsewhere and reads the path from there
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.adopt_payload()["projectPath"], str(self.dotfiles.resolve()))
+        self.assertEqual(self.saved_state()["run"], "run-abc123")
+
+    def test_a_run_that_ends_at_once_is_not_a_started_run_and_the_retry_starts_it(self):
+        (self.dir / "fake-refuse").write_text("adopt-not-rebased")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("ended at once", r.stderr)
+        self.assertIn("adopt-not-rebased", r.stderr)
+        self.assertNotIn("run", self.saved_state(), "the failed run is not saved as the PR's run")
+        (self.dir / "fake-refuse").unlink()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.saved_state()["run"], "run-abc123")
+        self.assertEqual(len(self.creates()), 1, "no second PR")
+        self.assertEqual(len(self.adopt_names()), 2, "the retry started the run")
 
     def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
         # (already covered for the steward order above; this one names the no-state case for the resume rule)

@@ -596,9 +596,10 @@ def write_temp(text):
 
 
 def adopt_input(source, slug, number, plane_item, host, branch, old=None):
-    """The `change` workflow's input for a bump PR: adopt the branch, shared bar, the intent signed by the owner. Its notices go to the coordinator thread the environment names."""
+    """The `change` workflow's input for a bump PR: adopt the branch, shared bar, the intent signed by the owner. Its notices go to the coordinator thread the environment names.
+    The workflow reads projectPath from its own working directory, so it is made absolute here: a relative one would name another place."""
     return {"name": "t3-pin-%s-pr%d-adopt" % (re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), number), "project": os.environ.get("T3_PIN_CHECK_T3_PROJECT", DOTFILES_T3_PROJECT),
-            "projectPath": str(source), "planeItem": plane_item, "adoptBranch": branch,
+            "projectPath": str(Path(source).resolve()), "planeItem": plane_item, "adoptBranch": branch,
             "goal": "The agent pods run the same T3 as the host (%s), so T3 accepts a link between them." % host,
             "ownerIntent": (("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin at this host's T3 (%s) but with sha256s that are not the release's, and set them to the "
                              "values in the release's SHA256SUMS (the version does not change; decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS))
@@ -614,9 +615,16 @@ def start_adopt_run(source, slug, number, plane_item, host, branch, old=None):
     key = "t3-pin-%s-%d" % (re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), number)
     out = run(["t3", "workflow", "start", "change", "--key", key, "--json", "--input", payload]).stdout
     try:
-        run_id = json.loads(out)["run"]["runId"]
+        started = json.loads(out)["run"]
+        run_id = started["runId"]
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Stop(EXIT_NOT_READ, "t3 workflow start change did not print a run id: %r" % out[-200:])
+    result = started.get("result") if isinstance(started, dict) else None
+    outcome = result.get("outcome") if isinstance(result, dict) else None
+    # A run id is not a started run: an adopt run that cannot start (adopt-not-rebased, adopt-dirty-worktree, adopt-head-moved) ends at once, completed, with the reason as its outcome.
+    if started.get("status") in ("completed", "failed", "cancelled", "error") or (isinstance(outcome, str) and outcome.startswith("adopt-")):
+        reason = (result.get("summary") if isinstance(result, dict) else None) or started.get("detail") or ""
+        raise Stop(EXIT_NOT_READ, "adopt run %s ended at once (%s %s): %s" % (run_id, started.get("status"), outcome or "no outcome", str(reason)[:300]))
     return str(run_id)
 
 
