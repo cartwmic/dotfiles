@@ -33,8 +33,9 @@
 {{- /* a canonical skill is a directory whose SKILL.md is plain or a template (reviewing-prs) */ -}}
 {{- range $f := concat (glob (joinPath $canonical "*/SKILL.md")) (glob (joinPath $canonical "*/SKILL.md.tmpl")) -}}
 {{-   $name := base (dir $f) -}}
-{{- /* main-inbox is personal only: the work profile keeps none of the Main inbox tooling (.chezmoiignore), so its seat files do not list it */ -}}
-{{-   if and (not (has $name $keep)) (or (ne $name "main-inbox") (eq $.ctx.profile "personal")) -}}{{- $_ := set $off $name "off" -}}{{- end -}}
+{{- /* personal-only skills: the work profile keeps none of their tooling (.chezmoiignore), so its seat files do not list them. Keep this list in step with run_onchange_after_20_apply_harness_config.sh.tmpl */ -}}
+{{- $personalOnly := list "main-inbox" "judging-delegated-gates" -}}
+{{-   if and (not (has $name $keep)) (or (not (has $name $personalOnly)) (eq $.ctx.profile "personal")) -}}{{- $_ := set $off $name "off" -}}{{- end -}}
 {{- end -}}
 {{- /* The skills this same apply links into ~/.claude/skills later (apply_harness_config.sh, run script 20), named from the source so a first apply renders the same file as a second one:
   archive externals (the skills/<name> and pstack/skills/<name> globs in the "include" lines of .chezmoiexternal.toml) and the coordinator's model-fit (a source symlink into the coordinator checkout, linked only where that checkout has the skill). */ -}}

@@ -1325,6 +1325,8 @@ INSTALLED = sorted({s for k in KEEP.values() for s in k} | {"omarchy-app", "writ
 # The skills the seat files name from the source because this apply links them later: the archive externals (.chezmoiexternal.toml) review-map and statechart; model-fit only where the coordinator checkout has it (these tests have none).
 FROM_SOURCE = {"review-map", "statechart"}
 CANONICAL = sorted({p.parent.name for pat in ("*/SKILL.md", "*/SKILL.md.tmpl") for p in (REPO / "dot_local/share/agent-harness/canonical/skills").glob(pat)})  # reviewing-prs ships SKILL.md.tmpl
+# personal only: the work profile ignores these skill folders (.chezmoiignore), so its seat files do not name them (.chezmoitemplates/fleet_seat, script 20)
+PERSONAL_ONLY_SKILLS = {"main-inbox", "judging-delegated-gates"}
 
 
 def fleet_env(profile):
@@ -1636,23 +1638,24 @@ class FleetFilesTest(unittest.TestCase):
                     self.assertEqual(set(f["skillOverrides"].values()), {"off"})
                     # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there; the homelab chat seat keeps both
                     self.assertEqual("workflow-authoring" in f["skillOverrides"], seat in UNUSED_TOOL_SEATS, (profile, seat))
-                    # main-inbox is personal only: the work seat files do not name it (.chezmoitemplates/fleet_seat)
-                    canonical = set(CANONICAL) - (set() if profile == "personal" else {"main-inbox"})
+                    # the personal-only skills are not named in the work seat files (.chezmoitemplates/fleet_seat)
+                    canonical = set(CANONICAL) - (set() if profile == "personal" else PERSONAL_ONLY_SKILLS)
                     self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | ({"workflow-authoring"} if seat in UNUSED_TOOL_SEATS else set()), (profile, seat))
                     self.assertNotIn("synced", f["skillOverrides"])
             finally:
                 env.close()
 
     @pruned
-    def test_main_inbox_is_listed_off_in_every_personal_seat_file_and_absent_from_the_work_seat_files(self):
-        # main-inbox is the personal Main inbox skill (canonical/skills/main-inbox). Every personal seat file lists it off, since no seat keeps it;
-        # the work profile's seat files do not name it at all, so the work profile's files do not change for this skill.
+    def test_personal_only_skills_are_listed_off_in_every_personal_seat_file_and_absent_from_the_work_seat_files(self):
+        # The personal-only skills (PERSONAL_ONLY_SKILLS: main-inbox, judging-delegated-gates). Every personal seat file lists each off, since no seat keeps it;
+        # the work profile's seat files do not name them at all, so the work profile's files do not change for these skills.
         for profile in ("personal", "axon-work-computer"):
             env = fleet_env(profile)
             try:
                 for seat in sorted(KEEP):
                     f = self.render(env, "seat-%s.json" % seat)
-                    self.assertEqual(f["skillOverrides"].get("main-inbox"), "off" if profile == "personal" else None, (profile, seat))
+                    for skill in sorted(PERSONAL_ONLY_SKILLS):
+                        self.assertEqual(f["skillOverrides"].get(skill), "off" if profile == "personal" else None, (profile, seat, skill))
             finally:
                 env.close()
 
@@ -1911,9 +1914,9 @@ class HindsightSkillLinkTest(unittest.TestCase):
             self.assertNotEqual(before, dropped)  # so does removing one
             self.assertNotEqual(before, plain)  # a plain skill still counts
 
-    def test_script_20_hashes_main_inbox_for_personal_only(self):
-        """main-inbox is personal only (the skills loop in script 20, and .chezmoitemplates/fleet_seat). A work render must hash the same list
-        with the skill or without it; a personal render must hash a list that has it."""
+    def test_script_20_hashes_personal_only_skills_for_personal_only(self):
+        """The personal-only skills (PERSONAL_ONLY_SKILLS: the skills loop in script 20, and .chezmoitemplates/fleet_seat). A work render must hash the
+        same list with the skills or without them; a personal render must hash a list that has them."""
         tpl = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
         skills = "dot_local/share/agent-harness/canonical/skills"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1922,10 +1925,12 @@ class HindsightSkillLinkTest(unittest.TestCase):
             home.mkdir()
             base = tmp / "base"
             shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
-            self.assertTrue((base / skills / "main-inbox/SKILL.md").is_file())
+            for skill in sorted(PERSONAL_ONLY_SKILLS):
+                self.assertTrue((base / skills / skill / "SKILL.md").is_file(), skill)
             without = tmp / "without"
             shutil.copytree(base, without, symlinks=True)
-            shutil.rmtree(without / skills / "main-inbox")
+            for skill in sorted(PERSONAL_ONLY_SKILLS):
+                shutil.rmtree(without / skills / skill)
 
             def hash_line(src, profile):
                 (tmp / "c.yaml").write_text("data:\n  profile: %s\n" % profile)

@@ -211,6 +211,9 @@ bin/**
 .local/bin/decision-close
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**
+# judging-delegated-gates: the judge skill for delegated approve cards (personal only; the Coordinator reads it by path, and test_t3_hub.py checks it).
+.local/share/agent-harness/canonical/skills/judging-delegated-gates
+.local/share/agent-harness/canonical/skills/judging-delegated-gates/**
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/comment-sync
