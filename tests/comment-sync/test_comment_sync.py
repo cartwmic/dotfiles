@@ -28,6 +28,9 @@ import json, os, sys
 data = json.load(open(os.environ["FAKE_GH_DATA"]))
 if os.environ.get("FAKE_GH_FAIL"):
     sys.exit(4)
+if os.environ.get("FAKE_GH_STDERR"):
+    sys.stderr.write(os.environ["FAKE_GH_STDERR"] + "\\n")
+    sys.exit(1)
 path = sys.argv[-1]
 if os.environ.get("FAKE_GH_PAGES") and path in data:
     items = data[path]
@@ -52,7 +55,13 @@ class Shartifacts(BaseHTTPRequestHandler):
     def do_GET(self):
         comments = self.server.comments.get(self.path)
         raw = json.dumps(comments if comments is not None else {"error": "no such page"}).encode()
-        self.send_response(200 if comments is not None else 404)
+        status = 200 if comments is not None else 404
+        page = self.path.split("/")[-2]
+        if page == "down":
+            status = 503  # a page whose service is down: a transient outage
+        elif page == "limited":
+            status = 429
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -224,6 +233,38 @@ class CommentSyncTests(unittest.TestCase):
 
     def test_shartifact_unreachable_page_is_a_failed_read(self):
         self.assertEqual(self.run_script("check", "--shartifact", "missing").returncode, 3)
+
+    # exit 4: a transient outage (still a failure; the gate must not pass on it). Everything else is exit 3.
+
+    def test_gh_transient_stderr_is_exit_4(self):
+        self.set_gh(issue=[gh_comment(11)])
+        for stderr in ("gh: Internal Server Error (HTTP 502)", "gh: API rate limit exceeded (HTTP 429)", "dial tcp: connection refused",
+                       "read tcp: connection reset by peer", "i/o timeout", "dial tcp: lookup api.github.com: could not resolve host", "net/http: TLS handshake timeout", "request timed out", "gh: (HTTP 503)"):
+            r = self.run_script("check", "--pr", PR, FAKE_GH_STDERR=stderr)
+            self.assertEqual(r.returncode, 4, stderr + "\n" + r.stdout + r.stderr)
+            self.assertFalse(self.state.exists(), "an outage saves nothing")
+
+    def test_gh_unknown_or_auth_stderr_stays_exit_3(self):
+        self.set_gh(issue=[gh_comment(11)])
+        for stderr in ("gh: HTTP 401: Bad credentials", "gh: Resource not accessible (HTTP 403)", "gh: Not Found (HTTP 404)", "gh auth login required", "something odd happened"):
+            r = self.run_script("check", "--pr", PR, FAKE_GH_STDERR=stderr)
+            self.assertEqual(r.returncode, 3, stderr + "\n" + r.stdout + r.stderr)
+
+    def test_missing_gh_binary_stays_exit_3(self):
+        self.assertEqual(self.run_script("check", "--pr", PR, COMMENT_SYNC_GH_BIN=str(self.dir / "no-such-gh")).returncode, 3)
+
+    def test_shartifact_5xx_and_429_are_exit_4_and_404_is_exit_3(self):
+        self.server.comments["/api/artifacts/down/comments"] = []
+        self.server.comments["/api/artifacts/limited/comments"] = []
+        self.server.comments["/api/artifacts/ok/comments"] = []
+        self.assertEqual(self.run_script("check", "--shartifact", "down").returncode, 4)
+        self.assertEqual(self.run_script("check", "--shartifact", "limited").returncode, 4)
+        self.assertEqual(self.run_script("check", "--shartifact", "missing").returncode, 3)
+        self.assertEqual(self.run_script("check", "--shartifact", "ok").returncode, 0)
+
+    def test_shartifact_unreachable_host_is_exit_4(self):
+        r = self.run_script("check", "--shartifact", "ok", COMMENT_SYNC_SHARTIFACTS_URL="http://127.0.0.1:1/api/artifacts")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
 
     # log
 

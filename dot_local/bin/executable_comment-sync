@@ -24,6 +24,7 @@ could not read or that ran out of time a line `comment-sync could not check <tar
 Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. The turn-start hook hooks/comment_sync_inject.py runs it; the write-time hook hooks/comment_sync_gate.py runs `check`.
 
 A failed read never passes the gate: if the comments cannot be fetched or understood, `check` exits 3 and saves nothing; an unreadable or unwritable state file makes `check` and `ack` exit 3.
+`check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
 
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
 renamed over the old one, so a crash never leaves half a file. It holds comment ids per target (`<target>`: seen; `pending:<target>`: what the last `check` saw) and nothing else: never a comment's text.
@@ -32,13 +33,14 @@ added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
 `acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the ids of the unread comments (`unread_ids`, `<target>:<id>`, on `check` and `check-all`) or the acked ones (`acked_ids`, on `ack`), duration in milliseconds and, on a failure, the reason.
 Never a comment's text, author or an excerpt (those go to stdout only) and never a token. The ids are what lets docs/gate-coverage.md's missed-comment query tell a comment that reached the agent from one that did not. A failure to write the log never changes the outcome.
-Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read.
+Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
 import argparse
 import concurrent.futures
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -71,6 +73,10 @@ PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([
 
 class Unreadable(Exception):
     """The comments could not be fetched or understood: exit 3. The gate never passes on this."""
+
+
+class Unavailable(Unreadable):
+    """A transient service outage (the network, a 5xx or 429 from the service, a timeout): exit 4. Still a failure: no caller may pass on it. Only these named cases are transient; anything unknown stays exit 3."""
 
 
 class Usage(Exception):
@@ -132,19 +138,23 @@ def json_values(text):
 CHILDREN = []  # helper processes now running; check-all kills the ones left when its budget ends, because os._exit would orphan them
 
 
+# gh's stderr for a transient outage. A short, named list, pinned by test_comment_sync.py: gh gives no typed status, so anything unmatched (401, 403, 404, auth) stays exit 3.
+TRANSIENT_GH = re.compile(r"HTTP 5\d\d|HTTP 429|connection refused|connection reset|timed out|could not resolve host|i/o timeout|TLS handshake", re.IGNORECASE)
+
+
 def run_child(cmd):
-    """Runs a helper and returns (returncode, stdout). A helper past CALL_TIMEOUT is killed (subprocess.TimeoutExpired)."""
+    """Runs a helper and returns (returncode, stdout, stderr). A helper past CALL_TIMEOUT is killed (subprocess.TimeoutExpired)."""
     child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     CHILDREN.append(child)
     try:
-        out, _ = child.communicate(timeout=CALL_TIMEOUT)
+        out, err = child.communicate(timeout=CALL_TIMEOUT)
     except BaseException:
         child.kill()
         child.communicate()
         raise
     finally:
         CHILDREN.remove(child)
-    return child.returncode, out
+    return child.returncode, out, err
 
 
 def kill_children():
@@ -158,10 +168,14 @@ def kill_children():
 def gh_list(path):
     gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
     try:
-        code, stdout = run_child([gh, "api", "--paginate", path])
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        code, stdout, stderr = run_child([gh, "api", "--paginate", path])
+    except subprocess.TimeoutExpired:
+        raise Unavailable("gh api %s timed out" % path)
+    except OSError as exc:
         raise Unreadable("gh could not be run: %s" % type(exc).__name__)
     if code != 0:
+        if TRANSIENT_GH.search(stderr or ""):
+            raise Unavailable("gh api %s failed with a transient error (exit %d)" % (path, code))
         raise Unreadable("gh api %s failed (exit %d)" % (path, code))
     try:
         pages = json_values(stdout)
@@ -212,8 +226,12 @@ def shartifact_comments(page_id):
             data = json.loads(response.read())
     except urllib.error.HTTPError as exc:
         exc.close()
+        if exc.code == 429 or exc.code >= 500:
+            raise Unavailable("GET %s answered %d" % (url, exc.code))
         raise Unreadable("GET %s answered %d" % (url, exc.code))
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, socket.timeout, ConnectionError) as exc:
+        raise Unavailable("GET %s failed: %s" % (url, type(exc).__name__))
+    except (OSError, ValueError) as exc:
         raise Unreadable("GET %s failed: %s" % (url, type(exc).__name__))
     if not isinstance(data, list):
         raise Unreadable("GET %s answered something that is not a list" % url)
@@ -555,6 +573,8 @@ def main(argv=None):
         return code
     except Usage as exc:
         message, code = str(exc), 2
+    except Unavailable as exc:
+        message, code = str(exc), 4
     except Unreadable as exc:
         message, code = str(exc), 3
     log(args, started, "failed", None, None, message)
