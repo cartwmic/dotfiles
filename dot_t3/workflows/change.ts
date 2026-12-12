@@ -18,7 +18,7 @@
 // `planeItem` is required: a missing, Done or Cancelled item, one another run holds, or a Plane that cannot be read ends the run at the start (`plane-failed`, before any agent), and the item is claimed and moved to In Progress there
 // (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan is a plan blocker like a failing reviewer (the owner overrides it with a written reason or stops the run); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`plan-failed`).
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap is fixed at once the first time, then `agent-check churn` judges each round
-// against the one before (plan, gaps and review each keep their own rounds): progress goes on, churn or "cannot tell" stops and asks the owner (continue, sign-off with a reason for gaps, or abort); `checkin-failed` ends it.
+// against the one before (plan, gaps and review each keep their own rounds): progress goes on, churn or "cannot tell" stops and asks the owner (continue, sign-off with a reason for gaps, or abort); a judge that cannot run is retried once, and if it still cannot, the question says it did not run and gives the cause; `checkin-failed` ends it.
 // There is no round cap: each loop has a wall-clock budget (CHANGE_REPAIR_BUDGET_MS, default 2 hours) so a judge that always says progress cannot run for ever. CHANGE_CHURN_BIN overrides the churn judge's binary.
 // Only a run that completes writes a change record to $XDG_STATE_HOME/agent-ops/change-records/<slug>.json, which `merge-gate` requires.
 // Lock 3: when the caller names `closeoutFile`, it must pass `vouch verify` at sign-off after `vouch-recheck-final` (`vouch-failed`), is then published with `shartifact-publish --sign-off` (`shartifact-publish-failed` ends the
@@ -653,6 +653,8 @@ const repairBudgetMs = () => {
   return Number.isFinite(n) && n > 0 ? n : 2 * 3_600_000;
 };
 const churnBin = () => process.env.CHANGE_CHURN_BIN || agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN);
+// The owner's question wording when the churn judge could not run (source error, after its retry): the cause, not "says uncertain". Null when the judge ran, so the question keeps its own wording.
+const didNotRun = (v: { source: string; summary: string; error?: string }): string | null => (v.source === "error" ? `the churn judge did not run: ${v.error ?? v.summary}` : null);
 const MAX_CHURN_FINDINGS = 60;
 type RepairKind = "plan" | "gaps" | "review";
 
@@ -1725,7 +1727,7 @@ workflow(
         return res;
       });
 
-    // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn, "cannot tell" or a judge that cannot run stops the loop and the owner is asked
+    // The repair loops (plan, gaps, review) have no round cap. Each runs while `agent-check churn` says the last round made progress; churn or "cannot tell" stops the loop and the owner is asked, and a judge that cannot run is retried once first (its stop says so)
     // through the Coordinator thread. The wall-clock budget below is the backstop for a judge that always says progress. Step names only climb (`-r<n>`, `-c<n>`, `-f<n>`), so they stay unique on a replay.
     const repairStartedAt: Record<RepairKind, number> = { plan: 0, gaps: 0, review: 0 };
     const startRepairClock = (kind: RepairKind, tag: string) =>
@@ -1733,17 +1735,34 @@ workflow(
         const mark = yield* markStageStart(`mark-repair-start-${kind}${tag}`);
         repairStartedAt[kind] = mark.startedAtMs;
       });
-    const judgeRepair = (kind: RepairKind, tag: string, rounds: ChurnRoundInput[]) =>
+    // One churn judge call, journaled as its own step. `error` (optional, so an older journal still decodes) is the cause when the judge could not run.
+    const judgeStep = (stepName: string, kind: RepairKind, rounds: ChurnRoundInput[], isRetry: boolean) =>
       step(
-        `churn-${kind}-${tag}`,
-        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String }) },
+        stepName,
+        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String, error: Schema.optionalKey(Schema.String) }) },
         Effect.gen(function* () {
           const t0 = Date.now();
           const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind, rounds }));
-          appendStageLog(payload.name, "repair-round", res.verdict, Date.now() - t0, { kind, round: rounds[rounds.length - 1].round, source: res.source, ms: Date.now() - t0, summary: res.summary });
-          return { verdict: res.verdict, summary: res.summary, source: res.source };
+          appendStageLog(payload.name, "repair-round", res.verdict, Date.now() - t0, {
+            kind,
+            round: rounds[rounds.length - 1].round,
+            source: res.source,
+            ms: Date.now() - t0,
+            summary: res.summary,
+            ...(res.error ? { error: res.error } : {}),
+            ...(isRetry ? { retry: true } : {}),
+          });
+          return { verdict: res.verdict, summary: res.summary, source: res.source, ...(res.error ? { error: res.error } : {}) };
         }),
       );
+    // A judge that cannot run (source error: a 429, a timeout, a missing binary) is retried once, as a new step `${stepName}-retry`, after the first, so no journaled shape changes.
+    // The retry's result is the one that counts. A judge that answers, or says it cannot tell, is never retried.
+    const judgeRepair = (kind: RepairKind, tag: string, rounds: ChurnRoundInput[]) =>
+      Effect.gen(function* () {
+        const first = yield* judgeStep(`churn-${kind}-${tag}`, kind, rounds, false);
+        if (first.source !== "error") return first;
+        return yield* judgeStep(`churn-${kind}-${tag}-retry`, kind, rounds, true);
+      });
     const logRepairStop = (kind: RepairKind, tag: string, reason: string, choice: string, round: number) =>
       step(
         `log-repair-stop-${kind}-${tag}`,
@@ -2010,8 +2029,9 @@ workflow(
         if (!forceRound && planRounds.length - churnBase >= 2) {
           const verdict = yield* judgeRepair("plan", `r${n}`, planRounds.slice(churnBase));
           if (verdict.verdict !== "progress") {
-            planStop = `${verdict.verdict}: ${verdict.summary}`;
-            yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
+            const notRun = didNotRun(verdict);
+            planStop = notRun ?? `${verdict.verdict}: ${verdict.summary}`;
+            yield* logRepairStop("plan", `r${n}`, notRun ? "judge-error" : verdict.verdict, "plan-blockers", n - 1);
             break;
           }
           if (!(yield* mayRepairMore("plan", `r${n}`, n - 1)).ok) {
@@ -2951,7 +2971,7 @@ workflow(
                 `repair-stop-gaps-r${g}`,
                 {
                   title:
-                    `The dropped-asks check-in of "${payload.name}" still finds gaps at ${head.slice(0, 12)} after ${g - 1} fix round(s), and the churn judge says ${verdict.verdict}: ${verdict.summary} ` +
+                    `The dropped-asks check-in of "${payload.name}" still finds gaps at ${head.slice(0, 12)} after ${g - 1} fix round(s), and ${didNotRun(verdict) ?? `the churn judge says ${verdict.verdict}: ${verdict.summary}`} ` +
                     `(${gapReplies.map((r) => `${r.name}: ${r.failed ? "reviewer failed" : r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). Findings: ${gapText.slice(0, 1500)}`,
                   choices: [
                     { value: "continue", description: "One more fix round, then the churn judge looks again" },
@@ -2963,7 +2983,7 @@ workflow(
               );
               gapChoice = Option.isSome(gapOpt) ? String(gapOpt.value.choice ?? "") : "timeout";
               gapReason = Option.isSome(gapOpt) ? String(gapOpt.value.reason ?? gapOpt.value.note ?? "").trim() : "";
-              yield* logRepairStop("gaps", `r${g}`, verdict.verdict, gapChoice, g - 1);
+              yield* logRepairStop("gaps", `r${g}`, didNotRun(verdict) ? "judge-error" : verdict.verdict, gapChoice, g - 1);
               fixIt = gapChoice === "continue";
               if (fixIt) {
                 gapsNote = gapReason;
@@ -3124,7 +3144,7 @@ workflow(
               `repair-stop-review-r${r}`,
               {
                 title:
-                  `The diff review of "${payload.name}" still fails at ${head.slice(0, 12)} after ${r - 1} fix round(s), and the churn judge says ${verdict.verdict}: ${verdict.summary} ` +
+                  `The diff review of "${payload.name}" still fails at ${head.slice(0, 12)} after ${r - 1} fix round(s), and ${didNotRun(verdict) ?? `the churn judge says ${verdict.verdict}: ${verdict.summary}`} ` +
                   `Failing: ${reviews.filter((x) => x.verdict !== "pass").map((x) => x.name).join(", ")}. Findings: ${reviews.filter((x) => x.verdict !== "pass").map((x) => `${x.name}: ${x.text.slice(0, 600)}`).join(" | ")}`,
                 choices: [
                   { value: "continue", description: "One more fix round, then the churn judge looks again" },
@@ -3134,7 +3154,7 @@ workflow(
               owner,
             );
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
-            yield* logRepairStop("review", `r${r}`, verdict.verdict, stopChoice, r - 1);
+            yield* logRepairStop("review", `r${r}`, didNotRun(verdict) ? "judge-error" : verdict.verdict, stopChoice, r - 1);
             willFix = stopChoice === "continue";
             if (willFix) {
               reviewNote = Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "";

@@ -949,15 +949,39 @@ if (!churnInputs()[0].input.rounds[0].findings.some((f) => f.includes('neon: sti
 same(asks.map((a) => a.name), ['plan-blockers'], 'one question, when the loop stops');
 if (!asks[0].opts.title.includes('the repair loop stopped: churn: stub churn')) fail(`the question must say why the loop stopped: ${asks[0].opts.title}`);
 same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.round, x.outcome]), [['plan', 1, 'progress'], ['plan', 2, 'progress'], ['plan', 3, 'churn']], 'every plan verdict is logged');
-// a judge that cannot run is a stop, not a free pass
+// a judge that cannot run is retried once; if the retry cannot run either, it is a stop, not a free pass, and the question says the judge did not run and gives the cause
 reset();
 scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong' });
 script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
-queueChurn('error');
-r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
-same(r.result.outcome, 'plan-failed', 'a judge that cannot run stops the plan loop');
+queueChurn('error', 'error');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(r.result.outcome, 'plan-failed', 'a judge that cannot run twice stops the plan loop');
 same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'no second revise');
-if (!asks[0].opts.title.includes('uncertain')) fail(`the question must say the judge could not tell: ${asks[0].opts.title}`);
+same(churnInputs().length, 2, 'the judge is called once and retried once');
+if (!asks[0].opts.title.includes('the repair loop stopped: the churn judge did not run: HTTP 429 stub rate limit')) fail(`the question must say the judge did not run and carry the cause: ${asks[0].opts.title}`);
+if (asks[0].opts.title.includes('churn judge says')) fail(`a judge that did not run must not read as a verdict: ${asks[0].opts.title}`);
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.source, x.error ?? null, x.retry === true]), [['plan', 'error', 'HTTP 429 stub rate limit', false], ['plan', 'error', 'HTTP 429 stub rate limit', true]], 'the failed call and its retry are logged, with the cause');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-stop').map((x) => [x.kind, x.outcome]), [['plan', 'judge-error']], 'the stop is logged as judge-error');
+// a judge that errors once and then answers: the retry answers, the loop goes on, and no question is asked at that round
+reset();
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => validPlan(`PLAN-${n}`) });
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+queueChurn('error', 'progress');
+r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
+same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1', 'revise-plan-r2'], 'the loop goes on to a second revise after the retry says progress');
+same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['plan', 2], ['plan', 2], ['plan', 3]], 'the error and its retry see the same rounds, then the next round is judged');
+same(asks.map((a) => a.name), ['plan-blockers'], 'the only question is the one at round 3, where the judge says churn');
+if (!asks[0].opts.title.includes('the repair loop stopped: churn: stub churn')) fail(`the question must name the churn verdict, not the error: ${asks[0].opts.title}`);
+// an older journal: round 2's first churn call is journaled as an error and has no -retry step. The replay returns that error, the retry runs live and says progress, and the loop goes on
+reset();
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nstill wrong', 'revise-plan-*': (n) => validPlan(`PLAN-${n}`) });
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+queueChurn('progress');
+script.replayJournal = { 'churn-plan-r2': { verdict: 'uncertain', summary: 'churn judge unavailable: exit 1', source: 'error', error: 'HTTP 429 journaled' } };
+try { r = await runAsync('change', changePayload(repo, { ownerIntent: INTENT_TEXT })); } finally { script.replayJournal = null; }
+same(churnInputs().map((c) => c.input.rounds.length), [2, 3], 'the journaled error is replayed without a call; the retry runs live, then round 3 is judged');
+same(asks.map((a) => a.name), ['plan-blockers'], 'an older journal still reaches the one question, at round 3');
 // the budget stops a plan loop the judge keeps calling progress
 {
   const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
@@ -1867,17 +1891,33 @@ same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-
 same(asks.map((a) => a.name), ['repair-stop-review-r2', 'repair-stop-review-r3'], 'the judge is asked again after the extra round');
 // the owner's thinking time is not repair time: the budget clock is marked again when they say continue
 if (!stepNames.includes('mark-repair-start-review-stop-r2')) fail('the repair clock did not restart after the owner chose continue');
-// a judge that cannot run, or says it cannot tell, is a stop and never a silent continue
+// a judge that cannot run, or says it cannot tell, is a stop and never a silent continue. A judge that cannot run is called twice (the retry), so it is queued twice.
 for (const verdict of ['uncertain', 'error', 'garbage']) {
   reset();
   scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
   script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
-  queueChurn(verdict);
+  queueChurn(...(verdict === 'uncertain' ? [verdict] : [verdict, verdict]));
   r = await done(changePayload(repo, {}));
   same(r.result.outcome, 'review-failed', `judge ${verdict}`);
   same(asks.map((a) => a.name), ['repair-stop-review-r2'], `judge ${verdict} asks the owner`);
   same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1'], `judge ${verdict} does not go on`);
+  const title = asks[0].opts.title;
+  if (verdict === 'uncertain') {
+    if (!title.includes('the churn judge says uncertain: stub uncertain')) fail(`judge uncertain: the question says the verdict: ${title}`);
+  } else {
+    if (!title.includes('the churn judge did not run: ')) fail(`judge ${verdict}: the question must say the judge did not run: ${title}`);
+    if (title.includes('churn judge says')) fail(`judge ${verdict}: a judge that did not run must not read as a verdict: ${title}`);
+    if (verdict === 'error' && !title.includes('the churn judge did not run: HTTP 429 stub rate limit')) fail(`judge error: the question must carry the stderr cause: ${title}`);
+  }
 }
+// a review judge that errors once and then answers: the retry answers, the fix round runs, and no question is asked at that round
+reset();
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
+queueChurn('error', 'progress');
+r = await done(changePayload(repo, {}));
+same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-review-f1', 'fix-review-f2'], 'the fix round after the retry runs');
+same(asks.map((a) => a.name), ['repair-stop-review-r3'], 'the only question is at round 3, where the judge says churn');
 // the time budget is the backstop for a judge that never says churn: past it the owner is asked, and an abort stops the loop
 {
   const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
@@ -1914,6 +1954,21 @@ same(asks[0].opts.choices.map((c) => c.value), ['continue', 'sign-off', 'abort']
 same(asks[0].opts.choices[1].requireReason, true, 'a sign-off needs a reason');
 same(churnInputs().map((c) => c.input.kind), ['gaps'], 'the gaps judge ran once');
 same(names(r.calls).filter((n) => n.startsWith('fix-')), ['fix-gaps-f1'], 'one gaps fix before the stop');
+
+// a gaps judge that cannot run, twice (a soft failure: exit 0, source error): the question says the judge did not run and carries the cause, the owner's choices are unchanged, and the stage log holds the cause
+reset();
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+queueChurn('softerror', 'softerror');
+script.answer = (n) => (n.startsWith('repair-stop-gaps') ? 'abort' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(asks.map((a) => a.name), ['repair-stop-gaps-r2'], 'the gaps question, at the second gaps round');
+same(asks[0].opts.choices.map((c) => c.value), ['continue', 'sign-off', 'abort'], 'a gaps stop that the judge did not run keeps continue, sign-off and abort');
+if (!asks[0].opts.title.includes('and the churn judge did not run: classifier-error: HTTP 429 stub')) fail(`the gaps question must say the judge did not run and carry the cause: ${asks[0].opts.title}`);
+if (asks[0].opts.title.includes('churn judge says')) fail(`the gaps question must not read as a verdict: ${asks[0].opts.title}`);
+same(churnInputs().map((c) => c.input.kind), ['gaps', 'gaps'], 'the gaps judge ran twice: the error and its retry');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.source, x.error ?? null, x.retry === true]), [['gaps', 'error', 'classifier-error: HTTP 429 stub', false], ['gaps', 'error', 'classifier-error: HTTP 429 stub', true]], 'the stage log holds the cause on the failed call and on its retry');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-stop').map((x) => [x.kind, x.outcome, x.choice]), [['gaps', 'judge-error', 'abort']], 'the stop is logged as judge-error with the owner\'s choice');
 
 // a sign-off holds for its head only: a later fix changes the head and the check-in runs again, with its own sign-off
 reset();
