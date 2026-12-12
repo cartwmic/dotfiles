@@ -1203,6 +1203,52 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertEqual([p for p in managed("termux") if p == ".t3/workflows" or p.startswith(".t3/workflows/")], [])
 
 
+# The parked rule in the steward-board-grooming brief. One harness run builds both board briefs through runAsync, the real path, and prints them as the last line.
+BOARD_BRIEFS = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'agent-host';
+script.reply = () => 'HEALTHY';
+const grooming = (await runAsync('steward-board-grooming', {})).calls[0].opts.brief;
+const gaps = (await runAsync('steward-board-gaps', {})).calls[0].opts.brief;
+console.log(JSON.stringify({ grooming, gaps }));
+});
+"""
+RULE = "Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed."
+INVERTED = "List every issue labelled parked until the label is removed."
+OLD = "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue."
+
+
+def problems(grooming, gaps):
+    found = []
+    if RULE not in grooming:
+        found.append("the grooming brief lacks the parked rule")
+    if OLD not in grooming:
+        found.append("the grooming brief lost the stale, no-owner, no-next-step and drift sentence")
+    for name, brief in (("grooming", grooming), ("gaps", gaps)):
+        if re.search(r"#\d+", brief):
+            found.append(f"the {name} brief names an issue number")
+    if "parked" in gaps:
+        found.append("the gaps brief mentions parked")
+    return found
+
+
+class BoardGroomingParkedRule(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        data = run_harness("board-grooming-parked-rule", BOARD_BRIEFS)
+        cls.grooming = data["grooming"]
+        cls.gaps = data["gaps"]
+
+    def test_real_brief_carries_the_rule(self):
+        self.assertEqual(problems(self.grooming, self.gaps), [])
+
+    def test_deleting_or_inverting_the_rule_fails(self):
+        for label, mutated in (("deleted", self.grooming.replace(RULE, "")), ("inverted", self.grooming.replace(RULE, INVERTED))):
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, self.grooming, "the mutation must change the brief, or the test passes for the wrong reason")
+                self.assertNotEqual(problems(mutated, self.gaps), [], f"a {label} rule must fail the check")
+
+
 def tearDownModule():
     node_worker.close()
 
