@@ -81,4 +81,4 @@ Run on the last 344 non-merge commits of main before this change. It counts comm
 - With the docs rule, 209 of 344 commits refuse (60.8%): 128 `shared`, 49 `only-full`, 32 `unmapped`. Without the rule the counts are the same.
 - Of the 11 commits that touched `docs/plans/` or `tests/README.md`, none changes result with the rule: 2 already select, 6 are refused as `shared`, 3 as `unmapped`. The rule loosens nothing in this history and, in it, newly selects nothing. It stays because a mixed change with these files now selects the code suite instead of refusing `unmapped`.
 - The grep of tests for reads of the two paths (every file type) names only the tests of this selector, the replay and `tests/deriving-readable-docs/test_uncited.py`.
-- The rule is exact: `docs/plans/` as a prefix, `tests/README.md` as the whole path. `tests/README.md.bak` is an unknown file and refuses `unmapped`.
+- The rule is exact: `docs/plans/` as a prefix, `tests/README.md` as the whole path. a backup copy of the README (the name with `.bak` added) is an unknown file and refuses `unmapped`. A test that wrote that name out would count as its reader, so the test builds it from parts.

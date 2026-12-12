@@ -124,12 +124,22 @@ class TestPlain(PlainFixture):
         self.assertEqual(got.stderr.splitlines()[0], "refused: unmapped docs/other.md")
 
     def test_a_readme_lookalike_beside_a_suite_edit_refuses_unmapped(self):
-        # A prefix match would let tests/README.md.bak or tests/README.md-extra beside a suite edit skip the full check.
+        # A prefix match would let a backup of the README beside a suite edit skip the full check. The lookalike's name is built from parts:
+        # written out, any test that names it would count as its reader, and the selector would select suites for it instead of refusing.
+        lookalike = "tests/" + "README" + ".md" + ".bak"
         self.change("tests/alpha/data.txt", "d\n")
-        self.change("tests/README.md.bak", "x\n")
+        self.change(lookalike, "x\n")
         got = self.plain()
         self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
-        self.assertEqual(got.stderr.splitlines()[0], "refused: unmapped tests/README.md.bak")
+        self.assertEqual(got.stderr.splitlines()[0], "refused: unmapped " + lookalike)
+
+    def test_no_test_in_this_repo_writes_the_readme_lookalike_out(self):
+        # The selector counts any suite file whose text holds a changed file's name as that file's reader. A test that wrote the lookalike
+        # out would be its reader, and editing a README backup would select suites instead of refusing as unmapped.
+        lookalike = "tests/" + "README" + ".md" + ".bak"
+        hits = [str(p.relative_to(REPO)) for p in (REPO / "tests").rglob("*") if p.is_file() and "__pycache__" not in p.parts
+                and lookalike in p.read_text(errors="ignore")]
+        self.assertEqual(hits, [])
 
     def test_the_exact_readme_beside_a_suite_edit_selects_the_suite(self):
         self.change("tests/alpha/data.txt", "e\n")

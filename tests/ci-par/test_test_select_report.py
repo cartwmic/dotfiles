@@ -65,6 +65,22 @@ class TestSelectReport(unittest.TestCase):
         rows = [row("test-select", f"r{i}", outcome="selective", seconds=100.4, full_baseline_seconds=160.0, select_seconds=1.0) for i in range(20)]
         self.assertIn("median saving over the last 20 test-select rows: 59.6 s", self.report(rows))
 
+    def test_two_proven_misses_on_one_run_count_as_two(self):
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0) for i in range(20)]
+        rows += [row("select-miss", "r3", outcome="proven", proven=True, failing_suite="tests/a"), row("select-miss", "r3", outcome="proven", proven=True, failing_suite="tests/b")]
+        self.assertIn("most in any 20 consecutive selective changes: 2 (switch off at 2)", self.report(rows))
+
+    def test_a_median_just_under_sixty_says_it_is_below_sixty(self):
+        # ten savings of 59.9 and ten of 60.0: the median is 59.95, which prints as 60.0 but is below 60
+        rows = [row("test-select", f"a{i}", outcome="selective", seconds=100.1, full_baseline_seconds=160.0, select_seconds=1.0) for i in range(10)]
+        rows += [row("test-select", f"b{i}", outcome="selective", seconds=100.0, full_baseline_seconds=160.0, select_seconds=1.0) for i in range(10)]
+        out = self.report(rows)
+        self.assertIn("below 60 s: switch off", out)
+
+    def test_a_median_of_exactly_sixty_is_not_below(self):
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=100.0, full_baseline_seconds=160.0, select_seconds=1.0) for i in range(20)]
+        self.assertIn("not below 60 s", self.report(rows))
+
     def test_refusal_rate_comes_from_plain_runs(self):
         runs = [{"mode": "plain", "outcome": "refused"}, {"mode": "plain", "outcome": "selected"}, {"mode": "plain", "outcome": "selected"}, {"mode": "plain", "outcome": "selected"}]
         self.assertIn("plain-mode refusal rate: 25.0% (1 of 4 list calls", self.report([], runs))

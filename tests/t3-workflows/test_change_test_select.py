@@ -159,6 +159,18 @@ if (f2.opts.brief.includes(FULL)) fail('a fix after a one-suite fix got the full
 def journey(js: str, name: str):
     run_harness(name, js)
 
+TIMING_JS = select_js(r"""
+const repoT = newRepo(); withSelector(repoT);
+setUsage('hang');   // the usage reader hangs until CHANGE_THREAD_USAGE_TIMEOUT_MS (1.5 s): bookkeeping after the test turn
+scripted({ implement: writesIn('tests/agent-report/journey_t.py') });
+const p = changePayload(repoT, { ownerIntent: 'SELECT-T', bar: 'shared' });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes');
+const rows = logRows().filter((x) => x.run === p.name && x.stage === 'test-select');
+same(rows.length, 1, 'one test-select row');
+if (!(rows[0].seconds < 1.0)) fail('seconds ' + rows[0].seconds + ' includes the usage lookup, which hangs for 1.5 s');
+""")
+
 
 class ChangeTestSelectTests(unittest.TestCase):
     def test_a_shared_file_change_gets_the_full_check_and_a_shared_row(self):
@@ -175,6 +187,9 @@ class ChangeTestSelectTests(unittest.TestCase):
 
     def test_e_a_personal_repo_gets_no_step_no_row_and_the_old_prose(self):
         journey(PERSONAL_JS, "select-personal")
+
+    def test_h_the_row_seconds_do_not_include_the_usage_lookup(self):
+        journey(TIMING_JS, "select-timing")
 
     def test_g_a_fix_that_touches_a_shared_file_gets_the_full_check(self):
         journey(FIX_JS, "select-fix-shared")

@@ -2803,12 +2803,16 @@ workflow(
         brief: builderBrief(workDir, wt.branch, "Run the tests named below for this change, and fix any failure you find. Do not change what already passes.", "", stageLimit("fix"), "test", suiteTurnText(sel, payload.name)),
         timeout: stageLimit("fix").timeout,
       });
+      // The clock stops here, before the usage lookup (which can take up to 30 s of bookkeeping that is not the test turn).
+      const testEnd = yield* step("test-select-end", { returns: Schema.Struct({ endedAtMs: Schema.Number }) }, Effect.gen(function* () {
+        return { endedAtMs: Date.now() };
+      }));
       yield* agentUsage("test", testRes);
       yield* step(
         "test-select-row",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          const seconds = Math.round((Date.now() - testMark.startedAtMs) / 100) / 10;
+          const seconds = Math.round((testEnd.endedAtMs - testMark.startedAtMs) / 100) / 10;
           let head = sel.selected_head;
           try {
             head = git(workDir, ["rev-parse", "HEAD"]).trim();

@@ -262,7 +262,7 @@ DOCS_ONLY = ("docs/plans/", "tests/README.md")
 
 
 def docs_only(path):
-    """A path under docs/plans/ or exactly tests/README.md. Not a prefix match: tests/README.md.bak is an unknown file."""
+    """A path under docs/plans/ or exactly tests/README.md. Not a prefix match: a backup copy of the README is an unknown file."""
     return path.startswith("docs/plans/") or path == "tests/README.md"
 
 # Pool suites that need a tool scripts/ci-suite does not set up (ci-linux.sh installs it): run by the full check only.

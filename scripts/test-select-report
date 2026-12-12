@@ -2,7 +2,7 @@
 """test-select-report [--workflows FILE] [--runs FILE]: read-only. Prints the two switch-off numbers in docs/test-select.md and writes nothing.
 
 1. Proven coupling misses: `select-miss` rows with proven true. The number printed is the most in any 20 consecutive `selective` test-select rows (all of them when there are fewer than 20).
-2. Median saving: over the last 20 `test-select` rows, using the doc's formula. `off` rows and rows with an `unknown` baseline are left out.
+2. Median saving: over the last 20 `test-select` rows, using the doc's formula. It prints one decimal and says whether the unrounded median is under 60 s. `off` rows and rows with an `unknown` baseline are left out.
 Also the plain-mode refusal rate from runs.jsonl (scripts/test-changed's log), for context.
 A number that cannot be computed prints as `unknown`."""
 import json
@@ -51,10 +51,13 @@ def main(argv):
     tests = [r for r in workflows if r.get("stage") == "test-select"]
     selective = [r for r in tests if r.get("outcome") == "selective"]
     if selective:
-        proven_runs = {r.get("run") for r in workflows if r.get("stage") == "select-miss" and r.get("proven") is True}
-        flags = [r.get("run") in proven_runs for r in selective]
-        size = min(WINDOW, len(flags))
-        worst = max(sum(flags[i:i + size]) for i in range(len(flags) - size + 1))
+        proven_per_run = {}
+        for r in workflows:
+            if r.get("stage") == "select-miss" and r.get("proven") is True:
+                proven_per_run[r.get("run")] = proven_per_run.get(r.get("run"), 0) + 1
+        counts = [proven_per_run.get(r.get("run"), 0) for r in selective]   # every proven row counts, so two misses on one run are 2
+        size = min(WINDOW, len(counts))
+        worst = max(sum(counts[i:i + size]) for i in range(len(counts) - size + 1))
         print(f"proven coupling misses, most in any {size} consecutive selective changes: {worst} (switch off at 2)")
     else:
         print("proven coupling misses: unknown (no selective test-select rows)")
@@ -62,7 +65,9 @@ def main(argv):
     window = tests[-WINDOW:]
     savings = [s for s in (saving(r) for r in window) if s is not None]
     if savings:
-        print(f"median saving over the last {len(window)} test-select rows: {statistics.median(savings):.1f} s from {len(savings)} rows (switch off under 60 s)")
+        median = statistics.median(savings)
+        verdict = "below 60 s: switch off" if median < 60 else "not below 60 s"   # decided on the unrounded median
+        print(f"median saving over the last {len(window)} test-select rows: {median:.1f} s from {len(savings)} rows ({verdict})")
     else:
         print("median saving: unknown (no test-select row has a known baseline)")
 

@@ -27,7 +27,8 @@ class TestSelectReplay(unittest.TestCase):
             shutil.copy(REPO / "scripts" / name, root / "scripts" / name)
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
         files = {"tests/alpha/test_alpha.py": PASS, "tests/alpha/data.txt": "a\n", "tests/beta/test_beta.py": PASS,
-                 "tests/ci-par/test_mentions_plans.py": PASS + "# docs/plans\n"}
+                 "tests/ci-par/test_mentions_plans.py": PASS + "# docs/plans\n",
+                 "tests/beta/check_readme.sh": "#!/bin/sh\n# reads tests/README\n"}
         for name, text in files.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text)
@@ -63,6 +64,7 @@ class TestSelectReplay(unittest.TestCase):
         self.assertIn("with the docs rule: 2 of 4 commits refuse", out)
         self.assertIn("without the docs rule: 3 of 4 commits refuse", out)
         self.assertIn("tests/ci-par/test_mentions_plans.py", out)
+        self.assertIn("tests/beta/check_readme.sh", out)   # a reader that is not a Python file
         self.assertIn("counts commits, not list calls", out)
 
 
