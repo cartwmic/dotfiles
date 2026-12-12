@@ -296,11 +296,13 @@ export function stripPrivateReasons(text: string): string {
  * no mover (`mover` undefined), keep the multi-line notice.
  */
 export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown; mover?: string | null }): string {
+  // The title with the private reasons cut off, once, for both paths. The cut comes before the length cap and the whitespace flattening.
+  const title = stripPrivateReasons(String(opts.title ?? "")).slice(0, 1500);
   if (opts.mover !== undefined && (opts.mover === null || opts.mover === "owner" || opts.mover === "unknown")) {
     const links = Array.isArray(opts.links) ? opts.links.map((l) => `Link — ${l.label}: ${l.url}`) : [];
     return [
       `[${workflow} · ${run}] is waiting on the owner (ask "${name}").`,
-      String(opts.title ?? "").slice(0, 1500),
+      title,
       ...links,
       `Choices: ${choicesText(opts.choices) || "(none)"}`,
       `Add your recommendation: gate-park '${name}' --by <you> --recommend '…' (if the name is ambiguous, take the key from gate-park --list).`,
@@ -313,7 +315,7 @@ export function askNoticeText(workflow: string, run: string, name: string, opts:
   const links = Array.isArray(opts.links) ? opts.links.map((l) => `${l.label}: ${l.url}`) : [];
   return [
     `[${workflow} · ${run}] is waiting on the owner (ask "${name}").`,
-    stripPrivateReasons(String(opts.title ?? "")).slice(0, 1500),
+    title,
     ...links.map((l) => `Link — ${l}`),
     `Choices: ${choicesText(opts.choices) || "(none)"}`,
     "The ask card is open in T3. This notice is for the Coordinator; no reply is needed.",
