@@ -133,13 +133,26 @@ class RoutingTest(Repo):
     def test_an_unlocated_partial_reads_in_the_to_do_as_a_new_line_row_not_a_partial_edit(self):
         # the writer gets the to-do, so its row must say MISSING and name an after-anchor, never PARTIAL
         rows, rec = self.route("F2 | detail | run | the engine reads input | src/b.py:1\n", "F2 | PARTIAL | \"Plain text.\"\n")
-        self.assertEqual((rows["F2"]["state"], rec["partial"], rec["missing"]), ("MISSING", 0, 1))
+        self.assertEqual((rows["F2"]["state"], rec["partial"], rec["missing"]), ("MISSING", 1, 0))
         rec["guide"] = GUIDE
         row = [l for l in coverage.todo_text("first", rec).split("\n") if l.startswith("- F2 ")][0]
         self.assertIn("- F2 MISSING detail", row)
         self.assertIn("| after [A1.aaaa] |", row)
         self.assertIn('partial, unlocated: guide has "Plain text."', row)
         self.assertNotIn("PARTIAL", row)
+
+    def test_an_unlocated_partial_counts_as_partial_in_the_summary_the_json_and_the_log(self):
+        # the grader graded it PARTIAL: the counts, the rate and the log say so, though the to-do row reads MISSING
+        facts = self.write("facts.txt", "F2 | detail | run | the engine reads input | src/b.py:1\n")
+        grades = self.write("grades.md", "F2 | PARTIAL | \"Plain text.\"\n")
+        r = cli("coverage.py", facts, grades, self.guide, self.repo, "--label", "first", "--budget", "1000", "--part1-budget", "1000", "--work", self.work)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("first: 1 facts, covered 0, partial 1, missing 0: 0.0% covered, 100.0% covered or partial", r.stdout)
+        rec = json.loads(Path(self.work, "coverage-first.json").read_text())
+        self.assertEqual((rec["partial"], rec["missing"], rec["covered_or_partial_percent"]), (1, 0, 100.0))
+        self.assertEqual((rec["rows"][0]["grade"], rec["rows"][0]["state"]), ("PARTIAL", "MISSING"))
+        row = log_rows()[-1]
+        self.assertEqual((row["outcome"], row["partial"], row["missing"], row["partial_unlocated"]), ("ok", 1, 0, 1))
         self.assertNotIn("edit [", row)
 
     def test_a_missing_fact_is_anchored_after_the_nearest_line_citing_its_file_and_a_range_uses_its_start(self):

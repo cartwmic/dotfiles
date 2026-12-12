@@ -20,7 +20,7 @@ GUIDE.md    the guide the grader saw. A COVERED or PARTIAL quote that is not in 
 --help      prints this text and exits 0.
 
 Routing: a PARTIAL fact goes to the appendix line its grader quoted (`edit`: the writer edits that line in place). Several lines holding the quote: one citing
-the fact's file first, then the longest, then the first in the guide. A quote in no appendix line is a MISSING fact (`partial_unlocated`). A MISSING fact goes to
+the fact's file first, then the longest, then the first in the guide. A quote in no appendix line is routed as a MISSING new line but still counted PARTIAL (`partial_unlocated`). A MISSING fact goes to
 the section that cites its file most (ties go to the lower number), a file no section cites to More surfaces, or to a new `A<last+1>` section when the guide has
 none. Its `new` anchor is the section line citing the nearest line of the file (else the line sharing the longest folder prefix; `end` for a section with no line).
 The to-do names each row's anchor; the writer marks each new line `#### @after <anchor>` (or `#### @end`).
@@ -239,6 +239,7 @@ def build(facts, grades, guide, repo, budget=DEFAULT_BUDGET, part1_budget=WORDS_
     rows, placed = [], {"partial_located": 0, "partial_unlocated": 0, "end_anchor": 0}
     for fid, core, kind, fact, cite in facts:
         state, quote, where, why = checked[fid]
+        grade = state  # the grade after verify(); an unlocated PARTIAL is routed as MISSING but still counted as PARTIAL
         fact_file, fact_line = CITE.match(cite).group(1), int(CITE.match(cite).group(2))
         section, op, anchor = suggest(cite, by_file, more), "new", None
         if state != "COVERED":  # a covered fact adds no line, so it is routed and anchored by nothing
@@ -252,7 +253,7 @@ def build(facts, grades, guide, repo, budget=DEFAULT_BUDGET, part1_budget=WORDS_
             else:
                 op, anchor = anchor_for(fact_file, fact_line, section, lines, raw, repo)
                 placed["end_anchor"] += anchor == "end"
-        rows.append({"id": fid, "core": core, "kind": kind, "fact": fact, "cite": cite, "state": state, "quote": quote, "where": where, "why": why,
+        rows.append({"id": fid, "core": core, "kind": kind, "fact": fact, "cite": cite, "grade": grade, "state": state, "quote": quote, "where": where, "why": why,
                      "section": section, "op": op, "anchor": anchor})
     todo = [r for r in rows if r["state"] != "COVERED"]
     # core facts first, then the rest, each in file order, while each keeps its 25 words of the appendix budget
@@ -265,7 +266,7 @@ def build(facts, grades, guide, repo, budget=DEFAULT_BUDGET, part1_budget=WORDS_
     core_kept = [r for r in rows if r["core"] and r["kept"]]
     for i, r in enumerate(core_kept):
         r["part1"] = i < cap
-    counts = {s: sum(1 for r in rows if r["state"] == s) for s in STATES}
+    counts = {s: sum(1 for r in rows if r["grade"] == s) for s in STATES}  # the grader's grades: a routed-as-MISSING PARTIAL counts as PARTIAL
     total = len(rows)
     return {"facts": total, **{s.lower(): counts[s] for s in STATES},
             "covered_percent": round(100.0 * counts["COVERED"] / total, 1), "covered_or_partial_percent": round(100.0 * (counts["COVERED"] + counts["PARTIAL"]) / total, 1),
