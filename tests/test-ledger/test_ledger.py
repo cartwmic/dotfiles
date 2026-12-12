@@ -191,7 +191,7 @@ class DuplicateSlugs(unittest.TestCase):
         self.assertIn("duplicate slug", invalid[0]["why"])
 
     def test_a_valid_copy_after_an_invalid_copy_is_still_refused(self):
-        expired = entry(ends="2026-12-10")
+        expired = entry(ends="2026-12-09")
         valid_copy = entry()
         valid, invalid = ledger.check_entries([expired, valid_copy], PR, TODAY)
         self.assertEqual(valid, [])
