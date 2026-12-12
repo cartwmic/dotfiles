@@ -164,5 +164,3 @@ macos tests/t3-hub::test_bundled_skills_binary.BundledSkillsBinaryTest.test_ever
 macos tests/t3-hub::test_fizzy_grove_binary.FizzyGroveBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
 macos tests/t3-hub::test_force_5m_cache_binary.Force5mBinaryTest.test_the_installed_claude_still_reads_the_variable no claude binary found (set CLAUDE_BINARY to check one)
 macos tests/t3-hub::test_seat_env_binary.SeatEnvBinaryTest.test_a_hook_sees_the_seat_name_under_every_rendered_seat_file no claude binary found (set CLAUDE_BINARY to check one)
-macos tests/t3-hub::test_t3_hub.WorkModeTest.test_the_personal_renders_match_the_merge_base origin/main is not available
-macos tests/t3-hub::test_t3_hub.WorkModeTest.test_the_personal_stderr_matches_the_merge_base_on_a_malformed_section origin/main is not available
