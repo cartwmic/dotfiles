@@ -1295,6 +1295,14 @@ class GrantAndApprovedWork(Base):
         self.assertIn("caveat: 2 case(s) were given the stand-in grant words", out)
         self.assertIn(DR.STAND_IN_GRANT_WORDS, out)
 
+    def test_with_intent_keeps_only_plan_and_merge_cards_that_show_their_approved_intent(self):
+        card = lambda gate, missing: {"inputs": {"gate": gate, "missing": missing}}
+        self.assertTrue(DR.has_approved_intent(card("run-intent", [])))
+        self.assertTrue(DR.has_approved_intent(card("merge", ["the PR diff"])))
+        self.assertFalse(DR.has_approved_intent(card("merge", [DR.APPROVED_INTENT_MISSING])))
+        self.assertFalse(DR.has_approved_intent(card("adopt-intent", [])))
+        self.assertFalse(DR.has_approved_intent({"inputs": {}}))
+
     def test_the_report_counts_the_cases_with_no_approved_intent(self):
         cases = [{"inputs": {"missing": [DR.APPROVED_INTENT_MISSING]}}, {"inputs": {"missing": []}}]
         buf = StringIO()

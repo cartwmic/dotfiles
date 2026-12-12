@@ -1150,10 +1150,21 @@ def cmd_build(args):
     return {"cases": len(cases), "judge_calls": 0, "judge_errors": 0, "usage": None}
 
 
+def has_approved_intent(case):
+    """A real plan or merge card that shows the judge its approved intent: it names the gate, is not an adopt-intent card (those never delegate) and does not list the approved intent as missing."""
+    i = case.get("inputs") or {}
+    return i.get("gate") in ("run-intent", "merge") and APPROVED_INTENT_MISSING not in i.get("missing", [])
+
+
 def cmd_run(args):
     sets = args.sets.split(",") if args.sets else ALL_SETS
     cases, skipped, real_stats = build_cases(sets, args.coordinator_repo)
     not_run = 0
+    if args.with_intent:
+        # The real plan and merge cards whose approved intent the journal or record still holds: the ones a judge can be asked about with its inputs whole. Counted, not hidden.
+        kept = [c for c in cases if has_approved_intent(c)]
+        not_run += len(cases) - len(kept)
+        cases = kept
     if args.limit:
         per, kept = {}, []
         for c in cases:
@@ -1409,6 +1420,7 @@ def main(argv=None):
     r.add_argument("--rules", choices=["today", "dated", "both"], default="both")
     r.add_argument("--sets")
     r.add_argument("--limit", type=int, default=0)
+    r.add_argument("--with-intent", action="store_true", help="judge only the real plan and merge cards that carry their approved intent")
     r.add_argument("--jobs", type=int, default=8)
     r.add_argument("--runs", type=int, default=3)
 
