@@ -146,25 +146,33 @@ export interface ChurnVerdict {
   summary: string;
   /** hash, no-op, model, off, or error (the judge could not run). */
   source: string;
+  /** Only with source `error`: the cause, cut to 300 characters (the CLI's `error:` line, else its stderr, else why it did not answer, else its soft-failure summary). Never the owner's text. Absent on every other source. */
+  error?: string;
 }
 
 /**
  * Asks `agent-check churn` whether the rounds of one repair loop (`kind`: plan, gaps or review; every round of that kind, oldest first, the last is the current one) are making progress.
  * The rounds go on stdin as JSON. It never rejects and never throws: a missing binary, a timeout, a non-zero exit or an unreadable answer is the verdict "uncertain" with source "error".
+ * The CLI's own soft failure (exit 0 with source "error", how a model 429 usually arrives) comes back the same way: source "error", with its summary as the cause.
+ * Every source-"error" verdict carries `error`, the cause for the owner's question and the stage log. `summary` is the same text as before.
  * The model and timeout are the CLI's own; no model is named here.
  */
 export function runAgentCheckChurn(opts: { bin: string; kind: "plan" | "gaps" | "review"; rounds: ChurnRoundInput[]; timeoutMs?: number }): Promise<ChurnVerdict> {
   return (async () => {
-    const error = (why: string): ChurnVerdict => ({ verdict: "uncertain", summary: `churn judge unavailable: ${why}`, source: "error" });
+    const error = (why: string, cause: string = why): ChurnVerdict => ({ verdict: "uncertain", summary: `churn judge unavailable: ${why}`, source: "error", error: cause.slice(0, ERROR_TEXT_LIMIT) });
     try {
       const res = await runCommand(opts.bin, ["churn"], { timeout: opts.timeoutMs ?? 60_000, input: JSON.stringify({ kind: opts.kind, rounds: opts.rounds }) });
-      if (res.code === null) return error("could not run (missing binary or timeout)");
-      if (res.code !== 0) return error(`exit ${res.code}`);
+      if (res.code === null) return error("could not run (missing binary or timeout)", errorTextOf(res, "could not run (missing binary or timeout)"));
+      if (res.code !== 0) return error(`exit ${res.code}`, errorTextOf(res, `exit ${res.code}`));
       const parsed = JSON.parse(res.stdout.trim().split("\n").pop() ?? "");
       if (!["progress", "churn", "uncertain"].includes(parsed?.verdict)) return error("unreadable answer");
-      return { verdict: parsed.verdict, summary: String(parsed.summary ?? "").slice(0, 300), source: String(parsed.source ?? "model") };
+      const summary = String(parsed.summary ?? "").slice(0, 300);
+      const source = String(parsed.source ?? "model");
+      if (source === "error") return { verdict: parsed.verdict, summary, source, error: summary };
+      return { verdict: parsed.verdict, summary, source };
     } catch (err) {
-      return error(String((err as Error)?.message ?? err).slice(0, 120));
+      const message = String((err as Error)?.message ?? err);
+      return error(message.slice(0, 120), message.slice(0, ERROR_TEXT_LIMIT));
     }
   })();
 }
