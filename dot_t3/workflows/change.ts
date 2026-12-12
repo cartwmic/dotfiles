@@ -909,6 +909,12 @@ const ReviewReturns = Schema.Struct({
   findings: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
 });
+// Ordinary diff reviews only: the findings are an array, one item per finding, so a builder can answer each one (finding triage). Plan, adoption and closeout reviews keep ReviewReturns.
+const DiffReviewReturns = Schema.Struct({
+  verdict: Schema.Literals(["pass", "fail"]),
+  findings: Schema.Array(Schema.String),
+  deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
+});
 // The dropped-asks check-in: one row per ask of the Owner Intent. The workflow decides the pass itself (see `checkinPassed`), not the reviewer's verdict word alone.
 const CheckinReturns = Schema.Struct({
   verdict: Schema.Literals(["pass", "gaps"]),
@@ -924,6 +930,11 @@ const CheckinReturns = Schema.Struct({
 interface ReviewValue {
   verdict: "pass" | "fail";
   findings: string;
+  deferrals: Array<{ key: string; text: string }>;
+}
+interface DiffReviewValue {
+  verdict: "pass" | "fail";
+  findings: string[];
   deferrals: Array<{ key: string; text: string }>;
 }
 interface CheckinValue {
@@ -948,6 +959,19 @@ function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; re
     return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
   }
   return { name, verdict: v.verdict, failed: false, text: renderReview(v) };
+}
+/** An ordinary diff reviewer's answer. A pass has no findings. A fail has at least one finding, and every finding is a nonblank string unique after trimming. Any other shape is a failed review with the reason, never a silent filter. The rendered text is the one `reviewedFrom` gives. */
+function diffReviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
+  const v = res?.outcome === "done" ? (res.value as DiffReviewValue | undefined) : undefined;
+  const bad = (why: string): Reviewed => ({ name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${cutText(why, 300).text}` });
+  if (!v || (v.verdict !== "pass" && v.verdict !== "fail")) return reviewedFrom(name, res);
+  const findings = Array.isArray(v.findings) ? v.findings : [];
+  if (v.verdict === "pass" && findings.length > 0) return bad("a pass lists findings");
+  if (v.verdict === "fail" && findings.length === 0) return bad("a fail lists no finding");
+  const trimmed = findings.map((f) => String(f).trim());
+  if (trimmed.some((f) => f === "")) return bad("a finding is blank");
+  if (new Set(trimmed).size !== trimmed.length) return bad("a finding is listed twice");
+  return { name, verdict: v.verdict, failed: false, text: renderReview({ verdict: v.verdict, findings: trimmed.join("\n"), deferrals: v.deferrals }) };
 }
 interface CheckinReviewed {
   name: string;
@@ -1558,7 +1582,7 @@ workflow(
       (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
     const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "") =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false) =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -1566,12 +1590,12 @@ workflow(
           title,
           brief: `Seat: Reviewer — ${r.label}\n${prompt}`,
           ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
-          returns: ReviewReturns,
+          returns: diff ? DiffReviewReturns : ReviewReturns,
           interactionMode: "plan",
           timeout: lim.timeout,
         });
         yield* agentUsage(agentName, res);
-        const out = reviewedFrom(r.name, res);
+        const out = diff ? diffReviewedFrom(r.name, res) : reviewedFrom(r.name, res);
         if (out.failed) {
           yield* step(
             `log-reviewer-failed-${agentName}`,
@@ -3076,7 +3100,7 @@ workflow(
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, true)),
       );
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
