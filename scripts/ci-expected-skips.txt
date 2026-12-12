@@ -2,6 +2,7 @@
 # One a line: PLATFORM ID REASON. PLATFORM is linux or macos. ID is `suite::test id` (suite = the folder of `unittest discover -s`),
 # or `node::<junit xml stem>::<repo-relative test file>::<classname>::<test name>` for a node or bun test (spaces in a name become `_`). The reason is for people.
 # A skip that is not listed fails the job, and so does a listed one that did not skip. The failing job prints the missing lines ready to paste.
+# macOS (macos-15 hosted): read from the mise-tests logs of runs 48076137204, 48080355413 and 48080362856 (the same 42 skips in each). Several are Linux-only tests: they skip here and run on Linux.
 linux dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests::test_process.PiOracleTests.test_real_cli_accept_reject_and_wrong_answer Set PROMPT_COMPAT_TEST_EXTENSION for real CLI fixture proof
 linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_comment_from_md_render_view_maps_to_snapshot_lines nvim or the installed md-render.nvim plugin is missing
 linux dot_local/share/passage-review::test_passage_review.PassageReviewCliTests.test_comment_key_and_header_follow_buffer_swaps nvim or the installed md-render.nvim plugin is missing
@@ -35,6 +36,8 @@ linux tests/agent-kill-guard::test_codex_rules.RulesTest.test_everything_else_is
 linux tests/agent-kill-guard::test_codex_rules.RulesTest.test_forbidden_forms needs a codex binary (PATH or ~/.t3/tools/codex)
 linux tests/agent-kill-guard::test_codex_rules.RulesTest.test_the_reason_names_the_alternatives needs a codex binary (PATH or ~/.t3/tools/codex)
 linux tests/agent-kill-guard::test_flag_normaliser.Tables.test_the_pr_body_check_row_is_its_parse_args_options no coordinator checkout here
+linux tests/agent-kill-guard::test_home_search_shapes.RealRuns.test_no_command_the_rule_passes_from_the_home_directory_reaches_the_marker rg is not installed here, so the commands cannot run for real
+linux tests/agent-kill-guard::test_home_search_shapes.RealRuns.test_the_control_commands_do_reach_the_marker rg is not installed here, so the commands cannot run for real
 linux tests/agent-kit-switch::test_path.KitPath.test_mise_is_told_not_to_install_the_rust_lean_change_with_every_mise_file_applied needs zsh, mise and chezmoi
 linux tests/agent-kit-switch::test_path.KitPath.test_the_wrappers_resolve_first_in_every_shell_agents_use needs zsh, mise and chezmoi
 linux tests/agent-kit-switch::test_path.KitPath.test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits needs zsh, mise and chezmoi
@@ -125,7 +128,6 @@ linux tests/vouch::test_vouch.KitInterop.test_each_record_type_has_the_kits_keys
 linux tests/vouch::test_vouch.KitInterop.test_records_the_command_wrote_pass_the_kits_verify the agent kit's vouch is not installed
 linux tests/vouch::test_vouch.KitInterop.test_records_the_kit_wrote_pass_this_verify_and_the_two_agree_on_every_state the agent kit's vouch is not installed
 linux tests/vouch::test_vouch.KitInterop.test_the_kits_store_conformance_suite_passes_against_this_store the agent kit's vouch is not installed
-# macOS (macos-15 hosted): read from the mise-tests logs of runs 48076137204, 48080355413 and 48080362856 (the same 42 skips in each). Several are Linux-only tests: they skip here and run on Linux.
 macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_keeps_the_env_of_an_entry needs the claude CLI
 macos tests/agent-browser::test_claude_registration.ClaudeEnvTest.test_real_claude_registration_of_browse_on_each_profile needs the claude CLI
 macos tests/agent-browser::test_claude_registration.ClaudeReplaceTest.test_changed_entry_is_replaced_and_unchanged_entry_is_left_alone needs the claude CLI
