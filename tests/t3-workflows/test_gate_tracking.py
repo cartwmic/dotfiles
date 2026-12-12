@@ -257,5 +257,33 @@ class GateTracking(unittest.TestCase):
         self.assertEqual(tick["items"]["r1:ask"]["kind"], "gate")
 
 
+SWITCH_DRIVER = r"""
+'use strict';
+const { loadTs } = require(process.env.TS_LOADER);
+const lib = loadTs(process.env.STALLED_ITEMS_TS);
+// [process env value, watchdog.env value] -> gateSendsOn
+const cases = [[undefined, undefined], ['', ''], ['0', undefined], [undefined, '0'], [' 0 ', undefined], ['1', undefined], [undefined, '1'], ['0', '1']];
+process.stdout.write(JSON.stringify(cases.map(([a, b]) => lib.gateSendsOn(a, b))));
+"""
+
+
+class GateSendsSwitch(unittest.TestCase):
+    """STEWARD_WATCHDOG_GATES (gateSendsOn in stalled-items.ts): on when unset or empty, off only when the process env or watchdog.env says
+    exactly 0, the same rule as STEWARD_WATCHDOG_OPEN. stewards.ts passes it to processOpenItems as gatesOn; B3 sends read it."""
+
+    def test_unset_or_empty_is_on_and_only_an_exact_0_is_off_in_either_place(self):
+        work = tempfile.mkdtemp(prefix="gates-switch-")
+        try:
+            driver = Path(work) / "driver.js"
+            driver.write_text(SWITCH_DRIVER)
+            env = dict(os.environ, TS_LOADER=str(LOADER), STALLED_ITEMS_TS=str(STALLED_ITEMS))
+            proc = subprocess.run(["node", str(driver)], env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # unset, unset | empty, empty | env 0 | file 0 | env " 0 " | env 1 | file 1 | env 0 with file 1
+            self.assertEqual(json.loads(proc.stdout), [True, True, False, False, False, True, True, False])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
