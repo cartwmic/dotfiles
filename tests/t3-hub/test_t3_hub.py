@@ -1181,7 +1181,9 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
   hub:
     enabled: false
 """)
-                tpl = (Path(source) / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text()
+                folder = Path(source) / "dot_t3/private_userdata"
+                # The merge base may be older than the rename to modify_private_settings.json.tmpl (the file mode fix): take whichever name it has.
+                tpl = next(f for f in (folder / "modify_private_settings.json.tmpl", folder / "modify_settings.json.tmpl") if f.exists()).read_text()
                 src = source_slice.source_for(tpl) if Path(source) == REPO else source
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                                     "--destination", str(home), "execute-template", "--override-data",
@@ -2098,23 +2100,23 @@ class SeatInstanceFlagTest(unittest.TestCase):
     def test_container_mode_with_every_flag_on_renders_the_same_as_all_off(self):
         """Container mode (the pod has only Claude) owns and writes nothing for the adapter harnesses, whatever the flags say."""
         flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        off = render_template(REPO, "modify_settings.json.tmpl", container=True)
-        self.assertEqual(render_template(flagged, "modify_settings.json.tmpl", container=True), off)
+        off = render_template(REPO, "modify_private_settings.json.tmpl", container=True)
+        self.assertEqual(render_template(flagged, "modify_private_settings.json.tmpl", container=True), off)
         self.assertEqual([i for i in WorkModeTest.owned_ids(off) if i.startswith(self.ADAPTER_PREFIXES)], [])
 
     def test_work_mode_with_every_flag_on_is_byte_identical(self):
         """The work profile gets no seat instances: its render is the same script whatever the adapter flags are."""
         flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
         work = {"profile": "axon-work-computer"}
-        self.assertEqual(render_template(flagged, "modify_settings.json.tmpl", **work), render_template(REPO, "modify_settings.json.tmpl", **work))
+        self.assertEqual(render_template(flagged, "modify_private_settings.json.tmpl", **work), render_template(REPO, "modify_private_settings.json.tmpl", **work))
 
     def test_macos_with_every_flag_on_writes_and_owns_no_adapter_instance(self):
         """Every adapter lists linux only, so on macOS a flag changes nothing: no pi-seat-*, no codex-seat-*, no agy-seat-*."""
         flagged = scratch_source(codex=True, antigravity=True, pi=True, cursor=True)
-        script = render_template(flagged, "modify_settings.json.tmpl", os_name="darwin")
+        script = render_template(flagged, "modify_private_settings.json.tmpl", os_name="darwin")
         self.assertEqual([k for k in self.want_of(script) if k.startswith(self.ADAPTER_PREFIXES)], [])
         self.assertEqual([i for i in WorkModeTest.owned_ids(script) if i.startswith(self.ADAPTER_PREFIXES)], [])
-        self.assertEqual(script, render_template(REPO, "modify_settings.json.tmpl", os_name="darwin"))
+        self.assertEqual(script, render_template(REPO, "modify_private_settings.json.tmpl", os_name="darwin"))
 
     def test_the_claude_entry_forced_on_owns_nothing_either(self):
         off = WorkModeTest.owned_ids(WorkModeTest.render_personal(REPO, "linux"))
@@ -2254,7 +2256,7 @@ def run_modify(script, text):
 
 class PickerHidingTest(unittest.TestCase):
     """AGENT-41 run 3: the picker hides the models of each adapter seat instance. T3 keeps that list per instance in client-settings.json
-    (providerModelPreferences[<instanceId>]), so modify_client-settings.json.tmpl owns the same ids as modify_settings.json.tmpl. These
+    (providerModelPreferences[<instanceId>]), so modify_client-settings.json.tmpl owns the same ids as modify_private_settings.json.tmpl. These
     tests render the template from scratch copies (flags on) and from the live tree (flags off)."""
 
     POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
@@ -2338,7 +2340,7 @@ class PickerHidingTest(unittest.TestCase):
         for source, os_name in ((scratch_source(codex=True, pi=True, antigravity=True), "linux"),
                                 (scratch_source(codex=True, pi=True, antigravity=True), "darwin")):
             with self.subTest(os=os_name):
-                settings = WorkModeTest.owned_ids(render_template(source, "modify_settings.json.tmpl", os_name=os_name))
+                settings = WorkModeTest.owned_ids(render_template(source, "modify_private_settings.json.tmpl", os_name=os_name))
                 client = json.loads(re.search(r"(?m)^OWNED_PREFS='(.*)'$", render_template(source, self.CLIENT, os_name=os_name)).group(1))
                 self.assertEqual(sorted(i for i in settings if i.startswith(("codex-seat-", "agy-seat-", "pi-seat-"))), sorted(client))
 

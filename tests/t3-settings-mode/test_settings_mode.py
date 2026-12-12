@@ -21,8 +21,8 @@ NAME = "modify_private_settings.json.tmpl"
 
 class SettingsMode(unittest.TestCase):
     def test_source_file_is_named_private(self):
-        names = sorted(p.name for p in (ROOT / FOLDER).glob("modify_*settings.json.tmpl"))
-        self.assertEqual(names, [NAME], "the T3 settings modify script must carry private_ so chezmoi keeps the file at 600")
+        self.assertTrue((ROOT / FOLDER / NAME).is_file(), "the T3 settings modify script must carry private_ so chezmoi keeps the file at 600")
+        self.assertFalse((ROOT / FOLDER / "modify_settings.json.tmpl").exists(), "the old name (no private_) would ask chezmoi for 644 again")
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
     def test_chezmoi_leaves_a_600_file_at_600(self):
