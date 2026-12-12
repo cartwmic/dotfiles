@@ -7,6 +7,7 @@ Run directly: python3 tests/fleet-view/test_fleet_view.py
 """
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_fleet-view"
+REAL_OPEN_ITEMS = ROOT / "dot_local/bin/executable_open-items"
 NOW = "2026-12-08T20:00:00Z"
 COORDINATOR = "mcp:coordinator"
 
@@ -35,6 +37,38 @@ if "--json" not in sys.argv or key not in replies:
     sys.exit(1)
 sys.stdout.write(json.dumps(replies[key]))
 """
+
+
+FAKE_OPEN_ITEMS = """#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_OI_CALLS"], "a") as calls:
+    calls.write(json.dumps(argv) + "\\n")
+mode = "match" if "--match" in argv else ("measures" if "--measures" in argv else "json")
+if mode == "match":
+    sys.stdin.read()
+spec = json.load(open(os.environ["FAKE_OI_CONFIG"]))[mode]
+sys.stdout.write(spec.get("stdout", ""))
+sys.stderr.write(spec.get("stderr", ""))
+sys.exit(spec.get("exit", 0))
+"""
+
+ZERO_MEASURES = json.dumps({"primary": {"missed": [], "missed_count": 0, "max_age_h": 0, "no_row": 0, "table_missing": False, "status_unknown": 0},
+                            "duplicates": 0, "unmapped": {"log_rows": 0, "open_gates_without_row": 0}})
+
+
+def gate_entry(run_id, name, title, mover="owner", asked="2026-12-08T18:00:00Z", links=(), recommendation=None, page=False, folded=()):
+    """One open-items --json entry in its real shape: links at the top level, no data field."""
+    return {"key": "%s:%s" % (run_id, name), "kind": "gate", "mover": mover, "pageBacked": page, "item": "%s:%s" % (run_id, name),
+            "question": title, "choices": [], "links": [{"label": "L", "url": u} for u in links], "recommendation": recommendation,
+            "also_recommended": [], "folded_cards": list(folded), "runId": run_id, "name": name, "askedAt": asked, "thread": None,
+            "complete": True}
+
+
+def card_entry(run_id, title, item, links=(), recommendation=None):
+    return {"key": "%s:card" % run_id, "kind": "card", "mover": "card", "pageBacked": False, "item": item, "question": title, "choices": [],
+            "links": [{"label": "L", "url": u} for u in links], "recommendation": recommendation, "also_recommended": [], "folded_cards": [],
+            "runId": run_id, "name": "card", "askedAt": "2026-12-08T18:00:00Z", "thread": None, "complete": True}
 
 
 def thread(tid, title, project="hq", **over):
@@ -89,12 +123,32 @@ class FleetView(unittest.TestCase):
         self.log = self.dir / "fleet.jsonl"
         self.calls = self.dir / "calls.jsonl"
         self.replies = {"thread list hq": [], "thread list scratch": [], "workflow list": [], "workflow questions": []}
+        self.oi_bin = self.dir / "open-items"
+        self.oi_bin.write_text(FAKE_OPEN_ITEMS, encoding="utf-8")
+        self.oi_bin.chmod(self.oi_bin.stat().st_mode | stat.S_IXUSR)
+        self.oi_calls = self.dir / "oi-calls.jsonl"
+        self.oi = {"json": {"exit": 0, "stdout": "[]"}, "measures": {"exit": 0, "stdout": ZERO_MEASURES}, "match": {"exit": 1}}
 
-    def view(self, *args, projects="hq:scratch"):
-        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+    def oi_calls_made(self):
+        return [json.loads(line) for line in self.oi_calls.read_text(encoding="utf-8").splitlines()] if self.oi_calls.exists() else []
+
+    def env(self, projects="hq:scratch", **extra):
+        """The environment of one run: the stand-in t3 and open-items, unless `extra` names others (the real open-items, in one test)."""
+        self.write_inputs()
         env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS=projects, FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
-                   FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC")
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False)
+                   FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"), FAKE_T3_CALLS=str(self.calls), TZ="UTC",
+                   FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"), FAKE_OI_CALLS=str(self.oi_calls),
+                   GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"))
+        env.update(extra)  # a test may name another open-items, or the decision-answer and t3 stand-ins it runs
+        return env
+
+    def write_inputs(self):
+        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        (self.dir / "oi.json").write_text(json.dumps(self.oi), encoding="utf-8")
+
+    def view(self, *args, projects="hq:scratch", env_extra=None):
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=self.env(projects, **(env_extra or {})),
+                              check=False)
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -152,6 +206,13 @@ class FleetView(unittest.TestCase):
             {"runId": "r-dec", "name": "decision", "askedAt": "2026-12-08T19:00:00Z",
              "request": {"title": "t", "kind": "decision", "data": {"decision": "Ship proof B?"}, "links": [{"label": "Pull [Request]", "url": "https://github.com/o/r/pull/9"}, {"label": "no url"}]}},
         ]
+        # what open-items --json gives for the same two asks: the owner gate and the decision card, each once
+        self.oi["json"] = {"exit": 0, "stdout": json.dumps([
+            gate_entry("r-gate", "repair-stop-gaps-r5", "The check-in still finds gaps after 4 fix rounds.", links=["https://art.example/v/1"],
+                       asked="2026-12-08T17:00:00Z"),
+            card_entry("r-dec", "Ship proof B?", "item-dec", links=["https://github.com/o/r/pull/9"]),
+        ])}
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": None, "rule": None})}  # a card no gate folds onto
 
     def test_the_five_parts_come_in_order_and_each_shows_what_t3_holds(self):
         self.full_picture()
@@ -161,15 +222,17 @@ class FleetView(unittest.TestCase):
         self.assertNotIn("…", out)
         heads = [line for line in out.splitlines() if line.startswith("**")]
         self.assertEqual([h.split("**")[1].split(" (")[0].rstrip(",") for h in heads],
-                         ["What's moving", "Waiting on an answer", "Stuck", "Open", "Reporting to the Coordinator", "Reporting to another thread", "Closed, last 24 h"])
+                         ["What's moving", "Needs you", "Waiting", "Stuck", "Open", "Reporting to the Coordinator", "Reporting to another thread", "Closed, last 24 h"])
         self.assertTrue(heads[0].endswith("Tue 8 Dec, 20:00"), heads[0])
 
-        self.assertEqual(self.section(out, "Waiting on an answer"), [
-            "**Waiting on an answer (2)**",
-            "1. For you: proof-b: Ship proof B? · [Pull (Request)](https://github.com/o/r/pull/9)",
-            "2. Run gate: ci-under-120 (waiting 3h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)",
+        # the owner gate and the decision card, each once; a paused run that reports to the Coordinator, two hours old, is waiting
+        self.assertEqual(self.section(out, "Needs you"), [
+            "**Needs you (2)**",
+            "1. [r-gate:repair-stop-gaps-r5] The check-in still finds gaps after 4 fix rounds. — rec: none — https://art.example/v/1",
+            "2. [card r-dec] Ship proof B? — rec: none — https://github.com/o/r/pull/9",
         ])
-        self.assertEqual(self.section(out, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+        self.assertEqual(self.section(out, "Waiting"), ["**Waiting (1)**", "- [r-stuck] waiting on Coordinator until Wed 9 Dec 06:00"])
+        self.assertEqual(self.section(out, "Stuck"), ["**Stuck (0)**", "Nothing."])
 
         opened = self.section(out, "Open")
         self.assertEqual(opened[0], "**Open (5 leads, 4 active in the last day)**")
@@ -210,10 +273,13 @@ class FleetView(unittest.TestCase):
         self.assertNotIn("Closed last week", out)
 
         (row,) = self.rows()
-        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms")}, {
-            "action": "fleet-view", "door": "main", "outcome": "ok", "waiting": 2, "stuck": 1, "open": 5, "open_idle_48h": 2, "coordinator_runs": 3,
-            "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
+        self.assertEqual({k: row[k] for k in row if k not in ("utc", "id", "duration_ms") and not k.startswith("gate_")}, {
+            "action": "fleet-view", "door": "main", "outcome": "ok", "needs_you": 2, "waiting": 1, "stuck": 0, "open": 5, "open_idle_48h": 2,
+            "coordinator_runs": 3, "leads_outside_hq": 1, "leads_unscanned": 0, "projects_unread": 0, "closed_24h": 1, "merged_24h": 7,
         })
+        self.assertEqual((row["gate_missed"], row["gate_duplicates"], row["gate_duplicates_top_block"], row["gate_table_missing"], row["gate_fold_errors"]),
+                         (0, 0, 0, False, 0))
+        self.assertNotIn("open_items_unmatched_gates", row)
         self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIsInstance(row["duration_ms"], int)
         self.assertTrue(row["id"])
@@ -237,7 +303,7 @@ class FleetView(unittest.TestCase):
     def test_an_empty_t3_prints_nothing_in_every_part(self):
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.count("Nothing."), 4)
+        self.assertEqual(done.stdout.count("Nothing."), 5)
         self.assertIn("**Open (0 leads, 0 active in the last day)**", done.stdout)
         self.assertIn("0 leads closed · 0 merged · 0 built · 0 ended without finishing", done.stdout)
         self.assertNotIn("Reporting to another thread", done.stdout)
@@ -254,18 +320,20 @@ class FleetView(unittest.TestCase):
             run("d5", "decision", "last-week", status="completed", endedAt="2026-12-01T19:00:00Z", result={"outcome": "off", "key": "last-week", "choice": ""}),
         ]
         done = self.view()
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), [
-            "**Waiting on an answer (0)**",
+        self.assertEqual(self.section(done.stdout, "Needs you"), [
+            "**Needs you (0)**",
             "Nothing.",
             "1 decision went to Main chat in the last 24 h while the inbox was off; check Main for any still open.",
             "2 decisions could not reach Main in the last 24 h while the inbox was off; check the Coordinator thread.",
         ])
-        self.assertEqual(self.rows()[0]["waiting"], 0)
+        self.assertEqual(self.rows()[0]["needs_you"], 0)
 
-    def test_a_waiting_decision_with_no_card_yet_is_still_listed(self):
+    def test_a_waiting_decision_with_no_card_yet_is_not_listed_until_t3_has_its_card(self):
+        # the top block reads open-items --json, which lists a decision only once T3 holds its question card
         self.add_run(run("r-dec", "decision", "seat-switch"))
         done = self.view()
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), ["**Waiting on an answer (1)**", "1. For you: seat-switch"])
+        self.assertEqual(self.section(done.stdout, "Needs you"), ["**Needs you (0)**", "Nothing."])
+        self.assertNotIn("seat-switch", done.stdout)
         self.assertNotIn("r-dec", self.calls.read_text(encoding="utf-8"))
 
     def test_a_run_detail_cut_never_lands_inside_a_link(self):
@@ -318,22 +386,20 @@ class FleetView(unittest.TestCase):
         quote = [line for line in self.view().stdout.splitlines() if line.startswith("  “")][0]
         self.assertEqual(quote, "  “" + "w" * 900 + " (more in the thread)”")
 
-    def test_a_long_decision_text_and_a_long_gate_title_print_whole_on_the_waiting_lines(self):
-        decision = " ".join(["Pick the option."] * 60)  # 16 characters a sentence: the 47th ends at 798, the 48th at 815
-        title = " ".join(["gap"] * 75)  # 299 characters, no sentence end
-        self.add_run(run("r-dec", "decision", "pick-one"))
-        self.add_run(run("r-gate", "change", "ci-gate", detail="repair"))
-        self.replies["workflow questions"] = [
-            {"runId": "r-dec", "name": "decision", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "t", "kind": "decision", "data": {"decision": decision}}},
-            {"runId": "r-gate", "name": "gate", "askedAt": "2026-12-08T17:00:00Z", "request": {"title": title}},
-        ]
-        done = self.view()
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), [
-            "**Waiting on an answer (2)**",
-            "1. For you: pick-one: " + " ".join(["Pick the option."] * 47) + " (more in the thread)",
-            "2. Run gate: ci-gate (waiting 3h). " + title,
+    def test_a_gate_question_is_its_first_line_cut_to_160_characters_and_a_card_shows_its_first_line_too(self):
+        # the Needs you line holds the first line of the question, cut to 160 characters; later paragraphs are not on the line
+        gaps = " ".join(["gap"] * 75)  # 299 characters, no sentence end
+        self.oi["json"] = {"exit": 0, "stdout": json.dumps([
+            gate_entry("r-gate", "ci-gate", "Approve the plan?\n\nRead the page first.", asked="2026-12-08T17:00:00Z"),
+            card_entry("r-dec", "Merge PR 12 or hold it?\n\nChoices: merge, hold. Recommendation: merge.", "item-dec"),
+            gate_entry("r-long", "gap-gate", gaps, asked="2026-12-08T16:00:00Z"),
+        ])}
+        self.assertEqual(self.section(self.view().stdout, "Needs you"), [
+            "**Needs you (3)**",
+            "1. [r-long:gap-gate] " + " ".join(["gap"] * 40) + "… — rec: none — no link",
+            "2. [r-gate:ci-gate] Approve the plan? — rec: none — no link",
+            "3. [card r-dec] Merge PR 12 or hold it? — rec: none — no link",
         ])
-        self.assertNotIn("…", done.stdout)
 
     def test_a_later_paragraph_is_never_dropped_without_a_marker(self):
         # a lead's words keep the first paragraph and say when a later one is left out
@@ -343,18 +409,6 @@ class FleetView(unittest.TestCase):
         self.assertIn("  “First paragraph. (more in the thread)”", out)
         self.assertIn("  “Only paragraph.”", out)
         self.assertNotIn("Second paragraph", out)
-        # a decision's text and a gate's title keep every paragraph, folded onto one line
-        self.add_run(run("r-dec", "decision", "pick-one"))
-        self.add_run(run("r-gate", "change", "ci-gate", detail="repair"))
-        self.replies["workflow questions"] = [
-            {"runId": "r-dec", "name": "decision", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "t", "kind": "decision", "data": {"decision": "Merge PR 12 or hold it?\n\nChoices: merge, hold. Recommendation: merge."}}},
-            {"runId": "r-gate", "name": "gate", "askedAt": "2026-12-08T17:00:00Z", "request": {"title": "Approve the plan?\n\nRead the page first."}},
-        ]
-        waiting = self.section(self.view().stdout, "Waiting on an answer")
-        self.assertEqual(waiting[1:], [
-            "1. For you: pick-one: Merge PR 12 or hold it? Choices: merge, hold. Recommendation: merge.",
-            "2. Run gate: ci-gate (waiting 3h). Approve the plan? Read the page first.",
-        ])
 
     def test_an_idle_reason_shows_on_the_header_in_full_and_is_not_printed_twice(self):
         reason = " ".join("step%02d" % n for n in range(40))  # over 160 characters: shown whole
@@ -426,15 +480,17 @@ class FleetView(unittest.TestCase):
         self.add_thread(thread("mcp:lead-a", "Garden dotfiles"), "words")
         self.replies["workflow list --status running"] = [run("r-old-run", "change", "old-build", status="running", detail="agent implement")]
         self.replies["workflow list --status waiting"] = [run("r-old-dec", "decision", "old-choice")]
-        self.replies["workflow list --status paused"] = [run("r-old-stuck", "change", "old-kernel", status="paused", detail="revise: stopped")]
+        self.replies["workflow list --status paused"] = [run("r-old-stuck", "change", "old-kernel", status="paused", detail="revise: stopped",
+                                                             startedAt="2026-12-06T10:00:00Z")]
         self.replies["workflow show r-old-run"] = steps("mcp:lead-a")
         self.replies["workflow show r-old-stuck"] = steps(COORDINATOR)
         self.replies["workflow questions"] = [{"runId": "r-old-dec", "name": "decision", "askedAt": "2026-12-07T10:00:00Z",
                                                "request": {"title": "t", "kind": "decision", "data": {"decision": "Keep the old one?"}}}]
+        self.oi["json"] = {"exit": 0, "stdout": json.dumps([card_entry("r-old-dec", "Keep the old one?", "item-old")])}
         done = self.view()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer"), ["**Waiting on an answer (1)**", "1. For you: old-choice: Keep the old one?"])
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- old-kernel: revise: stopped"])
+        self.assertEqual(self.section(done.stdout, "Needs you"), ["**Needs you (1)**", "1. [card r-old-dec] Keep the old one? — rec: none — no link"])
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- [r-old-stuck] waiting on Coordinator — stuck, age 2d, over 12 h"])
         self.assertEqual(self.section(done.stdout, "Open"), [
             "**Open (1 leads, 1 active in the last day)**",
             "- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago",
@@ -472,13 +528,14 @@ class FleetView(unittest.TestCase):
         self.assertEqual((unread["leads_outside_hq"], unread["outcome"], unread["projects_unread"]), (None, "partial", 1))
 
     def test_with_no_folder_named_the_state_and_the_log_are_under_the_users_state_folder(self):
-        (self.dir / "replies.json").write_text(json.dumps(self.replies), encoding="utf-8")
+        self.write_inputs()
         for name, env_add, base in (("xdg", {"XDG_STATE_HOME": str(self.dir / "xdg")}, self.dir / "xdg"), ("home", {"HOME": str(self.dir / "home")}, self.dir / "home/.local/state")):
             with self.subTest(name):
                 (base / "agent-ops").mkdir(parents=True)
                 (base / "agent-ops/coordinator-thread-id").write_text(COORDINATOR + "\n", encoding="utf-8")
                 env = dict(os.environ, FLEET_VIEW_T3=str(self.t3), FLEET_VIEW_PROJECTS="hq:scratch", FLEET_VIEW_NOW=NOW, FAKE_T3_REPLIES=str(self.dir / "replies.json"),
-                           FAKE_T3_CALLS=str(self.calls), **env_add)
+                           FAKE_T3_CALLS=str(self.calls), FLEET_VIEW_OPEN_ITEMS=str(self.oi_bin), FAKE_OI_CONFIG=str(self.dir / "oi.json"),
+                           FAKE_OI_CALLS=str(self.oi_calls), GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **env_add)
                 for gone in ("FLEET_VIEW_STATE", "FLEET_VIEW_LOG") + (("XDG_STATE_HOME",) if name == "home" else ()):
                     env.pop(gone, None)
                 done = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
@@ -566,7 +623,7 @@ class FleetView(unittest.TestCase):
             raw = json.dumps({"version": 1, "updatedAt": NOW, "items": rows}).encode()
         (self.state / "open-items.json").write_bytes(raw)
 
-    def test_open_items_show_each_item_with_its_age_owner_and_card_and_mark_finished_leads(self):
+    def test_open_items_mark_finished_leads_and_age_a_paused_run_from_its_first_seen(self):
         self.full_picture()
         self.write_items(keyed(
             item("paused-run", "r-stuck:revise-plan-r1", "r-stuck", "2026-12-07T19:00:00Z", lastStep="12h", owner=COORDINATOR, carded=True),
@@ -576,32 +633,25 @@ class FleetView(unittest.TestCase):
         ))
         done = self.view("--door", "main")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
-        # the gate's age is its firstSeen (2h), not its askedAt (3h)
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
-                         "2. Run gate: ci-under-120 (waiting 2h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c (stuck 1d): revise-plan-r1: the agent's turn was stopped"])
-        # oldest first-seen first; the Coordinator by its thread id or the word, another lead by its link
-        self.assertEqual(self.section(done.stdout, "Open items"), [
-            "**Open items (4)**",
-            "- finished-lead `mcp:lead-old` — age 3d, step day-3, told Coordinator, carded",
-            "- paused-run `r-stuck:revise-plan-r1` — age 1d, step 12h, told Coordinator, carded",
-            "- gate `r-gate:repair-stop-gaps-r5` — age 2h, step 1h, told [Garden dotfiles](https://t3.example/mcp:lead-a)",
-            "- finished-lead `mcp:lead-a` — age 1h, step seen, told Coordinator",
-        ])
+        # the paused run ages from its first-seen (25h), so it is stuck; the owner gate is in Needs you, once
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- [r-stuck] waiting on Coordinator — stuck, age 1d, over 12 h"])
+        self.assertEqual(self.section(done.stdout, "Needs you")[1],
+                         "1. [r-gate:repair-stop-gaps-r5] The check-in still finds gaps after 4 fix rounds. — rec: none — https://art.example/v/1")
+        self.assertNotIn("Open items", done.stdout)
         opened = self.section(done.stdout, "Open (")
         self.assertIn("- [Garden dotfiles](https://t3.example/mcp:lead-a) — idle 5m, started 1d ago, open PRs [#1600](https://github.com/o/r/pull/1600), "
                       "[#1601](https://github.com/o/r/pull/1601), finished, not closed", opened)
         self.assertEqual(opened[-1], "- [Old upgrade](https://t3.example/mcp:lead-old) — idle 3d — no idle reason given, finished, not closed")
         row = self.rows()[-1]
-        self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]),
-                         ("ok", 4, 0, 0, 0))
+        self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_orphan"]), ("ok", 4, 0, 0))
+        self.assertNotIn("open_items_unmatched_gates", row)
         self.assertNotIn("open_items_error", row)
 
     def test_with_no_open_items_file_the_list_and_the_log_have_no_open_item_parts(self):
         self.full_picture()
         done = self.view()
         self.assertNotIn("Open items", done.stdout)
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (0)**", "Nothing."])
         self.assertFalse([k for k in self.rows()[0] if k.startswith("open_items")])
 
     def test_a_blank_open_items_file_adds_nothing_and_logs_no_open_item_fields(self):
@@ -613,12 +663,12 @@ class FleetView(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertNotIn("Open items", done.stdout)
                 self.assertNotIn("could not be read", done.stdout)
-                self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+                self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (0)**", "Nothing."])
                 row = self.rows()[-1]
                 self.assertEqual(row["outcome"], "ok")
                 self.assertFalse([k for k in row if k.startswith("open_items")])
 
-    def test_a_clean_file_with_no_items_adds_no_section_and_counts_what_is_on_screen_unmatched(self):
+    def test_a_clean_file_with_no_items_adds_no_section_and_counts_the_paused_run_with_no_item(self):
         self.full_picture()
         for name, doc in (("empty items", {"version": 1, "items": {}}), ("no items key", {"version": 1}), ("no version and no items", {})):
             with self.subTest(name):
@@ -627,11 +677,11 @@ class FleetView(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertNotIn("Open items", done.stdout)
                 self.assertNotIn("could not be read", done.stdout)
-                # the paused run and the gate on screen have no item: one unmatched each
+                # the paused run on screen has no item: one unmatched; the owner gate is not a paused run, so it is not counted
                 row = self.rows()[-1]
-                self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]),
-                                 ("ok", 0, 1, 1, 0))
+                self.assertEqual((row["outcome"], row["open_items"], row["open_items_unmatched_paused"], row["open_items_orphan"]), ("ok", 0, 1, 0))
                 self.assertNotIn("open_items_error", row)
+                self.assertNotIn("open_items_unmatched_gates", row)
 
     def test_a_malformed_open_items_file_is_rejected_whole_and_the_rest_still_prints(self):
         self.full_picture()
@@ -658,7 +708,7 @@ class FleetView(unittest.TestCase):
                 self.assertEqual(lines[-1], notices[0])
                 self.assertIn("**What's moving**", done.stdout)
                 self.assertNotIn("Open items", done.stdout)
-                self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
+                self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (0)**", "Nothing."])
                 row = self.rows()[-1]
                 self.assertEqual(row["outcome"], "partial")
                 self.assertTrue(row["open_items_error"])
@@ -682,22 +732,24 @@ class FleetView(unittest.TestCase):
             item("gate", "r-gate:old", "r-gate", "2026-12-08T15:00:00Z"),
         ))
         done = self.view()
-        # the unreadable firstSeen loses to any readable one; the 10:00 item is the oldest readable
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c (stuck 10h): revise-plan-r1: the agent's turn was stopped"])
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
-                         "2. Run gate: ci-under-120 (waiting 5h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
-        self.assertEqual(self.rows()[-1]["open_items_unmatched_paused"], 0)
-        self.assertEqual((self.rows()[-1]["open_items"], self.rows()[-1]["open_items_unmatched_gates"], self.rows()[-1]["open_items_orphan"]), (5, 0, 0))
+        # the unreadable firstSeen loses to any readable one; the 10:00 item is the oldest readable, so the run waits until 22:00
+        self.assertEqual(self.section(done.stdout, "Waiting"), ["**Waiting (1)**", "- [r-stuck] waiting on Coordinator until Tue 8 Dec 22:00"])
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (0)**", "Nothing."])
+        self.assertEqual((self.rows()[-1]["open_items"], self.rows()[-1]["open_items_unmatched_paused"], self.rows()[-1]["open_items_orphan"]), (5, 0, 0))
 
-    def test_a_paused_decision_run_is_listed_as_stuck_with_no_age_and_is_never_counted_unmatched(self):
+    def test_a_paused_decision_run_waits_like_any_paused_run_and_is_not_counted_unmatched(self):
         self.full_picture()
         self.replies["workflow list"].append(run("r-dec-p", "decision", "pick-one", status="paused", detail="answer stopped"))
         self.write_items({})
         done = self.view()
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (2)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped", "- pick-one: answer stopped"])
+        self.assertEqual(self.section(done.stdout, "Waiting"), [
+            "**Waiting (2)**",
+            "- [r-dec-p] waiting on (thread unknown) until Wed 9 Dec 06:00",
+            "- [r-stuck] waiting on Coordinator until Wed 9 Dec 06:00",
+        ])
+        # the paused decision run is never counted as unmatched; the paused run r-stuck has no item and is
         row = self.rows()[-1]
-        # kernel-c and the gate have no item; the paused decision run is not counted
-        self.assertEqual((row["open_items_unmatched_paused"], row["open_items_unmatched_gates"]), (1, 1))
+        self.assertEqual((row["open_items_unmatched_paused"], row["open_items_orphan"]), (1, 0))
 
     def test_a_gate_or_paused_run_with_no_item_keeps_its_askedAt_and_items_for_no_run_on_screen_are_orphans(self):
         self.full_picture()
@@ -708,14 +760,12 @@ class FleetView(unittest.TestCase):
             item("finished-lead", "mcp:lead-done", None, "2026-12-07T10:00:00Z"),
         ))
         done = self.view()
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c: revise-plan-r1: the agent's turn was stopped"])
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
-                         "2. Run gate: ci-under-120 (waiting 3h). The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
+        self.assertEqual(self.section(done.stdout, "Waiting"), ["**Waiting (1)**", "- [r-stuck] waiting on Coordinator until Wed 9 Dec 06:00"])
         # the settled lead is not open, so it is not marked
         self.assertNotIn("finished, not closed", done.stdout)
         row = self.rows()[-1]
         # the finished lead is never an orphan; the gate item and the paused item each match no run on screen
-        self.assertEqual((row["open_items"], row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]), (3, 1, 1, 2))
+        self.assertEqual((row["open_items"], row["open_items_unmatched_paused"], row["open_items_orphan"]), (3, 1, 2))
 
     def test_open_item_times_are_read_leniently_and_a_bad_gate_time_never_falls_back_to_askedAt(self):
         self.full_picture()
@@ -725,18 +775,10 @@ class FleetView(unittest.TestCase):
             item("finished-lead", "mcp:lead-b", None, None),
         ))
         done = self.view()
-        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- kernel-c (stuck 1d): revise-plan-r1: the agent's turn was stopped"])
-        self.assertEqual(self.section(done.stdout, "Waiting on an answer")[2],
-                         "2. Run gate: ci-under-120. The check-in still finds gaps after 4 fix rounds. · [Intent review](https://art.example/v/1)")
-        self.assertEqual(self.section(done.stdout, "Open items"), [
-            "**Open items (3)**",
-            "- paused-run `r-stuck:revise-plan-r1` — age 1d, step seen, told Coordinator",
-            "- finished-lead `mcp:lead-b` — age unknown, step seen, told Coordinator",
-            "- gate `r-gate:repair-stop-gaps-r5` — age unknown, step unknown, told unknown",
-        ])
+        self.assertEqual(self.section(done.stdout, "Stuck"), ["**Stuck (1)**", "- [r-stuck] waiting on Coordinator — stuck, age 1d, over 12 h"])
         self.assertIn("- [Readarr (leftovers)](https://t3.example/mcp:lead-b) — waiting, started 1d ago, finished, not closed", self.section(done.stdout, "Open ("))
         row = self.rows()[-1]
-        self.assertEqual((row["open_items_unmatched_paused"], row["open_items_unmatched_gates"], row["open_items_orphan"]), (0, 0, 0))
+        self.assertEqual((row["open_items_unmatched_paused"], row["open_items_orphan"]), (0, 0))
 
     def test_an_owner_is_named_by_its_lead_or_shown_as_its_id_and_never_read_for_it(self):
         self.full_picture()
@@ -748,12 +790,312 @@ class FleetView(unittest.TestCase):
             item("gate", "r-gate:repair-stop-gaps-r5", "r-gate", "2026-12-08T18:00:00Z", owner="mcp:not-scanned"),
         ))
         done = self.view()
-        lines = done.stdout.splitlines()
-        self.assertIn("- paused-run `r-stuck:revise-plan-r1` — age 10h, step seen, told [Lead in another project](https://t3.example/mcp:lead-far)", lines)
-        self.assertIn("- gate `r-gate:repair-stop-gaps-r5` — age 2h, step seen, told mcp:not-scanned", lines)
+        self.assertEqual(self.section(done.stdout, "Waiting"), [
+            "**Waiting (1)**",
+            "- [r-stuck] waiting on [Lead in another project](https://t3.example/mcp:lead-far) until Tue 8 Dec 22:00",
+        ])
         reads = [json.loads(line)[2] for line in self.calls.read_text(encoding="utf-8").splitlines() if json.loads(line)[:2] == ["thread", "show"]]
         self.assertNotIn("mcp:not-scanned", reads)
 
+
+class NeedsWaitingStuck(unittest.TestCase):
+    """The top block: Needs you / Waiting / Stuck, each row once, and the gate fields of fleet.jsonl. It borrows the helpers of FleetView
+    (not its tests, so nothing runs twice)."""
+    setUp = FleetView.setUp
+    view = FleetView.view
+    rows = FleetView.rows
+    section = FleetView.section
+    add_run = FleetView.add_run
+    oi_calls_made = FleetView.oi_calls_made
+    write_items = FleetView.write_items
+    env = FleetView.env
+    write_inputs = FleetView.write_inputs
+
+    def sections(self, out):
+        return {name: self.section(out, name) for name in ("Needs you", "Waiting", "Stuck")}
+
+    def test_each_row_lands_in_one_section_oldest_first_and_an_agent_gate_waits_then_gets_stuck(self):
+        self.oi["json"]["stdout"] = json.dumps([
+            gate_entry("r-new", "ask", "Newer owner question?", asked="2026-12-08T19:00:00Z", recommendation="A"),
+            gate_entry("r-old", "ask", "Older owner question?", asked="2026-12-08T10:00:00Z"),
+            gate_entry("r-agent", "agent-ask", "Agent question?", mover="agent", asked="2026-12-08T18:00:00Z"),
+            gate_entry("r-stale", "agent-ask", "Old agent question?", mover="agent", asked="2026-12-08T10:00:00Z"),
+        ])
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        parts = self.sections(done.stdout)
+        self.assertEqual([l.split(" ")[1] for l in parts["Needs you"][1:]], ["[r-old:ask]", "[r-new:ask]"])
+        self.assertEqual(parts["Waiting"][1], "- [r-agent:agent-ask] waiting on (thread unknown)")
+        self.assertEqual(parts["Stuck"][1], "- [r-stale:agent-ask] waiting on (thread unknown) — age 10h, over 4 h")
+        self.assertEqual(self.rows()[0]["needs_you"], 2)
+        self.assertEqual(self.rows()[0]["waiting"], 1)
+        self.assertEqual(self.rows()[0]["stuck"], 1)
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+        self.assertNotIn("open_items_unmatched_gates", self.rows()[0])
+
+    def test_a_card_folds_onto_its_owner_gate_through_match_and_shows_once(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", links=["https://x/p"], recommendation="yes"),
+                                                 card_entry("r-c", "Card for the plan", "r-g:approve-plan", links=["https://x/p"])])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:approve-plan", "rule": "item"})}
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(len(parts["Needs you"]), 2)
+        self.assertIn("(card r-c)", parts["Needs you"][1])
+        self.assertNotIn("[card r-c]", done.stdout)
+        self.assertEqual(self.rows()[0]["gate_fold_errors"], 0)
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_a_card_matched_to_an_agent_gate_stays_under_needs_you_in_full(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "agent-ask", "Agent asks?", mover="agent"),
+                                                 card_entry("r-c", "Card for the agent", "r-g:agent-ask", links=["https://x/a"], recommendation="go")])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:agent-ask", "rule": "item"})}
+        done = self.view()
+        self.assertIn("1. [card r-c] Card for the agent — rec: go — https://x/a", done.stdout)
+
+    def test_a_failed_match_leaves_the_card_unfolded_and_counts_one_fold_error(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?"), card_entry("r-c", "Card", "x")])
+        self.oi["match"] = {"exit": 1, "stdout": ""}
+        done = self.view()
+        self.assertIn("[card r-c] Card", done.stdout)
+        self.assertEqual(self.rows()[0]["gate_fold_errors"], 1)
+        self.assertEqual(self.rows()[0]["outcome"], "partial")
+
+    def test_a_paused_run_whose_gate_is_open_shows_once_under_needs_you(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-p", "approve", "Approve?")])
+        self.add_run(run("r-p", "change", "x", status="paused", detail="stopped"))
+        done = self.view()
+        self.assertEqual(done.stdout.count("[r-p:approve]"), 1)
+        self.assertNotIn("[r-p] waiting", done.stdout)
+
+    def test_gate_table_missing_skips_match_and_puts_the_gate_under_stuck_with_the_path(self):
+        self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "repair-stop-gaps-r1", "Repair?", mover="unknown"),
+                                                             card_entry("r-c", "Card", "r-g:repair-stop-gaps-r1")]),
+                           "stderr": "open-items: Gate table missing: /x\n"}
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:repair-stop-gaps-r1", "rule": "item"})}
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.oi_calls_made(), [["--json"], ["--measures", "--json"]])
+        parts = self.sections(done.stdout)
+        self.assertIn("- [r-g:repair-stop-gaps-r1] Repair? — mover unknown", parts["Stuck"])
+        self.assertIn("- Gate table missing: /x", parts["Stuck"])
+        self.assertIn("1. [card r-c] Card — rec: none — no link", parts["Needs you"])
+        self.assertTrue(self.rows()[0]["gate_table_missing"])
+
+    def test_a_failed_open_items_json_lists_every_question_under_stuck_and_nulls_the_duplicates(self):
+        self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        self.oi["measures"] = {"exit": 0, "stdout": json.dumps({"primary": {"missed": [], "missed_count": 2, "max_age_h": 3.5, "no_row": 0, "table_missing": False,
+                                                                           "status_unknown": 0}, "duplicates": 1,
+                                                                 "unmapped": {"log_rows": 1, "open_gates_without_row": 1}})}
+        self.replies["workflow questions"] = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}},
+                                              {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}}]
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertIn("- Main's list failed: open-items --json exit 1: boom", parts["Stuck"])
+        self.assertIn("- [r-g:ask] Owner? — rec: none — no link", parts["Stuck"])
+        self.assertIn("- [card r-c] Card? — rec: none — no link", parts["Stuck"])
+        row = self.rows()[0]
+        self.assertEqual((row["outcome"], row["gate_duplicates"], row["gate_duplicates_top_block"]), ("partial", None, None))
+        # the measures read worked, so its numbers are kept, not nulled
+        self.assertEqual((row["gate_missed"], row["gate_missed_max_age_h"], row["gate_unmapped"], row["gate_table_missing"]), (2, 3.5, 2, False))
+
+    def test_a_failed_measures_read_nulls_its_fields_and_keeps_the_top_block(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
+        self.oi["measures"] = {"exit": 1, "stdout": "", "stderr": "nope"}
+        done = self.view()
+        self.assertIn("[r-g:ask] Owner?", done.stdout)
+        row = self.rows()[0]
+        self.assertEqual((row["gate_missed"], row["gate_missed_max_age_h"], row["gate_unmapped"], row["gate_duplicates"]), (None, None, None, None))
+        self.assertEqual(row["gate_duplicates_top_block"], 0)
+        self.assertFalse(row["gate_table_missing"])
+        self.assertIn("open-items --measures exit 1", row["gate_measures_error"])
+
+    def test_needs_you_above_points_to_open_items_and_keeps_counts_and_waiting(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?"), gate_entry("r-u", "ask2", "Unknown?", mover="unknown")])
+        plain = self.view()
+        plain_counts = {k: self.rows()[0][k] for k in ("needs_you", "waiting", "stuck")}
+        done = self.view("--needs-you-above")
+        parts = self.sections(done.stdout)
+        self.assertEqual(parts["Needs you"][1], "1 listed above by open-items.")
+        self.assertIn("- 1 gate with mover unknown: listed above by open-items", parts["Stuck"])
+        self.assertNotIn("[r-g:ask]", done.stdout)
+        self.assertNotIn("[r-u:ask2]", done.stdout)
+        self.assertEqual({k: self.rows()[1][k] for k in ("needs_you", "waiting", "stuck")}, plain_counts)
+
+    def test_gate_measures_writes_one_row_with_its_door_and_makes_no_fourth_call(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?")])
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Fleet view top block duplicates: 0", done.stdout)
+        self.assertEqual(len(self.oi_calls_made()), 2)
+        self.assertEqual(self.rows()[0]["door"], "gate-measures")
+        self.assertEqual(len(self.rows()), 1)
+        self.oi["measures"] = {"exit": 1, "stdout": ""}
+        bad = self.view("--gate-measures")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIsNone(self.rows()[-1]["gate_missed"])
+
+    def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),
+                                                 card_entry("r-c", "Card for the plan", "r-g:approve-plan")])
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(len(parts["Needs you"]), 2)
+        self.assertIn("(card r-c)", parts["Needs you"][1])
+        self.assertNotIn("[card r-c]", done.stdout)
+        self.assertEqual(self.oi_calls_made(), [["--json"], ["--measures", "--json"]])
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_a_folded_card_with_no_top_level_card_entry_still_shows_on_its_gate_line(self):
+        # open-items --json (step 3) leaves a folded card out of the top-level list: its gate's folded_cards is the only record.
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"])])
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(len(parts["Needs you"]), 2)
+        self.assertIn("(card r-c)", parts["Needs you"][1])
+        self.assertNotIn("[card r-c]", done.stdout)
+        self.assertEqual(self.oi_calls_made(), [["--json"], ["--measures", "--json"]])
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_a_paused_run_item_with_no_key_field_still_joins_its_card_by_dict_key(self):
+        self.add_run(run("r-p", "change", "stopped-build", status="paused", detail="stopped"))
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-p", "Stopped, what now?", "item-p")])
+        self.write_items(raw=json.dumps({"version": 1, "items": {"item-p": {"kind": "paused-run", "runId": "r-p",
+                                                                             "firstSeen": "2026-12-08T08:00:00Z"}}}).encode())
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(parts["Needs you"][1:], ["1. [card r-p] Stopped, what now? — rec: none — no link"])
+        self.assertNotIn("[r-p] waiting", done.stdout)
+        self.assertEqual(self.rows()[0]["open_items_orphan"], 0)
+
+    def test_a_match_naming_a_gate_not_in_the_json_list_leaves_the_card_under_needs_you(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "ask", "Owner?"), card_entry("r-c", "Card?", "x")])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-missing:ask", "rule": "item"})}
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(len(parts["Needs you"]), 3)
+        self.assertIn("1. [card r-c] Card? — rec: none — no link", parts["Needs you"])
+        self.assertEqual(self.rows()[0]["gate_fold_errors"], 0)
+
+    def test_an_agent_gate_with_no_asked_at_is_stuck_and_sorts_first(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-a", "agent-ask", "Agent?", mover="agent", asked=None),
+                                                 gate_entry("r-stale", "agent-ask", "Old agent?", mover="agent", asked="2026-12-08T10:00:00Z")])
+        parts = self.sections(self.view().stdout)
+        self.assertEqual(parts["Stuck"][1:], ["- [r-a:agent-ask] waiting on (thread unknown) — age unknown",
+                                              "- [r-stale:agent-ask] waiting on (thread unknown) — age 10h, over 4 h"])
+
+    def test_both_reads_failing_nulls_every_field_that_can_be_null(self):
+        self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        self.oi["measures"] = {"exit": 1, "stdout": "", "stderr": "nope"}
+        done = self.view()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        row = self.rows()[0]
+        self.assertEqual(row["outcome"], "partial")
+        for field in ("gate_missed", "gate_missed_max_age_h", "gate_unmapped", "gate_duplicates", "gate_duplicates_top_block", "gate_table_missing"):
+            self.assertIsNone(row[field], field)
+        self.assertIn("open-items --json exit 1: boom", row["gate_measures_error"])
+        self.assertIn("open-items --measures exit 1: nope", row["gate_measures_error"])
+        self.assertNotIn("open_items_unmatched_gates", row)
+
+    def test_table_missing_keeps_the_counts_when_measures_exits_0_or_2(self):
+        for code in (0, 2):
+            with self.subTest(measures_exit=code):
+                self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "ask", "Owner?", mover="unknown")]),
+                                   "stderr": "open-items: Gate table missing: /x\n"}
+                self.oi["measures"] = {"exit": code, "stdout": ZERO_MEASURES}
+                done = self.view()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("- Gate table missing: /x", self.sections(done.stdout)["Stuck"])
+                row = self.rows()[-1]
+                self.assertEqual((row["gate_table_missing"], row["gate_missed"], row["gate_unmapped"], row["outcome"]), (True, 0, 0, "ok"))
+
+    def test_needs_you_above_with_a_failed_json_read_ignores_the_flag_and_lists_every_question(self):
+        self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        self.replies["workflow questions"] = [{"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Owner?", "links": []}}]
+        done = self.view("--needs-you-above")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("listed above by open-items", done.stdout)
+        self.assertIn("- [r-g:ask] Owner? — rec: none — no link", self.sections(done.stdout)["Stuck"])
+
+    def test_a_paused_run_with_a_12_hour_ladder_card_shows_once_and_is_no_orphan(self):
+        self.add_run(run("r-p", "change", "stopped-build", status="paused", detail="stopped"))
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-p", "Stopped, what now?", "item-p")])
+        self.write_items(keyed(item("paused-run", "item-p", "r-p", "2026-12-08T08:00:00Z")))
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertEqual(parts["Needs you"][1:], ["1. [card r-p] Stopped, what now? — rec: none — no link"])
+        self.assertEqual(parts["Waiting"], ["**Waiting (0)**", "Nothing."])
+        self.assertEqual(parts["Stuck"], ["**Stuck (0)**", "Nothing."])
+        row = self.rows()[0]
+        self.assertEqual((row["open_items_orphan"], row["open_items_unmatched_paused"]), (0, 0))
+
+    def test_a_page_backed_gate_with_no_link_says_page_not_given(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-p", "page-ask", "Read the page?", page=True)])
+        done = self.view()
+        self.assertIn("1. [r-p:page-ask] Read the page? — rec: none — page: not given", done.stdout)
+
+    def test_a_needs_you_gate_line_shows_its_recommendation_also_and_link(self):
+        gate = gate_entry("r-g", "ask", "Owner?", links=["https://x/p"], recommendation="A")
+        gate["also_recommended"] = [{"text": "B"}]
+        self.oi["json"]["stdout"] = json.dumps([gate])
+        done = self.view()
+        self.assertIn("1. [r-g:ask] Owner? — rec: A; also: B — https://x/p", done.stdout)
+
+    def test_an_agent_gate_waits_at_3_hours_and_is_stuck_at_5(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-w", "agent-ask", "Wait?", mover="agent", asked="2026-12-08T17:00:00Z"),
+                                                 gate_entry("r-s", "agent-ask", "Stuck?", mover="agent", asked="2026-12-08T15:00:00Z")])
+        parts = self.sections(self.view().stdout)
+        self.assertEqual(parts["Waiting"][1], "- [r-w:agent-ask] waiting on (thread unknown)")
+        self.assertEqual(parts["Stuck"][1], "- [r-s:agent-ask] waiting on (thread unknown) — age 5h, over 4 h")
+
+    def test_a_card_matched_to_an_unknown_mover_gate_stays_under_needs_you_in_full(self):
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "repair", "Repair?", mover="unknown"),
+                                                 card_entry("r-c", "Card for the repair", "r-g:repair", links=["https://x/c"], recommendation="go")])
+        self.oi["match"] = {"exit": 0, "stdout": json.dumps({"gate": "r-g:repair", "rule": "item"})}
+        done = self.view()
+        parts = self.sections(done.stdout)
+        self.assertIn("1. [card r-c] Card for the repair — rec: go — https://x/c", parts["Needs you"])
+        self.assertIn("- [r-g:repair] Repair? — mover unknown", parts["Stuck"])
+        self.assertEqual(self.rows()[0]["gate_duplicates_top_block"], 0)
+
+    def test_needs_you_above_with_the_table_missing_and_the_real_open_items_shows_each_handle_once_across_both(self):
+        """The general check-in: the real open-items text list, then fleet view with --needs-you-above, over the same questions. The
+        stand-ins are only t3 (the same fake as above) and decision-answer (a one-card printer). Without the flag fleet view repeats the
+        handles; with it, each handle is in exactly one of the two outputs."""
+        self.add_run(run("r-c", "decision", "card", status="waiting"))
+        self.replies["workflow questions"] = [
+            {"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T18:00:00Z", "request": {"title": "Owner?", "links": []}},
+            {"runId": "r-u", "name": "repair-stop-gaps-r1", "askedAt": "2026-12-08T17:00:00Z", "request": {"title": "Repair?", "links": []}},
+            {"runId": "r-c", "name": "card", "askedAt": "2026-12-08T19:00:00Z", "request": {"title": "Card?", "kind": "decision", "links": []}},
+        ]
+        stub = self.dir / "decision-answer"
+        stub.write_text("#!/bin/sh\nprintf '1. Card?\\n   runId: r-c   name: card\\n'\n", encoding="utf-8")
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        real = {"FLEET_VIEW_OPEN_ITEMS": str(REAL_OPEN_ITEMS), "DECISION_T3_BIN": str(self.t3), "OPEN_ITEMS_DECISION_ANSWER_BIN": str(stub),
+                "DECISION_CLI_LOG": str(self.dir / "decision-cli.jsonl"), "XDG_STATE_HOME": str(self.dir / "xdg")}
+        listed = subprocess.run([str(REAL_OPEN_ITEMS)], capture_output=True, text=True, env=self.env(**real), check=False)
+        self.assertIn(listed.returncode, (0, 2), listed.stderr)
+        self.assertIn("Gate table missing:", listed.stdout)
+        gates = re.findall(r"^\d+\. \[([^\]]+)\]", listed.stdout, re.M)
+        gate_runs = {g.split(":")[0] for g in gates}
+        cards = ["card " + run_id for run_id in re.findall(r"^   runId: (\S+)", listed.stdout, re.M) if run_id not in gate_runs]  # a gate has a footer too
+        self.assertEqual((gates, cards), (["r-g:ask", "r-u:repair-stop-gaps-r1"], ["card r-c"]))
+        open_items_handles = gates + cards
+
+        plain = self.view(env_extra=real)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("[r-g:ask]", plain.stdout)  # without the flag fleet view prints the same handles again
+        self.assertIn("[card r-c]", plain.stdout)
+
+        flagged = self.view("--needs-you-above", env_extra=real)
+        self.assertEqual(flagged.returncode, 0, flagged.stderr)
+        parts = self.sections(flagged.stdout)
+        self.assertEqual(parts["Needs you"][1], "1 listed above by open-items.")
+        self.assertIn("- 2 gates with mover unknown: listed above by open-items", parts["Stuck"])
+        self.assertIn("- Gate table missing: %s" % (self.dir / "gate-movers.json"), parts["Stuck"])
+        view_handles = re.findall(r"\[([^\]]+)\]", flagged.stdout)
+        self.assertEqual(view_handles, [])
+        self.assertEqual(sorted(open_items_handles), sorted(set(open_items_handles)))
+        self.assertEqual(self.rows()[-1]["gate_duplicates_top_block"], 0)
 
 if __name__ == "__main__":
     unittest.main()

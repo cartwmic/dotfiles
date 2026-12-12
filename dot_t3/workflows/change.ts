@@ -124,9 +124,10 @@ export function intentOutcomeVerdict(res: { outcome: string; detail?: string }):
   return "unmapped";
 }
 
-/** The blockers an agent-check verdict counts: a refusal or a non-refusal warn is one; pass, error (fail-open, see blockersOf) and unmapped are none. */
-function intentBlockers(verdict: string): number {
-  return verdict === "blocked" || verdict === "warn" ? 1 : 0;
+/** The blockers an agent-check verdict counts: a refusal or a non-refusal warn is one. An error is one only on the retry at the shared bar (the intent check did not run; see planIntentCheckStep). The first call's error is none, because a retry follows it. pass and unmapped are none. */
+function intentBlockers(verdict: string, bar: string, isRetry: boolean): number {
+  if (verdict === "blocked" || verdict === "warn") return 1;
+  return verdict === "error" && isRetry && bar === "shared" ? 1 : 0;
 }
 
 /** One stage's verdict for the stage after it: `pass` when every reviewer passed, else `fail`. The check-in says `gaps` instead, and is built inline. */
@@ -383,6 +384,10 @@ const PLAN_SUMMARY_RULE =
   "`- **What changes:** ...`, `- **What you decide:** ...`, `- **Recommendation:** ...`, and `- **Risks:** ...`. " +
   "All four labels are required; a plan missing any of them will be sent back for revision.";
 
+/** Said wherever the intent check errored: on the page, in the approve-plan title, in the notes. The plan blocker of the same words is NOT_RUN_BLOCKER, set only at the shared bar. */
+const NOT_RUN_TEXT = "the intent check did not run";
+const NOT_RUN_BLOCKER = NOT_RUN_TEXT;
+
 interface PlanSummaryCheck { ok: boolean; missing: string[]; section: string }
 interface DesignPrinciplesFound { found: boolean; sectionMarkdown: string; rowCount: number; planWithoutTable: string }
 interface IntentReviewReply { name: string; verdict: string; text: string }
@@ -565,12 +570,18 @@ export function renderIntentReview(input: IntentReviewInput): IntentReviewRender
     trimmedIntent.length === 0 ? input.goal : input.goal.trim() === trimmedIntent ? sameAsIntent : input.goal.includes(trimmedIntent) ? input.goal.replace(trimmedIntent, sameAsIntent) : input.goal;
 
   const blockerCount = input.blockers.length;
-  const state = blockerCount === 0 ? "**Ready for your decision**" : `**Blocked (${blockerCount} blocker${blockerCount === 1 ? "" : "s"} left)**`;
   const lastRound = input.rounds[input.rounds.length - 1];
   const verdicts = lastRound && lastRound.replies.length > 0 ? lastRound.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ") : "none";
   const agentCheck = lastRound?.agentCheck || "not-run";
   const barShort = input.barLine.replace(/^Bar:\s*/i, "");
-  const statusLine = `${state} · reviewers: ${verdicts} · agent-check intent: ${agentCheck} · blockers: ${blockerCount === 0 ? "none" : blockerCount} · bar: ${barShort}`;
+  // An error means the intent check did not run: the page never says `agent-check intent: error` next to `blockers: none`.
+  const notRun = agentCheck === "error";
+  const checkSeg = notRun ? NOT_RUN_TEXT : `agent-check intent: ${agentCheck}`;
+  const state = blockerCount === 0 ? (notRun ? `**Ready for your decision (${NOT_RUN_TEXT})**` : "**Ready for your decision**") : `**Blocked (${blockerCount} blocker${blockerCount === 1 ? "" : "s"} left)**`;
+  const statusLine =
+    blockerCount === 0 && notRun
+      ? `${state} · reviewers: ${verdicts} · ${checkSeg} · bar: ${barShort}`
+      : `${state} · reviewers: ${verdicts} · ${checkSeg} · blockers: ${blockerCount === 0 ? "none" : blockerCount} · bar: ${barShort}`;
 
   const top: string[] = [`# Intent review: ${input.name}`, "", statusLine, ""];
   if (blockerCount > 0) top.push(`> **Blockers:** ${input.blockers.join("; ")}`, "");
@@ -597,7 +608,8 @@ export function renderIntentReview(input: IntentReviewInput): IntentReviewRender
   for (const rd of input.rounds) {
     const roundVerdicts = rd.replies.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ") || "no reviewer replies";
     const findings = rd.replies.map((r) => `### ${r.name}: ${r.verdict.toUpperCase()}\n\n${r.text}`).join("\n\n") || "(no reviewer replies)";
-    block(`<b>Reviewer findings — ${escapeHtmlSummary(rd.label)}</b> (${roundVerdicts}; agent-check intent: ${escapeHtmlSummary(rd.agentCheck)})`, findings);
+    const checkWords = rd.agentCheck === "error" ? NOT_RUN_TEXT : `agent-check intent: ${rd.agentCheck}`;
+    block(`<b>Reviewer findings — ${escapeHtmlSummary(rd.label)}</b> (${roundVerdicts}; ${escapeHtmlSummary(checkWords)})`, findings);
   }
 
   block(`<b>Owner intent as given</b> (${escapeHtmlSummary(input.ownerIntentLabel || "none given")})`, input.ownerIntent || "(no Owner Intent given)");
@@ -854,7 +866,12 @@ async function verifyVouchSignOff(file: string): Promise<boolean> {
   return v.code === 0 && v.stdout.trim() === `${file}: passed at level sign-off`;
 }
 
-/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
+/** How bad one target's code is when targets are combined: a local failure (2, 3 or any unknown code) beats unread (1), which beats an outage (4), which beats clean (0). A local failure is never hidden behind an outage. */
+function worstSeverity(c: number): number {
+  return c === 0 ? 0 : c === 4 ? 1 : c === 1 ? 2 : 3;
+}
+
+/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, 4 a transient outage (the service could not be reached), anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
 async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promise<{ code: number; detail: string }> {
   const targets: string[][] = [];
   if (cs.pr?.trim()) targets.push(["--pr", cs.pr.trim()]);
@@ -863,9 +880,13 @@ async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promis
   const detail: string[] = [];
   for (const t of targets) {
     const res = await runCommand(commentSyncBin(), ["check", ...t], { timeout: 120_000 });
-    const c = res.code === null ? 3 : res.code;
-    if (c !== 0) detail.push(res.stdout.trim().slice(0, 300) || `comment-sync ${t.join(" ")} exit ${c}`);
-    if (c >= 2 || (c === 1 && code === 0)) code = Math.max(code, c);
+    // A 120 s hang is most likely a stalled remote (comment-sync's own calls time out sooner), so it reads as an outage; the detail says it timed out.
+    const c = res.code === null ? (res.timedOut ? 4 : 3) : res.code;
+    if (c !== 0) {
+      const text = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n").slice(0, 300);
+      detail.push(res.timedOut ? `${text} comment-sync ${t.join(" ")} timed out after 120 s`.trim() : text || `comment-sync ${t.join(" ")} exit ${c}`);
+    }
+    if (worstSeverity(c) > worstSeverity(code)) code = c;
   }
   return { code, detail: detail.join("\n") };
 }
@@ -1626,7 +1647,7 @@ workflow(
           Effect.gen(function* () {
             const t0 = Date.now();
             const out = yield* Effect.promise(() => checkComments({ pr: csPr, shartifacts: [...shartifactIds] }));
-            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : "failed", Date.now() - t0);
+            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : out.code === 4 ? "unavailable" : "failed", Date.now() - t0);
             return out;
           }),
         );
@@ -1732,7 +1753,7 @@ workflow(
           return { ok: true };
         }),
       );
-    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
+    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget. `note` is what the owner wrote with that Continue ("" if nothing).
     const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
       Effect.gen(function* () {
         const over = yield* step(
@@ -1742,7 +1763,7 @@ workflow(
             return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
           }),
         );
-        if (!over.over) return true;
+        if (!over.over) return { ok: true, note: "" };
         const opt = yield* askOwner(
           `repair-budget-${kind}-${tag}`,
           {
@@ -1756,9 +1777,9 @@ workflow(
         );
         const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
         yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
-        if (choice !== "continue") return false;
+        if (choice !== "continue") return { ok: false, note: "" };
         yield* startRepairClock(kind, `-${tag}`);
-        return true;
+        return { ok: true, note: String(opt.value.note ?? opt.value.reason ?? "").trim() };
       });
 
     // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
@@ -1842,7 +1863,9 @@ workflow(
     // The intent gate. `agent-check intent` (one cheap decision-model call, only when there is an owner intent) and every configured reviewer judge the plan against the Owner Intent.
     // A refusal (`blocked`, or a repeat refusal `let-through`) is a plan blocker, as is a reviewer that does not say PASS or `agent-check` in `count` mode flagging a drop. Blockers get auto-revise rounds by the planner
     // (each with a second look) while the churn judge sees progress; blockers that remain are put to the owner (override with a written reason, or stop). Nothing ends the run before the reviewers have looked.
-    // The one fail-open left is `agent-check` itself erroring (a timeout, no binary): it is logged and noted, because it times out often.
+    // `agent-check` erroring (a timeout, no binary) is retried once, as a new step. If it still errors: at the shared bar the round is the blocker "the intent check did not run" (the owner
+    // overrides it at plan-blockers with a reason, or stops; a planner is not asked to fix it); at the personal bar it goes through, and the page, the title, the notes and the log all show it.
+    // Which bar rule applies is decided in blockersOf (the one place) and the stage log says which `check-plan*` rows errored (`error`, `retry`).
     // The measure for the refusal (retune or retire `intent-preservation` when 3 or more of the last 10 refusals are overridden as wrong): take the LAST `plan-gate` row of each run (the highest `owner_round`; a run the owner sent back to the planner has several)
     // of `change` in workflows.jsonl with `refusedEarlier: true` (the run was refused at least once), the last 10 by time; those with outcome `override` and `refused: true` (a refusal still standing at the gate) are the ones the owner overruled.
     // `refused: false` with `refusedEarlier: true` is a refusal a revise round cleared; it counts in the 10, not as overridden.
@@ -1866,13 +1889,18 @@ workflow(
     // A refusal (`refused`) is a blocker of its own; its outcome is `blocked`, or `warn` for a repeat refusal, which is why `warn` is only counted when it is not a refusal.
     const REFUSAL_BLOCKER = "agent-check intent refused the plan: it may have dropped part of the Owner Intent";
     // The plan's own summary is a blocker too (plan-page-readability): a plan without the four labels goes back to the planner like any other blocker.
+    // An error that survived its retry (the check did not run) is a blocker at the shared bar only. At the personal bar the round goes through, and the page, the title and the log still show it.
     const blockersOf = (agentCheck: string, refused: boolean, replies: IntentReply[], forPlan: string) => [
       ...(refused ? [REFUSAL_BLOCKER] : agentCheck === "warn" ? ["agent-check intent flagged a possible drop of the Owner Intent"] : []),
+      ...(agentCheck === "error" && bar === "shared" ? [NOT_RUN_BLOCKER] : []),
       ...replies.filter((r) => r.verdict !== "pass").map((r) => `${r.name}: ${r.failed ? "reviewer failed (no usable structured reply)" : "did not pass the plan"}`),
       ...summaryBlockerOf(forPlan),
     ];
 
     let agentCheckOutcome = "not-run";
+    let agentCheckDetail = ""; // the latest check's detail (its outcome word or why it could not run)
+    let agentCheckError = ""; // the latest check's cause when it errored (the retry's, when the retry errored too)
+    let agentCheckErrorOnce = ""; // the first call's cause, when the latest check errored, was retried, and then passed
     let agentCheckRefused = false; // the latest agent-check call refused the plan
     let refusedEarlier = false; // some agent-check call, in this round or an earlier one, refused the plan
     let refusalDetail = "";
@@ -1884,12 +1912,12 @@ workflow(
       refusalQuote = res && refusalNamed ? (res.quote ?? "") : "";
     };
     // The last stage that wrote review-verdict rows. Set only from journaled results, outside every step body, so a replay reads the same value. Reset at each revise round.
-    if (ownerIntentText) {
-      const priorIntent = lastStage;
-      const agentCheck = yield* step(
-        "check-plan",
-        // `quote` is the requirement text a plan refusal named. It rides in the journaled result because a replay never re-runs the step body (the reviewers suspend the run before `plan-blockers`); optional so an older journal still decodes.
-        { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
+    // One `agent-check intent` call on the plan, journaled as its own step `stepName`. Both checks (the first and the revised plan's) use it.
+    // `quote` is the requirement text a plan refusal named, and `error` the cause of an error (both optional, so an older journal still decodes). They ride in the journaled result because a replay never re-runs the step body.
+    const planIntentCheckStep = (stepName: string, turnKeySuffix: string, prior: LastStage | null, isRetry: boolean) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String), error: Schema.optionalKey(Schema.String) }) },
         Effect.gen(function* () {
           const t0 = Date.now();
           const res = yield* Effect.promise(() =>
@@ -1898,18 +1926,35 @@ workflow(
               ownerIntent: ownerIntentText,
               asks: payload.goal,
               delivered: planText,
-              turnKey: `change:${payload.name}:${Date.now()}`,
+              turnKey: `change:${payload.name}${turnKeySuffix}:${Date.now()}`,
               kind: "plan",
             }),
           );
-          appendStageLog(payload.name, "check-plan", res.outcome, Date.now() - t0);
+          appendStageLog(payload.name, stepName, res.outcome, Date.now() - t0, { detail: res.detail, ...(res.error ? { error: res.error } : {}), ...(isRetry ? { retry: true } : {}) });
           const verdict = intentOutcomeVerdict(res);
-          logStageVerdict(payload.name, "agent-check-intent", "agent-check", verdict, intentBlockers(verdict), priorIntent);
-          return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
+          logStageVerdict(payload.name, "agent-check-intent", "agent-check", verdict, intentBlockers(verdict, bar, isRetry), prior);
+          return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "", ...(res.error ? { error: res.error } : {}) };
         }),
       );
+    // The check, and one retry when it errors (a cheap call; the errors seen so far were under a second). The retry is a new step, `${stepName}-retry`, after the first, so no journaled shape changes.
+    // The retry's result is the one that counts. `firstError` is the first call's cause, for the note only.
+    const runPlanIntentCheck = (stepName: string, turnKeySuffix: string, prior: LastStage | null) =>
+      Effect.gen(function* () {
+        const first = yield* planIntentCheckStep(stepName, turnKeySuffix, prior, false);
+        if (first.outcome !== "error") return { res: first, firstError: "" };
+        // The retry's turn key carries its own suffix (`:retry`), so it never repeats the first call's key.
+        const retry = yield* planIntentCheckStep(`${stepName}-retry`, `${turnKeySuffix}:retry`, { stage: "agent-check-intent", verdict: "error" }, true);
+        return { res: retry, firstError: first.error ?? first.detail };
+      });
+
+    if (ownerIntentText) {
+      const priorIntent = lastStage;
+      const { res: agentCheck, firstError } = yield* runPlanIntentCheck("check-plan", "", priorIntent);
       lastStage = { stage: "agent-check-intent", verdict: intentOutcomeVerdict(agentCheck) };
       agentCheckOutcome = agentCheck.outcome;
+      agentCheckDetail = agentCheck.detail;
+      agentCheckError = agentCheck.error ?? "";
+      agentCheckErrorOnce = agentCheck.outcome === "passed" ? firstError : "";
       if (isIntentRefusal(agentCheck)) {
         // Not the end of the run: a refusal is a blocker. The reviewers look next and the owner can overrule it with a written reason.
         agentCheckRefused = true;
@@ -1918,8 +1963,6 @@ workflow(
         setRefusalNamed(agentCheck);
       } else if (agentCheck.outcome === "warn") {
         intentNotes.push(`agent-check intent: warn (${agentCheck.detail}): the plan may have dropped part of the Owner Intent`);
-      } else if (agentCheck.outcome === "error") {
-        intentNotes.push(`agent-check intent: error (${agentCheck.detail}): the check could not run; it was let through and logged`);
       }
     }
 
@@ -1957,10 +2000,12 @@ workflow(
     let churnBase = 0;
     let ownerAsk = "";
     const planRounds: ChurnRoundInput[] = [{ round: 0, findings: planFindings(agentCheckOutcome, agentCheckRefused, firstReplies, planText), diff: "", diffStat: "" }];
+    // A planner cannot fix a check that did not run, so "the intent check did not run" alone skips the revise loop and goes to the owner.
+    const reviseable = () => blockers.filter((b) => b !== NOT_RUN_BLOCKER).length > 0;
     for (let k = 0; ; k++) {
       const sfx = k === 0 ? "" : `-o${k}`;
-      if (blockers.length > 0) yield* startRepairClock("plan", sfx);
-      while (blockers.length > 0) {
+      if (reviseable()) yield* startRepairClock("plan", sfx);
+      while (reviseable()) {
         const n = planRounds.length;
         if (!forceRound && planRounds.length - churnBase >= 2) {
           const verdict = yield* judgeRepair("plan", `r${n}`, planRounds.slice(churnBase));
@@ -1969,7 +2014,7 @@ workflow(
             yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
             break;
           }
-          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1))) {
+          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1)).ok) {
             planStop = "budget: the repair loop ran past its time budget";
             break;
           }
@@ -2029,36 +2074,18 @@ workflow(
         lastStage = null;
         if (ownerIntentText) {
           const priorAgent = lastStage;
-          const again = yield* step(
-            `check-plan-r${n}`,
-            { returns: Schema.Struct({ outcome: Schema.String, detail: Schema.String, quote: Schema.optionalKey(Schema.String) }) },
-            Effect.gen(function* () {
-              const t0 = Date.now();
-              const res = yield* Effect.promise(() =>
-                runAgentCheckIntent({
-                  bin: agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN),
-                  ownerIntent: ownerIntentText,
-                  asks: payload.goal,
-                  delivered: planText,
-                  turnKey: `change:${payload.name}:r${n}:${Date.now()}`,
-                  kind: "plan",
-                }),
-              );
-              appendStageLog(payload.name, `check-plan-r${n}`, res.outcome, Date.now() - t0);
-              const verdict = intentOutcomeVerdict(res);
-              logStageVerdict(payload.name, "agent-check-intent", "agent-check", verdict, intentBlockers(verdict), priorAgent);
-              return { outcome: res.outcome, detail: res.detail, quote: res.quote ?? "" };
-            }),
-          );
+          const { res: again, firstError } = yield* runPlanIntentCheck(`check-plan-r${n}`, `:r${n}`, priorAgent);
           lastStage = { stage: "agent-check-intent", verdict: intentOutcomeVerdict(again) };
           check = again.outcome;
+          agentCheckDetail = again.detail;
+          agentCheckError = again.error ?? "";
+          agentCheckErrorOnce = again.outcome === "passed" ? firstError : "";
           if (isIntentRefusal(again)) {
             checkRefused = true;
             refusedEarlier = true;
             refusalDetail = `${again.outcome}: ${again.detail}`;
           }
           setRefusalNamed(checkRefused ? again : null);
-          if (again.outcome === "error") intentNotes.push(`agent-check intent (revised plan): error (${again.detail}): the check could not run; it was let through and logged`);
         }
         const replies = yield* intentReviewers(`-r${n}`, planText);
         intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
@@ -2107,6 +2134,12 @@ workflow(
             ? `agent-check intent: refused an earlier plan (${refusalDetail}); a revised plan then passed the check`
             : `agent-check intent: refused an earlier plan (${refusalDetail}); the revised plan's check then ended as ${agentCheckOutcome}, not passed`,
         );
+      }
+      // The same rule for the error: written once the loop is over, from the latest check's journaled result.
+      if (agentCheckOutcome === "error") {
+        intentNotes.push(`agent-check intent: error (${agentCheckError && agentCheckError !== agentCheckDetail ? `${agentCheckDetail}: ${agentCheckError}` : agentCheckDetail}): ${NOT_RUN_TEXT}${bar === "personal" ? "; let through at the personal bar" : ""}`);
+      } else if (agentCheckErrorOnce) {
+        intentNotes.push(`agent-check intent: errored once (${agentCheckErrorOnce}), passed on retry`);
       }
       intentNotes.push(...lastRound.replies.map((r) => `${r.name}: ${cutText(r.text, 1500).text}`));
 
@@ -2166,6 +2199,8 @@ workflow(
           {
             title:
               `The plan for "${payload.name}" still has ${blockers.length} blocker(s) after ${planRounds.length - 1} revise round(s)${planStop ? ` (the repair loop stopped: ${planStop})` : ""}: ${blockers.join("; ")}. ` +
+              // Only when the check did not run: the cause, and what Stop costs (a planner cannot fix a check that did not run, so the run has to start again).
+              (blockers.includes(NOT_RUN_BLOCKER) ? `The intent check did not run (${agentCheckError || agentCheckDetail}). Stop ends this run; start the change again to re-run the check. ` : "") +
               // The latest check's own words, in this ask only: which requirement it refused and the first 120 characters of it. Nothing else (blockers, notes, logs, briefs) carries the quote.
               (agentCheckRefused && refusalNamed ? `agent-check named ${refusalNamed}${refusalQuote ? `: "${refusalQuote}"` : ""}. ` : "") +
               `Read ${reviewWhere} before you decide.`,
@@ -2184,7 +2219,7 @@ workflow(
             `log-plan-gate-failed${sfx}`,
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, owner_round: k, summary_missing: !checkPlanSummary(planText).ok });
+              appendStageLog(payload.name, "plan-gate", `failed:${blockChoice}`, undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, owner_round: k, summary_missing: !checkPlanSummary(planText).ok, intent_not_run: agentCheckOutcome === "error", overridden: Boolean(intentOverride) });
               return { ok: true };
             }),
           );
@@ -2196,7 +2231,7 @@ workflow(
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
             fs.appendFileSync(artifact.path, `\n## Owner override\n\nBlockers: ${blockers.join("; ")}\nReason: ${blockReason}\n`, "utf8");
-            appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200), owner_round: k, summary_missing: !checkPlanSummary(planText).ok });
+            appendStageLog(payload.name, "plan-gate", "override", undefined, { blockers: blockers.length, refused: agentCheckRefused, refusedEarlier, reason: blockReason.slice(0, 200), owner_round: k, summary_missing: !checkPlanSummary(planText).ok, intent_not_run: agentCheckOutcome === "error", overridden: Boolean(intentOverride) });
             return { ok: true };
           }),
         );
@@ -2206,7 +2241,7 @@ workflow(
           `log-plan-gate${sfx}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed", undefined, { refused: agentCheckRefused, refusedEarlier, owner_round: k });
+            appendStageLog(payload.name, "plan-gate", intentRounds.length > 1 ? "passed-after-revise" : "passed", undefined, { refused: agentCheckRefused, refusedEarlier, owner_round: k, intent_not_run: agentCheckOutcome === "error", overridden: Boolean(intentOverride) });
             return { ok: true };
           }),
         );
@@ -2219,7 +2254,7 @@ workflow(
           {
             title:
               `Approve shared-bar intent for "${payload.name}"? Read the plan and reviewer findings first: ${reviewWhere} — ` +
-              `reviewers: ${verdictLine}; agent-check intent: ${agentCheckOutcome}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
+              `reviewers: ${verdictLine}; ${agentCheckOutcome === "error" ? NOT_RUN_TEXT : `agent-check intent: ${agentCheckOutcome}`}; blockers: ${blockers.length}${intentOverride ? " (you overrode them)" : ""}.`,
             ...reviewLinks,
             choices: [
               { value: "approve", description: `Intent looks good — proceed to implementation (full text: ${artifact.path})` },
@@ -2237,7 +2272,7 @@ workflow(
             `log-revise${sfx}`,
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendStageLog(payload.name, "plan-approval", "revise", Date.now() - approvalMark.startedAtMs, { round: k, reason: reviseReason.slice(0, 200) });
+              appendStageLog(payload.name, "plan-approval", "revise", Date.now() - approvalMark.startedAtMs, { round: k, reason: reviseReason.slice(0, 200), intent_not_run: agentCheckOutcome === "error", overridden: Boolean(intentOverride) });
               return { ok: true };
             }),
           );
@@ -2256,7 +2291,7 @@ workflow(
             `log-rejected${sfx}`,
             { returns: Schema.Struct({ ok: Schema.Boolean }) },
             Effect.gen(function* () {
-              appendStageLog(payload.name, "plan-approval", `rejected:${ended}`, Date.now() - approvalMark.startedAtMs);
+              appendStageLog(payload.name, "plan-approval", `rejected:${ended}`, Date.now() - approvalMark.startedAtMs, { intent_not_run: agentCheckOutcome === "error", overridden: Boolean(intentOverride) });
               appendStageLog(payload.name, "end", `rejected:${ended}`);
               return { ok: true };
             }),
@@ -2273,7 +2308,7 @@ workflow(
           `log-approved${sfx}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendStageLog(payload.name, "plan-approval", "approved", Date.now() - approvalMark.startedAtMs, { owner_rounds: k });
+            appendStageLog(payload.name, "plan-approval", "approved", Date.now() - approvalMark.startedAtMs, { owner_rounds: k, intent_not_run: agentCheckOutcome === "error", overridden: Boolean(intentOverride) });
             return { ok: true };
           }),
         );
@@ -2705,6 +2740,8 @@ workflow(
         }),
       );
     const fixLim = stageLimit("fix");
+    // The owner's note from a Continue on a repair card goes to that one repair's builder, after the findings. Empty when there is no note.
+    const ownerNoteBlock = (note: string) => (note ? `\n\n## Owner's note for this repair round\n${note}` : "");
     const fixAgent = (name: string, title: string, goal: string) =>
       Effect.gen(function* () {
         const res = yield* agent(name, {
@@ -2721,11 +2758,17 @@ workflow(
 
     for (;;) {
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
+      // An adopt run that checks the same commit again (the owner chose Continue on its gaps) gets its own step names, so T3 does not replay the first pass.
+      const reSfx = isAdopt && checkinSeq > 0 ? `-c${checkinSeq}` : "";
+      // The owner's notes for the repair this round may make. Declared per round, so a later round never inherits one.
+      let gapsNote = "";
+      let reviewNote = "";
 
       // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
       // An adopt run reads its pinned head and changes nothing (no add, no commit): see verifyAdoptHead.
+      // After the first pass the verify command has run, so untracked build caches are allowed (`checkUntracked` false); a tracked change or a moved head still fails.
       if (isAdopt) {
-        const pin = yield* verifyAdoptHead("check-adopt-head", true);
+        const pin = yield* verifyAdoptHead(`check-adopt-head${reSfx}`, checkinSeq === 0);
         if (!pin.ok) return yield* endWith("adopt-head-moved", pin.detail, workDir, wt.branch);
       }
       const committed = isAdopt ? { ok: true, head: adoptHead, detail: "" } : yield* step(
@@ -2754,7 +2797,7 @@ workflow(
 
       // The proof the check-in reads: the diff stat and what the verify command printed. Not a gate (verify-change below is); the reader judges it against the asks.
       const proof = yield* step(
-        `capture-proof${sfx}`,
+        `capture-proof${sfx}${reSfx}`,
         { returns: Schema.Struct({ diffStat: Schema.String, code: Schema.Number, tail: Schema.String }) },
         Effect.gen(function* () {
           return yield* Effect.promise(async () => {
@@ -2833,10 +2876,56 @@ workflow(
         if (gapReplies.length === 0) {
           checkin = { state: "passed", head, reason: "" };
           lastCheckedHead = head;
+        } else if (isAdopt) {
+          // An adopt run never fixes code, so the owner decides. Continue checks the same commit again (no fix, no record). Sign off, with a reason, accepts the gaps for this commit only:
+          // the head is re-verified first, then the run goes on to verify, review and record as it does for a pass. Stop, a timeout, a blank reason or a moved head ends the run with nothing recorded.
+          const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
+          const gapsMark = yield* markStageStart(`mark-adopt-gaps-c${c}`);
+          const gapsOpt = yield* askOwner(
+            `adopt-gaps-c${c}`,
+            {
+              title:
+                `The dropped-asks check-in of adopt run "${payload.name}" finds gaps at ${head.slice(0, 12)} (${gapReplies.map((r) => `${r.name}: ${r.failed ? "reviewer failed" : r.rows === 0 ? "no ask rows" : `${r.gaps} gap row(s)`}`).join("; ")}). ` +
+                `Continue checks the same commit again. Sign off accepts the gaps for this commit only, with your reason recorded. Stop ends the run with nothing recorded. Findings: ${gapText.slice(0, 1500)}`,
+              choices: [
+                { value: "continue", description: "Check the same commit again" },
+                { value: "sign-off", description: "Accept the gaps for this commit only; your reason is recorded", requireReason: true },
+                { value: "stop", description: "Stop the run; nothing is recorded" },
+              ],
+            },
+            owner,
+          );
+          const gapsChoice = Option.isSome(gapsOpt) ? String(gapsOpt.value.choice ?? "") : "timeout";
+          const gapsReason = Option.isSome(gapsOpt) ? String(gapsOpt.value.reason ?? gapsOpt.value.note ?? "").trim() : "";
+          // The wait is measured inside a journaled step, so a replay logs the same owner_wait_ms.
+          const gapsWaited = yield* step(
+            `log-adopt-gaps-c${c}`,
+            { returns: Schema.Struct({ ownerWaitMs: Schema.Number }) },
+            Effect.gen(function* () {
+              const ownerWaitMs = Math.max(0, Date.now() - gapsMark.startedAtMs);
+              appendStageLog(payload.name, "adopt-gaps", gapsChoice || "none", undefined, { seq: c, head, choice: gapsChoice, reason: gapsReason.slice(0, 200), owner_wait_ms: ownerWaitMs });
+              return { ownerWaitMs };
+            }),
+          );
+          adoptOwnerWaitMs += gapsWaited.ownerWaitMs;
+          if (gapsChoice === "continue") continue;
+          if (gapsChoice !== "sign-off" || !gapsReason) {
+            return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)} and the owner chose ${gapsChoice || "none"}${gapsChoice === "sign-off" ? " with no reason" : ""}; nothing was recorded.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
+          }
+          const signed = yield* verifyAdoptHead(`check-adopt-head-signoff-c${c}`, false);
+          if (!signed.ok) return yield* endWith("adopt-head-moved", signed.detail, workDir, wt.branch);
+          checkin = { state: "signed-off", head, reason: gapsReason };
+          lastCheckedHead = head;
+          yield* step(
+            `log-checkin-signoff-c${c}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "checkin", "signed-off", undefined, { seq: c, head, reason: gapsReason.slice(0, 200) });
+              return { ok: true };
+            }),
+          );
         } else {
           const gapText = gapReplies.map((r) => `${r.name}:\n${r.text}`).join("\n\n");
-          // An adopt run never fixes code: its gaps end the run here, with nothing recorded (the fix is made by hand, then the run is rerun).
-          if (isAdopt) return yield* endWith("checkin-failed", `The dropped-asks check-in found gaps on the adopted branch at ${head.slice(0, 12)}; an adopt run does not fix code, so nothing was recorded. Fix the branch by hand, then rerun.\n${gapText.slice(0, 600)}`, workDir, wt.branch);
           // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous gaps round saw and this head).
           const gapDelta = yield* deltaStep(`gaps-delta-c${c}`, gapsPrevHead, head);
           gapsRounds.push({ round: gapsRounds.length + 1, findings: findingLines(gapReplies), diff: gapDelta.diff, diffStat: gapDelta.diffStat });
@@ -2850,9 +2939,12 @@ workflow(
           } else {
             const verdict = yield* judgeRepair("gaps", `c${c}`, gapsRounds);
             if (verdict.verdict !== "progress") fixIt = false;
-            else if (!(yield* mayRepairMore("gaps", `c${c}`, g - 1))) {
-              fixIt = false;
-              gapChoice = "abort";
+            else {
+              const more = yield* mayRepairMore("gaps", `c${c}`, g - 1);
+              if (!more.ok) {
+                fixIt = false;
+                gapChoice = "abort";
+              } else gapsNote = more.note;
             }
             if (!fixIt && gapChoice !== "abort") {
               const gapOpt = yield* askOwner(
@@ -2873,12 +2965,16 @@ workflow(
               gapReason = Option.isSome(gapOpt) ? String(gapOpt.value.reason ?? gapOpt.value.note ?? "").trim() : "";
               yield* logRepairStop("gaps", `r${g}`, verdict.verdict, gapChoice, g - 1);
               fixIt = gapChoice === "continue";
-              if (fixIt) yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
+              if (fixIt) {
+                gapsNote = gapReason;
+                yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
+              }
             }
           }
           if (fixIt) {
             const n = fixRounds + 1;
-            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}`);
+            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}${ownerNoteBlock(gapsNote)}`);
+            gapsNote = "";
             fixRounds = n;
             implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
             continue;
@@ -3020,7 +3116,9 @@ workflow(
         } else {
           const verdict = yield* judgeRepair("review", `f${fixRounds}`, reviewRounds);
           if (verdict.verdict === "progress") {
-            willFix = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            const more = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            willFix = more.ok;
+            if (more.ok) reviewNote = more.note;
           } else {
             const stopOpt = yield* askOwner(
               `repair-stop-review-r${r}`,
@@ -3038,7 +3136,10 @@ workflow(
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
             yield* logRepairStop("review", `r${r}`, verdict.verdict, stopChoice, r - 1);
             willFix = stopChoice === "continue";
-            if (willFix) yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
+            if (willFix) {
+              reviewNote = Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "";
+              yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
+            }
           }
         }
       }
@@ -3064,7 +3165,8 @@ workflow(
       }
       const n = fixRounds + 1;
       const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
-      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}`);
+      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}${ownerNoteBlock(reviewNote)}`);
+      reviewNote = "";
       fixRounds = n;
       implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
     }
@@ -3210,7 +3312,45 @@ workflow(
         yield* planeProgress("closeout", "closeout published", /^https?:\/\//.test(closeout.detail) ? [{ label: "Closeout", url: closeout.detail }] : []);
       }
       if (hasCommentTargets()) {
-        const cs = yield* commentGate("comment-sync-final");
+        let cs = yield* commentGate("comment-sync-final");
+        // A transient outage pauses the run here, on an owner card: Retry reads the comments again (the reviews are journaled, so nothing is redone); Stop ends the run with nothing recorded.
+        // A card timeout asks again with no second notice, so the run stays held at this check; only the owner's Stop ends it. Nothing is recorded while the check is unavailable.
+        let outageAsks = 0;
+        let quiet = false;
+        while (cs.code === 4) {
+          outageAsks += 1;
+          const k = outageAsks;
+          const outageOpt = yield* askOwner(
+            `comment-sync-outage-n${k}`,
+            {
+              title:
+                `comment-sync could not reach its service while checking the owner comments of "${payload.name}" (attempt ${k}): ${cs.detail.slice(0, 400)}. ` +
+                `Retry reads the comments again; Stop ends the run with nothing recorded.`,
+              choices: [
+                { value: "retry", description: "Read the comments again" },
+                { value: "stop", description: "Stop the run; nothing is recorded" },
+              ],
+              notify: !quiet,
+            },
+            owner,
+          );
+          const outageChoice = Option.isSome(outageOpt) ? String(outageOpt.value.choice ?? "") : "timeout";
+          yield* step(
+            `log-comment-sync-outage-n${k}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "comment-sync-outage", outageChoice || "none", undefined, { attempt: k });
+              return { ok: true };
+            }),
+          );
+          if (outageChoice === "timeout") {
+            quiet = true;
+            continue;
+          }
+          if (outageChoice !== "retry") return yield* endWith("comment-sync-unavailable", `comment-sync could not reach its service and the owner chose ${outageChoice || "none"}; nothing was recorded.\n${cs.detail}`, workDir, wt.branch);
+          quiet = false;
+          cs = yield* commentGate(`comment-sync-final-r${k}`);
+        }
         if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
         if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
       }

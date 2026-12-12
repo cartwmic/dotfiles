@@ -267,7 +267,7 @@
       "instructions": "full",
       "deny_tool_classes": ["artifact", "unused_orchestration"],
       "mcp_scope": "standard",
-      "skills": { "keep": ["auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "running-a-design-trial", "statechart", "triaging-automated-review", "using-shartifacts"] },
+      "skills": { "keep": ["auditing-obligations", "correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "reading-review", "research-method", "reviewing-prs", "running-a-design-trial", "statechart", "triaging-automated-review", "using-shartifacts"] },
       "compaction_window": 200000,
       "advisor": { "enabled": false }
     },

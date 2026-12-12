@@ -581,7 +581,7 @@ INTENT = r"""
 runScenario(async () => {
 const repo = newRepo();
 const INTENT = 'OWNER-INTENT-SENTINEL-F1-4';
-const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'check-plan');
+const checkRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && /^check-plan(-retry)?$/.test(r.stage));
 
 // change: every way `agent-check intent` can answer maps to one of passed, warn, blocked, error, and the outcome is logged. It now blocks:
 // a refusal (blocked, or a repeat refusal `let-through`) is a plan blocker, not the end of the run: the reviewers run, the planner revises once, the refusal (this fake check refuses every call) stands,
@@ -603,7 +603,7 @@ for (const [mode, [outcome, ends]] of Object.entries(expected)) {
   dropWorktree(repo, r.result);
   same(r.result.outcome, ends, `${mode}: how the run ends`);
   const rows = checkRows(payload.name);
-  same(rows.map((x) => x.outcome), [outcome], `${mode}: logged outcome`);
+  same(rows.map((x) => x.outcome), outcome === 'error' ? ['error', 'error'] : [outcome], `${mode}: logged outcome (an error is retried once)`);
   const built = r.calls.find((c) => c.name === 'implement');
   if (ends === 'completed') {
     const noted = built.opts.brief.includes('agent-check intent:');
@@ -641,7 +641,7 @@ same(intentCalls().length, before, 'agent-check intent was not called without an
 const client = loadTs(path.join(process.argv[6], 'intent-check.ts'), globals);
 const slow = fakeBin('slow-intent', 'exec sleep infinity');   // only the client's own timeout ends it
 const hung = await client.runAgentCheckIntent({ bin: slow, ownerIntent: 'x', delivered: 'y', turnKey: 'k', timeoutMs: 300 });
-same(hung, { outcome: 'error', detail: 'could not run (missing binary or timeout)' }, 'a hung agent-check');
+same(hung, { outcome: 'error', detail: 'could not run (missing binary or timeout)', error: 'timed out' }, 'a hung agent-check');
 // The command says it is running, then waits to be let go: the event loop must turn while it does. A client that blocked the loop would never get
 // to the release below, and the harness's hang guard fails the test.
 const held = heldCommand('wait-intent', 'echo "intent-preservation: pass"');
@@ -658,7 +658,7 @@ same(leftovers.length, 0, 'the client removes its temp files');
 const refusal1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off';
 same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\nrefused requirement 7/18 (0.97) "Keep the "quoted" part, 100% of it"\n` }), { outcome: 'blocked', detail: 'requirement 7 of 18 (0.97)', quote: 'Keep the "quoted" part, 100% of it' }, 'a named refusal');
 same(client.classifyIntentResult({ code: 2, stdout: '', stderr: `${refusal1}\n` }), { outcome: 'blocked', detail: 'refused' }, 'an unnamed refusal');
-same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg' }, 'a line that is not a refusal');
+same(client.classifyIntentResult({ code: 2, stdout: '', stderr: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"\n' }), { outcome: 'error', detail: 'invalid-arg', error: 'agent-check: unapproved model\nrefused requirement 7/18 (0.97) "x"' }, 'a line that is not a refusal (the cause is the whole trimmed stderr when there is no error: line)');
 same(client.classifyIntentResult({ code: 0, stdout: 'intent-preservation: pass\n', stderr: '' }), { outcome: 'passed', detail: 'pass' }, 'a pass has no quote');
 
 // merge-gate: the stand-in gh gives the PR's files and the verify read; the stand-in records merges. Every run carries the change record the gate now requires.
@@ -1074,13 +1074,13 @@ setIntentMode('refused-then-error');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a refusal, then an agent-check error in the revise round, is let through');
-same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'error']], 'the refusal, then the error');
+same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome]), [['check-plan', 'blocked'], ['check-plan-r1', 'error'], ['check-plan-r1-retry', 'error']], 'the refusal, then the error, then its retry');
 same(gateRows(p.name).map((x) => [x.outcome, x.refused, x.refusedEarlier]), [['passed-after-revise', false, true]], 'the gate row: refusal not standing, but one happened earlier');
 {
   const b = r.calls.find((c) => c.name === 'implement').opts.brief;
   if (b.includes('then passed the check')) fail('the builder brief claims the revised plan passed a check that errored');
   if (!b.includes('then ended as error, not passed')) fail('the builder brief does not say how the revised plan check ended');
-  if (!b.includes('could not run')) fail('the builder is not told agent-check could not run');
+  if (!b.includes('the intent check did not run')) fail('the builder is not told the intent check did not run');
 }
 // 9. error-let-through on a plain run (nothing left over from the cases above)
 reset();
@@ -1088,7 +1088,92 @@ setIntentMode('error-let-through');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'agent-check error is let through');
-if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('could not run')) fail('the builder is not told agent-check could not run');
+if (!r.calls.find((c) => c.name === 'implement').opts.brief.includes('the intent check did not run')) fail('the builder is not told the intent check did not run');
+// (a) shared bar, the check errors on the call and on its retry: the round is blocked, the planner is not asked to revise, the owner is asked and the default answer stops the run
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'plan-failed', 'a check that did not run, at the shared bar, does not pass the round');
+same(asks.map((a) => a.name), ['plan-blockers'], 'the owner is asked, and approve-plan is not reached');
+if (!asks[0].opts.title.includes('The intent check did not run (ERR-SENTINEL upstream 503). Stop ends this run; start the change again')) fail(`the plan-blockers title does not say so: ${asks[0].opts.title}`);
+if (r.calls.some((c) => c.name.startsWith('revise-plan'))) fail('the planner was asked to revise for a check that did not run');
+same(logRows().filter((x) => x.run === p.name && /^check-plan/.test(x.stage)).map((x) => [x.stage, x.outcome, String(x.error ?? '').includes('ERR-SENTINEL'), Boolean(x.retry)]), [['check-plan', 'error', true, false], ['check-plan-retry', 'error', true, true]], 'both calls are logged with the cause, and the retry is marked');
+same(gateRows(p.name).map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['failed:stop', true, false]], 'the gate row says the check did not run and nothing was overridden');
+{
+  const top = fs.readFileSync(artifactOf(p.name), 'utf8');
+  if (!top.includes('the intent check did not run')) fail('the page does not say the intent check did not run');
+  if (top.includes('blockers: none') || top.includes('Ready for your decision')) fail('the page says ready or no blockers beside a check that did not run');
+}
+// (a2) the same, and the owner overrides with a reason: approve-plan says the check did not run, and the rows say so
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? { choice: 'override', reason: 'the check is down; the owner accepts the plan' } : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'an owner override with a reason goes on to approve-plan');
+{
+  const approve = asks.find((a) => a.name === 'approve-plan');
+  if (!approve || !approve.opts.title.includes('the intent check did not run')) fail(`the approve-plan title does not say so: ${approve && approve.opts.title}`);
+  if (approve && approve.opts.title.includes('agent-check intent: error')) fail('the approve-plan title still shows agent-check intent: error');
+}
+same(gateRows(p.name).map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['override', true, true]], 'the override row carries the check did not run');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'plan-approval').map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['approved', true, true]], 'the approval row carries both measures');
+// (b) shared bar, the check errors once and passes on its retry: no blocker, approve-plan is reached, exactly two calls, the note says it passed on retry
+reset();
+setIntentMode('error-then-pass');
+script.answer = () => 'approve';
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'an error that passes on its retry is no blocker');
+same(asks.map((a) => a.name), ['approve-plan'], 'approve-plan is reached with no plan-blockers');
+same(intentCalls().filter((l) => l.includes(`--turn-key change:${p.name}:`)).length, 2, 'exactly two calls: the check and its retry');
+{
+  const b = r.calls.find((c) => c.name === 'implement').opts.brief;
+  if (!b.includes('errored once (ERR-SENTINEL upstream 503), passed on retry')) fail('the builder brief does not say the check passed on its retry');
+}
+same(logRows().filter((x) => x.run === p.name && x.stage === 'plan-approval').map((x) => x.intent_not_run), [false], 'the approval row: the check ran');
+// (c) personal bar, the check errors on the call and on its retry: let through, shown on the page, the note and the brief
+reset();
+setIntentMode('error-why');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'personal' });
+r = await done(p);
+same(r.result.outcome, 'completed', 'at the personal bar an error that persists is let through');
+{
+  const top = fs.readFileSync(artifactOf(p.name), 'utf8');
+  if (!/^\*\*Ready for your decision \(the intent check did not run\)\*\* · reviewers: .+ · the intent check did not run · bar: .+ = personal$/m.test(top)) fail('the personal page line is not the expected one');
+  const b = r.calls.find((c) => c.name === 'implement').opts.brief;
+  if (!b.includes('ERR-SENTINEL')) fail('the builder brief does not carry the cause');
+}
+// (d) replay of an older journal: check-plan has no error field. A journaled pass is replayed with no retry; a journaled error with no error field runs the retry live, once, and reaches the same gate as a fresh run
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+let before = stepNames.length;
+script.replayJournal = { 'check-plan': { outcome: 'passed', detail: 'pass', quote: '' } };
+try { r = await runAsync('change', p); } finally { script.replayJournal = null; }
+dropWorktree(repo, r.result);
+if (stepNames.slice(before).includes('check-plan-retry')) fail('an older passed check-plan replayed with a retry');
+reset();
+setIntentMode('error-why');
+script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
+before = stepNames.length;
+script.replayJournal = { 'check-plan': { outcome: 'error', detail: 'error-let-through', quote: '' } };
+try { r = await runAsync('change', p); } finally { script.replayJournal = null; }
+dropWorktree(repo, r.result);
+same(stepNames.slice(before).filter((n) => n === 'check-plan-retry').length, 1, 'an older errored check-plan: the retry runs live, once');
+same(r.result.outcome, 'plan-failed', 'an older errored check-plan reaches the same blocker gate as a fresh run');
+same(gateRows(p.name).map((x) => [x.outcome, x.intent_not_run, x.overridden]), [['failed:stop', true, false]], 'and writes the same gate row');
+// the journaled results decode against the schema the code registered (replay rule: a new optional key must not break an older journal)
+const cpSchema = stepReturns['check-plan'];
+decodeReply(cpSchema, { outcome: 'passed', detail: 'pass' }, 'an older passed check-plan');
+decodeReply(cpSchema, { outcome: 'error', detail: 'error-let-through' }, 'an older errored check-plan');
+let noOutcome = false;
+try { decodeReply(cpSchema, { detail: 'pass' }, 'no outcome'); } catch { noOutcome = true; }
+same(noOutcome, true, 'a check-plan result without outcome does not decode');
 // each attempt gets its own turn key, so a rerun under the same name never reuses a refuse-once pass
 const keys = intentCalls().filter((l) => l.includes('--turn-key change:')).map((l) => l.match(/--turn-key (\S+)/)[1]);
 if (new Set(keys).size !== keys.length) fail(`turn keys repeat: ${JSON.stringify(keys)}`);
@@ -1505,17 +1590,21 @@ same(asks[1].opts.choices.map((c) => [c.value, Boolean(c.requireReason)]), [['ov
 same(gateRows(p.name).map((x) => [x.outcome, x.owner_round]), [['passed', 0], ['failed:stop', 1]], 'a gate row per owner round; the last one is the run\'s');
 if (brief(r, 'revise-plan-r2').includes('The owner read your plan')) fail('the auto round is briefed as an owner round');
 
-// 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again
+// 10. the notes the plan loop wrote survive an owner revise; the post-loop notes are written again. At the shared bar the check that did not run is a blocker, so the owner overrides it (with a reason) at each plan-blockers ask, then revises.
 reset();
 setIntentMode('refused-then-error');
 scripted({ 'explore-and-plan': validPlan('PLAN-V1') });
 ownerAnswers(FIRST);
+{
+  const answerNow = script.answer;
+  script.answer = (n) => (n.startsWith('plan-blockers') ? { choice: 'override', reason: 'the check is down; the owner accepts the plan' } : answerNow(n));
+}
 p = changePayload(repo, { ownerIntent: INTENT_TEXT, bar: 'shared' });
 r = await done(p);
-same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise');
+same(r.result.outcome, 'completed', 'a refusal, an agent-check error, then an owner revise (shared bar: the error is overridden at plan-blockers)');
 {
   const b = brief(r, 'implement');
-  if (!b.includes('agent-check intent (revised plan): error')) fail('a note from an earlier plan round was lost at the owner revise');
+  if (!b.includes('agent-check intent: error (exit 1): the intent check did not run')) fail('a note from the last plan round was lost at the owner revise');
   if (b.includes(artifactOf(p.name) + ' ') || b.includes(artifactOf(p.name) + '\n') || !b.includes('-intent-o1.md')) fail('the notes name the first artifact, or not the last');
 }
 
@@ -2219,14 +2308,26 @@ same(table(p.name).filter((x) => x[0] === 'closeout-review'), [
   ['closeout-review', 'neon', 'fail', 1, 'diff-review', 'pass', true],
 ], 'the closeout verdicts are logged, the failing one with changed_prior_verdict');
 
-// 5. agent-check replies: a warn and a refusal count as one blocker each, an error (fail-open) as none. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage
-for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2], ['exit1', 'error', 0, 1]]) {
+// 5. agent-check replies: a warn and a refusal count as one blocker each. A blocker sends the plan to one revise round, so a warn or a refusal is checked twice, and the revise round's check starts with no prior stage. An error is covered by the error loop below
+for (const [mode, verdict, blockers, rounds] of [['counted', 'warn', 1, 2], ['let-through', 'blocked', 1, 2]]) {
   reset();
   setIntentMode(mode);
   script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
   p = changePayload(repo, { ownerIntent: INTENT });
   r = await done(p);
   same(table(p.name).filter((x) => x[0] === 'agent-check-intent'), Array.from({ length: rounds }, () => ['agent-check-intent', 'agent-check', verdict, blockers, null, null, false]), `agent-check ${mode}, every round`);
+}
+// the error loop: the first call counts no blocker, because a retry follows. The retry counts one at the shared bar, where the check did not run, and none at personal, where the error is let through. No revise round runs at shared
+for (const [bar, retryBlockers] of [['shared', 1], ['personal', 0]]) {
+  reset();
+  setIntentMode('error-why');
+  script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
+  p = changePayload(repo, { ownerIntent: INTENT, bar });
+  r = await done(p);
+  same(table(p.name).filter((x) => x[0] === 'agent-check-intent'), [
+    ['agent-check-intent', 'agent-check', 'error', 0, null, null, false],
+    ['agent-check-intent', 'agent-check', 'error', retryBlockers, 'agent-check-intent', 'error', false],
+  ], `agent-check error at the ${bar} bar: the first call, then its retry`);
 }
 
 // 6. a run cancelled at the plan-blockers question keeps the rows of the stages that ended
@@ -2769,6 +2870,11 @@ same(noTable.collapsedBlocks, 4, 'one round and no table: four collapsed blocks'
 const blocked = changeMod.renderIntentReview(input({ blockers: ['neon: did not pass the plan', 'plan summary missing required part(s): Risks'] }));
 if (!blocked.markdown.includes('**Blocked (2 blockers left)**') || !blocked.markdown.includes('> **Blockers:** neon: did not pass the plan; plan summary missing required part(s): Risks')) fail('blockers are not on the status line and callout');
 // the goal is the owner intent: shown once, as a pointer
+const notRunPersonal = changeMod.renderIntentReview(input({ barLine: 'Bar: cartwmic/x = personal', rounds: [{ ...rounds[1], agentCheck: 'error' }] })).markdown;
+same(notRunPersonal.split('\n').find((l) => l.startsWith('**Ready for your decision')), '**Ready for your decision (the intent check did not run)** · reviewers: opus PASS, neon PASS · the intent check did not run · bar: cartwmic/x = personal', 'personal: a check that did not run is ready, and says so, with no blockers segment');
+const notRunShared = changeMod.renderIntentReview(input({ blockers: ['the intent check did not run'], rounds: [{ ...rounds[1], agentCheck: 'error' }] })).markdown;
+same(notRunShared.split('\n').find((l) => l.startsWith('**Blocked')), '**Blocked (1 blocker left)** · reviewers: opus PASS, neon PASS · the intent check did not run · blockers: 1 · bar: cartwmic/dotfiles = shared', 'shared: the blocked line counts the not-run blocker');
+if (notRunPersonal.includes('blockers: none') || notRunShared.includes('blockers: none')) fail('a check that did not run shows blockers: none');
 const same1 = changeMod.renderIntentReview(input({ goal: INTENT }));
 same(count(same1.markdown, 'OWNER-INTENT-SENTINEL'), 1, 'a goal equal to the owner intent does not repeat it');
 if (!same1.markdown.includes('(same as Owner intent as given above)')) fail('the goal is not shown as a pointer to the owner intent');
@@ -2934,6 +3040,45 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# #1580 adopt gaps decision: the owner's Continue re-checks the same commit (no fix, no build), and Sign off (with a reason) records that commit only; a blank reason ends the run with no record.
+def adopt_owner_js(body):
+    """One adopt-gaps scenario per run: each needs a fresh fixture, because the branch is checked out in the worktree a run keeps."""
+    return ADOPT_FIXTURE + "runScenario(async () => {\n" + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n"
+
+
+ADOPT_GAPS_CONTINUE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'continue' } : 'approve');
+const cp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const cr = await runAsync('change', cp);
+const ccalls = names(cr.calls);
+same([cr.result.outcome, ccalls.filter((c) => c.startsWith('fix-')).length, ccalls.filter((c) => c.startsWith('checkin-c2-')).length > 0], ['completed', 0, true], 'continue checks the same commit again, with no fix, and completes');
+const crec = recordOf(cr.result);
+same([crec.checkin.state, crec.checkin.head === crec.head], ['passed', true], 'the continued record has a passed check-in on the head');
+same(logRows().filter((x) => x.run === cp.name && x.stage === 'adopt-gaps').map((x) => x.outcome), ['continue'], 'the adopt-gaps row says continue');
+dropWorktree(repo, cr.result);
+""")
+
+ADOPT_GAPS_SIGNOFF_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'sign-off', reason: 'owner accepts the gaps' } : 'approve');
+const sp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const sr = await runAsync('change', sp);
+const scalls = names(sr.calls);
+same([sr.result.outcome, scalls.filter((c) => c.startsWith('fix-')).length, scalls.includes('diff-review-opus')], ['completed', 0, true], 'sign-off goes on to the diff review, with no fix: ' + sr.result.summary);
+const srec = recordOf(sr.result);
+same([srec.checkin, srec.reviewSource.kind], [{ state: 'signed-off', head: srec.head, reason: 'owner accepts the gaps' }, 'adopt'], 'the record holds the sign-off on the reviewed commit and its reason');
+dropWorktree(repo, sr.result);
+""")
+
+ADOPT_GAPS_BLANK_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'sign-off', reason: '   ' } : 'approve');
+const bp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const br = await runAsync('change', bp);
+same([br.result.outcome, fs.existsSync(recordFileFor(bp.name))], ['checkin-failed', false], 'a blank sign-off reason ends checkin-failed with no record');
+""")
+
 # #1580 adopt, no earlier record, shared bar: no intent is refused; the owner's stop ends the run with nothing reviewed or written; the owner's approve runs the checks and records the approval.
 ADOPT_GATE_JS = ADOPT_FIXTURE + r"""
 const adoptNoDrop = async (extra) => {
@@ -3074,7 +3219,7 @@ console.log(JSON.stringify({ ok: true }));
 # #1580 adopt: the dropped-asks check-in finds gaps on the adopted head. An adopt run never fixes code: it ends checkin-failed, with no fix and no record.
 ADOPT_GAPS_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
-script.answer = () => 'approve';
+script.answer = (n) => (n.startsWith('adopt-gaps') ? { choice: 'stop' } : 'approve');
 scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
 const gp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
 const gr = await runAsync('change', gp);
@@ -3114,6 +3259,15 @@ class ChangeAdoptTests(unittest.TestCase):
     def test_change_adopt_ends_checkin_failed_on_gaps_with_no_fix_and_no_record(self):
         run_harness("adopt-gaps", ADOPT_GAPS_JS)
 
+    def test_change_adopt_gaps_owner_continue_checks_the_same_commit_again_with_no_fix(self):
+        run_harness("adopt-gaps-continue", ADOPT_GAPS_CONTINUE_JS)
+
+    def test_change_adopt_gaps_owner_sign_off_records_the_reviewed_commit_and_reason(self):
+        run_harness("adopt-gaps-signoff", ADOPT_GAPS_SIGNOFF_JS)
+
+    def test_change_adopt_gaps_owner_blank_sign_off_reason_records_nothing(self):
+        run_harness("adopt-gaps-blank", ADOPT_GAPS_BLANK_JS)
+
     def test_change_normal_run_record_shape_step_sequence_and_merge_gate_path_unchanged(self):
         out = run_harness("normal-steps", NORMAL_STEPS_JS)
         self.assertEqual(out["outcome"], "completed")
@@ -3124,6 +3278,243 @@ class ChangeAdoptTests(unittest.TestCase):
         self.assertEqual(out["reviewSource"], {"kind": "full"})
         self.assertFalse(out["hasIntentText"])
         self.assertEqual(out["approvedIntentText"], "NORMAL-INTENT")
+
+
+def repair_note_js(body):
+    """A change run on the normal path (CHANGE_COMMON), one scenario per run: the repair cards' answers and the builder briefs are checked."""
+    return CHANGE_COMMON + "runScenario(async () => {\n" + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n"
+
+
+REPAIR_NOTE_GAPS_JS = repair_note_js(r"""
+const GAPS = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-gaps-r2' ? { choice: 'continue', reason: 'NOTE-GAPS-SENTINEL' } : n === 'repair-stop-gaps-r3' ? { choice: 'continue' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-gaps-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-gaps-f1', 'fix-gaps-f2'], 'two gaps fixes ran');
+same(brief('fix-gaps-f1').includes('NOTE-GAPS-SENTINEL'), false, 'the first fix has no owner note');
+same([brief('fix-gaps-f2').includes('NOTE-GAPS-SENTINEL'), brief('fix-gaps-f2').includes('a.txt:1'), brief('fix-gaps-f2').includes('NOTE-INTENT-SENTINEL')], [true, true, true], 'the Continue fix has the note, the findings and the Owner Intent');
+fixes.filter((c) => c.name !== 'fix-gaps-f2').forEach((c) => { if (c.opts.brief.includes('NOTE-GAPS-SENTINEL')) fail(`${c.name} inherited a note from an earlier round`); });
+dropWorktree(repo, r.result);
+""")
+
+REPAIR_NOTE_REVIEW_JS = repair_note_js(r"""
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-review-r2' ? { choice: 'continue', reason: 'NOTE-REVIEW-SENTINEL' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran');
+same(brief('fix-review-f1').includes('NOTE-REVIEW-SENTINEL'), false, 'the first review fix has no owner note');
+same([brief('fix-review-f2').includes('NOTE-REVIEW-SENTINEL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [true, true], 'the Continue review fix has the note and the Owner Intent');
+dropWorktree(repo, r.result);
+""")
+
+
+# A transient outage at the final owner-comment check pauses the run on a card. Retry reads the comments again; the reviews are not redone and the record is written once.
+CHANGE_OUTAGE_JS = repair_note_js(r"""
+const run = async (answer, mode) => {
+  setCs('clean');
+  scripted({ implement: writes('a.txt'), 'diff-review-*': () => { setCs('unavailable'); return 'VERDICT: PASS'; } });
+  script.answer = (n) => (n.startsWith('comment-sync-outage') ? answer(n) : 'approve');
+  const p = changePayload(repo, { commentSync: { shartifact: 'abc123' } });
+  const r = await runAsync('change', p);
+  return { p, r, calls: names(r.calls) };
+};
+const retryClean = await run(() => (setCs('clean'), { choice: 'retry' }));
+same([retryClean.r.result.outcome, retryClean.calls.filter((c) => c.startsWith('implement')).length, retryClean.calls.filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(retryClean.p.name))], ['completed', 1, 2, true], 'an outage, then Retry reads clean: one record, no second build or review');
+same(logRows().filter((x) => x.run === retryClean.p.name && x.stage === 'comment-sync-outage').map((x) => x.outcome), ['retry'], 'the outage row says retry, once');
+dropWorktree(repo, retryClean.r.result);
+const retryUnread = await run(() => (setCs('unread'), { choice: 'retry' }));
+same([retryUnread.r.result.outcome, fs.existsSync(recordFileFor(retryUnread.p.name))], ['comments-unread', false], 'an outage, then Retry reads unread: comments-unread, no record');
+dropWorktree(repo, retryUnread.r.result);
+const stopped = await run(() => ({ choice: 'stop' }));
+same([stopped.r.result.outcome, fs.existsSync(recordFileFor(stopped.p.name))], ['comment-sync-unavailable', false], 'Stop during an outage: comment-sync-unavailable, no record');
+dropWorktree(repo, stopped.r.result);
+""")
+
+
+class ChangeRepairNoteTests(unittest.TestCase):
+    """The owner's note on a Continue goes to that one repair's builder."""
+
+    def test_continue_note_reaches_the_gaps_repair_brief_and_no_later_round(self):
+        run_harness("repair-note-gaps", REPAIR_NOTE_GAPS_JS)
+
+    def test_final_comment_outage_pauses_on_a_card_and_retry_records_once(self):
+        run_harness("change-outage", CHANGE_OUTAGE_JS)
+
+    def test_continue_note_reaches_the_review_repair_brief(self):
+        run_harness("repair-note-review", REPAIR_NOTE_REVIEW_JS)
+
+
+# The owner-gap cases the dropped-asks check-in found as missing: a moved branch, a tracked edit, an untracked verify cache, a gap card timeout.
+ADOPT_GAPS_MOVE_SIGNOFF_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => {
+  if (!n.startsWith('adopt-gaps')) return 'approve';
+  gitIn(wtDir, 'commit', '-q', '--allow-empty', '-m', 'moved before sign-off');
+  return { choice: 'sign-off', reason: 'owner accepts the gaps' };
+};
+const mp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const mr = await runAsync('change', mp);
+same([mr.result.outcome, names(mr.calls).filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(mp.name))], ['adopt-head-moved', 0, false], 'a branch that moves before sign-off: adopt-head-moved, no review, no record');
+dropWorktree(repo, mr.result);
+""")
+
+ADOPT_GAPS_MOVE_CONTINUE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => {
+  if (!n.startsWith('adopt-gaps')) return 'approve';
+  gitIn(wtDir, 'commit', '-q', '--allow-empty', '-m', 'moved before the re-check');
+  return { choice: 'continue' };
+};
+const mp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const mr = await runAsync('change', mp);
+same([mr.result.outcome, names(mr.calls).filter((c) => c.startsWith('checkin-c2-')).length, fs.existsSync(recordFileFor(mp.name))], ['adopt-head-moved', 0, false], 'a branch that moves before a Continue re-check: adopt-head-moved, no second check-in, no record');
+dropWorktree(repo, mr.result);
+""")
+
+ADOPT_GAPS_TRACKED_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => {
+  if (!n.startsWith('adopt-gaps')) return 'approve';
+  fs.writeFileSync(path.join(wtDir, 'a.txt'), 'tracked edit\n');
+  return { choice: 'sign-off', reason: 'owner accepts the gaps' };
+};
+const tp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const tr = await runAsync('change', tp);
+same([tr.result.outcome, names(tr.calls).filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(tp.name))], ['adopt-head-moved', 0, false], 'a tracked edit before sign-off: adopt-head-moved, no review, no record');
+dropWorktree(repo, tr.result);
+""")
+
+# The verify command leaves an untracked cache in the worktree. The re-checks allow untracked files, so Continue then Sign off still go through; a tracked change would still fail.
+ADOPT_GAPS_CACHE_JS = adopt_owner_js(r"""
+scripted({ 'checkin-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.answer = (n) => (n === 'adopt-gaps-c1' ? { choice: 'continue' } : n === 'adopt-gaps-c2' ? { choice: 'sign-off', reason: 'cache run accepted' } : 'approve');
+const kp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL', verifyCommand: 'mkdir -p build-cache && echo x > build-cache/x.bin' });
+const kr = await runAsync('change', kp);
+const kcalls = names(kr.calls);
+same([kr.result.outcome, kcalls.includes('checkin-c2-opus'), fs.existsSync(path.join(wtDir, 'build-cache', 'x.bin'))], ['completed', true, true], 'the verify cache is untracked; the re-check still runs: ' + kr.result.summary);
+const krec = recordOf(kr.result);
+same([krec.checkin, krec.head], [{ state: 'signed-off', head: krec.head, reason: 'cache run accepted' }, krec.head], 'sign-off after the cache records the reviewed commit and reason');
+dropWorktree(repo, kr.result);
+""")
+
+ADOPT_GAPS_TIMEOUT_JS = adopt_owner_js(r"""
+scripted({ 'checkin-c1-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1' });
+script.timeoutAsks.add('adopt-gaps-c1');
+const tp = changePayload(repo, { bar: 'shared', adoptBranch: 'feat', ownerIntent: 'GAPS-INTENT-SENTINEL' });
+const tr = await runAsync('change', tp);
+same([tr.result.outcome, names(tr.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(tp.name))], ['checkin-failed', 0, false], 'an unanswered gap card ends checkin-failed with no fix and no record');
+dropWorktree(repo, tr.result);
+""")
+
+# A repair that calls a builder after a budget card: the owner's note goes into that round's brief only. The budget is 1 ms so the card opens on the second gaps round.
+REPAIR_BUDGET_GAPS_JS = repair_note_js(r"""
+process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'checkin-*': 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1', 'fix-gaps-*': fixWrites });
+queueChurn('progress');
+script.answer = (n) => (n === 'repair-budget-gaps-c2' ? { choice: 'continue', reason: 'BUDGET-GAPS-NOTE' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-gaps-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(asks.map((a) => a.name).includes('repair-budget-gaps-c2'), true, 'the gaps budget card opened');
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-gaps-f1', 'fix-gaps-f2'], 'two gaps fixes ran after the budget card');
+same(brief('fix-gaps-f1').includes('BUDGET-GAPS-NOTE'), false, 'the first gaps fix has no budget note');
+same([brief('fix-gaps-f2').includes('BUDGET-GAPS-NOTE'), brief('fix-gaps-f2').includes('a.txt:1'), brief('fix-gaps-f2').includes('NOTE-INTENT-SENTINEL')], [true, true, true], 'the gaps budget Continue fix has the note, the findings and the Owner Intent');
+dropWorktree(repo, r.result);
+""")
+
+# A review repair after a budget card with Continue and no note: the brief has the findings and the Owner Intent, and no note block.
+REPAIR_BUDGET_REVIEW_JS = repair_note_js(r"""
+process.env.CHANGE_REPAIR_BUDGET_MS = '1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+queueChurn('progress');
+script.answer = (n) => (n === 'repair-budget-review-f1' ? { choice: 'continue' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(asks.map((a) => a.name).includes('repair-budget-review-f1'), true, 'the review budget card opened');
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran after the budget card');
+same([brief('fix-review-f2').includes("Owner's note"), brief('fix-review-f2').includes('VERDICT: FAIL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [false, true, true], 'Continue with no note: no note block, findings and Owner Intent kept');
+dropWorktree(repo, r.result);
+""")
+
+# The final comment outage: a card timeout re-asks quietly (no second notice), the run stays held, and Retry on the re-ask writes exactly one record.
+CHANGE_OUTAGE_TIMEOUT_JS = repair_note_js(r"""
+setCs('clean');
+scripted({ implement: writes('a.txt'), 'diff-review-*': () => { setCs('unavailable'); return 'VERDICT: PASS'; } });
+script.timeoutAsks.add('comment-sync-outage-n1');
+script.answer = (n) => { if (n === 'comment-sync-outage-n2') { setCs('clean'); return { choice: 'retry' }; } return 'approve'; };
+const p = changePayload(repo, { commentSync: { shartifact: 'abc123' } });
+const r = await runAsync('change', p);
+const calls = names(r.calls);
+same([r.result.outcome, calls.filter((c) => c.startsWith('implement')).length, calls.filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(p.name))], ['completed', 1, 2, true], 'a card timeout re-asks; Retry then clean: one record, no second build or review');
+same(asks.map((a) => a.name).filter((n) => n.startsWith('comment-sync-outage')), ['comment-sync-outage-n1', 'comment-sync-outage-n2'], 'the timed-out card is asked again');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'ask-owner' && x.outcome === 'ask-notified' && String(x.ask).startsWith('comment-sync-outage')).map((x) => [x.ask, x.notifyOff === true]), [['comment-sync-outage-n1', false], ['comment-sync-outage-n2', true]], 'the first card sent its notice; the quiet re-ask sent none');
+same(logRows().filter((x) => x.run === p.name && x.stage === 'comment-sync-outage').map((x) => x.outcome), ['timeout', 'retry'], 'the outage rows: the timeout, then the retry');
+dropWorktree(repo, r.result);
+""")
+
+# Combined targets: a local failure outranks unread, unread outranks an outage, and an outage alone is not a pause at the start check.
+CHANGE_RANK_JS = repair_note_js(r"""
+const rankBin = (prCode, shCode) => fakeBin(`cs-rank-${prCode}-${shCode}`, [
+  'case "$1" in watch) exit 0;; esac',
+  `case "$*" in *--pr*) echo "comment-sync: pr target exit ${prCode}" >&2; exit ${prCode};; *) echo "comment-sync: shartifact target exit ${shCode}" >&2; exit ${shCode};; esac`,
+  'exit 0',
+].join('\n'));
+const outcomeOf = async (prCode, shCode) => {
+  process.env.CHANGE_COMMENT_SYNC_BIN = rankBin(prCode, shCode);
+  const p = changePayload(repo, { commentSync: { pr: 'octo/repo#7', shartifact: 'abc123' } });
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  return [r.result.outcome, names(r.calls).filter((c) => c.startsWith('implement')).length];
+};
+same(await outcomeOf(3, 4), ['comment-sync-failed', 0], 'a local failure (3) with an outage (4): comment-sync-failed, no build');
+same(await outcomeOf(4, 3), ['comment-sync-failed', 0], 'an outage (4) with a local failure (3): comment-sync-failed, no build');
+same(await outcomeOf(1, 4), ['comments-unread', 0], 'unread (1) with an outage (4): comments-unread, no build');
+process.env.CHANGE_COMMENT_SYNC_BIN = csBin;
+""")
+
+
+class ChangeOwnerGapsTests(unittest.TestCase):
+    """The owner-gap cases the dropped-asks check-in found missing (each scenario is one run on its own fixture)."""
+
+    def test_adopt_gaps_sign_off_after_a_moved_branch_records_nothing(self):
+        run_harness("adopt-gaps-move-signoff", ADOPT_GAPS_MOVE_SIGNOFF_JS)
+
+    def test_adopt_gaps_continue_after_a_moved_branch_records_nothing(self):
+        run_harness("adopt-gaps-move-continue", ADOPT_GAPS_MOVE_CONTINUE_JS)
+
+    def test_adopt_gaps_sign_off_after_a_tracked_edit_records_nothing(self):
+        run_harness("adopt-gaps-tracked", ADOPT_GAPS_TRACKED_JS)
+
+    def test_adopt_gaps_untracked_verify_cache_does_not_block_continue_or_sign_off(self):
+        run_harness("adopt-gaps-cache", ADOPT_GAPS_CACHE_JS)
+
+    def test_adopt_gaps_card_timeout_ends_checkin_failed_with_no_record(self):
+        run_harness("adopt-gaps-timeout", ADOPT_GAPS_TIMEOUT_JS)
+
+    def test_continue_note_on_a_gaps_budget_card_reaches_that_brief_only(self):
+        run_harness("repair-budget-gaps", REPAIR_BUDGET_GAPS_JS)
+
+    def test_continue_with_no_note_on_a_review_budget_card_adds_no_note_block(self):
+        run_harness("repair-budget-review", REPAIR_BUDGET_REVIEW_JS)
+
+    def test_final_outage_card_timeout_re_asks_quietly_and_retry_records_once(self):
+        run_harness("change-outage-timeout", CHANGE_OUTAGE_TIMEOUT_JS)
+
+    def test_combined_targets_rank_local_failure_over_unread_over_outage(self):
+        run_harness("change-rank", CHANGE_RANK_JS)
 
 
 class SuiteReceiptTests(unittest.TestCase):
@@ -3296,7 +3687,8 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertNotIn("execFileSync", (AGENT_CHECK_DIR / "intent-check.ts").read_text(encoding="utf-8"))
         for name in ("change.ts", "merge-gate.ts"):
             source = workflow_source(name)
-            step = source[source.index('"check-plan"'):]
+            # change.ts: the one helper both checks use (planIntentCheckStep); merge-gate.ts: its check-plan step
+            step = source[source.index("const planIntentCheckStep" if name == "change.ts" else '"check-plan"'):]
             step = step[: step.index("\n      );")]
             self.assertIn("Effect.promise", step, f"{name}: check-plan must await the command through Effect.promise")
             self.assertNotIn("execFileSync", step, f"{name}: check-plan must not block the event loop")

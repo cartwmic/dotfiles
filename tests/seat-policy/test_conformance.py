@@ -470,6 +470,13 @@ class ClaudeAdapterTest(unittest.TestCase):
         for seat in claude_seats():
             self.assertEqual("workflow-authoring" in seat_file(seat)["skillOverrides"], POLICY["seats"][seat]["capability"] != "chat", seat)
 
+    def test_the_lead_seat_file_leaves_reading_review_on(self):
+        # the lead runs reading reviews; a skill "off" in skillOverrides cannot be loaded with the Skill tool
+        for profile in ("personal", "axon-work-computer"):
+            self.assertNotIn("reading-review", seat_file("lead", profile)["skillOverrides"], profile)
+            # discovery works, and the coordinator (which only routes) stays without it
+            self.assertEqual(seat_file("coordinator", profile)["skillOverrides"].get("reading-review"), "off", profile)
+
     def test_the_work_profile_renders_the_same_seat_files(self):
         for seat in claude_seats():
             self.assertEqual(seat_file(seat, "axon-work-computer")["permissions"]["deny"], seat_file(seat)["permissions"]["deny"], seat)
