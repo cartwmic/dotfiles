@@ -32,6 +32,7 @@ class TestSecondsRefresh(unittest.TestCase):
         shutil.copy(REPO / "scripts/commit_range.py", root / "scripts/commit_range.py")
         shutil.copy(REPO / "scripts/test-changed-seconds-refresh", root / "scripts/test-changed-seconds-refresh")
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
+        (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 300\ntests/alpha 5\ntests/gone 77\n")   # the table before the refresh
         rows = [
             row("tests/alpha", 10), row("tests/alpha", 20), row("tests/alpha", 30),
             row("tests/alpha", 999, outcome="fail"),
@@ -47,18 +48,30 @@ class TestSecondsRefresh(unittest.TestCase):
         cls.text = (root / "scripts/test-changed-seconds.txt").read_text()
         cls.root = root
 
-    def test_median_of_passing_pool_suite_only(self):
+    def test_median_of_passing_pool_suite_and_a_known_slow_suite_is_kept(self):
         rows = [line for line in self.text.splitlines() if line and not line.startswith("#")]
-        self.assertEqual(rows, ["tests/alpha 20.0"])
+        self.assertEqual(rows, ["tests/alpha 20.0", "tests/beta 300.0"])   # beta has no passing receipt: its old row stays; gone is not in the pool
 
-    def test_unmeasured_pool_suite_is_named_in_a_comment(self):
-        self.assertIn("Unmeasured pool suites (1 of 2): tests/beta", self.text)
+    def test_carried_rows_are_named_in_a_comment(self):
+        self.assertIn("Carried over from the previous table (no passing receipt): tests/beta", self.text)
+        self.assertIn("Unmeasured pool suites (0 of 2): none", self.text)
+
+    def test_a_pool_suite_with_no_receipt_and_no_earlier_row_is_unmeasured(self):
+        root = Path(self.tmp.name) / "repo2"
+        shutil.copytree(self.root, root)
+        (root / "scripts/test-changed-seconds.txt").write_text("tests/alpha 5\n")
+        receipts = Path(self.tmp.name) / "suite-receipts.jsonl"
+        got = subprocess.run([sys.executable, str(root / "scripts/test-changed-seconds-refresh"), "--root", str(root), "--receipts", str(receipts)],
+                             capture_output=True, text=True)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        text = (root / "scripts/test-changed-seconds.txt").read_text()
+        self.assertIn("Unmeasured pool suites (1 of 2): tests/beta", text)
 
     def test_output_parses_with_the_selector_reader(self):
         loader = importlib.machinery.SourceFileLoader("ts_selector", str(REPO / "scripts/test-changed"))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(module)
-        self.assertEqual(module.suite_seconds(self.text), {"tests/alpha": 20.0})
+        self.assertEqual(module.suite_seconds(self.text), {"tests/alpha": 20.0, "tests/beta": 300.0})
 
 
 if __name__ == "__main__":
