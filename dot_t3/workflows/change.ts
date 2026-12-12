@@ -45,7 +45,7 @@ import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_che
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { acceptReviews, findingRef, resolveDispositions, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
@@ -1245,8 +1245,10 @@ workflow(
             }),
           );
         }
-        yield* closePlane(result);
-        yield* notifyRunEnd(owner, result);
+        // Plane and the run-end notice never see the private reasons (after the privateReasonsMarker). The run's own result keeps the full summary.
+        const shareable: ChangeResult = { ...result, summary: stripPrivateReasons(result.summary) };
+        yield* closePlane(shareable);
+        yield* notifyRunEnd(owner, shareable);
         removeRunState(t3RunId);
         return result;
       });
@@ -1615,6 +1617,8 @@ workflow(
       `You are reviewing the ${kind}. Review it against the design principles in ${PRINCIPLES_PATH}, the Owner Intent and the Bar. The Owner Intent takes precedence; this run never changes it.\n\n` +
       (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
     const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
+    // Ordinary diff reviews decode DiffReviewReturns: `findings` is an array, one string per blocking finding, and `notes` is a separate string.
+    const DIFF_REPLY = "Reply with the structured result only: `verdict` (pass or fail); `findings`, an array with one string per blocking finding (what is wrong and why), empty when you pass and at least one when you fail; `notes` (anything else the builder should know that is not a finding; empty string if none); and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
     const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false) =>
       Effect.gen(function* () {
@@ -2823,6 +2827,8 @@ workflow(
     const baseSha = wt.baseSha;
     const hasIntent = ownerIntentText !== "";
     let fixRounds = 0;
+    // Review-repair attempts only (each review edit call, structured or plain). Gap fixes and read-only assessments do not count.
+    let reviewFixes = 0;
     let checkinSeq = 0;
     let lastCheckedHead = "";
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
@@ -3260,7 +3266,7 @@ workflow(
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} \`notes\` is anything else the builder should know that is not a finding (empty string if none). A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${isAdopt ? `${STRUCTURED_REPLY} \`notes\` is anything else the builder should know that is not a finding (empty string if none).` : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
@@ -3414,6 +3420,7 @@ workflow(
           });
           yield* agentUsage(`fix-review-f${m}`, triaged);
           fixRounds = m;
+          reviewFixes += 1;
           reviewNote = "";
           const replies = (triaged.outcome === "done" ? ((triaged.value as { dispositions?: Array<Record<string, string>> }).dispositions ?? []) : []) as Array<Record<string, string>>;
           const judged = resolveDispositions(refs.map((x) => x.ref), replies, "repair");
@@ -3433,7 +3440,38 @@ workflow(
             }),
           );
           const c = judged.counts;
-          implSummary += ` | fix ${m}: ${c.declined} declined, ${c.followUp} follow-up, ${c.fixed} fixed, ${c.unresolved + c.invalid} unanswered`;
+          // One review-triage row for this attempt and one triage-decision row per ref. A journaled step, so a replay writes the rows once.
+          const attemptResult = !seen.unchanged ? "changed" : judged.clear ? "cleared" : "incomplete";
+          const byRefAnswer = new Map(replies.map((d) => [String(d.ref), d]));
+          yield* step(
+            `log-triage-fix-f${m}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "review-triage", attemptResult, undefined, {
+                phase: "fix",
+                attempt: m,
+                head,
+                review_round: reviewRounds.length,
+                declined: c.declined,
+                follow_up: c.followUp,
+                fixed: c.fixed,
+                unresolved: c.unresolved,
+                invalid: c.invalid,
+              });
+              for (const x of refs) {
+                const answer = byRefAnswer.get(x.ref);
+                appendStageLog(payload.name, "triage-decision", String(answer?.outcome ?? "unanswered"), undefined, {
+                  ref: x.ref,
+                  reviewer: x.reviewer,
+                  head,
+                  review_round: reviewRounds.length,
+                  attempt: m,
+                });
+              }
+              return { ok: true };
+            }),
+          );
+          implSummary += ` | fix ${m}:${c.declined} declined, ${c.followUp} follow-up, ${c.fixed} fixed, ${c.unresolved + c.invalid} unanswered`;
           if (seen.unchanged && judged.clear) {
             const byRef = new Map(replies.map((d) => [String(d.ref), d]));
             const dispositions = refs.map((x) => {
@@ -3475,7 +3513,7 @@ workflow(
           const verdict = yield* judgeRepair("review", tag, observed);
           let more: { ok: boolean; note: string };
           if (verdict.verdict === "progress") {
-            more = yield* mayRepairMore("review", tag, m);
+            more = yield* mayRepairMore("review", tag, reviewFixes);
           } else {
             const stopOpt = yield* askOwner(
               `repair-stop-review-nochange-n${m}`,
@@ -3492,7 +3530,7 @@ workflow(
               owner,
             );
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
-            yield* logRepairStop("review", tag, didNotRun(verdict) ? "judge-error" : verdict.verdict, stopChoice, m);
+            yield* logRepairStop("review", tag, didNotRun(verdict) ? "judge-error" : verdict.verdict, stopChoice, reviewFixes);
             more = { ok: stopChoice === "continue", note: Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "" };
             if (more.ok) yield* startRepairClock("review", `-stop-${tag}`);
           }
@@ -3517,6 +3555,7 @@ workflow(
       const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}${ownerNoteBlock(reviewNote)}`);
       reviewNote = "";
       fixRounds = n;
+      reviewFixes += 1;
       implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
     }
 
@@ -3822,11 +3861,20 @@ workflow(
       }),
     );
 
-    const summary =
-      `Worktree: ${workDir} (${wt.branch}) | ` +
-      `Impl: ${implSummary.slice(0, 180)} | ` +
-      (triageLine ? triageLine : reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ")) +
-      (recordFile ? ` | Change record: ${recordFile}` : "");
+    // A triaged run's summary opens with the counts and the record path (inside 600 characters). On the personal bar the declined and follow-up reasons follow the privateReasonsMarker; the shared bar points at the record and the merge card.
+    const summary = triageCleared
+      ? `${triageLine} | Change record: ${recordFile} | Worktree: ${workDir} (${wt.branch}) | Impl: ${implSummary.slice(0, 180)}` +
+        (bar === "personal"
+          ? `${privateReasonsMarker()}\n` +
+            triageCleared.dispositions
+              .filter((d) => d.outcome === "declined" || d.outcome === "follow-up")
+              .map((d) => `${d.ref} (${d.reviewer ?? ""}, ${d.finding ?? ""}): ${d.outcome}; test ${d.test || "-"}, section ${d.section || "-"}, scope ${d.scope || "-"}. Reason: ${d.reason}`)
+              .join("\n")
+          : "")
+      : `Worktree: ${workDir} (${wt.branch}) | ` +
+        `Impl: ${implSummary.slice(0, 180)} | ` +
+        (triageLine ? triageLine : reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ")) +
+        (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
       });
   }),

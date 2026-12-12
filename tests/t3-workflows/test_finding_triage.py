@@ -22,9 +22,10 @@ from test_t3_workflows import run_harness  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
+const briefs = {};
 scripted({
   implement: writes('a.txt'),
-  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'diff-review-neon': (n, o) => { briefs.neon = o.brief; return { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] }; },
   'fix-review-f1': (n, o) => {
     // The refs are in the brief as `- <ref> (<reviewer>): <finding>` lines. Each one gets a decline and the tree is left alone.
     const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
@@ -38,6 +39,7 @@ console.log(JSON.stringify({
   outcome: r.result.outcome,
   calls: r.calls.map((c) => c.name),
   summary: r.result.summary,
+  neonBrief: briefs.neon,
   endRows: endRows(p.name),
   record: {
     triageSchema: rec.triageSchema,
@@ -183,6 +185,22 @@ class FindingTriageTests(unittest.TestCase):
         self.assertEqual(sorted(c for c in calls if c.startswith("diff-review-neon")), ["diff-review-neon", "diff-review-neon-f1"])
         self.assertEqual(out["triageRound"], 2)
         self.assertEqual(out["outcomes"], ["declined", "declined"])
+
+    def test_ordinary_diff_reviewers_are_asked_for_findings_as_an_array_with_notes_apart(self):
+        out = run_harness("finding-triage-brief", TRIAGE_MAIN_JS)
+        brief = out["neonBrief"]
+        self.assertIn("an array with one string per blocking finding", brief)
+        self.assertIn("`notes` (anything else the builder should know", brief)
+
+    def test_triaged_personal_summary_opens_with_counts_and_record_and_keeps_reasons_behind_the_marker(self):
+        out = run_harness("finding-triage-summary", TRIAGE_MAIN_JS)
+        summary = out["summary"]
+        marker = "\n--- private reasons (not for notices) ---\n"
+        head = summary[:600]
+        self.assertIn("2 declined", head)
+        self.assertIn("Change record:", head)
+        self.assertLess(summary.index("2 declined"), summary.index(marker))
+        self.assertIn("evidence for finding 1", summary[summary.index(marker):])
 
 
 if __name__ == "__main__":
