@@ -1036,8 +1036,11 @@ async function readPrinciplesContext(workDir: string, head: string, baseSha: str
   } catch (err) {
     return { ok: false, detail: `the tree at ${head} could not be listed: ${gitErrorText(err)}` };
   }
+  // The file lives only in dotfiles: other repos have no principles table to read, so their head is never read for it (the same check merge-gate makes).
+  const rem = await remoteOfRepo(workDir, runCommand);
+  const isPrinciplesRepo = rem.ok && repoSlug(rem.remote).toLowerCase() === PRINCIPLES_REPO.toLowerCase();
   try {
-    const changed = git(workDir, ["diff", "--name-only", `${baseSha}..${head}`], 60_000).split("\n");
+    const changed = isPrinciplesRepo ? git(workDir, ["diff", "--name-only", `${baseSha}..${head}`], 60_000).split("\n") : [];
     if (changesPrinciplesFile(changed) && paths.includes(PRINCIPLES_PATH)) headMd = git(workDir, ["show", `${head}:${PRINCIPLES_PATH}`], 60_000);
   } catch (err) {
     return { ok: false, detail: `the head's design-principles.md could not be read: ${gitErrorText(err)}` };

@@ -1044,6 +1044,11 @@ function _runFakeGhInproc(a) {
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
     // The principles reads (change's principles-sections, merge-gate's checkPrinciplesTable) go through this in-process stand-in after the first call; it serves the same fixture as the spawned one.
     if (!post && /\/contents\/dot_local\/share\/agent-harness\/design-principles\.md/.test(route)) return { code: 0, stdout: PRINCIPLES_FIXTURE_MD, stderr: '' };
+    // The gate's other reads (branch protection, rulesets, the head tree, the PR's file list) answer as the spawned stand-in does; the first gh call of a run is the spawned one, so these must be served here too.
+    if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; return { code: 0, stdout: JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } }) + '\n', stderr: '' }; }
+    if (!post && route.endsWith('/rules/branches/main')) return { code: 0, stdout: '[[]]\n', stderr: '' };
+    if (!post && /\/git\/trees\/[0-9a-f]+/.test(route)) return { code: 0, stdout: JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts'].map((path) => ({ path, type: 'blob' })) }) + '\n', stderr: '' };
+    if (!post && /\/pulls\/\d+\/files$/.test(route)) return { code: 0, stdout: '', stderr: '' };
     const fields = {};
     a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
     if (post && /\/statuses\/[0-9a-f]+$/.test(route)) {
