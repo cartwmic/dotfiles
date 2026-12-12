@@ -37,7 +37,7 @@ class SkillShapeTest(unittest.TestCase):
         self.assertRegex(SKILL, r"(?i)tests?[^.\n]*optional|optional[^.\n]*tests?")
 
     def test_it_stays_near_the_length_the_design_set(self):
-        self.assertLess(len(SKILL.split()), 1500)  # 1,400 before the final re-check step, 1,450 before the snapshot rule
+        self.assertLess(len(SKILL.split()), 1600)  # 1,400 before the final re-check step, 1,450 before the snapshot rule, 1,500 before coverage step 7b (raised, not trimmed: steps 9 and 11 are not touched)
 
 
 class SkillReadsAsGeneralTest(unittest.TestCase):
@@ -299,12 +299,34 @@ class PartOneBudgetGateTest(unittest.TestCase):
             for span in spans:
                 self.assertIn("--max-words", span, "%s runs lint_main.py without the Part 1 budget: %s" % (name, span))
 
-    def test_the_step_7_gate_and_the_fix_round_and_reader_reruns_each_carry_a_command(self):
-        self.assertEqual(sorted(self.gate_commands()), ["SKILL.md", "fix-rounds.md", "reader-check.md"])
+    def test_the_step_7_gate_and_the_coverage_and_fix_round_and_reader_reruns_each_carry_a_command(self):
+        self.assertEqual(sorted(self.gate_commands()), ["SKILL.md", "coverage.md", "fix-rounds.md", "reader-check.md"])
 
     def test_the_fix_rounds_text_does_not_state_a_fixed_1000_word_budget(self):
         text = (SKILL_DIR / "references/fix-rounds.md").read_text(encoding="utf-8")
         self.assertNotRegex(text, r"Part 1 over 1,000 words|fails Part 1 over 1,000 words")
+
+
+class CoverageWiringTest(unittest.TestCase):
+    """Step 7b and step 13 name the coverage script, its reference and both budgets, and step 4 states the coverage budget."""
+
+    def step(self, number):
+        m = re.search(r"^%s\. \*\*.*?(?=^\d+b?\. \*\*|\Z)" % number, SKILL, re.M | re.S)
+        self.assertIsNotNone(m, "no step %s in SKILL.md" % number)
+        return m.group(0)
+
+    def test_step_7b_names_the_script_the_reference_and_both_budgets(self):
+        step = self.step("7b")
+        for named in ("coverage.py", "references/coverage.md", "--budget", "--part1-budget", "--label first"):
+            self.assertIn(named, step)
+
+    def test_step_4_states_the_whole_guide_budget_and_the_coverage_budget(self):
+        step = self.step("4")
+        self.assertIn("Whole guide 7,000 words", step)
+        self.assertIn("coverage: appendix 1,000 (step 7b)", step)
+
+    def test_step_13_grades_the_shipped_guide_with_the_final_label(self):
+        self.assertIn("label `final`", self.step("13"))
 
 
 if __name__ == "__main__":
