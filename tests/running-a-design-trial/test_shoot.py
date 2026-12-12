@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 PAGE = "<!doctype html><title>t</title><p>Mock-up: x</p>"
@@ -152,10 +153,16 @@ class ShootTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertFalse((folder / "p").exists())
 
+    def test_a_real_browser_test_fails_where_no_browser_is_found_and_never_skips(self):
+        # SHOOT_BROWSER naming a file that is not there makes --find fail on every machine, whatever browsers it has.
+        with mock.patch.dict(os.environ, {"SHOOT_BROWSER": "/nonexistent/browser"}):
+            with self.assertRaises(AssertionError) as caught:
+                support.require_browser(self)
+        self.assertIn("a real-browser test does not skip", str(caught.exception))
+
     def test_a_real_browser_reports_a_load_that_a_script_makes_at_run_time(self):
         real = {"HOME": support.REAL_HOME}
-        if support.run("shoot.py", "--find", env=real).returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         folder = support.scratch_dir()
         page = folder / "design.html"
         page.write_text("<!doctype html><p>x</p><script>var i = new Image(); i.src = 'https://' + 'assets.invalid/a.png'; document.body.append(i);</script>", encoding="utf-8")
@@ -169,9 +176,7 @@ class ShootTest(unittest.TestCase):
 
     def test_a_real_browser_makes_pictures_of_the_asked_size_and_the_dark_one_differs(self):
         real = {"HOME": support.REAL_HOME}
-        found = support.run("shoot.py", "--find", env=real)
-        if found.returncode != 0:
-            self.skipTest("no headless browser on this machine")
+        support.require_browser(self)
         folder = support.scratch_dir()
         page = folder / "design.html"
         page.write_text("<!doctype html><style>body{background:#fff}@media (prefers-color-scheme:dark){body{background:#123}}</style><p>x</p>", encoding="utf-8")
