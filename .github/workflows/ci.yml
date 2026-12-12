@@ -543,6 +543,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0 # The T3 settings comparisons need origin/main on manual branch runs.
           persist-credentials: false
       # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; a manual run asks nothing and runs the suite. The answer is the id of that run, or empty.
       # It is the first step after the checkout (it needs the tree hash) and every later step runs only while the answer is empty, so a doubt, a crash of the check or a 403 runs the suite.

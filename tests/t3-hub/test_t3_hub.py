@@ -1239,19 +1239,17 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         """The ids on a personal script's OWNED= line."""
         return json.loads(re.search(r"(?m)^OWNED='(.*)'$", script).group(1))
 
-    @staticmethod
-    def without_owned_line(script):
-        """The script with its OWNED= line taken out."""
-        return re.sub(r"(?m)^OWNED=.*\n", "", script)
-
-    @staticmethod
-    def adapter_seat_ids():
-        """The instance ids the t3_adapters entries own on personal Linux: <prefix><seat> for each harness other than Claude that has a driver and
-        a prefix and lists linux (seats/seats.json). The flags do not change these: ownership is whatever the flag."""
-        adapters = json.loads((Path(REPO) / "dot_local/share/agent-harness/seats/seats.json").read_text())["t3_adapters"]
-        seats = ["lead", "builder", "planner", "reviewer", "scout", "computer"]
-        return [ad["prefix"] + seat for harness, ad in adapters.items()
-                if harness != "claude" and ad["driver"] and ad["prefix"] and "linux" in ad["os"] for seat in seats]
+    def test_personal_ownership_matches_the_adapter_policy(self):
+        """Check the actual seat IDs even when origin/main is absent or already owns them."""
+        adapters = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text())["t3_adapters"]
+        for os_name in ("darwin", "linux"):
+            with self.subTest(os=os_name):
+                owned = self.owned_ids(self.render_personal(REPO, os_name))
+                actual = [name for name in owned if name.startswith(SeatInstanceFlagTest.ADAPTER_PREFIXES)]
+                expected = [ad["prefix"] + seat for harness, ad in adapters.items()
+                            if harness != "claude" and ad["driver"] and ad["prefix"] and os_name in ad["os"]
+                            for seat in SeatInstanceFlagTest.SEATS]
+                self.assertCountEqual(actual, expected)
 
     def run_personal_over_malformed(self, script, bad='{"usageLimitSources": "x"}'):
         """Run a personal script over a malformed section and return the result."""
@@ -1259,10 +1257,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                               timeout=30, env=dict(os.environ, HOME="/nonexistent-home-for-test"))
 
     def test_the_personal_renders_match_the_merge_base(self):
-        """The personal script is untouched by this PR: from `set -eu` on (the header comments above it may change), the personal
-        macOS and Linux renders are byte-identical to a render of origin/main's template except the OWNED= line, and a personal run over a malformed
-        usageLimitSources prints the same stdout and return code as the merge base.
-        AGENT-41 run 3: OWNED= gains the adapter seat ids (t3_adapters in seats.json, all flags off) on Linux only; it loses none, and WANT= is unchanged."""
+        """Compare the personal scripts including OWNED, and their handling of malformed input."""
         base = self.merge_base_source()
         for os_name in ("darwin", "linux"):
             head = self.render_personal(REPO, os_name)
@@ -1272,11 +1267,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             marker = "\nset -eu\n"
             head_body = head[head.index(marker) + 1:]
             base_body = base_script[base_script.index(marker) + 1:]
-            self.assertEqual(self.without_owned_line(self.without_workflows_switch(head_body)), self.without_owned_line(self.without_workflows_switch(base_body)), os_name)
-            head_owned, base_owned = self.owned_ids(head_body), self.owned_ids(base_body)
-            added = [i for i in head_owned if i not in base_owned]
-            self.assertEqual(sorted(added), sorted(self.adapter_seat_ids() if os_name == "linux" else []), os_name)
-            self.assertEqual([i for i in head_owned if i not in added], base_owned, os_name)
+            self.assertEqual(self.without_workflows_switch(head_body), self.without_workflows_switch(base_body), os_name)
             r = self.run_personal_over_malformed(head)
             base_r = self.run_personal_over_malformed(base_script)
             self.assertEqual(self.outcome(r), self.outcome(base_r), os_name)
