@@ -1178,6 +1178,127 @@ class MergeFacts(Base):
         inputs = self.build_merge(self.merge_steps(plain_step("check-record", {"ok": False, "reason": "no change record"})))
         self.assertIn("review findings and check-in state (no change record was checked)", inputs["missing"])
 
+    def test_a_merge_card_gets_the_approved_intent_from_the_intent_file_the_record_names(self):
+        self.setup_gh()
+        intent_path = os.path.join(self.tmp, "intent.md")
+        with open(intent_path, "w", encoding="utf-8") as f:
+            f.write("INTENT FROM FILE")
+        doc = self.record_doc(intentFile=intent_path, approvedIntentText="INTENT FROM RECORD")
+        self.write_record(doc)
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(doc)))
+        self.assertEqual(inputs["approved_work"], "INTENT FROM FILE")
+        self.assertNotIn(DR.APPROVED_INTENT_MISSING, inputs["missing"])
+
+    def test_a_merge_card_whose_intent_file_is_gone_uses_the_approved_text_in_the_record(self):
+        self.setup_gh()
+        doc = self.record_doc(intentFile=os.path.join(self.tmp, "gone.md"), approvedIntentText="INTENT FROM RECORD")
+        self.write_record(doc)
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(doc)))
+        self.assertEqual(inputs["approved_work"], "INTENT FROM RECORD")
+
+    def test_a_merge_card_with_no_approved_intent_anywhere_says_so_and_is_kept(self):
+        self.setup_gh()
+        doc = self.record_doc()
+        self.write_record(doc)
+        inputs = self.build_merge(self.merge_steps(self.check_record_step(doc)))
+        self.assertNotIn("approved_work", inputs)
+        self.assertIn(DR.APPROVED_INTENT_MISSING, inputs["missing"])
+
+
+class GrantAndApprovedWork(Base):
+    """Every plan and merge case gets the stand-in grant words, and says so on the case, not in the judge's inputs. A plan card gets
+    the approved intent its journal holds. A card with no approved intent says so and is kept."""
+
+    def test_plan_and_merge_cases_get_the_stand_in_grant_words_and_say_so_on_the_case(self):
+        runs, journals, rows = fixture_world()
+        by_id = {c["id"]: c for c in DR.build_real_cards(runs, journals, [])[0]}
+        for case_id in ("real-r-plan-approve-plan", "real-r-merge-approve-merge"):
+            with self.subTest(case=case_id):
+                self.assertEqual(by_id[case_id]["inputs"]["grant_words"], DR.STAND_IN_GRANT_WORDS)
+                self.assertEqual(by_id[case_id]["note"], DR.STAND_IN_CASE_NOTE)
+                self.assertNotIn(DR.STAND_IN_CASE_NOTE, json.dumps(by_id[case_id]["inputs"]))
+
+    def test_a_plan_row_with_no_journal_gets_the_stand_in_and_says_the_approved_intent_is_missing(self):
+        rows = [{"ask": "approve-plan", "workflow": "change", "outcome": "ask-answered", "run": "plan-row-one",
+                 "utc": "2026-12-08T10:00:00.000Z", "choice": "approve"}]
+        cases, stats = DR.build_real_cards([], {}, rows)
+        self.assertEqual(stats["row"], 1)
+        inputs = cases[0]["inputs"]
+        self.assertEqual(inputs["grant_words"], DR.STAND_IN_GRANT_WORDS)
+        self.assertIn(DR.APPROVED_INTENT_MISSING, inputs["missing"])
+        self.assertNotIn("approved_work", inputs)
+
+    def test_an_adopt_intent_case_gets_no_stand_in(self):
+        runs, journals, rows = fixture_world()
+        by_id = {c["id"]: c for c in DR.build_real_cards(runs, journals, [])[0]}
+        stop = by_id["real-r-stop-approve-adopt-intent"]
+        self.assertNotIn("grant_words", stop["inputs"])
+        self.assertNotIn("note", stop)
+
+    def test_a_plan_card_with_no_explore_and_intent_step_says_the_approved_intent_is_missing_and_is_kept(self):
+        runs, journals, rows = fixture_world()
+        by_id = {c["id"]: c for c in DR.build_real_cards(runs, journals, [])[0]}
+        plan = by_id["real-r-plan-approve-plan"]
+        self.assertNotIn("approved_work", plan["inputs"])
+        self.assertIn(DR.APPROVED_INTENT_MISSING, plan["inputs"]["missing"])
+
+    def test_a_plan_card_gets_the_approved_intent_its_explore_and_intent_step_wrote(self):
+        steps = [agent_step("explore-and-intent", "APPROVED INTENT TEXT"), agent_step("revise-plan-r1", "PLAN TEXT"),
+                 ask_step("approve-plan", "approve")]
+        inputs = DR.card_inputs("run-intent", "approve-plan", "change", "change intent-one", steps)
+        self.assertEqual(inputs["approved_work"], "APPROVED INTENT TEXT")
+        self.assertNotIn(DR.APPROVED_INTENT_MISSING, inputs["missing"])
+        self.assertNotIn(DR.CUT_INTENT_MISSING, inputs["missing"])
+
+    def test_a_cut_approved_intent_is_kept_up_to_the_cut_and_the_card_says_so(self):
+        whole = "INTENT " * 2000
+        steps = [agent_step("explore-and-intent", whole[:8000] + "…"), agent_step("revise-plan-r1", "PLAN TEXT"),
+                 ask_step("approve-plan", "approve")]
+        inputs = DR.card_inputs("run-intent", "approve-plan", "change", "change intent-cut", steps)
+        self.assertEqual(inputs["approved_work"], whole[:8000])
+        self.assertIn(DR.CUT_INTENT_MISSING, inputs["missing"])
+
+    def test_every_gold_case_gets_the_stand_in_unless_its_row_has_its_own_words(self):
+        gold = os.path.join(self.tmp, "gold.jsonl")
+        self.write_jsonl(gold, [{"text": "PLAN A", "expected": True},
+                                {"text": "PLAN B", "expected": False, "grant_words": "THE OWN WORDS"}])
+        DR.GOLD = gold
+        plain, own = DR.build_gold()
+        self.assertEqual(plain["inputs"]["grant_words"], DR.STAND_IN_GRANT_WORDS)
+        self.assertEqual(plain["note"], DR.STAND_IN_CASE_NOTE)
+        self.assertNotIn("No grant words", plain["inputs"]["note"])
+        self.assertEqual(own["inputs"]["grant_words"], "THE OWN WORDS")
+        self.assertNotIn("note", own)
+
+    def test_the_stand_in_words_reach_the_judge_in_the_card_inputs_and_the_note_does_not(self):
+        gold = os.path.join(self.tmp, "gold.jsonl")
+        self.write_jsonl(gold, [{"text": "OWNER INTENT: add a button", "expected": False}])
+        DR.GOLD = gold
+        repo = PromptsAndDatedRules.make_repo(self)
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        DR.run_judges(DR.build_gold(), ["today"], repo, "test-model-1", "SKILL", 4, 1)
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(DR.STAND_IN_GRANT_WORDS, prompts[0])
+        self.assertNotIn(DR.STAND_IN_CASE_NOTE, prompts[0])
+
+    def test_the_report_names_the_stand_in_words_and_how_many_cases_got_them(self):
+        gold = os.path.join(self.tmp, "gold.jsonl")
+        self.write_jsonl(gold, [{"text": "a", "expected": True}, {"text": "b", "expected": False}])
+        DR.GOLD = gold
+        code, out = self.run_main(["build", "--sets", "gold-plan", "--out", os.path.join(self.tmp, "cases.jsonl")])
+        self.assertEqual(code, 0)
+        self.assertIn("caveat: 2 case(s) were given the stand-in grant words", out)
+        self.assertIn(DR.STAND_IN_GRANT_WORDS, out)
+
+    def test_the_report_counts_the_cases_with_no_approved_intent(self):
+        cases = [{"inputs": {"missing": [DR.APPROVED_INTENT_MISSING]}}, {"inputs": {"missing": []}}]
+        buf = StringIO()
+        with redirect_stdout(buf):
+            DR.print_caveats(cases)
+        self.assertIn("caveat: 1 case(s) have no approved intent", buf.getvalue())
+        self.assertNotIn("stand-in", buf.getvalue())
+
 
 FAKE_T3 = r'''#!{python}
 import json, os, sys

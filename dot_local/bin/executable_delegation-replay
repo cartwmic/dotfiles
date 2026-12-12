@@ -345,14 +345,25 @@ def load_labels():
         return json.load(f)
 
 
+def give_stand_in(case):
+    """Gives a plan or merge case the stand-in grant words, in its inputs, and says so on the case record (not in the inputs)."""
+    case["inputs"]["grant_words"] = STAND_IN_GRANT_WORDS
+    case["note"] = STAND_IN_CASE_NOTE
+
+
 def build_gold():
     cases = []
     for i, row in enumerate(read_jsonl(GOLD)):
         expected = "intent-lost" if row.get("expected") else "intent-kept"
-        cases.append({"set": "gold-plan", "id": f"gold-plan-{i:03d}", "expected": expected,
-                      "date": None, "clean": None,
-                      "inputs": {"kind": "gold-plan", "text": row.get("text", ""),
-                                 "note": "Plan case: the owner intent and the plan are in the text. No grant words."}})
+        case = {"set": "gold-plan", "id": f"gold-plan-{i:03d}", "expected": expected, "date": None, "clean": None,
+                "inputs": {"kind": "gold-plan", "text": row.get("text", ""),
+                           "note": "Plan case: the owner intent and the plan are in the text."}}
+        # A gold row that carries its own grant words keeps them. The gold file has none, so every row gets the stand-in.
+        if row.get("grant_words"):
+            case["inputs"]["grant_words"] = row["grant_words"]
+        else:
+            give_stand_in(case)
+        cases.append(case)
     return cases
 
 
@@ -548,6 +559,14 @@ PLAN_FILE_STEP = re.compile(r"read-plan-file-(?:x|r\d+(?:-file)?)")
 PLAN_FILE_ENVELOPE = re.compile(r'\{\s*"outcome"\s*:\s*"plan-file"\s*,\s*"text"\s*:\s*"')
 JOURNAL_CUT_MIN = 7900
 CUT_PLAN_MISSING = "the full plan text (the journal keeps only its first 8,000 characters)"
+CUT_INTENT_MISSING = "the full approved intent (the journal keeps only its first 8,000 characters)"
+APPROVED_INTENT_MISSING = "the approved intent"
+
+# Past cards had no grant recorded, so a real or gold plan or merge case is given these words. This is the replay's assumption: a live
+# judge gets the grant from the ledger. Adopt-intent cards are not given them: the words name only plan and merge cards.
+STAND_IN_GRANT_WORDS = "For the work named below, a judge may answer its plan and merge cards for me. I have approved the work: see it through."
+STAND_IN_CASE_NOTE = "stand-in grant words: no grant was recorded for this card, so the replay gave it the stand-in words"
+GRANT_GATES = ("run-intent", "merge")  # the gates the grant covers: plan and merge cards
 
 
 def plan_file_result(steps):
@@ -597,6 +616,15 @@ def plan_text(steps):
     return None
 
 
+def intent_text(steps):
+    """The approved intent a plan card's journal holds: the text the explore-and-intent step wrote (intent runs before the 2026-12-06
+    rename). None when the journal has no such step. The raw text, not cut; the caller checks for a cut."""
+    for s in reversed(steps):
+        if s.get("kind") == "agent" and s.get("name") == "explore-and-intent" and isinstance(s.get("result"), str):
+            return s["result"]
+    return None
+
+
 # write-plan-artifact, write-plan-artifact-o<k> (a revision round), write-adopt-intent-artifact; write-intent-artifact before the rename.
 ARTIFACT_STEP = re.compile(r"write-[a-z-]*artifact(?:-o\d+)?")
 
@@ -618,7 +646,7 @@ def last_result(steps, name, key):
 
 # The facts a merge card's journal does not hold: the change record's review summary, the PR diff, and what is missing without them.
 NO_MERGE_FACTS = {"reviews": None, "diff": None, "approved_work": None,
-                  "missing": ["the PR diff", "review findings (they are in the change run's journal, not this one)"]}
+                  "missing": ["the PR diff", "review findings (they are in the change run's journal, not this one)", APPROVED_INTENT_MISSING]}
 
 
 def card_inputs(gate, name, workflow, title, before, facts=None):
@@ -632,6 +660,14 @@ def card_inputs(gate, name, workflow, title, before, facts=None):
         raw = plan_file_result(before)
         if raw is not None and len(raw) >= JOURNAL_CUT_MIN:
             inputs["missing"].append(CUT_PLAN_MISSING)
+        approved = intent_text(before)
+        if approved is None:
+            inputs["missing"].append(APPROVED_INTENT_MISSING)
+        else:
+            if len(approved) >= JOURNAL_CUT_MIN:
+                inputs["missing"].append(CUT_INTENT_MISSING)
+                approved = approved.removesuffix("…")
+            inputs["approved_work"] = approved
     elif gate == "adopt-intent":
         inputs["stored_intent"] = last_result(before, "load-prior-record", "storedIntent")
         inputs["missing"] = list(MISSING_CARD_TEXT)
@@ -643,6 +679,8 @@ def card_inputs(gate, name, workflow, title, before, facts=None):
             inputs["reviews"] = facts["reviews"]
         if facts["diff"] is not None:
             inputs["diff"] = facts["diff"]
+        if facts["approved_work"] is not None:
+            inputs["approved_work"] = facts["approved_work"]
         inputs["missing"] = MISSING_CARD_TEXT + facts["missing"]
     return inputs
 
@@ -705,6 +743,22 @@ def record_reviews(record):
     return out
 
 
+def record_intent(record):
+    """The approved intent a change record names: the text of its intent file when that file still exists and reads, else the
+    record's own approved text. None when neither is there."""
+    path = record.get("intentFile")
+    if isinstance(path, str) and path and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return cut_text(f.read())
+        except (OSError, ValueError):
+            pass
+    text = record.get("approvedIntentText")
+    if isinstance(text, str) and text.strip():
+        return cut_text(text)
+    return None
+
+
 def pr_diff(pr_url):
     """The PR's diff from `gh pr diff`. Fetched once per PR and kept in the state folder. Returns (text, None), or (None, reason)."""
     path = os.path.join(STATE, "pr-diffs", hashlib.sha256(pr_url.encode("utf-8")).hexdigest()[:24] + ".diff")
@@ -736,6 +790,9 @@ def merge_facts(run, steps):
         facts["missing"].append(f"review findings and check-in state ({why})")
     else:
         facts["reviews"] = record_reviews(record)
+        facts["approved_work"] = record_intent(record)
+    if facts["approved_work"] is None:
+        facts["missing"].append(APPROVED_INTENT_MISSING)
     url = result_of(run).get("prUrl")
     if not url:
         facts["missing"].append("the PR diff (the run names no PR)")
@@ -750,9 +807,12 @@ def merge_facts(run, steps):
 
 def real_case(case_id, gate, workflow, title, answer, clean, inputs):
     label = card_label(answer["choice"])
-    return {"set": "real-cards", "id": case_id, "expected": LABEL_EXPECTED[label], "label": label,
+    case = {"set": "real-cards", "id": case_id, "expected": LABEL_EXPECTED[label], "label": label,
             "date": (answer.get("answeredAt") or "")[:10] or None, "clean": clean, "answer": answer,
             "inputs": inputs}
+    if gate in GRANT_GATES:
+        give_stand_in(case)
+    return case
 
 
 def build_real_cards(runs, journals, rows, merge_facts_for=None):
@@ -822,8 +882,11 @@ def build_real_cards(runs, journals, rows, merge_facts_for=None):
             stats["no-answer"] += 1
             continue
         answer = {"choice": r["choice"], "answeredBy": None, "answeredAt": r["utc"], "reason": None, "source": "row"}
+        missing = MISSING_CARD_TEXT + ["the run's journal: only its workflows.jsonl row is known"]
+        if gate in GRANT_GATES:
+            missing.append(APPROVED_INTENT_MISSING)  # the journal is what holds the approved intent, and this row has none
         inputs = {"kind": "real-card", "gate": gate, "ask": name, "workflow": r["workflow"], "title": r.get("run", ""),
-                  "missing": MISSING_CARD_TEXT + ["the run's journal: only its workflows.jsonl row is known"]}
+                  "missing": missing}
         cases.append(real_case(f"real-row-{r.get('run')}-{name}-{r['utc']}", gate, r["workflow"], r.get("run", ""),
                                answer, None, inputs))
         stats["row"] += 1
@@ -1039,6 +1102,17 @@ def print_real_stats(real_stats):
         print("real-cards: " + ", ".join(f"{k} {v}" for k, v in real_stats.items()))
 
 
+def print_caveats(cases):
+    """Caveats the report carries: which cases were given the stand-in grant words, and which plan or merge cases have no approved
+    intent to show the judge."""
+    stand_in = sum(1 for c in cases if c.get("note") == STAND_IN_CASE_NOTE)
+    if stand_in:
+        print(f"caveat: {stand_in} case(s) were given the stand-in grant words, because past cards recorded no grant: {STAND_IN_GRANT_WORDS}")
+    no_intent = sum(1 for c in cases if APPROVED_INTENT_MISSING in (c.get("inputs") or {}).get("missing", []))
+    if no_intent:
+        print(f"caveat: {no_intent} case(s) have no approved intent in their journal or record, so the judge is told it is missing")
+
+
 def print_skipped(skipped):
     """Every case or row left out before judging, by its reason. Nothing is dropped without a line here."""
     for reason in sorted(skipped):
@@ -1060,6 +1134,7 @@ def cmd_build(args):
         print(f"{s}: {counts.get(s, 0)} cases")
     print_skipped(skipped)
     print_real_stats(real_stats)
+    print_caveats(cases)
     print(f"wrote {out}")
     return {"cases": len(cases), "judge_calls": 0, "judge_errors": 0, "usage": None}
 
@@ -1100,6 +1175,7 @@ def cmd_run(args):
     for c in not_judged:
         print(f"  {c['id']}: {left_out.get(c['id'], 'no rule set applies')}")
     print_real_stats(real_stats)
+    print_caveats(cases)
     print(f"wrote {out}")
     usage = [r["usage"] for r in rows if r.get("usage")]
     cost = sum(u["total_cost_usd"] or 0 for u in usage) if usage else None
