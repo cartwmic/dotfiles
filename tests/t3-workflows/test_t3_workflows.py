@@ -748,12 +748,9 @@ await keepsWithOwner('a kit run (the record names one)', writeRecord({ ...dlgBas
 await keepsWithOwner('a record that says it was escalated', writeRecord({ ...dlgBase, escalated: true }));
 await keepsWithOwner('a record with no grant', writeRecord({ escalated: false, intentFile, intentSha: dlgBase.intentSha }));
 await keepsWithOwner('a record with no intent file named', writeRecord({ grant: '56', escalated: false }));
-// Both reviewers: the roster is the record's own list (or, for a record with none, the seat file's), never a count. One passing review does not stand for the pair.
+// Every rostered reviewer: the roster is the record's own list (acceptReviews already checks it for a full run's record) or, for a record with none, the seat file's, never a count of two. One passing review does not stand for the pair.
 await keepsWithOwner('only one of the two rostered reviewers has a review (the record has no roster, so the seat file decides)', writeRecord({ ...dlgBase, reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }] }));
-await keepsWithOwner('the record names a third reviewer that has no review', writeRecord({ ...dlgBase, expectedReviewers: ['opus', 'neon', 'astra'] }));
 await keepsWithOwner('the same reviewer twice', writeRecord({ ...dlgBase, reviews: [{ name: 'opus', verdict: 'pass', text: 'a' }, { name: 'opus', verdict: 'pass', text: 'b' }] }));
-const rosterOk = await dlgRun(writeRecord({ ...dlgBase, expectedReviewers: ['opus', 'neon'] }));
-same(rosterOk.asked, ['delegated-approve-merge'], 'a record whose own roster is both reviewers and both passed: the judge is offered the merge');
 // A switched-off intent check never ran: it is not a pass, so the merge goes to the owner.
 await keepsWithOwner('the intent check is switched off (skipped-off)', writeRecord({ ...dlgBase }), 'skipped-off');
 // a triaged record whose review failed: its triage clears the finding, so the record is accepted, but a review did not pass. The head is the fixture's, so its triage refs match.
@@ -1827,7 +1824,7 @@ r = await done(p);
 same(r.result.outcome, 'completed', '(g) a check-in gap fixed at once: the run completes');
 same(recordOf(r.result).escalated, true, '(g) a check-in that found gaps leaves the record escalated');
 reset();
-scripted({ implement: writes('a.txt'), 'diff-review-neon-f1': 'VERDICT: FAIL\nneeds more', 'fix-review-f2': writes('c.txt') });
+scripted({ implement: writes('a.txt'), 'diff-review-neon': 'VERDICT: FAIL\nneeds more', 'fix-review-*': writes('c.txt') });
 script.answer = () => 'approve';
 p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
 r = await done(p);

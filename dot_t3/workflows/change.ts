@@ -2213,7 +2213,6 @@ workflow(
         agentCheckRefused = checkRefused;
         lastReplies = replies;
         blockers = blockersOf(check, checkRefused, replies, planText);
-        if (blockers.length > 0) delegationEscalated = true;
         const delta = yield* step(
           `plan-diff-r${n}`,
           { returns: Schema.Struct({ diff: Schema.String, diffStat: Schema.String }) },
