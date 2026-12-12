@@ -880,7 +880,7 @@
    "id": "S-LEAD-14",
    "file": "seats/lead.md",
    "kind": "item",
-   "text_sha256": "e55d78e00d9c10ac7bf2981ee7b87a3792db430083050efc82c11f6d0762d214",
+   "text_sha256": "28004a918b008da77f53b0b38dd7f41cc3b1dc9956da5dc8de254544e4f52e85",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,
