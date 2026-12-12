@@ -22,8 +22,9 @@ confirm_entries() checks the approval records (kind list-entry, list-merged, rec
 does not read that file; gate (the CLI) passes it only the entries that confirm_entries kept.
 silent_suites() is the full-run check that every suite on the run list recorded at least one row.
 
-Gate rule (owner's words): a test is not run only if it has at least one row, every row is skipped or unrecorded,
-and no valid entry covers it. A test with a passed row on any node is run. A test with only failed rows is not judged.
+Gate rule (owner's words, intent point 2): every test must have a passed row on at least one node. A test with a failed row
+and no passed row fails the run, and no list entry covers it. A test with only skipped or unrecorded rows is not run, unless
+a valid entry covers it. A test with a passed row on any node is fine.
 """
 
 import ast
@@ -362,10 +363,9 @@ def confirm_entries(raw_entries, approvals, pr, head, run_id, mains, today, merg
     a record and nothing here runs git: the caller supplies merged_on_main.
     """
     valid, _invalid = check_entries(raw_entries, pr, today, mains)
-    raw_by_slug = {r["slug"]: r for r in raw_entries if isinstance(r, dict) and isinstance(r.get("slug"), str)}
     kept, asks, unconfirmed = [], [], []
     for entry in valid:
-        raw = raw_by_slug[entry["slug"]]
+        raw = entry["raw"]
         slug, digest = entry["slug"], entry_hash(raw)
         ask = {"slug": slug, "reason": entry["reason"], "ends": entry["ends"], "tests": entry["tests"]}
         if (slug, digest) in mains:
@@ -417,11 +417,12 @@ def silent_suites(run_list, node_rows):
 
 
 def check_entries(raw_entries, pr, today, earlier_ok=frozenset()):
-    """Split the list into (valid, invalid). valid entries are dicts with compiled skip_re; invalid ones name why.
+    """Split the list into (valid, invalid). valid entries are dicts with compiled skip_re and the raw table as "raw"; invalid
+    ones name why. A slug used by an earlier entry is invalid, whether or not that earlier entry is valid.
 
     earlier_ok holds (slug, hash) of entries already on main: their decision may name an earlier PR, not this one.
     """
-    valid, invalid = [], []
+    valid, invalid, seen = [], [], set()
     for index, entry in enumerate(raw_entries):
         slug = entry.get("slug") if isinstance(entry, dict) else None
 
@@ -434,6 +435,10 @@ def check_entries(raw_entries, pr, today, earlier_ok=frozenset()):
         if not isinstance(slug, str) or not SLUG.match(slug):
             bad("slug missing or malformed")
             continue
+        if slug in seen:
+            bad("duplicate slug: an earlier entry in the list has it")
+            continue
+        seen.add(slug)
         decision = entry.get("decision")
         match = DECISION.match(decision) if isinstance(decision, str) else None
         if not match:
@@ -471,7 +476,7 @@ def check_entries(raw_entries, pr, today, earlier_ok=frozenset()):
             except (TypeError, re.error) as err:
                 bad(f"skip_reason is not a regex ({err})")
                 continue
-        valid.append({"slug": slug, "reason": entry["reason"], "tests": tests, "ends": ends, "skip_re": skip_re})
+        valid.append({"slug": slug, "reason": entry["reason"], "tests": tests, "ends": ends, "skip_re": skip_re, "raw": entry})
     return valid, invalid
 
 
@@ -544,11 +549,11 @@ def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset(), silent=Non
     return {
         "commit": run.get("commit"),
         "pr": pr,
-        "pass": not not_run and not invalid and not ended,
+        "pass": not not_run and not failed and not invalid and not ended,
         "not_run": not_run,
         "invalid_entries": invalid,
         "skipped_approved": approved,
-        "failed_not_judged": failed,
+        "failed_tests": failed,
         "ended_early": ended,
         "counts": {
             "ran": ran, "failed": len(failed), "skipped": len(skipped),
@@ -589,7 +594,7 @@ def explain(test_id, node_rows, raw_entries, pr, today):
     elif "passed" in results:
         verdict = "passed on some node: run, not judged as missing"
     elif "failed" in results:
-        verdict = "failed rows only: not judged by this gate"
+        verdict = "failed on some node and passed on none: fails the gate, and no list entry covers it"
     else:
         slug = covering_slug(test_id, [(r["node"], r["result"], r["reason"]) for r in rows], valid)
         verdict = (f"skipped on every node, covered by {slug}" if slug else

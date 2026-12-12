@@ -101,17 +101,25 @@ class JudgeRule(unittest.TestCase):
         self.assertTrue(out["pass"])
         self.assertEqual(out["counts"]["ran"], 1)
 
-    def test_failed_only_is_not_judged_by_this_gate(self):
+    def test_failed_only_fails_the_gate(self):
         out = self.judge({"n1": [row("a::broken", "failed", "boom")]})
-        self.assertTrue(out["pass"])
-        self.assertEqual(out["failed_not_judged"], ["a::broken"])
+        self.assertFalse(out["pass"])
+        self.assertEqual(out["failed_tests"], ["a::broken"])
+        self.assertEqual(out["not_run"], [])
 
-    def test_failed_on_one_node_and_skipped_on_another_is_not_not_run(self):
+    def test_failed_on_one_node_and_skipped_on_another_fails_the_gate(self):
         out = self.judge({
             "n1": [row("a::t", "failed", "boom")],
             "n2": [row("a::t", "skipped", "no browser")],
         })
-        self.assertTrue(out["pass"])
+        self.assertFalse(out["pass"])
+        self.assertEqual(out["failed_tests"], ["a::t"])
+
+    def test_list_entry_does_not_cover_a_failed_test(self):
+        out = self.judge({"n1": [row("a::broken", "failed", "boom")]}, [entry(tests=["a::*"])])
+        self.assertFalse(out["pass"])
+        self.assertEqual(out["skipped_approved"], [])
+        self.assertEqual(out["failed_tests"], ["a::broken"])
 
     def test_unrecorded_rows_count_as_not_run(self):
         out = self.judge({"n1": [row("a/t.js::(no junit output)", "unrecorded", "runner wrote no results")]})
@@ -171,6 +179,38 @@ class ListEntries(unittest.TestCase):
         valid, invalid = ledger.check_entries([entry(skip_reason="(")], PR, TODAY)
         self.assertEqual(valid, [])
         self.assertIn("regex", invalid[0]["why"])
+
+
+class DuplicateSlugs(unittest.TestCase):
+    def test_a_later_copy_of_a_valid_slug_is_invalid(self):
+        first = entry(tests=["tests/mac/a.py::*"])
+        second = entry(tests=["tests/mac/b.py::*"])
+        valid, invalid = ledger.check_entries([first, second], PR, TODAY)
+        self.assertEqual([v["raw"] for v in valid], [first])
+        self.assertEqual(len(invalid), 1)
+        self.assertIn("duplicate slug", invalid[0]["why"])
+
+    def test_a_valid_copy_after_an_invalid_copy_is_still_refused(self):
+        expired = entry(ends="2026-12-10")
+        valid_copy = entry()
+        valid, invalid = ledger.check_entries([expired, valid_copy], PR, TODAY)
+        self.assertEqual(valid, [])
+        self.assertEqual(len(invalid), 2)
+        self.assertIn("duplicate slug", invalid[1]["why"])
+
+    def test_confirm_asks_about_the_entry_it_keeps_in_either_order(self):
+        # A main entry and a diff entry share a slug. The duplicate is refused, so the other one must be the only ask.
+        main = entry(tests=["tests/mac/a.py::*"])
+        added = entry(tests=["tests/mac/b.py::*"])
+        mains = {("macos-only", ledger.entry_hash(main))}
+        cases = (([main, added], "reconfirm", main["tests"]),
+                 ([added, main], "list-entry", added["tests"]))
+        for order, kind, tests in cases:
+            with self.subTest(first_tests=order[0]["tests"]):
+                kept, asks, _unconfirmed = ledger.confirm_entries(
+                    order, [], PR, "228d982f", "run-1", mains, TODAY, lambda sha: False)
+                self.assertEqual(kept, [])
+                self.assertEqual([(a["kind"], a["tests"]) for a in asks], [(kind, tests)])
 
 
 class Commit(unittest.TestCase):
@@ -374,6 +414,35 @@ class Gate(ScratchCli):
                                       "jobs": [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}]})
         code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
         self.assertEqual(code, 3)
+
+    def test_selective_run_with_a_failed_test_exits_1_and_says_what_to_do(self):
+        self.job("j1", rows_text([row("tests/a/test_x.py::T.broken", "failed", "boom")]))
+        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["failed_tests"], ["tests/a/test_x.py::T.broken"])
+        self.assertIn("failed on a cluster node", out["guidance"])
+
+    def test_list_entry_with_no_decision_refuses_a_passing_run(self):
+        self.job("j1", rows_text([row("tests/a/test_x.py::T.ok", "passed")]))
+        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        toml = self.write("list.toml", '[[entry]]\nslug = "macos-only"\nreason = "macOS only"\n'
+                          'tests = ["tests/mac/*"]\nends = "2027-03-31"\n')
+        code, out = self.cli("gate", "--run", run, "--list", toml, "--today", "2026-12-10")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["gate"], "blocked")
+        self.assertEqual(out["invalid_entries"][0]["slug"], "macos-only")
+        self.assertIn("decision", out["invalid_entries"][0]["why"])
+
+    def test_expired_list_entry_refuses_a_passing_run(self):
+        self.job("j1", rows_text([row("tests/a/test_x.py::T.ok", "passed")]))
+        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
+        toml = self.write("list.toml", '[[entry]]\nslug = "macos-only"\nreason = "macOS only"\n'
+                          'tests = ["tests/mac/*"]\ndecision = "merge-gate:dotfiles#1715/macos-only"\n'
+                          'ends = "2026-12-09"\n')
+        code, out = self.cli("gate", "--run", run, "--list", toml, "--today", "2026-12-10")
+        self.assertEqual(code, 1)
+        self.assertIn("expired 2026-12-09", out["invalid_entries"][0]["why"])
 
     def test_gate_refuses_proposed_as_covering(self):
         self.job("j1", rows_text([row("a::ok", "passed")]))

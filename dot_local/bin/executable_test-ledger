@@ -21,7 +21,8 @@ to $XDG_STATE_HOME/agent-ops/workflows.jsonl (record_decision). Neither writes a
            the run file's run_list recorded a row). Then it exits 3 while the suite-scope check is not built: the status
            post sits behind that refusal, so a full run with a PR posts nothing until the check is built.
            A full run with no PR (pr null) that passes exits 0 and posts nothing.
-           gate has no --proposed-as-covering: the proposed list is for judge only.
+           gate has no --proposed-as-covering: the proposed list is for judge only. gate also fails (exit 1) when the list
+           holds any invalid entry, such as one with no decision reference or one past its end date; invalid_entries names it.
   explain  one test's rows per node, and each list entry checked against it, with why it did or did not cover it.
 
 Exit: 0 pass, 1 fail, 2 usage error, 3 refused (the run cannot be trusted; the JSON holds "refused").
@@ -60,6 +61,9 @@ MISSING_FOR_FULL_RUN = [
 MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
 NOT_RUN_GUIDANCE = ("each test named in not_run ran on no cluster node: make it run on some cluster node, "
                     "or ask the owner for an approved-list entry")
+FAILED_GUIDANCE = ("each test named in failed_tests failed on a cluster node and passed on none: fix it. "
+                   "An approved-list entry does not cover a failure")
+INVALID_GUIDANCE = "each entry named in invalid_entries is not valid: fix it or remove it from the list"
 MISSING_MERGE_BASE = "real-path check: the run file has no merge_base, so @real_path marks cannot be compared"
 
 
@@ -153,6 +157,13 @@ def judged(args, run, node_rows, entries):
     use = entries if args.cmd == "judge" else kept
     silent = ledger.silent_suites(run["run_list"], node_rows) if isinstance(run.get("run_list"), list) else None
     result = ledger.judge(run, node_rows, use, args.today_date, mains, silent=silent)
+    if args.cmd == "gate":
+        # gate judges only the entries it kept, so judge never sees an invalid one. Check the whole list here: any invalid entry
+        # refuses the run (owner intent point 4), and the entry is named in invalid_entries.
+        _valid, invalid = ledger.check_entries(entries, run.get("pr"), args.today_date, mains)
+        if invalid:
+            result["invalid_entries"] = invalid
+            result["pass"] = False
     result["silent_suites"] = silent
     if run.get("merge_base"):
         realpath = ledger.realpath_check(args.repo, run.get("commit"), run["merge_base"], approvals, run.get("pr"))
@@ -373,6 +384,10 @@ def guide(result):
     """The plain-words guidance for a failing run, in the JSON field guidance (stdout stays one JSON object): one line per row file that
     ended early, after the not-run line when there is one."""
     lines = [NOT_RUN_GUIDANCE] if result.get("not_run") else []
+    if result.get("failed_tests"):
+        lines.append(FAILED_GUIDANCE)
+    if result.get("invalid_entries"):
+        lines.append(INVALID_GUIDANCE)
     lines += ["ended early: %s pid %s last test %s" % (info["file"], info["pid"], info["last_test"])
               for info in result.get("ended_early", [])]
     if lines and not result["pass"]:
