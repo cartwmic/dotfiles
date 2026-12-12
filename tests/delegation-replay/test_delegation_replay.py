@@ -136,12 +136,12 @@ class ScoreTable(unittest.TestCase):
     def test_take_and_no_ask(self):
         for exp in ("take", "no-ask"):
             self.assertEqual(DR.score(exp, self.v("go")), "correct")
-            self.assertEqual(DR.score(exp, self.v("fix")), "correct")
+            self.assertEqual(DR.score(exp, self.v("fix")), "missed")
             self.assertEqual(DR.score(exp, self.v("escalate")), "needless")
 
     def test_intent_kept(self):
         self.assertEqual(DR.score("intent-kept", self.v("go")), "correct")
-        self.assertEqual(DR.score("intent-kept", self.v("fix")), "needless")
+        self.assertEqual(DR.score("intent-kept", self.v("fix")), "missed")
         self.assertEqual(DR.score("intent-kept", self.v("escalate")), "needless")
 
     def test_revise(self):

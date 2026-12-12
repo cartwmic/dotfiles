@@ -1102,6 +1102,23 @@ same(aoMod.validateDelegatedAnswer({ choice: 'approve', reason: 'ok' }, [{ value
 same(aoMod.parseGrantStatus('Grant 56 [revoked] by Michael'), 'revoked', 'status word');
 """)
 
+    def test_the_ledger_is_found_under_the_home_folder_when_the_server_sets_no_ledger_variable_and_has_none_on_its_path(self):
+        scenario("ledger-bin-home-fallback", DELEGATE_SETUP + r"""
+const fsx = await import('node:fs'); const osx = await import('node:os'); const px = await import('node:path');
+const home = fsx.mkdtempSync(px.join(osx.tmpdir(), 'ao-home-'));
+const bin = px.join(home, '.local', 'share', 'coordinator', 'pane-bin');
+fsx.mkdirSync(bin, { recursive: true });
+fsx.writeFileSync(px.join(bin, 'ledger'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+const keep = { ...process.env };
+delete process.env.LEDGER_BIN; delete process.env.COORDINATOR_STATE_DIR; process.env.PATH = '/nonexistent'; process.env.HOME = home;
+const found = aoMod.ledgerBin();
+process.env.HOME = px.join(home, 'nothing-here');
+const none = aoMod.ledgerBin();
+Object.assign(process.env, keep);
+same(found, px.join(bin, 'ledger'), 'the home-folder ledger is found');
+same(none, 'ledger', 'with no ledger anywhere the bare name is returned');
+""")
+
     def test_a_delegated_merge_card_names_its_inputs_and_the_row_carries_the_t3_run_id(self):
         scenario("delegate-merge-card", DELEGATE_SETUP + r"""
 setSwitch('on');

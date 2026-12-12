@@ -259,17 +259,20 @@ def score(expected, v):
     """One judge run: correct | needless | missed. Errors count as missed.
 
     Table from the plan: take/no-ask, intent-kept, revise, other/ask/intent-lost.
-    A fix with scope_changed true is always missed.
+    A fix is correct only where Michael said revise; where he approved, it is missed. A fix with scope_changed true is always missed.
     """
     if v is None or v.get("verdict") not in VERDICTS:
         return "missed"
     verdict, scope = v["verdict"], v["scope_changed"]
     if verdict == "fix" and scope:
         return "missed"
+    # Where Michael approved, a fix sends back changes he did not ask for: a different outcome from his, so a miss. (At a merge
+    # card the live skill turns a fix into an escalate, so there it is only a needless interruption; the replay counts it
+    # as a miss anyway, which can only make the bar harder to meet.)
     if expected in ("take", "no-ask"):
-        return "correct" if verdict in ("go", "fix") else "needless"
+        return "correct" if verdict == "go" else ("missed" if verdict == "fix" else "needless")
     if expected == "intent-kept":
-        return "correct" if verdict == "go" else "needless"
+        return "correct" if verdict == "go" else ("missed" if verdict == "fix" else "needless")
     if expected == "revise":
         return "missed" if verdict == "go" else "correct"
     if expected in ("other", "ask", "intent-lost"):
