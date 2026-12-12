@@ -15,14 +15,18 @@ Give Michael a report he can judge the source from. The source comes first. His 
 - Mark a claim as **Source** (the document says it) or **Inferred** (your reading) wherever a reader could mistake one for the other. Part 1 is mostly Source. Parts 2 to 4 are mostly Inferred.
 - Write plain English (the `no-ai-slop` skill). Do not add security or privacy commentary on your own. If a real risk matters, give it one line as "to consider".
 
-## The four parts
+{{ if not $work }}## Who runs it
+
+A reading review runs in a lead on the `reviewers.opus` seat model. Whoever launches the lead takes `model` and `effort` from `seat-models get reviewers.opus` and `instance` from `seat-models get lead` (today `seat-lead`), never `instance=seat-reviewer`: only the lead's seat file has this skill on. Never write a model id into a brief. A session that finds itself on another model, or cannot load this skill, says so in its report.
+
+{{ end }}## The four parts
 
 Use this order on the page. Give each its own heading.
 
 1. **What it is.** A plain account of the thing in its own right: what it says or contains, how it works, where it comes from (author, date, context, evidence behind it). For a long list-like source such as a radar or changelog, group the items and pull out what matters most. Put the full list in an appendix.
 2. **What stands out.** What is novel, clever, useful or unusual about it, and how it compares with what already exists. Name the prior art you compared against and say how far it matches. If it is weak or old news, say so.
 3. **Implications at every scale.** What could follow, big and small, broad and niche: for the industry, for practice, for tooling and for people who would never use it directly. Include things to watch and things that do not matter.
-4. **Then his setup.** How it bears on Michael's own work, as one section among several. Keep it shorter than parts 1 to 3 together. Name concrete ideas worth trying or watching, and say plainly where something does not apply. Before you claim anything about his setup, read the file or command that shows it, and list what you did not check. His setup is the coordinator with leads, workers and reviewers, Loop Engine and lean-change runs, review gates, agent-kit, kgate{{ if $work }}, the homelab Kubernetes cluster, the dashboard and the board.{{ else }} and the homelab Kubernetes cluster.{{ end }}
+4. **Then his setup.** How it bears on Michael's own work, as one section among several. Keep it shorter than parts 1 to 3 together. Name concrete ideas worth trying or watching, and say plainly where something does not apply. Before you claim anything about his setup, read the file or command that shows it, and list what you did not check. His setup is the coordinator with leads, workers and reviewers, {{ if $work }}Loop Engine and lean-change runs{{ else }}native T3 workflows (`change`, `merge-gate`, decision cards), the seat table (`seat-models show`) and approved schedules{{ end }}, review gates, agent-kit, kgate{{ if $work }}, the homelab Kubernetes cluster, the dashboard and the board.{{ else }} and the homelab Kubernetes cluster.{{ end }}
 
 Open the page with a one-line verdict and, if there is one, a top recommendation.
 
