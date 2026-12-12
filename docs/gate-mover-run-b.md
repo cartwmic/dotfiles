@@ -42,16 +42,16 @@ Steps B1, B3 and B4 are not started. B1, B3 and B4 change `stewards.ts` and `sta
 
 | Finding | Status |
 |---|---|
-| B5: no rule for cards with no or empty `item` | Open (B5). Rule: supersede and `decision-close` act only on a non-empty `item` that matches exactly; missing and empty never match. Test: two open cards with no item, a third opened, nothing withdrawn |
+| B5: no rule for cards with no or empty `item` | Closed in B5 (`executable_decision-open`, `executable_decision-close`). Supersede and close act only on a non-empty `item` that matches exactly after trimming; missing and blank never match, and no list call is made. Tests: `tests/t3-workflows/test_decision_cli.py` (`Supersede`, `Close`) |
 | B4: every writer of ledger owner-waits | Open (B4). Must name each writer and show each is gate- or card-backed, or retire it |
 | `STEWARD_WATCHDOG_GATES` default unstated | Stated above; test is part of B3 |
 | Rows ending in `-failed` trip watchdog failure alerts | Closed for B2: the new outcomes are `gate-park-refused`, `gate-park-error`, `gate-park-usage`. The old `gate-recommend-failed` is gone. B1, B3, B5 must avoid `-failed` too |
 | B3: a `returned` park branch | Open (B3). Amendment: the gate pass wakes `by` once for a `returned` park (same as a `due` park wakes `on`), then nothing until a new recommend or park. Test: a returned park is woken once, then sends nothing |
-| Plan v5 outcome names ending in `-failed` (`owner-lookup-failed` B1, `gate-ask-failed` B3, `supersede-failed` and `card-close-failed` B5) | Open. Amendment: use `owner-lookup-error`, `gate-ask-error`, `supersede-error`, `card-close-error`. `isWorkflowFailureOutcome` (`stewards.ts:1197`) matches only `-failed`, `publish-failed`, `refused-` and `threads-file-corrupt`, so `-error` rows do not trip alerts; a test must prove it |
+| Plan v5 outcome names ending in `-failed` (`owner-lookup-failed` B1, `gate-ask-failed` B3, `supersede-failed` and `card-close-failed` B5) | B5 part closed: its rows are `supersede-error` and `card-close-error`, checked by a test that no B5 outcome matches the watchdog's failure test. B1 and B3 part open. Amendment: use `owner-lookup-error`, `gate-ask-error`, `supersede-error`, `card-close-error`. `isWorkflowFailureOutcome` (`stewards.ts:1197`) matches only `-failed`, `publish-failed`, `refused-` and `threads-file-corrupt`, so `-error` rows do not trip alerts; a test must prove it |
 | B1: per-call timeout on `open-items` | Open (B1). Amendment: the watchdog's `open-items --json` call has a per-call timeout of 60 s (B2's `gate-park` uses the same) |
 | B4: writer list | Open (B4). Not yet complete. The first grep of `ledger open` callers found the lead hand-up path (`canonical/instructions/profile-work.md:39`, `hooks/lead_turn_end.py:20-21`). The full list of every ledger owner-wait writer (asks and workstreams) is owed before B4 is built |
 | `gate-park --list` run title (neon) | Not added. `open-items` entries carry the question (the ask title) and the key (which holds the run id); no run title field exists to print |
-| Golden digest (`tests/golden-effects/work-mac.jsonl`) | Not regenerated in this change. The capture is a work-Mac run; the digest hand-edited in `d5b9b631` is still there and is still open |
+| Golden digest (`tests/golden-effects/work-mac.jsonl`) | B5 commit: the 75 `.chezmoiignore` digests are replaced with the sha256 of the new file (the digest is the file's bytes; the old one matches `HEAD~1`). Not a macOS capture run, so the work-Mac job still re-checks it. The `d5b9b631` hand-edit is not regenerated |
 | `gate-recommend` tests migrated with a Test-edit trailer | Done: `test_gate_recommend.py` renamed to `test_gate_park.py` (commit trailer names both) |
 
 ## B2 detail
