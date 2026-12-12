@@ -12,7 +12,7 @@ memory, so it runs suite 1 again and hits the cap again (AGENT-38). Put this ins
 
 `run` hashes the working tree the way kgate does (kgate's own `worktree` and `tree_hash`, loaded read-only from the kgate script, so the two
 cannot disagree about symlinks, modes, submodules or ignore rules). The key is that tree hash, the folder (relative to the repo root, with
-symlinks resolved), the exact kgate argv, the kgate script's sha256, an out-of-tree --profile file's sha256 and the KGATE_* environment
+symlinks resolved), the exact kgate argv, the kgate script's sha256, the profile's sha256 (--profile, else kgate.toml at the worktree root, which may be git-ignored) and the KGATE_* environment
 (not KGATE_PRIORITY_CLASS, KGATE_SCHED_WAIT, KGATE_SSH, KGATE_SSH_KEY: they decide where and when, not what).
   - A receipt for the key: print HIT, exit 0, no kgate pod.
   - Another `run` holds the key's lock (the job a timed-out turn left running): wait for it, then take its receipt (HIT-after-wait) or, if it failed, run.
@@ -305,14 +305,16 @@ def parse_run(args):
     return opts.suite, opts.run, rest
 
 
-def profile_sha(rest):
-    """sha256 of the --profile file, whatever its place (one outside the tree is not covered by the tree hash). `rest` is kgate's argv after `kgate`."""
+def profile_sha(rest, wt):
+    """sha256 of the profile: --profile, else kgate.toml at the worktree root (kgate's own default; the tree hash skips it when git-ignored). `rest` is kgate's argv after `kgate`."""
     try:
         given = kgate_parser().parse_args(rest[:rest.index("--")]).profile
     except (argparse.ArgumentError, SystemExit):
         return None
     if not given:
-        return None
+        given = os.path.join(wt, "kgate.toml")
+        if not os.path.exists(given):
+            return None
     try:
         return sha256_file(given)
     except OSError:
@@ -369,7 +371,7 @@ def cmd_run(args):
         print("suite-receipt: no cache for this run (%s)" % reason, file=sys.stderr)
         return ran(run_kgate(argv, sig), nocache=True, reason=reason)
     base.update(tree=tree, rel_cwd=tr.rel_cwd, repo=tr.repo)
-    key = make_key(tree, tr, argv, profile_sha(argv[1:]))
+    key = make_key(tree, tr, argv, profile_sha(argv[1:], tr.wt))
     prune()
 
     def hit(rec, outcome):
