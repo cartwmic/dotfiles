@@ -15,6 +15,8 @@ Bar: cartwmic/dotfiles = shared. Approved plan: `coordinator-workspace/reliabili
 B1 is built in this stage (`1a72044f6`): `trackGates` in `stalled-items.ts`, run inside `scan-recent-logs`, records gates and sends nothing. B3 and B4 have no code on this branch (not started; this stage did not have time for them). B1, B3 and B4 change `stewards.ts` and `stalled-items.ts` and need a watchdog restart and a lead warning. The B2 notice change touches `ask-owner.ts` only, is replay-safe (the step journals `notified`, `reason` and `mover`, not the text), and needs no watchdog restart.
 B1 after the gap-fix stage (this commit): `carded` is set from open-items' `complete` (the first scan that sees it logs `open-carded {kind:gate, source:open-items}`). Every B1 row has an `id` (32 hex) and `duration_ms` (real time since the tracking call began; `Date.now` is not used, so a fake clock in tests does not change it). `fleet-view --gate-measures` counts the B1 outcomes that only gates write (`gate-track-miss`, `gates-untracked`, `gates-table-missing`, `gate-duplicate`, `owner-lookup-error`). Closed in the fix-gaps 5 stage: the owner of a new gate comes from `t3 workflow show <runId> --json`, then its `resolve-thread` step, then `ownerOf` (`stalled-items.ts`, `trackGates`, the same path as a paused run at `stalled-items.ts:602,638`). A failed show keeps the question's thread as the raw id; a failed lookup keeps the raw resolve id; both log `owner-lookup-error`. Test: `test_the_owner_comes_from_the_run_resolve_thread_step_not_the_question_thread`. `open-cleared` with `kind: gate` is counted in fleet view (`gates_cleared_24h`, `gates_cleared_median_age_ms`; test `test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age`). Still open for B1: `open-carded` is not counted (paused runs write it too); no `watchdog-hourly` replay fixture; no live probe. B1 sends nothing, so there is no `STEWARD_WATCHDOG_GATES` switch yet (it lands with B3's sends).
 
+**Fix-gaps 6** (30-minute builder stage, this commit): adds the `STEWARD_WATCHDOG_GATES` switch (`gateSendsOn`, optional `gatesOn` dep; nothing reads it until B3 sends exist), `needs_you_dupes` in `fleet-view --gate-measures`, and the live ledger check for B4 (findings rows below). Not built in this stage: B3, the rest of B4 (the ledger rule stays), the `gate-park --list` run title, the replay fixture, the live probe, and the golden digest. Way back: `git revert` of the fix-gaps 6 commits; `stewards.ts` changes take effect after a watchdog restart (the lead is told before any apply).
+
 ## What already exists on main (checked at 4e7b7d26d)
 
 | Plan step | On main already | Still to build |
@@ -28,7 +30,7 @@ B1 after the gap-fix stage (this commit): `carded` is set from open-items' `comp
 | B5 supersede, `decision-close` | `decision-open` refuses a duplicate gate card (exit 3) | All of B5 |
 | #1754 mover table, `open-items` list | Merged | Nothing |
 | #1770 refuse a second card, forward a card's answer | Merged | Nothing |
-| #1771 fleet view Needs you / Waiting / Stuck | Merged | `needs_you_dupes`, Waiting for parks (B3) |
+| #1771 fleet view Needs you / Waiting / Stuck | Merged | `needs_you_dupes` built in fix-gaps 6 (the `--gate-measures` row; test in `test_fleet_view.py`). Waiting for parks (B3) |
 
 ## Michael's words, where each lands
 
@@ -41,7 +43,7 @@ B1 after the gap-fix stage (this commit): `carded` is set from open-items' `comp
 
 - **#1735** (an approve note typed on an approve-plan gate never reaches the builder): the fix is in `dot_t3/workflows/change.ts` (read the approve answer's reason into the intent-check notes and the findings file, as the blockers override does). That file is off limits for run B, so it is a separate change. Run B does not make it worse.
 - **Finished leads (DESIGN.md S3):** not covered by plan v5. Needed: the quiet judge's "done" verdict becomes an open item `kind: finished`, told to the lead, raised to the Coordinator at 24 h, cleared on settle.
-- **`STEWARD_WATCHDOG_GATES`:** not built (B1 onward). Stated default: on when unset; `=0` turns off gate messages, card withdrawals and chases, and tracking and display continue.
+- **`STEWARD_WATCHDOG_GATES`:** the switch is built (fix-gaps 6): on when unset or empty; exactly `0` in the process env or `watchdog.env` turns it off. No gate message reads it yet (B3).
 
 ## Intent-check findings: status (after the gap-fix stage)
 
@@ -50,10 +52,10 @@ One row per finding. "Closed" means code and a test in this tree, checked by the
 | Finding | Status |
 |---|---|
 | B5: no rule for cards with no or empty `item` | Closed earlier (B5). Test: `test_decision_cli.py` `Supersede.test_a_card_with_no_item_or_a_blank_one_withdraws_nothing_and_lists_nothing` (three open cards with no or blank item, then two opens: no list, no withdraw) |
-| B4: every writer of ledger owner-waits; each gate- or card-backed | **Open (B4).** Writers found in this tree: `ledger open` in the work profile (`dot_local/share/agent-harness/canonical/instructions/profile-work.md:39`); the lead refusal text in `hooks/lead_turn_end.py` (rewritten to a native T3 ask on personal, `dot_claude/modify_settings.json.tmpl:113`). The `ledger` CLI itself is not in this tree (`~/.local/share/coordinator/pane-bin/ledger`), so its writers are not enumerated. Live host, this stage: `ledger list asks --state open --json` returns 24 open asks (ids 1428 to 1550). Whether each is gate- or card-backed was not checked. `ledgerOpenOwnerRefs` stays |
-| B4: `ledger list workstreams --json` check on the live host | **Open (B4).** Not run in this stage |
+| B4: every writer of ledger owner-waits; each gate- or card-backed | **Open (B4); enumerated in fix-gaps 6, none retired.** Writers in this tree: (1) `ledger open` by a work-profile lead (`dot_local/share/agent-harness/canonical/instructions/profile-work.md:39`). It is not gate- or card-backed, so the ledger rule stays for work. (2) The coordinator's refusal text that tells a lead to `ledger open` (`dot_local/share/agent-harness/hooks/lead_turn_end.py:20-21,89-97`); personal rewrites it to a native T3 ask (a card or gate), work keeps it. The `ledger` binary lives in `coordinator-workspace` (`~/.local/share/coordinator/pane-bin/ledger`), outside this repo, so its own workstream writes are not enumerated here. |
+| B4: `ledger list asks --state open --json` and `ledger list workstreams --json` on the live host | **Run in fix-gaps 6.** 25 open asks (18 from `t3:mcp` threads, 1 from a `t3:thread`, 6 with other names); 258 workstream rows, open and closed, not checked for owner waits. Matching asks to gates or cards gave 0 of 25, but that is inconclusive: `open-items --json` carries no thread id for a gate or card, and B4 adds `replyThreadId`. Result: the ledger rule stays until each ask maps to a gate or card. |
 | B3 and B4 themselves | **Not started** (a 30-minute stage). Each needs its own stage with its own PR |
-| `STEWARD_WATCHDOG_GATES`: default on when unset, tested | **Open (B3).** Stated in the plan and in this page. No switch in code: B1 sends nothing, so the switch lands with B3's sends and its unset-default test |
+| `STEWARD_WATCHDOG_GATES`: default on when unset, tested | **Closed for the switch** (fix-gaps 6): `gateSendsOn` in `stalled-items.ts`, passed by `stewards.ts` as `gatesOn`; on when unset or empty, off for exactly `0` in the env or `watchdog.env`. Test: `test_gate_tracking.py` `GateSendsSwitch`. The gate messages it switches off are B3. |
 | B3: a `returned` park branch (wake `by` once, then nothing) | **Open (B3).** The test lands with the branch |
 | B1: per-call timeout (60 s) on `open-items --json` | Closed in `1a72044f6` (`GATE_LIST_TIMEOUT_MS`). Test: `test_gate_tracking.py` `test_the_list_call_has_a_60_second_timeout` |
 | B1: rows with `id` and `duration_ms`; `carded` and `open-carded` | Closed in the gap-fix stage. Tests: `test_every_tracking_row_has_an_id_a_duration_and_an_outcome_equal_to_its_action`, `test_a_complete_gate_is_carded_once_and_open_carded_is_logged_once` |
@@ -63,7 +65,7 @@ One row per finding. "Closed" means code and a test in this tree, checked by the
 | B2 prose: `lead.md` names `gate-park --recommend` | Closed (`dot_local/share/agent-harness/seats/lead.md:20`, commit `d51b7762f`; the old name `gate-recommend` is kept as the old name) |
 | B5 prose: `coordinator.md` runs `decision-close <item>` after `t3_feedback` | Closed in the gap-fix stage: `seats/coordinator.md:23`, rule-tier label `S-COORDINATOR-22` (prose, tier 4). Live behaviour not run |
 | `gate-recommend` tests migrated with a `Test-edit:` trailer | Closed: commit `0ce4bd4fe` carries the trailer (checked with `git log`) |
-| B4: every writer of ledger owner-waits named, each gate- or card-backed or retired | **Open (B4).** Not enumerated in fix-gaps 5. Known writer so far: a lead's `ledger open` (`dot_local/share/agent-harness/canonical/instructions/profile-work.md:39`). Still needed: the full writer list (asks and workstreams), each one traced to an open gate or card, and the live `ledger list asks --state open --json` and `ledger list workstreams --json` check before `ledgerOpenOwnerRefs` is deleted |
+| B4: every writer of ledger owner-waits named, each gate- or card-backed or retired | **Open (B4).** Named in the row above. The work-profile `ledger open` is not gate- or card-backed, so it is kept. |
 | Golden digest (`tests/golden-effects/work-mac.jsonl`) | **Open.** `scripts/golden-effects.py merge` needs a capture from the work-Mac run; no capture on this host. The hand-replaced digests stay until then |
 | Replay fixture for pre-B1 `watchdog-hourly` journals (finished, paused at `watchdog-alert`) | **Open.** Not built |
 | Live probe on a scratch run | **Open.** Not run. A scratch decision card would land in Michael's queue; the probe needs a scratch gate the test starts itself |
@@ -86,6 +88,7 @@ One row per finding. "Closed" means code and a test in this tree, checked by the
 
 - Logged: `workflows.jsonl` rows above. `fleet-view --gate-measures` now reads them: the `gate-measures` row in `fleet.jsonl` has `workflow_rows_24h`, a count of each of these outcomes written in the 24 hours up to the scan (`gate-recommended`, `gate-park-refused`, `gate-park-error`, `gate-park-usage`, `dup-refused`, `dup-check-error`, `card-superseded`, `supersede-error`, `card-closed`, `card-close-none`, `card-close-error`, `card-close-usage`). A missing file counts zero; an unreadable one gives null and the row is `partial`. The text line `Gate and card rows in workflows.jsonl, last 24 h` prints the same counts.
 - Measures that change course: any `dup-refused` after day 3 (`dup-refused` is written by `decision-open`, unchanged); any `gate-park-error` that is not a T3 outage.
+- Fix-gaps 6 measures: `needs_you_dupes` in the `gate-measures` row of `fleet.jsonl` (course change: above 0, per plan v5). The `STEWARD_WATCHDOG_GATES` switch logs nothing yet. Way back: `git revert` of the fix-gaps 6 switch commit, or `STEWARD_WATCHDOG_GATES=0` once B3 is built.
 - Way back for the fix-gaps change that adds `workflow_rows_24h` to `fleet-view`: `git revert <fix-gaps merge>`. Nothing else reads that field.
 - Harness parity (fix-gaps): Claude Code, Cursor and Pi read the same CLIs and the same prose files, so nothing is missing for any of them. The same one line is in the commit message.
 - Way back: `git revert <B2 merge>`. It also restores `gate-recommend` as the only tool. No watchdog restart and no switch to flip.
