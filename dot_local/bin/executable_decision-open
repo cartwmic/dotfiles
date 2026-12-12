@@ -15,7 +15,7 @@ If the check itself fails, the card opens anyway and a dup-check-failed row says
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
-before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-recommend, or --separate),
+before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
 64 usage-error.
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON.
@@ -222,7 +222,7 @@ def do_open(call, separate=False):
                         "item": item, "gate": gate, "rule": rule})
             append_row({"workflow": "gate-recommend", "run": run_of_gate, "stage": "gate-recommend", "outcome": "gate-recommended",
                         "gate": gate, "text": recommendation, "by": by, "source": "decision-refused"})
-            print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-recommend, or for a different question pass --separate." % gate,
+            print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
