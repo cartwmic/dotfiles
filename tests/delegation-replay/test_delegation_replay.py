@@ -940,6 +940,11 @@ class JudgeInputs(Base):
         self.assertEqual({c["set"] for c in cases}, {"gold-plan", "ledger-asks", "corrections", "real-cards"})
         os.environ["FAKE_JUDGE_MODE"] = "go"
         DR.run_judges(cases, ["today"], repo, "test-model-1", "SKILL", 4, 1)
+        quotes = [c for c in cases if c.get("dated_only")]
+        self.assertTrue(quotes)
+        # a playbook quote is never judged under today's rules; it is judged under the older ones
+        self.assertEqual(len(self.prompts()), len(cases) - len(quotes))
+        DR.run_judges(quotes, ["dated"], repo, "test-model-1", "SKILL", 4, 1)
         prompts = self.prompts()
         self.assertEqual(len(prompts), len(cases))
         for prompt in prompts:
