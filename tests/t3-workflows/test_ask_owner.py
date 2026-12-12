@@ -1069,8 +1069,17 @@ asks.length = 0; esc.flag = false;
 script.timeoutAsks = new Set(['delegated-approve-plan']);
 const silent = await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
 script.timeoutAsks = new Set();
-same(asks.map((a) => a.name), ['delegated-approve-plan', 'approve-plan'], 'a silent judge: the owner card follows');
-same(silent._tag, 'Some', 'the owner answers after the silent judge');
+same(asks.map((a) => a.name), ['delegated-approve-plan', 'approve-plan'], 'a card that a caller gave a timeout, and the judge let it run out: the owner card follows');
+same(silent._tag, 'Some', 'the owner answers after the delegated card timed out');
+// A notice that did not go opens no delegated card, so it writes no wait row (nothing would close it); the owner card follows.
+asks.length = 0; esc.flag = false;
+const waitRows = () => wrapperRows().filter((r) => r.outcome === 'ask-notified' && r.ask === 'delegated-approve-plan').length;
+const waitBefore = waitRows();
+setSendMode('fail');
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+setSendMode('ok');
+same(asks.map((a) => a.name), ['approve-plan'], 'a failed notice: the owner card only');
+same(waitRows(), waitBefore, 'a failed notice writes no wait row for the delegated card');
 """)
 
     def test_the_switch_turned_off_or_the_grant_revoked_while_the_card_is_open_falls_through(self):
