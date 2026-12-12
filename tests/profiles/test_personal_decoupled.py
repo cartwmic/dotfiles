@@ -32,6 +32,8 @@ COORDINATOR_PATHS = re.compile(r"git/coordinator|share/coordinator|\.local/state
 
 # Source files that still name a coordinator path, each with why (other work owns them, or the work profile needs them).
 ALLOWLIST = {
+    # the approval-judge replay reads the coordinator's playbook repo and ledger database as data (personal only); it runs no coordinator code
+    "dot_local/bin/executable_delegation-replay": "reads the coordinator's playbook git history, eval cases and ledger database as data; runs no coordinator code",
     # the NAS backup backs up the coordinator's state and workspace folders; it runs no coordinator code
     "dot_local/share/mac-backup/executable_mac_backup.py": "backs up the coordinator's state and workspace folders as data; runs no coordinator code",
     "dot_local/share/mac-backup/executable_rustic.toml.tmpl": "lists the coordinator's state and workspace folders as backup sources; runs no coordinator code",
