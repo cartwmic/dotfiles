@@ -28,11 +28,16 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
 def old_layer1(lines, terms_path):
-    """A copy of layer 1 as it was on main: every term on every line, no de-duplication, no pre-check."""
+    """Layer 1 as it is on main, its errors included: every term on every line, no de-duplication, no pre-check."""
     terms = []
     for raw in lg.read_list(terms_path, "terms file"):
         if raw.strip() and not raw.lstrip().startswith("#"):
-            terms.append((len(terms) + 1, re.compile(raw, re.I)))
+            try:
+                terms.append((len(terms) + 1, re.compile(raw, re.I)))
+            except re.error as e:
+                raise lg.Block("layer 1", "term %d of the terms file %s is not a valid regex (%s)" % (len(terms) + 1, terms_path, e.msg), 1)
+    if not terms:
+        raise lg.Block("setup", "terms file %s has no terms" % terms_path, 1)
     return ["%s:%d: term %d%s" % (f, n, number, " [commit %s]" % c[:8] if c else "") for f, n, text, c in lines for number, rx in terms if rx.search(text)]
 
 
