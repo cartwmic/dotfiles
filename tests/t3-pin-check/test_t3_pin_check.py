@@ -838,6 +838,64 @@ class OpenPrs(Case):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(self.fake_calls(), [])
 
+    def remote_head(self):
+        return git(self.dir / "dotfiles.git", "rev-parse", "refs/heads/" + branch(NEW)).strip()
+
+    def test_someone_elses_commit_on_the_bump_branch_is_never_overwritten(self):
+        git(self.dotfiles, "switch", "-q", "-c", branch(NEW))
+        (self.dotfiles / "theirs.txt").write_text("another person's work")
+        git(self.dotfiles, "add", "theirs.txt")
+        git(self.dotfiles, "-c", "user.name=them", "-c", "user.email=them@example.test", "commit", "-qm", "their work")
+        git(self.dotfiles, "push", "-q", "origin", branch(NEW))
+        git(self.dotfiles, "switch", "-q", "main")
+        git(self.dotfiles, "branch", "-q", "-D", branch(NEW))
+        theirs = self.remote_head()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("did not make", r.stderr)
+        self.assertEqual(self.remote_head(), theirs, "their commit is still the branch head")
+        self.assertEqual(self.fake_calls(), [], "nothing was filed")
+
+    def test_a_push_to_the_branch_that_lands_first_is_not_overwritten(self):
+        import importlib.util
+        from unittest import mock
+        self.assertEqual(self.run_check("--open-prs").returncode, 0)
+        first = self.remote_head()  # the script's own, recorded
+        prs = json.loads((self.dir / "gh-prs.json").read_text())
+        prs[0]["state"] = "closed"
+        (self.dir / "gh-prs.json").write_text(json.dumps(prs))
+        spec = importlib.util.spec_from_file_location("t3_pin_check_race", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        bare, real, landed = self.dir / "dotfiles.git", mod.git, []
+
+        def racing(repo, *args, **kw):
+            if "push" in args and not landed:  # someone pushes to the branch between the script's look and its push
+                tree = git(bare, "rev-parse", first + "^{tree}").strip()
+                new = git(bare, "-c", "user.name=them", "-c", "user.email=them@example.test", "commit-tree", tree, "-p", first, "-m", "their work").strip()
+                git(bare, "update-ref", "refs/heads/" + branch(NEW), new)
+                landed.append(new)
+            return real(repo, *args, **kw)
+        mod.git = racing
+        cli = ["--open-prs", "--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--coordinator-state", str(self.dir / "no-coordinator")]
+        before = self.fake_calls()
+        with mock.patch.dict(os.environ, self.env):
+            code = mod.main(cli)
+        self.assertTrue(landed, "the push by someone else landed")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.remote_head(), landed[0], "the push that landed first is still the head")
+        self.assertEqual(self.fake_calls(), before, "no second issue, item or run")
+
+    def test_a_replacement_replaces_only_the_closed_bumps_own_head(self):
+        self.assertEqual(self.run_check("--open-prs").returncode, 0)
+        first = self.remote_head()
+        prs = json.loads((self.dir / "gh-prs.json").read_text())
+        prs[0]["state"] = "closed"
+        (self.dir / "gh-prs.json").write_text(json.dumps(prs))
+        self.assertEqual(self.run_check("--open-prs").returncode, 0)
+        self.assertEqual(len(self.creates()), 2, "the replacement PR was opened over the closed bump's own head")
+        self.assertEqual(git(self.dir / "dotfiles.git", "show", "-s", "--format=%an", self.remote_head()).strip(), git(self.dir / "dotfiles.git", "show", "-s", "--format=%an", first).strip())
+
     def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
         # (already covered for the steward order above; this one names the no-state case for the resume rule)
         (self.dir / "gh-prs.json").write_text(json.dumps([{"number": 5, "url": "https://github.com/cartwmic/dotfiles/pull/5", "title": "t3 pin: " + NEW, "headRefName": branch(NEW)}]))

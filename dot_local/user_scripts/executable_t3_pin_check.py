@@ -448,6 +448,20 @@ class Worktree:
         return False
 
 
+def push_bump(path, branch):
+    """Pushes the new commit to origin/<branch> without overwriting anything it cannot prove it made. A branch that is not there is created by a normal push. A branch that is
+    there is replaced only when its head is a commit this script recorded (an earlier bump that was closed), and only if it is still that commit when the push lands
+    (`--force-with-lease` with that exact id). Any other head is someone else's work: the script stops and leaves it."""
+    found = git(path, "ls-remote", "origin", "refs/heads/" + branch).stdout.split()
+    if not found:
+        git(path, "push", "-q", "origin", "HEAD:refs/heads/" + branch)
+        return
+    head, ours = found[0], generated_commits(branch)
+    if ours is None or head not in ours:
+        raise Stop(EXIT_NOT_READ, "origin already has %s at %s, which this script did not make (or cannot show it made); nothing was overwritten. Use or remove that branch, then run again" % (branch, head[:12]))
+    git(path, "push", "-q", "--force-with-lease=refs/heads/%s:%s" % (branch, head), "origin", "HEAD:refs/heads/" + branch)
+
+
 def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_at=None):
     """Commit the edit on t3-pin/<version> in a fresh worktree of origin/main and push it. Returns the branch. A dry run prints the diff and pushes nothing.
     With keep_at the branch stays checked out, clean, in a worktree there (an adopt run needs both); without it the worktree and the local branch are removed."""
@@ -469,9 +483,8 @@ def publish(repo, file, edit, version, sums, title, extra, dry_run=False, keep_a
         git(wt.path, "switch", "-q", "-C", branch)
         git(wt.path, "add", file)
         git(wt.path, "commit", "-q", "-m", title + "\n\n" + extra)
-        if keep_at:
-            record_generated(branch, git(wt.path, "rev-parse", "HEAD").stdout)
-        git(wt.path, "push", "-q", "--force", "origin", "HEAD:refs/heads/" + branch)
+        record_generated(branch, git(wt.path, "rev-parse", "HEAD").stdout)
+        push_bump(wt.path, branch)
         if keep_at:
             wt.keep = True
             return branch
