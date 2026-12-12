@@ -47,6 +47,7 @@ import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
+import { acceptReviews, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -372,10 +373,6 @@ export function adoptPayloadError(p: { adoptBranch?: string; priorRecord?: strin
   if (p.priorRecord !== undefined && !p.priorRecord.trim()) return "priorRecord is blank";
   return null;
 }
-function slugify(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
-}
-
 const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
 
 // The intent-review page (plan-page-readability). The planner writes a four-label `## Summary` at the top of its plan; checkPlanSummary blocks a plan that lacks one, and renderIntentReview builds the page from the run's recorded inputs. Both are pure: no network, no T3.
@@ -1415,7 +1412,8 @@ workflow(
           const name = s(prior?.name);
           const head = s(prior?.head).toLowerCase();
           if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
-          if (!Array.isArray(prior.reviews) || prior.reviews.length === 0 || !prior.reviews.every((r: any) => r && r.verdict === "pass")) return fail("adopt-failed", "priorRecord does not hold a pass from every reviewer");
+          const accepted = acceptReviews(prior); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
+          if (!accepted.ok) return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${accepted.reason}`);
           let slotReal = "";
           try {
             slotReal = fs.realpathSync(changeRecordPath(name));

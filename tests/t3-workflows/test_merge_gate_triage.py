@@ -28,6 +28,16 @@ for v in ALL_PASS["reviews"]:
 ALL_PASS["reviews"][2]["text"] = "VERDICT: pass"
 UNREASONED = copy.deepcopy(TRIAGED)
 UNREASONED["triage"]["dispositions"][1]["reason"] = ""
+MIXED = copy.deepcopy(TRIAGED)
+MIXED["triage"]["dispositions"][1].update({
+    "outcome": "follow-up", "test": "in-intent", "section": "",
+    "scope": "The retry helper predates this change; the race is in code this change does not touch.",
+    "reason": "A slow-disk race is real in the shared retry helper, so it goes to a follow-up rather than this change.",
+    "check": "",
+})
+LONG_TAIL = "LONG_TAIL_MARK"
+LONG = copy.deepcopy(TRIAGED)
+LONG["triage"]["dispositions"][0]["reason"] = "x" * 1600 + " " + LONG_TAIL
 
 PRELUDE_JS = r"""
 const SHARED_PR = 'https://github.com/cartwmic/dotfiles/pull/7';
@@ -44,6 +54,7 @@ const gate = async (rec, answer, prUrl = SHARED_PR) => {
 const lastStatus = () => ghPosts('status').slice(-1)[0];
 const lastComment = () => ghPosts('comment').slice(-1)[0];
 const approve = () => asks.filter((a) => a.name === 'approve-merge');
+const noticesFor = (name, from) => sends().slice(from).filter((x) => x.stdin.includes(`ask "${name}"`)).map((x) => x.stdin);
 """
 
 
@@ -106,6 +117,67 @@ same(title.endsWith('?'), true, 'the all-pass title ends with the question mark'
 same(lastStatus().description, 'change record ok; reviewers passed; check-in passed', 'the all-pass status text is unchanged from 56dfa7f8d');
 const body = lastComment().body;
 if (!body.includes('### gamma: PASS') || body.includes('finding(s) answered') || !body.includes('VERDICT: pass')) fail(`the all-pass comment changed: ${body}`);
+""", ALL_PASS)
+
+
+class MixedDeclineAndFollowUp(unittest.TestCase):
+    def test_the_counts_name_both_outcomes_and_the_card_keeps_both_reasons(self):
+        scenario("triage-mixed", r"""
+const before = sends().length;
+const out = await gate(REC, { choice: 'merge' });
+same([out.merged, out.outcome], [true, 'merged'], 'a declined finding and a follow-up merge after the owner says merge');
+const cards = approve();
+same(cards.length, 1, 'the owner is asked once, on approve-merge');
+const title = cards[0].opts.title;
+const at = title.indexOf(marker);
+if (at < 0) fail(`the card title has no private-reasons marker: ${title}`);
+const header = title.slice(0, at);
+const reasons = title.slice(at);
+if (!header.startsWith('Merge shared PR (squash): ')) fail(`the card header changed: ${header}`);
+if (!header.includes('2 passed, 1 failed with 2 findings (1 declined, 1 follow-up)')) fail(`the card header lacks the mixed counts: ${header}`);
+for (const w of ['declined (useful)', 'lint job in ci.yml already fails', 'follow-up (in-intent', 'predates this change', 'slow-disk race is real']) if (!reasons.includes(w)) fail(`the card lacks ${w}: ${reasons}`);
+const comment = lastComment();
+if (!comment.body.includes('2 passed, 1 failed with 2 findings (1 declined, 1 follow-up)')) fail(`the summary has no mixed counts: ${comment.body}`);
+for (const w of ['lint job', 'SSD', 'predates', 'slow-disk']) if (comment.body.includes(w)) fail(`the public summary leaks ${w}`);
+const st = lastStatus();
+if (st.description.length > 140) fail(`the status is over 140 characters: ${st.description.length}`);
+if (!st.description.includes('(1 declined, 1 follow-up)')) fail(`the status lacks the mixed counts: ${st.description}`);
+const notices = noticesFor('approve-merge', before);
+same(notices.length, 1, 'the Coordinator gets one approve-merge notice');
+if (!notices[0].includes('2 passed, 1 failed with 2 findings (1 declined, 1 follow-up)')) fail(`the notice lacks the counts: ${notices[0]}`);
+for (const w of [marker.trim(), 'lint job', 'SSD', 'predates', 'slow-disk']) if (notices[0].includes(w)) fail(`the Coordinator notice leaks ${w}: ${notices[0]}`);
+""", MIXED)
+
+
+class LongReasonAndCoordinatorNotice(unittest.TestCase):
+    def test_a_reason_over_1500_characters_is_uncut_on_the_card_and_absent_from_every_public_surface(self):
+        scenario("triage-long", r"""
+const before = sends().length;
+const out = await gate(REC, { choice: 'merge' });
+same([out.merged, out.outcome], [true, 'merged'], 'a record with a long reason merges after merge');
+const title = approve()[0].opts.title;
+const reasons = title.slice(title.indexOf(marker));
+if (!reasons.includes('x'.repeat(1600) + ' ' + LONG_TAIL)) fail(`the card cut the long reason: ${reasons.length} characters`);
+const st = lastStatus();
+if (st.description.length > 140) fail(`the status is over 140 characters: ${st.description.length}`);
+if (lastComment().body.includes(LONG_TAIL) || lastStatus().description.includes(LONG_TAIL)) fail('a reason reached a public surface');
+const notices = noticesFor('approve-merge', before);
+same(notices.length, 1, 'the Coordinator gets one approve-merge notice');
+if (notices[0].includes(LONG_TAIL) || notices[0].includes('xxxxxxxxxx')) fail(`the Coordinator notice holds the reason: ${notices[0].length} characters`);
+""", LONG, "const LONG_TAIL = " + json.dumps(LONG_TAIL) + ";\n")
+
+
+class AllPassTitleIsExact(unittest.TestCase):
+    def test_an_all_pass_title_and_notice_are_the_base_text_exactly(self):
+        scenario("triage-allpass-title", r"""
+const before = sends().length;
+const out = await gate(REC, { choice: 'merge' });
+same([out.merged, out.outcome], [true, 'merged'], 'an all-pass record merges after merge');
+const title = approve()[0].opts.title;
+same(title, 'Merge shared PR (squash): Test PR?', 'the all-pass card title is the base title, byte for byte');
+const notices = noticesFor('approve-merge', before);
+same(notices.length, 1, 'the Coordinator gets one approve-merge notice');
+if (!notices[0].includes('Merge shared PR (squash): Test PR?')) fail(`the all-pass notice lost the base title: ${notices[0]}`);
 """, ALL_PASS)
 
 
