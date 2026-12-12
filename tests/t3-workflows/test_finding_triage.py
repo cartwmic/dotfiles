@@ -12,6 +12,8 @@ Uses the same stand-in T3 runtime as test_t3_workflows.py (run_harness) and CHAN
 """
 from __future__ import annotations
 
+import copy
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -19,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_lib import CHANGE_COMMON  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
+from test_merge_gate_triage import scenario  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
@@ -119,6 +122,55 @@ console.log(JSON.stringify({
 }));
 });
 """
+
+
+# The writer's full record for the main case, handed to merge-gate below (the record itself, not a fixture).
+TRIAGE_FULL_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o) => {
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref, i) => ({ ref, outcome: 'declined', test: i === 0 ? 'useful' : 'real', section: '', scope: '', reason: `evidence for finding ${i + 1}`, check: '' })) };
+  },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord: recordOf(r.result) }));
+});
+"""
+
+
+class WriterRecordThroughMergeGate(unittest.TestCase):
+    """Check 4: the record the writer wrote goes into merge-gate. The owner card carries both reasons, Hold stops the merge,
+    and a record with one reason deleted is refused before any card. The adopt priorRecord reader is not run here."""
+
+    def test_the_writer_record_shows_both_reasons_on_the_card_holds_and_refuses_when_one_reason_is_deleted(self):
+        out = run_harness("finding-triage-e2e-writer", TRIAGE_FULL_JS)
+        self.assertEqual(out["outcome"], "completed")
+        rec = out["fullRecord"]
+        self.assertEqual(rec["triage"]["round"], 1)
+        # merge-gate reads the check-in result the way the fixture does (a passed check-in on the reviewed head)
+        rec["checkin"] = {"state": "passed", "head": rec["head"]}
+        rec["planeItem"] = "PROJ-41"
+        missing = copy.deepcopy(rec)
+        missing["triage"]["dispositions"][1]["reason"] = ""
+        scenario("finding-triage-e2e-gate", r"""
+const held = await gate(REC, { choice: 'hold', reason: 'not yet' });
+same([held.merged, held.outcome], [false, 'held:hold'], 'the writer record: Hold stops the merge');
+same(mergeList(), [], 'nothing merged on Hold');
+const cards = approve();
+same(cards.length, 1, 'the owner is asked once');
+const title = cards[0].opts.title;
+const at = title.indexOf(marker);
+if (at < 0) fail(`the card has no private marker: ${title}`);
+for (const w of ['evidence for finding 1', 'evidence for finding 2']) if (!title.slice(at).includes(w)) fail(`the card lacks ${w}: ${title}`);
+const refused = await gate(MISSING, { choice: 'merge' });
+same(refused.merged, false, 'a record with one reason deleted is refused');
+if (!String(refused.outcome).startsWith('blocked: change-record')) fail(`the refusal is not a change-record block: ${refused.outcome}`);
+same(approve().length, 0, 'the refused record never reaches an owner card');
+""", rec, "const MISSING = " + json.dumps(missing) + ";\n")
 
 
 class FindingTriageTests(unittest.TestCase):
