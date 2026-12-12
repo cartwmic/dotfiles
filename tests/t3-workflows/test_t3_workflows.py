@@ -727,11 +727,17 @@ const dlgRun = async (record, mode = 'pass') => {
   const answered = logRows().filter((r) => r.stage === 'ask-owner' && r.outcome === 'ask-answered' && r.run === SPR).pop();
   return { res, asked: asks.map((a) => a.name), answered };
 };
-const inlineIntentRecord = writeRecord({ grant: '56', escalated: false, intentFile: '', intentSha: '', intentText: INTENT, approvedIntentText: INTENT });
+// A full run's record, as AGENT-271 writes it: a saved roster (`expectedReviewers`), a review round and triage, every review passed with no findings, and the PR head the record names.
+const TRIAGED = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tests/t3-workflows/fixtures/finding-triage-record.json'), 'utf8'));
+const passed = (name, over = {}) => ({ name, verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: pass', ...over });
+const ROSTER = TRIAGED.expectedReviewers;
+const FULL = { ...TRIAGED, expectedReviewers: ROSTER, reviews: ROSTER.map((n) => passed(n)), triage: { ...TRIAGED.triage, dispositions: [] }, checkin: { state: 'passed', head: TRIAGED.head }, planeItem: 'WORK-12' };
+setGh({ pr: { headRefOid: TRIAGED.head } });
+const inlineIntentRecord = writeRecord({ ...FULL, grant: '56', escalated: false, intentFile: '', intentSha: '', intentText: INTENT, approvedIntentText: INTENT });
 const inlineRun = await dlgRun(inlineIntentRecord);
 same(inlineRun.asked, ['approve-merge'], 'an inline intent with no intent file: the merge goes to the owner, not the judge');
 same([inlineRun.answered.ask, inlineRun.answered.delegated, inlineRun.answered.fallthrough], ['approve-merge', false, 'unclean'], 'the row says the card was not clean');
-const fileIntentRecord = writeRecord({ grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) });
+const fileIntentRecord = writeRecord({ ...FULL, grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) });
 const fileRun = await dlgRun(fileIntentRecord);
 same(fileRun.asked, ['delegated-approve-merge'], 'a real intent file and no inline text: the merge is offered to the judge');
 same([fileRun.answered.ask, fileRun.answered.delegated, fileRun.answered.fallthrough], ['delegated-approve-merge', true, null], 'the judge answered the delegated card');
@@ -741,22 +747,21 @@ const keepsWithOwner = async (what, record, mode = 'pass') => {
   const run = await dlgRun(record, mode);
   same([run.asked, run.answered.ask, run.answered.delegated, run.answered.fallthrough], [['approve-merge'], 'approve-merge', false, 'unclean'], `${what}: the merge card stays with the owner, not the judge`);
 };
-const dlgBase = { grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) };
+const dlgBase = { ...FULL, grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) };
 await keepsWithOwner('an inline intent text on the record, with an intent file as well', writeRecord({ ...dlgBase, intentText: INTENT }));
 await keepsWithOwner('an approved intent text on the record, with an intent file as well', writeRecord({ ...dlgBase, approvedIntentText: INTENT }));
 await keepsWithOwner('a kit run (the record names one)', writeRecord({ ...dlgBase, kitRun: 'run-1' }));
 await keepsWithOwner('a record that says it was escalated', writeRecord({ ...dlgBase, escalated: true }));
-await keepsWithOwner('a record with no grant', writeRecord({ escalated: false, intentFile, intentSha: dlgBase.intentSha }));
-await keepsWithOwner('a record with no intent file named', writeRecord({ grant: '56', escalated: false }));
-// Every rostered reviewer: the roster is the record's own list (acceptReviews already checks it for a full run's record) or, for a record with none, the seat file's, never a count of two. One passing review does not stand for the pair.
-await keepsWithOwner('only one of the two rostered reviewers has a review (the record has no roster, so the seat file decides)', writeRecord({ ...dlgBase, reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }] }));
-await keepsWithOwner('the same reviewer twice', writeRecord({ ...dlgBase, reviews: [{ name: 'opus', verdict: 'pass', text: 'a' }, { name: 'opus', verdict: 'pass', text: 'b' }] }));
+await keepsWithOwner('a record with no grant', writeRecord({ ...dlgBase, grant: undefined }));
+await keepsWithOwner('a record with no intent file named', writeRecord({ ...dlgBase, intentFile: '', intentSha: '' }));
+// Every rostered reviewer: the roster is the record's own saved list (`expectedReviewers`), never today's seat file and never a count of two. A record with no valid saved roster is never offered to the judge.
+const legacy = { schema: 1, name: 'rec', outcome: 'completed', head: TRIAGED.head, reviews: [{ name: 'opus', verdict: 'pass', text: 'a' }, { name: 'neon', verdict: 'pass', text: 'b' }], checkin: { state: 'passed', head: TRIAGED.head, reason: '' }, planeItem: 'WORK-12', grant: '56', escalated: false, intentFile, intentSha: dlgBase.intentSha };
+await keepsWithOwner('a legacy record with no saved roster: today\'s seat file must not decide an old run', writeRecord(legacy));
+// A saved roster that is empty, repeats a name, lacks a review, or a record with an extra pass or a pass flagged failed: acceptReviews refuses such a record before any card (tests/t3-workflows/test_review_acceptance.py), and `rosterPassed` says false for each (test_ask_owner.py).
 // A switched-off intent check never ran: it is not a pass, so the merge goes to the owner.
 await keepsWithOwner('the intent check is switched off (skipped-off)', writeRecord({ ...dlgBase }), 'skipped-off');
 // a triaged record whose review failed: its triage clears the finding, so the record is accepted, but a review did not pass. The head is the fixture's, so its triage refs match.
-const TRIAGED = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tests/t3-workflows/fixtures/finding-triage-record.json'), 'utf8'));
-setGh({ pr: { headRefOid: TRIAGED.head } });
-await keepsWithOwner('a review that did not pass (a triaged record, its failed review cleared by triage)', writeRecord({ ...TRIAGED, checkin: { state: 'passed', head: TRIAGED.head }, planeItem: 'WORK-12', ...dlgBase }));
+await keepsWithOwner('a review that did not pass (a triaged record, its failed review cleared by triage)', writeRecord({ ...dlgBase, ...TRIAGED, checkin: { state: 'passed', head: TRIAGED.head }, planeItem: 'WORK-12', grant: '56', escalated: false }));
 resetGh();
 script.store.clear();
 if (dlgKeepLedger === undefined) delete process.env.LEDGER_BIN; else process.env.LEDGER_BIN = dlgKeepLedger;

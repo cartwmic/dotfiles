@@ -28,7 +28,6 @@ import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/s
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, rosterPassed, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { acceptReviews } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
-import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -838,8 +837,8 @@ workflow(
           // A kit run never qualifies: its record has no escalation history. An inline intent never qualifies either: it has no intent file, and its text sits on the record
           // (`approvedIntentText`, and `intentText` on an adopt record). The check still runs on that inline text, so a passed check does not rule it out by itself.
           delegate: (() => {
-            // Every reviewer on the run's roster passed. The record's own roster (`expectedReviewers`) when it has one; an adopt record has none, so the seat file's current reviewers.
-            const roster = Array.isArray(record.expectedReviewers) && record.expectedReviewers.length > 0 ? record.expectedReviewers : (() => { try { return loadSeatModels().reviewers.map((r) => r.name); } catch { return []; } })();
+            // Every reviewer on the run's own saved roster (`expectedReviewers`) passed, and no one else. A record with no valid saved roster (a legacy record) is never delegated: today's seat file must not decide an old run, so it goes the owner route.
+            const roster = record.expectedReviewers;
             const reviewsPass = rosterPassed(roster, record.reviews);
             const grant = typeof record.grant === "string" ? record.grant.trim() : "";
             const inlineIntent = [record.approvedIntentText, record.intentText].some((t: unknown) => typeof t === "string" && t.trim() !== "");

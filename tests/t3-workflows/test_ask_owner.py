@@ -967,6 +967,13 @@ same(rp(['opus', 'neon'], [ok('opus')]), false, 'one passing review does not sta
 same(rp(['opus', 'neon'], [ok('opus'), { name: 'neon', verdict: 'fail' }]), false, 'a failing review');
 same(rp(['opus', 'neon'], [ok('opus'), ok('opus')]), false, 'the same reviewer twice is not two reviewers');
 same(rp(['opus'], [ok('opus'), { name: 'astra', verdict: 'fail' }]), false, 'an unrostered review that failed still blocks');
+same(rp(['opus'], [ok('opus'), ok('astra')]), false, 'an extra passing review that is not on the roster');
+same(rp(['opus', 'neon'], [ok('opus'), ok('astra')]), false, 'a pass from someone off the roster does not stand for a rostered reviewer');
+same(rp(['opus', 'opus'], [ok('opus'), ok('opus')]), false, 'a duplicate name on the roster');
+same(rp(['opus', ' opus'], [ok('opus'), ok('opus')]), false, 'a duplicate name on the roster after trimming');
+same(rp(['opus', 'neon'], [ok('opus'), { ...ok('neon'), failed: true }]), false, 'a pass flagged failed');
+same(rp(['opus', 'neon'], [ok('opus'), { ...ok('neon'), invalidDeferral: true }]), false, 'a pass flagged invalidDeferral');
+same(rp(['opus', 'neon'], [ok('opus'), { ...ok('neon'), failed: false, invalidDeferral: false }]), true, 'explicit false flags are fine');
 same(rp([], [ok('opus')]), false, 'an empty roster');
 same(rp(undefined, [ok('opus')]), false, 'no roster');
 same(rp(['opus'], []), false, 'no reviews');

@@ -90,21 +90,24 @@ export function delegateFacts(f: { clean: boolean; grant: string; escalated: boo
 }
 
 /**
- * True when every reviewer on the roster has a review in the list and every review in the list passed. A roster that is empty, not a list of names, or a reviews list that is
- * missing a rostered reviewer gives false, so one passing reviewer never stands for the pair the seat file asks for. The roster is the run's own, never a count of two. Pure.
+ * True when the reviews are exactly the roster and every one passed: each rostered reviewer has one review, there is no other review, no name repeats (in the roster or the reviews), and no
+ * review is flagged `failed` or `invalidDeferral` (a pass that was later failed). A roster that is empty or not a list of names gives false, so one passing reviewer never stands for the
+ * pair the seat file asks for. The roster is the run's own, never a count of two. Pure.
  */
 export function rosterPassed(roster: unknown, reviews: unknown): boolean {
   if (!Array.isArray(roster) || roster.length === 0 || !roster.every((n) => typeof n === "string" && n.trim() !== "")) return false;
-  if (!Array.isArray(reviews) || reviews.length === 0) return false;
-  const verdicts = new Map<string, string>();
+  const names = roster.map((n: string) => n.trim());
+  if (new Set(names).size !== names.length) return false;
+  if (!Array.isArray(reviews) || reviews.length !== names.length) return false;
+  const seen = new Set<string>();
   for (const r of reviews) {
     if (!r || typeof r !== "object" || typeof (r as any).name !== "string") return false;
     const name = String((r as any).name).trim();
-    if (verdicts.has(name)) return false;
-    verdicts.set(name, String((r as any).verdict ?? ""));
+    if (!names.includes(name) || seen.has(name)) return false;
+    seen.add(name);
+    if ((r as any).verdict !== "pass" || (r as any).failed === true || (r as any).invalidDeferral === true) return false;
   }
-  if (![...verdicts.values()].every((v) => v === "pass")) return false;
-  return roster.every((n: string) => verdicts.get(n.trim()) === "pass");
+  return true;
 }
 
 /** The choices of a delegated card: the owner's choices minus `stop` and `hold`, plus `escalate`; every choice needs a reason. Pure. */
