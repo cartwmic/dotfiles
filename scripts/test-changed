@@ -256,5 +256,144 @@ def main(argv):
     return code
 
 
+PLAIN_USAGE = "usage: scripts/test-changed --plain [--slow] [BASE]   |   scripts/test-changed --commands FOLDER..."
+# Pool suites that need a tool scripts/ci-suite does not set up (ci-linux.sh installs it): run by the full check only.
+NEEDS_FULL_SETUP = ("tests/agent-desktop",)
+
+
+def ci_par_groups(runner_text):
+    """[(folder, [ci-par args])] for each folder the first ci-par call of ci-linux.sh runs in its pool, in the order the call gives them. A flag
+    (--per-test, --split N) goes with the folder after it. A folder dealt to shards is not here (ci_commands() keeps it apart)."""
+    groups, pending, shards, found = [], [], False, False
+    for line in runner_text.replace("\\\n", " ").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or found:
+            continue
+        try:
+            tokens = shlex.split(line.split("||", 1)[0].split("&")[0], comments=True)
+        except ValueError:
+            continue
+        if "scripts/ci-par.py" not in tokens:
+            continue
+        found = True
+        args = tokens[tokens.index("scripts/ci-par.py") + 1:]
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--per-test":
+                pending.append(a)
+            elif a == "--split":
+                pending += [a, args[i + 1]]
+                i += 1
+            elif a == "--shards":
+                shards = True
+                i += 1
+            elif a in ("--hold-file", "--hold"):
+                i += 1
+            elif shards:
+                shards, pending = False, []
+            else:
+                groups.append((a.split(":", 1)[0], pending + [a]))
+                pending = []
+            i += 1
+    return groups
+
+
+def plain_refuse(record, started, reason, paths, detail=""):
+    """The one refusal line (exit 2, stdout empty). The log row says why too."""
+    print("refused: %s%s" % (reason, " " + paths[0] if paths else ""), file=sys.stderr)
+    for path in paths[1:]:
+        print("  also %s: %s" % (reason, path), file=sys.stderr)
+    if detail:
+        print("test-changed: %s" % detail, file=sys.stderr)
+    record.update(outcome="refused", reason=reason, reason_paths=paths, exit=2, seconds=round(time.time() - started, 1))
+    log_run(record)
+    return 2
+
+
+def plain_run(base, slow):
+    """--plain: stdout is the suite folders to run, one per line. Anything it cannot answer with a few suites refuses (exit 2, stdout empty)."""
+    started = time.time()
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "plain", "slow": slow, "base": base}
+    try:
+        record["head"] = git("rev-parse", "HEAD").strip()
+        changed = changed_files(base)
+        runner_text = (ROOT / "scripts/ci-linux.sh").read_text()
+    except (subprocess.CalledProcessError, OSError) as e:
+        return plain_refuse(record, started, "error", [], "cannot read the change or scripts/ci-linux.sh against %s: %s" % (base, e))
+    record["changed"] = changed
+    suites, apart = ci_commands(runner_text)
+    folders, why, unplaced = select(changed, suites, apart)
+    shared, unmapped = refusals(changed, unplaced)
+    if shared:
+        return plain_refuse(record, started, "shared", shared)
+    if unmapped:
+        return plain_refuse(record, started, "unmapped", unmapped)
+    if not folders:
+        return plain_refuse(record, started, "empty", [])
+    only = [f for f in folders if f in apart or f in NEEDS_FULL_SETUP]
+    if only:
+        return plain_refuse(record, started, "only-full", only)
+    seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
+    t3_changed = any(p.startswith("dot_t3/workflows/") for p in changed)
+    slow_found = [f for f in folders if seconds.get(f, 0) > SLOW_OVER and not slow and not (f == "tests/t3-workflows" and t3_changed)]
+    run = [f for f in folders if f not in slow_found]
+    kept = []
+    if not run:   # skipping them would empty stdout: keep them all
+        run, kept, slow_found = folders, slow_found, []
+    unmeasured = [f for f in run if f in suites and f not in seconds]
+    for f in slow_found:
+        print("slow-skipped: %s (%d s)" % (f, seconds[f]), file=sys.stderr)
+    for f in kept:
+        print("slow-kept: %s" % f, file=sys.stderr)
+    for f in unmeasured:
+        print("unmeasured: %s" % f, file=sys.stderr)
+    for f in run:
+        print(f)
+    record.update(outcome="selected", exit=0, selected=run, skipped_slow=slow_found, slow_kept=kept, unmeasured=unmeasured,
+                  seconds=round(time.time() - started, 1))
+    log_run(record)
+    return 0
+
+
+def commands_mode(folders):
+    """--commands FOLDER...: one `folder<TAB>command` line per ci-par argument group ci-linux.sh gives the folder, in ci-linux.sh's order. The command is
+    scripts/ci-suite with each argument quoted, so the shell passes a glob such as test_*.py through unexpanded. Read-only: no log row."""
+    if not folders:
+        print(PLAIN_USAGE, file=sys.stderr)
+        return 2
+    runner_text = (ROOT / "scripts/ci-linux.sh").read_text()
+    suites, apart = ci_commands(runner_text)
+    groups = ci_par_groups(runner_text)
+    for folder in folders:
+        if folder in NEEDS_FULL_SETUP:
+            print("refused: only-full %s" % folder, file=sys.stderr)
+            return 2
+        if folder not in suites:
+            print("refused: not-pool %s" % folder, file=sys.stderr)
+            return 2
+    for folder in folders:
+        for name, args in groups:
+            if name == folder:
+                print("%s\t%s" % (folder, "scripts/ci-suite " + " ".join(shlex.quote(a) for a in args)))
+    return 0
+
+
+def plain_main(argv):
+    flags = {a for a in argv if a.startswith("-")}
+    positional = [a for a in argv if not a.startswith("-")]
+    if "--commands" in argv:
+        if flags != {"--commands"}:
+            print(PLAIN_USAGE, file=sys.stderr)
+            return 2
+        return commands_mode(positional)
+    if flags - {"--plain", "--slow"} or "--plain" not in argv or len(positional) > 1:
+        print(PLAIN_USAGE, file=sys.stderr)
+        return 2
+    return plain_run(positional[0] if positional else "origin/main", "--slow" in argv)
+
+
 if __name__ == "__main__":
+    if "--plain" in sys.argv[1:] or "--commands" in sys.argv[1:]:
+        sys.exit(plain_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
