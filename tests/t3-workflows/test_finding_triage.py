@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_lib import CHANGE_COMMON, MODELS  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
+from test_t3_workflows import ADOPT_FIXTURE  # noqa: E402
 from test_merge_gate_triage import PRELUDE_JS, scenario  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
@@ -563,6 +564,7 @@ class FindingTriageTests(unittest.TestCase):
 BOTH_READERS_TAIL_JS = r"""
 const rec=recordOf(r.result);
 same(rec.reviews.length,3,'three votes');
+if(!rec.checkin||rec.checkin.state!=='passed'||String(rec.checkin.head).toLowerCase()!==rec.head.toLowerCase()) fail('the writer record holds no passed check-in at its head before the overwrite');
 rec.checkin={state:'passed',head:rec.head};
 rec.planeItem='PROJ-41';
 const good=await gate(rec,{choice:'hold',reason:'test'});
@@ -573,6 +575,7 @@ for(const reason of reasons) if(!title.includes(reason))fail('a reason is missin
 const bad=JSON.parse(JSON.stringify(rec));
 bad.triage.dispositions[1].reason='';
 const refused=await gate(bad,{choice:'hold'});
+const gateRow=logRows().find(x=>x.workflow==='merge-gate' && x.outcome==='blocked' && String(x.detail).startsWith('change-record: '));
 same(approve().length,0,'no card for the refused record');
 same(mergeList(),[],'nothing merged');
 reset();
@@ -581,7 +584,7 @@ fs.writeFileSync(prior,JSON.stringify(bad));
 const ad=await runAsync('change',changePayload(repo,{bar:'shared',adoptBranch:r.result.branch,priorRecord:prior,planeItem:p.planeItem}));
 const row=logRows().find(x=>x.stage==='load-prior-record' && x.outcome==='adopt-failed');
 if(!row) fail('the adopt reader wrote no refusal row');
-console.log(JSON.stringify({writer:r.result.outcome,votes:rec.reviews.map(v=>v.verdict),reasonsOnCard:reasons.length,gate:good.outcome,missingReasonGate:refused.outcome,adoptOutcome:ad.result.outcome,missingReasonAdopt:String(row.detail),adoptAgentCalls:ad.calls.length}));
+console.log(JSON.stringify({writer:r.result.outcome,votes:rec.reviews.map(v=>v.verdict),reasonsOnCard:reasons.length,gate:good.outcome,missingReasonGate:refused.outcome,missingReasonGateDetail:gateRow?String(gateRow.detail):'',adoptOutcome:ad.result.outcome,missingReasonAdopt:String(row.detail),adoptAgentCalls:ad.calls.length}));
 });
 """
 
@@ -605,9 +608,12 @@ class ThreeReviewersBothReaders(unittest.TestCase):
         self.assertEqual(sorted(out["votes"]), ["fail", "pass", "pass"])
         self.assertEqual(out["reasonsOnCard"], 2)
         self.assertEqual(out["gate"], "held:hold")
+        # both consumers refuse the same blank reason, and each says why in the same words (review-acceptance.ts)
         self.assertTrue(out["missingReasonGate"].startswith("blocked: change-record"), out["missingReasonGate"])
+        self.assertIn("declined needs a reason with its evidence", out["missingReasonGateDetail"])
         self.assertEqual(out["adoptOutcome"], "adopt-failed")
-        self.assertIn("pass from every reviewer", out["missingReasonAdopt"])
+        self.assertTrue(out["missingReasonAdopt"].startswith("priorRecord does not hold a pass from every reviewer: "), out["missingReasonAdopt"])
+        self.assertIn("declined needs a reason with its evidence", out["missingReasonAdopt"])
         self.assertEqual(out["adoptAgentCalls"], 0)
 
 
@@ -939,6 +945,446 @@ class AFailedReviewerTurnTakesThePlainRepairPath(unittest.TestCase):
         self.assertEqual([s for s in out["stages"] if "triage" in s], [])
         self.assertIn("reviewer-failed", out["stages"])
         self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+
+
+# The owner card's private part starts at this marker (privateReasonsMarker in ask-owner.ts). Everything before it is the public part.
+MARKER = "\n--- private reasons (not for notices) ---\n"
+CONTINUE_WITH_NOTE = {"choice": "continue", "note": "NOTE-ONCE"}
+CONTINUE = {"choice": "continue", "note": ""}
+ABORT = {"choice": "abort"}
+
+
+# A later assessment that is unresolved or malformed, reached through a stop or an expired budget. Round 1 changes the tree. Round 2 is assessed read-only and comes back unresolved or malformed. The first decision is the stop card
+# (the judge says churn) or the budget card (the judge says progress and the budget is spent). An incomplete repair on the same commit
+# follows each Continue, and it reaches its own next decision.
+LATER_ASSESS_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+__PREP__
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+const briefs = [];
+const decisions = __DECISIONS__;
+let asked = 0;
+script.answer = (name) => (/^repair-(stop|budget)-review/.test(name) ? decisions[asked++] : 'approve');
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'diff-review-opus': PASS,
+  'diff-review-neon-f1': FAIL,
+  'diff-review-opus-f1': PASS,
+  'fix-review-f1': (n, o, ctx) => {
+    briefs.push({ name: 'fix-review-f1', brief: o.brief });
+    writes('b.txt')(n, o, ctx);
+    return { dispositions: refsOf(o.brief).map((ref, i) => (i === 0
+      ? { ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'b.txt is written' }
+      : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence for the second finding', check: '' })) };
+  },
+  'assess-review-r2': (n, o) => { briefs.push({ name: 'assess-review-r2', brief: o.brief }); return __ASSESS__; },
+  'fix-review-f2': (n, o) => { briefs.push({ name: 'fix-review-f2', brief: o.brief }); return { dispositions: refsOf(o.brief).map((ref, i) => (i === 0
+    ? { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' }
+    : { ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: 'a real fix is needed', check: '' })) }; },
+  'fix-review-f3': (n, o) => { briefs.push({ name: 'fix-review-f3', brief: o.brief }); return { dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: 'still a real fix is needed', check: '' })) }; },
+  'fix-review-f4': () => { throw new Error('no edit may run after an Abort'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  cards: asks.filter((a) => /^repair-(stop|budget)-review/.test(a.name)).map((a) => ({ name: a.name, title: a.opts.title })),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => [x.phase, x.attempt, x.outcome]),
+  judgeCalls: churnInputs().length,
+  briefs,
+}));
+});
+"""
+
+LATER_PREP = {
+    "stop": "setChurnDefault('churn');",
+    "budget": "process.env.CHANGE_REPAIR_BUDGET_MS = '1';\nqueueChurn('progress');\nsetChurnDefault('churn');",
+}
+LATER_ASSESS = {
+    "unresolved": "{ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: 'a real fix is needed: the guard is missing', check: '' })) }",
+    "malformed": "{ dispositions: 'not a list' }",
+}
+
+# The mixed case with the judge and the budget both forced: round 2 clears, so neither is consulted for that round.
+MIXED_FORCED_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+__PREP__
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'diff-review-neon-f1': FAIL,
+  'diff-review-opus': PASS,
+  'diff-review-opus-f1': PASS,
+  'fix-review-f1': (n, o, ctx) => {
+    writes('b.txt')(n, o, ctx);
+    return { dispositions: refsOf(o.brief).map((ref, i) => (i === 0
+      ? { ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the new file is written and the check runs' }
+      : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence for the second finding', check: '' })) };
+  },
+  'assess-review-r2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'the check already runs in verify', check: '' })) }),
+  'fix-review-f2': () => { throw new Error('no second edit may run after a clearing assessment'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+const rec = r.result.outcome === 'completed' ? recordOf(r.result) : null;
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  endRows: endRows(p.name),
+  judgeCalls: churnInputs().length,
+  stopCards: asks.filter((a) => /^repair-(stop|budget)-review/.test(a.name)).map((a) => a.name),
+  budgetStepRan: Object.keys(script.journal).some((k) => k.startsWith('budget-')),
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => [x.phase, x.attempt, x.outcome]),
+  triageRound: rec && rec.triage ? rec.triage.round : null,
+}));
+});
+"""
+
+
+class LaterAssessmentStopsOrBudgetsThenContinueOrAbort(unittest.TestCase):
+    CASES = [
+        ("unresolved", "stop", [CONTINUE_WITH_NOTE, ABORT]),
+        ("unresolved", "stop", [ABORT]),
+        ("unresolved", "stop", [CONTINUE_WITH_NOTE, CONTINUE, ABORT]),
+        ("unresolved", "budget", [CONTINUE_WITH_NOTE, ABORT]),
+        ("unresolved", "budget", [ABORT]),
+        ("malformed", "stop", [CONTINUE_WITH_NOTE, ABORT]),
+        ("malformed", "stop", [ABORT]),
+        ("malformed", "budget", [CONTINUE_WITH_NOTE, ABORT]),
+        ("malformed", "budget", [ABORT]),
+    ]
+
+    def test_each_case_asks_once_per_decision_and_repeats_no_assessment_or_review(self):
+        for kind, path, decisions in self.CASES:
+            label = f"{kind}-{path}-" + "-".join(d["choice"] for d in decisions)
+            with self.subTest(case=label):
+                js = LATER_ASSESS_JS.replace("__PREP__", LATER_PREP[path]).replace("__ASSESS__", LATER_ASSESS[kind]).replace("__DECISIONS__", json.dumps(decisions))
+                self._assert_case(run_harness("finding-triage-later-" + label, js), kind, path, decisions)
+
+    def _assert_case(self, out, kind, path, decisions):
+        n = len(decisions)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual(out["endRows"], ["review-failed"])
+        calls = out["calls"]
+        # one assessment, one review of each reviewer: no assessment or review repeats after a decision
+        self.assertEqual([c for c in calls if c.startswith("assess")], ["assess-review-r2"])
+        self.assertEqual(sorted(c for c in calls if c.startswith("diff-review")), ["diff-review-neon", "diff-review-neon-f1", "diff-review-opus", "diff-review-opus-f1"])
+        # one builder edit per decision that said Continue, and no edit after an Abort
+        self.assertEqual([c for c in calls if c.startswith("fix-")], [f"fix-review-f{k}" for k in range(1, n + 1)])
+        # each decision is its own card, and the next one is a distinct name
+        first = "repair-stop-review-r2" if path == "stop" else "repair-budget-review-f1"
+        self.assertEqual([c["name"] for c in out["cards"]], [first] + [f"repair-stop-review-nochange-n{k}" for k in range(2, n + 1)])
+        # the judge is asked once before each decision
+        self.assertEqual(out["judgeCalls"], n)
+        self.assertEqual(out["triageRows"], [["fix", 1, "changed"], ["assess", 2, "incomplete" if kind == "unresolved" else "reply-failed"]] + [["fix", k, "incomplete"] for k in range(2, n + 1)])
+        # the owner's note reaches the one repair it was given for, and no other brief
+        self.assertEqual([b["name"] for b in out["briefs"] if "NOTE-ONCE" in b["brief"]], ["fix-review-f2"] if n > 1 else [])
+        briefs = {}
+        for b in out["briefs"]:
+            briefs.setdefault(b["name"], []).append(b["brief"])
+        # tagged, non-binding history: the assessment sees the round-1 attempt; each later repair and each private card sees its predecessors
+        self.assertIn("Earlier attempts (non-binding", briefs["assess-review-r2"][0])
+        self.assertRegex(briefs["assess-review-r2"][0], r"- fix 1 at [0-9a-f]{12} \(review round 1\): changed")
+        for c in out["cards"]:
+            public, _, private = c["title"].partition(MARKER)
+            self.assertNotIn("Earlier attempts", public)
+            self.assertIn("Earlier attempts (non-binding", private)
+            self.assertRegex(private, r"- assess 2 at [0-9a-f]{12} \(review round 2\): (incomplete|reply-failed)")
+        if n > 1:
+            self.assertRegex(briefs["fix-review-f2"][0], r"- assess 2 at [0-9a-f]{12} \(review round 2\): (incomplete|reply-failed)")
+            self.assertRegex(briefs["fix-review-f2"][0], r"- fix 1 at [0-9a-f]{12} \(review round 1\): changed")
+            for c in out["cards"][1:]:
+                self.assertRegex(c["title"].partition(MARKER)[2], r"- fix 2 at [0-9a-f]{12} \(review round 2\): incomplete")
+        if n > 2:
+            self.assertRegex(briefs["fix-review-f3"][0], r"- fix 2 at [0-9a-f]{12} \(review round 2\): incomplete")
+
+
+class MixedRoundWithForcedChurnOrExpiredBudgetSkipsTheJudge(unittest.TestCase):
+    def test_a_cleared_later_assessment_consults_neither_the_judge_nor_the_budget(self):
+        for label, prep in [
+            ("forced-churn", "setChurnDefault('churn');"),
+            ("expired-budget", "process.env.CHANGE_REPAIR_BUDGET_MS = '1';\nsetChurnDefault('progress');"),
+        ]:
+            with self.subTest(case=label):
+                out = run_harness(f"finding-triage-mixed-{label}", MIXED_FORCED_JS.replace("__PREP__", prep))
+                self.assertEqual(out["outcome"], "completed")
+                self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+                self.assertEqual([c for c in out["calls"] if c.startswith("assess")], ["assess-review-r2"])
+                self.assertEqual(out["judgeCalls"], 0)
+                self.assertFalse(out["budgetStepRan"])
+                self.assertEqual(out["stopCards"], [])
+                self.assertEqual(out["triageRows"], [["fix", 1, "changed"], ["assess", 2, "cleared"]])
+                self.assertEqual(out["triageRound"], 2)
+
+
+# A closed, missing or malformed deferral beside a finding: the reviewer's fail is an invalid deferral, so the repair is the plain one.
+# No triage brief, no triage rows and no assessment; the builder's edit is followed by a fresh review of the new commit.
+DEFERRAL_PLAIN_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+__SETUP__
+const briefs = [];
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [{ key: '__KEY__', text: 'a later change' }] },
+  'fix-review-f1': (n, o, ctx) => { briefs.push({ name: n, brief: o.brief }); writes('b.txt')(n, o, ctx); return 'built b.txt'; },
+  'assess-review-r2': () => { throw new Error('a plain repair never assesses'); },
+  'fix-review-f2': () => { throw new Error('one plain repair is enough'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+const rows = logRows().filter((x) => x.run === p.name);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  briefs: briefs.map((b) => ({ name: b.name, triage: b.brief.includes('finding-triage.md') })),
+  triageStages: [...new Set(rows.map((x) => x.stage))].filter((s) => /triage/.test(String(s))),
+  deferRows: rows.filter((x) => x.stage === 'review-deferrals').map((x) => ({ outcome: x.outcome, reviewer: x.reviewer, reasons: x.reasons })),
+}));
+});
+"""
+
+# An adopt run whose reviewer fails with a declinable finding: adopt never repairs or assesses, so nothing is edited and no record is written.
+ADOPT_FINDING_JS = ADOPT_FIXTURE + r"""
+runScenario(async () => {
+scripted({
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] },
+  'fix-review-f1': () => { throw new Error('an adopt run never edits'); },
+  'assess-review-r1': () => { throw new Error('an adopt run never assesses'); },
+});
+const p = changePayload(repo, { bar: 'shared', ownerIntent: 'ADOPT-INTENT-SENTINEL', adoptBranch: 'feat' });
+const r = await runAsync('change', p);
+dropWorktree(repo, r.result);
+const rows = logRows().filter((x) => x.run === p.name);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  recordWritten: fs.existsSync(recordFileFor(p.name)),
+  triageStages: [...new Set(rows.map((x) => x.stage))].filter((s) => /triage/.test(String(s))),
+  adoptReviews: rows.filter((x) => x.stage === 'adopt').map((x) => x.reviews.map((v) => [v.name, v.verdict])),
+}));
+});
+"""
+
+# An unchanged, unsettled reply with the judge at progress and the budget not spent: no card, the next repair runs, and the review is not repeated.
+WITHIN_BUDGET_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+queueChurn('progress');
+setChurnDefault('churn');
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'fix-review-f1': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: 'a real fix is needed', check: '' })) }),
+  'fix-review-f2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' })) }),
+  'fix-review-f3': () => { throw new Error('the second repair already settled every finding'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  cards: asks.filter((a) => /^repair-/.test(a.name)).map((a) => a.name),
+  budgetStepRan: 'budget-review-nochange-f1' in script.journal,
+  judgeCalls: churnInputs().length,
+  triageRows: logRows().filter((x) => x.run === p.name && x.stage === 'review-triage').map((x) => [x.phase, x.attempt, x.outcome]),
+}));
+});
+"""
+
+
+class DeferralsBesideAFindingStayOnThePlainRepair(unittest.TestCase):
+    CASES = [
+        ("closed", "WORK-77", "setPlaneItem('WORK-77', { state: 'Done', group: 'completed' });", "defer-closed"),
+        ("missing", "WORK-88", "setPlaneState({ missing: ['WORK-88'] });", "defer-plane-key"),
+        ("malformed", "nope", "", "defer-malformed"),
+    ]
+
+    def test_a_closed_missing_or_malformed_deferral_takes_the_plain_repair_with_no_triage(self):
+        for label, key, setup, reason in self.CASES:
+            with self.subTest(case=label):
+                js = DEFERRAL_PLAIN_JS.replace("__SETUP__", setup).replace("__KEY__", key)
+                out = run_harness(f"finding-triage-deferral-{label}", js)
+                self.assertEqual(out["outcome"], "completed")
+                self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+                self.assertFalse([c for c in out["calls"] if c.startswith("assess")])
+                self.assertEqual(sorted(c for c in out["calls"] if c.startswith("diff-review")), ["diff-review-neon", "diff-review-neon-f1", "diff-review-opus", "diff-review-opus-f1"])
+                self.assertEqual(out["briefs"], [{"name": "fix-review-f1", "triage": False}])
+                self.assertEqual(out["triageStages"], [])
+                self.assertEqual(out["deferRows"], [{"outcome": "refused", "reviewer": "neon", "reasons": [reason]}])
+
+
+class AdoptRefusesAFailedReviewWithAFindingAndEditsNothing(unittest.TestCase):
+    def test_an_adopt_run_with_a_declinable_finding_and_a_failed_vote_ends_review_failed_with_no_edit_and_no_record(self):
+        out = run_harness("finding-triage-adopt-finding", ADOPT_FINDING_JS)
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertEqual([c for c in out["calls"] if c.startswith(("fix-", "assess"))], [])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("diff-review")), ["diff-review-neon", "diff-review-opus"])
+        self.assertEqual(out["adoptReviews"], [[["opus", "pass"], ["neon", "fail"]]])
+
+
+class ProgressAfterAnUnchangedReplyUsesTheBudgetOnlyWhenItIsSpent(unittest.TestCase):
+    def test_progress_inside_the_budget_runs_the_next_repair_with_no_card_and_no_repeated_review(self):
+        out = run_harness("finding-triage-within-budget", WITHIN_BUDGET_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1", "fix-review-f2"])
+        self.assertEqual(sorted(c for c in out["calls"] if c.startswith("diff-review")), ["diff-review-neon", "diff-review-opus"])
+        self.assertEqual(out["cards"], [])
+        self.assertEqual(out["judgeCalls"], 1)
+        self.assertTrue(out["budgetStepRan"])
+        self.assertEqual(out["triageRows"], [["fix", 1, "incomplete"], ["fix", 2, "cleared"]])
+
+
+# Personal bar, a follow-up and a decline with a long private reason, after one unchanged reply that needed an owner card.
+# The run-end notice and Plane see counts only; the card carries the reasons after the marker; the notice for the card has no prefix and no reason.
+PERSONAL_NOTICE_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FU = 'FU-SHORT-MARK: this predates the change';
+const LONG = 'L'.repeat(1600) + ' LONG-TAIL-MARK';
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+const decisions = [{ choice: 'continue', note: '' }];
+let asked = 0;
+script.answer = (name) => (/^repair-(stop|budget)-review/.test(name) ? decisions[asked++] : 'approve');
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  'fix-review-f1': (n, o) => {
+    const refs = refsOf(o.brief);
+    return { dispositions: [
+      { ref: refs[0], outcome: 'follow-up', test: 'in-intent', section: '', scope: 'predates this change', reason: FU, check: '' },
+      { ref: refs[1], outcome: 'unresolved', test: '', section: '', scope: '', reason: 'a real fix is needed', check: '' },
+    ] };
+  },
+  'fix-review-f2': (n, o) => {
+    const refs = refsOf(o.brief);
+    return { dispositions: [
+      { ref: refs[0], outcome: 'follow-up', test: 'in-intent', section: '', scope: 'predates this change', reason: FU, check: '' },
+      { ref: refs[1], outcome: 'declined', test: 'real', section: '', scope: '', reason: LONG, check: '' },
+    ] };
+  },
+  'fix-review-f3': () => { throw new Error('no third edit after the card was answered'); },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  summary: r.result.summary,
+  planeComments: planeTexts(p.planeItem),
+  runEndNotices: sends().map((x) => x.stdin).filter((s) => s.includes(' ended: ')),
+  stopNotices: sends().map((x) => x.stdin).filter((s) => s.includes('ask "repair-stop-review-nochange-n1"')),
+  stopCards: asks.filter((a) => a.name === 'repair-stop-review-nochange-n1').map((a) => a.opts.title),
+}));
+});
+"""
+
+
+class PersonalBarNoticeAndPlaneCarryCountsAndNoReason(unittest.TestCase):
+    LEAKS = ("FU-SHORT-MARK", "LONG-TAIL-MARK", "L" * 48, "private reasons")
+
+    def test_the_summary_keeps_the_reasons_and_the_notices_and_plane_keep_only_counts(self):
+        out = run_harness("finding-triage-personal-notice", PERSONAL_NOTICE_JS)
+        self.assertEqual(out["outcome"], "completed")
+        summary = out["summary"]
+        # the counts and the record path open the summary; the marker follows inside 600 characters
+        self.assertLess(summary.index(MARKER), 600)
+        self.assertIn("1 declined, 1 follow-up", summary[:600])
+        self.assertIn("Change record:", summary[:600])
+        # the full result keeps both reasons, uncut, after the marker
+        private = summary[summary.index(MARKER):]
+        self.assertIn("FU-SHORT-MARK: this predates the change", private)
+        self.assertIn("L" * 1600 + " LONG-TAIL-MARK", private)
+        # Plane: one completion comment, counts only
+        completed = [c for c in out["planeComments"] if ": completed: " in c]
+        self.assertEqual(len(completed), 1)
+        self.assertIn("1 declined, 1 follow-up", completed[0])
+        for comment in out["planeComments"]:
+            for leak in self.LEAKS:
+                self.assertNotIn(leak, comment)
+        # the run-end notice: one, counts and the record path only
+        self.assertEqual(len(out["runEndNotices"]), 1)
+        notice = out["runEndNotices"][0]
+        self.assertIn("1 declined, 1 follow-up", notice)
+        self.assertIn("Change record:", notice)
+        for leak in self.LEAKS:
+            self.assertNotIn(leak, notice)
+        # the stop card: the public title is the same text the Coordinator gets, with no agent prefix in the notice; the reasons stay on the card
+        self.assertEqual(len(out["stopCards"]), 1)
+        card = out["stopCards"][0]
+        self.assertTrue(card.startswith("Agent gate, not yours: "), card[:80])
+        self.assertIn("FU-SHORT-MARK", card[card.index(MARKER):])
+        self.assertEqual(len(out["stopNotices"]), 1)
+        notice = out["stopNotices"][0]
+        self.assertIn('waiting on the owner (ask "repair-stop-review-nochange-n1")', notice)
+        self.assertNotIn("Agent gate, not yours", notice)
+        self.assertNotIn("Earlier attempts", notice)
+        for leak in ("FU-SHORT-MARK", "a real fix is needed", "LONG-TAIL-MARK"):
+            self.assertNotIn(leak, notice)
+
+
+# Edits to the tree a verify command leaves behind, with a name that has a space and a newline, and new and deleted tracked or untracked paths.
+# Each decline reply moves the tree, so the commit goes to a fresh review and never clears the reviewed commit.
+ODD_LEFTOVER_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const helper = path.join(tmpRoot, 'mk-leftovers.js');
+fs.writeFileSync(helper, [
+  "const fs = require('fs'); const path = require('path');",
+  "const mk = (rel, text) => { const p = path.join(process.cwd(), rel); if (!fs.existsSync(p)) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); } };",
+  "mk('verify dir/cache one.txt', 'cache\\n');",
+  "mk('odd\\nname.txt', 'odd\\n');",
+].join('\n') + '\n');
+const MODE = __MODE__;
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] };
+const refsOf = (brief) => [...brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+scripted({
+  implement: writes('a.txt'),
+  'diff-review-neon': FAIL,
+  'fix-review-f1': (n, o, ctx) => {
+    const dir = ctx.worktreePath;
+    const edits = {
+      'edit-space': () => fs.appendFileSync(path.join(dir, 'verify dir', 'cache one.txt'), 'edited\n'),
+      'edit-newline': () => fs.appendFileSync(path.join(dir, 'odd\nname.txt'), 'edited\n'),
+      'new-newline': () => { fs.mkdirSync(path.join(dir, 'new dir'), { recursive: true }); fs.writeFileSync(path.join(dir, 'new dir', 'new\nfile.txt'), 'x\n'); },
+      'deleted-tracked': () => fs.unlinkSync(path.join(dir, 'README.md')),
+    };
+    edits[MODE]();
+    return { dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' })) };
+  },
+});
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT', verifyCommand: `${process.execPath} ${helper}` });
+const r = await done(p);
+const rec = r.result.outcome === 'completed' ? recordOf(r.result) : null;
+const rows = logRows().filter((x) => x.run === p.name);
+console.log(JSON.stringify({
+  outcome: r.result.outcome,
+  calls: r.calls.map((c) => c.name),
+  triageRows: rows.filter((x) => x.stage === 'review-triage').map((x) => [x.phase, x.attempt, x.outcome, x.head]),
+  recordHead: rec ? rec.head : null,
+}));
+});
+"""
+
+
+class ChangedOrNewPathsNeverClearTheReviewedCommit(unittest.TestCase):
+    MODES = ["edit-space", "edit-newline", "new-newline", "deleted-tracked"]
+
+    def test_each_tree_change_by_a_decline_reply_goes_to_a_fresh_review_not_a_clearance(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                out = run_harness(f"finding-triage-odd-{mode}", ODD_LEFTOVER_JS.replace("__MODE__", json.dumps(mode)))
+                self.assertEqual(out["outcome"], "completed")
+                self.assertEqual(out["triageRows"][0][:3], ["fix", 1, "changed"])
+                self.assertIn("diff-review-neon-f1", out["calls"])
+                self.assertFalse([c for c in out["calls"] if c.startswith("assess")])
+                self.assertNotEqual(out["recordHead"], out["triageRows"][0][3])
 
 
 if __name__ == "__main__":
