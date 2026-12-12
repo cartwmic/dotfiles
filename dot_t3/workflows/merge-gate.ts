@@ -466,13 +466,15 @@ workflow(
     kitRun?: { id: string; database?: string; config?: string };
     intentFile?: string;
     planeItem?: string;
-  }) {
+  }, run?: { id: string }) {
     const prRef = { project: payload.project, url: payload.prUrl };
     const method = payload.mergeMethod ?? "squash";
     const pr = parsePr(payload.prUrl);
 
     // The Coordinator thread comes first: every ask and the run's end are told to it. No thread id ends the run before anything is posted to GitHub (`notify-thread-failed`, which the watchdog counts as a failure).
-    const owner: OwnerCtx = { run: payload.prUrl, threadId: "", threadSource: "none" };
+    // T3's run id (`run.id`) for the rows; the grant and the escalation flag are set on `owner` once the record is read (see approve-merge).
+    const t3RunId = run?.id ? String(run.id) : undefined;
+    const owner: OwnerCtx = { run: payload.prUrl, threadId: "", threadSource: "none", t3RunId };
     const finish = (result: { merged: boolean; outcome: string; prUrl: string }) =>
       Effect.gen(function* () {
         yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${result.merged ? "merged" : "not merged"}: ${result.prUrl}` });
@@ -745,6 +747,8 @@ workflow(
     // A named file that does not exist blocks (it used to be skipped). The file's existence is read inside the step, so a durable replay reads the recorded result, not the disk.
     const gateIntentFile = payload.intentFile?.trim() || rec.intentFile;
     const kitIntentText = typeof record.intentText === "string" ? record.intentText : "";
+    // The check's outcome, for the judge's clean fact at approve-merge ("passed" only when the check ran and passed).
+    let checkPlanOutcome = "";
     if (gateIntentFile || kitIntentText) {
       const intentFile = gateIntentFile;
       const intent = yield* step(
@@ -777,6 +781,7 @@ workflow(
       if (intent.outcome === "missing") {
         return yield* blockWith("intent-file-missing", intent.detail);
       }
+      checkPlanOutcome = intent.outcome;
       if (isIntentRefusal(intent)) {
         return yield* blockWith("plan-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "plan-blocked");
       }
@@ -826,6 +831,15 @@ workflow(
             { value: "merge", description: `Checks passed (${prInfo.detail}) — ${method} and merge now` },
             { value: "hold", description: "Hold merge for changes", requireReason: true },
           ],
+          // Clean (the stage-2 design): a completed change record with both reviews passed, a check-in not signed off, no overrides, not escalated, a grant, and the intent check passed.
+          // A kit run and an inline intent never qualify: a kit run's record has no escalation history, and an inline intent's check does not run (see check-plan above).
+          delegate: (() => {
+            const reviewsPass = Array.isArray(record.reviews) && record.reviews.length > 0 && record.reviews.every((r: any) => r && r.verdict === "pass");
+            const grant = typeof record.grant === "string" ? record.grant.trim() : "";
+            const clean = record.outcome === "completed" && reviewsPass && record.checkin?.state !== "signed-off" && !record.intentOverride && !record.closeoutOverride && record.escalated === false && grant !== "" && !record.kitRun && !payload.kitRun && checkPlanOutcome === "passed";
+            owner.delegation = { grant: grant || null, isEscalated: () => record.escalated !== false, markEscalated: () => {} };
+            return { clean, grant, escalated: record.escalated !== false, inputs: { prUrl: payload.prUrl, changeRecord: payload.changeRecord ?? "", intentFile: gateIntentFile || "", recordHasIntentText: Boolean(record.approvedIntentText), reviews: Array.isArray(record.reviews) ? record.reviews.map((r: any) => ({ name: r?.name, verdict: r?.verdict })) : [] } };
+          })(),
         },
         owner,
       );

@@ -27,6 +27,84 @@ export interface OwnerCtx {
   threadId: string;
   /** Where the id came from: payload, env, file or none. */
   threadSource: string;
+  /** T3's id for the run (`run.id`); null when the engine gives none. Every ask-answered row carries it. */
+  t3RunId?: string;
+  /**
+   * Per-run standing-delegation state, built once per run (never shared between runs). `grant` is the run's ledger grant id or null. `isEscalated` says a card of this run already went to
+   * Michael; `markEscalated` sets it. Both are called only after a journaled step returns, so a replay rebuilds the flag from the journal.
+   */
+  delegation?: { grant: string | null; isEscalated: () => boolean; markEscalated: () => void };
+}
+
+/** The store key of the standing-delegation switch. Only the exact value "on" turns delegation on; absent or any other value is off. */
+const SWITCH_KEY = "standing-delegation";
+
+/** The facts a card's caller passes to `askOwner` to offer it to the judge. See the stage-2 design (approval judge). */
+export interface DelegateOpts {
+  /** The caller's clean fact: no blockers, reviews and the intent check passed, no earlier escalation. False means the card stays with Michael. */
+  clean: boolean;
+  /** The ledger grant id (digits), or "" when the work has no grant. */
+  grant: string;
+  /** True when an earlier card of this run already went to Michael. */
+  escalated: boolean;
+  /** Where the judge's inputs live for this gate (paths, links, findings). Put on the delegated card's data. */
+  inputs: Record<string, unknown>;
+}
+
+const LEDGER_TIMEOUT_MS = 15_000;
+
+/** The ledger binary, as ci-main-status resolves it: LEDGER_BIN, else $COORDINATOR_STATE_DIR/pane-bin/ledger when it exists, else `ledger` on PATH, else ~/.local/share/coordinator/pane-bin/ledger. */
+export function ledgerBin(): string {
+  if (process.env.LEDGER_BIN) return process.env.LEDGER_BIN;
+  const stateDir = process.env.COORDINATOR_STATE_DIR;
+  if (stateDir && fs.existsSync(path.join(stateDir, "pane-bin", "ledger"))) return path.join(stateDir, "pane-bin", "ledger");
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    const file = path.join(dir, "ledger");
+    try {
+      if (fs.statSync(file).isFile() && (fs.statSync(file).mode & 0o111) !== 0) return file;
+    } catch {
+      // not here
+    }
+  }
+  return path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger");
+}
+
+/** The status word of `ledger show grant N` (its first `[word]`), or "" when there is none. The exit code is not read: a revoked grant exits 0 and prints [revoked]. Pure. */
+export function parseGrantStatus(stdout: string): string {
+  const m = /\[([a-z-]+)\]/.exec(String(stdout));
+  return m ? m[1] : "";
+}
+
+/** The first fact that fails before a card may be offered, or "" when all hold. Pure. The switch and the grant status are read by the caller, in that order. */
+export function delegateFacts(f: { clean: boolean; grant: string; escalated: boolean; routed: boolean }): string {
+  if (!f.clean) return "unclean";
+  if (!/^[0-9]+$/.test(f.grant)) return "no grant";
+  if (f.escalated) return "escalated";
+  if (!f.routed) return "no delegated route";
+  return "";
+}
+
+/** The choices of a delegated card: the owner's choices minus `stop` and `hold`, plus `escalate`; every choice needs a reason. Pure. */
+export function deriveDelegatedChoices(choices: unknown): Array<{ value: string; description?: string; requireReason: true }> {
+  const out: Array<{ value: string; description?: string; requireReason: true }> = [];
+  for (const c of Array.isArray(choices) ? choices : []) {
+    const value = typeof c === "string" ? c : String((c as any)?.value ?? "");
+    if (!value || value === "stop" || value === "hold" || value === "escalate") continue;
+    const description = c && typeof c === "object" && (c as any).description ? String((c as any).description) : "";
+    out.push({ value, ...(description ? { description } : {}), requireReason: true });
+  }
+  out.push({ value: "escalate", description: "Escalate to Michael: the judge is not sure, or the work is outside the grant. Your reason goes to him.", requireReason: true });
+  return out;
+}
+
+/** Null when the judge's answer may be used; else the fallthrough text. Pure. */
+export function validateDelegatedAnswer(answer: { choice: string; reason: string } | null, choices: Array<{ value: string }>): string | null {
+  if (!answer) return "no answer";
+  if (!choices.some((c) => c.value === answer.choice)) return "choice not allowed";
+  if (answer.choice === "escalate") return "judge escalate";
+  if (!String(answer.reason).trim()) return "empty reason";
+  return null;
 }
 
 function stateDir(): string {
@@ -334,6 +412,47 @@ export function runEndNoticeText(workflow: string, run: string, r: { outcome: st
   ].join("\n");
 }
 
+/** The ask name prefix of a delegated card: `delegated-<gate>`. Its mover row is in gate-movers.json. */
+const DELEGATED_PREFIX = "delegated-";
+
+/** The options askOwner takes. `delegate` is stripped before the card is opened. */
+export interface AskBase {
+  title: string;
+  links?: Array<{ label: string; url: string }>;
+  choices?: unknown;
+  timeout?: string;
+  kind?: string;
+  data?: unknown;
+  notify?: boolean;
+}
+export interface AskOpts extends AskBase {
+  delegate?: DelegateOpts;
+}
+
+/** The text of the notice that a delegated card is waiting. The judge's procedure is in the skill, not here. */
+export function delegatedNoticeText(name: string, grant: string): string {
+  return `Delegated gate \`${name}\` under grant ${grant}: start one fresh judge per \`~/.claude/skills/judging-delegated-gates/SKILL.md\` and answer with \`decision-answer\`.`;
+}
+
+/** The answer's fields for an ask-answered row: the choice ("timeout" when none), T3's raw answeredBy label, and the reason (first 200 characters). */
+function answerFields(answer: any): { choice: string; answeredByLabel: string; reason: string } {
+  const v = answer && answer._tag === "Some" ? answer.value : null;
+  return {
+    choice: v ? String(v.choice ?? "") : "timeout",
+    answeredByLabel: v && typeof v.answeredBy === "string" ? v.answeredBy : "",
+    reason: v ? String(v.reason ?? "").slice(0, 200) : "",
+  };
+}
+
+/** "" when the grant is active; else the fallthrough text (`grant unavailable`, `grant unknown`, `grant <status>`). Reads the ledger's text, not its exit code, except that a missing binary is unavailable. */
+async function grantStatusFact(run: OwnerRunner, grant: string): Promise<string> {
+  const res = await run(ledgerBin(), ["show", "grant", grant], { timeout: LEDGER_TIMEOUT_MS });
+  if (res.code === null) return "grant unavailable";
+  const status = parseGrantStatus(res.stdout);
+  if (status === "active") return "";
+  return status ? `grant ${status}` : "grant unknown";
+}
+
 export interface GateMoverRow {
   suffix: string;
   mover: "owner" | "agent" | "card";
@@ -405,9 +524,10 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
   // `notify: false` (default true) skips the notice to the Coordinator thread: a workflow the Coordinator itself started and whose card it opens itself has nobody to wake. The notice step, its name and
   // its journal stay, and the `ask-notified` row is still written (`notified: false`, `notifyOff: true`) because the watchdog counts a paused run as a wait only when that row exists. No notify-skipped or
   // notify-failed row is written and the title gets no `NOT NOTIFIED:` prefix. `notify` is never passed on to `T3.ask`.
-  const askOwner = (name: string, opts: { title: string; links?: Array<{ label: string; url: string }>; choices?: unknown; timeout?: string; kind?: string; data?: unknown; notify?: boolean }, ctx: OwnerCtx) =>
+  // The owner card: the notice to the lead's thread, the card for Michael, the answer row. `fallthrough` is why a delegated card did not answer (null when none was offered); it is logged on the row.
+  const ownerCard = (name: string, opts: AskOpts, ctx: OwnerCtx, fallthrough: string | null) =>
     Effect.gen(function* () {
-      const { notify, ...askBase } = opts;
+      const { notify, delegate: _delegate, ...askBase } = opts;
       const notifyOn = notify !== false;
       const notice = yield* step(
         `notify-${name}`,
@@ -457,12 +577,127 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
         `log-ask-${name}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          const given = answer && answer._tag === "Some" ? String(answer.value?.choice ?? "") : "timeout";
-          row(ctx, "ask-answered", { ask: name, choice: given, waitMs: Math.max(0, Date.now() - notice.startedAtMs) });
+          row(ctx, "ask-answered", {
+            ask: name,
+            ...answerFields(answer),
+            t3RunId: ctx.t3RunId ?? null,
+            answeredBy: "owner",
+            grant: ctx.delegation?.grant ?? null,
+            delegated: false,
+            fallthrough,
+            waitMs: Math.max(0, Date.now() - notice.startedAtMs),
+          });
           return { ok: true };
         }),
       );
+      // With a grant, Michael's answer to a card that is not an agent gate, while the switch is on, escalates the run: its later cards stay with him. The switch is read in a journaled step.
+      if (ctx.delegation?.grant && notice.mover !== "agent" && answer && answer._tag === "Some") {
+        const sw = yield* step(
+          `owner-switch-${name}`,
+          { returns: Schema.Struct({ on: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const entry = yield* T3.store.entry(SWITCH_KEY, Schema.Unknown).get;
+            return { on: Boolean(entry && entry._tag === "Some" && entry.value === "on") };
+          }),
+        );
+        if (sw.on) ctx.delegation.markEscalated();
+      }
       return answer;
+    });
+
+  // The delegated attempt for one card. Checks in one journaled step (the switch first, so it is read whatever the run's state), then the notice to the Coordinator thread, the card
+  // `delegated-<name>`, the recheck, and its row. `asked` is true once the card was opened: a judge's rejected answer then escalates the run.
+  const delegatedCard = (name: string, askBase: AskBase, delegate: DelegateOpts, ctx: OwnerCtx) =>
+    Effect.gen(function* () {
+      const delegatedName = `${DELEGATED_PREFIX}${name}`;
+      const check = yield* step(
+        `delegate-check-${name}`,
+        { returns: Schema.Struct({ fallthrough: Schema.String, startedAtMs: Schema.Number }) },
+        Effect.gen(function* () {
+          const startedAtMs = Date.now();
+          const entry = yield* T3.store.entry(SWITCH_KEY, Schema.Unknown).get;
+          if (!(entry && entry._tag === "Some" && entry.value === "on")) return { fallthrough: "switch off", startedAtMs };
+          const routed = gateMover(delegatedName, loadGateMovers(gateMoversPath())) !== null;
+          const fact = delegateFacts({ clean: delegate.clean, grant: delegate.grant, escalated: delegate.escalated || (ctx.delegation?.isEscalated() ?? false), routed });
+          if (fact) return { fallthrough: fact, startedAtMs };
+          return { fallthrough: yield* Effect.promise(() => grantStatusFact(runCommand, delegate.grant)), startedAtMs };
+        }),
+      );
+      if (check.fallthrough) return { accepted: false, asked: false, fallthrough: check.fallthrough, answer: null as any };
+
+      const notice = yield* step(
+        `notify-delegated-${name}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          const target = readThreadId(undefined);
+          if (!target.threadId) {
+            row(ctx, "notify-failed", { ask: delegatedName, detail: "no Coordinator thread id" });
+            return { ok: false, detail: "no Coordinator thread id" };
+          }
+          const res = yield* Effect.promise(() => sendToThread(runCommand, target.threadId, delegatedNoticeText(name, delegate.grant)));
+          if (!res.ok) row(ctx, "notify-failed", { ask: delegatedName, detail: res.detail, ...retryFields(res) });
+          return { ok: res.ok, detail: res.detail };
+        }),
+      );
+      if (!notice.ok) return { accepted: false, asked: false, fallthrough: "notice failed", answer: null as any };
+
+      const choices = deriveDelegatedChoices(askBase.choices);
+      const card = {
+        title: `Delegated under grant ${delegate.grant}: read the grant words with \`ledger show grant ${delegate.grant}\`\n${askBase.title}`,
+        ...(askBase.links ? { links: askBase.links } : {}),
+        choices,
+        ...(askBase.timeout !== undefined ? { timeout: askBase.timeout } : {}),
+        data: { grant: delegate.grant, gate: name, ownerChoices: askBase.choices ?? null, inputs: delegate.inputs },
+      };
+      const answer = yield* T3.ask(delegatedName, card);
+
+      const recheck = yield* step(
+        `delegate-recheck-${name}`,
+        { returns: Schema.Struct({ fallthrough: Schema.String }) },
+        Effect.gen(function* () {
+          const value = answer && answer._tag === "Some" ? answer.value : null;
+          const bad = validateDelegatedAnswer(value ? { choice: String(value.choice ?? ""), reason: String(value.reason ?? "") } : null, choices);
+          if (bad) return { fallthrough: bad };
+          const entry = yield* T3.store.entry(SWITCH_KEY, Schema.Unknown).get;
+          if (!(entry && entry._tag === "Some" && entry.value === "on")) return { fallthrough: "switch off after answer" };
+          const status = yield* Effect.promise(() => grantStatusFact(runCommand, delegate.grant));
+          return { fallthrough: status ? `${status} after answer` : "" };
+        }),
+      );
+      const accepted = recheck.fallthrough === "";
+      const fallthrough = accepted ? null : recheck.fallthrough;
+      yield* step(
+        `log-ask-delegated-${name}`,
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          row(ctx, "ask-answered", {
+            ask: delegatedName,
+            ...answerFields(answer),
+            t3RunId: ctx.t3RunId ?? null,
+            answeredBy: accepted ? "judge" : "judge-rejected",
+            grant: delegate.grant,
+            delegated: true,
+            fallthrough,
+            waitMs: Math.max(0, Date.now() - check.startedAtMs),
+          });
+          return { ok: true };
+        }),
+      );
+      return { accepted, asked: true, fallthrough, answer };
+    });
+
+  /** Asks the owner. With `opts.delegate`, first offers the card to the judge (see delegatedCard); a card the judge does not settle falls through to the owner card, unchanged. */
+  const askOwner = (name: string, opts: AskOpts, ctx: OwnerCtx) =>
+    Effect.gen(function* () {
+      let fallthrough: string | null = null;
+      if (opts.delegate) {
+        const d = yield* delegatedCard(name, opts, opts.delegate, ctx);
+        if (d.accepted) return d.answer;
+        fallthrough = d.fallthrough;
+        // A card that was opened and not settled by the judge: the run stays with Michael from here on. The flag is set after the journaled rows, so a replay sets it too.
+        if (d.asked) ctx.delegation?.markEscalated();
+      }
+      return yield* ownerCard(name, opts, ctx, fallthrough);
     });
 
   const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }) =>

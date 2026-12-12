@@ -1104,6 +1104,7 @@ workflow(
       slices: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String, goal: Schema.String }))),
       adoptBranch: Schema.optionalKey(Schema.String), // #1580: adopt this existing local branch (no plan, no build; the same reviews and record for its head)
       priorRecord: Schema.optionalKey(Schema.String), // an earlier completed change record whose approved intent an adopt run inherits
+      grant: Schema.optionalKey(Schema.String), // a ledger grant id (digits) for this work; with the standing-delegation switch on, the judge may answer its gate cards (ask-owner.ts `delegate`). Set by hand by the lead until switch-on
     }),
     returns: Schema.Struct({
       name: Schema.String,
@@ -1138,6 +1139,7 @@ workflow(
     slices?: SliceSpec[];
     adoptBranch?: string;
     priorRecord?: string;
+    grant?: string;
   }, run?: { id: string }) {
     const repoPath = payload.projectPath || payload.project;
     // #1580: an adopt run starts from an existing branch and skips explore, plan, plan review and build. A payload without the adopt keys is a normal run, unchanged.
@@ -1161,7 +1163,10 @@ workflow(
     const t3RunId = run?.id ? String(run.id) : undefined;
 
     // The Coordinator thread comes first, before any agent starts: every ask and the run's end are told to it. No thread id ends the run (`notify-thread-failed`, which the watchdog counts as a failure).
-    const owner: OwnerCtx = { run: payload.name, threadId: "", threadSource: "none" };
+    // A run-level flag: once Michael answers a card of this run that a judge could have answered, the run stays with him (ask-owner.ts `delegation`). It is set after a journaled step returns, so a replay rebuilds it.
+    let delegationEscalated = false;
+    const grantId = payload.grant?.trim() ?? "";
+    const owner: OwnerCtx = { run: payload.name, threadId: "", threadSource: "none", t3RunId, delegation: { grant: grantId || null, isEscalated: () => delegationEscalated, markEscalated: () => { delegationEscalated = true; } } };
     // Every way the run can end goes through here, so the notice is sent once and never skipped. A notice that cannot be delivered is logged and the real result is still returned.
     // The Plane claim of this run, set by the `plane-start` step (a replay sets it again from the journaled result). Every way out passes `finish`, which closes the claim: a run that does not complete puts
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
@@ -2364,6 +2369,13 @@ workflow(
               { value: "revise", description: "Needs changes: your reason goes to the planner for another round (comments on the page are not sent to it)", requireReason: true },
               { value: "stop", description: "Stop the run" },
             ],
+            // Clean: no blockers, no override, both reviewers passed, the intent check passed, and no earlier card of the run went to Michael.
+            delegate: {
+              clean: blockers.length === 0 && !intentOverride && lastRound.replies.length > 0 && lastRound.replies.every((r) => r.verdict === "pass") && agentCheckOutcome === "passed",
+              grant: grantId,
+              escalated: delegationEscalated,
+              inputs: { intentFile: vouchFile || "", ownerIntentText: ownerIntentText || "", plan: artifact.path, planUrl: artifact.url || "", reviewWhere, verdictLine },
+            },
           },
           owner,
         );
@@ -2762,6 +2774,8 @@ workflow(
               { value: "approve", description: "Run the check-in, verify and both diff reviews on this head, then record it" },
               { value: "stop", description: "Stop: nothing is reviewed or recorded" },
             ],
+            // Adopt intent never goes to the judge in stage 2: its reviews run after this card, so "clean" cannot be true here (the design's open decision, option a).
+            delegate: { clean: false, grant: grantId, escalated: delegationEscalated, inputs: {} },
           },
           owner,
         );
@@ -3901,6 +3915,8 @@ workflow(
             intentOverride,
             closeoutFile,
             closeoutShartifactId,
+            grant: grantId || null,
+            escalated: delegationEscalated,
             agentReports: { count: agentReports.count, lines: agentReports.lines },
             closeoutOverride,
             intentShartifactId: artifact.id,

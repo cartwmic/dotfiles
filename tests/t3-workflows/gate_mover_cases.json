@@ -28,6 +28,13 @@
     { "name": "decision2", "key": null, "mover": null, "pageBacked": null },
     { "name": "repair-stop-gaps-rx", "key": null, "mover": null, "pageBacked": null },
     { "name": "repair-budget-", "key": null, "mover": null, "pageBacked": null },
-    { "name": "unknown-ask", "key": null, "mover": null, "pageBacked": null }
+    { "name": "unknown-ask", "key": null, "mover": null, "pageBacked": null },
+    { "name": "delegated-approve-plan", "key": "delegated-approve-plan", "mover": "agent", "pageBacked": true },
+    { "name": "delegated-approve-plan-o1", "key": "delegated-approve-plan", "mover": "agent", "pageBacked": true },
+    { "name": "delegated-approve-merge", "key": "delegated-approve-merge", "mover": "agent", "pageBacked": true },
+    { "name": "delegated-approve-adopt-intent", "key": null, "mover": null, "pageBacked": null },
+    { "name": "delegated-approve-merge-o1", "key": null, "mover": null, "pageBacked": null },
+    { "name": "delegated-approve-plan-x", "key": null, "mover": null, "pageBacked": null },
+    { "name": "delegated-decision", "key": null, "mover": null, "pageBacked": null }
   ]
 }

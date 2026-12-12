@@ -854,5 +854,180 @@ script.replayJournal = null;
 """)
 
 
+
+# The standing-delegation tests: the fake ledger records each call; LEDGER_OUT / LEDGER_CODE are its text and exit code (read at each spawn, so a test can change them between calls).
+DELEGATE_SETUP = r"""
+resetAll();
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const fakeLedger = () => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, 'fake-ledger-'));
+  const bin = path.join(dir, 'ledger');
+  const log = path.join(dir, 'calls.txt');
+  fs.writeFileSync(bin, '#!/bin/sh\necho "$@" >> "' + log + '"\nprintf "%s" "$LEDGER_OUT"\nexit "${LEDGER_CODE:-0}"\n', { mode: 0o755 });
+  return { bin, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
+};
+const L = fakeLedger();
+process.env.LEDGER_BIN = L.bin;
+process.env.LEDGER_OUT = '[active]';
+process.env.LEDGER_CODE = '0';
+const setSwitch = (v) => { script.store.clear(); if (v !== undefined) script.store.set('standing-delegation', v); };
+const ownerOpts = { title: 'Approve plan?', links: [{ label: 'Plan', url: 'https://example.test/plan' }], choices: [{ value: 'approve', description: 'go' }, { value: 'revise', requireReason: true }, { value: 'stop' }] };
+const delegate = (over) => ({ clean: true, grant: '56', escalated: false, inputs: { plan: 'p.md' }, ...over });
+const esc = { flag: false };
+const ctxE = { ...ctx, t3RunId: 'T1', delegation: { grant: '56', isEscalated: () => esc.flag, markEscalated: () => { esc.flag = true; } } };
+const answered = () => wrapperRows().filter((r) => r.outcome === 'ask-answered');
+"""
+
+
+class DelegatedAsk(unittest.TestCase):
+    def test_switch_off_absent_or_any_other_value_opens_the_owner_card_unchanged_with_no_ledger_call(self):
+        scenario("delegate-switch-off", DELEGATE_SETUP + r"""
+for (const v of [undefined, 'off', 'ON', 'on ']) {
+  asks.length = 0; setSendMode('ok'); L.calls(); setSwitch(v);
+  script.answer = () => ({ choice: 'approve', reason: '' });
+  await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctx); });
+  same(asks.map((a) => a.name), ['approve-plan'], 'switch ' + v + ': only the owner card opens');
+  same(asks[0].opts.title, ownerOpts.title, 'switch ' + v + ': the title is unchanged');
+  same(L.calls(), [], 'switch ' + v + ': no ledger call');
+  const row = answered().pop();
+  same([row.answeredBy, row.delegated, row.fallthrough], ['owner', false, 'switch off'], 'switch ' + v + ': the row says why');
+}
+""")
+
+    def test_unclean_runs_and_any_false_fact_fall_through_before_the_ledger_is_read(self):
+        scenario("delegate-facts", DELEGATE_SETUP + r"""
+setSwitch('on');
+const cases = [[{ clean: false }, 'unclean'], [{ grant: '' }, 'no grant'], [{ grant: 'abc' }, 'no grant'], [{ escalated: true }, 'escalated']];
+for (const [over, want] of cases) {
+  asks.length = 0; L.calls();
+  await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate(over) }, ctxE); });
+  same(asks.map((a) => a.name), ['approve-plan'], want + ': the owner card only');
+  same(answered().pop().fallthrough, want, want + ': the row says why');
+  same(L.calls(), [], want + ': no ledger call');
+}
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, { ...ctx, delegation: { grant: '56', isEscalated: () => true, markEscalated: () => {} } }); });
+same(answered().pop().fallthrough, 'escalated', 'a run already escalated stays with Michael');
+""")
+
+    def test_a_judge_go_on_a_clean_granted_card_answers_it_and_the_row_says_judge(self):
+        scenario("delegate-go", DELEGATE_SETUP + r"""
+setSwitch('on'); esc.flag = false;
+script.answer = (n) => (n === 'delegated-approve-plan' ? { choice: 'approve', reason: 'Matches grant 56: the plan is in scope.' } : { choice: 'approve', reason: '' });
+const answer = await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+same(asks.map((a) => a.name), ['delegated-approve-plan'], 'the delegated card only');
+same(answer._tag === 'Some' ? answer.value.choice : '', 'approve', 'the judge answer is the answer');
+same(L.calls(), ['show grant 56', 'show grant 56'], 'the grant is read before the card and again after the answer');
+const sent = sends();
+same(sent.length, 1, 'one notice, to the Coordinator thread');
+same(sent[0].args, ['thread', 'send', 'coord-thread', '-'], 'the notice goes to the Coordinator');
+if (!sent[0].stdin.includes('Delegated gate `approve-plan` under grant 56')) fail('the notice lacks the delegated text: ' + sent[0].stdin);
+const card = asks[0].opts;
+same(card.title.split('\n')[0], 'Delegated under grant 56: read the grant words with `ledger show grant 56`', 'first line of the card');
+same(card.links, ownerOpts.links, 'the owner card links are kept');
+same(card.choices.map((c) => c.value), ['approve', 'revise', 'escalate'], 'stop is dropped and escalate added');
+same(card.choices.every((c) => c.requireReason === true), true, 'every choice needs a reason');
+same([card.data.grant, card.data.gate, card.data.inputs.plan], ['56', 'approve-plan', 'p.md'], 'the card data names the grant, the gate and the inputs');
+same(esc.flag, false, 'a judge go does not escalate the run');
+const row = answered().pop();
+same([row.ask, row.answeredBy, row.fallthrough, row.delegated, row.grant, row.t3RunId], ['delegated-approve-plan', 'judge', null, true, '56', 'T1'], 'the row');
+same(row.reason, 'Matches grant 56: the plan is in scope.', 'the reason is on the row');
+""")
+
+    def test_a_judge_escalate_or_a_bad_answer_falls_through_to_the_owner_card_and_escalates_the_run(self):
+        scenario("delegate-fallthrough", DELEGATE_SETUP + r"""
+setSwitch('on');
+const bad = [[{ choice: 'escalate', reason: 'judge error: timeout' }, 'judge escalate'], [{ choice: 'approve', reason: '  ' }, 'empty reason'], [{ choice: 'stop', reason: 'no' }, 'choice not allowed']];
+for (const [judge, want] of bad) {
+  asks.length = 0; esc.flag = false;
+  script.answer = (n) => (n === 'delegated-approve-plan' ? judge : { choice: 'approve', reason: '' });
+  const answer = await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+  same(asks.map((a) => a.name), ['delegated-approve-plan', 'approve-plan'], want + ': the owner card opens after the delegated one');
+  same(answer._tag, 'Some', want + ': Michael answers the owner card');
+  const rows = answered().slice(-2);
+  same(rows.map((r) => [r.ask, r.answeredBy, r.fallthrough, r.delegated]), [['delegated-approve-plan', 'judge-rejected', want, true], ['approve-plan', 'owner', want, false]], want + ': two rows');
+  same(esc.flag, true, want + ': the run is escalated');
+}
+""")
+
+    def test_a_revoked_or_unknown_grant_or_a_missing_ledger_falls_through_before_the_card(self):
+        scenario("delegate-grant", DELEGATE_SETUP + r"""
+setSwitch('on');
+const cases = [['[revoked]', '0', 'grant revoked'], ['', '1', 'grant unknown']];
+for (const [out, code, want] of cases) {
+  asks.length = 0; esc.flag = false; process.env.LEDGER_OUT = out; process.env.LEDGER_CODE = code;
+  await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+  same(asks.map((a) => a.name), ['approve-plan'], want + ': the owner card only');
+  same(answered().pop().fallthrough, want, want);
+}
+process.env.LEDGER_OUT = '[active]'; process.env.LEDGER_CODE = '0';
+const keepBin = process.env.LEDGER_BIN; process.env.LEDGER_BIN = '/nonexistent/ledger-for-test';
+asks.length = 0; esc.flag = false;
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+same(answered().pop().fallthrough, 'grant unavailable', 'a missing ledger binary');
+same(asks.map((a) => a.name), ['approve-plan'], 'a missing ledger binary: the owner card only');
+process.env.LEDGER_BIN = keepBin;
+""")
+
+    def test_no_coordinator_thread_or_a_silent_judge_keeps_the_card_with_michael(self):
+        scenario("delegate-notice-silent", DELEGATE_SETUP + r"""
+setSwitch('on');
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+asks.length = 0;
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+same(asks.map((a) => a.name), ['approve-plan'], 'no Coordinator id: the owner card only');
+same(answered().pop().fallthrough, 'notice failed', 'no Coordinator id: notice failed');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+asks.length = 0; esc.flag = false;
+script.timeoutAsks = new Set(['delegated-approve-plan']);
+const silent = await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+script.timeoutAsks = new Set();
+same(asks.map((a) => a.name), ['delegated-approve-plan', 'approve-plan'], 'a silent judge: the owner card follows');
+same(silent._tag, 'Some', 'the owner answers after the silent judge');
+""")
+
+    def test_the_switch_turned_off_or_the_grant_revoked_while_the_card_is_open_falls_through(self):
+        scenario("delegate-recheck", DELEGATE_SETUP + r"""
+setSwitch('on');
+script.answer = (n) => (n === 'delegated-approve-plan' ? { choice: 'approve', reason: 'ok' } : { choice: 'approve', reason: '' });
+script.beforeAsk = (n) => { if (n === 'delegated-approve-plan') script.store.set('standing-delegation', 'off'); };
+asks.length = 0;
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+same(answered()[0].fallthrough, 'switch off after answer', 'switch turned off');
+script.beforeAsk = (n) => { if (n === 'delegated-approve-plan') process.env.LEDGER_OUT = '[revoked]'; };
+setSwitch('on'); asks.length = 0; esc.flag = false;
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+script.beforeAsk = null; process.env.LEDGER_OUT = '[active]';
+same(answered().pop().fallthrough, 'grant revoked after answer', 'grant revoked after the answer');
+same(answered().filter((r) => r.delegated).pop().answeredBy, 'judge-rejected', 'the row says the judge was rejected');
+""")
+
+    def test_michael_answering_an_owner_card_escalates_a_granted_run_but_an_agent_gate_does_not(self):
+        scenario("delegate-escalation", DELEGATE_SETUP + r"""
+setSwitch('on'); esc.flag = false;
+await probe(function* () { return yield* ao.askOwner('repair-stop-gaps-r1', { title: 'Repair stop', choices: [] }, ctxE); });
+same(esc.flag, false, 'an agent gate answer does not escalate');
+setSwitch('off'); esc.flag = false;
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts }, ctxE); });
+same(esc.flag, false, 'switch off: an owner answer does not escalate');
+setSwitch('on');
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts }, ctxE); });
+same(esc.flag, true, 'switch on: Michael answering an owner card escalates the run');
+same(aoMod.deriveDelegatedChoices([{ value: 'approve' }, { value: 'stop' }, { value: 'hold' }]).map((c) => c.value), ['approve', 'escalate'], 'choice derivation');
+same(aoMod.validateDelegatedAnswer({ choice: 'approve', reason: 'ok' }, [{ value: 'approve' }, { value: 'escalate' }]), null, 'a good answer is accepted');
+same(aoMod.parseGrantStatus('Grant 56 [revoked] by Michael'), 'revoked', 'status word');
+""")
+
+    def test_a_delegated_merge_card_names_its_inputs_and_the_row_carries_the_t3_run_id(self):
+        scenario("delegate-merge-card", DELEGATE_SETUP + r"""
+setSwitch('on');
+script.answer = (n) => (n === 'delegated-approve-merge' ? { choice: 'merge', reason: 'grant 56 covers this merge' } : { choice: 'merge', reason: '' });
+const mctx = { ...ctx, run: 'https://example.test/pr/9', t3RunId: 'M1', delegation: { grant: '56', isEscalated: () => false, markEscalated: () => {} } };
+await probe(function* () { return yield* ao.askOwner('approve-merge', { title: 'Merge?', links: [{ label: 'Pull Request', url: 'https://example.test/pr/9' }], choices: [{ value: 'merge' }, { value: 'hold', requireReason: true }], delegate: delegate({ inputs: { prUrl: 'https://example.test/pr/9' } }) }, mctx); });
+same(asks.map((a) => a.name), ['delegated-approve-merge'], 'the delegated merge card');
+same(asks[0].opts.data.inputs.prUrl, 'https://example.test/pr/9', 'the merge inputs');
+same(answered()[0].t3RunId, 'M1', 'the row carries the T3 run id');
+""")
+
+
 if __name__ == "__main__":
     unittest.main()

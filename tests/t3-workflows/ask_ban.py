@@ -13,6 +13,10 @@ from pathlib import Path
 
 ALLOWED = {"ask-owner.ts"}
 
+# Gates that can be offered to the judge (ask-owner.ts `delegate`). Their delegated card `delegated-<gate>` is opened by the wrapper, not by a call site, so it counts as used when its gate is.
+DELEGABLE = {"approve-plan", "approve-merge"}
+DELEGATED_PREFIX = "delegated-"
+
 
 def _blank(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
@@ -280,5 +284,6 @@ def scan_movers(root: Path) -> dict:
                     out["violations"].append(f"{rel}:{line} gate {name!r}: {why} in {GATE_MOVERS_REL}")
                 else:
                     used.add(hits[0])
+    used |= {DELEGATED_PREFIX + s for s in used if s in DELEGABLE}
     out["violations"] += [f"{GATE_MOVERS_REL}: stale key {s!r} has no askOwner call" for s in table if s not in used and _STEM.match(s)]
     return out
