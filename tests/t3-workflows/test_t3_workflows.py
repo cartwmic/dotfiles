@@ -3220,6 +3220,37 @@ dropWorktree(repo, x.r.result);
 console.log(JSON.stringify({ ok: true }));
 });
 """
+
+# The principles table check on a diff reviewer that said pass: a fail row, or a row missing, flips that reviewer's verdict to fail. The record keeps the reviewer's own verdict beside it, the adopt run ends review-failed with no fix, and the stage log names the flip.
+ADOPT_PRINCIPLES_JS = ADOPT_FIXTURE + r"""
+const sectionNumbers = [...PRINCIPLES_FIXTURE_MD.matchAll(/^## (\d+)\. /gm)].map((m) => Number(m[1]));
+const fullTable = () => sectionNumbers.map((section) => ({ section, result: 'pass', evidence: 'a.txt:1' }));
+const diffEntry = (rec, name) => rec.reviews.find((r) => r.role === 'diff' && r.name === name);
+runScenario(async () => {
+reset();
+const withFailRow = fullTable().map((row) => (row.section === 5 ? { ...row, result: 'fail', obligation: 'move the check', consequence: 'the rule is broken' } : row));
+scripted({ 'diff-review-neon': { verdict: 'pass', findings: '', deferrals: [], principles: withFailRow } });
+let x = await adoptRun({ adoptBranch: 'feat' });
+same([x.r.result.outcome, names(x.r.calls).filter((c) => c.startsWith('fix-')).length], ['review-failed', 0], 'a pass with a fail row: review-failed, no fix (an adopt run never fixes)');
+let neon = diffEntry(JSON.parse(fs.readFileSync(recordFileFor(x.p.name), 'utf8')), 'neon');
+same([neon.verdict, neon.reviewerVerdict], ['fail', 'pass'], 'the record holds the flipped verdict beside the reviewer own pass');
+same(logRows().filter((r) => r.run === x.p.name && r.stage === 'review-principles').map((r) => r.outcome), ['pass', 'flip:fail-row'], 'the stage log names the flip for neon');
+
+reset();
+// a second branch: the first run's cleanup leaves 'feat' out of reach for a second adopt (adopt-failed, not the case under test)
+const d2 = path.join(tmpRoot, 'wt-feat2');
+execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'feat2', d2, 'main']);
+fs.writeFileSync(path.join(d2, 'b.txt'), 'hand fix two\n');
+gitIn(d2, 'add', '-A'); gitIn(d2, 'commit', '-q', '-m', 'hand fix two');
+scripted({ 'diff-review-neon': { verdict: 'pass', findings: '', deferrals: [], principles: fullTable().slice(0, -1) } });
+x = await adoptRun({ adoptBranch: 'feat2' });
+same(x.r.result.outcome, 'review-failed', 'a pass with a row missing: review-failed');
+neon = diffEntry(JSON.parse(fs.readFileSync(recordFileFor(x.p.name), 'utf8')), 'neon');
+same([neon.verdict, neon.reviewerVerdict, neon.principles.length], ['fail', 'pass', sectionNumbers.length - 1], 'a missing row flips the pass; the record keeps the table it was given');
+same(logRows().filter((r) => r.run === x.p.name && r.stage === 'review-principles').map((r) => r.outcome).includes('flip:incomplete'), true, 'the stage log names the incomplete table');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
 # #1580 adopt: an earlier record is trusted only when it proves itself. Each untrusted record, and a name that is already a record, ends before any agent with no record written.
 ADOPT_REFUSE_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
@@ -3310,6 +3341,9 @@ class ChangeAdoptTests(unittest.TestCase):
 
     def test_change_adopt_fails_closed_when_branch_moves_or_a_reviewer_fails(self):
         run_harness("adopt-halt", ADOPT_HALT_JS)
+
+    def test_change_adopt_flips_a_pass_with_a_fail_row_or_a_missing_row_and_keeps_the_reviewers_verdict(self):
+        run_harness("adopt-principles", ADOPT_PRINCIPLES_JS)
 
     def test_change_adopt_refuses_an_earlier_record_it_cannot_trust_and_a_name_already_taken(self):
         run_harness("adopt-refuse", ADOPT_REFUSE_JS)
