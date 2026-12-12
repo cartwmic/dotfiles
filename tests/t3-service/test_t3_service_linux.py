@@ -1,6 +1,6 @@
 """run_onchange_after_74_t3_service_linux.sh.tmpl: install T3 and its service on a Linux host that has none, reload (never restart) one that has.
 
-The real script (its two template hash comments dropped) and the install_t3.sh it calls run in a private HOME with scripted systemctl, t3 and curl that record every call.
+The real script (its three template hash comments dropped) and the install_t3.sh it calls run in a private HOME with scripted systemctl, t3 and curl that record every call.
 """
 import hashlib
 import json
@@ -190,6 +190,43 @@ class AgentFence(unittest.TestCase):
 
     def test_the_service_script_reloads_when_it_changes(self):
         self.assertIn('include "dot_config/systemd/user/app-t3code.slice.d/90-agent-fence.conf"', TEMPLATE.read_text())
+
+
+def systemd_entries(text):
+    """(section, key, value) for each Key=value line of a systemd drop-in. Blank lines and # or ; comments are skipped; any other line must be a [Section] header or Key=value, or this raises."""
+    entries, section = [], None
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s[0] in "#;":
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1]
+            continue
+        if "=" not in s:
+            raise ValueError("not a [Section] header or Key=value line: %r" % line)
+        key, value = s.split("=", 1)
+        entries.append((section, key.strip(), value.strip()))
+    return entries
+
+
+class AgentCeiling(unittest.TestCase):
+    """dot_config/systemd/user/t3code-.scope.d/90-agent-ceiling.conf: every t3code scope is killed past 6G with no swap, and script 74 reloads when the file changes."""
+    DROPIN = ROOT / "dot_config/systemd/user/t3code-.scope.d/90-agent-ceiling.conf"
+
+    def test_it_sets_exactly_a_6g_ceiling_and_no_swap(self):
+        entries = systemd_entries(self.DROPIN.read_text())
+        self.assertEqual(set(entries), {("Scope", "MemoryMax", "6G"), ("Scope", "MemorySwapMax", "0")})
+        self.assertEqual(len(entries), 2, entries)
+
+    def test_it_sets_no_memory_high(self):
+        self.assertNotIn("MemoryHigh", [key for _, key, _ in systemd_entries(self.DROPIN.read_text())])
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_the_service_script_reloads_when_it_changes(self):
+        self.assertIn('include "dot_config/systemd/user/t3code-.scope.d/90-agent-ceiling.conf"', TEMPLATE.read_text())
+        recorded = re.search(r"^# ceiling: ([0-9a-f]{64})$", chezmoi_render(TEMPLATE), re.M)
+        self.assertIsNotNone(recorded, "script 74 has no '# ceiling:' hash line")
+        self.assertEqual(recorded.group(1), hashlib.sha256(self.DROPIN.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
