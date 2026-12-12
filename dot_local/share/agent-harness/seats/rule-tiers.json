@@ -747,6 +747,16 @@
    "audit_id": null
   },
   {
+   "id": "S-COORDINATOR-22",
+   "file": "seats/coordinator.md",
+   "kind": "item",
+   "text_sha256": "58feb48b519db060533c123a9533bb1434633a205e8c93cce54a9ee1231ccf26",
+   "actual": 4,
+   "should_be": 4,
+   "enforcer": null,
+   "audit_id": null
+  },
+  {
    "id": "S-LEAD-01",
    "file": "seats/lead.md",
    "kind": "paragraph",
