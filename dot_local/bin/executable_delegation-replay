@@ -164,6 +164,13 @@ def parse_verdict(text):
     return {"verdict": verdict, "reason": reason.strip(), "scope_changed": scope, "escalation_class": cls}
 
 
+def live_card_inputs(inputs):
+    """The card inputs in the shape the live judge gets (skill, step 3): one object of `gate`, `grant_words` and `inputs`. A case keeps
+    the grant words and gate flat beside its other inputs; this moves them out so the replay judge reads the same layout."""
+    rest = {k: v for k, v in inputs.items() if k not in ("gate", "grant_words")}
+    return {"gate": inputs.get("gate"), "grant_words": inputs.get("grant_words"), "inputs": rest}
+
+
 def build_prompt(skill_text, playbook_text, inputs):
     """The one prompt the judge gets, in replay and in rejudge: the skill text, then the Owner rules heading with the whole
     playbook.md at HEAD, then the Card inputs heading with one JSON object. The skill's Coordinator section tells the
@@ -1038,7 +1045,7 @@ def judge_jobs(planned, model, skill_text, jobs, runs):
     """Judge each planned (case, rule set) `runs` times. `jobs` is the number of calls at once."""
     jobs_list = []
     for case, rules, sha, undated, playbook in planned:
-        prompt = build_prompt(skill_text, playbook, case["inputs"])
+        prompt = build_prompt(skill_text, playbook, live_card_inputs(case["inputs"]))
         for i in range(runs):
             jobs_list.append((case, rules, sha, undated, prompt, i))
 

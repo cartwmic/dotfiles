@@ -1463,6 +1463,28 @@ def write_exec(path, body):
 class SplitPrompt(Base):
     """The judge gets the skill, then Owner rules, then Card inputs, in that order."""
 
+    def test_the_replay_judge_gets_the_card_in_the_live_layout_of_gate_grant_words_and_inputs(self):
+        flat = {"gate": "approve-plan", "grant_words": "GRANT WORDS", "kind": "real-card", "plan": "THE PLAN"}
+        live = DR.live_card_inputs(flat)
+        self.assertEqual(list(live), ["gate", "grant_words", "inputs"])
+        self.assertEqual(live["gate"], "approve-plan")
+        self.assertEqual(live["grant_words"], "GRANT WORDS")
+        self.assertEqual(live["inputs"], {"kind": "real-card", "plan": "THE PLAN"})
+        # a case with no grant words keeps the key, empty, so a judge sees the grant is missing and does not read it as another input
+        self.assertIsNone(DR.live_card_inputs({"gate": "g", "x": 1})["grant_words"])
+
+    def test_judge_jobs_sends_each_case_in_the_live_layout(self):
+        seen = []
+        keep = DR.call_judge
+        DR.call_judge = lambda prompt, model: (seen.append(prompt) or ({"verdict": "go", "reason": "r", "scope_changed": False, "escalation_class": None}, None, {}))
+        try:
+            case = {"id": "c1", "set": "s", "expected": "take", "inputs": {"gate": "approve-plan", "grant_words": "GRANT WORDS", "plan": "THE PLAN"}}
+            DR.judge_jobs([(case, "today", "sha", False, "PLAYBOOK")], "m", "SKILL", 1, 1)
+        finally:
+            DR.call_judge = keep
+        card = json.loads(seen[0].split("## Card inputs", 1)[1].split("```json", 1)[1].split("```", 1)[0])
+        self.assertEqual(card, {"gate": "approve-plan", "grant_words": "GRANT WORDS", "inputs": {"plan": "THE PLAN"}})
+
     def test_script_prompt_has_the_headings_in_order(self):
         prompt = DR.build_prompt("SKILL BODY", "PLAYBOOK", {"gate": "g"})
         self.assertLess(prompt.index("## Owner rules"), prompt.index("## Card inputs"))
