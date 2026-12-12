@@ -952,6 +952,34 @@ class RealCards(Base):
         _, stats = DR.build_real_cards(runs, journals, [other_run])
         self.assertEqual((stats["journal"], stats["row"]), (1, 1))
 
+    def test_two_runs_answering_the_same_ask_within_the_window_are_not_joined_to_each_other(self):
+        # Runs alpha and beta both answer approve-intent within two minutes. A row names its run, so it joins that run's ask only.
+        # A row for gamma (no journal) is its own case, though its time is inside the window of alpha's answer. A row for beta
+        # that says the other choice disagrees with beta, though alpha gave that choice.
+        runs = [{"runId": "r-a", "workflow": "change", "title": "change alpha-20261208", "startedAt": "2026-12-08T09:00:00.000Z"},
+                {"runId": "r-b", "workflow": "change", "title": "change beta-20261208", "startedAt": "2026-12-08T09:00:00.000Z"}]
+        journals = {"r-a": {"run": runs[0], "steps": [ask_step("approve-intent", "revise", when="2026-12-08T10:00:00.000Z")]},
+                    "r-b": {"run": runs[1], "steps": [ask_step("approve-intent", "approve", when="2026-12-08T10:00:30.000Z")]}}
+        def row(run, choice, utc):
+            return {"outcome": "ask-answered", "workflow": "change", "run": run, "ask": "approve-intent", "choice": choice, "utc": utc}
+        rows = [row("gamma", "revise", "2026-12-08T10:00:05.000Z"),
+                row("beta", "revise", "2026-12-08T10:00:31.000Z"),
+                row(None, "revise", "2026-12-08T10:00:02.000Z")]
+        _, stats = DR.build_real_cards(runs, journals, rows)
+        self.assertEqual((stats["journal"], stats["row"], stats["row-disagrees"]), (2, 1, 1))
+
+    def test_a_merge_row_joins_its_run_by_pr_url_whatever_the_time(self):
+        # A merge-gate journal's title does not name the PR, so the run is matched by the PR URL in its result. The row was logged
+        # a day after the answer, so only the URL can join it.
+        url = "https://example.test/pull/9"
+        runs = [{"runId": "r-m", "workflow": "merge-gate", "title": "merge-gate mg-9-20261208", "startedAt": "2026-12-08T09:00:00.000Z",
+                 "result": {"merged": True, "prUrl": url}}]
+        journals = {"r-m": {"run": runs[0], "steps": [ask_step("approve-merge", "merge", when="2026-12-08T11:10:00.000Z")]}}
+        row_logged = {"outcome": "ask-answered", "workflow": "merge-gate", "run": url, "ask": "approve-merge", "choice": "merge",
+                      "utc": "2026-12-09T10:00:00.000Z"}
+        _, stats = DR.build_real_cards(runs, journals, [row_logged])
+        self.assertEqual((stats["journal"], stats["row"], stats["row-disagrees"]), (1, 0, 0))
+
     def test_fetch_pages_and_filters_then_build_writes_the_cases_file(self):
         runs, journals, _ = fixture_world()
         old = {"runId": "r-old", "workflow": "change", "title": "change old", "startedAt": "2026-11-01T09:00:00.000Z"}

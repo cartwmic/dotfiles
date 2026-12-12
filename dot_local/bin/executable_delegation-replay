@@ -512,11 +512,27 @@ def intent_check_passed(steps):
     return bool(found) and step_result(found[-1]).get("outcome") == "passed"
 
 
-def same_run(title, workflow, run_name):
-    """True when a journal run's title is `<workflow> <run name>`, with an optional -YYYYMMDD date. The rows keep only the run name."""
+def names_run(run):
+    """True when a journal run carries a run identity a log row can be matched on: a merge-gate run's PR URL (its result's
+    prUrl), or a change run's title. A run with neither has no identity, so a row can only be matched to it by time."""
+    if run.get("workflow") == "merge-gate":
+        return bool(result_of(run).get("prUrl"))
+    return bool(run.get("title"))
+
+
+def same_run(run, run_name):
+    """True when a journal run is the run a log row names. A merge-gate run is named by its PR URL. A change run's title is
+    `<workflow> <run name>`, with an optional date, round or letter after the name (the rows keep only the run name)."""
     if not run_name:
         return False
-    return re.fullmatch(re.escape("%s %s" % (workflow, run_name)) + r"(-\d+)?", title or "") is not None
+    if run.get("workflow") == "merge-gate":
+        return result_of(run).get("prUrl") == run_name
+    return re.fullmatch(re.escape("%s %s" % (run.get("workflow"), run_name)) + r"(?:-\d+)*[a-z]?", run.get("title") or "") is not None
+
+
+def result_of(run):
+    r = run.get("result")
+    return r if isinstance(r, dict) else {}
 
 
 def review_record(steps):
@@ -624,17 +640,24 @@ def build_real_cards(runs, journals, rows):
             cases.append(real_case(f"real-{run['runId']}-{name}", gate, wf, run.get("title", ""), answer, clean,
                                    card_inputs(gate, name, wf, run.get("title", ""), before)))
             stats["journal"] += 1
-            journal_asks.append((wf, name, run.get("title") or "", parse_ts(when) if when else None, choice))
+            journal_asks.append((wf, name, run, parse_ts(when) if when else None, choice))
     for r in rows:
         name = r.get("ask") or ""
         gate = gate_of(name)
         if r.get("outcome") != "ask-answered" or r.get("workflow") not in REAL_WORKFLOWS or gate is None:
             continue
-        # A row is the same answer as a journal ask that was answered within MATCH_WINDOW_S of it, or as a journal ask of the same run
-        # (its log step can be replayed later, so the time may be far off). The same run name and ask, with another choice, is a disagreement.
+        # A row is the same answer as a journal ask of the same run. When either side names no run, the time decides instead: the
+        # journal ask was answered within MATCH_WINDOW_S of the row. A row can be replayed long after its answer, so its time may be far off.
+        # Two runs that name themselves differently never match, however close their answers are. The same run and ask with another
+        # choice is a disagreement.
         utc = parse_ts(r["utc"])
-        near = [j for j in journal_asks if j[0] == r["workflow"] and j[1] == name
-                and (same_run(j[2], r["workflow"], r.get("run")) or (j[3] is not None and abs((j[3] - utc).total_seconds()) <= MATCH_WINDOW_S))]
+
+        def same_answer(j):
+            if r.get("run") and names_run(j[2]):
+                return same_run(j[2], r["run"])
+            return j[3] is not None and abs((j[3] - utc).total_seconds()) <= MATCH_WINDOW_S
+
+        near = [j for j in journal_asks if j[0] == r["workflow"] and j[1] == name and same_answer(j)]
         if near:
             if not any(j[4] == r.get("choice") for j in near):
                 stats["row-disagrees"] += 1
