@@ -93,7 +93,9 @@ class TestCiSuiteRun(unittest.TestCase):
         self.assertTrue(seen["cache"])
 
     def test_missing_chezmoi_refuses(self):
-        env = dict(os.environ, PATH="/nonexistent")
+        # An existing XDG_RUNTIME_DIR, so the script skips its folder setup (mkdir, chmod) and reaches the tool check with no tools on PATH:
+        # a pod has none, and the script then died on "mkdir: not found" before it could refuse (dotfiles#1791).
+        env = dict(os.environ, PATH="/nonexistent", XDG_RUNTIME_DIR=self.tmp.name)
         got = subprocess.run(["/bin/sh", str(self.root / "scripts/ci-suite"), "x"], cwd=self.root, env=env, capture_output=True, text=True)
         self.assertNotEqual(got.returncode, 0)
         self.assertIn("ci-suite] ERROR", got.stderr)
