@@ -3660,7 +3660,9 @@ class T3WorkflowsTests(unittest.TestCase):
         code = "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))
         self.assertNotRegex(code, r"worktree[\"', ]+(add|remove|prune)\b")
         # a reply is read through a schema
-        self.assertIn("returns: ReviewReturns", source)
+        # reviewers are asked through their reply schema: the plan, check-in and closeout use ReviewReturns; the diff stage asks DiffReviewReturns (a principles table)
+        self.assertRegex(source, r"\breturns,\n")
+        self.assertIn("DiffReviewReturns", source)
         self.assertIn("returns: CheckinReturns", source)
         self.assertRegex(source, r"workspace: \{ type: \"worktree\"")
         # a requirement row is `requirement`, never the banned bare word
