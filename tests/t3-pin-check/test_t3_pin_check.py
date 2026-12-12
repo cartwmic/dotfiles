@@ -189,8 +189,9 @@ class Case(unittest.TestCase):
         self.release(NEW, NEW_X64, NEW_ARM)
 
     def set_host(self, version):
-        """The stand-in `t3`. `t3 workflow start change` enforces what the real `change` workflow does for an adopt run (dot_t3/workflows/change.ts, adopt-failed and
-        adopt-dirty-worktree): adoptBranch must be a local branch of projectPath, checked out in a clean worktree whose HEAD is the branch head. Otherwise it fails."""
+        """The stand-in `t3`. `t3 workflow start change` enforces what the real `change` workflow does for an adopt run (dot_t3/workflows/change.ts, adopt-failed,
+        adopt-dirty-worktree and adopt-not-rebased): adoptBranch must be a local branch of projectPath that descends from origin/main, checked out in a clean worktree
+        whose HEAD is the branch head. Otherwise it fails."""
         write_exec(self.dir / "bin/t3", """#!/usr/bin/env python3
 import json, os, subprocess, sys
 args = sys.argv[1:]
@@ -222,6 +223,10 @@ if args[:1] == ["workflow"]:
         sys.exit(1)
     if git("rev-parse", "HEAD", cwd=held).stdout != head.stdout:
         print("adopt-head-moved: %s" % held, file=sys.stderr)
+        sys.exit(1)
+    git("fetch", "-q", "origin", "main")
+    if git("merge-base", "--is-ancestor", "origin/main", branch).returncode:
+        print("adopt-not-rebased: %s does not descend from origin/main" % branch, file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"run": {"runId": "run-abc123", "workflow": "change", "status": "running"}, "steps": []}))
     sys.exit(0)
@@ -744,6 +749,63 @@ class OpenPrs(Case):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("commits that are not on origin", r.stderr)
         self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip(), mine)
+
+    def adopt_names(self):
+        return [json.loads(c.split(" --input ", 1)[1])["name"] for c in self.fake_calls() if c.startswith("t3 workflow start")]
+
+    def test_a_replacement_pr_for_the_same_version_gets_its_own_record_name(self):
+        self.assertEqual(self.run_check("--open-prs").returncode, 0)
+        prs = json.loads((self.dir / "gh-prs.json").read_text())
+        prs[0]["state"] = "closed"  # reviewed and closed without merging
+        (self.dir / "gh-prs.json").write_text(json.dumps(prs))
+        git(self.steward, "push", "-q", "origin", "--delete", branch(NEW))
+        self.assertEqual(self.run_check("--open-prs").returncode, 0)
+        names = self.adopt_names()
+        self.assertEqual(len(names), 2, names)
+        self.assertEqual(len(set(names)), 2, "change.ts rejects a record name it has already used: %s" % names)
+
+    def test_a_resumed_branch_is_brought_up_to_date_when_main_has_moved(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        self.assertEqual(self.run_check("--open-prs").returncode, 3)
+        (self.dir / "fake-fail-t3").unlink()
+        (self.dotfiles / "elsewhere.txt").write_text("someone else's merge")
+        git(self.dotfiles, "add", "elsewhere.txt")
+        git(self.dotfiles, "commit", "-qm", "unrelated")
+        git(self.dotfiles, "push", "-q", "origin", "main")
+        pushed = git(self.dir / "dotfiles.git", "rev-parse", branch(NEW)).strip()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.adopt_names()), 2, "the run started the second time")
+        bare = self.dir / "dotfiles.git"
+        self.assertEqual(subprocess.run(["git", "-C", str(bare), "merge-base", "--is-ancestor", "main", branch(NEW)]).returncode, 0, "the branch holds main's new commit")
+        self.assertEqual(subprocess.run(["git", "-C", str(bare), "merge-base", "--is-ancestor", pushed, branch(NEW)]).returncode, 0, "the earlier head is kept: no force push")
+        self.assertEqual(git(self.kept_worktree(), "status", "--porcelain").strip(), "")
+
+    def test_a_resumed_branch_that_cannot_merge_main_is_left_alone(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        self.run_check("--open-prs")
+        (self.dir / "fake-fail-t3").unlink()
+        text = (self.dotfiles / ".chezmoidata.toml").read_text().replace('sha256X64 = "%s"' % ("1" * 64), 'sha256X64 = "%s"' % ("f" * 64))
+        (self.dotfiles / ".chezmoidata.toml").write_text(text)
+        git(self.dotfiles, "commit", "-qam", "conflicting")
+        git(self.dotfiles, "push", "-q", "origin", "main")
+        pushed = git(self.dir / "dotfiles.git", "rev-parse", branch(NEW)).strip()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("does not merge", r.stderr)
+        self.assertEqual(git(self.dir / "dotfiles.git", "rev-parse", branch(NEW)).strip(), pushed)
+        self.assertEqual(git(self.kept_worktree(), "status", "--porcelain").strip(), "", "no half-done merge is left")
+
+    def test_a_failed_push_leaves_nothing_that_blocks_the_retry(self):
+        hook = self.dir / "dotfiles.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertEqual(self.run_check("--open-prs").returncode, 3, "the push was refused")
+        self.assertEqual(self.fake_calls(), [], "nothing was filed before the push")
+        hook.unlink()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.creates()), 1)
 
     def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
         # (already covered for the steward order above; this one names the no-state case for the resume rule)
