@@ -285,6 +285,10 @@ class SeatFileTest(unittest.TestCase):
                     self.assertEqual(list(hooks), ["Stop"], (profile, seat))
                     self.assertEqual(len(hooks["Stop"]), 1)
                     self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
+                elif seat == "scout" and profile == "personal":
+                    # scout's only hook is the seat guard, a PreToolUse hook (not a Stop hook); the work profile has none
+                    self.assertEqual(list(hooks), ["PreToolUse"], (profile, seat))
+                    self.assertIn("seat_guard.py", hooks["PreToolUse"][0]["hooks"][0]["command"])
                 else:
                     self.assertIsNone(hooks, (profile, seat))
 

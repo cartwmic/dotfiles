@@ -20,6 +20,7 @@ It also puts a stub `op` first on PATH that refuses, so a template or run script
 (or a shim for it) on the machine that runs the tests.
 """
 import atexit
+import hashlib
 import io
 import os
 import re
@@ -100,24 +101,37 @@ def _scratch_root():
     return _root
 
 
-def _make_externals(root, final=None):
-    """The stand-in archives and the externals file that points at them, written into `root` (which `final`, when given, is renamed to)."""
+def _stand_in_name(url, include):
+    """A stand-in archive's file name, from its URL and include: the same external has the same name in every source this run builds, so
+    a checkout with the same externals file gets the same externals text (the rendered `include ".chezmoiexternal.toml" | sha256sum` line agrees)."""
+    return "stand-in-%s.tar.gz" % hashlib.sha256(("%s\n%s" % (url, include)).encode()).hexdigest()[:20]
+
+
+def _write_atomic(path, data):
+    part = path.with_name("%s.part%d" % (path.name, os.getpid()))
+    part.write_bytes(data)
+    os.replace(part, path)
+
+
+def _make_externals(root, final=None, tree=REPO):
+    """The stand-in archives and the externals file that points at them, written into `root` (which `final`, when given, is renamed to).
+    `tree` is the source whose .chezmoiexternal.toml is read (the repo, or another checkout for source_for)."""
     final = final or root
-    text = (REPO / EXTERNALS).read_text()
-    for n, (url, include) in enumerate(ARCHIVE.findall(text)):
-        stand_in = root / ("archive-%d.tar.gz" % n)
-        stand_in.write_bytes(_stand_in_archive(include))
-        text = text.replace(url, (final / stand_in.name).as_uri())
+    text = (tree / EXTERNALS).read_text()
+    for url, include in ARCHIVE.findall(text):
+        name = _stand_in_name(url, include)
+        _write_atomic(root / name, _stand_in_archive(include))
+        text = text.replace(url, (final / name).as_uri())
     if re.search(r'url\s*=\s*"https?://', text):
         raise AssertionError("%s still has an https URL after the stand-ins: a test would download it" % EXTERNALS)
     (root / "externals.toml").write_text(text)
 
 
-def _make_source(copy, externals):
+def _make_source(copy, externals, tree=REPO):
     # __pycache__ is left out: git ignores it, so it is not the tracked tree, and a Python that runs without PYTHONPYCACHEPREFIX (a test
     # that clears the environment) writes one into the checkout mid-run, so two copies taken seconds apart could differ by it.
-    shutil.copytree(REPO, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"), copy_function=_link_or_copy, dirs_exist_ok=True)
-    (copy / EXTERNALS).unlink()  # a hard link to the repo's file, so write a new one
+    shutil.copytree(tree, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"), copy_function=_link_or_copy, dirs_exist_ok=True)
+    (copy / EXTERNALS).unlink(missing_ok=True)  # a hard link to the tree's file, so write a new one
     (copy / EXTERNALS).write_text(externals.read_text())
 
 
@@ -150,6 +164,35 @@ def source():
                 copy = build_once(shared_root() / "source", lambda part, final: _make_source(part, externals))
             _source = copy
     return _source
+
+
+_trees = {}
+
+
+def source_for(tree):
+    """The no-network copy of another checkout `tree` (a baseline, say origin/main in a worktree), made once per process for each tree and removed
+    when the process ends. Its archive URLs name the same stand-in files as the repo's copy (the run's folder, externals_file().parent), so an
+    externals file that is the same in both gives the same text. The repo itself gives source()."""
+    tree = Path(tree).resolve()
+    if tree == REPO.resolve():
+        return source()
+    with _lock:
+        if tree not in _trees:
+            final = externals_file().parent
+            text = (tree / EXTERNALS).read_text()
+            for url, include in ARCHIVE.findall(text):
+                name = _stand_in_name(url, include)
+                if not (final / name).exists():
+                    _write_atomic(final / name, _stand_in_archive(include))
+                text = text.replace(url, (final / name).as_uri())
+            if re.search(r'url\s*=\s*"https?://', text):
+                raise AssertionError("%s still has an https URL after the stand-ins: a test would download it" % EXTERNALS)
+            root = Path(tempfile.mkdtemp(prefix="dotfiles-tree-"))
+            atexit.register(shutil.rmtree, root, ignore_errors=True)
+            (root / "externals.toml").write_text(text)
+            _make_source(root / "source", root / "externals.toml", tree=tree)
+            _trees[tree] = root / "source"
+    return _trees[tree]
 
 
 _no_op = None

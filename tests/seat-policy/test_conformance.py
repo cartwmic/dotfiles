@@ -37,10 +37,9 @@ sys.dont_write_bytecode = True
 import seat_policy  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402
+from work_data import WORK_DATA  # noqa: E402
 
 SEATS_DIR = REPO / "dot_local/share/agent-harness/seats"
-WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
-             "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 FOUR_TOOLS = ["ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"]
 # Read, not checked: a broken policy must still load so the suite can name what is wrong with it (PolicyDataTest checks it).
 POLICY = seat_policy.load()
@@ -218,12 +217,32 @@ class PolicyDataTest(unittest.TestCase):
             "a model entry that is not an object": lambda p: p["models"].update(bad="x"),
             "a seat with a blank instance": lambda p: p["seats"]["lead"].update(instance=""),
             "a seat entry that is not an object": lambda p: p["seats"].update(lead="lead"),
+            "a native_deny that is not a boolean": lambda p: p["harnesses"]["claude"].update(native_deny="yes"),
+            "an allow list with an unknown class": lambda p: p["seats"]["scout"].update(allow_tool_classes=["nope"]),
+            "an empty allow list": lambda p: p["seats"]["scout"].update(allow_tool_classes=[]),
+            "an allow class that is also denied": lambda p: p["seats"]["scout"].update(allow_tool_classes=["read", "artifact"]),
+            "a tool name in two classes for Claude": lambda p: p["tool_classes"]["shell"]["harnesses"]["claude"].append("Read"),
+            "a tool class with no Claude list": lambda p: p["tool_classes"]["shell"]["harnesses"].pop("claude"),
+            "a Pi tool list that repeats a name": lambda p: p["tool_classes"]["shell"]["harnesses"].update(pi=["Bash", "Bash"]),
         }
         for what, change in cases.items():
             with self.subTest(what):
                 self.assertTrue(broken(change), what)
         with self.assertRaises(seat_policy.PolicyError):
             seat_policy.check({"version": 1})
+
+    def test_the_kernel_resolves_variants_and_takes_optional_non_claude_lists(self):
+        # a class with no Pi list is fine (non-Claude lists are optional); a variant resolves to its base seat; unknown seats resolve to None
+        p = copy.deepcopy(POLICY)
+        p["tool_classes"]["shell"]["harnesses"].pop("pi", None)
+        self.assertEqual(seat_policy.validate(p), [])
+        self.assertEqual(seat_policy.resolve_seat(POLICY, "builder_small"), "builder")
+        self.assertEqual(seat_policy.resolve_seat(POLICY, "builder"), "builder")
+        self.assertIsNone(seat_policy.resolve_seat(POLICY, "nobody"))
+        self.assertEqual(seat_policy.tool_class(POLICY, "Read"), "read")
+        self.assertIsNone(seat_policy.tool_class(POLICY, "NoSuchTool"))
+        self.assertEqual(seat_policy.decide(POLICY, "scout", "claude", "Read")[0], "allow")
+        self.assertEqual(seat_policy.decide(POLICY, "scout", "claude", "NoSuchTool")[0], "deny")
         self.assertEqual(seat_policy.validate([]), ["seats.json must be a JSON object"])
 
     def test_project_names_what_each_harness_runs(self):
@@ -630,7 +649,7 @@ class DeployedCopyTest(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             self.assertIsNone(module.REPO)
-            self.assertEqual(module.SEATS_DIR, Path(tmp))
+            self.assertEqual(module.SEATS_DIR, str(Path(tmp)))  # the kernel keeps paths as strings (no pathlib import, for the hook's speed)
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
@@ -667,6 +686,35 @@ class RealDeployTest(unittest.TestCase):
             managed = self.chezmoi(config, home, "managed").stdout.split()
             self.assertTrue(managed, "chezmoi managed listed nothing on the work profile")
             self.assertNotIn(".local/share/agent-harness/seats/seat_policy.py", managed)
+
+    # AGENT-41 run 2: the seat guard, the seat stop and the two payload mappers are the scout hook's files (plan check 1). Personal deploys them;
+    # work does not manage the seats folder, so none of them lands there.
+    GUARD_FILES = (".local/share/agent-harness/seats/seat_guard.py", ".local/share/agent-harness/seats/seat_stop.py",
+                   ".local/share/agent-harness/seats/mappers/claude.py", ".local/share/agent-harness/seats/mappers/cursor.py")
+
+    def test_personal_deploys_the_guard_stop_and_mapper_files_and_work_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            personal_home = tmp / "personal"
+            personal_home.mkdir()
+            personal_config = tmp / "personal.yaml"
+            personal_config.write_text("data:\n  profile: personal\n", encoding="utf-8")
+            managed = self.chezmoi(personal_config, personal_home, "managed").stdout.split()
+            for rel in self.GUARD_FILES:
+                self.assertIn(rel, managed, "personal does not manage %s" % rel)
+            (personal_home / ".local/share/agent-harness/seats").mkdir(parents=True)  # chezmoi apply of a target needs its parent folders
+            applied = self.chezmoi(personal_config, personal_home, "apply", "--exclude=scripts,externals",
+                                   str(personal_home / ".local/share/agent-harness/seats"))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            for rel in self.GUARD_FILES:
+                self.assertTrue((personal_home / rel).is_file(), "personal apply did not write %s" % rel)
+            work_home = tmp / "work"
+            work_home.mkdir()
+            work_config = tmp / "work.yaml"
+            work_config.write_text("data: " + json.dumps({"profile": "axon-work-computer", **WORK_DATA}) + "\n", encoding="utf-8")
+            work_managed = self.chezmoi(work_config, work_home, "managed").stdout.split()
+            for rel in self.GUARD_FILES:
+                self.assertNotIn(rel, work_managed, "work manages %s" % rel)
 
 
 if __name__ == "__main__":

@@ -45,8 +45,9 @@ import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_che
 import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, readThreadId, sendRunEndNotice, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
+import { acceptReviews, findingRef, resolveDispositions, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -372,10 +373,6 @@ export function adoptPayloadError(p: { adoptBranch?: string; priorRecord?: strin
   if (p.priorRecord !== undefined && !p.priorRecord.trim()) return "priorRecord is blank";
   return null;
 }
-function slugify(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
-}
-
 const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
 
 // The intent-review page (plan-page-readability). The planner writes a four-label `## Summary` at the top of its plan; checkPlanSummary blocks a plan that lacks one, and renderIntentReview builds the page from the run's recorded inputs. Both are pure: no network, no T3.
@@ -912,6 +909,27 @@ const ReviewReturns = Schema.Struct({
   findings: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
 });
+// Ordinary diff reviews only: the findings are an array, one item per finding, so a builder can answer each one (finding triage). Plan, adoption and closeout reviews keep ReviewReturns.
+const DiffReviewReturns = Schema.Struct({
+  verdict: Schema.Literals(["pass", "fail"]),
+  findings: Schema.Array(Schema.String),
+  notes: Schema.String,
+  deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
+});
+// The builder's answer to a diff review's findings (finding triage). One disposition per finding ref. Unused fields are empty strings.
+const TriageReturns = Schema.Struct({
+  dispositions: Schema.Array(
+    Schema.Struct({
+      ref: Schema.String,
+      outcome: Schema.Literals(["fixed", "declined", "follow-up", "unresolved"]),
+      test: Schema.String,
+      section: Schema.String,
+      scope: Schema.String,
+      reason: Schema.String,
+      check: Schema.String,
+    }),
+  ),
+});
 // The dropped-asks check-in: one row per ask of the Owner Intent. The workflow decides the pass itself (see `checkinPassed`), not the reviewer's verdict word alone.
 const CheckinReturns = Schema.Struct({
   verdict: Schema.Literals(["pass", "gaps"]),
@@ -929,6 +947,12 @@ interface ReviewValue {
   findings: string;
   deferrals: Array<{ key: string; text: string }>;
 }
+interface DiffReviewValue {
+  verdict: "pass" | "fail";
+  findings: string[];
+  notes: string;
+  deferrals: Array<{ key: string; text: string }>;
+}
 interface CheckinValue {
   verdict: "pass" | "gaps";
   rows: Array<{ requirement: string; kind: string; status: string; evidence: string }>;
@@ -939,9 +963,18 @@ interface Reviewed {
   verdict: "pass" | "fail";
   text: string;
   failed: boolean;
+  // Ordinary diff reviews only. `originalVerdict` is the reviewer's own vote, kept when a bad deferral turns `verdict` into a fail. `findings` is the uncut array and `findingCount` its length.
+  originalVerdict?: "pass" | "fail";
+  findings?: string[];
+  findingCount?: number;
+  notes?: string;
+  // Set when a deferral this reviewer wrote is invalid (not `defer-unverified`): the vote is a fail that no decline can clear.
+  invalidDeferral?: boolean;
 }
-function renderReview(v: ReviewValue): string {
-  return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
+function renderReview(v: ReviewValue & { notes?: string }): string {
+  const notes = String(v.notes ?? "").trim();
+  // Notes print as their own plain line, as a pass with notes always printed, so the summary and Plane text of an all-pass run stay byte-identical.
+  return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), notes, ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
 }
 /** A reviewer that ran `agent.try`: its decoded reply, or (T3 gave up after two re-asks, or the turn failed) a fail whose reason is never empty, so no loop is handed an empty finding list. */
 function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
@@ -950,7 +983,30 @@ function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; re
     const why = cutText(String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim(), 300).text;
     return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
   }
-  return { name, verdict: v.verdict, failed: false, text: renderReview(v) };
+  return { name, verdict: v.verdict, failed: false, originalVerdict: v.verdict, text: renderReview(v) };
+}
+/** An ordinary diff reviewer's answer. A pass has no findings. A fail has at least one finding, and every finding is a nonblank string unique after trimming. Any other shape is a failed review with the reason, never a silent filter. The rendered text is the one `reviewedFrom` gives. */
+function diffReviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
+  const v = res?.outcome === "done" ? (res.value as DiffReviewValue | undefined) : undefined;
+  const bad = (why: string): Reviewed => ({ name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${cutText(why, 300).text}` });
+  if (!v || (v.verdict !== "pass" && v.verdict !== "fail")) return reviewedFrom(name, res);
+  const findings = Array.isArray(v.findings) ? v.findings : [];
+  if (v.verdict === "pass" && findings.length > 0) return bad("a pass lists findings");
+  if (v.verdict === "fail" && findings.length === 0) return bad("a fail lists no finding");
+  const trimmed = findings.map((f) => String(f).trim());
+  if (trimmed.some((f) => f === "")) return bad("a finding is blank");
+  if (new Set(trimmed).size !== trimmed.length) return bad("a finding is listed twice");
+  const notes = String(v.notes ?? "").trim();
+  return {
+    name,
+    verdict: v.verdict,
+    failed: false,
+    originalVerdict: v.verdict,
+    findings: trimmed,
+    findingCount: trimmed.length,
+    notes,
+    text: renderReview({ verdict: v.verdict, findings: trimmed.join("\n"), notes, deferrals: v.deferrals }),
+  };
 }
 interface CheckinReviewed {
   name: string;
@@ -1190,8 +1246,10 @@ workflow(
             }),
           );
         }
-        yield* closePlane(result);
-        yield* notifyRunEnd(owner, result);
+        // Plane and the run-end notice never see the private reasons (after the privateReasonsMarker). The run's own result keeps the full summary.
+        const shareable: ChangeResult = { ...result, summary: stripPrivateReasons(result.summary) };
+        yield* closePlane(shareable);
+        yield* notifyRunEnd(owner, shareable);
         removeRunState(t3RunId);
         return result;
       });
@@ -1415,7 +1473,8 @@ workflow(
           const name = s(prior?.name);
           const head = s(prior?.head).toLowerCase();
           if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
-          if (!Array.isArray(prior.reviews) || prior.reviews.length === 0 || !prior.reviews.every((r: any) => r && r.verdict === "pass")) return fail("adopt-failed", "priorRecord does not hold a pass from every reviewer");
+          const accepted = acceptReviews(prior); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
+          if (!accepted.ok) return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${accepted.reason}`);
           let slotReal = "";
           try {
             slotReal = fs.realpathSync(changeRecordPath(name));
@@ -1559,8 +1618,10 @@ workflow(
       `You are reviewing the ${kind}. Review it against the design principles in ${PRINCIPLES_PATH}, the Owner Intent and the Bar. The Owner Intent takes precedence; this run never changes it.\n\n` +
       (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
     const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
+    // Ordinary diff reviews decode DiffReviewReturns: `findings` is an array, one string per blocking finding, and `notes` is a separate string.
+    const DIFF_REPLY = "Reply with the structured result only: `verdict` (pass or fail); `findings`, an array with one string per blocking finding (what is wrong and why), empty when you pass and at least one when you fail; `notes` (anything else the builder should know that is not a finding; empty string if none); and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "") =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false) =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -1568,12 +1629,12 @@ workflow(
           title,
           brief: `Seat: Reviewer — ${r.label}\n${prompt}`,
           ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
-          returns: ReviewReturns,
+          returns: diff ? DiffReviewReturns : ReviewReturns,
           interactionMode: "plan",
           timeout: lim.timeout,
         });
         yield* agentUsage(agentName, res);
-        const out = reviewedFrom(r.name, res);
+        const out = diff ? diffReviewedFrom(r.name, res) : reviewedFrom(r.name, res);
         if (out.failed) {
           yield* step(
             `log-reviewer-failed-${agentName}`,
@@ -1773,6 +1834,26 @@ workflow(
         }),
       );
     // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget. `note` is what the owner wrote with that Continue ("" if nothing).
+    // Earlier triage attempts on this change that did not clear. Non-binding: each one is shown tagged with its commit and round, and never clears a later attempt.
+    const triageHistory: Array<{ round: number; head: string; phase: string; attempt: number; result: string; dispositions: Array<{ reviewer: string; outcome: string; reason: string }> }> = [];
+    // The earlier attempts for one brief or card, named by its site. A cut copy is logged (input-cut) inside its own journaled step, so a replay does not log it again.
+    // With no history there is no step, so a normal run's steps do not change.
+    const historyFor = (site: string) =>
+      Effect.gen(function* () {
+        if (triageHistory.length === 0) return "";
+        const copy = yield* step(
+          `history-${site}`,
+          { returns: Schema.Struct({ text: Schema.String }) },
+          Effect.gen(function* () {
+            const lines = triageHistory.map((h) => `- ${h.phase} ${h.attempt} at ${h.head.slice(0, 12)} (review round ${h.round}): ${h.result}; ${h.dispositions.map((d) => `${d.reviewer} ${d.outcome}${d.reason ? ` (${d.reason})` : ""}`).join("; ")}`);
+            const full = cutText(`\n\n## Earlier attempts (non-binding: judge the current commit independently)\n${lines.join("\n")}`, 4000);
+            logInputCut(payload.name, "triage-history", 4000, full, { site, evidence: "change record triageHistory and the record-triage-* journal steps" });
+            // The full copy is kept in the record's triageHistory and in the record-triage-* journal steps.
+            return { text: full.cut ? `${full.text}\n(Full copy: the change record's triageHistory and the record-triage-* journal steps.)` : full.text };
+          }),
+        );
+        return copy.text;
+      });
     const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
       Effect.gen(function* () {
         const over = yield* step(
@@ -1783,10 +1864,12 @@ workflow(
           }),
         );
         if (!over.over) return { ok: true, note: "" };
+        const earlier = yield* historyFor(`budget-${kind}-${tag}`);
         const opt = yield* askOwner(
           `repair-budget-${kind}-${tag}`,
           {
-            title: `The ${kind} repair loop of "${payload.name}" has run past its ${Math.round(repairBudgetMs() / 60_000)} minute budget and the churn judge still sees progress. Continue for another budget, or stop repairing?`,
+            title: `The ${kind} repair loop of "${payload.name}" has run past its ${Math.round(repairBudgetMs() / 60_000)} minute budget and the churn judge still sees progress. Continue for another budget, or stop repairing?` +
+              (earlier ? `${privateReasonsMarker()}${earlier}` : ""),
             choices: [
               { value: "continue", description: "Another budget of the same length" },
               { value: "abort", description: "Stop repairing now" },
@@ -2732,18 +2815,59 @@ workflow(
           return out;
         }),
       );
+    // D3 (finding triage, fix-gaps): the worktree's identity, read-only. `status -z` lists each changed or untracked path NUL-delimited; a rename's source follows its entry and is skipped.
+    // A digest of each path's bytes, or of a symlink's target, catches an edit inside a file that was already untracked. Whole-set comparison: additions, edits and deletions all move it.
+    const treeDigest = (dir: string, rel: string): string => {
+      const abs = path.join(dir, rel);
+      try {
+        const st = fs.lstatSync(abs);
+        if (st.isSymbolicLink()) return `link:${crypto.createHash("sha256").update(fs.readlinkSync(abs)).digest("hex")}`;
+        if (st.isFile()) return `file:${crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex")}`;
+        return `other:${st.mode}`;
+      } catch {
+        return "gone";
+      }
+    };
+    const treeState = async (dir: string): Promise<{ ok: boolean; head: string; snapshot: string; detail: string }> => {
+      const hd = await runCommand("git", ["-C", dir, "rev-parse", "HEAD"], { timeout: 30_000 });
+      if (hd.code !== 0) return { ok: false, head: "", snapshot: "", detail: "HEAD could not be read" };
+      const st = await runCommand("git", ["-C", dir, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { timeout: 30_000 });
+      if (st.code !== 0) return { ok: false, head: "", snapshot: "", detail: "git status could not be read" };
+      const tokens = st.stdout.split("\0");
+      const entries: Array<{ path: string; digest: string }> = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (!t) continue;
+        entries.push({ path: t.slice(3), digest: treeDigest(dir, t.slice(3)) });
+        if (/[RC]/.test(t.slice(0, 2))) i++; // a rename or copy is followed by its source path
+      }
+      entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      const head = hd.stdout.trim();
+      return { ok: true, head, snapshot: JSON.stringify({ head, entries }), detail: "" };
+    };
+    // Set after each successful verify, read by final-tree-check. The worktree must sit on the commit under review with no tracked change; verify's untracked leftovers are in the baseline, so they do not move it.
+    let treeBase = "";
     const baseSha = wt.baseSha;
     const hasIntent = ownerIntentText !== "";
     let fixRounds = 0;
+    // Review-repair attempts only (each review edit call, structured or plain). Gap fixes and read-only assessments do not count.
+    let reviewFixes = 0;
     let checkinSeq = 0;
     let lastCheckedHead = "";
     let checkin = { state: hasIntent ? "pending" : "not-applicable", head: "", reason: "" };
     let reviews: Reviewed[] = [];
     let finalOutcome = "review-failed";
+    // Finding triage: set when the builder's dispositions cleared the reviewed commit with no new review. Carries the review round, head, and every answer with its reviewer and finding.
+    let triageCleared: { round: number; head: string; dispositions: Array<Record<string, string>> } | null = null;
+    let triageLine = "";
+    // Set when a triage repair left the tree changed: the next commit stages only the builder's change (see baselineOnly in commit-work).
+    let triageChanged = false;
     let head = "";
     // Per kind: the rounds the churn judge sees (findings, and the change since the round before) and the head the latest round's findings were made at. Never reset, never shared between kinds.
     const gapsRounds: ChurnRoundInput[] = [];
+    // The churn judge's history of failed reviews. Reviews are counted separately, in reviewCount: a review's number never depends on fixes, gap repairs or a first pass.
     const reviewRounds: ChurnRoundInput[] = [];
+    let reviewCount = 0;
     let gapsPrevHead = "";
     let reviewPrevHead = "";
     const deltaStep = (stepName: string, from: string, to: string) =>
@@ -2776,6 +2900,106 @@ workflow(
         return res;
       });
 
+    // Read-only tree check against the reviewed baseline: HEAD and the whole tree (the same treeState as observe-tree).
+    const treeCheck = (name: string) =>
+      step(
+        name,
+        { returns: Schema.Struct({ unchanged: Schema.Boolean, detail: Schema.String }) },
+        Effect.gen(function* () {
+          return yield* Effect.promise(async () => {
+            const st = await treeState(workDir);
+            if (!st.ok) return { unchanged: false, detail: st.detail };
+            return { unchanged: st.snapshot === treeBase && st.head.toLowerCase() === head.toLowerCase(), detail: "" };
+          });
+        }),
+      );
+    const assessLim = stageLimit("assess");
+    // Read-only assessment of a later failed diff review, with the same builder in plan mode and no edits. It may clear the reviewed commit only when every finding is already declined or followed up with evidence. Any move of HEAD or the tree stops it as "changed".
+    const assessReview = (round: number, failingNow: Reviewed[]) =>
+      Effect.gen(function* () {
+        const assessT0 = Date.now();
+        const slug = slugify(payload.name);
+        const refs = failingNow.flatMap((x) => (x.findings ?? []).map((finding, i) => ({ ref: findingRef(slug, head, round, x.name, i + 1), reviewer: x.name, finding })));
+        const list = refs.map((x) => `- ${x.ref} (${x.reviewer}): ${x.finding}`).join("\n");
+        const before = yield* treeCheck(`assess-tree-before-r${round}`);
+        if (!before.unchanged) return { status: "changed" as const, dispositions: [] as Array<Record<string, string>>, counts: null };
+        const earlier = yield* historyFor(`assess-r${round}`);
+        const assessed = yield* agent.try(`assess-review-r${round}`, {
+          project: payload.project,
+          model: modelOf(seats.builder),
+          title: `Assess review findings: ${payload.name}`,
+          workspace: { type: "existing_worktree", worktreePath: workDir },
+          interactionMode: "plan",
+          brief: builderBrief(
+            workDir,
+            wt.branch,
+            `Assess the review findings below. Do not edit files and do not commit. Read ~/.local/share/agent-harness/finding-triage.md first. For each ref, answer declined (failed test, evidence, reason; section for maintainability) or follow-up (test in-intent, scope, reason) only when the evidence already shows it. Use unresolved with a reason when a real fix is needed. Never answer fixed here. Reply with exactly one disposition per ref, with the fields ref, outcome, test, section, scope, reason and check; use "" for a field that does not apply.\n\n${list}${earlier}`,
+            "",
+            assessLim,
+            `assess-review-r${round}`,
+          ),
+          returns: TriageReturns,
+          timeout: assessLim.timeout,
+        });
+        yield* agentUsage(`assess-review-r${round}`, assessed);
+        const replies = (assessed.outcome === "done" ? ((assessed.value as { dispositions?: Array<Record<string, string>> }).dispositions ?? []) : []) as Array<Record<string, string>>;
+        const judged = resolveDispositions(refs.map((x) => x.ref), replies, "assess");
+        const after = yield* treeCheck(`assess-tree-after-r${round}`);
+        const moved = !after.unchanged;
+        const status = moved ? "changed" : judged.clear ? "cleared" : "open";
+        const c = judged.counts;
+        const byRef = new Map(replies.map((d) => [String(d.ref), d]));
+        const dispositions = refs.map((x) => {
+          const d = byRef.get(x.ref) ?? {};
+          return { ref: x.ref, reviewer: x.reviewer, finding: x.finding, outcome: String(d.outcome ?? ""), test: String(d.test ?? ""), section: String(d.section ?? ""), scope: String(d.scope ?? ""), reason: String(d.reason ?? ""), check: String(d.check ?? "") };
+        });
+        const result = moved ? "changed" : judged.clear ? "cleared" : assessed.outcome !== "done" ? "reply-failed" : "incomplete";
+        // The full answers and evidence are the return value of this journaled step, so they persist in the journal.
+        const answersJson = JSON.stringify(dispositions);
+        yield* step(
+          `record-triage-assess-r${round}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean, answers: Schema.String }) },
+          Effect.gen(function* () {
+            appendStageLog(payload.name, "review-triage", result, Date.now() - assessT0, {
+              phase: "assess",
+              attempt: round,
+              head,
+              review_round: round,
+              declined: c.declined,
+              follow_up: c.followUp,
+              fixed: c.fixed,
+              unresolved: c.unresolved,
+              invalid: c.invalid,
+              outstanding: judged.unresolved.concat(judged.invalid.map((i) => i.ref)),
+            });
+            for (const x of refs) {
+              appendStageLog(payload.name, "triage-decision", String(byRef.get(x.ref)?.outcome ?? "unanswered"), undefined, {
+                ref: x.ref,
+                reviewer: x.reviewer,
+                head,
+                review_round: round,
+                attempt: round,
+                phase: "assess",
+              });
+            }
+            return { ok: true, answers: answersJson };
+          }),
+        );
+        if (status !== "cleared") {
+          // A non-clearing assessment is kept as non-binding history, like a non-clearing fix attempt.
+          triageHistory.push({
+            round,
+            head,
+            phase: "assess",
+            attempt: round,
+            result,
+            dispositions: refs.map((x) => ({ reviewer: x.reviewer, outcome: String(byRef.get(x.ref)?.outcome ?? "unanswered"), reason: String(byRef.get(x.ref)?.reason ?? "") })),
+          });
+          return { status, dispositions: [] as Array<Record<string, string>>, counts: c };
+        }
+        return { status: "cleared" as const, dispositions, counts: c };
+      });
+
     for (;;) {
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
       // An adopt run that checks the same commit again (the owner chose Continue on its gaps) gets its own step names, so T3 does not replay the first pass.
@@ -2791,6 +3015,9 @@ workflow(
         const pin = yield* verifyAdoptHead(`check-adopt-head${reSfx}`, checkinSeq === 0);
         if (!pin.ok) return yield* endWith("adopt-head-moved", pin.detail, workDir, wt.branch);
       }
+      // After a triage repair that changed the tree, only the builder's change is staged: verify's untracked leftovers from the baseline are unstaged again.
+      const baselineOnly = triageChanged && treeBase !== "";
+      triageChanged = false;
       const committed = isAdopt ? { ok: true, head: adoptHead, detail: "" } : yield* step(
         `commit-work${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean, head: Schema.String, detail: Schema.String }) },
@@ -2802,7 +3029,14 @@ workflow(
             if (st.code !== 0) return { ok: false, head: "", detail: `git status failed: ${st.stderr.slice(0, 200)}` };
             if (st.stdout.trim()) {
               const add = await g(["add", "-A"]);
-              const commit = add.code === 0 ? await g(["commit", "-m", `change ${payload.name}: builder changes left uncommitted`]) : add;
+              let nothingStaged = false;
+              if (add.code === 0 && baselineOnly) {
+                const base = JSON.parse(treeBase) as { entries: Array<{ path: string; digest: string }> };
+                const unchanged = base.entries.filter((e) => treeDigest(workDir, e.path) === e.digest).map((e) => e.path);
+                if (unchanged.length > 0) await g(["reset", "-q", "--", ...unchanged]);
+                nothingStaged = (await g(["diff", "--cached", "--quiet"])).code === 0;
+              }
+              const commit = add.code !== 0 ? add : nothingStaged ? { code: 0, stdout: "", stderr: "" } : await g(["commit", "-m", `change ${payload.name}: builder changes left uncommitted`]);
               if (commit.code !== 0) return { ok: false, head: "", detail: `could not commit the builder's work: ${(commit.stderr || commit.stdout).slice(0, 200)}` };
             }
             const rev = await g(["rev-parse", "HEAD"]);
@@ -2813,6 +3047,10 @@ workflow(
         }),
       );
       if (!committed.ok) return yield* endWith("commit-failed", committed.detail, workDir, wt.branch);
+      // A triage repair that touched only baseline files leaves HEAD where it was: nothing real to review again.
+      if (baselineOnly && committed.head.toLowerCase() === head.toLowerCase()) {
+        return yield* endWith("review-failed", "The repair changed only files that verify had already left in the worktree: there was no real change to commit.", workDir, wt.branch);
+      }
       head = committed.head;
 
       // The proof the check-in reads: the diff stat and what the verify command printed. Not a gate (verify-change below is); the reader judges it against the asks.
@@ -3067,19 +3305,52 @@ workflow(
         });
       }
 
+      // D3: the worktree must sit on the commit about to be reviewed, with no tracked change, before any reviewer reads it. A failure is verify-failed, so nothing is reviewed.
+      if (!isAdopt) {
+        const base = yield* step(
+          `tree-baseline${sfx}`,
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, snapshot: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              const st = await treeState(workDir);
+              if (!st.ok) return { ok: false, detail: st.detail, snapshot: "" };
+              if (st.head !== head) return { ok: false, detail: `HEAD ${st.head.slice(0, 12)} is not the commit to review ${head.slice(0, 12)}`, snapshot: "" };
+              const tracked = await runCommand("git", ["-C", workDir, "status", "--porcelain=v1", "--untracked-files=no"], { timeout: 30_000 });
+              if (tracked.code !== 0 || tracked.stdout.trim()) return { ok: false, detail: "verify left tracked changes in the worktree: nothing is reviewed", snapshot: "" };
+              return { ok: true, detail: "", snapshot: st.snapshot };
+            });
+            appendStageLog(payload.name, `tree-baseline${sfx}`, out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? {} : { detail: out.detail });
+            return out;
+          }),
+        );
+        if (!base.ok) {
+          return yield* finish({
+            name: payload.name,
+            outcome: "verify-failed",
+            worktreePath: workDir,
+            branch: wt.branch,
+            summary: base.detail,
+          });
+        }
+        treeBase = base.snapshot;
+      }
+
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
       const diffLim = stageLimit("diffReview");
+      const reviewEarlier = isAdopt ? "" : yield* historyFor(`review${sfx}`);
       const reviewPrompt =
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
-        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${STRUCTURED_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.`;
+        `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.${reviewEarlier}`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt)),
       );
+      reviewCount += 1;
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
       const priorDiff = lastStage;
@@ -3102,7 +3373,7 @@ workflow(
               continue;
             }
             const why = bad.map((i) => `- ${i.line} (${i.reason})`).join("\n");
-            checked.push({ ...r, verdict: "fail" as const, text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
+            checked.push({ ...r, verdict: "fail" as const, invalidDeferral: true, text: `${r.text}\n\nDeferral check failed: a deferred finding must be \`DEFER (PROJ-N): text\` with PROJ-N an open Plane work item.\n${why}` });
           }
           // The verdicts after the deferral check, so a bad deferral shows as the fail it is. Written before `plane-failed` can end the run.
           logReviewerVerdicts(payload.name, "diff-review", checked, priorDiff);
@@ -3114,38 +3385,53 @@ workflow(
       adoptVerdicts = reviews.map((r) => ({ name: r.name, verdict: r.verdict }));
       lastStage = reviewersStage("diff-review", reviews);
       const allPassed = reviews.every((r) => r.verdict === "pass");
-      if (allPassed && deferChecked.unverified.length > 0) {
+      // An unreadable Plane key ends the run even when the other reviewers' findings could be declined: nothing clears on a deferral nobody checked. An adopt run keeps its own failed-review end.
+      if (deferChecked.unverified.length > 0 && (allPassed || !isAdopt)) {
         return yield* endWith(
           "plane-failed",
-          `The diff review passed, but the deferred finding(s) of ${deferChecked.unverified.join(", ")} name a Plane key that could not be read (Plane unreachable): a deferral never passes on a key nobody checked. Rerun the review when Plane is back. Worktree kept: ${workDir}`,
+          `${allPassed ? "The diff review passed, but" : "The diff review failed, and"} the deferred finding(s) of ${deferChecked.unverified.join(", ")} name a Plane key that could not be read (Plane unreachable): a deferral never passes on a key nobody checked. Rerun the review when Plane is back. Worktree kept: ${workDir}`,
           workDir,
           wt.branch,
         );
       }
       let willFix = false;
+      let assessCleared = false; // the read-only assessment cleared every finding (no repair, no review)
       // An adopt run never sends the builder back: a failed review ends the run as review-failed (the log row and the verdicts still show it).
       if (!allPassed && !isAdopt) {
         // This round for the judge: the findings, and what the last fix changed (the diff between the head the previous review saw and this head).
         const reviewDelta = yield* deltaStep(`review-delta-f${fixRounds}`, reviewPrevHead, head);
         reviewRounds.push({ round: reviewRounds.length + 1, findings: findingLines(reviews), diff: reviewDelta.diff, diffStat: reviewDelta.diffStat });
         reviewPrevHead = head;
-        const r = reviewRounds.length;
+        const r = reviewCount;
+        // A later eligible round is assessed first (read-only, the same rule as the repair below): before the judge, the budget or any stop question.
+        const failingNow = reviews.filter((x) => x.verdict !== "pass");
+        const eligibleNow = !isAdopt && deferChecked.unverified.length === 0 && failingNow.every((x) => !x.failed && !x.invalidDeferral && (x.findings?.length ?? 0) > 0);
+        const assessed = r > 1 && eligibleNow ? yield* assessReview(r, failingNow) : null;
         if (r === 1) {
           yield* startRepairClock("review", "");
           willFix = true;
+        } else if (assessed?.status === "cleared") {
+          // Every finding is declined or followed up with evidence on the reviewed commit: the run goes on to the final checks, with no repair and no review.
+          triageCleared = { round: r, head, dispositions: assessed.dispositions };
+          triageLine = `${reviews.length - failingNow.length} passed, ${failingNow.length} failed with ${assessed.dispositions.length} finding(s): ${assessed.counts?.declined ?? 0} declined, ${assessed.counts?.followUp ?? 0} follow-up`;
+          assessCleared = true;
+        } else if (assessed?.status === "changed") {
+          // The tree moved during the read-only assessment: the run ends review-failed below, with nothing committed.
         } else {
           const verdict = yield* judgeRepair("review", `f${fixRounds}`, reviewRounds);
           if (verdict.verdict === "progress") {
-            const more = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            const more = yield* mayRepairMore("review", `f${fixRounds}`, reviewFixes);
             willFix = more.ok;
             if (more.ok) reviewNote = more.note;
           } else {
+            const earlier = yield* historyFor(`stop-r${r}`);
             const stopOpt = yield* askOwner(
               `repair-stop-review-r${r}`,
               {
                 title:
-                  `The diff review of "${payload.name}" still fails at ${head.slice(0, 12)} after ${r - 1} fix round(s), and ${didNotRun(verdict) ?? `the churn judge says ${verdict.verdict}: ${verdict.summary}`} ` +
-                  `Failing: ${reviews.filter((x) => x.verdict !== "pass").map((x) => x.name).join(", ")}. Findings: ${reviews.filter((x) => x.verdict !== "pass").map((x) => `${x.name}: ${x.text.slice(0, 600)}`).join(" | ")}`,
+                  `The diff review of "${payload.name}" still fails at ${head.slice(0, 12)} after ${reviewFixes} fix round(s), and ${didNotRun(verdict) ?? `the churn judge says ${verdict.verdict}: ${verdict.summary}`} ` +
+                  `Failing: ${reviews.filter((x) => x.verdict !== "pass").map((x) => x.name).join(", ")}. Findings: ${reviews.filter((x) => x.verdict !== "pass").map((x) => `${x.name}: ${x.text.slice(0, 600)}`).join(" | ")}` +
+                  (earlier ? `${privateReasonsMarker()}${earlier}` : ""),
                 choices: [
                   { value: "continue", description: "One more fix round, then the churn judge looks again" },
                   { value: "abort", description: "Stop with the review failed" },
@@ -3154,7 +3440,7 @@ workflow(
               owner,
             );
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
-            yield* logRepairStop("review", `r${r}`, didNotRun(verdict) ? "judge-error" : verdict.verdict, stopChoice, r - 1);
+            yield* logRepairStop("review", `r${r}`, didNotRun(verdict) ? "judge-error" : verdict.verdict, stopChoice, reviewFixes);
             willFix = stopChoice === "continue";
             if (willFix) {
               reviewNote = Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "";
@@ -3167,15 +3453,15 @@ workflow(
         `log-review${sfx}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          appendStageLog(payload.name, "diff-review", allPassed ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds, limit_ms: diffLim.ms });
+          appendStageLog(payload.name, "diff-review", allPassed || assessCleared ? "completed" : willFix ? "review-failed:fixing" : "review-failed", Date.now() - reviewMark.startedAtMs, { fix_rounds: fixRounds, limit_ms: diffLim.ms });
           return { ok: true };
         }),
       );
       yield* planeProgress(
         `diff-review${sfx}`,
-        `diff review round ${fixRounds + 1}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed ? "" : willFix ? " (fixing)" : " (stopped)"}`,
+        `diff review round ${reviewCount}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed || assessCleared ? "" : willFix ? " (fixing)" : " (stopped)"}`,
       );
-      if (allPassed) {
+      if (allPassed || assessCleared) {
         finalOutcome = "completed";
         break;
       }
@@ -3184,10 +3470,184 @@ workflow(
         break;
       }
       const n = fixRounds + 1;
+      const failing = reviews.filter((r) => r.verdict !== "pass");
+      // Finding triage (ordinary diff reviews only). Eligible when every failing vote is a findings fail: no execution failure, no invalid deferral, no unverified deferral.
+      const triageEligible = !isAdopt && deferChecked.unverified.length === 0 && failing.every((r) => !r.failed && !r.invalidDeferral && (r.findings?.length ?? 0) > 0);
+      if (triageEligible) {
+        const round = reviewCount;
+        const slug = slugify(payload.name);
+        const refs = failing.flatMap((r) => (r.findings ?? []).map((finding, i) => ({ ref: findingRef(slug, head, round, r.name, i + 1), reviewer: r.name, finding })));
+        const list = refs.map((x) => `- ${x.ref} (${x.reviewer}): ${x.finding}`).join("\n");
+        // The repair decision for this reviewed commit. A reply that leaves the commit unchanged but does not settle every finding stays here: the same findings go to the progress judge, the budget and a stop question, with no outer review.
+        const outstandingLines = refs.map((x) => `${x.reviewer}: ${x.finding} (${x.ref})`);
+        let settled: "cleared" | "changed" | "stopped" = "stopped";
+        for (;;) {
+          const m = fixRounds + 1;
+          const fixT0 = Date.now();
+          const earlier = yield* historyFor(`fix-f${m}`);
+          const triaged = yield* agent.try(`fix-review-f${m}`, {
+            project: payload.project,
+            model: modelOf(seats.builder),
+            title: `Fix review findings: ${payload.name}`,
+            workspace: { type: "existing_worktree", worktreePath: workDir },
+            brief: builderBrief(
+              workDir,
+              wt.branch,
+              `Fix what the diff review found. Do not change what already passes.\n\nRead ~/.local/share/agent-harness/finding-triage.md first. Then take each finding below in order and test it: is it real? would fixing it help? is the fix maintainable under the design principles (cite the section)? is it part of this change? Fix each finding that passes all four tests. Decline a finding that fails one of the first three, with the failed test, the evidence and a reason; for maintainability, cite the principle section. Never decline a real defect because the proposed remedy is poor: fix the defect. Reproduce and sweep for the same pattern when applicable. Regressions are in scope: a regression caused by this change is always fixed. A genuine problem outside this change is a follow-up. Reply with exactly one disposition per ref below. Use "fixed" only for a change you made. Every disposition has the fields ref, outcome, test, section, scope, reason and check; use "" for a field that does not apply.\n\n${list}${earlier}${ownerNoteBlock(reviewNote)}`,
+              "",
+              fixLim,
+              `fix-review-f${m}`,
+            ),
+            returns: TriageReturns,
+            timeout: fixLim.timeout,
+          });
+          yield* agentUsage(`fix-review-f${m}`, triaged);
+          fixRounds = m;
+          reviewFixes += 1;
+          reviewNote = "";
+          const replies = (triaged.outcome === "done" ? ((triaged.value as { dispositions?: Array<Record<string, string>> }).dispositions ?? []) : []) as Array<Record<string, string>>;
+          const judged = resolveDispositions(refs.map((x) => x.ref), replies, "repair");
+          // Read-only: did the builder leave the reviewed tree and HEAD alone?
+          const seen = yield* step(
+            `observe-tree-f${m}`,
+            { returns: Schema.Struct({ unchanged: Schema.Boolean, detail: Schema.String }) },
+            Effect.gen(function* () {
+              const t0 = Date.now();
+              const out = yield* Effect.promise(async () => {
+                const st = await treeState(workDir);
+                if (!st.ok) return { unchanged: false, detail: st.detail };
+                return { unchanged: st.snapshot === treeBase && st.head.toLowerCase() === head.toLowerCase(), detail: "" };
+              });
+              appendStageLog(payload.name, `observe-tree-f${m}`, out.unchanged ? "ok" : "changed", Date.now() - t0, { unchanged: out.unchanged, detail: out.detail });
+              return out;
+            }),
+          );
+          const c = judged.counts;
+          const replyFailed = triaged.outcome !== "done";
+          // Outstanding refs: none on a cleared attempt. On an unchanged attempt that is not clear, every ref without a valid decline or follow-up, so a claimed fix stays outstanding (nothing changed).
+          // On a changed tree, the unresolved and invalid ones, as before.
+          const settledNow = (ref: string) => !judged.invalid.some((i) => i.ref === ref) && ["declined", "follow-up"].includes(String(replies.find((d) => String(d.ref) === ref)?.outcome));
+          const stuck = judged.clear ? [] : seen.unchanged ? refs.map((x) => x.ref).filter((ref) => !settledNow(ref)) : [...judged.unresolved, ...judged.invalid.map((i) => i.ref)];
+          // One review-triage row for this attempt and one triage-decision row per ref. A journaled step, so a replay writes the rows once.
+          const attemptResult = !seen.unchanged ? "changed" : judged.clear ? "cleared" : replyFailed ? "reply-failed" : "incomplete";
+          const byRefAnswer = new Map(replies.map((d) => [String(d.ref), d]));
+          // The full answers and evidence are the return value of this journaled step, so they persist in the journal.
+          const answersJson = JSON.stringify(refs.map((x) => {
+            const d = byRefAnswer.get(x.ref) ?? {};
+            return { ref: x.ref, reviewer: x.reviewer, finding: x.finding, outcome: String(d.outcome ?? "unanswered"), test: String(d.test ?? ""), section: String(d.section ?? ""), scope: String(d.scope ?? ""), reason: String(d.reason ?? ""), check: String(d.check ?? "") };
+          }));
+          yield* step(
+            `record-triage-fix-f${m}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean, answers: Schema.String }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "review-triage", attemptResult, Date.now() - fixT0, {
+                phase: "fix",
+                attempt: m,
+                head,
+                review_round: reviewCount,
+                declined: c.declined,
+                follow_up: c.followUp,
+                fixed: c.fixed,
+                unresolved: c.unresolved,
+                invalid: c.invalid,
+                outstanding: stuck,
+              });
+              for (const x of refs) {
+                const answer = byRefAnswer.get(x.ref);
+                appendStageLog(payload.name, "triage-decision", String(answer?.outcome ?? "unanswered"), undefined, {
+                  ref: x.ref,
+                  reviewer: x.reviewer,
+                  head,
+                  review_round: reviewCount,
+                  attempt: m,
+                  phase: "fix",
+                });
+              }
+              return { ok: true, answers: answersJson };
+            }),
+          );
+          implSummary += ` | fix ${m}:${c.declined} declined, ${c.followUp} follow-up, ${c.fixed} fixed, ${c.unresolved + c.invalid} unanswered`;
+          // Every attempt that does not clear is kept as history (in memory and in the record). Outside the journaled step, so a replay rebuilds it the same way.
+          if (attemptResult !== "cleared") {
+            triageHistory.push({
+              round,
+              head,
+              phase: "fix",
+              attempt: m,
+              result: attemptResult,
+              dispositions: refs.map((x) => ({ reviewer: x.reviewer, outcome: String(byRefAnswer.get(x.ref)?.outcome ?? "unanswered"), reason: String(byRefAnswer.get(x.ref)?.reason ?? "") })),
+            });
+          }
+          if (seen.unchanged && judged.clear) {
+            const byRef = new Map(replies.map((d) => [String(d.ref), d]));
+            const dispositions = refs.map((x) => {
+              const d = byRef.get(x.ref) ?? {};
+              return { ref: x.ref, reviewer: x.reviewer, finding: x.finding, outcome: String(d.outcome ?? ""), test: String(d.test ?? ""), section: String(d.section ?? ""), scope: String(d.scope ?? ""), reason: String(d.reason ?? ""), check: String(d.check ?? "") };
+            });
+            triageCleared = { round, head, dispositions };
+            const passedN = reviews.length - failing.length;
+            triageLine = `${passedN} passed, ${failing.length} failed with ${refs.length} finding(s): ${c.declined} declined, ${c.followUp} follow-up`;
+            settled = "cleared";
+            break;
+          }
+          if (!seen.unchanged) {
+            // The builder changed the reviewed tree: the new commit goes through commit, check-in, verify and a fresh review.
+            settled = "changed";
+            triageChanged = true;
+            break;
+          }
+          // Unchanged and not clear: log the reply and the outstanding references, then decide here. Never a repeated review of this commit.
+          // The review-triage row for this attempt was written above (reply-failed or incomplete, with the outstanding refs). No second row here.
+          const tag = `nochange-f${m}`;
+          // The progress judge sees the real review history plus one observation of the same findings with no diff. This copy is local: the review history is not changed.
+          const observed: ChurnRoundInput[] = [...reviewRounds, { round: reviewRounds.length + 1, findings: outstandingLines, diff: "", diffStat: "" }];
+          const verdict = yield* judgeRepair("review", tag, observed);
+          let more: { ok: boolean; note: string };
+          if (verdict.verdict === "progress") {
+            more = yield* mayRepairMore("review", tag, reviewFixes);
+          } else {
+            const earlier = yield* historyFor(`stop-nochange-f${m}`);
+            const stopOpt = yield* askOwner(
+              `repair-stop-review-nochange-n${m}`,
+              {
+                title:
+                  `The diff review of "${payload.name}" still fails at ${head.slice(0, 12)}. The builder's fix ${m} left the commit unchanged and did not settle every finding ` +
+                  `(unsettled: ${stuck.length ? stuck.join(", ") : "the reply was not usable"}). ${didNotRun(verdict) ?? `The churn judge says ${verdict.verdict}: ${verdict.summary}`} ` +
+                  `Failing: ${failing.map((x) => x.name).join(", ")}.${privateReasonsMarker()}${outstandingLines.join(" | ")}${earlier}`,
+                choices: [
+                  { value: "continue", description: "One more repair attempt on the same commit, with the same findings and your note" },
+                  { value: "abort", description: "Stop with the review failed" },
+                ],
+              },
+              owner,
+            );
+            const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
+            yield* logRepairStop("review", tag, didNotRun(verdict) ? "judge-error" : verdict.verdict, stopChoice, reviewFixes);
+            more = { ok: stopChoice === "continue", note: Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "" };
+            if (more.ok) yield* startRepairClock("review", `-stop-${tag}`);
+          }
+          if (!more.ok) {
+            settled = "stopped";
+            break;
+          }
+          reviewNote = more.note;
+        }
+        if (settled === "cleared") {
+          finalOutcome = "completed";
+          break;
+        }
+        if (settled === "stopped") {
+          finalOutcome = "review-failed";
+          break;
+        }
+        // The builder changed the reviewed tree: back to commit, check-in, verify and a fresh review.
+        continue;
+      }
       const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
       const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}${ownerNoteBlock(reviewNote)}`);
       reviewNote = "";
       fixRounds = n;
+      reviewFixes += 1;
       implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
     }
 
@@ -3379,6 +3839,25 @@ workflow(
         const fin2 = yield* verifyAdoptHead("check-adopt-head-final", false);
         if (!fin2.ok) return yield* endWith("adopt-head-moved", fin2.detail, workDir, wt.branch);
       }
+      // D3: the last check before the record is written. A worktree that moved since the review (or a HEAD that did) ends the run with no record.
+      if (!isAdopt) {
+        const fin3 = yield* step(
+          "final-tree-check",
+          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
+          Effect.gen(function* () {
+            const t0 = Date.now();
+            const out = yield* Effect.promise(async () => {
+              const st = await treeState(workDir);
+              if (!st.ok) return { ok: false, detail: st.detail };
+              if (st.snapshot !== treeBase) return { ok: false, detail: `the worktree of ${wt.branch} moved after the review: nothing is recorded` };
+              return { ok: true, detail: "" };
+            });
+            appendStageLog(payload.name, "final-tree-check", out.ok ? "ok" : "failed", Date.now() - t0, out.ok ? {} : { detail: out.detail });
+            return out;
+          }),
+        );
+        if (!fin3.ok) return yield* endWith("tree-moved", fin3.detail, workDir, wt.branch);
+      }
       const written = yield* step(
         "write-change-record",
         { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String }) },
@@ -3393,7 +3872,20 @@ workflow(
             baseSha,
             branch: wt.branch,
             worktreePath: workDir,
-            reviews: reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000) })),
+            reviews: isAdopt
+              ? reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000) }))
+              : reviews.map((r) => ({ name: r.name, verdict: r.verdict, text: r.text.slice(0, 8000), failed: r.failed, invalidDeferral: r.invalidDeferral === true, findings: r.findings ?? [], findingCount: (r.findings ?? []).length, notes: r.notes ?? "" })),
+            // Finding triage evidence (ordinary runs only). reviewRound is the number of the last diff review run: the failing round on a triaged run, the passing round on an all-pass run.
+            ...(isAdopt
+              ? {}
+              : {
+                  triageSchema: 1,
+                  reviewRound: reviewCount,
+                  expectedReviewers: seats.reviewers.map((r) => r.name),
+                  ...(triageCleared ? { triage: { head: triageCleared.head, round: triageCleared.round, dispositions: triageCleared.dispositions } } : {}),
+                  // Earlier attempts that did not clear: history only, never counted by merge-gate or the adopt reader.
+                  ...(triageHistory.length > 0 ? { triageHistory } : {}),
+                }),
             checkin,
             fixRounds,
             intentFile: vouchFile,
@@ -3416,6 +3908,14 @@ workflow(
             usage: foldUsage([...usageLedger.values()]),
             utc: new Date().toISOString(),
           };
+          // The review evidence is checked by the same rule merge-gate applies before anything is written. A refusal writes nothing.
+          if (!isAdopt) {
+            const accepted = acceptReviews(record);
+            if (!accepted.ok) {
+              appendStageLog(payload.name, "change-record", "refused", undefined, { reason: accepted.reason.slice(0, 300) });
+              return { ok: false, path: "", detail: `review evidence refused: ${accepted.reason}`.slice(0, 300) };
+            }
+          }
           try {
             fs.mkdirSync(path.dirname(file), { recursive: true });
             const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -3438,7 +3938,12 @@ workflow(
       );
       if (!written.ok) return yield* endWith("record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
       recordFile = written.path;
-      yield* planeProgress("completed", `completed: all reviewers passed on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`);
+      yield* planeProgress(
+        "completed",
+        triageLine
+          ? `completed: ${triageLine} on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`
+          : `completed: all reviewers passed on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`,
+      );
     }
 
     yield* step(
@@ -3450,11 +3955,20 @@ workflow(
       }),
     );
 
-    const summary =
-      `Worktree: ${workDir} (${wt.branch}) | ` +
-      `Impl: ${implSummary.slice(0, 180)} | ` +
-      reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ") +
-      (recordFile ? ` | Change record: ${recordFile}` : "");
+    // A triaged run's summary opens with the counts and the record path (inside 600 characters). On the personal bar the declined and follow-up reasons follow the privateReasonsMarker; the shared bar points at the record and the merge card.
+    const summary = triageCleared
+      ? `${triageLine} | Change record: ${recordFile} | Worktree: ${workDir} (${wt.branch}) | Impl: ${implSummary.slice(0, 180)}` +
+        (bar === "personal"
+          ? `${privateReasonsMarker()}\n` +
+            triageCleared.dispositions
+              .filter((d) => d.outcome === "declined" || d.outcome === "follow-up")
+              .map((d) => `${d.ref} (${d.reviewer ?? ""}, ${d.finding ?? ""}): ${d.outcome}; test ${d.test || "-"}, section ${d.section || "-"}, scope ${d.scope || "-"}. Reason: ${d.reason}`)
+              .join("\n")
+          : "")
+      : `Worktree: ${workDir} (${wt.branch}) | ` +
+        `Impl: ${implSummary.slice(0, 180)} | ` +
+        (triageLine ? triageLine : reviews.map((r) => `${r.name}: ${r.text.slice(0, 180)}`).join(" | ")) +
+        (recordFile ? ` | Change record: ${recordFile}` : "");
     return yield* finish({ name: payload.name, outcome: finalOutcome, worktreePath: workDir, branch: wt.branch, summary });
       });
   }),

@@ -276,12 +276,24 @@ function choicesText(choices: unknown): string {
   return choices.map((c: any) => `${typeof c === "string" ? c : c?.value}${typeof c === "object" && c?.description ? ` — ${String(c.description).slice(0, 160)}` : ""}`).join("; ");
 }
 
+/** The line that starts the private reasons in a card title. Everything from it on is for the owner's card only, never for a notice or a public surface. */
+export function privateReasonsMarker(): string {
+  return "\n--- private reasons (not for notices) ---\n";
+}
+
+/** The text before the first private-reasons marker, or the whole text when there is none. */
+export function stripPrivateReasons(text: string): string {
+  const s = String(text ?? "");
+  const at = s.indexOf(privateReasonsMarker());
+  return at < 0 ? s : s.slice(0, at);
+}
+
 /** The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices. */
 export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown }): string {
   const links = Array.isArray(opts.links) ? opts.links.map((l) => `${l.label}: ${l.url}`) : [];
   return [
     `[${workflow} · ${run}] is waiting on the owner (ask "${name}").`,
-    String(opts.title ?? "").slice(0, 1500),
+    stripPrivateReasons(String(opts.title ?? "")).slice(0, 1500),
     ...links.map((l) => `Link — ${l}`),
     `Choices: ${choicesText(opts.choices) || "(none)"}`,
     "The ask card is open in T3. This notice is for the Coordinator; no reply is needed.",

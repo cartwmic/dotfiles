@@ -91,6 +91,14 @@
 {{- end -}}
 {{- /* Every seat file tells its session which seat it is: COORDINATOR_SEAT=<seat> in `env`. Claude Code puts a settings `env` into the session's process environment, so a hook sees it from SessionStart on (checked: tests/t3-hub/test_seat_env_binary.py runs the installed binary). The coordinator repo's rules hook reads it instead of asking T3 for the thread's parent, which timed out for 62.6% of sessions (they were told "unknown"). The coordinator's own session gets the same name from `coordinator t3 setup`, which never takes `env` from this file; the line is here so every seat file names its seat. */ -}}
 {{- $_ := set $seatFile "env" (dict "COORDINATOR_SEAT" .seat) -}}
+{{- /* Scout only, personal profile: a PreToolUse hook on every tool that runs the seat guard (dot_local/share/agent-harness/seats/seat_guard.py) with the
+  seat's allow classes from seats.json. The guard reads COORDINATOR_SEAT (set above) and must say scout, else it denies. Fail closed: a missing guard file or a
+  guard exit other than 0 is exit 2 (Claude blocks the call). SEAT_GUARD_T0 is the hook shell's start (epoch ns), for the guard's wall_ms. The native deny
+  list above still applies; the guard does not repeat it (harnesses.claude.native_deny). */ -}}
+{{- if and (eq .seat "scout") (eq $.ctx.profile "personal") -}}
+{{-   $guard := `g="$HOME/.local/share/agent-harness/seats/seat_guard.py"; [ -r "$g" ] || { echo "seat guard missing" >&2; exit 2; }; SEAT_GUARD_T0=$(date +%s%N) python3 -I -X pycache_prefix="$HOME/.cache/agent-harness/pycache" "$g" --harness claude --seat scout; [ $? -eq 0 ] || exit 2` -}}
+{{-   $_ := set $seatFile "hooks" (dict "PreToolUse" (list (dict "matcher" "*" "hooks" (list (dict "type" "command" "command" $guard))))) -}}
+{{- end -}}
 {{- /* Builder only: a Stop hook that refuses to stop while a run-and-wake or kgate job this thread started still runs (hooks/stop_running_jobs.py; Retro proposal 12, playbook rule 19e13f7b). It fails open: a missing script or python3 allows the stop. */ -}}
 {{- if eq .seat "builder" -}}
 {{-   $_ := set $seatFile "hooks" (dict "Stop" (list (dict "hooks" (list (dict "type" "command" "command" `g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0`))))) -}}

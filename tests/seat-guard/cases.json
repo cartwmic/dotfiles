@@ -1,0 +1,521 @@
+[
+ {
+  "name": "scout_read_allowed",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "read"
+ },
+ {
+  "name": "scout_write_denied",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": "file_write"
+ },
+ {
+  "name": "scout_mcp_denied",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "mcp__hindsight__recall",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": null
+ },
+ {
+  "name": "scout_t3_server_denied",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "mcp__t3-code__x",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": "t3_orchestration"
+ },
+ {
+  "name": "scout_bash_allowed_limit",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Bash",
+   "tool_input": {
+    "command": "SENTINEL-7f3a9c2e51 rm -rf /tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "shell"
+ },
+ {
+  "name": "scout_skill_allowed",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Skill",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "skill"
+ },
+ {
+  "name": "scout_unknown_tool_denied",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "SomeNewTool",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": null
+ },
+ {
+  "name": "scout_env_empty_mismatch",
+  "seat": "scout",
+  "harness": "claude",
+  "env": {
+   "COORDINATOR_SEAT": ""
+  },
+  "payload": {
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "seat_mismatch",
+  "class": null
+ },
+ {
+  "name": "scout_env_lead_mismatch",
+  "seat": "scout",
+  "harness": "claude",
+  "env": {
+   "COORDINATOR_SEAT": "lead"
+  },
+  "payload": {
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "seat_mismatch",
+  "class": null
+ },
+ {
+  "name": "scout_cursor_read_allowed",
+  "seat": "scout",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 1,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "read"
+ },
+ {
+  "name": "scout_cursor_shell_allowed",
+  "seat": "scout",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Shell",
+   "tool_input": {
+    "command": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 1,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "shell",
+  "mapped": "Bash"
+ },
+ {
+  "name": "scout_cursor_write_denied",
+  "seat": "scout",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": "file_write"
+ },
+ {
+  "name": "scout_cursor_mcp_dash_denied",
+  "seat": "scout",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "MCP:t3-code-x",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": null,
+  "mapped": "mcp__t3-code-x"
+ },
+ {
+  "name": "scout_cursor_dynamic_denied",
+  "seat": "scout",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "CallDynamicTool",
+   "tool_input": {
+    "namespace": "hindsight",
+    "toolName": "recall",
+    "arguments": {
+     "query": "SENTINEL-7f3a9c2e51"
+    }
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": null,
+  "mapped": "mcp__hindsight__recall"
+ },
+ {
+  "name": "scout_cursor_dynamic_no_fields",
+  "seat": "scout",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "CallDynamicTool",
+   "tool_input": {
+    "arguments": {
+     "query": "SENTINEL-7f3a9c2e51"
+    }
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": null,
+  "mapped": "CallDynamicTool"
+ },
+ {
+  "name": "owner_claude_no_seat",
+  "seat": null,
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "owner",
+  "class": null
+ },
+ {
+  "name": "lead_write_default_allow",
+  "seat": "lead",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "file_write"
+ },
+ {
+  "name": "lead_artifact_claude_native_deny_skipped",
+  "seat": "lead",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Artifact",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "artifact"
+ },
+ {
+  "name": "lead_artifact_cursor_deny_class",
+  "seat": "lead",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Artifact",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "deny_class",
+  "class": "artifact"
+ },
+ {
+  "name": "builder_small_write_resolves_builder",
+  "seat": "builder_small",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "file_write"
+ },
+ {
+  "name": "unknown_seat_denied",
+  "seat": "bogus",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "unknown_seat",
+  "class": null
+ },
+ {
+  "name": "builder_write_default_allow",
+  "seat": "builder",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "file_write"
+ },
+ {
+  "name": "coordinator_write_claude_native_deny_skipped",
+  "seat": "coordinator",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "file_write"
+ },
+ {
+  "name": "coordinator_write_cursor_deny_class",
+  "seat": "coordinator",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Write",
+   "tool_input": {
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "deny_class",
+  "class": "file_write"
+ },
+ {
+  "name": "lead_unknown_tool_allowed",
+  "seat": "lead",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "SomeNewTool",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": null
+ },
+ {
+  "name": "builder_cursor_shell_allowed",
+  "seat": "builder",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Shell",
+   "tool_input": {
+    "command": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 1,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "shell",
+  "mapped": "Bash"
+ },
+ {
+  "name": "builder_artifact_cursor_deny_class",
+  "seat": "builder",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "Artifact",
+   "tool_input": {
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "deny_class",
+  "class": "artifact"
+ },
+ {
+  "name": "builder_small_unused_orchestration_cursor_deny_class",
+  "seat": "builder_small",
+  "harness": "cursor",
+  "payload": {
+   "tool_name": "ReportFindings",
+   "tool_input": {
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "deny",
+  "rule": "deny_class",
+  "class": "unused_orchestration"
+ },
+ {
+  "name": "coordinator_read_claude_default_allow",
+  "seat": "coordinator",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "/tmp/x",
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "default_allow",
+  "class": "read"
+ },
+ {
+  "name": "scout_push_notification_claude_not_allowed",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "PushNotification",
+   "tool_input": {
+    "message": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 2,
+  "outcome": "deny",
+  "rule": "not_allowed_class",
+  "class": "notify"
+ },
+ {
+  "name": "scout_cron_list_claude_allowed",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "CronList",
+   "tool_input": {
+    "content": "SENTINEL-7f3a9c2e51"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "schedule_read"
+ },
+ {
+  "name": "scout_grep_claude_allowed",
+  "seat": "scout",
+  "harness": "claude",
+  "payload": {
+   "tool_name": "Grep",
+   "tool_input": {
+    "pattern": "SENTINEL-7f3a9c2e51",
+    "path": "/tmp/x"
+   }
+  },
+  "exit": 0,
+  "outcome": "allow",
+  "rule": "allowed_class",
+  "class": "read"
+ }
+]
