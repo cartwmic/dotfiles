@@ -9,6 +9,7 @@ a third of the time. Each runs the workflows against the strict stand-in for the
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -3609,6 +3610,28 @@ class SuiteReceiptTests(unittest.TestCase):
         self.assertEqual((self.f.calls(), self.f.receipts()), (2, []))
 
 
+FAKE_CHILD_STOPS_AFTER_KILL = r"""
+runScenario(async () => {
+const cp = _wrappedRequire('node:child_process');
+const tick = () => new Promise((r) => setImmediate(r));
+fs.writeFileSync(csMode, 'clean');
+// the first call per worker goes to the real stand-in; let it finish so the next call is the in-process fake
+await new Promise((res) => cp.execFile(csBin, ['check', '--pr', 'o/r#1'], {}, () => res()));
+fs.writeFileSync(csCallsFile, '');
+let calls = 0, got;
+const h = cp.execFile(csBin, ['check', '--pr', 'o/r#2'], {}, (err) => { calls++; got = err; });
+if (h.kill() !== true) fail('kill() did not report the cancel');
+// drain the queue the fake used (harness_lib.py:1071) and more turns, so an action left queued runs before the check
+await tick(); await tick(); await tick();
+const ran = fs.readFileSync(csCallsFile, 'utf8');
+if (ran !== '') fail(`the killed fake still ran: ${ran.trim()}`);
+if (calls !== 1) fail(`a killed call must call back once, got ${calls}`);
+if (!got || got.killed !== true) fail(`a killed call did not end with a killed error: ${got && got.message}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 class T3WorkflowsTests(unittest.TestCase):
     def test_no_workflow_writes_a_model_or_instance_id(self):
         for name in ("change.ts", "merge-gate.ts", "stewards.ts", "vouch.ts", "decision.ts", "coordinator-clear.ts"):
@@ -3693,6 +3716,11 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_fails_closed_on_vouch_and_unread_owner_comments(self):
         run_harness("change-locks", CHANGE_LOCKS)
+
+    def test_a_killed_in_process_fake_child_does_not_run_its_queued_action(self):
+        if os.environ.get("CI_OLD_SUITE") == "1" or os.environ.get("T3_WF_NODE_ISOLATED") == "1":
+            self.skipTest("the fake is a real child here")
+        run_harness("fake-child-kill", FAKE_CHILD_STOPS_AFTER_KILL)
 
     def test_change_checks_in_on_dropped_asks_and_repairs_while_the_churn_judge_sees_progress_with_unique_names(self):
         run_harness("change-loop", CHANGE_LOOP)

@@ -1068,12 +1068,14 @@ function _runFakeGhInproc(a) {
   return { code: 1, stdout: '', stderr: '' };
 }
 function _asyncReply(cb, fn) {
+  let killed = false;
   setImmediate(() => {
+    if (killed) { cb(Object.assign(new Error('Command failed: killed'), { killed: true, signal: 'SIGTERM', code: null }), '', ''); return; }
     const r = fn();
     const err = r.code === 0 ? null : Object.assign(new Error(`Command failed (exit ${r.code})`), { code: r.code });
     cb(err, r.stdout, r.stderr);
   });
-  return { stdin: { on() {}, end() {} }, kill() { return true; } };
+  return { stdin: { on() {}, end() {} }, kill() { if (killed) return false; killed = true; return true; } };
 }
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
