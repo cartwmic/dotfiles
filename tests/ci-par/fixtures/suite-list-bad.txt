@@ -1,0 +1,5 @@
+tests/ci-par
+
+tests/nope x
+not a folder!
+tests/no-such-suite

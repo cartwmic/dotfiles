@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""suite-list-check [--root DIR]: reads a suite list on stdin, one suite folder per line, and exits 0 only if it is one. A line passes when it
+matches ^[A-Za-z0-9_./-]+$ and names a folder under the root (this repo, or DIR). A blank line, other text or a missing folder exits 1 and names the
+line on stderr. This is the shared contract: `scripts/test-changed --plain` produces the list and `test-ledger --suites` reads it."""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LINE = re.compile(r"^[A-Za-z0-9_./-]+$")
+
+
+def check(text, root=ROOT):
+    """A list of problems, empty when the list is good."""
+    lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
+    if text == "":
+        return ["empty list"]
+    problems = []
+    for number, line in enumerate(lines, 1):
+        if not LINE.match(line):
+            problems.append("line %d: not a suite folder: %r" % (number, line))
+        elif not (root / line).is_dir():
+            problems.append("line %d: no such folder: %s" % (number, line))
+    return problems
+
+
+def main(argv):
+    root = Path(argv[argv.index("--root") + 1]) if "--root" in argv else ROOT
+    problems = check(sys.stdin.read(), root)
+    for problem in problems:
+        print("suite-list-check: " + problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

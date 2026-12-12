@@ -1,0 +1,30 @@
+#!/bin/sh
+# scripts/ci-suite ARGS...: run scripts/ci-par.py on the suite arguments the way scripts/ci-linux.sh runs its pool, for the suites a change selected
+# (scripts/test-changed --commands gives these commands). The pod setup is the same as ci-linux.sh's: PYTHONPYCACHEPREFIX, a private XDG_RUNTIME_DIR
+# when there is none (systemd-analyze --user needs one), and scripts/ci-offline first on PATH with the real chezmoi. It installs nothing: bun, the Pi SDK
+# and pwsh are for the full check only (tests/agent-desktop needs pwsh 7.7, so test-changed sends it to the full check).
+# Usage: scripts/ci-suite tests/agent-events   (from any directory; it cd's to the repo root). Exit is ci-par.py's.
+set -eu
+
+cd "$(dirname "$0")/.."
+export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+  XDG_RUNTIME_DIR="${TMPDIR:-/tmp}/xdg-runtime-$(id -u)"
+  mkdir -p "$XDG_RUNTIME_DIR"
+  chmod 0700 "$XDG_RUNTIME_DIR"
+  export XDG_RUNTIME_DIR
+fi
+
+for tool in chezmoi python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "[ci-suite] ERROR: $tool is not on PATH" >&2
+    exit 1
+  fi
+done
+
+CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
+PATH="$(pwd)/scripts/ci-offline:$PATH"
+export CI_OFFLINE_REAL_CHEZMOI PATH
+
+exec python3 scripts/ci-par.py "$@"
