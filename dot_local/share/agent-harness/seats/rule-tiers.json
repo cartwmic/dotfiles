@@ -1443,7 +1443,7 @@
    "text_sha256": "9b6d8785a7ae9e65e36858333c62fc1ebdd1ca5044bd43c0fa2797331d66bcea",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 1 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1453,7 +1453,7 @@
    "text_sha256": "a4b0977371d727d64f561f9433dfca1ee25d11287896a882d8d4c3c4d98a156c",
    "actual": 4,
    "should_be": 2,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 2 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1463,7 +1463,7 @@
    "text_sha256": "c36cdb423eedc134294fe65a989f0c2aac5f68a54d35806c2808c8fb52ce1387",
    "actual": 4,
    "should_be": 2,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 3 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1473,7 +1473,7 @@
    "text_sha256": "b8420d3e3b43d0e335fc183749aee238cda393b1878e61f6ade7deff5deea933",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 4 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1483,7 +1483,7 @@
    "text_sha256": "5dc49c174ad15d9e818211c93d80fdbec35087086df854c5244d221d8f513154",
    "actual": 4,
    "should_be": 2,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 5 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1493,7 +1493,7 @@
    "text_sha256": "4328ade10875f8ea56ddbabb0d460cae47e050b79360b33c75e22416626df19d",
    "actual": 4,
    "should_be": 2,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 6 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1503,7 +1503,7 @@
    "text_sha256": "f30c8e6d21739c331bb16ade751aaad136e6792831f8e5c63480ac0bedce9ca4",
    "actual": 4,
    "should_be": 2,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 7 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1513,7 +1513,7 @@
    "text_sha256": "98ce8478124c0c16520f0607282b05617e9a014bad631edce4543ba15ccace8f",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 8 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1523,7 +1523,7 @@
    "text_sha256": "7905a1b232b2be87a021b5ab74d7818db6f05b4a3e4f76f56775d3e8c0bd9d25",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 9 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1533,7 +1533,7 @@
    "text_sha256": "891cb95dbb26472f442bb9082037be11b129e2d939da2110827ffc1602f7733f",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 10 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1543,7 +1543,7 @@
    "text_sha256": "a1b8012dba597737785f3a92adeeaae7e871d6b42af6be1140bbb3f6722b9f71",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 11 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1553,7 +1553,7 @@
    "text_sha256": "3511cdee987bd1e5daa9ef97ec2b13d72e6863369504ac7823344da48374535e",
    "actual": 4,
    "should_be": 3,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 12 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1563,7 +1563,7 @@
    "text_sha256": "dd8323ba6e1b2cce08b28ffeabcb5722b764d34a52ac1da5d00f73225dc8eddf",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 13 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1573,7 +1573,7 @@
    "text_sha256": "d3e1c6624982285d9f31b40866940e5a27ca9b39a2807c3c9d7684295dae8777",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 14 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1583,7 +1583,7 @@
    "text_sha256": "3723bac43cb52f4beea169ead8399c3f6e3a5f989db214d120858af7c5840d33",
    "actual": 4,
    "should_be": 3,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 15 (merge-gate.ts)",
    "audit_id": null
   },
   {
@@ -1593,7 +1593,7 @@
    "text_sha256": "b3dd36457a2826c55617e1d05888e73d0d6605310e8ce66945a064c359c66df5",
    "actual": 4,
    "should_be": 4,
-   "enforcer": null,
+   "enforcer": "review:change-record principles row 16 (merge-gate.ts)",
    "audit_id": null
   },
   {
