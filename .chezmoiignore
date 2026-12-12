@@ -204,7 +204,8 @@ bin/**
 .local/bin/coordinator-digest
 # open-items: the one Main list of open decision cards and approve gates (personal only). main-inbox: the on-demand skill that tells Main to use it (personal only; test_t3_hub.py).
 .local/bin/open-items
-# gate-recommend: attaches the Coordinator's recommendation to one open owner gate (personal only; it reads open-items).
+# gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items). gate-recommend is its old name (a shim).
+.local/bin/gate-park
 .local/bin/gate-recommend
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""gate-park: the one command for a recommendation on an open gate (a decision that waits on an answer).
+
+    gate-park approve-plan --by <thread> --recommend 'Approve: the intent matches.'
+    gate-park --list
+
+<gate> is the gate key `<runId>:<name>` as `open-items --json` prints it, or a bare name when exactly one open gate has that name
+(else exit 2 "ambiguous", with the candidates). Owner and agent gates both take a recommendation. Decision cards are refused: they are not gates.
+
+--by is the thread that recommends. The Coordinator id (AGENT_COORDINATOR_THREAD_ID, else agent-ops/coordinator-thread-id) always passes.
+Any other thread must be live and unarchived: `t3 thread show <id> --messages 0 --json` must succeed and must not say archived or deleted.
+
+On success it appends one row to workflows.jsonl: {outcome: "gate-recommended", gate, text, by, source: "gate-park"}. open-items shows the
+latest such row as the gate's recommendation. Nothing is sent to any thread.
+
+Every call writes one row to workflows.jsonl (XDG_STATE_HOME rule as ask-owner.ts). Shape: {stage: "open-items", action, outcome, key, gate,
+run, id, duration_ms, utc, ...}, with action == outcome and key == gate. Outcomes: gate-recommended, gate-park-refused (exit 2),
+gate-park-error (exit 1, could not check), gate-park-usage (exit 64). None ends in "-failed", so the watchdog's failure alerts do not count them.
+
+--list prints one line per open gate: key, mover, question, age. It writes no row unless it fails (gate-park-error).
+
+Not built yet (gate-mover run B, step B3): parking (--until, --on, --why). Those flags are refused as usage today.
+Personal profile only, like open-items.
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2, 64
+PROG = "gate-park"
+SOURCE = "gate-park"
+
+
+class Quiet(argparse.ArgumentParser):
+    """argparse that raises ValueError on a bad argument instead of printing and exiting, so the call can write its usage row."""
+
+    def error(self, message):
+        raise ValueError(message)
+
+
+def state_dir():
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+
+
+def log_path():
+    return os.path.join(state_dir(), "workflows.jsonl")
+
+
+def sibling(name_a, name_b, override_var, fallback):
+    override = os.environ.get(override_var)
+    if override:
+        return override
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in (name_a, name_b):
+        path = os.path.join(here, name)
+        if os.path.isfile(path):
+            return path
+    return fallback
+
+
+def open_items_bin():
+    return sibling("open-items", "executable_open-items", "OPEN_ITEMS_BIN", "open-items")
+
+
+def t3_bin():
+    return os.environ.get("DECISION_T3_BIN") or os.environ.get("T3CODE_CLI_PATH") or "t3"
+
+
+def coordinator_id():
+    value = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
+    if value:
+        return value
+    try:
+        with open(os.path.join(state_dir(), "coordinator-thread-id"), encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def append_row(row):
+    """One row to workflows.jsonl: `{utc, ...row}`, one JSON object per line."""
+    path = log_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"utc": stamp, **row}, sort_keys=True) + "\n")
+
+
+def record(outcome, gate, started, run=None, **fields):
+    """One gate row. The gate as typed is kept on refusals and errors so the attempt can be found."""
+    gate_text = gate or None
+    if run is None and gate_text:
+        run = gate_text.partition(":")[0]
+    append_row({"id": uuid.uuid4().hex, "duration_ms": int((time.monotonic() - started) * 1000), "workflow": PROG, "run": run,
+                "stage": "open-items", "action": outcome, "outcome": outcome, "key": gate_text, "gate": gate_text, "source": SOURCE,
+                **fields})
+
+
+def usage(started, gate, reason):
+    print("%s: %s; nothing recorded." % (PROG, reason), file=sys.stderr)
+    record("gate-park-usage", gate, started, reason=reason)
+    return EXIT_USAGE
+
+
+def open_entries():
+    """(entries, error). The list from `open-items --json`. open-items exits 2 with its list when the mover table is missing, so the list
+    is read whatever the exit code; no list at all is an error."""
+    try:
+        done = subprocess.run([open_items_bin(), "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                              timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, str(error)
+    try:
+        entries = json.loads(done.stdout)
+    except ValueError:
+        return None, (done.stderr.strip().splitlines() or ["open-items printed no JSON list"])[0]
+    if not isinstance(entries, list):
+        return None, "open-items did not print a list"
+    return [item for item in entries if isinstance(item, dict)], ""
+
+
+def resolve(gate, entries):
+    """(key, reason, candidates). key is the gate's key when it is one open owner or agent gate; else reason says why not."""
+    gates = [item for item in entries if item.get("kind") == "gate"]
+    for item in gates:
+        if item.get("key") == gate:
+            return gate, "", []
+    if any(item.get("key") == gate for item in entries):
+        return None, "a decision card, not a gate", []
+    if ":" in gate:
+        return None, "not an open gate", []
+    named = [item.get("key") for item in gates if item.get("name") == gate]
+    if len(named) == 1:
+        return named[0], "", []
+    if not named:
+        return None, "not an open gate", []
+    return None, "ambiguous", named
+
+
+def check_by(by):
+    """(ok, reason, error). ok None means the check could not run. The Coordinator always passes; another thread must be live."""
+    if by == coordinator_id():
+        return True, "", ""
+    try:
+        done = subprocess.run([t3_bin(), "thread", "show", by, "--messages", "0", "--json"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, "", str(error)
+    if done.returncode != 0:
+        return None, "", (done.stderr.strip().splitlines() or ["t3 thread show exited %d" % done.returncode])[0]
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError:
+        return None, "", "t3 thread show printed no JSON"
+    thread = answer.get("thread") if isinstance(answer, dict) and isinstance(answer.get("thread"), dict) else answer
+    if not isinstance(thread, dict):
+        return None, "", "t3 thread show printed no thread"
+    if thread.get("archived") is True or thread.get("archivedAt") or thread.get("deletedAt"):
+        return False, "thread %s is archived" % by, ""
+    return True, "", ""
+
+
+def age_text(asked_at):
+    try:
+        asked = datetime.datetime.fromisoformat(str(asked_at).replace("Z", "+00:00"))
+    except ValueError:
+        return "age unknown"
+    if asked.tzinfo is None:
+        asked = asked.replace(tzinfo=datetime.timezone.utc)
+    minutes = int((datetime.datetime.now(datetime.timezone.utc) - asked).total_seconds() // 60)
+    return "%dh%02dm" % (minutes // 60, minutes % 60) if minutes >= 60 else "%dm" % minutes
+
+
+def list_gates(started):
+    entries, error = open_entries()
+    if entries is None:
+        record("gate-park-error", None, started, reason="could not read the open gates: %s" % error)
+        print("%s: could not read the open gates (%s)." % (PROG, error), file=sys.stderr)
+        return EXIT_ERROR
+    gates = [item for item in entries if item.get("kind") == "gate"]
+    for item in gates:
+        print("%s  mover %s  %s  age %s" % (item.get("key"), item.get("mover"), item.get("question") or "(no question text)",
+                                            age_text(item.get("askedAt"))))
+    if not gates:
+        print("No open gates.")
+    return EXIT_OK
+
+
+def main(argv):
+    started = time.monotonic()
+    parser = Quiet(prog=PROG, description="Attach a recommendation to one open gate, or list the open gates.")
+    parser.add_argument("gate", nargs="?", help="the gate key <runId>:<name>, or a bare name when only one open gate has it")
+    parser.add_argument("--by", default=None, help="the thread that recommends (required with --recommend)")
+    parser.add_argument("--recommend", default=None, metavar="TEXT", help="the recommendation, one or more sentences")
+    parser.add_argument("--list", action="store_true", help="list the open gates and exit")
+    try:
+        args = parser.parse_args(argv)
+    except ValueError as error:
+        return usage(started, None, "bad arguments (%s)" % error)
+    if args.list:
+        if args.gate or args.recommend is not None or args.by is not None:
+            return usage(started, args.gate, "--list takes no gate, --by or --recommend")
+        return list_gates(started)
+    if not args.gate:
+        return usage(started, None, "no gate given")
+    if args.recommend is None:
+        return usage(started, args.gate, "--recommend is required (parking is not built yet)")
+    text = args.recommend.strip()
+    if not text:
+        return usage(started, args.gate, "--recommend is empty")
+    by = (args.by or "").strip()
+    if not by:
+        return usage(started, args.gate, "--by is empty")
+    entries, error = open_entries()
+    if entries is None:
+        record("gate-park-error", args.gate, started, reason="could not read the open gates: %s" % error, by=by)
+        print("%s: could not read the open gates (%s); nothing recorded." % (PROG, error), file=sys.stderr)
+        return EXIT_ERROR
+    key, reason, candidates = resolve(args.gate, entries)
+    if key is None:
+        record("gate-park-refused", args.gate, started, reason=reason, by=by, **({"candidates": candidates} if candidates else {}))
+        detail = ("; candidates: %s (use the key)" % ", ".join(candidates)) if candidates else ""
+        print("%s: refused %s: %s%s. Nothing recorded." % (PROG, args.gate, reason, detail), file=sys.stderr)
+        return EXIT_REFUSED
+    ok, reason, error = check_by(by)
+    if ok is None:
+        record("gate-park-error", key, started, reason="could not check --by %s: %s" % (by, error), by=by)
+        print("%s: could not check thread %s (%s); nothing recorded." % (PROG, by, error), file=sys.stderr)
+        return EXIT_ERROR
+    if ok is False:
+        record("gate-park-refused", key, started, reason=reason, by=by)
+        print("%s: refused %s: %s. Nothing recorded." % (PROG, key, reason), file=sys.stderr)
+        return EXIT_REFUSED
+    record("gate-recommended", key, started, run=key.partition(":")[0], text=text, by=by)
+    print("Recommendation recorded for %s." % key)
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

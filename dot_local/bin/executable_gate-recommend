@@ -1,116 +1,61 @@
 #!/usr/bin/env python3
-"""gate-recommend <gate key> --text '...' [--by <thread>]: attach the Coordinator's recommendation to one open owner gate.
+"""gate-recommend <gate> --text '...' [--by <thread>]: the old name of `gate-park <gate> --recommend`, kept so existing calls still work.
 
-    gate-recommend run-id:approve-plan --text 'Approve: the intent matches.' --by <coordinator thread>
+    gate-recommend run-id:approve-plan --text 'Approve: the intent matches.'
 
-The gate key is `<runId>:<name>` as `open-items --json` prints it. The command reads the open gates through `open-items --json` (one
-subprocess; OPEN_ITEMS_BIN overrides the binary, else the sibling open-items, else open-items on PATH), then appends one row to
-workflows.jsonl (XDG_STATE_HOME rule as ask-owner.ts): {outcome: "gate-recommended", gate, text, by, source: "gate-recommend"}.
-open-items shows the latest such row on the gate's line. A key that is not an open owner gate (unknown, closed, an agent gate or a card)
-exits 2 and writes a gate-recommend-refused row. Exit 0 recorded, 1 could not read the open gates, 64 usage. Every exit other than 0 writes
-a row too (gate-recommend-failed for 1, gate-recommend-usage for 64), so a failed call is visible in workflows.jsonl (principle 14).
-Personal profile only, like open-items.
+This only maps the old flags to gate-park: --text becomes --recommend, and --by defaults to the Coordinator thread id (the same lookup as
+gate-park). gate-park does the work, checks and writes the rows, and its exit code is this command's exit code. Personal profile only.
 """
 import argparse
-import datetime
-import json
 import os
 import subprocess
 import sys
 
-EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2, 64
 PROG = "gate-recommend"
-LISTED_MOVERS = ("owner", None, "unknown")
 
 
-def state_dir():
-    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops")
+class Quiet(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
 
 
-def log_path():
-    return os.path.join(state_dir(), "workflows.jsonl")
-
-
-def open_items_bin():
-    override = os.environ.get("OPEN_ITEMS_BIN")
+def gate_park_cmd():
+    """The command that runs gate-park: GATE_PARK_BIN when set, else the sibling (run with this Python), else gate-park on PATH."""
+    override = os.environ.get("GATE_PARK_BIN")
     if override:
-        return override
+        return [override]
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ("open-items", "executable_open-items"):
-        sibling = os.path.join(here, name)
-        if os.path.isfile(sibling):
-            return sibling
-    return "open-items"
-
-
-def log_failure(outcome, gate, reason, by=""):
-    """A row for a call that did not record a recommendation (exit 1 or 64): the gate as typed, and why."""
-    run = gate.partition(":")[0] if gate else None
-    append_row({"workflow": "gate-recommend", "run": run, "stage": "gate-recommend", "outcome": outcome,
-                "gate": gate, "reason": reason, "by": by, "source": "gate-recommend"})
-
-
-def append_row(row):
-    """One row to workflows.jsonl: `{utc, ...row}`, one JSON object per line."""
-    path = log_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"utc": stamp, **row}, sort_keys=True) + "\n")
-
-
-def open_entries():
-    """(entries, error). Entries from `open-items --json`; open-items exits 2 with its entries when the mover table is missing (1 means the read failed and nothing is printed), so the entries are read whatever the exit code."""
-    try:
-        done = subprocess.run([open_items_bin(), "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-    except OSError as error:
-        return None, str(error)
-    try:
-        entries = json.loads(done.stdout)
-    except ValueError:
-        return None, (done.stderr.strip().splitlines() or ["open-items printed no JSON list"])[0]
-    if not isinstance(entries, list):
-        return None, "open-items did not print a list"
-    return entries, ""
+    for name in ("gate-park", "executable_gate-park"):
+        path = os.path.join(here, name)
+        if os.path.isfile(path):
+            return [sys.executable, path]
+    return ["gate-park"]
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog=PROG, description="Attach a recommendation to one open owner gate.")
+    parser = Quiet(prog=PROG, description="Attach a recommendation to one open gate (gate-park --recommend).")
     parser.add_argument("gate", help="the gate key, <runId>:<name>")
     parser.add_argument("--text", required=True, help="the recommendation, one or more sentences")
-    parser.add_argument("--by", default="", help="the thread that recommends")
+    parser.add_argument("--by", default=None, help="the thread that recommends; default the Coordinator thread")
     try:
         args = parser.parse_args(argv)
-    except SystemExit:
-        log_failure("gate-recommend-usage", argv[0] if argv and not argv[0].startswith("-") else None, "bad arguments")
-        return EXIT_USAGE
-    text = args.text.strip()
-    if not text:
-        log_failure("gate-recommend-usage", args.gate, "--text is empty", args.by)
-        print("%s: --text is empty; nothing recorded." % PROG, file=sys.stderr)
-        return EXIT_USAGE
-    entries, error = open_entries()
-    if entries is None:
-        log_failure("gate-recommend-failed", args.gate, "could not read the open gates: %s" % error, args.by)
-        print("%s: could not read the open gates (%s); nothing recorded." % (PROG, error), file=sys.stderr)
-        return EXIT_ERROR
-    found = next((item for item in entries if isinstance(item, dict) and item.get("key") == args.gate), None)
-    if found is None or found.get("kind") != "gate" or found.get("mover") not in LISTED_MOVERS:
-        if found is None:
-            reason = "not an open gate"
-        elif found.get("kind") != "gate":
-            reason = "a decision card, not an owner gate"
-        else:
-            reason = "mover %s, not an owner gate" % found.get("mover")
-        run = args.gate.partition(":")[0]
-        append_row({"workflow": "gate-recommend", "run": run, "stage": "gate-recommend", "outcome": "gate-recommend-refused",
-                    "gate": args.gate, "reason": reason, "by": args.by, "source": "gate-recommend"})
-        print("%s: refused %s: %s. Nothing recorded." % (PROG, args.gate, reason), file=sys.stderr)
-        return EXIT_REFUSED
-    append_row({"workflow": "gate-recommend", "run": found.get("runId"), "stage": "gate-recommend", "outcome": "gate-recommended",
-                "gate": args.gate, "text": text, "by": args.by, "source": "gate-recommend"})
-    print("Recommendation recorded for %s." % args.gate)
-    return EXIT_OK
+    except ValueError:
+        # gate-park refuses the same arguments and writes its usage row.
+        return subprocess.run(gate_park_cmd() + list(argv), check=False).returncode
+    by = args.by if args.by is not None else coordinator_id()
+    return subprocess.run(gate_park_cmd() + [args.gate, "--recommend", args.text, "--by", by], check=False).returncode
+
+
+def coordinator_id():
+    value = os.environ.get("AGENT_COORDINATOR_THREAD_ID", "").strip()
+    if value:
+        return value
+    state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-ops", "coordinator-thread-id")
+    try:
+        with open(state, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
 
 
 if __name__ == "__main__":
