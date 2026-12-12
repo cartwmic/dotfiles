@@ -37,10 +37,13 @@ const out = {};
     const calls = [];
     let list = null;
     let thread = null;
+    let show = null;
     const runCmd = async (bin, args, opts) => {
       calls.push({ bin: path.basename(bin), args, timeout: opts && opts.timeout });
       if (path.basename(bin) === 'open-items') return list;
       if (args[0] === 'thread') return thread || { code: 0, stdout: JSON.stringify({ thread: { title: 'Lead' } }), stderr: '', timedOut: false };
+      // `t3 workflow show <runId> --json`: the run's resolve-thread step names the owner (default thread-1, as the gate's question thread is in the stubs).
+      if (args[0] === 'workflow') return show || { code: 0, stdout: JSON.stringify({ steps: [{ name: 'resolve-thread', status: 'completed', result: { threadId: 'thread-1' } }] }), stderr: '', timedOut: false };
       return { code: 0, stdout: '', stderr: '', timedOut: false };
     };
     if (s.lockHeld) fs.writeFileSync(path.join(dir, 'open-items.lock'), JSON.stringify({ utc: new Date(s.lockHeld).toISOString() }));
@@ -48,6 +51,7 @@ const out = {};
     for (const scan of s.scans || []) {
       list = scan.list;
       thread = scan.thread || null;
+      show = scan.show || null;
       rows.length = 0;
       calls.length = 0;
       const result = await lib.trackGates(scan.now, {
@@ -116,7 +120,14 @@ SCENARIOS = {
     },
     # a new gate whose thread lookup fails keeps the raw thread id and logs owner-lookup-error (not -failed).
     "owner_lookup_error": {"scans": [{"now": T0, "list": ok([gate("r1", "ask", thread="thread-7")]),
+                                      "show": ok({"steps": [{"name": "resolve-thread", "status": "completed", "result": {"threadId": "thread-7"}}]}),
                                       "thread": {"code": 1, "stdout": "", "stderr": "boom", "timedOut": False}}]},
+    # the owner comes from the run's resolve-thread step (t3 workflow show), not from the question's thread: here they differ, and the run's wins.
+    "owner_from_run_resolve": {"scans": [{"now": T0, "list": ok([gate("r1", "ask", thread="thread-7")]),
+                                          "show": ok({"steps": [{"name": "resolve-thread", "status": "completed", "result": {"threadId": "thread-9"}}]})}]},
+    # a failed t3 workflow show: the question's thread is kept as the raw id, and owner-lookup-error says why.
+    "show_fails": {"scans": [{"now": T0, "list": ok([gate("r1", "ask", thread="thread-7")]),
+                              "show": {"code": 1, "stdout": "", "stderr": "boom", "timedOut": False}}]},
     # a lock held by another scan: nothing is tracked and the row says why.
     "lock_held": {"lockHeld": T0, "scans": [{"now": T0, "list": ok([gate("r1", "ask")])}]},
     # a tick after tracking: processOpenItems keeps the gate item as it is, with the same firstSeen.
@@ -194,6 +205,16 @@ class GateTracking(unittest.TestCase):
 
     def test_a_failed_owner_lookup_keeps_the_raw_thread_and_logs_owner_lookup_error(self):
         scan = self.out["owner_lookup_error"]["scans"][0]
+        self.assertEqual(scan["items"]["r1:ask"]["ownerThread"], "thread-7")
+        self.assertIn("owner-lookup-error", self.actions(scan))
+
+    def test_the_owner_comes_from_the_run_resolve_thread_step_not_the_question_thread(self):
+        scan = self.out["owner_from_run_resolve"]["scans"][0]
+        self.assertEqual((scan["items"]["r1:ask"]["ownerThread"], scan["items"]["r1:ask"]["resolveThreadId"]), ("thread-9", "thread-9"))
+        self.assertNotIn("owner-lookup-error", self.actions(scan))
+
+    def test_a_failed_run_show_keeps_the_question_thread_and_logs_owner_lookup_error(self):
+        scan = self.out["show_fails"]["scans"][0]
         self.assertEqual(scan["items"]["r1:ask"]["ownerThread"], "thread-7")
         self.assertIn("owner-lookup-error", self.actions(scan))
 

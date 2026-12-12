@@ -962,6 +962,19 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertNotIn("watchdog-something-failed", counts)
         self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-superseded 1", done.stdout)
 
+    def test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age(self):
+        rows = [{"utc": "2026-12-08T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 3600000},
+                {"utc": "2026-12-08T19:10:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 7200000},
+                {"utc": "2026-12-08T19:20:00Z", "outcome": "open-cleared", "kind": "gate"},
+                {"utc": "2026-12-08T19:30:00Z", "outcome": "open-cleared", "kind": "paused", "ageMs": 999999999},
+                {"utc": "2026-12-06T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 1}]
+        (self.state / "workflows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        done = self.view("--gate-measures")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        logged = self.rows()[0]
+        self.assertEqual((logged["gates_cleared_24h"], logged["gates_cleared_median_age_ms"]), (3, 5400000))
+        self.assertIn("Gates cleared from open-items, last 24 h: 3 (median age 1.5 h)", done.stdout)
+
     def test_gate_measures_with_no_workflows_jsonl_counts_zero_rows_and_an_unreadable_one_is_unknown_and_partial(self):
         done = self.view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)

@@ -1065,6 +1065,41 @@ def workflow_rows_24h(now):
     return counts, None
 
 
+def gates_cleared_24h(now):
+    """(count, median ageMs, error): the open-cleared rows of kind gate in the 24 hours up to `now`, from workflows.jsonl (B1 writes one when a gate
+    leaves open-items). The median is over the rows that carry a numeric ageMs, and is None when there are none. A missing file is none; an unreadable
+    one gives (None, None, why)."""
+    path = state_dir() / "workflows.jsonl"
+    if not path.exists():
+        return 0, None, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        return None, None, "workflows.jsonl: %s" % one_line(str(error), 200)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(hours=24)
+    count, ages = 0, []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            when = parse_time(row.get("utc"))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < cutoff or row.get("outcome") != "open-cleared" or row.get("kind") != "gate":
+                continue
+        except (ValueError, TypeError, AttributeError):
+            continue
+        count += 1
+        age = row.get("ageMs")
+        if isinstance(age, (int, float)) and not isinstance(age, bool):
+            ages.append(age)
+    ages.sort()
+    n = len(ages)
+    median = None if n == 0 else (ages[n // 2] if n % 2 else (ages[n // 2 - 1] + ages[n // 2]) / 2)
+    return count, median, None
+
+
 def gate_measures_text(read, top_dups, fields):
     """The --gate-measures text: the numbers from the one --measures read, then this view's own duplicates. A failed read says unknown."""
     m = read["measures"]
@@ -1086,6 +1121,11 @@ def gate_measures_text(read, top_dups, fields):
     else:
         seen = ", ".join("%s %d" % (name, n) for name, n in rows.items() if n)
         lines.append("Gate and card rows in workflows.jsonl, last 24 h: %s" % (seen or "none"))
+    cleared, median = fields.get("gates_cleared_24h"), fields.get("gates_cleared_median_age_ms")
+    if cleared is None:
+        lines.append("Gates cleared from open-items, last 24 h: unknown")
+    else:
+        lines.append("Gates cleared from open-items, last 24 h: %d%s" % (cleared, "" if median is None else " (median age %.1f h)" % (median / 3600000)))
     return "\n".join(lines) + "\n"
 
 
@@ -1116,6 +1156,8 @@ def main(argv=None):
     workflow_error = None
     if args.gate_measures:
         fields["workflow_rows_24h"], workflow_error = workflow_rows_24h(now)
+        fields["gates_cleared_24h"], fields["gates_cleared_median_age_ms"], cleared_error = gates_cleared_24h(now)
+        workflow_error = workflow_error or cleared_error
     read_failed = bool(misses or counts["projects_unread"] or data.get("open_items_error") or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
     if args.gate_measures:
         sys.stdout.write(gate_measures_text(read, top_dups, fields))
