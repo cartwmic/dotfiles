@@ -86,6 +86,17 @@ class CommandTest(ScratchFile):
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
 
+    def test_an_entry_with_neither_effort_nor_thought_level_shows_a_dash_in_the_effort_column(self):
+        # AGENT-218: effort_of falls back to "-" when the entry's options hold no effort option (a Pi entry's "thinking" is not read yet; CONTRACT.md records that gap).
+        self.edited(lambda o: o["builder"].update(options=[{"id": "thinking", "value": "high"}]))
+        r = run_cli(["show"], self.file)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {line.split()[0]: line.split() for line in r.stdout.splitlines()[1:]}
+        self.assertEqual(rows["builder"][:3], ["builder", "claude-haiku-5-5", "-"])
+        r = run_cli(["get", "builder"], self.file)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("effort=-", r.stdout.splitlines())
+
     def test_get_prints_key_value_lines_and_json_prints_the_files_own_object(self):
         r = run_cli(["get", "coordinator"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)

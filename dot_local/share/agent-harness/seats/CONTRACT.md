@@ -5,11 +5,11 @@
 ## Schema
 
 - `policy_items`: the policy items every harness has a cell for: `tool_classes`, `mcp_scope`, `skills`, `compaction_window`, `advisor`, `effort`.
-- `harnesses`: one entry per harness id (`claude`, `antigravity`, `pi`, `codex`, `cursor`) with `effort_option`, the name of the harness's effort option (`effort`, `thought_level`, `thinking`). `codex` and `cursor` are `null`: their effort option is not probed yet.
+- `harnesses`: one entry per harness id (`claude`, `antigravity`, `pi`, `codex`, `cursor`) with `effort_option`, the name of the harness's effort option (`effort`, `thought_level`, `thinking`). `cursor` is `null`. Codex's option is `reasoningEffort`.
 - `conformance`: the matrix. For each harness, each policy item has a cell: `{"state": "supported"}`, `{"state": "todo"}`, or `{"state": "limit", "doc": "<path>", "test": "<path>"}`. A `limit` names a doc and a test that exist in the repo. Every non-Claude cell starts `todo`; the adapter run for that harness flips it.
 - `tool_classes`: neutral tool classes (`artifact`, `unused_orchestration`, `user_question`, `file_write`, ...), each with a `description` and `harnesses.claude`, the Claude Code tool names it covers.
 - `mcp_scopes`: neutral MCP scopes (`standard`, `computer`, `memory-only`, `none`), each with `servers` and `harnesses.claude.file` (the Claude Code MCP file).
-- `models`: a catalog keyed by name (`opus-medium`, `sonnet-high`, `haiku-xhigh`, `gemini-neon-high`, ...). Each entry has `label`, `harness` (where the model runs), `model` (the id that harness takes), `effort` (`low`, `medium`, `high` or `xhigh`), `instance` (an `antigravity` model only: the T3 Antigravity instance it runs under), and `pi.providers` (the Pi provider per side, `personal` and/or `work`) when Pi can reach the model. The harness's effort option name comes from `harnesses`.
+- `models`: a catalog keyed by name (the keys are in `seats.json`; the seat-to-model assignments are not here: they live in `~/.config/agent-harness/seat-models.json`, read with `seat-models show`, and the Neon reviewer's model is there too). Each entry has `label`, `harness` (where the model runs), `model` (the id that harness takes), `effort` (`low`, `medium`, `high` or `xhigh`), `instance` (an `antigravity` model only: the T3 Antigravity instance it runs under), and `pi.providers` (the Pi provider per side, `personal` and/or `work`) when Pi can reach the model. The harness's effort option name comes from `harnesses`.
 - `pi`: what the Pi adapter renders. `defaultModel` (a catalog key), `subagentModel` (per side; the work side is machine data, `work-glm/<workGlmModelId>`, and stays in the template) and `thinkingLevels` (an ordered list of catalog keys per side: the order is the order of the file).
 - `seats`: one entry per seat.
   - `playbook`: a file in this folder, or `none: <reason>`.
@@ -37,7 +37,7 @@ Which model each seat runs is not in this policy. It is `~/.config/agent-harness
 
 ## Invariants
 
-- A model and effort appear once in the catalog (`harness`, `model`, `effort`); seats point at the entry (`builder`, `builder_small` and `scout` share Haiku xhigh).
+- A model and effort appear once in the catalog (`harness`, `model`, `effort`); seats point at the entry. Which seat runs which entry is in `seat-models.json`, not here.
 - Every playbook path exists; every model reference is a catalog key or `unset:` with a reason.
 - `conformance` has every harness and every policy item, once each. No cell is missing, stateless, or on an item the policy does not list. A `limit` names a doc and a test: each path is relative, has no `..` part, and exists in the repo.
 - A harness a seat does not run answers `unsupported: <reason>`.
@@ -57,3 +57,22 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
 
 - `seats/seat_policy.py` appends one record per run to `$SEAT_POLICY_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy.jsonl`): `ts`, `run_id`, `script`, `action` (`project`), `outcome` (`ok` or `refused`), `exit_code`, `duration_ms`, `policy_path`, `cells_by_state`, `problems`. A log that cannot be written does not change the exit code.
 - The conformance suite appends one record per run to `$SEAT_POLICY_CONFORMANCE_LOG` (default `$XDG_STATE_HOME/agent-harness/seat-policy-conformance.jsonl`) and prints it on stderr as `seat-policy-conformance: <json>`: `ts`, `run_id`, `action` (`conformance`), `outcome` (`ok` or `failed`), `tests_run`, `failures`, `errors`, `skipped`, `duration_ms`, `total_cells`, `cells_by_state`, `cells_by_harness`, `failed_tests`, `problems`.
+
+## T3 adapters
+
+`t3_adapters` in `seats.json` says how each harness's seat instances are made in T3. The personal T3 template (`dot_t3/private_userdata/modify_settings.json.tmpl`) reads it. The probe notes, decisions and deferrals for run 3 are in the run 3 PR body, not here.
+
+- One entry per harness (`claude`, `antigravity`, `pi`, `codex`, `cursor`), with these fields:
+  - `enabled`: the flag. Off until that harness's adapter run turns it on.
+  - `driver`: the T3 driver id, or `null` when T3 has no driver for the harness (Claude, Cursor).
+  - `prefix`: the instance id is `<prefix><seat>`, for example `codex-seat-builder`.
+  - `os`: the `.chezmoi.os` values the instances are made on (`linux`, `darwin`).
+  - `seat_env`: how the seat name reaches the session. `T3_SEAT` puts it in the instance `environment`. A value that starts with `--` (Pi: `--name`) is a launch-argument flag: the template writes `<flag> <seat>` into the instance's `config.launchArgs`.
+  - `effort_values`: the harness-wide effort set, the intersection of the per-model lists.
+  - `effort_values_by_model` (optional, Claude only): the values each model accepts. A model not listed allows nothing.
+  - `fast_reader_effort`: the value a fast vouch reader runs at. It is one of `effort_values`.
+  - `hidden_models`: the model slugs the picker should hide for the harness. Each driver's full list is in `tests/t3-hub/fixtures/driver-models/`.
+- `withEffort` (`load-seat-models.ts`) checks a value against the seat's own model when the harness has `effort_values_by_model`, and against `effort_values` otherwise. A model or harness it cannot match is refused, never allowed.
+- The template makes `<prefix><seat>` instances only while `enabled` is true (`seat_env` is `T3_SEAT` or a launch-argument flag). It owns every `<prefix><seat>` id whatever the flag, so a flag turned off deletes its instances on the next apply.
+- Claude has no driver and no prefix. Its `seat-<id>` instances stay hand-made.
+- Picker hiding is written by `dot_t3/private_userdata/modify_client-settings.json.tmpl`, not by `settings.json`. It owns `providerModelPreferences[<prefix><seat>]` for the same ids. With the flag on, the entry is `{hiddenModels: hidden_models, modelOrder: []}`. With it off, the entry is deleted. Every other key passes through unchanged. With every flag off, blank input (zero bytes or whitespace only) passes through unchanged, not as `{}`; with a flag on, blank input starts from `{}`. The work profile never gets that file (`.chezmoiignore`).

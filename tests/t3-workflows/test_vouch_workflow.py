@@ -32,6 +32,7 @@ VOUCH = REPO / "dot_local/bin/executable_vouch"
 VERDICT = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/check_verdict.py"
 VOUCH_HELPER = Path(__file__).resolve().parent / "vouch_helper.py"
 MODELS = REPO / "tests/seat-models/fixtures/seat-models.json"
+SEATS_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"  # t3_adapters: the fast reader's effort per harness (AGENT-41 run 3)
 TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
@@ -94,6 +95,7 @@ if (sc.clock) { const realNow = globalThis.__realNow; Date.now = () => realNow()
 process.env.XDG_STATE_HOME = path.join(root, 'state'); process.env.HOME = path.join(root, 'home');
 process.env.VOUCH_LOG = path.join(root, 'state', 'vouch.jsonl'); process.env.VOUCH_BIN = sc.vouchBin;
 process.env.SEAT_MODELS_PATH = sc.seatModels;
+process.env.SEATS_POLICY_PATH = sc.seatsPolicy;
 fs.mkdirSync(process.env.HOME, { recursive: true });
 // `t3 thread send <id> -` as the run-end notice calls it: a recorder (ASK_OWNER_T3_BIN), so no run ever messages a real thread. It appends { args, stdin } to t3-sends.jsonl and exits 0 (or 1 when sc.sendFails).
 const t3SendLog = path.join(root, 't3-sends.jsonl');
@@ -134,7 +136,7 @@ if (sc.noAll) delete Effect.all;
 // `Schema.String` is a String object ('string' once printed) so `.check(filter)` exists, as in Effect; `check` and `makeFilter` keep the filter, and encoding with it fails with { issue: { message } }.
 const SchemaString = Object.assign(new String('string'), { check: (filter) => ({ _filter: filter }) });
 const Schema = {
-  Struct: (x) => x, String: SchemaString, Boolean: 'boolean', Number: 'number', Literals: (x) => x, optionalKey: (x) => x,
+  Struct: (x) => x, String: SchemaString, Boolean: 'boolean', Number: 'number', Literals: (x) => x, NullOr: (x) => x, optionalKey: (x) => x,
   makeFilter: (fn) => fn,
   encodeUnknownEffect: (schema) => (value) => ({ _eff: async () => ({ err: { issue: { message: schema._filter(value) } } }) }),
   // curried and encode-only, as in Effect: the encode of the wrapped schema runs the function against an effect that holds Some(value)
@@ -380,7 +382,7 @@ def scenario(name, payload=None, verdicts=None, repair_lines=None, no_all=False,
     return {
         **{('lowerDuringRead' if k == 'lower_during_read' else k): v for k, v in more.items()},
         "name": name, "payload": {"writer": "writer-w", **({} if default_folder else {"outDir": "{ROOT}/work/vouch-out"}), **({"repair": repair} if repair else {}), **(payload or {})}, "verdicts": verdicts or {}, "repairLines": repair_lines or {},
-        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": verdict_script or str(VERDICT), "seatModels": seat_models or str(MODELS),
+        "noAll": no_all, "vouchBin": str(VOUCH), "verdictScript": verdict_script or str(VERDICT), "seatModels": seat_models or str(MODELS), "seatsPolicy": str(SEATS_POLICY),
     }
 
 
@@ -474,6 +476,19 @@ class VouchWorkflow(unittest.TestCase):
                 self.assertEqual((out["result"]["outcome"], out["result"]["passed"], out["agentCalls"], out["records"]), ("refused-no-seat-models", False, [], []), what)
                 end = next(r for r in out["rows"] if r["stage"] == "end")
                 self.assertEqual((end["outcome"], end["passed"]), ("refused-no-seat-models", False), what)
+
+    def test_an_unknown_harness_starts_at_its_own_effort_and_a_fast_reader_there_refuses(self):
+        """AGENT-41 run 3: loading never throws. builder_small on an instance no t3_adapters rule maps (mystery-1) starts with fast: false (no effort is logged,
+        nothing is refused), and with fast: true it refuses before anything is recorded or any agent runs."""
+        with tempfile.TemporaryDirectory() as td:
+            unknown = Path(td) / "models.json"
+            unknown.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": "mystery-1"}}), encoding="utf-8")
+            out = run_scenario(scenario("s16u", {"fast": False}, seat_models=str(unknown)))
+            self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models")
+            self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
+            out = run_scenario(scenario("s16f", {"fast": True}, seat_models=str(unknown)))
+            self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
+            self.assertIn("no effort option", json.dumps(out))
 
     @pruned
     def test_parallel_false_runs_the_readers_one_after_another_with_the_same_result(self):
@@ -1968,6 +1983,68 @@ class VouchSecondRead(unittest.TestCase):
         self.assertEqual((out["result"]["outcome"], out["result"]["rounds"]), ("passed", 3))
         self.assertEqual(next(r for r in out["rows"] if r["stage"] == "end")["withdrawn"], 2)
         self.assertIn("2 lines not checked", out["result"]["summary"])
+
+
+# AGENT-41 run 3: builder_small on each harness, fast on and off. Each case names the harness's own effort option and a seat value it allows.
+# Cursor has no instance id yet (its t3_adapters prefix is null), so its builder_small instance maps to no harness and carries no effort option.
+MATRIX = [
+    ("claude", "seat-builder", "effort", "xhigh", "Haiku 5.5 xhigh (via Claude Code)"),
+    ("antigravity", "antigravity", "thought_level", "medium", "Gemini 4 medium (via Antigravity)"),
+    ("pi", "pi", "thinking", "low", "DeepSeek low (via Pi)"),
+    ("codex", "codex", "reasoningEffort", "medium", "GPT medium (via Codex)"),
+    ("cursor", "cursor-seat-builder", None, None, "Cursor (via Cursor)"),
+]
+
+
+def _models_for(td, instance_id, option, value, label):
+    options = [{"id": option, "value": value}] if option else []
+    path = Path(td) / "models.json"
+    path.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": instance_id, "options": options, "label": label}}), encoding="utf-8")
+    return str(path)
+
+
+def _policy_effort(harness):
+    return json.loads(SEATS_POLICY.read_text(encoding="utf-8"))["t3_adapters"][harness]["fast_reader_effort"]
+
+
+class VouchHarnessMatrixTest(unittest.TestCase):
+    def test_fast_off_starts_on_every_harness_and_logs_the_seats_own_effort(self):
+        for harness, instance_id, option, value, label in MATRIX:
+            with tempfile.TemporaryDirectory() as td:
+                out = run_scenario(scenario("m-off-" + harness, {"fast": False}, seat_models=_models_for(td, instance_id, option, value, label)))
+            self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models", harness)
+            start = next(r for r in out["rows"] if r["stage"] == "start")
+            self.assertEqual(start["reader_effort"], value, harness)  # None for cursor: no effort option, and fast: false still starts
+
+    def test_fast_on_starts_at_the_harness_fast_reader_effort_and_cursor_refuses(self):
+        for harness, instance_id, option, value, label in MATRIX:
+            with tempfile.TemporaryDirectory() as td:
+                out = run_scenario(scenario("m-on-" + harness, {"fast": True}, seat_models=_models_for(td, instance_id, option, value, label)))
+            if option is None:
+                self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []), harness)
+                self.assertIn("no effort option", json.dumps(out), harness)
+            else:
+                self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models", harness)
+                start = next(r for r in out["rows"] if r["stage"] == "start")
+                self.assertEqual(start["reader_effort"], _policy_effort(harness), harness)
+
+    def test_a_reader_effort_the_harness_does_not_allow_refuses_before_anything_runs(self):
+        # Pi's effort values are low and high (seats.json t3_adapters.pi), so medium is refused by withEffort
+        with tempfile.TemporaryDirectory() as td:
+            out = run_scenario(scenario("m-pi-medium", {"fast": True, "readerEffort": "medium"}, seat_models=_models_for(td, "pi", "thinking", "low", "DeepSeek low (via Pi)")))
+        self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
+
+    def test_a_missing_policy_file_starts_with_fast_off_and_refuses_with_fast_on(self):
+        for fast in (False, True):
+            sc = scenario("m-nopolicy-%s" % fast, {"fast": fast})
+            sc["seatsPolicy"] = "/nonexistent/seats.json"  # loading never throws; only the fast reader needs the policy
+            out = run_scenario(sc)
+            if fast:
+                self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
+                self.assertIn("no effort option", json.dumps(out))
+            else:
+                self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models")
+                self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
 
 
 if __name__ == "__main__":

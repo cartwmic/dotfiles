@@ -639,6 +639,10 @@ Library/Preferences/pnpm/**
 {{- end }}
 .config/t3-hub-claude-settings.json
 {{- end }}
+{{- if ne .profile "personal" }}
+{{- /* The picker hiding for the adapter seat instances is written to client-settings.json by modify_client-settings.json.tmpl (personal only). Work never gets that file. */}}
+.t3/userdata/client-settings.json
+{{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") }}
 # Copy of desktop agent sessions to the agent-host pod (personal Linux; the timer, its service, the command and the loader). The work profile has no agent
