@@ -455,6 +455,17 @@ class Digest(Base):
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("Answered by the judge", r.stdout)
 
+    def test_a_judge_log_that_cannot_be_read_is_named_and_the_reply_still_prints(self):
+        # A directory where the log should be: open() fails with an error that is not "missing", whoever runs the test.
+        (self.tmp / "state" / "agent-ops" / "workflows.jsonl").mkdir(parents=True)
+        r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\n"})))
+        self.assertEqual((r.returncode, r.stdout), (0, "FYI one\n"))
+        self.assertIn("could not read the judge's answers", r.stderr)
+
+    def test_a_missing_judge_log_is_not_an_error(self):
+        r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\n"})))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "FYI one\n", ""))
+
 
     def test_the_thread_id_comes_from_the_state_file_when_the_env_has_none_or_a_bad_one(self):
         state = self.tmp / "state" / "agent-ops"

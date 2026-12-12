@@ -604,8 +604,9 @@ def build_real_cards(runs, journals, rows):
     return cases, stats
 
 
-def fetch_runs():
-    """Every change and merge-gate run since the journals begin, newest first. Pages through `t3 workflow list --json`."""
+def fetch_runs(skipped=None):
+    """Every change and merge-gate run since the journals begin, newest first. Pages through `t3 workflow list --json`.
+    A change or merge-gate run that started before JOURNAL_FROM is left out and counted in `skipped`, when it is given."""
     runs, before = [], None
     while True:
         args = ["list", "--json", "--limit", str(PAGE_SIZE)] + (["--before", before] if before else [])
@@ -620,7 +621,16 @@ def fetch_runs():
         if len(page) < PAGE_SIZE:
             break
         before = page[-1]["runId"]
-    return [r for r in runs if r.get("workflow") in REAL_WORKFLOWS and (r.get("startedAt") or "") >= JOURNAL_FROM]
+    kept = []
+    for r in runs:
+        if r.get("workflow") not in REAL_WORKFLOWS:
+            continue
+        if (r.get("startedAt") or "") < JOURNAL_FROM:
+            if skipped is not None:
+                skipped["run started before the journals begin"] += 1
+            continue
+        kept.append(r)
+    return kept
 
 
 def fetch_journals(runs):
@@ -652,7 +662,7 @@ def build_cases(sets, repo):
         cases += extra
         skipped.update(left_out)
     if "real-cards" in sets:
-        runs = fetch_runs()
+        runs = fetch_runs(skipped)
         extra, real_stats = build_real_cards(runs, fetch_journals(runs), read_jsonl(WORKFLOWS_LOG))
         cases += extra
     return cases, skipped, real_stats

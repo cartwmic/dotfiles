@@ -1017,6 +1017,29 @@ class LeftOutIsNamed(Base):
         self.assertEqual(code, 0)
         self.assertIn("left out before judging (no reviewed label): 1", out)
 
+    def test_a_run_from_before_the_journals_begin_is_counted_as_left_out(self):
+        # T3 keeps run journals from JOURNAL_FROM, so an older change run cannot be judged from its journal. It is counted, not dropped
+        # silently. A watchdog run is not a real-card workflow, so it is not counted.
+        data = {"runs": [{"runId": "new", "workflow": "change", "title": "change new", "startedAt": "2026-12-08T09:00:00.000Z"},
+                         {"runId": "old", "workflow": "change", "title": "change old", "startedAt": "2026-11-01T09:00:00.000Z"},
+                         {"runId": "watch", "workflow": "watchdog-hourly", "title": "watch", "startedAt": "2026-11-01T09:00:00.000Z"}],
+                "journals": {"new": {"run": {"runId": "new", "workflow": "change", "title": "change new"}, "steps": []}}}
+        data_path = os.path.join(self.tmp, "t3-data.json")
+        with open(data_path, "w") as f:
+            json.dump(data, f)
+        fake = os.path.join(self.tmp, "fake-t3")
+        with open(fake, "w") as f:
+            f.write(FAKE_T3.format(python=sys.executable))
+        os.chmod(fake, 0o755)
+        os.environ["T3_BIN"] = fake
+        os.environ["FAKE_T3_DATA"] = data_path
+        code, out = self.run_main(["build", "--sets", "real-cards", "--out", os.path.join(self.tmp, "c.jsonl")])
+        self.assertEqual(code, 0)
+        self.assertIn("left out before judging (run started before the journals begin): 1", out)
+        skipped = collections.Counter()
+        self.assertEqual([r["runId"] for r in DR.fetch_runs(skipped)], ["new"])
+        self.assertEqual(skipped, collections.Counter({"run started before the journals begin": 1}))
+
     def test_a_line_that_is_not_json_is_printed_and_skipped_not_silent(self):
         path = os.path.join(self.tmp, "rows.jsonl")
         with open(path, "w") as f:
