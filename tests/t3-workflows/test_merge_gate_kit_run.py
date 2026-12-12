@@ -70,6 +70,9 @@ function kitShow({ answers, findings, dispositions = [], verified = PRHEAD, sche
 const setShow = (show) => fs.writeFileSync(showFile, JSON.stringify(show));
 const PR = 'https://github.com/cartwmic/scratch/pull/7';
 setGh({ pr: { headRefOid: PRHEAD } });
+// These scenarios test the kit mapping on a repo that does not require merge-gate/passed (the gate's table check does not bind it).
+// The bound-repo scenario (KitRunBoundRepo) sets gateRequired back to true.
+setGh({ gateRequired: false });
 const kitGate = async (show, extra = {}) => { delete process.env.KIT_FAKE_MODE; if (extra.mode) process.env.KIT_FAKE_MODE = extra.mode; if (show) setShow(show); clearMerges(); fs.writeFileSync(kitCalls, '');
   const { mode, ...rest } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, kitRun: { id: 'run-1' }, ...rest })).result; };
 const blockedDetail = () => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';
@@ -230,6 +233,19 @@ same([out.merged, out.outcome], [true, 'merged'], 'a T3 change record on the PR 
 same(fs.readFileSync(kitCalls, 'utf8'), '', 'and no kit command ran');
 const bad = mergeGateMod.validateChangeRecord({ outcome: 'completed', head: PRHEAD, reviews: [{ name: 'neon', verdict: 'fail' }], checkin: { state: 'not-applicable' } }, PRHEAD);
 same(bad.reason, 'reviewer(s) did not pass: neon', 'the old refusal text is unchanged');
+""")
+
+
+class KitRunBoundRepo(unittest.TestCase):
+    def test_a_kit_run_on_a_repo_that_requires_the_gate_is_refused_for_having_no_principles_table(self):
+        # intent item 5: a kitRun proof has no reviewer table, so on a bound (shared-bar, gate-required) repo it is refused.
+        scenario("kit-bound", r"""
+setGh({ gateRequired: true });
+const out = await kitGate(kitShow(), {});
+same([out.merged, out.outcome], [false, 'blocked: change-record'], 'a kit run on a bound repo is refused');
+same(mergeList(), [], 'nothing merged');
+const detail = blockedDetail();
+if (!detail.includes('principles table (') || !detail.includes('no diff reviewer review on head')) fail(`the refusal does not say the kit run has no diff reviewer table: ${detail}`);
 """)
 
 

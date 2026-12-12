@@ -1987,6 +1987,7 @@ reset();
 scripted({ implement: writes('a.txt'), 'diff-review-neon': 'VERDICT: FAIL', 'fix-review-f1': 'tried, changed nothing' });
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
 same(names(r.calls).filter((n) => n.startsWith('checkin-')), ['checkin-c1-opus', 'checkin-c1-neon'], 'a fix that changed nothing leaves the passed head alone');
+same([r.result.outcome, names(r.calls).filter((n) => n.startsWith('diff-review-')).length], ['review-failed', 2], 'a fix that changed nothing: the failing head is not reviewed again (same-head rule)');
 
 // abort, an empty reason and an unanswered question end the run, keep the worktree, write no record
 for (const [what, answer] of [['abort', 'abort'], ['an empty reason', { choice: 'sign-off', reason: ' ' }], ['no answer', 'timeout']]) {
@@ -3211,7 +3212,8 @@ reset();
 branchOn('onefails');
 scripted({ 'diff-review-neon': () => 'VERDICT: FAIL\nNEON-FAIL-SENTINEL' });
 x = await adoptNoDrop({ adoptBranch: 'onefails' });
-same([x.r.result.outcome, names(x.r.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(x.p.name))], ['review-failed', 0, false], 'one reviewer fails: review-failed, no fix, no record');
+same([x.r.result.outcome, names(x.r.calls).filter((c) => c.startsWith('fix-')).length, fs.existsSync(recordFileFor(x.p.name))], ['review-failed', 0, true], 'one reviewer fails: review-failed, no fix, a review-failed record');
+same(JSON.parse(fs.readFileSync(recordFileFor(x.p.name), 'utf8')).outcome, 'review-failed', 'the record names its outcome review-failed (intent: records on review-failed)');
 same(x.rows[0].reviews.map((r) => [r.name, r.verdict]), [['opus', 'pass'], ['neon', 'fail']], 'the adopt stage row carries the verdicts');
 dropWorktree(repo, x.r.result);
 console.log(JSON.stringify({ ok: true }));

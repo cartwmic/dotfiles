@@ -961,6 +961,20 @@ interface Reviewed {
   reviewerVerdict?: "pass" | "fail"; // the verdict the reviewer itself gave, before the workflow's table check
   noReply?: boolean; // no reply arrived (a timeout, or T3's re-asks ran out)
 }
+// The diff entries of a change record (intent item 4): one per diff reviewer, for the head and round it reviewed. Used by the completed and the review-failed record.
+function diffRecordReviews(reviews: Reviewed[], head: string, round: number) {
+  return reviews.map((r) => ({
+    name: r.name,
+    role: "diff",
+    head,
+    round,
+    verdict: r.verdict,
+    reviewerVerdict: r.reviewerVerdict ?? r.verdict,
+    ...(r.noReply ? { noReply: true } : {}),
+    ...(r.principles !== undefined ? { principles: r.principles } : {}),
+    text: r.text.slice(0, 8000),
+  }));
+}
 function renderReview(v: ReviewValue): string {
   return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
 }
@@ -2789,6 +2803,8 @@ workflow(
     const reviewRounds: ChurnRoundInput[] = [];
     let gapsPrevHead = "";
     let reviewPrevHead = "";
+    // The heads (lower-cased) that already had a failing diff review in this run. A failing review on a head stands: the run never reviews that head again.
+    const failedDiffHeads = new Set<string>();
     const deltaStep = (stepName: string, from: string, to: string) =>
       step(
         stepName,
@@ -2857,6 +2873,12 @@ workflow(
       );
       if (!committed.ok) return yield* endWith("commit-failed", committed.detail, workDir, wt.branch);
       head = committed.head;
+      // No new commit after a failing diff review: the same head would be reviewed again, and its failing review stands. The run ends review-failed.
+      if (failedDiffHeads.has(head.toLowerCase())) {
+        appendStageLog(payload.name, "same-head", "review-failed", undefined, { head });
+        finalOutcome = "review-failed";
+        break;
+      }
 
       // The proof the check-in reads: the diff stat and what the verify command printed. Not a gate (verify-change below is); the reader judges it against the asks.
       const proof = yield* step(
@@ -3260,6 +3282,7 @@ workflow(
         `diff-review${sfx}`,
         `diff review round ${fixRounds + 1}: ${reviews.map((r) => `${r.name} ${r.verdict.toUpperCase()}`).join(", ")}${allPassed ? "" : willFix ? " (fixing)" : " (stopped)"}`,
       );
+      if (!allPassed) failedDiffHeads.add(head.toLowerCase());
       if (allPassed) {
         finalOutcome = "completed";
         break;
@@ -3478,17 +3501,7 @@ workflow(
             baseSha,
             branch: wt.branch,
             worktreePath: workDir,
-            reviews: reviews.map((r) => ({
-              name: r.name,
-              role: "diff",
-              head,
-              round: fixRounds + 1,
-              verdict: r.verdict,
-              reviewerVerdict: r.reviewerVerdict ?? r.verdict,
-              ...(r.noReply ? { noReply: true } : {}),
-              ...(r.principles !== undefined ? { principles: r.principles } : {}),
-              text: r.text.slice(0, 8000),
-            })),
+            reviews: diffRecordReviews(reviews, head, fixRounds + 1),
             checkin,
             fixRounds,
             intentFile: vouchFile,
@@ -3520,6 +3533,7 @@ workflow(
             appendStageLog(payload.name, "change-record", "written", undefined, {
               path: file,
               head,
+              record_outcome: "completed",
               reports: agentReports.count,
               intent_sha: inlineIntentSha,
               ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
@@ -3534,6 +3548,40 @@ workflow(
       if (!written.ok) return yield* endWith("record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
       recordFile = written.path;
       yield* planeProgress("completed", `completed: all reviewers passed on branch ${wt.branch} at ${head.slice(0, 12)}; change record ${recordFile}. The item stays In Progress until merge-gate merges the PR.`);
+    }
+
+    // A run that ends review-failed after a diff review still leaves its diff reviews in a record (outcome review-failed). merge-gate refuses it by outcome and names the failing rows.
+    if (finalOutcome === "review-failed" && head && reviews.length > 0) {
+      yield* step(
+        "write-review-failed-record",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          const file = changeRecordPath(payload.name);
+          const record = {
+            schema: 1,
+            name: payload.name,
+            outcome: "review-failed",
+            head,
+            baseSha,
+            branch: wt.branch,
+            worktreePath: workDir,
+            reviews: diffRecordReviews(reviews, head, fixRounds + 1),
+            checkin: { state: checkin.state, head: checkin.head },
+            fixRounds,
+          };
+          try {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+            fs.writeFileSync(tmp, JSON.stringify(record, null, 1) + "\n", "utf8");
+            fs.renameSync(tmp, file);
+            appendStageLog(payload.name, "change-record", "written", undefined, { path: file, head, record_outcome: "review-failed" });
+            return { ok: true };
+          } catch (err) {
+            appendStageLog(payload.name, "change-record", "failed", undefined, { record_outcome: "review-failed", detail: String(err).slice(0, 200) });
+            return { ok: false };
+          }
+        }),
+      );
     }
 
     yield* step(

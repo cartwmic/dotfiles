@@ -502,7 +502,8 @@ if (a[0] === 'api') {
   }
   // The principles-table reads (merge-gate's checkPrinciplesTable): dotfiles main is protected with merge-gate/passed required; its design-principles.md has 16 numbered
   // sections; the PR's changed files are st.pr.files; the head's tree is README.md and src/a.ts.
-  if (!post && route.endsWith('/branches/main')) { console.log(JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: ['merge-gate/passed', 'fast'], checks: [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] } } })); process.exit(0); }
+  // st.gateRequired: false makes main NOT require merge-gate/passed (a repo the gate does not bind, e.g. a kit-run scenario); default true (dotfiles).
+  if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; console.log(JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } })); process.exit(0); }
   if (!post && route.endsWith('/rules/branches/main')) { console.log(JSON.stringify([[]])); process.exit(0); }
   if (!post && /\\/contents\\/dot_local\\/share\\/agent-harness\\/design-principles\\.md/.test(route)) { console.log(Array.from({ length: 16 }, (_, i) => '## ' + (i + 1) + '. Principle ' + (i + 1) + '\\n').join('\\n')); process.exit(0); }
   if (!post && /\\/pulls\\/\\d+\\/files$/.test(route)) { console.log(st.pr.files.map((f) => f.path).join('\\n')); process.exit(0); }
