@@ -137,9 +137,40 @@ def parse_verdict(text):
 
 
 def build_prompt(skill_text, playbook_text, inputs):
-    """Exact shape from the plan: skill, owner rules heading, playbook, card inputs. Nothing else."""
+    """The one prompt the judge gets, in replay and in rejudge: the skill text, then the Owner rules heading with the whole
+    playbook.md at HEAD, then the Card inputs heading with one JSON object. The skill's Coordinator section tells the
+    Coordinator to send these same parts."""
     return (f"{skill_text.rstrip()}\n\n## Owner rules\n\n{playbook_text.rstrip()}\n\n"
             f"## Card inputs\n\n```json\n{json.dumps(inputs, indent=2, ensure_ascii=False)}\n```\n")
+
+
+# A card names files by path, and the judge has no tools to read them, so the script reads them first.
+FILE_INPUT_KEYS = ("intentFile", "plan", "changeRecord")
+# One file is cut at this many characters. The judge's context is finite: a real external limit (design-principles §9).
+FILE_CAP_CHARS = 60000
+
+
+def cut_text(text):
+    if len(text) <= FILE_CAP_CHARS:
+        return text
+    return text[:FILE_CAP_CHARS] + f"\n[cut at {FILE_CAP_CHARS} characters; the file is longer]"
+
+
+def read_input_file(path):
+    """The text of a file a card names. An empty value stays empty. A path that cannot be read is marked, so the judge
+    sees the input is missing instead of a bare path."""
+    if not isinstance(path, str) or not path:
+        return path
+    try:
+        with open(path, encoding="utf-8") as f:
+            return cut_text(f.read(FILE_CAP_CHARS + 1))
+    except (OSError, UnicodeDecodeError):
+        return f"(unreadable: {path})"
+
+
+def base_gate(name):
+    """The gate name without its round suffix: `approve-plan-o1` is `approve-plan`. Change runs name a repeated ask this way."""
+    return re.sub(r"-o\d+$", "", name or "")
 
 
 def call_judge(prompt, model):
@@ -205,12 +236,30 @@ def case_status(expected, verdicts):
 
 # ---------------------------------------------------------------- build
 
-def fixture_text(prefix):
+# The owner's reply to an ask. In a fixture it sits in the input when the reply is part of the situation, and it is the answer
+# the case tests, so the judge never sees it.
+REPLY_KEYS = {"owner_message", "owner_quotes"}
+
+
+def without_replies(obj):
+    if isinstance(obj, dict):
+        return {k: without_replies(v) for k, v in obj.items() if k not in REPLY_KEYS}
+    if isinstance(obj, list):
+        return [without_replies(v) for v in obj]
+    return obj
+
+
+def fixture_situation(prefix):
+    """The situation a correction case shows the judge: the fixture's input block, minus the owner's replies. The rest of the
+    fixture is the answer (expected, outcomes, old_behaviour, source), so it is never sent. None when there is no fixture."""
     matches = sorted(glob.glob(os.path.join(COORDINATOR_REPO, "fixtures", "**", f"{prefix}*.json"), recursive=True))
     if not matches:
         return None
     with open(matches[0], encoding="utf-8") as f:
-        return f.read()
+        fixture = json.load(f)
+    if not isinstance(fixture.get("input"), dict):
+        return None
+    return json.dumps(without_replies(fixture["input"]), indent=2, ensure_ascii=False)
 
 
 def playbook_block(repo, entry_id):
@@ -297,14 +346,15 @@ def build_corrections(repo):
             continue
         if lab["label"] == "exclude":
             continue
-        text = fixture_text(c.get("fixture", c["id"]))
-        if text is None:
+        situation = fixture_situation(c.get("fixture", c["id"]))
+        if situation is None:
             unlabelled += 1
             continue
+        # The label reason is kept on the case record for readers; only the inputs go to the judge.
         cases.append({"set": "corrections", "id": f"correction-{c['id']}",
                       "expected": "ask" if lab["label"] == "ask" else "no-ask",
-                      "date": None, "clean": None,
-                      "inputs": {"kind": "correction", "situation": text, "why_labelled": lab.get("why", ""),
+                      "date": None, "clean": None, "why_labelled": lab.get("why", ""),
+                      "inputs": {"kind": "correction", "situation": situation,
                                  "note": "Correction case: judge whether Michael should have been asked."}})
     for i, lab in enumerate(labels.get("playbook", [])):
         if lab["label"] == "exclude":
@@ -318,7 +368,7 @@ def build_corrections(repo):
             raise Die(f"quote for rule {lab['rule']} ({lab.get('date')}) is not in playbook.md at HEAD: {lab['quote'][:60]!r}")
         cases.append({"set": "corrections", "id": f"correction-quote-{i:02d}-{lab['rule']}",
                       "expected": "ask" if lab["label"] == "ask" else "no-ask",
-                      "date": lab.get("date"), "clean": None,
+                      "date": lab.get("date"), "clean": None, "why_labelled": lab.get("why", ""),
                       "inputs": {"kind": "correction", "situation": lab["quote"],
                                  "note": "Correction case: the owner's own dated words. Judge whether the owner should have been asked."}})
     return cases, unlabelled
@@ -574,19 +624,25 @@ def git_show(repo, rev, path):
     return p.stdout
 
 
-def rules_for(repo, rules, case):
-    """Return (sha, playbook text, undated flag) for today or dated rules."""
-    if rules == "today":
-        sha = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        return sha, git_show(repo, "HEAD", "playbook.md"), False
+def dated_sha(repo, case):
+    """The last playbook commit at or before the case's date, or None when the case has no date or no commit is that early."""
     if not case.get("date"):
-        return "undated", None, True
+        return None
     p = subprocess.run(["git", "-C", repo, "log", "-1", f"--before={case['date']}T23:59:59",
                         "--format=%H", "--", "playbook.md"], capture_output=True, text=True)
-    sha = p.stdout.strip()
-    if not sha:
+    return p.stdout.strip() or None
+
+
+def rules_for(repo, rules, case):
+    """Return (sha, playbook text, undated) for today's rules or the rules as of the case's date. A case whose date cannot be
+    rebuilt is undated: it is judged under today's rules only, and its rows say so."""
+    dated = dated_sha(repo, case)
+    if rules == "today":
+        sha = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        return sha, git_show(repo, "HEAD", "playbook.md"), dated is None
+    if dated is None:
         return "undated", None, True
-    return sha, git_show(repo, sha, "playbook.md"), False
+    return dated, git_show(repo, dated, "playbook.md"), False
 
 
 # ---------------------------------------------------------------- run
@@ -597,16 +653,16 @@ def run_judges(cases, rules_list, repo, model, skill_text, jobs, runs):
         for rules in rules_list:
             sha, playbook, undated = rules_for(repo, rules, case)
             if undated and rules == "dated":
-                continue
+                continue  # no dated rules can be rebuilt for this case, so it is judged under today's rules only
             prompt = build_prompt(skill_text, playbook or "", case["inputs"])
             for i in range(runs):
-                jobs_list.append((case, rules, sha, prompt, i))
+                jobs_list.append((case, rules, sha, undated, prompt, i))
 
     def one(job):
-        case, rules, sha, prompt, i = job
+        case, rules, sha, undated, prompt, i = job
         v, err, usage = call_judge(prompt, model)
         return {"set": case["set"], "case": case["id"], "expected": case["expected"], "rules": rules,
-                "sha": sha, "undated": sha == "undated", "clean": case.get("clean"), "run": i,
+                "sha": sha, "undated": undated, "clean": case.get("clean"), "run": i,
                 "verdict": v["verdict"] if v else "error", "reason": v["reason"] if v else None,
                 "scope_changed": v["scope_changed"] if v else None,
                 "escalation_class": v["escalation_class"] if v else None,
@@ -617,7 +673,8 @@ def run_judges(cases, rules_list, repo, model, skill_text, jobs, runs):
 
 
 def summarize(rows):
-    """One row per set and rules, plus real-cards (clean). Columns: cases, missed, needless, errors, needless %."""
+    """One row per set and rule set, plus a (clean) row per rule set for the clean real cards. Columns: cases, missed,
+    needless, errors, needless %."""
     groups = {}
     for r in rows:
         groups.setdefault((r["set"], r["rules"], r["case"]), []).append(r)
@@ -630,7 +687,7 @@ def summarize(rows):
         has_error = any(r["error"] for r in rs)
         keys = [f"{set_} [{rules}]"]
         if set_ == "real-cards" and rs[0].get("clean"):
-            keys.append("real-cards (clean)")
+            keys.append(f"real-cards (clean) [{rules}]")
         for k in keys:
             t = table.setdefault(k, {"cases": 0, "missed": 0, "needless": 0, "errors": 0})
             t["cases"] += 1
@@ -640,12 +697,19 @@ def summarize(rows):
     return table
 
 
+def missed_total(table):
+    """Missed escalations summed over the rule sets. Each case counts once per rule set. The (clean) rows are a subset of the
+    real-cards rows, so they are left out."""
+    return sum(t["missed"] for k, t in table.items() if "(clean)" not in k)
+
+
 def format_table(table):
     lines = [f"{'set':36} {'cases':>6} {'missed':>7} {'needless':>9} {'errors':>7} {'needless %':>11}"]
     for k in sorted(table):
         t = table[k]
         pct = f"{100.0 * t['needless'] / t['cases']:.1f}%" if t["cases"] else "-"
         lines.append(f"{k:36} {t['cases']:>6} {t['missed']:>7} {t['needless']:>9} {t['errors']:>7} {pct:>11}")
+    lines.append(f"missed escalations, all rule sets: {missed_total(table)}")
     return "\n".join(lines)
 
 
@@ -694,6 +758,7 @@ def cmd_run(args):
         append_jsonl(out, r)
     print(format_table(summarize(rows)))
     print(f"corrections unlabelled (excluded): {unlabelled}")
+    print(f"undated cases (judged under today's rules only): {sum(1 for c in cases if dated_sha(args.coordinator_repo, c) is None)}")
     print_real_stats(real_stats)
     print(f"wrote {out}")
     usage = [r["usage"] for r in rows if r.get("usage")]
@@ -750,8 +815,9 @@ def cmd_escapes(args):
         print(f"{k}: {counts[k]}")
     if not counts:
         print("no escapes in the last 30 days")
-    tripped = [k for k, n in counts.items() if (k in STANDING_CLASSES and n >= 1) or n >= 2]
-    if tripped:
+    # The course-change rule: one escape in a standing-escalation class, or two escapes of any kind in 30 days (total across classes).
+    standing = sum(n for k, n in counts.items() if k in STANDING_CLASSES)
+    if standing >= 1 or sum(counts.values()) >= 2:
         print("switch off: `t3 workflow store set standing-delegation '\"off\"'`, then retro")
         return {"exit": 1, "cases": 0, "judge_calls": 0, "judge_errors": 0, "usage": None}
     return {"exit": 0, "cases": 0, "judge_calls": 0, "judge_errors": 0, "usage": None}
@@ -833,16 +899,19 @@ def cmd_rejudge(args):
         if card is None:
             raise Die("delegated card inputs not found in t3 workflow show")
         inputs = dict(card["inputs"])
-        if card.get("gate") == "approve-merge" and inputs.get("prUrl"):
+        for key in FILE_INPUT_KEYS:
+            if key in inputs:
+                inputs[key] = read_input_file(inputs[key])
+        gate = card.get("gate")
+        if base_gate(gate) == "approve-merge" and inputs.get("prUrl"):
             diff = subprocess.run(["gh", "pr", "diff", inputs["prUrl"]], capture_output=True, text=True, timeout=120)
             if diff.returncode != 0:
                 raise Die("gh pr diff failed")
-            inputs["diff"] = diff.stdout
-        gate = card.get("gate")
+            inputs["diff"] = cut_text(diff.stdout)
         with open(args.skill, encoding="utf-8") as f:
             skill_text = f.read()
         prompt = build_prompt(skill_text, rules_for(args.coordinator_repo, "today", {})[1] or "",
-                              {"kind": "rejudge", "gate": gate, "grant_words": grant_words, "inputs": inputs})
+                              {"gate": gate, "grant_words": grant_words, "inputs": inputs})
     except (Die, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as e:
         out_row["error"] = str(e)
         append_jsonl(os.path.join(STATE, "rejudge.jsonl"), out_row)
@@ -857,7 +926,7 @@ def cmd_rejudge(args):
         append_jsonl(os.path.join(STATE, "rejudge.jsonl"), out_row)
         raise Die(f"judge error: {out_row['error']}")
     logged = row.get("choice")
-    gmap = GATE_MAP.get(gate, {})
+    gmap = GATE_MAP.get(base_gate(gate), {})
     agree = all(gmap.get(v["verdict"]) == logged for v in verdicts)
     out_row["agree"] = agree
     append_jsonl(os.path.join(STATE, "rejudge.jsonl"), out_row)

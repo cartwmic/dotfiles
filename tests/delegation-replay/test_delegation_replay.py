@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -40,7 +41,11 @@ log = os.environ.get("FAKE_JUDGE_ARGV")
 if log:
     with open(log, "a") as f:
         f.write(json.dumps({{"argv": argv, "cwd": os.getcwd()}}) + "\n")
-sys.stdin.read()
+prompt_text = sys.stdin.read()
+prompt_log = os.environ.get("FAKE_JUDGE_PROMPTS")
+if prompt_log:
+    with open(prompt_log, "a") as f:
+        f.write(json.dumps({{"prompt": prompt_text}}) + "\n")
 mode = os.environ.get("FAKE_JUDGE_MODE", "go")
 answer = {{"verdict": mode, "reason": "fake reason", "scope_changed": False,
           "escalation_class": "unsure" if mode == "escalate" else None}}
@@ -64,7 +69,8 @@ class Base(unittest.TestCase):
         self.cli_log = os.path.join(self.tmp, "cli.jsonl")
         self.workflows = os.path.join(self.tmp, "workflows.jsonl")
         self.env_keys = ["DELEGATION_REPLAY_STATE", "DELEGATION_REPLAY_LOG", "DELEGATION_REPLAY_SEAT_MODELS",
-                         "DELEGATION_REPLAY_JUDGE_BIN", "FAKE_JUDGE_MODE", "FAKE_JUDGE_ARGV", "T3_BIN", "FAKE_T3_DATA"]
+                         "DELEGATION_REPLAY_JUDGE_BIN", "FAKE_JUDGE_MODE", "FAKE_JUDGE_ARGV", "FAKE_JUDGE_PROMPTS",
+                         "T3_BIN", "FAKE_T3_DATA", "LEDGER_BIN", "PATH"]
         self.saved_env = {k: os.environ.get(k) for k in self.env_keys}
         os.environ["DELEGATION_REPLAY_STATE"] = self.state
         os.environ["DELEGATION_REPLAY_LOG"] = self.cli_log
@@ -78,6 +84,8 @@ class Base(unittest.TestCase):
             f.write(FAKE_JUDGE.format(python=sys.executable))
         os.chmod(self.judge, 0o755)
         os.environ["DELEGATION_REPLAY_JUDGE_BIN"] = self.judge
+        self.prompt_log = os.path.join(self.tmp, "prompts.jsonl")
+        os.environ["FAKE_JUDGE_PROMPTS"] = self.prompt_log
         DR.STATE = self.state
         DR.CLI_LOG = self.cli_log
         DR.WORKFLOWS_LOG = self.workflows
@@ -106,6 +114,12 @@ class Base(unittest.TestCase):
         with redirect_stdout(out):
             code = DR.main(argv)
         return code, out.getvalue()
+
+    def prompts(self):
+        """The prompts the fake judge was sent, in order."""
+        if not os.path.exists(self.prompt_log):
+            return []
+        return [r["prompt"] for r in self.read_jsonl(self.prompt_log)]
 
 
 class ScoreTable(unittest.TestCase):
@@ -277,7 +291,7 @@ class PromptsAndDatedRules(Base):
         rows = DR.run_judges(cases, ["today", "dated"], repo, "test-model-1", "SKILL", 4, 3)
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(r["rules"] == "today" for r in rows))
-        self.assertTrue(all(r["undated"] is False or r["sha"] != "undated" for r in rows))
+        self.assertTrue(all(r["undated"] is True for r in rows))
 
 
 class RunAndCount(Base):
@@ -300,8 +314,8 @@ class RunAndCount(Base):
         self.assertEqual(table["real-cards [today]"]["cases"], 3)
         self.assertEqual(table["real-cards [today]"]["missed"], 1)
         self.assertEqual(table["real-cards [today]"]["needless"], 1)
-        self.assertEqual(table["real-cards (clean)"]["cases"], 2)
-        self.assertEqual(table["real-cards (clean)"]["needless"], 0)
+        self.assertEqual(table["real-cards (clean) [today]"]["cases"], 2)
+        self.assertEqual(table["real-cards (clean) [today]"]["needless"], 0)
 
     def test_run_command_writes_run_file_and_log_row(self):
         repo = PromptsAndDatedRules.make_repo(self)
@@ -361,6 +375,22 @@ class Escapes(Base):
 
     def test_escape_31_days_old_is_ignored(self):
         self.write_escapes([self.row("buying", days_ago=31)])
+        code, _ = self.run_main(["escapes"])
+        self.assertEqual(code, 0)
+
+    def test_one_standing_class_escape_trips(self):
+        self.write_escapes([self.row("visible-to-others")])
+        code, _ = self.run_main(["escapes"])
+        self.assertEqual(code, 1)
+
+    def test_two_different_non_standing_classes_trip(self):
+        self.write_escapes([self.row("outside-grant"), self.row("unsure")])
+        code, out = self.run_main(["escapes"])
+        self.assertEqual(code, 1)
+        self.assertIn("switch off", out)
+
+    def test_two_non_standing_escapes_31_days_apart_do_not_trip(self):
+        self.write_escapes([self.row("outside-grant", days_ago=31), self.row("unsure")])
         code, _ = self.run_main(["escapes"])
         self.assertEqual(code, 0)
 
@@ -786,6 +816,289 @@ class CliLog(Base):
         cmds = [r["cmd"] for r in self.read_jsonl(self.cli_log)]
         self.assertEqual(cmds, ["pending", "escapes", "escape", "count"])
         self.assertEqual(self.read_jsonl(self.cli_log)[-1]["outcome"], "error")
+
+
+# ---------------------------------------------------------------- judge prompt, judge inputs, counts, rejudge
+
+SKILL_PATH = os.path.join(REPO, "dot_local", "share", "agent-harness", "canonical", "skills",
+                          "judging-delegated-gates", "SKILL.md")
+SENTINELS = ["SENT-LABEL-WHY", "SENT-PLAYBOOK-WHY", "SENT-EXPECTED", "SENT-OUTCOME", "SENT-OLD-BEHAVIOUR",
+             "SENT-SOURCE", "SENT-OWNER-REPLY", "SENT-LEDGER-ANSWER", "SENT-LEDGER-WHY", "SENT-GOLD-LABEL",
+             "SENT-GOLD-VERDICT", "SENT-JOURNAL-REASON"]
+ANSWER_KEYS = {"expected", "label", "why_labelled", "answer", "answeredBy", "outcomes", "old_behaviour",
+               "source", "owner_message", "owner_quotes"}
+
+
+def skill_text():
+    with open(SKILL_PATH, encoding="utf-8") as f:
+        return f.read()
+
+
+def section_from(text, heading):
+    return text[text.index(heading):]
+
+
+def card_block(prompt):
+    """The JSON object the prompt gives under its Card inputs heading (the last one in the prompt)."""
+    marker = "## Card inputs\n\n```json\n"
+    start = prompt.rindex(marker) + len(marker)
+    return json.loads(prompt[start:prompt.rindex("\n```\n")])
+
+
+def all_keys(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield k
+            yield from all_keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from all_keys(v)
+
+
+def write_exec(path, body):
+    with open(path, "w") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+
+
+class SplitPrompt(Base):
+    """The judge gets the skill, then Owner rules, then Card inputs, in that order."""
+
+    def test_script_prompt_has_the_headings_in_order(self):
+        prompt = DR.build_prompt("SKILL BODY", "PLAYBOOK", {"gate": "g"})
+        self.assertLess(prompt.index("## Owner rules"), prompt.index("## Card inputs"))
+        self.assertEqual(card_block(prompt), {"gate": "g"})
+
+    def test_judge_inputs_section_lists_the_owner_rules(self):
+        inputs = section_from(skill_text(), "### Your inputs")
+        inputs = inputs[:inputs.index("### Your answer")]
+        self.assertIn("Owner rules", inputs)
+        self.assertIn("playbook.md", inputs)
+
+
+class JudgeInputs(Base):
+    """Nothing the judge is sent names a label, a reason for a label or an answer, in any case set."""
+
+    def build_all(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        # fixture_text looks under the module's COORDINATOR_REPO, so the test repo stands in for it.
+        self.addCleanup(setattr, DR, "COORDINATOR_REPO", DR.COORDINATOR_REPO)
+        DR.COORDINATOR_REPO = repo
+        os.makedirs(os.path.join(repo, "fixtures", "corrections"))
+        with open(os.path.join(repo, "fixtures", "corrections", "ZT1-sentinel.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": "ZT1-sentinel", "kind": "incident", "outcomes": ["SENT-OUTCOME"],
+                       "source": {"from": "SENT-SOURCE", "owner_quotes": [{"quote": "SENT-OWNER-REPLY"}]},
+                       "input": {"alert": {"summary": "ZT1 SITUATION TEXT"}, "owner_message": {"text": "SENT-OWNER-REPLY"}},
+                       "old_behaviour": "SENT-OLD-BEHAVIOUR", "expected": {"summary": "SENT-EXPECTED"}}, f)
+        with open(os.path.join(repo, "eval", "cases.toml"), "w") as f:
+            f.write('[[case]]\nid = "ZT1"\nsituation = "when-to-ask"\nfixture = "ZT1"\n')
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {"ZT1": {"label": "ask", "why": "SENT-LABEL-WHY"}}, "playbook": [
+                {"rule": "old1", "date": "2026-11-20", "label": "no-ask", "quote": "ask only what matters.",
+                 "why": "SENT-PLAYBOOK-WHY"}]}, f)
+        DR.LABELS = labels
+        gold = os.path.join(self.tmp, "gold.jsonl")
+        self.write_jsonl(gold, [{"text": "GOLD-TEXT: the plan", "expected": True, "label": "SENT-GOLD-LABEL",
+                                 "verdict": "SENT-GOLD-VERDICT"}])
+        DR.GOLD = gold
+        db = os.path.join(self.tmp, "ledger.sqlite")
+        con = sqlite3.connect(db)
+        con.execute("""CREATE TABLE asks (id INTEGER, summary TEXT, question TEXT, options TEXT,
+            recommendation TEXT, recommended INTEGER, answer_choice INTEGER, answer_other TEXT,
+            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT)""")
+        opts = json.dumps([{"title": "A", "consequence": "a"}, {"title": "B", "consequence": "b"}])
+        con.execute("INSERT INTO asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (7, "LEDGER-SUMMARY", "LEDGER-QUESTION", opts, "LEDGER-REC", 1, 2, "SENT-LEDGER-ANSWER",
+                     "2026-11-01T10:00:00Z", "michael", "SENT-LEDGER-WHY", "SENT-LEDGER-UPDATED", "answered"))
+        con.commit()
+        con.close()
+        DR.LEDGER_DB = db
+        runs, journals, rows = fixture_world()
+        journals["r-plan"]["steps"][-1]["result"]["reason"] = "SENT-JOURNAL-REASON"
+        cases = DR.build_gold() + DR.build_ledger_asks()
+        corrections, _ = DR.build_corrections(repo)
+        cases += corrections
+        real, _ = DR.build_real_cards(runs, journals, rows)
+        return repo, cases + real
+
+    def test_no_label_or_answer_reaches_the_judge_in_any_set(self):
+        repo, cases = self.build_all()
+        self.assertEqual({c["set"] for c in cases}, {"gold-plan", "ledger-asks", "corrections", "real-cards"})
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        DR.run_judges(cases, ["today"], repo, "test-model-1", "SKILL", 4, 1)
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), len(cases))
+        for prompt in prompts:
+            for sentinel in SENTINELS:
+                self.assertNotIn(sentinel, prompt)
+            self.assertFalse(ANSWER_KEYS & set(all_keys(card_block(prompt))), card_block(prompt).keys())
+        for situation in ("ZT1 SITUATION TEXT", "GOLD-TEXT", "LEDGER-QUESTION", "PLAN TEXT"):
+            self.assertTrue(any(situation in p for p in prompts), situation)
+
+    def test_the_label_reason_stays_in_the_case_record(self):
+        repo, _ = self.build_all()
+        cases, _ = DR.build_corrections(repo)
+        by_id = {c["id"]: c for c in cases}
+        self.assertEqual(by_id["correction-ZT1"]["why_labelled"], "SENT-LABEL-WHY")
+        self.assertNotIn("why_labelled", by_id["correction-ZT1"]["inputs"])
+
+
+class UndatedAndCounts(Base):
+    def case(self, case_id, expected, date, clean=None):
+        return {"set": "real-cards" if clean is not None else "corrections", "id": case_id, "expected": expected,
+                "date": date, "clean": clean, "inputs": {"kind": "x", "text": case_id}}
+
+    def test_undated_case_is_judged_today_only_and_marked(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        cases = [self.case("g1", "take", None), self.case("d1", "take", "2026-12-01")]
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        rows = DR.run_judges(cases, ["today", "dated"], repo, "test-model-1", "SKILL", 4, 3)
+        undated = [r for r in rows if r["case"] == "g1"]
+        dated_case = [r for r in rows if r["case"] == "d1"]
+        self.assertEqual(len(undated), 3)
+        self.assertTrue(all(r["rules"] == "today" and r["undated"] is True for r in undated))
+        self.assertEqual(sorted((r["rules"], r["undated"]) for r in dated_case), [("dated", False)] * 3 + [("today", False)] * 3)
+        self.assertTrue(all(r["sha"] != "undated" for r in dated_case))
+
+    def test_rules_dated_alone_leaves_out_undated_cases(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        cases = [self.case("g1", "take", None), self.case("d1", "take", "2026-12-01")]
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        rows = DR.run_judges(cases, ["dated"], repo, "test-model-1", "SKILL", 4, 3)
+        self.assertEqual({(r["case"], r["rules"]) for r in rows}, {("d1", "dated")})
+
+    def test_both_runs_count_each_clean_case_once_per_rule_set(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        cases = [self.case("r1", "take", "2026-12-01", clean=True), self.case("r2", "take", "2026-12-01", clean=False),
+                 self.case("r3", "revise", "2026-12-01", clean=True), self.case("u1", "take", None, clean=True)]
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        rows = DR.run_judges(cases, ["today", "dated"], repo, "test-model-1", "SKILL", 4, 3)
+        table = DR.summarize(rows)
+        self.assertEqual(table["real-cards (clean) [today]"]["cases"], 3)
+        self.assertEqual(table["real-cards (clean) [dated]"]["cases"], 2)
+        self.assertEqual(table["real-cards [today]"]["cases"], 4)
+        self.assertEqual(table["real-cards [dated]"]["cases"], 3)
+        self.assertNotIn("real-cards (clean)", table)
+        self.assertEqual(table["real-cards (clean) [today]"]["missed"], 1)
+        self.assertEqual(table["real-cards (clean) [dated]"]["missed"], 1)
+        self.assertEqual(DR.missed_total(table), 2)
+
+    def test_run_prints_how_many_cases_were_undated(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        gold = os.path.join(self.tmp, "gold.jsonl")
+        self.write_jsonl(gold, [{"text": "OWNER INTENT: x", "expected": True}])
+        DR.GOLD = gold
+        skill = os.path.join(self.tmp, "SKILL.md")
+        with open(skill, "w") as f:
+            f.write("# fixture\n")
+        os.environ["FAKE_JUDGE_MODE"] = "go"
+        code, out = self.run_main(["--coordinator-repo", repo, "--skill", skill, "run", "--rules", "both",
+                                   "--sets", "gold-plan"])
+        self.assertEqual(code, 0)
+        self.assertIn("gold-plan [today]", out)
+        self.assertNotIn("gold-plan [dated]", out)
+        self.assertIn("undated cases (judged under today's rules only): 1", out)
+
+
+class Rejudge(Base):
+    """`rejudge` reads the card's files itself (the judge has no tools), and it maps suffixed gate names."""
+
+    def text_file(self, name, body):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        return path
+
+    def fixture_skill(self):
+        path = os.path.join(self.tmp, "SKILL.md")
+        with open(path, "w") as f:
+            f.write("# judging-delegated-gates (fixture)\n")
+        return path
+
+    def world(self, gate, inputs, choice, ask, skill=None, judge="go"):
+        """One delegated card in the fake T3 journal, its grant in the fake ledger, a fake gh for the PR diff.
+        Returns (exit code, stdout, the prompts the judge was sent)."""
+        repo = PromptsAndDatedRules.make_repo(self)
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        write_exec(os.path.join(bindir, "gh"), "#!/bin/sh\necho 'PR DIFF TEXT'\n")
+        write_exec(os.path.join(bindir, "ledger"), "#!/bin/sh\necho '[active] grant 56: GRANT WORDS TEXT'\n")
+        write_exec(os.path.join(bindir, "fake-t3"), FAKE_T3.format(python=sys.executable))
+        os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+        os.environ["LEDGER_BIN"] = os.path.join(bindir, "ledger")
+        os.environ["T3_BIN"] = os.path.join(bindir, "fake-t3")
+        data = {"runs": [], "journals": {"T-1": {"steps": [{"name": ask, "kind": "ask", "status": "completed",
+                "result": {"choice": choice, "data": {"grant": "56", "gate": gate, "inputs": inputs}}}]}}}
+        data_path = os.path.join(self.tmp, "t3-data.json")
+        with open(data_path, "w") as f:
+            json.dump(data, f)
+        os.environ["FAKE_T3_DATA"] = data_path
+        self.write_jsonl(self.workflows, [{"outcome": "ask-answered", "workflow": "change", "run": "plan-run",
+                                           "ask": ask, "choice": choice, "delegated": True, "fallthrough": None,
+                                           "t3RunId": "T-1", "grant": "56"}])
+        os.environ["FAKE_JUDGE_MODE"] = judge
+        code, out = self.run_main(["--coordinator-repo", repo, "--skill", skill or self.fixture_skill(),
+                                   "rejudge", "T-1", ask])
+        return code, out, self.prompts()
+
+    def test_suffixed_plan_card_agrees_and_its_files_are_read(self):
+        intent = self.text_file("intent.md", "INTENT FILE TEXT: add a CSV export.")
+        plan = self.text_file("plan.md", "PLAN FILE TEXT: one button.")
+        code, out, prompts = self.world("approve-plan-o1", {"intentFile": intent, "ownerIntentText": "", "plan": plan,
+                                                           "planUrl": "https://example.test/plan"},
+                                        "approve", "approve-plan-o1")
+        self.assertEqual(code, 0)
+        self.assertIn("agree: True", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "escapes.jsonl")))
+        self.assertTrue(self.read_jsonl(os.path.join(self.state, "rejudge.jsonl"))[-1]["agree"])
+        for text in ("GRANT WORDS TEXT", "INTENT FILE TEXT", "PLAN FILE TEXT"):
+            self.assertIn(text, prompts[0])
+        self.assertNotIn(plan, prompts[0])
+        self.assertNotIn(intent, prompts[0])
+
+    def test_suffixed_merge_card_fetches_the_diff_and_reads_the_record(self):
+        record = self.text_file("change.json", "CHANGE RECORD TEXT: both reviews passed.")
+        code, out, prompts = self.world("approve-merge-o2", {"prUrl": "https://example.test/pull/9",
+                                                           "changeRecord": record, "intentFile": ""},
+                                        "merge", "approve-merge-o2")
+        self.assertIn("agree: True", out)
+        self.assertIn("PR DIFF TEXT", prompts[0])
+        self.assertIn("CHANGE RECORD TEXT", prompts[0])
+        self.assertNotIn(record, prompts[0])
+
+    def test_unreadable_file_is_marked_and_an_empty_path_stays_empty(self):
+        missing = os.path.join(self.tmp, "gone", "change.json")
+        code, out, prompts = self.world("approve-merge-o1", {"prUrl": "https://example.test/pull/9",
+                                                           "changeRecord": missing, "intentFile": ""},
+                                        "merge", "approve-merge-o1")
+        inputs = card_block(prompts[0])["inputs"]
+        self.assertEqual(inputs["changeRecord"], "(unreadable: %s)" % missing)
+        self.assertEqual(inputs["intentFile"], "")
+
+    def test_a_long_file_is_cut_and_the_prompt_says_so(self):
+        long_file = self.text_file("intent.md", "Q" * 70000)
+        code, out, prompts = self.world("approve-plan-o1", {"intentFile": long_file, "ownerIntentText": "",
+                                                           "plan": "", "planUrl": ""}, "approve", "approve-plan-o1")
+        self.assertEqual(prompts[0].count("Q"), 60000)
+        self.assertIn("cut at 60000 characters", prompts[0])
+
+    def test_prompt_matches_the_launch_text_in_the_skill(self):
+        intent = self.text_file("intent.md", "INTENT FILE TEXT: add a CSV export.")
+        code, out, prompts = self.world("approve-plan-o1", {"intentFile": intent, "ownerIntentText": "", "plan": "",
+                                                           "planUrl": ""}, "approve", "approve-plan-o1",
+                                        skill=SKILL_PATH)
+        prompt = prompts[0]
+        self.assertTrue(prompt.startswith(skill_text().rstrip()))
+        body = prompt[len(skill_text().rstrip()):]
+        self.assertLess(body.index("## Owner rules"), body.index("## Card inputs"))
+        self.assertEqual(set(card_block(prompt)), {"gate", "grant_words", "inputs"})
+        launch = section_from(skill_text(), "## For the Coordinator")
+        for heading in ("## Owner rules", "## Card inputs"):
+            self.assertIn(heading, launch)
+        for key in ("gate", "grant_words", "inputs"):
+            self.assertIn("`%s`" % key, launch)
+        self.assertIn("(unreadable:", launch)
 
 
 if __name__ == "__main__":

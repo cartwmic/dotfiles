@@ -17,8 +17,9 @@ Sections "For the judge" apply to you. "For the Coordinator" is for the Coordina
 2. **Approved work.** The intent: the intent file's text, or the owner intent text on the card.
 3. **The plan or the diff.** The plan for `approve-plan`; the PR diff for `approve-merge`.
 4. **Review findings.** The reviewers' verdicts and findings for that plan or diff.
+5. **Owner rules.** The coordinator repo's `playbook.md` at HEAD, given under the heading `## Owner rules`. These are Michael's standing rules and his dated words.
 
-If an input is missing, empty or unreadable, escalate with class `unsure` and name the missing input in the reason.
+If an input is missing, empty or unreadable, escalate with class `unsure` and name the missing input in the reason. A file whose text ends `[cut at N characters; the file is longer]` is incomplete: escalate `unsure` unless the part you can see settles the card.
 
 ### Your answer
 
@@ -82,9 +83,9 @@ The Coordinator thread runs this section. It is the only place that starts judge
 
 When a delegated notice names this file (`delegated-approve-plan` or `delegated-approve-merge`, with a grant number and a T3 run id):
 
-1. Get the card's `data.inputs` and `data.grant` from `t3 workflow show <runId> --json`. Read the grant words with `ledger show grant <N>`, verbatim. Read the intent, the plan or the PR diff (`gh pr diff`), and the findings, by the paths or links in `inputs`. If one cannot be read, answer `escalate` with `judge error: missing input <name>`.
+1. Get the card's `data.gate`, `data.grant` and `data.inputs` from `t3 workflow show <runId> --json`. Read the grant words with `ledger show grant <N>`, verbatim. Read each file that `inputs` names (`intentFile`, `plan`, `changeRecord`) as text. A path that cannot be read becomes `(unreadable: <path>)`; an empty value stays empty. For a merge card, get the PR diff with `gh pr diff <prUrl>` and add it to `inputs` as `diff`. Read the coordinator repo's `playbook.md` at HEAD: `git -C <coordinator repo> show HEAD:playbook.md`.
 2. Start one fresh judge: a new session with no history, on the model that `seat-models get reviewers.opus` prints. Never type a model id yourself. If you cannot start that model, answer `escalate` with `judge error: no judge`.
-3. Give the judge this file's text, then a heading `## Card inputs`, then one JSON block holding the grant words, the approved work, the plan or diff, and the findings. Give it nothing else: not this thread, not earlier judges' answers.
+3. Give the judge this file's text, then a heading `## Owner rules` with the playbook text from step 1, then a heading `## Card inputs`, then one JSON object with three keys: `gate` (the card's gate name), `grant_words` (the grant words from step 1) and `inputs` (the card's inputs as step 1 leaves them). The inputs hold the approved work, the plan or diff, and the review findings. Give it nothing else: not this thread, not earlier judges' answers.
 4. Parse the judge's one JSON object. A reply that is not one object, or has a bad `verdict`, empty `reason`, or a class not in the list, is a judge error.
 5. Map the verdict to a card choice:
 
@@ -101,7 +102,7 @@ Judge errors, timeouts and malformed answers all become `escalate` with `judge e
 
 Every delegated answer is re-judged afterwards. The re-judge is a parity check, not a second approver: it never answers a card.
 
-- Run `delegation-replay rejudge <t3RunId> <ask>` for each delegated answer. It writes an agreement row, or an escape row when a fresh judge would answer differently.
+- Run `delegation-replay rejudge <t3RunId> <ask>` for each delegated answer. It sends a fresh judge the same parts in the same order as step 3 (this file, `## Owner rules`, `## Card inputs`). It writes an agreement row, or an escape row when a fresh judge would answer differently.
 - Each digest pass, run `delegation-replay pending` (delegated answers not yet re-judged; exit 1 when any are listed) and `delegation-replay escapes` (exit 1 when the escape counts trip the course-change rule).
 - If `escapes` exits 1, switch off (below) and open a retro.
 
