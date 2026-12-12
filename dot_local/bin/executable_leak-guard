@@ -52,10 +52,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 MAX_BYTES = 200_000          # what one layer-2 call is sent; pre-commit refuses more, pre-push splits into chunks
 CHUNK_BYTES = 180_000        # the most of the change one layer-2 call carries at pre-push
+L2_WORKERS = 8               # layer-2 calls in flight at once for one push; LEAK_GUARD_L2_WORKERS can lower it (1 to 8), for the tests
 CLAUDE_TIMEOUT_S = int(os.environ.get("LEAK_GUARD_TIMEOUT_S", "120"))   # the env var is for the tests
 MODEL = os.environ.get("LEAK_GUARD_MODEL", "claude-haiku-5-5")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -448,6 +451,86 @@ def layer2(prompt):
         return pi_layer2(prompt, limited)     # the one retried failure; every other claude failure still fails closed above
 
 
+def l2_workers():
+    """The pool size: L2_WORKERS, or LEAK_GUARD_L2_WORKERS when it is a whole number from 1 to L2_WORKERS. Any other value blocks: a setting that is not
+    understood never runs a different pool from the one asked for."""
+    raw = os.environ.get("LEAK_GUARD_L2_WORKERS")
+    if raw is None:
+        return L2_WORKERS
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= L2_WORKERS:
+        raise Block("layer 2", "LEAK_GUARD_L2_WORKERS must be a whole number from 1 to %d" % L2_WORKERS, 2)
+    return n
+
+
+def _l2_before(i):
+    """A hook the tests replace, to hold part i's judge call until a test says go. It does nothing in a run."""
+    return None
+
+
+def judge_parts(prompts, trees):
+    """One result per part, in part order, for run()'s walk: ("ok", leak, findings, known, one), ("err", exception), or None (not started, cancelled or
+    without a result). A leaking part is split by split_findings here, in its worker. With one part, the judge runs in this thread and errors propagate
+    as they always did. Otherwise the parts run in a pool of l2_workers() threads. A part is skipped only when a lower part has already blocked or failed,
+    so every part up to the first block in part order is judged. An error is stored, not raised, so the walk meets it in part order."""
+    n = len(prompts)
+    if n == 1:      # no pool and no setting to read: pre-commit and a one-chunk push behave exactly as before
+        prompt, data = prompts[0]
+        leak, findings, one = layer2(prompt)
+        known = []
+        if leak:
+            findings, known = split_findings(findings, data, trees)
+        return [("ok", leak, findings, known, one)]
+    workers = l2_workers()
+    lock = threading.Lock()
+    lowest = [n + 1]     # the lowest part that has blocked or failed so far; it only goes down
+
+    def block_at(i):
+        with lock:
+            lowest[0] = min(lowest[0], i)
+
+    def judge(i):
+        try:
+            _l2_before(i)
+            with lock:
+                if i > lowest[0]:
+                    return None
+            prompt, data = prompts[i - 1]
+            leak, findings, one = layer2(prompt)
+            known = []
+            if leak:
+                findings, known = split_findings(findings, data, trees)
+            if leak and (findings or not known):
+                block_at(i)
+            return ("ok", leak, findings, known, one)
+        except BaseException as e:     # fail closed: the error is the part's verdict, and the walk raises it in part order
+            block_at(i)
+            return ("err", e)
+
+    results = [None] * n
+    with ThreadPoolExecutor(max_workers=min(workers, n)) as pool:
+        futures = {}
+        try:
+            for i in range(1, n + 1):
+                futures[pool.submit(judge, i)] = i
+            for fut in as_completed(futures):
+                if fut.cancelled():
+                    continue
+                results[futures[fut] - 1] = fut.result()
+                with lock:
+                    low = lowest[0]
+                for other, j in futures.items():
+                    if j > low:
+                        other.cancel()
+        finally:
+            for other in futures:
+                other.cancel()     # on any exit, nothing not yet started is judged
+    return results
+
+
 def remote_repo(url):
     """(host, owner/name) that a remote URL fetches from, lower-cased, or None when the URL names no repository."""
     m = re.match(r"^(?:[a-z][a-z0-9+.-]*://)?(?:[^@/\s]+@)?([^/:\s]+)(?::\d*)?[/:]([^/\s]+)/([^/\s#?]+?)(?:\.git)?/?$", url, re.I)
@@ -780,16 +863,24 @@ def run(mode, stdin_lines, remote, url="", target=None):
         extra = {"chunks": len(prompts), "claude_s": 0.0, "cost_usd": 0.0}
         judges = []
         skipped = 0
-        for i, (prompt, data) in enumerate(prompts, 1):
-            leak, findings, one = layer2(prompt)
+        t_judge = time.time()
+        results = judge_parts(prompts, trees)
+        extra["wall_s"] = round(time.time() - t_judge, 2)
+        for i, res in enumerate(results, 1):     # the walk: part order, stopping at the first block, as the sequential loop did
+            if res is None:
+                raise Block("layer 2", "part %d of %d was not judged" % (i, len(prompts)), 2)
+            if res[0] == "err":
+                if isinstance(res[1], Exception):
+                    raise res[1]
+                raise Block("layer 2", "part %d of %d stopped (%s)" % (i, len(prompts), type(res[1]).__name__), 2,
+                            "a part stopped: " + type(res[1]).__name__)
+            _, leak, findings, known, one = res
             extra["claude_s"] = round(extra["claude_s"] + one["claude_s"], 2)
             extra["cost_usd"] += one["cost_usd"] or 0.0
             judges.append(one["judge"])
             if "pi_s" in one:
                 extra["pi_s"] = round(extra.get("pi_s", 0.0) + one["pi_s"], 2)
-            known = []
             if leak:
-                findings, known = split_findings(findings, data, trees)
                 skipped += len(known)
                 for f in known:
                     print("leak-guard: skipped, its name is already in the repository: %s:%s: %s" % (f.get("file"), f.get("line"), str(f.get("name"))[:120]), file=sys.stderr)
