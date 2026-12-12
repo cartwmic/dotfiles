@@ -807,6 +807,37 @@ class OpenPrs(Case):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(self.creates()), 1)
 
+    def refuse_push(self):
+        hook = self.dir / "dotfiles.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertEqual(self.run_check("--open-prs").returncode, 3, "the push was refused")
+        hook.unlink()
+
+    def test_a_generated_commit_that_was_amended_with_someones_work_is_never_discarded(self):
+        self.refuse_push()
+        git(self.dotfiles, "switch", "-q", branch(NEW))
+        (self.dotfiles / "my-work.txt").write_text("mine")
+        git(self.dotfiles, "add", "my-work.txt")
+        git(self.dotfiles, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--amend", "--no-edit")  # the message, trailer or not, is unchanged
+        amended = git(self.dotfiles, "rev-parse", "HEAD").strip()
+        git(self.dotfiles, "switch", "-q", "main")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("commits that are not on origin", r.stderr)
+        self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip(), amended)
+        self.assertIn("my-work.txt", git(self.dotfiles, "show", "--stat", "--format=", amended))
+        self.assertEqual(self.fake_calls(), [], "nothing was filed over it")
+
+    def test_when_the_record_of_generated_commits_cannot_be_read_nothing_is_discarded(self):
+        self.refuse_push()
+        record = self.dir / "state/t3-pin-check/generated-commits.txt"
+        record.unlink()
+        record.mkdir()  # unreadable as a file
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.fake_calls(), [])
+
     def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
         # (already covered for the steward order above; this one names the no-state case for the resume rule)
         (self.dir / "gh-prs.json").write_text(json.dumps([{"number": 5, "url": "https://github.com/cartwmic/dotfiles/pull/5", "title": "t3 pin: " + NEW, "headRefName": branch(NEW)}]))
