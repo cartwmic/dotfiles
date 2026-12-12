@@ -64,6 +64,12 @@ class FakePlane(BaseHTTPRequestHandler):
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
             return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
+        if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            state["created"].append(body)
+            made = {"id": "item-%d" % (len(state["items"]) + 1), "sequence_id": len(state["items"]) + 1, "name": body["name"], "state": body.get("state")}
+            state["items"].append(made)
+            return self.reply(201, made)
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
             mine = state["comments"].setdefault(item_id, [])
@@ -98,7 +104,7 @@ class FakePlane(BaseHTTPRequestHandler):
 class PlaneItemTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakePlane)
-        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2, "comments": {}}
+        self.server.state = {"requests": [], "patches": [], "created": [], "items": items(5), "page_size": 2, "comments": {}}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
@@ -298,6 +304,49 @@ class PlaneItemTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=120, env=dict(env, XDG_STATE_HOME=str(Path(self.tmp.name) / "probe-state")))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("PASS", done.stdout)
+
+
+class CreateTests(PlaneItemTests):
+    def test_create_makes_one_item_in_todo_and_prints_its_key(self):
+        done = self.run_script("create", "WORK", "--title", "Bump the pin")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "WORK-6 created")
+        self.assertEqual(self.state["created"], [{"name": "Bump the pin", "state": "s-todo"}])
+        self.assertEqual(self.state["patches"], [], "create never changes an item that is there")
+
+    def test_the_new_item_is_found_by_exists(self):
+        self.run_script("create", "WORK", "--title", "x")
+        self.assertEqual(self.run_script("exists", "WORK-6").returncode, 0)
+
+    def test_the_description_is_html_escaped_paragraphs(self):
+        done = self.run_script("create", "WORK", "--title", "x", "--text", "a <b>\n\nsecond")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.state["created"][0]["description_html"], "<p>a &lt;b&gt;</p><p>second</p>")
+
+    def test_a_state_name_that_is_not_there_falls_back_to_the_first_unstarted_state(self):
+        done = self.run_script("create", "WORK", "--title", "x", "--state", "Nope")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.state["created"][0]["state"], "s-todo")
+
+    def test_an_unknown_project_exits_1_and_creates_nothing(self):
+        done = self.run_script("create", "NOPE", "--title", "x")
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.state["created"], [])
+
+    def test_a_project_given_as_an_item_key_is_a_usage_error(self):
+        done = self.run_script("create", "WORK-1", "--title", "x")
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(self.state["created"], [])
+
+    def test_an_empty_title_is_a_usage_error(self):
+        self.assertEqual(self.run_script("create", "WORK", "--title", "  ").returncode, 2)
+
+    def test_the_log_holds_no_title_and_no_key(self):
+        self.run_script("create", "WORK", "--title", "secret title here", "--text", "secret body")
+        logged = self.log.read_text()
+        for secret in ("secret title here", "secret body", KEY):
+            self.assertNotIn(secret, logged)
+        self.assertEqual(self.rows()[-1]["outcome"], "created")
 
 
 if __name__ == "__main__":

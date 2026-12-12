@@ -70,6 +70,23 @@ echo "$FAKE_TRACES_DIR/emitted/review/${2#*/}/pr-record.md"
 """
 
 
+# The three commands a dotfiles bump PR now goes through. Each logs its arguments to fake-calls.log (one line each); `issue-open` prints an issue URL and keeps the body it was
+# given; `plane-item create` prints a key; `t3 workflow start change` prints a run. The file fake-fail-<name> makes that command fail.
+FAKE_ISSUE_OPEN = """#!/bin/sh
+d=$(dirname "$FAKE_GH_PRS")
+echo "issue-open $*" >> "$d/fake-calls.log"
+[ ! -e "$d/fake-fail-issue-open" ] || { echo "issue-open: no" >&2; exit 2; }
+while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cp "$2" "$d/issue-body.md"; shift; done
+echo "https://github.com/cartwmic/dotfiles/issues/77"
+"""
+FAKE_PLANE_ITEM = """#!/bin/sh
+d=$(dirname "$FAKE_GH_PRS")
+echo "plane-item $*" >> "$d/fake-calls.log"
+[ ! -e "$d/fake-fail-plane-item" ] || { echo "plane-item: no" >&2; exit 1; }
+echo "AGENT-300 created"
+"""
+
+
 def write_exec(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -160,12 +177,16 @@ class Case(unittest.TestCase):
         self.set_host(self.host)
         write_exec(self.dir / "bin/gh", FAKE_GH)
         write_exec(self.dir / "bin/pr-record", FAKE_PR_RECORD)
+        write_exec(self.dir / "bin/issue-open", FAKE_ISSUE_OPEN)
+        write_exec(self.dir / "bin/plane-item", FAKE_PLANE_ITEM)
         (self.dir / "gh.log").write_text("")
         self.dotfiles, self.steward = self.copy_repos()
         self.release(NEW, NEW_X64, NEW_ARM)
 
     def set_host(self, version):
-        write_exec(self.dir / "bin/t3", '#!/bin/sh\necho "t3 v%s"\n' % version)
+        write_exec(self.dir / "bin/t3", '#!/bin/sh\nd=$(dirname "$FAKE_GH_PRS")\nif [ "$1" = workflow ]; then\n  echo "t3 $*" >> "$d/fake-calls.log"\n'
+                   '  [ ! -e "$d/fake-fail-t3" ] || { echo "t3: no" >&2; exit 1; }\n  echo \'{"run":{"runId":"run-abc123","workflow":"change","status":"running"},"steps":[]}\'\n  exit 0\nfi\n'
+                   'echo "t3 v%s"\n' % version)
 
     def release(self, version, x64, arm64):
         out = self.dir / "release" / ("v" + version)
@@ -240,6 +261,10 @@ class Case(unittest.TestCase):
 
     def gh_create_body(self):
         return (self.dir / "gh-body.md").read_text()
+
+    def fake_calls(self):
+        path = self.dir / "fake-calls.log"
+        return path.read_text().splitlines() if path.exists() else []
 
     def gh_calls(self):
         return (self.dir / "gh.log").read_text().splitlines()
@@ -427,6 +452,62 @@ class OpenPrs(Case):
         self.assertEqual(FakeGitea.created[0]["head"], br)
         self.assertIn("https://github.com/cartwmic/dotfiles/pull/100", r.stdout)
         self.assertIn("pulls/71", r.stdout)
+
+    def test_the_dotfiles_pr_goes_through_an_adopt_run(self):
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.fake_calls()
+        self.assertEqual([c.split()[0] for c in calls], ["issue-open", "plane-item", "t3"])  # issue, then Plane item, then (after the PR) the run
+        self.assertIn("--repo cartwmic/dotfiles", calls[0])
+        self.assertIn("--label change", calls[0])
+        self.assertTrue(calls[1].startswith("plane-item create AGENT --title"), calls[1])
+        body = self.gh_create_body()
+        self.assertTrue(body.startswith("Closes #77\n"), body[:40])
+        self.assertTrue(body.rstrip().endswith("Plane: AGENT-300"), body[-60:])
+        for heading in ("## Known limits", "## Proven", "## Risk and rollback"):
+            self.assertIn(heading, body)
+        self.assertIn("workflow start change --key t3-pin-%s-100 --json --input" % re.sub(r"[^A-Za-z0-9]+", "-", NEW).strip("-"), calls[2])
+        payload = json.loads(calls[2].split(" --input ", 1)[1])
+        self.assertEqual(payload["adoptBranch"], branch(NEW))
+        self.assertEqual(payload["planeItem"], "AGENT-300")
+        self.assertEqual(payload["commentSync"], {"pr": "cartwmic/dotfiles#100"})
+        self.assertEqual(payload["projectPath"], str(self.dotfiles))
+        self.assertIn("adopt run run-abc123", r.stdout)
+        self.assertIn("Plane AGENT-300", r.stdout)
+
+    def test_a_dry_run_files_no_issue_makes_no_item_and_starts_no_run(self):
+        r = self.run_check("--open-prs", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.fake_calls(), [])
+        self.assertIn("start the adopt `change` run", r.stdout)
+
+    def test_a_run_that_does_not_start_leaves_the_pr_open_and_says_how_to_start_it(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("https://github.com/cartwmic/dotfiles/pull/100", r.stderr)
+        self.assertIn("adopt run did not start", r.stderr)
+        self.assertIn("t3 workflow start change", r.stderr)
+        self.assertEqual(len([c for c in self.gh_calls() if c.startswith("pr create")]), 1)
+
+    def test_a_failing_issue_or_plane_item_opens_no_dotfiles_pr(self):
+        for name in ("issue-open", "plane-item"):
+            with self.subTest(name):
+                (self.dir / ("fake-fail-" + name)).write_text("")
+                r = self.run_check("--open-prs")
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertEqual([c for c in self.gh_calls() if c.startswith("pr create")], [])
+                self.assertEqual([c for c in self.fake_calls() if c.startswith("t3 ")], [])
+                (self.dir / ("fake-fail-" + name)).unlink()
+                (self.dir / "fake-calls.log").unlink(missing_ok=True)
+                FakeGitea.open_prs, FakeGitea.created = [], []
+
+    def test_only_the_steward_pr_needed_means_no_issue_no_item_no_run(self):
+        (self.dir / "gh-prs.json").write_text(json.dumps([{"number": 5, "url": "https://github.com/cartwmic/dotfiles/pull/5",
+                                                           "title": "t3 pin: " + NEW, "headRefName": branch(NEW)}]))
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.fake_calls(), [])
 
     def test_a_dry_run_prints_the_diffs_and_pushes_and_opens_nothing(self):
         r = self.run_check("--open-prs", "--dry-run")

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """plane-item: move a work item in the personal Plane (https://plane.internal.cartwmic.com) to another state.
 
-usage: plane-item transition PROJECT-SEQ --state STATE [--group GROUP]
+usage: plane-item create PROJECT --title TITLE [--state STATE] [--text TEXT | --text-file FILE]
+       plane-item transition PROJECT-SEQ --state STATE [--group GROUP]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
        plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
@@ -14,6 +15,10 @@ succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallb
 `show` prints one JSON object, `{"key", "state", "group", "comments": [{"id", "created_at", "text"}]}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
+
+`create` makes one item in the project whose identifier is PROJECT (AGENT, not AGENT-12) and prints `KEY created` (KEY is the new item's short id, for example AGENT-248). It starts in
+STATE (default "Todo"; the same exact-name-then-`--group unstarted` rule as `transition`). `--text` / `--text-file` is the description (HTML-escaped paragraphs, as for `comment`). It is the only command
+that writes a new item; it never changes or deletes one that is there. Nothing is retried, so a failure after Plane took the request can leave an item behind: check the project before you run it again.
 
 `exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
 message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
@@ -50,6 +55,7 @@ from pathlib import Path
 DEFAULT_BASE = "https://plane.internal.cartwmic.com"
 DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
+PROJECT = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 ITEM = re.compile(r"([A-Za-z][A-Za-z0-9]*)-([0-9]+)")
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
@@ -190,6 +196,15 @@ class Plane:
     def add_comment(self, project_id, item_id, comment_html):
         self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
 
+    def create_item(self, project_id, name, description_html, state_id):
+        body = {"name": name, "state": state_id}
+        if description_html:
+            body["description_html"] = description_html
+        made = self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), body)
+        if not isinstance(made, dict) or not isinstance(made.get("sequence_id"), int):
+            raise Failure("Plane made an item but did not say its number")
+        return made["sequence_id"]
+
     def set_state(self, project_id, item_id, state_id):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
 
@@ -204,6 +219,14 @@ def transition(plane, item_ref, state_name, group=None):
         return "unchanged"
     plane.set_state(project_id, item["id"], state_id)
     return "moved"
+
+
+def create(plane, project, title, state_name, group, description):
+    """Makes the item; returns its short id (PROJECT-SEQ)."""
+    project_id = plane.project(project)
+    state_id = plane.state_id(project_id, state_name, group or "unstarted")
+    sequence = plane.create_item(project_id, title, comment_to_html(description) if description else "", state_id)
+    return "%s-%d" % (project.upper(), sequence)
 
 
 def exists(plane, item_ref):
@@ -275,6 +298,13 @@ def parser():
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
     p.add_argument("--group", help="when no state has that name: the project's first state in this group (started, unstarted, completed, cancelled; unstarted falls back to backlog)")
+    p = sub.add_parser("create", help="make one item in a project and print its short id")
+    p.add_argument("item", metavar="PROJECT", help="the project's identifier, for example AGENT (not AGENT-12)")
+    p.add_argument("--title", required=True, help="the item's name")
+    p.add_argument("--state", default="Todo", help='the state\'s name (default "Todo"; with no such state, the first unstarted one)')
+    text = p.add_mutually_exclusive_group()
+    text.add_argument("--text", help="the description, or - to read it from stdin")
+    text.add_argument("--text-file", help="a file holding the description")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p = sub.add_parser("show", help="print the item's state, group and comments as JSON; exit 3 when the project or item is not there")
@@ -292,12 +322,22 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started, error, logged = time.monotonic(), None, None
     try:
-        if not ITEM.fullmatch(args.item):
+        if args.command == "create":
+            if not PROJECT.fullmatch(args.item):
+                raise Usage("project must be the project's identifier (letters and digits, no dash), not %r" % args.item)
+            if not args.title.strip():
+                raise Usage("--title must not be empty")
+        elif not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
         plane = Plane(os.environ.get("PLANE_BASE_URL", DEFAULT_BASE), os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), api_key())
-        if args.command == "exists":
+        if args.command == "create":
+            description = read_text(args) if (args.text or args.text_file) else ""
+            key = create(plane, args.item, args.title.strip(), args.state, None, description)
+            outcome = "created"
+            print("%s %s" % (key, outcome))
+        elif args.command == "exists":
             outcome = exists(plane, args.item)
             print("%s %s" % (args.item, outcome))
         elif args.command == "show":
