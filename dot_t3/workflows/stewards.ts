@@ -11,7 +11,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
+import { processOpenItems, trackGates } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -1157,6 +1157,20 @@ const PLANE_SYNC_FAILURE_STREAK = 2;
 const PLANE_SYNC_STALE_MS = 6 * 3_600_000;
 const PLANE_SYNC_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
+
+// Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
+async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: string; waitingThreads: string[] }> {
+  const p = watchdogPaths();
+  const r = await trackGates(Date.now(), {
+    runCmd: runIntentCommand,
+    t3Bin: p.t3Bin,
+    openItemsBin: process.env.WATCHDOG_OPEN_ITEMS_BIN || path.join(os.homedir(), ".local/bin/open-items"),
+    appendWorkflowRow,
+    openItemsPath: p.openItemsPath,
+    coordinatorThreadId: readThreadId().threadId,
+  });
+  return { ran: r.ran, ok: r.ok, trackedAt: r.trackedAt, waitingThreads: r.waitingThreads };
+}
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server, trace or OpenRouter.
 function watchdogPaths() {
@@ -2590,6 +2604,8 @@ workflow(
           // Added with the quiet-thread check: ids only (never message text), optional so a run journaled before it still replays.
           quietItems: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, msgId: Schema.String, step: Schema.Number, quietMinutes: Schema.Number }))),
           proof: Schema.optionalKey(Schema.Boolean),
+          // Added with gate tracking (B1): optional, so a run journaled before it replays with `gates` undefined, which callers read as { ran: false }.
+          gates: Schema.optionalKey(Schema.Struct({ ran: Schema.Boolean, ok: Schema.Boolean, trackedAt: Schema.String, waitingThreads: Schema.Array(Schema.String) })),
         }),
       },
       Effect.gen(function* () {
@@ -2609,6 +2625,8 @@ workflow(
           appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
           return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, orphanSubagents: proofFound.orphanSubagents, stewardFaults: 0, quietItems: proofFound.quietItems, proof: true };
         }
+        // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
+        const gatesTracked = yield* Effect.promise(() => trackGatesNow());
         const found = yield* Effect.promise(() => scanCandidates(Date.now()));
         const candidateCount = candidateCountOf(found);
         // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record.
@@ -2659,6 +2677,7 @@ workflow(
           candidateCount,
           details: found.details.join("\n"),
           quietItems: found.quietItems,
+          gates: gatesTracked,
         };
       }),
     );
