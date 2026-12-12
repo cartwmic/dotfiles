@@ -2790,10 +2790,11 @@ workflow(
     );
     // Dotfiles only: one test turn. The selector's list, or the full check on any refusal, and one `test-select` row after it (docs/test-select.md).
     if (isDotfiles) {
-      const testMark = yield* markStageStart("test-select-mark");
       const sel = yield* step("test-select-run", { returns: SelectReturns }, Effect.gen(function* () {
       return yield* Effect.promise(() => selectTests(workDir, wt.baseSha));
     }));
+      // The mark comes after selection, so `seconds` is the test turn alone (select_seconds is the selector's own time).
+      const testMark = yield* markStageStart("test-select-mark");
       const testRes = yield* agent("test", {
         project: payload.project,
         model: modelOf(seats.builder),

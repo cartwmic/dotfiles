@@ -31,7 +31,7 @@ def classify(paths, suites, apart, use_docs, picked=None):
     folders, why, unplaced = picked if picked is not None else tc.select(paths, suites, apart, cwd=ROOT)
     shared, unmapped = tc.refusals(paths, unplaced)
     if use_docs:
-        unmapped = [p for p in unmapped if not p.startswith(tc.DOCS_ONLY)]
+        unmapped = [p for p in unmapped if not tc.docs_only(p)]
     if shared:
         return "shared", folders
     if unmapped:
@@ -49,7 +49,7 @@ def evaluate(item):
     picked = tc.select(paths, suites, apart, cwd=ROOT) if paths else None
     with_docs, _ = classify(paths, suites, apart, True, picked)
     without, _ = classify(paths, suites, apart, False, picked)
-    docs = [p for p in paths if p.startswith(tc.DOCS_ONLY)]
+    docs = [p for p in paths if tc.docs_only(p)]
     return (sha, paths, with_docs, without, docs)
 
 
@@ -77,7 +77,7 @@ def main(argv):
     for sha, paths, with_docs, without, docs in rows:
         if docs:
             print(f"    {sha[:10]} with={with_docs or 'select'} without={without or 'select'} {', '.join(docs)}")
-    grep = subprocess.run(["grep", "-rln", "--include=*.py", "-e", "docs/plans", "-e", "tests/README", str(ROOT / "tests")], capture_output=True, text=True)
+    grep = subprocess.run(["grep", "-rln", "--exclude-dir=__pycache__", "-e", "docs/plans", "-e", "tests/README", str(ROOT / "tests")], capture_output=True, text=True)
     print("tests/ files that name docs/plans or tests/README:")
     print("    " + ("\n    ".join(str(Path(p).relative_to(ROOT)) for p in grep.stdout.split()) or "none"))
     print("approximate: this counts commits, not list calls; the 40.4% baseline counts list calls.")

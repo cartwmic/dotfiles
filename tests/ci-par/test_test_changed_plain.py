@@ -123,6 +123,20 @@ class TestPlain(PlainFixture):
         self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
         self.assertEqual(got.stderr.splitlines()[0], "refused: unmapped docs/other.md")
 
+    def test_a_readme_lookalike_beside_a_suite_edit_refuses_unmapped(self):
+        # A prefix match would let tests/README.md.bak or tests/README.md-extra beside a suite edit skip the full check.
+        self.change("tests/alpha/data.txt", "d\n")
+        self.change("tests/README.md.bak", "x\n")
+        got = self.plain()
+        self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
+        self.assertEqual(got.stderr.splitlines()[0], "refused: unmapped tests/README.md.bak")
+
+    def test_the_exact_readme_beside_a_suite_edit_selects_the_suite(self):
+        self.change("tests/alpha/data.txt", "e\n")
+        self.change("tests/README.md", "x\n")
+        got = self.plain()
+        self.assertEqual((got.returncode, got.stdout), (0, "tests/alpha\n"), got.stderr)
+
     def test_agent_desktop_is_full_setup_only(self):
         self.change("tests/agent-desktop/test_ad.py", "# edit\n")
         got = self.plain()

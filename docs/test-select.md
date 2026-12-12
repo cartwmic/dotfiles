@@ -26,7 +26,7 @@ Written by `change.ts` once, after the builder's test turn. It holds the decisio
 | `slow_kept` | slow folders kept because skipping would leave nothing |
 | `unmeasured` | folders with no seconds row (they run and are named) |
 | `select_seconds` | time the selector took |
-| `seconds` | wall-clock time around the builder's test turn (the turn that runs the list or the full check) |
+| `seconds` | wall-clock time around the builder's test turn (the turn that runs the list or the full check), measured after selection, so it does not include `select_seconds` |
 | `full_baseline_seconds` | median `seconds` of the last 3 earlier `test-select` rows with `outcome` `full` or `off`; `"unknown"` when there are none |
 | `selected_head` | the commit the list was made for |
 | `head` | `HEAD` after the test turn (a fix the turn commits makes this differ from `selected_head`) |
@@ -73,3 +73,12 @@ Read them with `scripts/test-select-report` (read-only; it prints both numbers, 
 
 - The full-suite-per-PR rule (playbook fab9b713) is unchanged.
 - `loop-engine`, agent-kit, coordinator and homelab-v2 are not in scope; selection is dotfiles-only.
+
+## Replay of the docs rule (read with `scripts/test-select-replay -n 344`)
+
+Run on the last 344 non-merge commits of main before this change. It counts commits, not list calls, so it does not compare directly with the 40.4% baseline (139 of 344 list calls in `runs.jsonl`).
+
+- With the docs rule, 209 of 344 commits refuse (60.8%): 128 `shared`, 49 `only-full`, 32 `unmapped`. Without the rule the counts are the same.
+- Of the 11 commits that touched `docs/plans/` or `tests/README.md`, none changes result with the rule: 2 already select, 6 are refused as `shared`, 3 as `unmapped`. The rule loosens nothing in this history and, in it, newly selects nothing. It stays because a mixed change with these files now selects the code suite instead of refusing `unmapped`.
+- The grep of tests for reads of the two paths (every file type) names only the tests of this selector, the replay and `tests/deriving-readable-docs/test_uncited.py`.
+- The rule is exact: `docs/plans/` as a prefix, `tests/README.md` as the whole path. `tests/README.md.bak` is an unknown file and refuses `unmapped`.

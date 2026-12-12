@@ -37,7 +37,7 @@ class TestSelectReport(unittest.TestCase):
                  row("select-miss", "r2", outcome="dismissed", proven=False),
                  row("select-miss", "old", outcome="proven", proven=True)]   # not in the window: its run is not listed
         out = self.report(rows)
-        self.assertIn("proven coupling misses in the last 3 selective changes: 2 (switch off at 2)", out)
+        self.assertIn("proven coupling misses, most in any 3 consecutive selective changes: 2 (switch off at 2)", out)
 
     def test_median_saving_uses_the_doc_formula_and_leaves_out_off_and_unknown(self):
         rows = [
@@ -48,7 +48,22 @@ class TestSelectReport(unittest.TestCase):
             row("test-select", "e", outcome="selective", seconds=10, full_baseline_seconds="unknown", select_seconds=1.0),  # left out
         ]
         out = self.report(rows)
-        self.assertIn("median saving over the last 5 test-select rows: 150 s from 3 rows", out)
+        self.assertIn("median saving over the last 5 test-select rows: 150.0 s from 3 rows", out)
+
+    def test_two_misses_early_in_a_long_run_are_still_counted(self):
+        # 25 selective changes; the two proven misses are in the first 20, not the newest 20. Some 20-window holds both.
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0) for i in range(25)]
+        rows += [row("select-miss", "r0", outcome="proven", proven=True), row("select-miss", "r1", outcome="proven", proven=True)]
+        self.assertIn("most in any 20 consecutive selective changes: 2 (switch off at 2)", self.report(rows))
+
+    def test_misses_further_apart_than_twenty_are_not_added(self):
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0) for i in range(30)]
+        rows += [row("select-miss", "r0", outcome="proven", proven=True), row("select-miss", "r29", outcome="proven", proven=True)]
+        self.assertIn("most in any 20 consecutive selective changes: 1 (switch off at 2)", self.report(rows))
+
+    def test_a_saving_just_under_sixty_is_not_rounded_up_to_sixty(self):
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=100.4, full_baseline_seconds=160.0, select_seconds=1.0) for i in range(20)]
+        self.assertIn("median saving over the last 20 test-select rows: 59.6 s", self.report(rows))
 
     def test_refusal_rate_comes_from_plain_runs(self):
         runs = [{"mode": "plain", "outcome": "refused"}, {"mode": "plain", "outcome": "selected"}, {"mode": "plain", "outcome": "selected"}, {"mode": "plain", "outcome": "selected"}]
