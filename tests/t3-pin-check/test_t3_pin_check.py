@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 from urllib.parse import parse_qs, urlparse
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -382,6 +383,16 @@ class BumpMovesBothTables(unittest.TestCase):
         table = '\nversion = "%s"\nsha256X64 = "c"\nsha256Arm64 = "d"\n' % n
         self.assertEqual(new, "[t3Pin]" + table + '\n[other]\nversion = "keep"\n\n[t3PinNext]' + table)
 
+    def test_a_second_table_at_the_same_version_gets_the_release_hashes_too(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t3_pin_check", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        v = "0.1.17-nightly.20261211.1"
+        old = '[t3Pin]\nversion = "%s"\nsha256X64 = "a"\nsha256Arm64 = "b"\n\n[t3PinNext]\nversion = "%s"\nsha256X64 = "a"\nsha256Arm64 = "b"\n' % (v, v)
+        new = mod.dotfiles_edit(old, v, {"x64": "c", "arm64": "d"})
+        self.assertEqual(new, old.replace('"a"', '"c"').replace('"b"', '"d"'))
+
     def test_a_second_table_already_newer_is_left_alone(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("t3_pin_check", SCRIPT)
@@ -615,6 +626,21 @@ class OpenPrs(Case):
         r = self.run_check("--open-prs", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.fake_calls(), before)
+
+    def logged(self):
+        return [json.loads(line) for line in (self.dir / "state/t3-pin-check/log.jsonl").read_text().splitlines()]
+
+    def invoked(self):
+        return [r["detail"] for r in self.logged() if r["step"] == "open-prs" and r["detail"].startswith("invoked: --open-prs")]
+
+    def test_every_open_prs_invocation_is_counted_whatever_its_outcome(self):
+        # a bump, a repeat that is refused or finds nothing, a dry run, and a release whose SHA256SUMS cannot be read
+        codes = [self.run_check("--open-prs").returncode, self.run_check("--open-prs").returncode, self.run_check("--open-prs", "--dry-run").returncode]
+        (self.dir / "release" / ("v" + NEW) / "SHA256SUMS").unlink()
+        codes.append(self.run_check("--open-prs").returncode)
+        self.assertNotEqual(codes[-1], 0, "an unreadable SHA256SUMS is a failure")
+        self.assertEqual(self.invoked(), ["invoked: --open-prs", "invoked: --open-prs", "invoked: --open-prs --dry-run", "invoked: --open-prs"])
+        self.assertEqual([r["exit"] for r in self.logged() if r["step"] == "end"], codes, "each invocation ends with its exit code")
 
     def test_what_was_made_is_logged(self):
         self.run_check("--open-prs")
@@ -960,6 +986,24 @@ class SameVersionDotfiles(Case):
         issue = (self.dir / "issue-body.md").read_text()
         self.assertNotIn("is %s and the host's T3 is %s" % (NEW, NEW), issue)
         self.assertIn("not the release's", issue)
+        dot = tomllib.loads(self.show("dotfiles.git", ".chezmoidata.toml", branch(NEW)))
+        self.assertEqual((dot["t3Pin"]["sha256X64"], dot["t3Pin"]["sha256Arm64"]), (NEW_X64, NEW_ARM))
+        self.assertEqual(dot["t3PinNext"], dot["t3Pin"], "the second table at this version holds the release's hashes too, as SecondTable requires")
+
+
+class OpenPrsWhenInStep(Case):
+    """Both pins already match the host, so `--open-prs` has nothing to open and returns at the check; the attempt still has to be counted."""
+    host = NEW
+    dotfiles_pin = NEW
+    steward_pin = NEW
+
+    def test_the_run_is_counted_and_says_so(self):
+        r = self.run_check("--open-prs")
+        rows = [json.loads(line) for line in (self.dir / "state/t3-pin-check/log.jsonl").read_text().splitlines()]
+        self.assertEqual([x["detail"] for x in rows if x["detail"].startswith("invoked:")], ["invoked: --open-prs"])
+        self.assertIn("in step", " ".join(x["detail"] for x in rows))
+        self.assertEqual([x["exit"] for x in rows if x["step"] == "end"], [r.returncode])
+        self.assertEqual(self.fake_calls(), [], "nothing was filed")
 
 
 class WhichPrIsTheBump(Case):

@@ -276,9 +276,9 @@ def table_version(text, table):
 
 def dotfiles_edit(text, version, sums):
     """[t3Pin] moves. [t3PinNext] (one pod ahead of the others) moves with it unless it is already newer: a bump never moves a pin back,
-    and tests/t3-pin-check SecondTable needs it no older than [t3Pin]."""
+    and tests/t3-pin-check SecondTable needs it no older than [t3Pin]. At the same version it is set too, so its hashes are the release's as well."""
     text = pin_table_edit(text, "t3Pin", version, sums)
-    if compare(table_version(text, "t3PinNext"), version) < 0:
+    if compare(table_version(text, "t3PinNext"), version) <= 0:
         text = pin_table_edit(text, "t3PinNext", version, sums)
     return text
 
@@ -685,6 +685,7 @@ def open_prs(args, host, pins, report, log):
     todo = sorted(r for r, p in pins.items() if p["version"] != host or (p["x64"], p["arm64"]) != (sums["x64"], sums["arm64"]))
     if not todo:
         print("[%s] nothing to open: both pins already hold %s with the release's sha256s" % (NAME, host))
+        log("open-prs", "nothing to open: both pins already hold %s with the release's sha256s" % host)
         return EXIT_IN_STEP
     slug = github_slug(remote_of(args.dotfiles_source))
     steward_url = remote_of(args.steward_repo)
@@ -787,6 +788,8 @@ def main(argv=None):
 
 
 def run_checked(args, log):
+    if args.open_prs:  # first, so the attempt is counted even when the run then finds nothing to open or stops on an unreadable source
+        log("open-prs", "invoked: --open-prs%s" % (" --dry-run" if args.dry_run else ""))
     try:
         host = read_host()
         pins = {"dotfiles": read_dotfiles_pin(args.dotfiles_source), "steward": read_steward_pin(args.steward_repo)}
