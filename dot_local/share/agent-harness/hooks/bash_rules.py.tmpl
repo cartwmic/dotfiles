@@ -40,8 +40,8 @@
               sets `--title T`, that check was given the same `--title T` (it reads the title for task ids). Refused: an inline
               `--body`/`-b`, `--fill`, a create with no body flag, a body from stdin (`-F -`), a different file. The refusal names
               `pr-open --title T --body-file F` (create) or `pr-open --edit N --body-file F` (edit) as the shortest path, then the chained form
-              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description ({{ if ne .profile "personal" }}the principles table,
-              {{ end }}a table in a Proven section, a Decisions: line, {{ if eq .profile "personal" }}ask/decision/grant{{ else }}ledger{{ end }} or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a
+              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description ({{ if ne .profile "personal" }}the principles table,{{ end }}
+              a table in a Proven section, a Decisions: line, {{ if eq .profile "personal" }}ask/decision/grant{{ else }}ledger{{ end }} or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a
               Proven section as plain prose stays, playbook f5a367b5) fails when the body is written, not at merge. `gh pr edit` with no
               body flag and no title (labels, reviewers) passes; one that sets only a title needs the chained check given the same title. One check must see both the file and the title. A REST or graphql write of a pull request's or an issue's title or body is refused outright, whatever the and-list: `gh api` on `repos/<o>/<r>/pulls` (POST, PATCH, PUT),
               a PATCH on `pulls/<n>` or `issues/<n>` (a PR is an issue) with a `title` or `body` field, a `--input` body the hook cannot read, and the graphql `createPullRequest`, `updatePullRequest` and `updateIssue`.

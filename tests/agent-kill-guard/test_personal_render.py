@@ -61,8 +61,10 @@ class PersonalRender(unittest.TestCase):
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
         self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
 
-    # The three lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
+    # The four lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
+        "              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description (":
+            "              `pr-body-check --body-file F --title T && gh pr create --title T ... --body-file F`, so bookkeeping in the description (the principles table,",
         "              a table in a Proven section, a Decisions: line, ask/decision/grant or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a":
             "              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a",
         "              names kgate and a throwaway namespace on the homelab cluster. Read-only commands (`docker ps`, `images`,":
@@ -72,7 +74,7 @@ class PersonalRender(unittest.TestCase):
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
-        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the three REWORDED lines."""
+        """The personal render only leaves lines out (the dead rule, its header entry, its flag row, its name in RULES and the count in the first line), and rewords the four REWORDED lines."""
         work = set(self.work.splitlines())
         personal = set(self.personal.splitlines())
         for personal_line, work_line in self.REWORDED.items():
