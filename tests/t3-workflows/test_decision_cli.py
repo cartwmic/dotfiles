@@ -304,13 +304,15 @@ class Open(Base):
         override = next(row for row in self.workflow_rows() if row["outcome"] == "dup-override")
         self.assertEqual((override["card"], override["run"], override["stage"]), ("run-2", "run-2", "decision-open"))
 
-    def test_a_failing_match_opens_the_card_and_writes_dup_check_failed(self):
+    def test_a_failing_match_opens_the_card_and_writes_dup_check_error(self):
         env = self.match_stub("echo 'open-items broke' >&2; exit 1")
         r = self.open(env={**self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), **env})
         self.assertEqual((r.returncode, len(self.t3_calls())), (0, 1), r.stderr)
-        failed = next(row for row in self.workflow_rows() if row["outcome"] == "dup-check-failed")
+        failed = next(row for row in self.workflow_rows() if row["outcome"] == "dup-check-error")
         self.assertEqual((failed["run"], failed["stage"], failed["item"]), (None, "decision-open", None))
         self.assertIn("open-items broke", failed["detail"])
+        # the watchdog counts any outcome ending in -failed as a workflow failure; this row must not be one of them
+        self.assertFalse(failed["outcome"].endswith("-failed"))
 
     def test_off_exits_0_and_off_undelivered_exits_1(self):
         off = json.dumps({"run": {"status": "completed", "endedAt": "2026-12-09T00:00:00Z", "result": {"outcome": "off"}}})

@@ -934,6 +934,19 @@ class NeedsWaitingStuck(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertIsNone(self.rows()[-1]["gate_missed"])
 
+    def test_open_cards_sharing_an_item_count_the_extra_cards_and_blank_or_missing_items_never_count(self):
+        # two cards on "plan:x" (one spelled with spaces) give 1 extra card; the two cards with no item and the blank one give nothing
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "Same", "plan:x"), card_entry("r-2", "Same again", " plan:x "),
+                                                 card_entry("r-3", "No item", None), card_entry("r-4", "No item too", None),
+                                                 card_entry("r-5", "Blank", "   ")])
+        done = self.view("--gate-measures")
+        self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout)
+        self.assertEqual(self.rows()[0]["card_item_duplicates"], 1)
+        self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
+        failed = self.view("--gate-measures")
+        self.assertIn("Open cards sharing an item (extra cards): unknown", failed.stdout)
+        self.assertIsNone(self.rows()[-1]["card_item_duplicates"])
+
     def test_a_card_folded_by_folded_cards_needs_no_match_call_and_shows_on_its_gate_line(self):
         self.oi["json"]["stdout"] = json.dumps([gate_entry("r-g", "approve-plan", "Approve the plan?", folded=["r-c"]),
                                                  card_entry("r-c", "Card for the plan", "r-g:approve-plan")])
