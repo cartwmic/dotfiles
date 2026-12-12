@@ -16,6 +16,10 @@ NOT_NEEDED = {
     "NODE_PATH": "only-full: the Pi SDK for node and bun tests (apart folders, refused to the full check)",
     "npm_config_prefix": "only-full: the Pi SDK for node and bun tests (apart folders, refused to the full check)",
     "KGATE_SCRIPT": "only-full: rendered for tests/kgate, which only ci-linux.sh runs (apart)",
+    "CI_PAR_HOLD_UNTIL": "only-full: ci-linux.sh holds tests/shx until its background warm-up finishes; ci-suite has no background warm-up",
+    "CI_PY_FORK_BIN": "speed only: ci-linux.sh starts the warm pyfork server for the full-suite pool; ci-suite runs selected suites directly with real python3",
+    "CI_PY_FORK_REAL_PYTHON": "speed only: real python3 path for ci-linux.sh's warm pyfork server",
+    "CI_PY_FORK_SOCK": "speed only: unix socket for ci-linux.sh's warm pyfork server",
 }
 
 
@@ -38,7 +42,7 @@ def exported_names(text):
                 if n:
                     names.add(n.group(1))
         m = re.match(r"([A-Za-z_]\w*)=", s)
-        if m and re.search(r"^\s*export\s+[^\n]*\b%s\b" % m.group(1), body_text, re.M):
+        if m and re.search(r"^[ \t]*export[ \t]+(?:[A-Za-z_]\w*(?:=\S*)?[ \t]+)*%s(?:[ \t]|=|$)" % m.group(1), body_text, re.M):
             names.add(m.group(1))
     return names
 
