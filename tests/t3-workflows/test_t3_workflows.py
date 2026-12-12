@@ -1878,7 +1878,8 @@ same(asks[0].opts.choices.map((c) => c.value), ['continue', 'abort'], 'the revie
 same(churnInputs().map((c) => [c.input.kind, c.input.rounds.length]), [['review', 2], ['review', 3], ['review', 4]], 'the judge sees every review round so far, from the second round on');
 if (!churnInputs()[2].input.rounds[3].diff.includes('fix-review-f3.txt')) fail('the judge was not shown what the last fix changed');
 if (!churnInputs()[0].input.rounds[0].findings.some((f) => f.includes('neon: still wrong'))) fail('the judge was not shown the findings');
-if (fs.existsSync(recordFileFor(p.name))) fail('a record was written for a failed review');
+const failedRecord = fs.existsSync(recordFileFor(p.name)) ? JSON.parse(fs.readFileSync(recordFileFor(p.name), 'utf8')) : null;
+if (!failedRecord || failedRecord.outcome !== 'review-failed') fail(`no review-failed record was written: ${JSON.stringify(failedRecord && failedRecord.outcome)}`);
 if (!endRows(p.name).includes('review-failed')) fail('no end row');
 same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map((x) => [x.kind, x.round, x.outcome]), [['review', 2, 'progress'], ['review', 3, 'progress'], ['review', 4, 'churn']], 'every judge verdict is logged');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'repair-stop' && x.kind === 'review' && x.choice === 'abort')) fail('the stop and the owner\'s choice are not logged');
