@@ -1078,6 +1078,24 @@ class PrePush(Base):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("layer 2", done.stderr)
 
+    def test_twenty_chunks_are_judged_in_parallel_through_the_script(self):
+        # Outside-in: the guard runs as a process and its layer 2 runs claude as a process that sleeps 0.5 s a call. With 4 workers the 20
+        # chunks take five waves, so the layer-2 wall time is well under the sum of the call times.
+        slow = self.tmp / "claude-clean.py"
+        slow.write_text(FAKE_CLAUDE)
+        slow.chmod(0o755)
+        (self.bin / "claude").write_text('#!/bin/sh\nsleep 0.5\nexec "%s" "$@"\n' % slow)
+        tip = self.big_branch(files=1, lines=50_000)
+        done = self.guard("pre-push", "origin", str(self.remote), stdin=self.push_line(tip),
+                          env={"FAKE_CLAUDE": "clean", "LEAK_GUARD_L2_WORKERS": "4"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        entry = self.log()[-1]
+        print("outside-in: chunks=%s wall_s=%s claude_s=%s (4 workers, 0.5 s a call)" % (entry.get("chunks"), entry.get("wall_s"), entry.get("claude_s")),
+              file=sys.stderr)
+        self.assertEqual(entry["chunks"], 20)
+        self.assertEqual(self.calls(), 20)
+        self.assertLess(entry["wall_s"], entry["claude_s"] / 2, entry)
+
     def test_a_single_line_bigger_than_a_chunk_blocks(self):
         self.git("checkout", "-q", "-b", "feature")
         tip = self.commit("huge.txt", "x" * 200_000 + "\n")
@@ -1687,7 +1705,8 @@ class ParallelJudge(Base):
         self.answers = {13: "badjson"}
         rc, err, keep, entry = self.run_push("8")
         self.assertEqual(rc, 1, err)
-        self.assertIn("layer 2", err)
+        self.assertIn("was not the JSON object", err)     # part 13's own error is the one reported
+        self.assertNotIn("was not judged", err)           # and no part above it is taken for a pass or a gap
         self.assertEqual(keep["verdict"], "block")
 
     def test_the_lowest_blocking_part_is_reported_not_the_first_to_finish(self):
@@ -1732,6 +1751,12 @@ class ParallelJudge(Base):
             rc, err, keep, entry = self.run_push("8")
         self.assertEqual(rc, 1, err)
         self.assertIn("part 4 of 20 was not judged", err)
+
+    def test_a_one_part_push_is_judged_as_before_whatever_the_worker_setting(self):
+        self.PARTS = 1
+        rc, err, keep, entry = self.run_push("abc")     # no pool, so the setting is never read
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.called, [1])
 
     def test_a_bad_worker_setting_blocks_before_any_part_is_sent(self):
         for raw in ("0", "abc", "9"):

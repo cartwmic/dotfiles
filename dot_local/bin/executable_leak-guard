@@ -476,15 +476,15 @@ def judge_parts(prompts, trees):
     without a result). A leaking part is split by split_findings here, in its worker. With one part, the judge runs in this thread and errors propagate
     as they always did. Otherwise the parts run in a pool of l2_workers() threads. A part is skipped only when a lower part has already blocked or failed,
     so every part up to the first block in part order is judged. An error is stored, not raised, so the walk meets it in part order."""
-    workers = l2_workers()
     n = len(prompts)
-    if n == 1:
+    if n == 1:      # no pool and no setting to read: pre-commit and a one-chunk push behave exactly as before
         prompt, data = prompts[0]
         leak, findings, one = layer2(prompt)
         known = []
         if leak:
             findings, known = split_findings(findings, data, trees)
         return [("ok", leak, findings, known, one)]
+    workers = l2_workers()
     lock = threading.Lock()
     lowest = [n + 1]     # the lowest part that has blocked or failed so far; it only goes down
 
