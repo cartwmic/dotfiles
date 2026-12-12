@@ -24,4 +24,15 @@ if [ -z "${WORK_GLM_API_KEY:-}" ]; then
 	unset key
 fi
 {{- end }}
+{{- if hasKey . "workLlmKeyRef" }}
+if [ -z "${WORK_LLM_API_KEY:-}" ]; then
+	if key=$("$HOME/.local/user_scripts/op_read_cached.sh" '{{ .workLlmKeyRef }}') && [ -n "$key" ]; then
+		WORK_LLM_API_KEY=$key
+		export WORK_LLM_API_KEY
+	else
+		echo "[pi] WARN: could not read the work-llm key, so WORK_LLM_API_KEY is unset; work-llm requests will fail (\"No API key found for work-llm\") until pi is restarted" >&2
+	fi
+	unset key
+fi
+{{- end }}
 exec "$HOME/.pi/agent/bin/pi" "$@"

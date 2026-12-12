@@ -322,7 +322,7 @@ def _evaluate_rule(
             session=session,
             error=err,
         )
-        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "")
+        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
 
     dur = now_ms() - t0
     usage_kw = {

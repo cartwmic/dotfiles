@@ -6,7 +6,7 @@ One data file says what every seat is, in harness-neutral fields. This suite hol
   - the T3 instance table (dot_t3/private_userdata/modify_settings.json.tmpl) and the coordinator seat file hold the compaction windows, MCP files and advisor
     switches that the policy says (temporary duplication until run 3, pinned here);
   - the Pi adapter (.chezmoitemplates/pi_settings_desired) renders the default model, the subagent model and the thinking levels from it;
-The validator is scripts/seat_policy.py. Which model a seat runs is not in this policy: it is ~/.config/agent-harness/seat-models.json (tests/seat-models).
+The validator is dot_local/share/agent-harness/seats/seat_policy.py. Which model a seat runs is not in this policy: it is ~/.config/agent-harness/seat-models.json (tests/seat-models).
 
 Every run appends one JSONL record to $SEAT_POLICY_CONFORMANCE_LOG (default ~/.local/state/agent-harness/seat-policy-conformance.jsonl) and prints it on
 stderr as `seat-policy-conformance: <json>`, pass or fail.
@@ -32,7 +32,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
-sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/seats"))
 sys.dont_write_bytecode = True
 import seat_policy  # noqa: E402
 import source_slice  # noqa: E402
@@ -410,7 +410,7 @@ class CommandLineAndLogTest(unittest.TestCase):
             bad.write_text('{"version": 1}\n', encoding="utf-8")
             log = Path(tmp) / "seat-policy.jsonl"
             env = {**os.environ, "SEAT_POLICY_LOG": str(log)}
-            r = subprocess.run([sys.executable, str(REPO / "scripts/seat_policy.py"), "--policy", str(bad)],
+            r = subprocess.run([sys.executable, str(REPO / "dot_local/share/agent-harness/seats/seat_policy.py"), "--policy", str(bad)],
                                capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("seat_policy:", r.stderr)
@@ -459,6 +459,13 @@ class ClaudeAdapterTest(unittest.TestCase):
     def test_workflow_authoring_stays_listed_only_for_the_chat_seat(self):
         for seat in claude_seats():
             self.assertEqual("workflow-authoring" in seat_file(seat)["skillOverrides"], POLICY["seats"][seat]["capability"] != "chat", seat)
+
+    def test_the_lead_seat_file_leaves_reading_review_on(self):
+        # the lead runs reading reviews; a skill "off" in skillOverrides cannot be loaded with the Skill tool
+        for profile in ("personal", "axon-work-computer"):
+            self.assertNotIn("reading-review", seat_file("lead", profile)["skillOverrides"], profile)
+            # discovery works, and the coordinator (which only routes) stays without it
+            self.assertEqual(seat_file("coordinator", profile)["skillOverrides"].get("reading-review"), "off", profile)
 
     def test_the_work_profile_renders_the_same_seat_files(self):
         for seat in claude_seats():
@@ -572,6 +579,84 @@ class PiAdapterTest(unittest.TestCase):
     def test_the_work_profile_has_no_glm_entry_in_thinking_levels(self):
         self.assertEqual(list(pi_settings("axon-work-computer")["modelThinkingLevels"]), ["anthropic/claude-opus-5-5"])
         self.assertNotIn("openrouter/z-ai/glm-5.3-flash", pi_settings("personal")["modelThinkingLevels"])
+
+
+class DeployedCopyTest(unittest.TestCase):
+    """The kernel run from a deployed copy: a seats folder with no checkout beside it, so REPO is None and `validate` checks no on-disk paths."""
+
+    def deployed(self, tmp):
+        dst = Path(tmp) / ".local/share/agent-harness/seats"
+        shutil.copytree(SEATS_DIR, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        return dst / "seat_policy.py"
+
+    def test_a_deployed_copy_runs_with_no_arguments_and_logs_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "seat-policy.jsonl"
+            r = subprocess.run([sys.executable, str(self.deployed(tmp))], capture_output=True, text=True, env={**os.environ, "SEAT_POLICY_LOG": str(log)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "ok")
+
+    def test_a_limit_cell_with_missing_files_passes_deployed_and_fails_from_the_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = json.loads((SEATS_DIR / "seats.json").read_text(encoding="utf-8"))
+            policy["conformance"]["pi"]["advisor"] = {"state": "limit", "doc": "docs/does-not-exist.md", "test": "tests/does-not-exist.py"}
+            limit_policy = Path(tmp) / "limit-policy.json"
+            limit_policy.write_text(json.dumps(policy), encoding="utf-8")
+            log = Path(tmp) / "seat-policy.jsonl"
+            env = {**os.environ, "SEAT_POLICY_LOG": str(log)}
+            deployed = subprocess.run([sys.executable, str(self.deployed(tmp)), "--policy", str(limit_policy)], capture_output=True, text=True, env=env)
+            self.assertEqual(deployed.returncode, 0, deployed.stderr)
+            source = subprocess.run([sys.executable, str(REPO / "dot_local/share/agent-harness/seats/seat_policy.py"), "--policy", str(limit_policy)],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(source.returncode, 1, source.stdout)
+            self.assertIn("does not exist", source.stderr)
+
+    def test_a_shallow_path_finds_no_checkout_and_does_not_crash(self):
+        import importlib.util
+        with tempfile.TemporaryDirectory() as tmp:  # the folder is shallow (under the root): the unguarded parents[3] would raise IndexError here
+            shallow = Path(tmp) / "seat_policy.py"
+            shutil.copy(SEATS_DIR / "seat_policy.py", shallow)
+            spec = importlib.util.spec_from_file_location("shallow_seat_policy", shallow)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.assertIsNone(module.REPO)
+            self.assertEqual(module.SEATS_DIR, Path(tmp))
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
+class RealDeployTest(unittest.TestCase):
+    """chezmoi puts the kernel beside seats.json on personal and does not manage it on work. A throwaway config, HOME and destination; only the seats folder is applied."""
+
+    def chezmoi(self, config, home, *args):
+        return subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(config), "--config-format", "yaml", "--destination", str(home), *args],
+                              capture_output=True, text=True, timeout=600, env=source_tree.chezmoi_env(home))
+
+    def test_personal_deploys_the_kernel_and_the_deployed_copy_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home = tmp / "home"
+            home.mkdir()
+            config = tmp / "chezmoi.yaml"
+            config.write_text("data:\n  profile: personal\n", encoding="utf-8")
+            seats = home / ".local/share/agent-harness/seats"
+            seats.mkdir(parents=True)  # chezmoi apply of a target needs its parent folders to exist
+            applied = self.chezmoi(config, home, "apply", "--exclude=scripts,externals", str(seats))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            log = tmp / "seat-policy.jsonl"
+            r = subprocess.run([sys.executable, str(seats / "seat_policy.py")], capture_output=True, text=True, env={**os.environ, "SEAT_POLICY_LOG": str(log)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "ok")
+
+    def test_work_does_not_manage_the_kernel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home = tmp / "home"
+            home.mkdir()
+            config = tmp / "chezmoi.yaml"
+            config.write_text("data: " + json.dumps({"profile": "axon-work-computer", **WORK_DATA}) + "\n", encoding="utf-8")
+            managed = self.chezmoi(config, home, "managed").stdout.split()
+            self.assertTrue(managed, "chezmoi managed listed nothing on the work profile")
+            self.assertNotIn(".local/share/agent-harness/seats/seat_policy.py", managed)
 
 
 if __name__ == "__main__":

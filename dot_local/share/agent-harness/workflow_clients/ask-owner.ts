@@ -1,4 +1,4 @@
-// The one way a T3 workflow asks the owner, and the one writer of workflows.jsonl. Personal profile only, like the workflows that import it.
+// The one way a T3 workflow asks the owner, and the one workflow writer of workflows.jsonl (gate-recommend also appends rows). Personal profile only, like the workflows that import it.
 //
 // Every workflow ask, run-end and stop reaches the Coordinator thread FIRST: `askOwner` sends a short notice to the Coordinator's thread (`t3 thread send <id> -`, the message on stdin),
 // then opens the ask card, then logs the answer. Native T3 asks do not reach the Coordinator thread by themselves, so without this the owner is the only one who ever sees a card.
@@ -38,7 +38,7 @@ export function workflowLogPath(): string {
   return path.join(stateDir(), "workflows.jsonl");
 }
 
-/** The one writer of workflows.jsonl: `{ utc, ...row }`, one JSON object per line. The row names its own workflow, run, stage (or action) and outcome. */
+/** The one workflow writer of workflows.jsonl (gate-recommend also appends rows): `{ utc, ...row }`, one JSON object per line. The row names its own workflow, run, stage (or action) and outcome. */
 export function appendWorkflowRow(row: Record<string, unknown>): void {
   const file = workflowLogPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -300,6 +300,51 @@ export function runEndNoticeText(workflow: string, run: string, r: { outcome: st
   ].join("\n");
 }
 
+export interface GateMoverRow {
+  suffix: string;
+  mover: "owner" | "agent" | "card";
+  pageBacked: boolean;
+}
+export interface GateMover {
+  key: string;
+  mover: "owner" | "agent" | "card";
+  pageBacked: boolean;
+}
+
+/** The mover table: GATE_MOVERS_PATH (a test's stand-in), else the fixed file beside the workflow clients (the load-bars.ts pattern). */
+export function gateMoversPath(): string {
+  return process.env.GATE_MOVERS_PATH || path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/gate-movers.json");
+}
+
+/** The table's `gates` object, or null when the file is missing, unreadable or malformed. Never throws. */
+export function loadGateMovers(file: string): Record<string, GateMoverRow> | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const gates = raw && typeof raw === "object" ? raw.gates : null;
+    if (!gates || typeof gates !== "object" || Array.isArray(gates)) return null;
+    for (const [stem, row] of Object.entries(gates) as Array<[string, any]>) {
+      if (!/^[a-z-]+$/.test(stem) || !row || typeof row.suffix !== "string" || !["owner", "agent", "card"].includes(row.mover) || typeof row.pageBacked !== "boolean") return null;
+      // Compile the rule here, so a bad suffix makes the table null (the ask still opens) instead of throwing later in gateMover. Same check as open-items' load_gate_movers.
+      new RegExp(`^(?:${stem}${row.suffix})$`);
+    }
+    return gates as Record<string, GateMoverRow>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The mover of one ask name: the single table key whose stem + suffix fully matches the name (`^(?:stem suffix)$`). Null when the table is missing, no key matches, or two do.
+ * ask_ban.py and open-items apply the same rule; tests/t3-workflows/gate_mover_cases.json runs against all three. Pure.
+ */
+export function gateMover(name: string, table: Record<string, GateMoverRow> | null): GateMover | null {
+  if (!table) return null;
+  const hits = Object.keys(table).filter((stem) => new RegExp(`^(?:${stem}${table[stem].suffix})$`).test(name));
+  if (hits.length !== 1) return null;
+  const row = table[hits[0]];
+  return { key: hits[0], mover: row.mover, pageBacked: row.pageBacked };
+}
+
 /**
  * Builds the workflow's owner-facing helpers. `T3` is the whole T3 object (`T3.ask` is read here and nowhere else), `deps` holds Effect, Schema and an async command runner.
  *   resolveThread(payloadId)         journaled step "resolve-thread" -> { ok, threadId, source }
@@ -332,9 +377,14 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       const notifyOn = notify !== false;
       const notice = yield* step(
         `notify-${name}`,
-        { returns: Schema.Struct({ notified: Schema.Boolean, startedAtMs: Schema.Number, reason: Schema.String }) },
+        { returns: Schema.Struct({ notified: Schema.Boolean, startedAtMs: Schema.Number, reason: Schema.String, mover: Schema.optionalKey(Schema.String) }) },
         Effect.gen(function* () {
           const startedAtMs = Date.now();
+          // The mover is read here, inside the journaled step, so a replay returns what the first run found. A missing or malformed table still opens the ask (mover null) and logs a row.
+          const moversFile = gateMoversPath();
+          const table = loadGateMovers(moversFile);
+          if (!table) row(ctx, "gate-movers-missing", { ask: name, path: moversFile, reason: fs.existsSync(moversFile) ? "malformed" : "missing" });
+          const found = gateMover(name, table);
           let notified = false;
           let reason = "";
           let retried: Record<string, unknown> = {};
@@ -352,11 +402,22 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
               row(ctx, "notify-failed", { ask: name, detail: res.detail, ...retried });
             }
           }
-          row(ctx, "ask-notified", { ask: name, notified, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...(notifyOn ? {} : { notifyOff: true }), ...retried });
-          return { notified, startedAtMs, reason };
+          row(ctx, "ask-notified", {
+            ask: name,
+            notified,
+            threadId: ctx.threadId,
+            threadIdSource: ctx.threadSource,
+            mover: found ? found.mover : null,
+            linkCount: Array.isArray(askBase.links) ? askBase.links.length : 0,
+            ...(notifyOn ? {} : { notifyOff: true }),
+            ...retried,
+          });
+          return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };
         }),
       );
-      const asked = notice.notified || !notifyOn ? askBase : { ...askBase, title: `NOT NOTIFIED: ${notice.reason}\n${askBase.title}` };
+      // An agent gate says so on its card: Michael is not the one who answers it. Only the card title; the notice keeps the ask's own title.
+      const titled = notice.mover === "agent" ? { ...askBase, title: `Agent gate, not yours: ${askBase.title}` } : askBase;
+      const asked = notice.notified || !notifyOn ? titled : { ...titled, title: `NOT NOTIFIED: ${notice.reason}\n${titled.title}` };
       const answer = yield* T3.ask(name, asked);
       yield* step(
         `log-ask-${name}`,

@@ -988,18 +988,18 @@ class T3WorkflowsTests(unittest.TestCase):
         source = workflow_source("stewards.ts")
         self.assertNotRegex(source, r"liquid/|nace-ai|baseten|--model")
 
-    def test_approvals_list_exactly_the_stewards_and_the_watchdog_with_only_obligations_paused(self):
+    def test_approvals_list_exactly_the_stewards_and_the_watchdog(self):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS)))
-        # only steward-obligations is paused (by hand on 2026-12-08, until the settle fix is live; remove this exception when the row is switched back on, 2026-12-10)
-        self.assertEqual(text.count("    enabled: false\n"), 1)
-        self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
+        # every row is on: the steward-obligations pause ended when its settle fix (#1645) shipped
+        self.assertNotIn("    enabled: false\n", text)
+        self.assertEqual(text.count("    enabled: true\n"), len(names))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
         for part in ("    hosts: [omarchy]\n", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n'):
             self.assertIn(part, blocks["qmd-refresh"])
         for n, b in blocks.items():
-            self.assertIn("    enabled: false\n" if n == "steward-obligations" else "    enabled: true\n", b, n)
+            self.assertIn("    enabled: true\n", b, n)
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
@@ -1028,8 +1028,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [agent-host]\n", entry, name)
         for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database and the session records are there
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
-            enabled = "false" if name == "steward-obligations" else "true"  # remove when the row is switched back on, 2026-12-10
-            self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: %s\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n' % enabled), name)
+            self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'), name)
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
@@ -1097,6 +1096,7 @@ class T3WorkflowsTests(unittest.TestCase):
                 self.assertIn(f".t3/workflows/{name}", personal)
             self.assertIn(".config/agent-harness/schedule-approvals.yaml", personal)
             self.assertIn(".local/share/agent-harness/seats/load-seat-models.ts", personal)
+            self.assertIn(".local/share/agent-harness/seats/seat_policy.py", personal)
             self.assertIn(".config/agent-harness/seat-models.json", personal)
             self.assertIn(".local/bin/seat-models", personal)
 

@@ -1,13 +1,16 @@
 """The seat policy as data: load and check seats.json, and project it for one harness.
 
-dot_local/share/agent-harness/seats/seats.json holds every seat's contract once, in harness-neutral fields: tool classes, MCP scope, skills, compaction
+seats/seats.json (beside this file) holds every seat's contract once, in harness-neutral fields: tool classes, MCP scope, skills, compaction
 window, advisor and effort. Per-harness mapping hangs off those fields (the `harnesses` maps, `tool_classes.<k>.harnesses`, `mcp_scopes.<k>.harnesses`).
 This module is the kernel: it reads that file, refuses a malformed one, answers `project(harness, seat)`, and holds the conformance matrix (every policy
 item x every harness: supported, limit with a doc and test on disk, or todo).
 The adapters are thin: .chezmoitemplates/fleet_seat (Claude Code seat files) and .chezmoitemplates/pi_settings_desired (Pi). Which model
 a seat runs is not in this file: it is ~/.config/agent-harness/seat-models.json (`seat-models show`). Contract: seats/CONTRACT.md. Conformance: tests/seat-policy.
+It deploys to ~/.local/share/agent-harness/seats/seat_policy.py on the personal profile only. Run from the source tree, `REPO` is the checkout root;
+a deployed copy has no checkout, so `REPO` is None and `validate` checks only the path syntax of `limit` cells.
 
-    python3 scripts/seat_policy.py [--policy FILE]   # check the file, print each seat's projection, log the run
+    python3 ~/.local/share/agent-harness/seats/seat_policy.py [--policy FILE]   # check the file, print each seat's projection, log the run
+    (from the source tree: python3 dot_local/share/agent-harness/seats/seat_policy.py [--policy FILE])
 """
 import json
 import os
@@ -19,8 +22,10 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # a __pycache__ here would land in a chezmoi-managed folder
 
-REPO = Path(__file__).resolve().parents[1]
-SEATS_DIR = REPO / "dot_local/share/agent-harness/seats"
+HERE = Path(__file__).resolve().parent
+# The checkout root, when this file runs from the source tree (dot_local/share/agent-harness/seats). None when deployed.
+REPO = HERE.parents[3] if len(HERE.parents) > 3 and HERE.parents[2].name == "dot_local" else None
+SEATS_DIR = HERE
 SEATS_JSON = SEATS_DIR / "seats.json"
 HARNESSES = ("claude", "antigravity", "pi", "codex", "cursor")
 REQUIRED_POLICY_ITEMS = ("tool_classes", "mcp_scope", "skills", "compaction_window", "advisor", "effort")
@@ -402,7 +407,7 @@ def _log_run(started, outcome, exit_code, policy_path, summary=None, problems=No
         pass  # a log that cannot be written never changes the exit code
 
 
-USAGE = "usage: python3 scripts/seat_policy.py [--policy FILE]"
+USAGE = "usage: python3 ~/.local/share/agent-harness/seats/seat_policy.py [--policy FILE]"
 
 
 def main(argv=None):

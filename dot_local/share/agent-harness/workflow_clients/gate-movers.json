@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "_about": "Who answers each owner-facing gate. A key is a stem of a workflow ask name (askOwner's first argument); a name matches a key when it fully matches stem + suffix (a regex). Exactly one key must match a name, or the gate has no mover (null). Stems use only [a-z-], so no escaping is needed in TS or Python. Mover: owner (Michael), agent (the thread the run reports to), card (a decision card). pageBacked: the ask carries a page link. Matching rule: tests/t3-workflows/gate_mover_cases.json and ask_ban.py. Run-wide suffixes come from change.ts: sfx at :1961 is '' or '-o<k>' (the only suffix askOwner names carry; the '-f<n>' at :2723 feeds build steps, not asks).",
+  "gates": {
+    "approve-plan": { "suffix": "(-o[0-9]+)?", "mover": "owner", "pageBacked": true },
+    "approve-adopt-intent": { "suffix": "", "mover": "owner", "pageBacked": true },
+    "approve-merge": { "suffix": "", "mover": "owner", "pageBacked": true },
+    "plan-blockers": { "suffix": "(-o[0-9]+)?", "mover": "owner", "pageBacked": true },
+    "closeout-review-failed": { "suffix": "", "mover": "owner", "pageBacked": false },
+    "repair-budget-": { "suffix": ".+", "mover": "owner", "pageBacked": false },
+    "steward-flag": { "suffix": "", "mover": "owner", "pageBacked": false },
+    "watchdog-alert": { "suffix": "", "mover": "owner", "pageBacked": false },
+    "repair-stop-gaps-r": { "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
+    "repair-stop-review-r": { "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
+    "decision": { "suffix": "", "mover": "card", "pageBacked": false }
+  }
+}

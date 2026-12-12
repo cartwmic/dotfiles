@@ -14,6 +14,7 @@
 */ -}}
 {{- $_ := includeTemplate "require_work_data" . -}}
 {{- $workGlm := and (eq .profile "axon-work-computer") (hasKey . "workGlmBaseUrl") (hasKey . "workGlmKeyRef") (hasKey . "workGlmModelId") -}}
+{{- $workLlm := and (eq .profile "axon-work-computer") (hasKey . "workLlmBaseUrl") (hasKey . "workLlmClaudeBaseUrl") (hasKey . "workLlmKeyRef") -}}
 {{- /* The default model, the personal subagent model and the thinking levels come from seats/seats.json (the Pi adapter of the seat policy; contract: seats/CONTRACT.md). Pi names a model <provider>/<id>, and the provider differs by profile. The thinking levels are an ordered list per profile because the output order is part of the file. The work profile's subagent model (work-glm/<workGlmModelId>), enabledModels and packages stay literal here: the first is machine data, the others are not seat policy (tests/seat-policy asserts every Pi model a seat uses is in enabledModels). */ -}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
 {{- $side := ternary "personal" "work" (eq .profile "personal") -}}
@@ -61,6 +62,13 @@
     "anthropic/claude-haiku-5-5"
 {{- if $workGlm }},
     "work-glm/{{ .workGlmModelId }}"
+{{- end }}
+{{- if $workLlm }},
+    "work-llm/openai/gpt-6.2-sol",
+    "work-llm/openai/gpt-6.2-astra",
+    "work-llm/claude-sonnet-5-5",
+    "work-llm/claude-opus-5-5",
+    "work-llm/claude-haiku-5-5"
 {{- end }}
 {{- end }}
   ],

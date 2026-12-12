@@ -35,6 +35,7 @@ def _run_hook_proc(script, *args, input="", env=None, cwd=None):
 HOOKS = hooks_render.hooks_dir()  # the hooks folder as the work profile renders it: bash_rules.py is a template, and the work render holds every rule
 sys.path.insert(0, str(HOOKS))
 import bash_rules  # noqa: E402
+import refuse_pattern_kill  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs each refusal; a test run leaves no record in the real state dir
 
@@ -730,7 +731,7 @@ class IssueBody(unittest.TestCase):
                "gh issue create --repo cartwmic/x --title t --body-file /tmp/b.md --label bug", "cd /tmp && gh issue create --title t", "echo x | gh issue create --title t --body-file -",
                "sh -c 'gh issue create --title t'", "sudo gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t -f body=b", "gh api -X POST repos/cartwmic/x/issues --input /tmp/i.json",
                "gh api --method=POST https://api.github.com/repos/cartwmic/x/issues -F title=t"]
-    PASSES = ["gh issue edit 5 --body-file /tmp/b.md", "gh issue comment 5", "gh issue list", "gh issue view 5", "gh issue close 5", "gh issue status",
+    PASSES = ["gh issue edit 5 --add-label bug", "gh issue comment 5", "gh issue list", "gh issue view 5", "gh issue close 5", "gh issue status",
               "issue-open --title t --body-file /tmp/b.md", "issue-open --title t --body-file - --dry-run", "echo gh issue create", "grep 'gh issue create' notes.md",
               "gh api repos/cartwmic/x/issues", "gh api repos/cartwmic/x/issues/5/comments -f body=hi", "gh api -X GET repos/cartwmic/x/issues -f labels=bug", "gh pr list"]
 
@@ -790,7 +791,7 @@ class IssueBody(unittest.TestCase):
     def test_the_refusal_writes_a_reason_for_the_guard_log(self):
         found = bash_rules.refusal("gh issue create --title t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertEqual(found[0], "issue_body")
-        self.assertEqual(found[1].log, {"reason": "issue created without issue-open"})
+        self.assertEqual(found[1].log, {"reason": "issue created without issue-open", "effects": "body issue-create title"})
         self.assertEqual(found[2], "gh issue create")
         api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertNotIn("SECRETVALUE", json.dumps(api[1].log))
@@ -906,7 +907,7 @@ class StatusWrite(unittest.TestCase):
             self.assertIsNone(check("gh api -X POST repos/o/r/statuses/0123abc -f state=success", profile=profile))
 
     def test_only_the_status_effect_is_acted_on_so_the_rest_of_the_surface_table_stays_off(self):
-        """gh_surface refuses a merge by `gh api` and a PR-text write too, but that table has no caller and this rule must not become one."""
+        """status_write_rule acts on the STATUS effect of gh_surface's verdict only. The other verdicts (a merge by `gh api`, a PR-text write, an issue delete) belong to the merge, PR-body and issue-body rules, so this rule does not refuse them."""
         for text in ("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=squash", "gh api -X POST repos/o/r/merges -f base=main -f head=t", "gh api -X POST repos/o/r/git/refs -f ref=refs/heads/x -f sha=y",
                      "gh issue delete 5", "gh pr revert 5", "gh api -X PATCH repos/o/r/issues/5 -f state=closed"):
             with self.subTest(text=text):
@@ -990,8 +991,11 @@ class IssueBodyRealHook(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("refused in agent sessions", refused.stderr)
         self.assertIn("issue-open --title T --body-file F", refused.stderr)
-        for allowed in ("issue-open --title t --body-file /tmp/b.md", "gh issue list", "gh issue edit 5 --body-file /tmp/b.md"):
+        for allowed in ("issue-open --title t --body-file /tmp/b.md", "gh issue list", "gh issue edit 5 --add-label bug"):
             self.assertEqual(self.run_hook(allowed).returncode, 0, allowed)
+        edit = self.run_hook("gh issue edit 5 --body-file /tmp/b.md")  # reversed: an issue's text has no checked route until `issue-open --edit` (dotfiles issue 890)
+        self.assertEqual(edit.returncode, 2)
+        self.assertIn("dotfiles issue 890", edit.stderr)
 
     def test_one_guard_log_line_for_the_refusal(self):
         self.log.unlink(missing_ok=True)
@@ -1004,7 +1008,7 @@ class IssueBodyRealHook(unittest.TestCase):
 
 
 class PrBodyViaApi(unittest.TestCase):
-    """`gh api` on the pulls endpoints sets a PR body without the body check (dotfiles#451): refused, pointing to `pr-open`."""
+    """`gh api` that writes a pull request's title or body is refused (dotfiles#451, and every title since): gh_surface reads the endpoint, the method and the fields, and the refusal names `pr-open`."""
     REFUSED = ["gh api -X PATCH repos/cartwmic/x/pulls/1 -f body=hi",
                "gh api --method PATCH repos/cartwmic/x/pulls/1 -F body=@/tmp/b",
                "gh api --method=PATCH repos/cartwmic/x/pulls/1 --raw-field body=hi",
@@ -1021,7 +1025,9 @@ class PrBodyViaApi(unittest.TestCase):
                "gh api -X PATCH repos/cartwmic/x/pulls/1 -F=body=@/tmp/b",
                "gh api -X PATCH repos/cartwmic/x/pulls/1 --field=body=hi",
                "gh api -X PATCH repos/cartwmic/x/pulls/1 --raw-field=body=hi",
-               "gh api -X=PATCH repos/cartwmic/x/pulls/1 -f body=hi"]
+               "gh api -X=PATCH repos/cartwmic/x/pulls/1 -f body=hi",
+               # the endpoint spelled another way
+               "gh api -X PATCH repositories/123/pulls/5 -f body=hi", "gh api -X PATCH https://api.github.com/repos/cartwmic/x/pulls/5 -f body=hi"]
     ISSUES_REFUSED = ["gh api -X PATCH repos/cartwmic/x/issues/1 -f body=hi",   # a PR is an issue: this can set a PR body (round-1 note n1)
                       "gh api repos/cartwmic/x/issues/12 -X PATCH -F body=@/tmp/b",
                       "gh api -XPATCH repos/cartwmic/x/issues/12 -fbody=hi",
@@ -1031,13 +1037,11 @@ class PrBodyViaApi(unittest.TestCase):
               "gh api --method=get repos/cartwmic/x/pulls/1 -fbody=hi",
               "gh api repos/cartwmic/x/pulls/1/comments -f body=hi",
               "gh api repos/cartwmic/x/issues/1 -X PATCH -f state=closed",
-              "gh api repos/cartwmic/x/issues -f title=t -f body=hi",   # creating an issue
               "gh api repos/cartwmic/x/issues/1/comments -f body=hi",
               "gh api repos/cartwmic/x/issues/1 -X GET -f body=hi",
               "gh api -X PATCH repos/cartwmic/x/pulls/1 -f state=closed", "gh api -X PATCH repos/cartwmic/x/pulls/1 -f base=main",
               "gh api -X GET repos/cartwmic/x/pulls/1 -f title=t", "gh api repos/cartwmic/x/issues/1 -X GET -f title=t",   # a read with fields is a query, not a write
               "gh api repos/cartwmic/x/pulls/1/comments -X POST -f title=t",
-              "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title t && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",   # the title the check was given
               "gh api repos/cartwmic/x/pulls --jq '.[].number'",
               "gh pr view 1", "echo gh api -X PATCH repos/cartwmic/x/pulls/1 -f body=hi",
               "pr-open --edit 1 --body-file /tmp/pr-1-body.md"]
@@ -1046,17 +1050,18 @@ class PrBodyViaApi(unittest.TestCase):
         for text in self.REFUSED:
             with self.subTest(text=text):
                 message = check(text) or ""
-                self.assertIn("`gh api` that sets a pull request body (POST, PATCH or PUT", message)
+                self.assertIn("sets the title or body of a pull request without the check that `pr-open` runs", message)
                 self.assertIn("`pr-open --title T --body-file F [--draft]`", message)
-                self.assertIn("`pr-open --edit N --body-file F`", message)
+                self.assertIn("`pr-open --edit N --body-file F [--title T]`", message)
 
     def test_a_patch_on_an_issue_number_that_sets_a_body_is_refused_for_it_can_set_a_pr_body(self):
         for text in self.ISSUES_REFUSED:
             with self.subTest(text=text):
                 message = check(text) or ""
-                self.assertIn("a pull request is an issue too", message)
-                self.assertIn("`pr-open --edit N --body-file F`", message)
-                self.assertIn("gh issue edit N --body-file F", message)
+                self.assertIn("the hook cannot tell a PR number from an issue number", message)
+                self.assertIn("`pr-open --edit N --body-file F [--title T]`", message)
+                self.assertIn("dotfiles issue 890", message)
+                self.assertNotIn("gh issue edit N --body-file F", message)  # that route is refused too
 
     def test_other_gh_api_calls_pass(self):
         for text in self.PASSED:
@@ -1068,48 +1073,41 @@ class PrBodyViaApi(unittest.TestCase):
                      "gh api -X POST /repos/cartwmic/x/pulls -F title=t -f head=h -f base=main",
                      "gh api -X PATCH https://api.github.com/repos/cartwmic/x/pulls/1 --field=title=t",
                      "gh api -X PATCH repos/cartwmic/x/pulls/1/ -f state=open -f title=t",
-                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title other && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",   # a different title
-                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",                  # a check with no title
-                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title t || gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",        # not and-listed
-                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title t; gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",
                      "sh -c 'gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t'",
-                     "echo ok && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t"]
+                     "echo ok && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",
+                     # a check in front no longer lets a REST title through: the one checked route is `pr-open --edit N --body-file F --title T`
+                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title t && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",
+                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title other && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t",
+                     "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t"]
     TITLE_ISSUES_REFUSED = ["gh api -X PATCH repos/cartwmic/x/issues/1 -f title=t", "gh api repos/cartwmic/x/issues/12/ -XPATCH -Ftitle=t"]
     TITLE_FILE_REFUSED = ["gh api -X PATCH repos/cartwmic/x/pulls/1 -F title=@/tmp/t", "gh api -X PATCH repos/cartwmic/x/pulls/1 -Ftitle=@-", "gh api -X PATCH repos/cartwmic/x/pulls/1 --field=title=@/tmp/t"]
 
-    def test_a_pulls_call_that_sets_a_title_the_check_was_not_given_is_refused(self):
+    def test_a_pulls_call_that_sets_a_title_is_refused_whatever_check_came_first(self):
         for text in self.TITLE_REFUSED:
             with self.subTest(text=text):
                 message = check(text) or ""
-                self.assertIn("`gh api` that sets a pull request title", message)
-                self.assertIn("was not given", message)
-                self.assertIn("pr-body-check --body-file F --title T && gh api", message)
-                self.assertIn("`pr-open --edit N --body-file F --title T`", message)
+                self.assertIn("sets the title or body of a pull request", message)
+                self.assertIn("`pr-open --edit N --body-file F [--title T]`", message)
 
     def test_a_patch_on_an_issue_number_that_sets_a_title_is_refused_for_it_can_rename_a_pr(self):
         for text in self.TITLE_ISSUES_REFUSED:
             with self.subTest(text=text):
                 message = check(text) or ""
-                self.assertIn("a pull request is an issue too", message)
-                self.assertIn("gh issue edit N --title T", message)
+                self.assertIn("the hook cannot tell a PR number from an issue number", message)
+                self.assertIn("dotfiles issue 890", message)
 
-    def test_a_title_read_from_a_file_is_refused_even_when_the_check_got_the_same_text(self):
+    def test_a_title_read_from_a_file_is_refused_with_or_without_a_check_in_front(self):
         for text in self.TITLE_FILE_REFUSED:
             with self.subTest(text=text):
                 title = text.split("title=")[1].split()[0]
                 for chained in (text, "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title %s && %s" % (title, text)):
-                    message = check(chained) or ""
-                    self.assertIn("read from a file", message)
-        self.assertIn("-f title=T", check(self.TITLE_FILE_REFUSED[0]))
+                    self.assertIn("pr-open", check(chained) or "")
 
-    def test_every_title_field_must_have_been_given_to_the_check(self):
-        both = "gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=a -F title=b"
-        self.assertIn("was not given", check("pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title b && " + both))
-        self.assertIsNone(check("pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title a && pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title b && " + both))
-
-    def test_a_body_with_the_title_still_gets_the_body_refusal(self):
-        message = check("pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title t && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=t -f body=hi") or ""
-        self.assertIn("`gh api` that sets a pull request body", message)
+    def test_a_field_the_table_does_not_know_and_a_flag_it_does_not_know_are_refused(self):
+        for text in ("gh api -X PATCH repos/cartwmic/x/pulls/1 -f subtitle=t", "gh api --newflag v -X PATCH repos/cartwmic/x/pulls/1 -f body=x", "gh api repos/cartwmic/x/contents/a --newflag"):
+            with self.subTest(text=text):
+                message = check(text) or ""
+                self.assertIn("gh_surface.py", message)
 
     def test_the_title_rule_runs_on_the_work_profile_and_not_on_termux(self):
         self.assertIsNotNone(check(self.TITLE_REFUSED[0], profile="axon-work-computer"))
@@ -1122,7 +1120,8 @@ class PrBodyViaApi(unittest.TestCase):
 
 
 class PrBodyViaApiLog(unittest.TestCase):
-    """Each refusal of a gh api body write is one JSON line in the guard log (principle 14): reason, method and endpoint, and the command with every field value redacted. An allowed call writes none."""
+    """Each refusal of a gh api write is one JSON line in the guard log (principle 14): the route gh_surface read (method and path, no query), the effects, and whether the table lists
+    the command. No field value, header, query string or file name reaches it. An allowed call writes none."""
     SECRET = "ghp_notARealToken123456789"
 
     def setUp(self):
@@ -1149,11 +1148,9 @@ class PrBodyViaApiLog(unittest.TestCase):
         run = self.run_hook("gh api -X PATCH repos/cartwmic/x/pulls/1 -f body=hello-body-text")
         self.assertEqual(run.returncode, 2)
         (record,) = self.records()
-        self.assertEqual((record["action"], record["rule"], record["tool"], record["matched"]), ("refuse", "pr_body", "Bash", "PATCH repos/cartwmic/x/pulls/1"))
+        self.assertEqual((record["action"], record["rule"], record["tool"], record["matched"]), ("refuse", "pr_body", "Bash", "gh api PATCH repos/cartwmic/x/pulls/1"))
         self.assertRegex(record["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
-        self.assertIn("PATCH", record["reason"])
-        self.assertIn("pulls", record["reason"])
-        self.assertEqual(record["command"], "gh api -X PATCH repos/cartwmic/x/pulls/1 -f body=<redacted>")
+        self.assertEqual((record["reason"], record["effects"]), ("refused by the gh_surface table", "body"))
         self.assertNotIn("hello-body-text", self.log.read_text())
 
     def test_a_title_refusal_logs_its_reason(self):
@@ -1166,17 +1163,13 @@ class PrBodyViaApiLog(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertNotIn("reason", self.records()[-1])
 
-    def test_a_title_refusal_writes_one_line_with_the_title_redacted(self):
-        run = self.run_hook("gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=hello-title-text -f state=open")
-        self.assertEqual(run.returncode, 2)
-        self.assertIn("`gh api` that sets a pull request title", run.stderr)
-        (record,) = self.records()
-        self.assertEqual((record["action"], record["rule"], record["matched"], record["reason"]), ("refuse", "pr_body", "PATCH repos/cartwmic/x/pulls/1", "title not given to the check"))
-        self.assertEqual(record["command"], "gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=<redacted> -f state=<redacted>")
+    def test_a_title_written_through_the_api_is_refused_with_or_without_a_check(self):
+        for command in ("gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=hello-title-text -f state=open",
+                        "pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title hello-title-text && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=hello-title-text"):
+            self.assertEqual(self.run_hook(command).returncode, 2)
+        self.assertEqual([(r["rule"], r["matched"], r["effects"]) for r in self.records()], [("pr_body", "gh api PATCH repos/cartwmic/x/pulls/1", "other title"),
+                                                                                           ("pr_body", "gh api PATCH repos/cartwmic/x/pulls/1", "title")])
         self.assertNotIn("hello-title-text", self.log.read_text())
-        chained = self.run_hook("pr-body-check --body-file /tmp/pr-1-body.aB3xY9 --title hello-title-text && gh api -X PATCH repos/cartwmic/x/pulls/1 -f title=hello-title-text")
-        self.assertEqual(chained.returncode, 0)
-        self.assertEqual(len(self.records()), 1)
 
     def test_the_record_never_holds_a_body_a_header_a_token_or_a_query(self):
         for command in ("gh api -X PATCH repos/cartwmic/x/pulls/1 -H 'Authorization: token %s' -f body=%s -f title=%s" % ((self.SECRET,) * 3),
@@ -1185,15 +1178,14 @@ class PrBodyViaApiLog(unittest.TestCase):
                         "gh api -X PATCH repos/cartwmic/x/pulls/1 --raw-field=body=%s --field=title=%s" % ((self.SECRET,) * 2)):  # attached values: one word each
             self.assertEqual(self.run_hook(command).returncode, 2)
         self.assertNotIn(self.SECRET, self.log.read_text())
-        self.assertEqual(len(self.records()), 4)
-        self.assertEqual([r["matched"] for r in self.records()], ["PATCH repos/cartwmic/x/pulls/1", "POST repos/cartwmic/x/pulls", "PATCH repos/cartwmic/x/issues/4", "PATCH repos/cartwmic/x/pulls/1"])
-        self.assertEqual(self.records()[-1]["command"], "gh api -X PATCH repos/cartwmic/x/pulls/1 --raw-field body=<redacted> --field title=<redacted>")
+        self.assertEqual([r["matched"] for r in self.records()], ["gh api PATCH repos/cartwmic/x/pulls/1", "gh api POST repos/cartwmic/x/pulls", "gh api PATCH repos/cartwmic/x/issues/4",
+                                                                   "gh api PATCH repos/cartwmic/x/pulls/1"])
 
-    def test_an_input_file_refusal_names_the_file_and_says_input(self):
+    def test_an_input_file_refusal_logs_the_route_and_not_the_file(self):
         self.assertEqual(self.run_hook("gh api -X POST repos/cartwmic/x/pulls --input /tmp/pr.json").returncode, 2)
         (record,) = self.records()
-        self.assertIn("--input", record["reason"])
-        self.assertEqual(record["command"], "gh api -X POST repos/cartwmic/x/pulls --input /tmp/pr.json")
+        self.assertEqual((record["matched"], record["effects"]), ("gh api POST repos/cartwmic/x/pulls", "body issue-create pr-create title".replace("issue-create ", "")))
+        self.assertNotIn("/tmp/pr.json", self.log.read_text())
 
 
 class PrBodyNamesFileListFlags(unittest.TestCase):
@@ -2837,6 +2829,12 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         kw.setdefault("profile", "axon-work-computer")
         return check(text, **kw)
 
+    def rule_of(self, text, **kw):
+        """The name of the rule that refuses the command on the work profile, else None: the test asserts the rule, not only that something refused."""
+        kw.setdefault("profile", "axon-work-computer")
+        found = bash_rules.refusal(text, bash_rules.Context(**dict(ctx(**kw)._asdict(), platform="linux")))
+        return found[0] if found else None
+
     def body_file(self, text):
         path = Path(self.tmp) / "body.md"
         path.write_text(text)
@@ -2847,10 +2845,9 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         cases = [
             ("gh pr create --title t --body 'see %s'" % self.LINK, {}),
             ("gh pr edit 5 --title 'notes at shartifacts.internal.cartwmic.com today'", {}),
-            ("gh issue edit 5 --body 'see %s'" % self.LINK, {}),
-            ("gh issue edit 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", {}),  # any letter case
-            ("gh issue edit 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, {}),  # a heredoc is in the command text
             ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh issue comment 5 --body 'see HTTPS://SHARTIFACTS.INTERNAL.CARTWMIC.COM/a/1'", self.PRIVATE),  # any letter case
+            ("gh issue comment 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, self.PRIVATE),  # a heredoc is in the command text
             ("gh pr review 5 --comment --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice see %s'" % self.LINK, {}),  # the host in the literal -f text
@@ -2866,13 +2863,14 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         ]
         for text, kw in cases:
             with self.subTest(text=text):
-                self.assertIsNotNone(self.work(text, **kw))
+                # a PR's title or body is refused by pr_body first (it is not checked); every other case is the shartifacts-link rule's
+                expected = "pr_body" if text.startswith(("gh pr create", "gh pr edit")) else "shartifacts_link"
+                self.assertEqual(self.rule_of(text, **kw), expected)
 
     def test_shartifacts_personal_allows(self):
         body = self.body_file("notes\nsee %s\n" % self.LINK)
         cases = [
-            ("gh issue edit 5 --body 'see %s'" % self.LINK, {}),
-            ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),
+            ("gh issue comment 5 --body 'see %s'" % self.LINK, self.PRIVATE),  # PRIVATE: the public-comment rule is not what this test checks
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
             ("gh api -X PATCH repos/acme/app/issues/comments/12 -f body='see %s'" % self.LINK, {}),
@@ -2889,10 +2887,10 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
     def test_shartifacts_work_allows_without_host(self):
         body = self.body_file("notes from the sprint review\n")
         cases = [
-            ("gh issue edit 5 --body 'see the shartifacts page for the result'", {}),  # the word without the host
+            ("gh issue comment 5 --body 'see the shartifacts page for the result'", self.PRIVATE),  # the word without the host
             ("gh issue comment 5 --body 'the shartifacts page has it'", self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='the hindsight-api.internal.cartwmic.com endpoint answered'", {}),  # another internal host
-            ("gh issue edit 5 --body-file %s" % body, {}),
+            ("gh issue comment 5 --body-file %s" % body, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice thanks'", {}),  # -f posts the literal text; @alice is a mention, not a file
@@ -2951,6 +2949,414 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
         (hooks / "profile").write_text("personal\n")
         run = _run_hook_proc(hooks / "refuse_pattern_kill.py", input=payload, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)
+
+
+# The home-search rule treats `/home` and `/` as above the home directory and `/tmp` as another place, so these tests use a home under /home (the temp folder may be anywhere, and under /tmp it would put /tmp above the home).
+HOME_FOR_SEARCH = "/home/home-search-test"
+
+
+class HomeSearch(unittest.TestCase):
+    """A search rooted at the home directory (or above it) is refused whatever the profile and platform; a search under a directory in the home, and the git readers, pass."""
+    H = HOME_FOR_SEARCH
+    REFUSED = [
+        ("find ~ -name x", "find"), ("find ~/ -name x", "find"), ("find ~/* -name x", "find"), ("find $HOME -type f", "find"), ("find ${HOME} -name '*.py'", "find"),
+        ("find \"$HOME\" -name x", "find"), ("find %s -name x" % H, "find"), ("find %s/ -name x" % H, "find"), ("find %s/. -name x" % H, "find"),
+        ("find /home -name x", "find"), ("find / -name x", "find"), ("find ~ ~/git -name x", "find"), ("find ~/git ~ -name x", "find"), ("find -L ~ -name x", "find"),
+        ("find ~", "find"), ("bfs ~ -name x", "bfs"), ("bfs -L ~ -type f", "bfs"), ("find / -name x -maxdepth 4", "find"),
+        ("fd x ~", "fd"), ("fd -e py . ~", "fd"), ("fd x $HOME", "fd"), ("fd x ~/git ~", "fd"), ("fd --search-path ~ x", "fd"), ("fd --base-directory ~ x", "fd"), ("fdfind x ~", "fdfind"),
+        ("fd x %s" % H, "fd"), ("fd x /home", "fd"),
+        ("rg foo ~", "rg"), ("rg foo ~/", "rg"), ("rg -e foo ~", "rg"), ("rg -t py foo $HOME", "rg"), ("rg --files ~", "rg"), ("rg -g '*.py' foo %s" % H, "rg"),
+        ("rg foo ~/git ~", "rg"), ("rg -e foo -e bar /home", "rg"), ("rg -j4 foo ~", "rg"),
+        ("timeout 60 find ~ -name x", "find"), ("run-and-wake -- find ~ -name x", "find"), ("sh -c 'find ~ -name x'", "find"), ("cd /work && find ~ -name x", "find"),
+        ("echo hi; rg foo ~ | head", "rg"), ("x=$(find ~ -name x)", "find"), ("sudo find ~ -name x", "find"), ("nohup rg foo ~ &", "rg"),
+    ]
+    IN_HOME = [  # no root: they search the directory they run in, which is the home directory
+        ("find . -name x", "find"), ("find -name x", "find"), ("find", "find"), ("fd x", "fd"), ("fd", "fd"), ("rg foo", "rg"), ("rg -n foo .", "rg"), ("fd x .", "fd"), ("rg --files", "rg"),
+    ]
+    ALLOWED = [
+        "find ~/git/repo -name x", "find ~/.cache -name x", "find %s/git -maxdepth 1 -name x" % H, "find . -name x", "find src tests -name x", "find /tmp -name x", "find /home/other -name x",
+        "find /home/other/work -name x", "find ~/git ~/tmp-home -name x", "find ~/git -name x -newer ~", "find . -path ~ -prune", "bfs ~/git/repo -name x", "bfs . -name x",
+        "fd x ~/git/repo", "fd x src", "fd x", "fd -e py . ~/git/repo", "fdfind x ~/git/repo", "rg foo src", "rg foo", "rg -e foo ~/git/repo", "rg --files ~/git/repo", "rg foo ~/git/repo/src ~/.cache/x",
+        "rg -t py foo $HOME/git/repo", "rg -j4 foo ~/git/coordinator", "rg ~ notes.md", "rg '~' src", "rg foo -g '~'",
+        "git ls-files", "git grep foo", "git -C ~/git/repo ls-files", "ls ~", "du -sh ~", "grep -rn foo ~/git/repo", "echo find ~", "echo 'rg foo ~'", "git commit -m 'find ~ -name x'", "cat ~/notes.md",
+        "kgate -- find ~ -name x", "run-and-wake -- kgate -- rg foo ~", "ssh host find ~ -name x", "cd ~/git/repo && find . -name x", "cd ~/git/repo && rg foo",
+    ]
+
+    def ctx(self, **kw):
+        return ctx(env={"HOME": self.H}, **kw)
+
+    def test_refused_with_the_repository_route_named(self):
+        for text, name in self.REFUSED:
+            with self.subTest(text=text):
+                found = bash_rules.refusal(text, self.ctx(cwd="/work"))
+                self.assertEqual((found or ("", "", ""))[::2], ("home_search", name))
+                self.assertIn("`%s over the home directory` is refused in agent sessions" % name, found[1])
+                self.assertIn("git ls-files", found[1])
+
+    def test_a_search_with_no_root_in_the_home_directory_is_refused_and_elsewhere_passes(self):
+        for text, name in self.IN_HOME:
+            with self.subTest(text=text):
+                self.assertEqual(bash_rules.refusal(text, self.ctx(cwd=self.H))[::2], ("home_search", name))
+                self.assertEqual(bash_rules.refusal(text, self.ctx(cwd=self.H + "/"))[::2], ("home_search", name))
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd=self.H + "/git/repo")))
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd="/work")))
+                self.assertEqual(bash_rules.refusal("cd ~ && " + text, self.ctx(cwd="/work"))[::2], ("home_search", name))
+                self.assertIsNone(bash_rules.refusal("cd ~/git/repo && " + text, self.ctx(cwd=self.H)))
+
+    FED_BY_A_PIPE = [  # rg with no path reads its input when that is a pipe, so in the home directory it walks nothing
+        "ps aux | rg foo", "git log | rg foo", "echo x | rg foo", "cat x | rg -n foo", "git log | rg -e foo | head", "sh -c 'ps aux | rg foo'", "ls | timeout 5 rg foo",
+    ]
+    STILL_REFUSED_FED = [  # the first command of a pipeline reads no pipe, `rg --files` and find and fd never read their input, and a root is a root
+        ("rg foo | head", "rg"), ("rg foo && ps aux | rg bar", "rg"), ("ls | rg --files", "rg"), ("ls | xargs rg --files", "rg"), ("ls | xargs rg foo", "rg"), ("ls | xargs -n1 rg foo", "rg"), ("true | xargs rg foo", "rg"), ("git ls-files | xargs rg foo", "rg"), ("rg -l foo repo | xargs rg foo", "rg"), ("ls | find . -name x", "find"), ("ls | xargs find -name x", "find"),
+        ("ls | fd x", "fd"), ("ps aux | rg foo ~", "rg"), ("ls | xargs rg foo ~", "rg"), ("ls | rg foo /home", "rg"),
+    ]
+
+    def test_rg_fed_by_a_pipe_passes_in_the_home_directory(self):
+        for text in self.FED_BY_A_PIPE:
+            with self.subTest(text=text):
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd=self.H)))
+
+    def test_the_first_command_of_a_pipeline_xargs_and_the_searchers_that_ignore_input_are_still_refused_in_the_home_directory(self):
+        for text, name in self.STILL_REFUSED_FED:
+            with self.subTest(text=text):
+                self.assertEqual((bash_rules.refusal(text, self.ctx(cwd=self.H)) or ("", "", ""))[::2], ("home_search", name))
+
+    FILES = {H + "/list", H + "/x"}
+    DIRS = {H + "/sub", H + "/proj", H + "/src"}
+
+    def home_ctx(self, cwd=None):
+        """A context in the home directory where `list` and `x` are files (a `< file` proves input only when the file is there) and `sub`, `proj` and `src` are directories."""
+        extra = {}
+        if "is_file" in bash_rules.Context._fields:
+            extra["is_file"] = lambda path: path in self.FILES
+        if "is_dir" in bash_rules.Context._fields:
+            extra["is_dir"] = lambda path: path in self.DIRS
+        return bash_rules.Context(**dict(self.ctx(cwd=cwd or self.H)._asdict(), **extra))
+
+    def verdict(self, text, cwd=None):
+        found = bash_rules.refusal(text, self.home_ctx(cwd))
+        return found[0] if found else None
+
+    FAILS_CLOSED = [  # the 3c696f94 holes: a redirect word taken for a root, a stdin that proves nothing, a data runner, a root the rule cannot read. Each walks the home from the home directory.
+        "xargs rg foo < list", "rg foo 2>/dev/null", "rg foo 2>&1", "rg foo > out.txt", "rg foo >> out.txt", "rg foo &> out.txt", "rg foo >| out.txt", "rg foo 3> out.txt", "fd x 2>/dev/null",
+        "ps | { rg foo; } </dev/null", "ps | (rg foo) </dev/null", "ps | rg foo </dev/null", "rg foo </dev/null", "rg foo <&-", "rg foo < nothing", "rg foo < sub", "rg foo < $F", "{ rg foo; } < nothing",
+        "( rg foo ) < nothing", "exec < list; rg foo", "for i in 1 2; do rg foo; done < list", "while read l; do rg foo; done < list",
+        "cd $X && rg foo", "echo ~ | xargs rg foo", "busybox xargs rg foo", "env xargs rg foo", "command xargs rg foo", "nice xargs rg foo", "sudo xargs rg foo", "ls | parallel rg foo",
+        "git ls-files | xargs rg foo", "xargs rg foo", "rg foo $X", "rg foo \"$(echo ~)\"", "rg foo ~/*/", "rg foo ~/*", "rg --type-add x:y foo", "rg --no-such-flag foo sub",
+        "sh -c 'rg foo &> out.txt < list'", "ps | timeout 5 </dev/null rg foo", "timeout 5 2>/dev/null rg foo", "&> out.txt </dev/null rg foo",
+        "xargs >| out.txt < list rg foo", "find sub -exec rg foo \\;", "fd x -x echo", "cd; rg foo", "popd; rg foo", "env -C ~ rg foo", "sudo -D ~ rg foo",
+        "ps | sh -c 'rg foo'", "ps | { rg foo; } </dev/null | head", "ps | { true; rg foo; }", "ps | (true; rg foo)", "ps | for i in 1; do rg foo; done",
+        # round 5: a cd that is not in the search's own command list, or is after a `!`, a `||`, a pipe or a function body, is a maybe
+        "{ cd sub; }; rg foo", "if c; then cd sub; fi; rg foo", "if c; then cd sub; else rg foo; fi", "case x in a) cd sub;; b) rg foo;; esac", "if cd sub; then rg foo; fi", "while cd sub; do rg foo; done",
+        "true || { cd sub; }; rg foo", "(cd sub && rg foo); rg foo", "{ cd sub; rg foo; } | cat; rg foo", "{ cd sub; rg foo; }; rg foo", "f() { cd sub; }; rg foo", "function f { cd sub; }; rg foo", "f() ( cd sub ); rg foo", "f() { cd sub; }; f; rg foo",
+        "case x in y) cd sub;; esac; rg foo", "case x in x) cd sub;; esac; rg foo", "case $x in a|b) cd sub;; *) true;; esac; rg foo", "if true; then cd sub; fi; rg foo", "if false; then true; else cd sub; fi; rg foo",
+        "if false; then true; elif true; then cd sub; fi; rg foo", "while false; do cd sub; done; rg foo", "until true; do cd sub; done; rg foo", "for i in 1; do cd sub; done; rg foo", "! cd sub; rg foo",
+        "cd $X; cd ~; rg foo", "cd - && cd $HOME && rg foo", "cd $X; cd ${HOME}; rg foo", "cd sub; cd ~; rg foo", "env -C ~ rg foo",
+        # round 4: a cd that never reaches the search leaves it in the home directory
+        "(cd sub && true); rg foo", "(cd sub); rg foo", "cd sub & rg foo", "cd sub | true; rg foo", "cd nosuchdir; rg foo", "true && cd sub; rg foo", "true || cd sub; rg foo", "cd nosuchdir || true; rg foo",
+        "cd -; rg foo", "popd; rg foo", "cd $X; rg foo", "source env; rg foo", ". ./env; rg foo", "cd ~; rg foo", "cd sub; cd ..; rg foo", "cd sub && cd ..; rg foo", "{ cd sub; } & rg foo", "cd nosuchdir && true; rg foo",
+        # round 4: a program that is not a wrapper of the rules either gives rg a terminal or holds the search
+        "ps | script -qc \"rg foo\" /dev/null", "ps | script -q /dev/null rg foo", "ps | unbuffer rg foo", "ps | sudo rg foo", "ps | doas rg foo",
+        "strace -f rg foo", "flock f rg foo", "taskset -c 0 rg foo", "chrt 0 rg foo", "firejail rg foo", "uv run rg foo", "npx rg foo", "systemd-run --user rg foo", "direnv exec . rg foo", "tmux new -d \"rg foo\"",
+        "tmux new -d -c sub \"rg foo\"", "ssh-agent rg foo", "setsid rg foo", "unshare -m rg foo", "ltrace rg foo", "script -qc \"rg foo\" /dev/null", "rg foo sub/{..,x}", "rg foo {src,..}", "rg foo .*",
+    ]
+    ALLOWED_FROM_HOME = [  # each walks nothing: it names a root under the home, or it reads its input (a pipe it is a direct member of, a file that is there, a here-string, a heredoc, `-`)
+        "rg foo sub", "rg foo ./sub 2>/dev/null", "rg foo sub 2>&1", "rg foo sub > out.txt", "rg --type-add x:y foo sub", "rg foo -", "rg foo - 2>&1", "ps | rg foo", "ps | rg foo 2>/dev/null",
+        "ps | rg foo > out.txt", "ps | rg foo &> out.txt", "ps | timeout 5 rg foo", "ps | env rg foo", "ps | command rg foo", "ps | nice -n 5 rg foo", "rg foo < list", "rg foo 2>/dev/null < list", "0< list rg foo",
+        "rg foo <<< x", "rg foo <<< x 2>&1", "rg foo << EOF\nx\nEOF", "sh -c 'ps | rg foo'", "rg foo sub &> out.txt < list", "ps | env -C ~ rg foo", "rg foo sub | head", "fd x sub", "fd x sub -x echo", "fd x --search-path sub", "find sub -name x", "find sub -exec rg foo {} \\;", "find sub -exec rg foo {} +",
+        "cd sub && rg foo", "cd ~/git/repo && rg foo", "env -C sub rg foo", "sudo -D sub rg foo", "rg --version", "rg --help", "rg --type-list", "fd --version",
+        "ps | rg foo | head", "ps | cat | rg foo", "true && ps | rg foo",
+        # round 4: a group of one search reads the pipe it is a member of, and a file the group is given
+        "ps | { rg foo; }", "ps | (rg foo)", "ps | { rg foo; } | head", "{ rg foo; } < list", "( rg foo ) < list", "ps | { rg foo; } < list",
+        "ps | exec rg foo", "ps | ionice -c3 rg foo", "ps | time rg foo", "ps | stdbuf -oL rg foo", "ps | nohup rg foo", "ps | builtin rg foo", "ps | env -i rg foo",
+        # round 4: a cd that surely applies, to a directory that is there
+        "cd sub; rg foo", "cd sub && true; rg foo", "cd proj; rg foo", "cd sub; rg foo src", "cd sub || true; rg foo", "cd sub && cd ..; rg foo sub",
+        # round 7: a cd surely applies to a search in the same command list (the same subshell, group, body or arm), before it, joined by `;`, a newline or `&&`
+        "(cd sub && rg foo)", "(cd sub; rg foo)", "{ cd sub; rg foo; }", "if true; then cd sub; rg foo; fi", "for d in a; do cd sub; rg foo; done", "case x in x) cd sub; rg foo;; esac",
+        "if c; then true; else cd sub; rg foo; fi", "while c; do cd sub; rg foo; done", "cd sub; if c; then rg foo; fi", "cd sub; (rg foo)", "cd sub && { rg foo; }", "true || { cd sub; rg foo; }",
+        "f() { true; }; (cd sub; rg foo)",
+        # round 4: a program the rules do not know, with no search in it or a search that stays below the home
+        "man rg", "echo rg foo", "printf '%s' 'rg foo'", "which rg", "type rg", "brew install fd", "ssh host rg foo", "ssh host 'rg foo'", "kubectl exec pod -- rg foo",
+        "tmux new -d \"rg foo sub\"", "uv run rg foo sub", "strace -f rg foo sub", "npx rg foo src", "rg foo {src,lib}", "rg foo sub/x/{a,b}",
+    ]
+
+    def test_the_holes_of_round_3_fail_closed_in_the_home_directory(self):
+        for text in self.FAILS_CLOSED:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), "home_search")
+
+    def test_what_walks_nothing_still_passes_in_the_home_directory(self):
+        for text in self.ALLOWED_FROM_HOME:
+            with self.subTest(text=text):
+                self.assertIsNone(self.verdict(text))
+
+    def test_below_the_home_directory_none_of_them_is_refused_except_a_root_above_it(self):
+        moves_home = ("cd;", "popd", "-C ~", "-D ~", "cd ~", "cd $HOME", "cd ${HOME}", "cd sub; cd ..", "cd sub && cd ..")  # these put the command in the home directory itself
+        for text in self.FAILS_CLOSED + self.ALLOWED_FROM_HOME:
+            if any(mark in text for mark in moves_home):
+                continue
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text, cwd=self.H + "/git/repo"), "home_search" if text == "rg foo ~/*/" or text == "rg foo ~/*" else None)
+
+    def test_a_root_that_can_yield_dot_dot_walks_what_is_above_the_directory_it_runs_in(self):
+        """`rg foo {src,..}` and `rg foo .*` from `~/proj` walk the home directory; `rg foo sub/{..,x}` from the home does."""
+        proj = self.H + "/proj"
+        for text in ("rg foo {src,..}", "rg foo {..,src}", "rg foo ../*", "rg foo .."):
+            with self.subTest(text=text, cwd="proj"):
+                self.assertEqual(self.verdict(text, cwd=proj), "home_search")
+        for text in ("rg foo sub/{..,x}", "rg foo {src,..}", "rg foo .*"):
+            with self.subTest(text=text, cwd="home"):
+                self.assertEqual(self.verdict(text), "home_search")
+        for text in ("rg foo sub/{..,x}", "rg foo {src,lib}", "rg foo .*", "rg foo .*rc", "rg foo ./sub", "rg foo {a,b}/{c,d}"):  # a glob never matches `..` in zsh and bash 5.2
+            with self.subTest(text=text, cwd="proj"):
+                self.assertIsNone(self.verdict(text, cwd=proj))
+
+    PROJECT_COMMANDS = [  # what an agent runs in a project every day: none is refused there
+        "git ls-files | xargs rg x", "rg x \"$REPO/src\"", "for f in *.py; do rg x \"$f\"; done", "rg x $(git ls-files)", "cd \"$(git rev-parse --show-toplevel)\" && rg x", "find . -exec rg x {} +",
+        "rg x", "ls | xargs rg x", "cd src && rg x", "f() { cd src; }; rg x", "case $x in a) cd src;; esac; rg x", "if true; then cd src; fi; rg x", "cd - && rg x", "cd $X; rg x", "popd; rg x",
+        "ps | script -qc 'rg x' /dev/null", "strace rg x", "uv run rg x", "rg x .*", "rg x ../y",
+    ]
+
+    def test_ordinary_project_commands_are_not_refused_inside_a_project(self):
+        for text in self.PROJECT_COMMANDS:
+            with self.subTest(text=text):
+                self.assertIsNone(self.verdict(text, cwd=self.H + "/proj/deep"))
+
+    def test_a_cd_after_a_directory_it_cannot_know_still_reaches_the_home(self):
+        """`cd $X; cd ~` and `cd - && cd $HOME` land in the home whatever came before: ~, $HOME and ${HOME} need no base."""
+        for text in ("cd $X; cd ~; rg foo", "cd - && cd $HOME && rg foo", "cd $X; cd ${HOME}; rg foo", "popd; cd ~; rg foo"):
+            for cwd in (self.H + "/proj", self.H):
+                with self.subTest(text=text, cwd=cwd):
+                    self.assertEqual(self.verdict(text, cwd=cwd), "home_search")
+
+    def test_a_function_body_a_case_arm_and_a_branch_never_move_the_directory_for_sure(self):
+        for text, want in [("f() { cd sub; }; rg foo", "home_search"), ("f() { cd sub; }; rg foo sub", None), ("case x in y) cd sub;; esac; rg foo", "home_search"), ("case x in y) cd sub;; esac; rg foo sub", None),
+                           ("f() { rg foo; }", "home_search"), ("cd sub; f() { cd ..; }; rg foo", None), ("cd sub; f() { cd ..; }; f; rg foo", "home_search")]:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), want)
+
+    SAME_LIST = ["(cd sub && rg foo)", "{ cd sub; rg foo; }", "if true; then cd sub; rg foo; fi", "for d in a; do cd sub; rg foo; done", "case x in x) cd sub; rg foo;; esac"]
+    OTHER_LIST = ["(cd sub); rg foo", "if c; then cd sub; fi; rg foo", "case x in y) cd sub;; esac; rg foo"]
+
+    def test_a_cd_applies_to_a_search_in_the_same_command_list(self):
+        """The search is in the same subshell, group, body or arm as the cd, after it, joined by `;` or `&&`: it runs in `sub`, so it passes from the home."""
+        for text in self.SAME_LIST:
+            with self.subTest(text=text):
+                self.assertIsNone(self.verdict(text))
+
+    def test_a_cd_in_a_list_the_search_is_not_in_leaves_it_in_either_place(self):
+        for text in self.OTHER_LIST + ["{ cd sub; }; rg foo", "if c; then cd sub; else rg foo; fi", "case x in a) cd sub;; b) rg foo;; esac", "for d in a; do cd sub; done; rg foo",
+                                       "(cd sub && rg foo); rg foo", "{ cd sub; rg foo; } | cat; rg foo", "if cd sub; then rg foo; fi", "true || cd sub; rg foo", "! cd sub; rg foo", "cd sub || rg foo"]:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), "home_search")
+
+    def test_a_cd_moves_the_directory_only_when_it_surely_applies(self):
+        """The directory a search runs in is the one a cd leaves only when that cd runs on every path to the search and the directory is there."""
+        for text, want in [("cd sub; rg foo", None), ("cd sub && rg foo", None), ("cd nosuchdir; rg foo", "home_search"), ("cd nosuchdir && rg foo", None), ("(cd sub && true); rg foo", "home_search"),
+                           ("cd sub & rg foo", "home_search"), ("cd sub | true; rg foo", "home_search"), ("cd sub; cd ..; rg foo", "home_search"), ("cd ..; rg foo", "home_search")]:
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), want)
+        for text in ("cd sub; rg foo", "cd nosuchdir; rg foo", "(cd sub && true); rg foo", "cd -; rg foo", "cd $X; rg foo"):
+            with self.subTest(text=text, cwd="proj"):
+                self.assertIsNone(self.verdict(text, cwd=self.H + "/proj"))  # nothing in the places it can run in is at or above the home
+
+    def test_the_wrappers_that_hand_on_the_pipe_are_a_table_and_every_other_program_loses_the_proof(self):
+        self.assertEqual(set(bash_rules.STDIN_PASSES), {"env", "command", "exec", "builtin", "nice", "ionice", "time", "timeout", "stdbuf", "nohup"})
+        for name in sorted(set(bash_rules.WRAPPERS) - set(bash_rules.STDIN_PASSES) - {"run-and-wake", "kgate", "heavy-gate", "script"}):  # `script FILE CMD` names a file first: its search forms are in the lists
+            with self.subTest(wrapper=name):
+                self.assertEqual(self.verdict("ps | %s rg foo" % name), "home_search")
+
+    def test_a_search_inside_a_program_the_rules_do_not_know_is_read_as_that_search(self):
+        for text in ("strace -f rg foo", "uv run rg foo", "tmux new -d \"rg foo\"", "unknownprog --opt \"cd x; rg foo\"", "unknownprog /usr/bin/rg foo"):
+            with self.subTest(text=text):
+                self.assertEqual(self.verdict(text), "home_search")
+                self.assertIsNone(self.verdict(text, cwd=self.H + "/git/repo"))
+        self.assertIsNone(self.verdict("unknownprog --opt \"cd sub; rg foo\""))  # the search runs in sub
+        self.assertEqual(self.verdict("systemd-run -p WorkingDirectory=~ rg foo sub"), None)  # the root is below the home whatever the directory
+        self.assertEqual(self.verdict("tmux new -d -c sub \"rg foo\""), "home_search")  # the program sets its own directory, which is not known: from the home that is the home
+        self.assertIsNone(self.verdict("tmux new -d -c sub \"rg foo\"", cwd=self.H + "/git/repo"))
+
+    def test_a_redirect_word_is_never_a_root(self):
+        """`rg foo 2>/dev/null` once read `2>/dev/null` as the root (so it passed); `rg foo ~ 2>&1` must still see its root."""
+        self.assertEqual(self.verdict("rg foo ~ 2>&1", cwd="/work"), "home_search")
+        self.assertEqual(self.verdict("rg foo ~ > out.txt", cwd="/work"), "home_search")
+        self.assertEqual(self.verdict("find ~ -name x 2>/dev/null", cwd="/work"), "home_search")
+        self.assertIsNone(self.verdict("rg foo src 2>/dev/null", cwd="/work"))
+
+    def test_stripping_redirects_reads_the_stdin_the_search_gets(self):
+        strip = bash_rules._strip_redirects
+        self.assertEqual(strip(["rg", "foo", "2>/dev/null"])[:3], (["rg", "foo"], None, ["/dev/null"]))
+        self.assertEqual(strip(["rg", "foo", "<", "list"])[1], ("file", "list"))
+        self.assertEqual(strip(["rg", "foo", "<list", ">", "out"])[:3], (["rg", "foo"], ("file", "list"), ["list", "out"]))
+        self.assertEqual(strip(["rg", "foo", "<<<", "x"])[1], ("data",))
+        self.assertEqual(strip(["rg", "foo", "<<"])[1], ("data",))
+        self.assertEqual(strip(["rg", "foo", "<", "<(...)"])[1], ("data",))
+        self.assertEqual(strip(["rg", "foo", "<&-"])[1], ("other",))
+        self.assertEqual(strip(["rg", "foo", "0>", "f"])[1], ("other",))
+        self.assertEqual(strip(["rg", "foo", "3<", "f"])[1], None)        # another descriptor
+        self.assertEqual(strip(["rg", "foo", "&>", "o", "<", "list"])[1], ("other",))  # sh reads `&>` as `&` then `>`: the `<` is a command of its own
+        self.assertEqual(strip(["rg", "foo", "<", "a", "<", "b"])[1], ("file", "b"))  # the last one wins
+
+    def test_scan_reads_gt_pipe_and_here_strings_as_redirects(self):
+        for text, first in [("rg foo >| out.txt < list", ["rg", "foo", ">|", "out.txt", "<", "list"]), ("rg foo <<< x", ["rg", "foo", "<<<", "x"]), ("rg foo 2<<< x", ["rg", "foo", "2<<<", "x"])]:
+            with self.subTest(text=text):
+                self.assertEqual(refuse_pattern_kill.Scan(text).commands[0], first)
+
+    def test_a_leading_redirect_takes_its_target_and_never_the_command_word(self):
+        command_words = refuse_pattern_kill._command_words
+        self.assertEqual(command_words(refuse_pattern_kill.Scan("< list rg foo").commands[0]), ["rg", "foo"])
+        self.assertEqual(command_words(refuse_pattern_kill.Scan("2>/dev/null rg foo").commands[0]), ["rg", "foo"])
+        self.assertEqual(command_words(refuse_pattern_kill.Scan(">| out rg foo").commands[0]), ["rg", "foo"])
+        self.assertEqual(refuse_pattern_kill.find_refused("> out pkill x"), "pkill")
+
+    def test_a_find_or_fd_exec_ends_at_its_terminator_and_a_placeholder_stands_for_the_root(self):
+        self.assertEqual(bash_rules._exec_words("find", ["sub", "-exec", "rg", "foo", "{}", ";", "-print"], 1), ["rg", "foo", "sub"])
+        self.assertEqual(bash_rules._exec_words("find", ["sub", "-exec", "rg", "foo", "{}", "+"], 1), ["rg", "foo", "sub"])
+        self.assertEqual(bash_rules._exec_words("find", ["-exec", "rg", "foo", "{}", ";"], 0), ["rg", "foo", "."])
+        self.assertEqual(bash_rules._exec_words("fd", ["x", "sub", "-x", "rg", "foo", "{/}"], 2), ["rg", "foo", "sub"])
+
+    def test_an_error_inside_the_rule_refuses_in_the_home_directory_and_passes_elsewhere(self):
+        with mock.patch.object(bash_rules, "_search_read", side_effect=ZeroDivisionError):
+            self.assertEqual(self.verdict("rg foo sub"), "home_search")
+            self.assertIsNone(self.verdict("rg foo sub", cwd=self.H + "/git/repo"))
+
+    def test_allowed(self):
+        for text in self.ALLOWED:
+            with self.subTest(text=text):
+                self.assertIsNone(bash_rules.refusal(text, self.ctx(cwd="/work")))
+
+    def test_every_profile_and_platform_refuses_it(self):
+        for profile in ("personal", "axon-work-computer", None):
+            for platform in ("linux", "darwin"):
+                with self.subTest(profile=profile, platform=platform):
+                    self.assertIn("over the home directory", check("find ~ -name x", platform=platform, profile=profile, env={"HOME": self.H}) or "")
+
+    def test_the_log_names_the_command_not_the_typed_path(self):
+        found = bash_rules.refusal("rg secret-pattern %s" % self.H, self.ctx(cwd="/work"))
+        self.assertEqual(found[2], "rg")
+
+    def tool(self, name, params, cwd="/work"):
+        return bash_rules.search_tool_refusal(name, params, self.ctx(cwd=cwd))
+
+    def test_the_glob_and_grep_tools_are_refused_over_the_home_directory(self):
+        for name in ("Glob", "Grep"):
+            for params, cwd in [({"pattern": "x", "path": self.H}, "/work"), ({"pattern": "x", "path": self.H + "/"}, "/work"), ({"pattern": "x", "path": "/home"}, "/work"),
+                                ({"pattern": "x", "path": "/"}, "/work"), ({"pattern": "x", "path": "~"}, "/work"), ({"pattern": "x"}, self.H), ({"pattern": "x", "path": ""}, self.H),
+                                ({"pattern": "x", "path": self.H + "/."}, "/work")]:
+                with self.subTest(tool=name, params=params, cwd=cwd):
+                    found = self.tool(name, params, cwd)
+                    self.assertIn("`%s over the home directory` is refused in agent sessions" % name, found or "")
+                    self.assertEqual(found.matched, name)
+
+    def test_a_glob_pattern_that_starts_in_the_home_directory_is_refused(self):
+        for pattern in (self.H + "/**/x.py", self.H + "/*.md", "~/**/x.py", "$HOME/**/x.py", "${HOME}/*.md", "/home/**/x.py", "/**/x.py", "/*/x.py"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNotNone(self.tool("Glob", {"pattern": pattern}))
+        self.assertIsNone(self.tool("Grep", {"pattern": self.H + "/**/x"}))   # a Grep pattern is a regex, not a place
+
+    def test_a_glob_that_walks_to_the_home_by_its_pattern_or_its_path_is_refused_from_a_project(self):
+        proj = self.H + "/proj"
+        for params in ({"pattern": "../**/*.py"}, {"path": proj, "pattern": "../**/*.py"}, {"path": proj, "pattern": "~/**/*.py"},
+                       {"pattern": "~"}, {"pattern": "$HOME"}, {"pattern": "${HOME}"}, {"path": "..", "pattern": "x"}):
+            with self.subTest(params=params):
+                found = self.tool("Glob", params, proj)
+                self.assertIsNotNone(found)
+                self.assertEqual(found.matched, "Glob")
+        for params in ({"pattern": "~/proj/**/*.py"}, {"pattern": "*.py"}, {"path": proj, "pattern": "**/*.py"}):
+            with self.subTest(params=params):
+                self.assertIsNone(self.tool("Glob", params, proj))
+
+    def test_the_glob_and_grep_tools_pass_under_a_directory_in_the_home(self):
+        for name in ("Glob", "Grep"):
+            for params, cwd in [({"pattern": "**/x.py"}, "/work"), ({"pattern": "x", "path": self.H + "/git/repo"}, "/work"), ({"pattern": "x", "path": "~/git/repo"}, "/work"),
+                                ({"pattern": "x"}, self.H + "/git/repo"), ({"pattern": "x", "path": "src"}, self.H + "/git/repo"), ({"pattern": "x", "path": "/home/other"}, "/work"),
+                                ({"pattern": "x", "path": "src"}, self.H)]:
+                with self.subTest(tool=name, params=params, cwd=cwd):
+                    self.assertIsNone(self.tool(name, params, cwd))
+        for pattern in (self.H + "/git/repo/**/x.py", "~/git/repo/*.md", "${HOME}/git/repo/*.md", "$HOME/git/repo/**/x.py", "/work/**/x.py", "**/x.py", "src/*.py"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNone(self.tool("Glob", {"pattern": pattern}))
+
+
+class HomeSearchRealHook(unittest.TestCase):
+    """The real hook script, fed a tool call the way Claude Code sends it."""
+    HOME = HOME_FOR_SEARCH
+
+    def run_hook(self, payload, log=os.devnull, home=None):
+        env = {**os.environ, "HOME": home or self.HOME, "AGENT_HARNESS_GUARD_LOG": str(log)}
+        return subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+
+    def test_glob_and_grep_over_the_home_directory_exit_2_and_a_repository_search_exits_0(self):
+        for tool, params in [("Glob", {"pattern": "**/*.py"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "x", "path": self.HOME}), ("Grep", {"pattern": "x", "path": "/home"})]:
+            with self.subTest(tool=tool, params=params):
+                run = self.run_hook({"tool_name": tool, "cwd": self.HOME, "tool_input": params})
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("over the home directory", run.stderr)
+                self.assertIn("git ls-files", run.stderr)
+        for tool, params, cwd in [("Glob", {"pattern": "**/*.py"}, self.HOME + "/git/repo"), ("Grep", {"pattern": "x", "path": self.HOME + "/git/repo"}, self.HOME), ("Read", {"file_path": self.HOME}, self.HOME)]:
+            with self.subTest(tool=tool, params=params):
+                self.assertEqual(self.run_hook({"tool_name": tool, "cwd": cwd, "tool_input": params}).returncode, 0)
+
+    def test_rg_fed_by_a_pipe_exits_0_in_the_home_directory_and_a_bare_rg_exits_2(self):
+        for command, want in [("ps aux | rg foo", 0), ("git log | rg foo", 0), ("echo x | rg foo", 0), ("ls | xargs rg foo", 2), ("true | xargs rg foo", 2), ("git ls-files | xargs rg foo", 2), ("rg foo", 2), ("rg foo | head", 2), ("ls | find . -name x", 2)]:
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": self.HOME, "tool_input": {"command": command}}).returncode, want)
+
+    REAL_HOOK_SHAPES = [  # (command, exit): the hook only reads each command, from the home directory. Exit 2 refuses it, 0 lets it through.
+        ("ps aux | rg foo", 0), ("rg foo sub", 0), ("rg foo 2>/dev/null", 2), ("rg foo 2>&1", 2), ("rg foo > out.txt", 2), ("rg foo &> out.txt", 2), ("rg foo sub 2>/dev/null", 0),
+        ("ps | rg foo 2>&1", 0), ("ps | rg foo > out.txt", 0), ("xargs rg foo < list", 2), ("ls | xargs rg foo", 2), ("env xargs rg foo", 2), ("ps | { rg foo; } </dev/null", 2), ("rg foo </dev/null", 2),
+        ("cd $X && rg foo", 2), ("rg foo ~/*/", 2), ("echo ~ | xargs rg foo", 2),
+        # round 4: a cd that never reaches the search, a pipe proof behind a program that gives a terminal, a search inside a program the rules do not know, a root that can be `..`
+        ("(cd sub && true); rg foo", 2), ("cd sub & rg foo", 2), ("cd sub | true; rg foo", 2), ("cd nosuchdir-zxq; rg foo", 2), ("cd /tmp; rg foo", 0), ("cd -; rg foo", 2),
+        ("ps | script -qc 'rg foo' /dev/null", 2), ("ps | unbuffer rg foo", 2), ("ps | timeout 5 rg foo", 0), ("ps | { rg foo; }", 0), ("ps | (rg foo)", 0),
+        ("strace -f rg foo", 2), ("flock f rg foo", 2), ("uv run rg foo", 2), ("npx rg foo", 2), ("tmux new -d 'rg foo'", 2), ("echo rg foo", 0), ("man rg", 0), ("ssh host rg foo", 0),
+        ("rg foo sub/{..,x}", 2), ("rg foo {src,..}", 2), ("rg foo .*", 2), ("rg foo {src,lib}", 0),
+        # round 5: a function that is only defined, a case arm that does not match, a cd after one it cannot know
+        ("f() { cd sub; }; rg foo", 2), ("case x in y) cd sub;; esac; rg foo", 2), ("cd $X; cd ~; rg foo", 2, "proj"), ("cd - && cd $HOME && rg foo", 2, "proj"), ("cd sub; rg foo", 2), ("f() { cd sub; }; rg foo sub", 0),
+        ("cd $X; cd ~; rg foo", 2), ("git ls-files | xargs rg x", 2), ("rg foo", 0, "proj"), ("git ls-files | xargs rg x", 0, "proj"), ("for f in *.py; do rg x \"$f\"; done", 0, "proj"), ("cd \"$(git rev-parse --show-toplevel)\" && rg x", 0, "proj"),
+        ("find . -exec rg x {} +", 0, "proj"), ("rg x $(git ls-files)", 0, "proj"),
+    ]
+
+    def test_the_home_search_shapes_exit_the_way_the_rule_says_through_the_real_hook(self):
+        wrong = []
+        for command, want, *where in self.REAL_HOOK_SHAPES:
+            cwd = self.HOME + "/" + where[0] if where else self.HOME
+            got = self.run_hook({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}).returncode
+            if got != want:
+                wrong.append("exit %d, wanted %d | %s" % (got, want, command))
+        print("home-search real hook: %d shapes fed to the hook script, %d with the wrong exit" % (len(self.REAL_HOOK_SHAPES), len(wrong)), file=sys.stderr)
+        self.assertEqual(wrong, [])
+
+    REAL_DIRECTORY_SHAPES = [  # (command, exit, directory below the home it runs in): in a home that holds `sub` and `proj`, so a cd to them is a cd to a directory that is there
+        ("f() { cd sub; }; rg foo", 2), ("case x in y) cd sub;; esac; rg foo", 2), ("cd $X; cd ~; rg foo", 2, "proj"), ("cd - && cd $HOME && rg foo", 2, "proj"), ("cd sub; rg foo", 0), ("cd sub && rg foo", 0),
+        ("cd sub && true; rg foo", 0), ("(cd sub; rg foo)", 0), ("(cd sub && rg foo)", 0), ("{ cd sub; rg foo; }", 0), ("if true; then cd sub; rg foo; fi", 0), ("for d in a; do cd sub; rg foo; done", 0),
+        ("case x in x) cd sub; rg foo;; esac", 0), ("if c; then cd sub; fi; rg foo", 2), ("{ cd sub; }; rg foo", 2), ("if c; then cd sub; else rg foo; fi", 2), ("case x in a) cd sub;; b) rg foo;; esac", 2),
+        ("if true; then cd sub; fi; rg foo", 2), ("for i in 1; do cd sub; done; rg foo", 2), ("! cd sub; rg foo", 2),
+        ("cd sub & rg foo", 2), ("(cd sub); rg foo", 2), ("cd sub | true; rg foo", 2), ("true && cd sub; rg foo", 2), ("f() { cd sub; }; f; rg foo", 2), ("cd; rg foo", 2), ("cd sub; cd ~; rg foo", 2),
+        ("rg foo", 2), ("git ls-files | xargs rg x", 0, "proj"), ("git ls-files | xargs rg x", 2), ("rg x $(git ls-files)", 0, "proj"), ("cd proj; rg foo", 0), ("cd \"$(git rev-parse --show-toplevel)\" && rg x", 0, "proj"),
+    ]
+
+    def test_the_cd_shapes_exit_the_way_the_rule_says_in_a_home_with_real_directories(self):
+        home = tempfile.mkdtemp(prefix="home-search-real-dirs-", dir=SCRATCH_HOME)
+        for name in ("sub", "proj"):
+            os.mkdir(os.path.join(home, name))
+        wrong = []
+        for command, want, *where in self.REAL_DIRECTORY_SHAPES:
+            cwd = os.path.join(home, where[0]) if where else home
+            got = self.run_hook({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}, home=home).returncode
+            if got != want:
+                wrong.append("exit %d, wanted %d | %s%s" % (got, want, command, " (in %s)" % where[0] if where else ""))
+        print("home-search real directories: %d cd shapes fed to the hook script in a home that holds sub and proj, %d with the wrong exit" % (len(self.REAL_DIRECTORY_SHAPES), len(wrong)), file=sys.stderr)
+        self.assertEqual(wrong, [])
+
+    def test_bash_find_over_the_home_directory_exits_2_and_the_refusal_is_one_log_line(self):
+        log = Path(SCRATCH_HOME) / "guard.jsonl"
+        log.unlink(missing_ok=True)
+        self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": "/work", "tool_input": {"command": "find ~ -name secret-name"}}, log).returncode, 2)
+        self.assertEqual(self.run_hook({"tool_name": "Glob", "cwd": self.HOME, "tool_input": {"pattern": "secret-name"}}, log).returncode, 2)
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([(r["rule"], r["tool"], r["matched"]) for r in records], [("home_search", "Bash", "find"), ("home_search", "Glob", "Glob")])
+        self.assertNotIn("secret-name", log.read_text())
 
 
 if __name__ == "__main__":
