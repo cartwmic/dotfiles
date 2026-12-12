@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""test-select-replay [-n N]: read-only. Replays the plain selection (scripts/test-changed's select(), the same code --plain runs) on each of the last N
+"""test-select-replay [-n N]: changes nothing in the repo. Replays the plain selection (scripts/test-changed's select(), the same code --plain runs) on each of the last N
 non-merge commits of origin/main, each commit against its parent. It prints the refusal count and rate by reason, once with the docs rule (DOCS_ONLY) and
 once without it, then the commits that touch docs/plans/ or tests/README.md with what each gets, and a grep of tests/ for those paths.
 
 Approximate, and said so: it counts COMMITS, not list calls. The 40.4% baseline (139 of 344 list calls, ~/.local/state/test-changed/runs.jsonl) counts calls.
-It reads the suites and the test files from this checkout, not from each commit, and it reads scripts/ci-linux.sh from this checkout too."""
+It reads the suites and the test files from this checkout, not from each commit, and it reads scripts/ci-linux.sh from this checkout too.
+
+Each run appends one JSON line to $XDG_STATE_HOME/test-select/replays.jsonl (default ~/.local/state): when, which origin/main commit, how many commits, the
+refusal counts with and without the docs rule, the docs groups, and the seconds it took. A log that cannot be written is said on stderr, never fatal."""
 import importlib.util
 import importlib.machinery
 import multiprocessing
 import os
+import json
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 
@@ -53,7 +59,18 @@ def evaluate(item):
     return (sha, paths, with_docs, without, docs)
 
 
+def log_replay(record):
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state")
+    try:
+        os.makedirs(os.path.join(state, "test-select"), exist_ok=True)
+        with open(os.path.join(state, "test-select", "replays.jsonl"), "a") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError as e:
+        print("test-select-replay: could not write the replay log: %s" % e, file=sys.stderr)
+
+
 def main(argv):
+    started = time.time()
     n = int(argv[argv.index("-n") + 1]) if "-n" in argv else 344
     suites, apart = tc.ci_commands((ROOT / "scripts/ci-linux.sh").read_text())
     shas = git("log", "--no-merges", "--format=%H", f"-n{n}", "origin/main").split()
@@ -81,6 +98,10 @@ def main(argv):
     print("tests/ files that name docs/plans or tests/README:")
     print("    " + ("\n    ".join(str(Path(p).relative_to(ROOT)) for p in grep.stdout.split()) or "none"))
     print("approximate: this counts commits, not list calls; the 40.4% baseline counts list calls.")
+    log_replay({"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "tool": "test-select-replay", "action": "replay", "outcome": "done",
+                "revision": git("rev-parse", "origin/main").strip(), "n": n, "commits": total,
+                "refused_with_docs_rule": sum(1 for r in rows if r[2] is not None), "refused_without_docs_rule": sum(1 for r in rows if r[3] is not None),
+                "mixed_newly_selected": len(mixed), "docs_only": len(docs_only), "seconds": round(time.time() - started, 1)})
     return 0
 
 

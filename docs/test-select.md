@@ -37,7 +37,7 @@ Written by `change.ts` once, after the builder's test turn. It holds the decisio
 
 **Known gap, stated:** a test turn that times out (the `fix` stage limit, 30 min) or errors never reaches the row write, because no step runs after an agent turn fails. Such a run has no `test-select` row. The existing timeout path handles the run. The report cannot count it. This is the owner's single-row decision; a second row would fix it and is not in this run.
 
-**Replay (read-only):** `scripts/test-select-replay -n N` replays the plain selection on the last N commits of origin/main, with and without the docs rule, and prints the docs-only commits and a grep of tests/. It counts commits, not list calls, so it is approximate beside the 40.4% baseline (list calls).
+**Replay (changes nothing in the repo; logs each run):** `scripts/test-select-replay -n N` replays the plain selection on the last N commits of origin/main, with and without the docs rule, and prints the docs-only commits and a grep of tests/. It counts commits, not list calls, so it is approximate beside the 40.4% baseline (list calls). Each run appends one JSON line to `$XDG_STATE_HOME/test-select/replays.jsonl` (when, the origin/main commit, the counts with and without the docs rule, seconds).
 
 **Saving per row** (read by the report, not written):
 - `selective`: `full_baseline_seconds - seconds`.
@@ -61,8 +61,8 @@ A triage agent appends this row when a full run fails on something the selective
 
 Read them with `scripts/test-select-report` (read-only; it prints both numbers, or `unknown`). It reads `workflows.jsonl` and the plain-mode refusal rate from `runs.jsonl`.
 
-- **Coupling misses:** 2 or more `select-miss` rows with `proven: true` in any 20 consecutive `selective` changes: switch off.
-- **Saving:** median saving over the last 20 `test-select` rows under 60 s: switch off. Refusals count as negative.
+- **Coupling misses:** 2 or more `select-miss` rows with `proven: true` in any 20 consecutive `selective` changes: switch off. A miss counts against the selection of its run whose `selected_head` or `head` is its `selective_head` (the newest selection of that run when it names none); run names can repeat, so the name alone never spreads one miss over several selections.
+- **Saving:** median saving over the last 20 `test-select` rows under 60 s: switch off. Refusals count as negative. The report subtracts as exact decimals, so a saving of exactly 60 s is not below 60.
 
 ## Ways back
 

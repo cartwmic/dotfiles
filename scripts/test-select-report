@@ -9,6 +9,7 @@ import json
 import os
 import statistics
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 WINDOW = 20
@@ -29,16 +30,38 @@ def read_rows(path):
     return rows
 
 
+def number(v):
+    """A log number as an exact decimal (the log holds 512.3, not its binary float), or None when it is not a number."""
+    return Decimal(str(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
 def saving(row):
-    """The doc's saving per row, or None when it is left out (off, or an unknown baseline)."""
-    base, secs = row.get("full_baseline_seconds"), row.get("seconds")
-    if not isinstance(base, (int, float)) or not isinstance(secs, (int, float)):
+    """The doc's saving per row as an exact decimal, or None when it is left out (off, or an unknown baseline)."""
+    base, secs = number(row.get("full_baseline_seconds")), number(row.get("seconds"))
+    if base is None or secs is None:
         return None
     if row.get("outcome") == "selective":
         return base - secs
     if row.get("outcome") == "full":
-        return min(0, base - secs) - (row.get("select_seconds") or 0)
+        return min(Decimal(0), base - secs) - (number(row.get("select_seconds")) or Decimal(0))
     return None
+
+
+def misses_per_selection(selective, workflows):
+    """Proven select-miss rows, counted once each against one selective row. A miss names its run and the head it was selected at (`selective_head`):
+    it counts against the selection of that run whose selected_head or head is that commit. A miss with no head, or one that matches no selection,
+    counts against the newest selection of its run. A run name can be reused, so the name alone never spreads one miss over every selection with that name."""
+    counts = [0] * len(selective)
+    for r in workflows:
+        if r.get("stage") != "select-miss" or r.get("proven") is not True:
+            continue
+        same_run = [i for i, t in enumerate(selective) if t.get("run") == r.get("run")]
+        head = r.get("selective_head")
+        by_head = [i for i in same_run if head and head in (selective[i].get("selected_head"), selective[i].get("head"))]
+        pick = by_head or same_run   # a head that matches no selection (an odd record) still counts, against the newest of its run
+        if pick:
+            counts[pick[-1]] += 1
+    return counts
 
 
 def main(argv):
@@ -51,11 +74,7 @@ def main(argv):
     tests = [r for r in workflows if r.get("stage") == "test-select"]
     selective = [r for r in tests if r.get("outcome") == "selective"]
     if selective:
-        proven_per_run = {}
-        for r in workflows:
-            if r.get("stage") == "select-miss" and r.get("proven") is True:
-                proven_per_run[r.get("run")] = proven_per_run.get(r.get("run"), 0) + 1
-        counts = [proven_per_run.get(r.get("run"), 0) for r in selective]   # every proven row counts, so two misses on one run are 2
+        counts = misses_per_selection(selective, workflows)   # every proven row counts once, so two misses on one selection are 2
         size = min(WINDOW, len(counts))
         worst = max(sum(counts[i:i + size]) for i in range(len(counts) - size + 1))
         print(f"proven coupling misses, most in any {size} consecutive selective changes: {worst} (switch off at 2)")

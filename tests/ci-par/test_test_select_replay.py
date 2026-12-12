@@ -1,5 +1,6 @@
 """scripts/test-select-replay: replays the plain selection on past commits of origin/main, in a small fixture repo. It must print the docs rule's three
 groups (mixed commits it now selects, docs-only commits, other refusals), the docs-commit list, the grep of tests/, and the commits-not-calls note."""
+import json
 import os
 import shutil
 import subprocess
@@ -66,6 +67,18 @@ class TestSelectReplay(unittest.TestCase):
         self.assertIn("tests/ci-par/test_mentions_plans.py", out)
         self.assertIn("tests/beta/check_readme.sh", out)   # a reader that is not a Python file
         self.assertIn("counts commits, not list calls", out)
+
+    def test_each_run_leaves_one_json_line_in_the_replay_log(self):
+        log = Path(self.tmp.name) / "state/test-select/replays.jsonl"
+        log.unlink(missing_ok=True)
+        self.replay()
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        head = subprocess.run(["git", "rev-parse", "origin/main"], cwd=self.root, capture_output=True, text=True).stdout.strip()
+        self.assertEqual((rec["action"], rec["outcome"], rec["revision"], rec["n"], rec["commits"]), ("replay", "done", head, 4, 4))
+        self.assertEqual((rec["refused_with_docs_rule"], rec["refused_without_docs_rule"], rec["mixed_newly_selected"], rec["docs_only"]), (2, 3, 1, 1))
+        self.assertIn("utc", rec)
 
 
 if __name__ == "__main__":

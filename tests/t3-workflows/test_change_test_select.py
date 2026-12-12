@@ -172,6 +172,35 @@ if (!(rows[0].seconds < 1.0)) fail('seconds ' + rows[0].seconds + ' includes the
 """)
 
 
+QUOTE_SUITE_JS = select_js(r"""
+const repoQ = newRepo(); withSelector(repoQ);
+scripted({ implement: writesIn('tests/agent-report/journey_q.py') });
+const p = changePayload(repoQ, { ownerIntent: 'SELECT-Q', bar: 'shared', name: "it's a run" });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes');
+const t = r.calls.find((c) => c.name === 'test');
+if (!t) fail('no test turn after implement');
+const lines = t.opts.brief.split('\n').filter((l) => l.includes('suite-receipt run --suite'));
+same(lines.length, 1, 'one suite command line');
+if (!lines[0].includes("SUITE_RECEIPT_RUN='it'\\''s a run' run-and-wake -- ")) fail('the run name is not one quoted shell word: ' + lines[0]);
+try { execFileSync('sh', ['-n', '-c', lines[0].trim()], { stdio: 'pipe' }); } catch (e) { fail('sh -n rejects the suite command: ' + e.stderr); }
+""")
+
+QUOTE_FULL_JS = select_js(r"""
+const repoU = newRepo(); withSelector(repoU);
+scripted({ implement: writesIn('tests/support/journey_u.py') });
+const p = changePayload(repoU, { ownerIntent: 'SELECT-U', bar: 'shared', name: "it's a full run" });
+const r = await done(p);
+same(r.result.outcome, 'completed', 'the run completes');
+const t = r.calls.find((c) => c.name === 'test');
+if (!t) fail('no test turn after implement');
+const lines = t.opts.brief.split('\n').filter((l) => l.includes('run-and-wake -- ' + FULL));
+same(lines.length, 1, 'one full-check line');
+if (!lines[0].includes("SUITE_RECEIPT_RUN='it'\\''s a full run' run-and-wake -- ")) fail('the run name is not one quoted shell word: ' + lines[0]);
+try { execFileSync('sh', ['-n', '-c', lines[0].trim()], { stdio: 'pipe' }); } catch (e) { fail('sh -n rejects the full command: ' + e.stderr); }
+""")
+
+
 class ChangeTestSelectTests(unittest.TestCase):
     def test_a_shared_file_change_gets_the_full_check_and_a_shared_row(self):
         journey(SHARED_JS, "select-shared")
@@ -190,6 +219,12 @@ class ChangeTestSelectTests(unittest.TestCase):
 
     def test_h_the_row_seconds_do_not_include_the_usage_lookup(self):
         journey(TIMING_JS, "select-timing")
+
+    def test_i_a_run_name_with_a_space_and_an_apostrophe_stays_one_shell_word_in_the_suite_command(self):
+        journey(QUOTE_SUITE_JS, "select-quote-suite")
+
+    def test_i_a_run_name_with_a_space_and_an_apostrophe_stays_one_shell_word_in_the_full_command(self):
+        journey(QUOTE_FULL_JS, "select-quote-full")
 
     def test_g_a_fix_that_touches_a_shared_file_gets_the_full_check(self):
         journey(FIX_JS, "select-fix-shared")

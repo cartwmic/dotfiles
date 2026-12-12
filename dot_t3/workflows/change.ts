@@ -179,8 +179,14 @@ async function selectTests(workDir: string, baseSha: string): Promise<SelectResu
   return full(reason, paths);
 }
 
+/** A run name as one shell word: left bare when it is plain, single-quoted (a quote becomes '\'') when it has a space, an apostrophe or any other shell character. */
+function shellWord(v: string): string {
+  return /^[A-Za-z0-9._\/:@%+=,-]+$/.test(v) ? v : "'" + v.split("'").join("'\\''") + "'";
+}
+
 /** The test-turn text for a selection: the exact suite jobs, or the full check. Read-only: it names what to run. */
-function suiteTurnText(sel: SelectResult, run: string): string {
+function suiteTurnText(sel: SelectResult, runName: string): string {
+  const run = shellWord(runName);
   const wait = "Then wait for every job: run `run-and-wake --wait <JOB_ID>` with Bash run_in_background, then call t3_background_wait with those task ids. Fix any failure and commit it.\n\n";
   if (sel.outcome !== "selective") {
     return `Test suites. Run the full check, exactly this command and no other, from your working folder:\n  SUITE_RECEIPT_RUN=${run} run-and-wake -- ${FULL_CHECK}\n` + wait;

@@ -70,6 +70,21 @@ class TestSelectReport(unittest.TestCase):
         rows += [row("select-miss", "r3", outcome="proven", proven=True, failing_suite="tests/a"), row("select-miss", "r3", outcome="proven", proven=True, failing_suite="tests/b")]
         self.assertIn("most in any 20 consecutive selective changes: 2 (switch off at 2)", self.report(rows))
 
+    def test_a_reused_run_name_counts_a_miss_once_against_the_selection_it_names(self):
+        # two selections share a run name; the one proven miss names the first one's head, so it is one miss, not two
+        rows = [row("test-select", "abc", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0, selected_head="h1", head="h1"),
+                row("test-select", "abc", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0, selected_head="h2", head="h2")]
+        rows += [row("test-select", f"r{i}", outcome="selective", seconds=50, full_baseline_seconds=300, select_seconds=1.0) for i in range(18)]
+        rows += [row("select-miss", "abc", outcome="proven", proven=True, selective_head="h1")]
+        self.assertIn("most in any 20 consecutive selective changes: 1 (switch off at 2)", self.report(rows))
+
+    def test_a_saving_of_exactly_sixty_is_not_below_sixty_even_when_floats_disagree(self):
+        # 512.3 - 452.3 is 59.99999999999994 in binary floating point; as decimals it is exactly 60
+        rows = [row("test-select", f"r{i}", outcome="selective", seconds=452.3, full_baseline_seconds=512.3, select_seconds=1.0) for i in range(20)]
+        out = self.report(rows)
+        self.assertIn("not below 60 s", out)
+        self.assertNotIn("switch off:", out)
+
     def test_a_median_just_under_sixty_says_it_is_below_sixty(self):
         # ten savings of 59.9 and ten of 60.0: the median is 59.95, which prints as 60.0 but is below 60
         rows = [row("test-select", f"a{i}", outcome="selective", seconds=100.1, full_baseline_seconds=160.0, select_seconds=1.0) for i in range(10)]
