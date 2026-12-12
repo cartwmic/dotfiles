@@ -383,6 +383,19 @@ def clear_kept(repo, path, branch):
     path = Path(path).resolve()
     listed = worktrees_of(repo)
     primary = Path(listed[0][0]).resolve()
+    git(repo, "fetch", "-q", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch), check=False)
+    safe = [r for r in ("origin/" + branch, "origin/main") if git(repo, "rev-parse", "--verify", "-q", r, check=False).returncode == 0]
+
+    def unique_commits(where, ref):
+        """True when `ref` (read in `where`) has a commit that neither origin/<branch> nor origin/main holds: removing or resetting it would lose that work."""
+        if git(where, "rev-parse", "--verify", "-q", ref, check=False).returncode:
+            return False
+        return not any(git(where, "merge-base", "--is-ancestor", ref, r, check=False).returncode == 0 for r in safe)
+
+    if unique_commits(repo, "refs/heads/" + branch):
+        raise Stop(EXIT_NOT_READ, "the local branch %s has commits that are not on origin; nothing was removed or reset. Push them or move them to another branch, then run again" % branch)
+    if (path / ".git").exists() and unique_commits(path, "HEAD"):
+        raise Stop(EXIT_NOT_READ, "the kept worktree %s has commits that are not on origin; nothing was removed. Push them or move them to another branch, then run again" % path)
     for held, held_branch in listed:
         here = Path(held).resolve()
         if here != path:
@@ -513,9 +526,13 @@ def file_issue(slug, title, body):
 
 def issue_body(old, host):
     """The three parts the issue rule asks for: Problem, Wanted and Done when."""
-    return ("## Problem\n\nThe agent pods' T3 pin (`[t3Pin]` in `.chezmoidata.toml`) is %s and the host's T3 is %s. T3 refuses a link between two versions.\n\n"
-            "## Wanted\n\nMove `[t3Pin]` (and `[t3PinNext]` unless it is newer) to %s, with the sha256s read from the release's `SHA256SUMS`.\n\n"
-            "## Done when\n\nThe pin PR is merged and the next pod start installs %s. Filed by `t3_pin_check.py --open-prs`.\n" % (old, host, host, host))
+    if old == host:
+        problem = ("The agent pods' T3 pin (`[t3Pin]` in `.chezmoidata.toml`) names the host's T3 (%s) but its sha256s are not the release's `SHA256SUMS`. The install would refuse the archive." % host)
+        wanted = "Set the sha256s of `[t3Pin]` (and of `[t3PinNext]` where it holds %s) to the release's `SHA256SUMS` values." % host
+    else:
+        problem = "The agent pods' T3 pin (`[t3Pin]` in `.chezmoidata.toml`) is %s and the host's T3 is %s. T3 refuses a link between two versions." % (old, host)
+        wanted = "Move `[t3Pin]` (and `[t3PinNext]` unless it is newer) to %s, with the sha256s read from the release's `SHA256SUMS`." % host
+    return ("## Problem\n\n%s\n\n## Wanted\n\n%s\n\n## Done when\n\nThe pin PR is merged and the next pod start installs %s. Filed by `t3_pin_check.py --open-prs`.\n" % (problem, wanted, host))
 
 
 def make_plane_item(title, text):
@@ -533,19 +550,22 @@ def write_temp(text):
     return handle.name
 
 
-def adopt_input(source, slug, number, plane_item, host, branch):
+def adopt_input(source, slug, number, plane_item, host, branch, old=None):
     """The `change` workflow's input for a bump PR: adopt the branch, shared bar, the intent signed by the owner. Its notices go to the coordinator thread the environment names."""
     return {"name": "t3-pin-%s-adopt" % re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), "project": os.environ.get("T3_PIN_CHECK_T3_PROJECT", DOTFILES_T3_PROJECT),
             "projectPath": str(source), "planeItem": plane_item, "adoptBranch": branch,
             "goal": "The agent pods run the same T3 as the host (%s), so T3 accepts a link between them." % host,
-            "ownerIntent": ("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin behind this host's T3 (%s) and moved [t3Pin] to it (and [t3PinNext] too, unless it is "
-                            "already newer), with the sha256s read from the release's SHA256SUMS (decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS)),
+            "ownerIntent": (("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin at this host's T3 (%s) but with sha256s that are not the release's, and set them to the "
+                             "values in the release's SHA256SUMS (the version does not change; decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS))
+                            if old == host else
+                            ("Automated: t3_pin_check.py --open-prs found the dotfiles T3 pin behind this host's T3 (%s) and moved [t3Pin] to it (and [t3PinNext] too, unless it is "
+                             "already newer), with the sha256s read from the release's SHA256SUMS (decision %s). Merge only the pin bump; nothing else changes." % (host, BUMP_DECISIONS))),
             "commentSync": {"pr": "%s#%d" % (slug, number)}}
 
 
-def start_adopt_run(source, slug, number, plane_item, host, branch):
+def start_adopt_run(source, slug, number, plane_item, host, branch, old=None):
     """Starts the adopt `change` run for the PR and returns its run id; the PR is not merged until that run and the merge gate pass."""
-    payload = json.dumps(adopt_input(source, slug, number, plane_item, host, branch))
+    payload = json.dumps(adopt_input(source, slug, number, plane_item, host, branch, old))
     key = "t3-pin-%s-%d" % (re.sub(r"[^A-Za-z0-9]+", "-", host).strip("-"), number)
     out = run(["t3", "workflow", "start", "change", "--key", key, "--json", "--input", payload]).stdout
     try:
@@ -557,7 +577,10 @@ def start_adopt_run(source, slug, number, plane_item, host, branch):
 
 def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_: None):
     title = "t3 pin: %s" % host
-    shared = ("## What changes\n\nMoves `[t3Pin]` from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
+    what = ("Moves `[t3Pin]` from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). " % (pin["version"], host)
+            if pin["version"] != host else
+            "Sets the sha256s of `[t3Pin]` (and of `[t3PinNext]` where it holds %s) to the release's values; the version is already %s. " % (host, host))
+    shared = ("## What changes\n\n%s"
               "Made by `t3_pin_check.py --open-prs`; it does not merge.\n\n"
               "## Why\n\nThe agent pods and the host must run one T3 release. The budget-steward image pin moves in a matching PR in that repo.\n\n"
               "## How it was checked\n\nThe sha256s are the linux lines of the release's `SHA256SUMS` (%s), not a copy by hand. The install checks the archive against them, "
@@ -565,7 +588,7 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_
               "## Risk and rollback\n\nLow. Both profiles get the pin; script 05 reads it on the agent pods, and hosts with no pin behave as before. Revert the merge to go back.\n\n"
               "## Known limits\n\nNone\n\n"
               "## Proven\n\nNot run by hand: the pin checker made this change by script. The release's SHA256SUMS is the source of the hashes, and the install checks them at the next pod start.\n"
-              % (pin["version"], host, sums_text(host, sums)))
+              % (what, sums_text(host, sums)))
     keep_at = worktree_at(bump_branch(host))
     branch = publish(source, DOTFILES_PIN_FILE, dotfiles_edit, host, sums, title, "sha256s: " + sums_text(host, sums), dry_run, keep_at=keep_at)
     if dry_run:
@@ -597,14 +620,14 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False, log=lambda *_
     record.update({"pr": url, "number": number})
     save_open_state(host, record)
     write_record("%s#%d" % (slug.split("/")[1], number), BUMP_DECISIONS)
-    return launch_adopt_run(source, slug, host, branch, record, log)
+    return launch_adopt_run(source, slug, host, branch, record, log, pin["version"])
 
 
-def launch_adopt_run(source, slug, host, branch, record, log):
+def launch_adopt_run(source, slug, host, branch, record, log, old=None):
     """Starts the adopt run for the PR in the state record and keeps its id there. The branch is checked out, clean, at keep_at: the run needs that."""
     url, issue, item = record["pr"], record["issue"], record["item"]
     try:
-        run_id = start_adopt_run(source, slug, record["number"], item, host, branch)
+        run_id = start_adopt_run(source, slug, record["number"], item, host, branch, old)
     except Stop as stop:
         log("open-prs", "dotfiles bump %s: PR %s is open but its adopt run did not start" % (host, url))
         raise Stop(stop.code, "the dotfiles PR is open (%s, issue #%d, Plane %s) but its adopt run did not start: %s. The next --open-prs run starts it (the branch is kept "
@@ -616,13 +639,14 @@ def launch_adopt_run(source, slug, host, branch, record, log):
         url, issue, item, run_id, worktree_at(branch))
 
 
-def resume_dotfiles_run(source, slug, host, url, dry_run, log):
+def resume_dotfiles_run(source, slug, host, url, old, dry_run, log):
     """The dotfiles PR is open but its adopt run never started (the run failed to start, or the PR was made and its answer was lost): check its branch out again, clean, and start the run."""
     record, branch = load_open_state(host), bump_branch(host)
     if dry_run:
         return "(dry run) would start the adopt run for the open PR %s" % url
     record.update({"pr": url, "number": int(url.rsplit("/", 1)[1])})
     save_open_state(host, record)
+    write_record("%s#%d" % (slug.split("/")[1], record["number"]), BUMP_DECISIONS)  # the first run may have died before it wrote the record; an existing one is never overwritten
     git(source, "fetch", "-q", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch))
     keep_at = worktree_at(branch)
     kept = [b for p, b in worktrees_of(source) if Path(p).resolve() == keep_at.resolve()]
@@ -632,7 +656,7 @@ def resume_dotfiles_run(source, slug, host, url, dry_run, log):
         clear_kept(source, keep_at, branch)
         keep_at.parent.mkdir(parents=True, exist_ok=True)
         git(source, "worktree", "add", "-q", "-B", branch, keep_at, "origin/" + branch)
-    return launch_adopt_run(source, slug, host, branch, record, log)
+    return launch_adopt_run(source, slug, host, branch, record, log, old)
 
 
 def open_steward_pr(repo, api, token, host, pin, sums, dry_run=False):
@@ -681,7 +705,7 @@ def open_prs(args, host, pins, report, log):
     # The Gitea call needs a token from the credential helper, so it goes first: a failure there leaves no GitHub PR. If the GitHub call then fails, the next run
     # sees the steward PR as done and opens only the dotfiles one. Each result is printed as soon as it exists, so a later failure does not hide it.
     openers = {"steward": lambda: open_steward_pr(args.steward_repo, api, token, host, pins["steward"], sums, args.dry_run),
-               "dotfiles": (lambda: resume_dotfiles_run(args.dotfiles_source, slug, host, already["dotfiles"][0], args.dry_run, log)) if resumable
+               "dotfiles": (lambda: resume_dotfiles_run(args.dotfiles_source, slug, host, already["dotfiles"][0], pins["dotfiles"]["version"], args.dry_run, log)) if resumable
                else (lambda: open_dotfiles_pr(args.dotfiles_source, slug, host, pins["dotfiles"], sums, args.dry_run, log))}
     for repo in missing:
         url = openers[repo]()

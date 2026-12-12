@@ -506,6 +506,8 @@ class OpenPrs(Case):
         for part in ("## Problem", "## Wanted", "## Done when"):
             self.assertIn(part, issue)
         self.assertTrue(body.rstrip().endswith("Plane: AGENT-300"), body[-60:])
+        self.assertIn("Moves `[t3Pin]` from %s to %s" % (OLD, NEW), body)
+        self.assertIn("behind this host's T3", json.loads(calls[2].split(" --input ", 1)[1])["ownerIntent"])
         for heading in ("## Known limits", "## Proven", "## Risk and rollback"):
             self.assertIn(heading, body)
         self.assertIn("workflow start change --key t3-pin-%s-100 --json --input" % re.sub(r"[^A-Za-z0-9]+", "-", NEW).strip("-"), calls[2])
@@ -672,6 +674,50 @@ class OpenPrs(Case):
         self.assertEqual(self.adopt_payload()["planeItem"], "AGENT-300")
         self.assertEqual(len(self.creates()), 1, "no second PR")
         self.assertEqual(self.run_check("--open-prs").returncode, 4)
+
+    def test_a_resumed_pr_gets_its_agent_record_and_an_existing_record_is_kept(self):
+        (self.dir / "gh-lose").write_text("")
+        self.run_check("--open-prs")
+        record = self.dir / "traces/emitted/review/dotfiles#100/pr-record.md"
+        self.assertFalse(record.exists(), "the first run died before it wrote the record")
+        (self.dir / "gh-lose").unlink()
+        self.assertEqual(self.run_check("--open-prs").returncode, 0)
+        self.assertIn("Decisions: #3685", record.read_text())
+        record.write_text("edited by hand\n")
+        (self.dir / "fake-fail-t3").write_text("")  # a later resume must not overwrite it
+        self.assertEqual(self.run_check("--open-prs").returncode, 4)
+        self.assertEqual(record.read_text(), "edited by hand\n")
+
+    def test_a_commit_made_in_the_kept_worktree_is_never_discarded_by_a_retry(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        self.run_check("--open-prs")
+        (self.dir / "fake-fail-t3").unlink()
+        path = self.kept_worktree()
+        (path / "mine.txt").write_text("my work")
+        git(path, "add", "mine.txt")
+        git(path, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "mine")
+        mine = git(path, "rev-parse", "HEAD").strip()
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("commits that are not on origin", r.stderr)
+        self.assertEqual(git(path, "rev-parse", "HEAD").strip(), mine)
+        self.assertEqual((path / "mine.txt").read_text(), "my work")
+        self.assertEqual([c.split()[0] for c in self.fake_calls()], ["issue-open", "plane-item", "t3"], "no run was started over it")
+
+    def test_a_commit_on_the_local_branch_with_no_worktree_is_never_reset_by_a_retry(self):
+        (self.dir / "fake-fail-t3").write_text("")
+        self.run_check("--open-prs")
+        (self.dir / "fake-fail-t3").unlink()
+        path = self.kept_worktree()
+        (path / "mine.txt").write_text("my work")
+        git(path, "add", "mine.txt")
+        git(path, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "mine")
+        mine = git(path, "rev-parse", "HEAD").strip()
+        git(self.dotfiles, "worktree", "remove", str(path))  # clean: git lets it go; the branch is left holding the commit
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("commits that are not on origin", r.stderr)
+        self.assertEqual(git(self.dotfiles, "rev-parse", "refs/heads/" + branch(NEW)).strip(), mine)
 
     def test_a_hand_opened_pr_with_no_saved_state_is_still_done(self):
         # (already covered for the steward order above; this one names the no-state case for the resume rule)
@@ -893,6 +939,27 @@ class OpenPrs(Case):
         r = self.run_check("--open-prs")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("t3_sha256=%s;;" % NEW_X64, self.show("steward.git", "Dockerfile", branch(NEW)))
+
+
+class SameVersionDotfiles(Case):
+    """The dotfiles pin already names the host's version but holds hashes that are not the release's; the steward pin is behind."""
+    host = NEW
+    dotfiles_pin = NEW
+
+    def test_the_owner_texts_say_the_hashes_are_corrected_and_not_that_the_version_moves(self):
+        r = self.run_check("--open-prs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        body = self.gh_create_body()
+        self.assertNotIn("from %s to %s" % (NEW, NEW), body)
+        self.assertIn("Sets the sha256s", body)
+        self.assertIn("the version is already %s" % NEW, body)
+        call = [c for c in self.fake_calls() if c.startswith("t3 workflow start")][0]
+        intent = json.loads(call.split(" --input ", 1)[1])["ownerIntent"]
+        self.assertNotIn("behind", intent)
+        self.assertIn("the version does not change", intent)
+        issue = (self.dir / "issue-body.md").read_text()
+        self.assertNotIn("is %s and the host's T3 is %s" % (NEW, NEW), issue)
+        self.assertIn("not the release's", issue)
 
 
 class WhichPrIsTheBump(Case):
