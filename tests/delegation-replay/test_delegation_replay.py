@@ -564,7 +564,7 @@ class LedgerAsks(Base):
         con = sqlite3.connect(db)
         con.execute("""CREATE TABLE asks (id INTEGER, summary TEXT, question TEXT, options TEXT,
             recommendation TEXT, recommended INTEGER, answer_choice INTEGER, answer_other TEXT,
-            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT)""")
+            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT, answer TEXT)""")
         opts = json.dumps([{"title": "A", "consequence": "a"}, {"title": "B", "consequence": "b"}])
         rows = [
             (1, "s1", "q1", opts, "take A", 1, 1, None, "2026-11-01T10:00:00Z", "michael", "why", None, "answered"),
@@ -576,7 +576,9 @@ class LedgerAsks(Base):
              None, "answered"),
             (6, "s6", "q6", opts, "take A", 1, 1, None, "2026-11-01T10:00:00Z", "coordinator", "why", None, "answered"),
         ]
-        con.executemany("INSERT INTO asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.executemany("INSERT INTO asks (id, summary, question, options, recommendation, recommended, answer_choice, answer_other, answered_at, answered_by, why, updated_why, state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        # Row 7 is answered in words only: no choice, no other text, the words in `answer`.
+        con.execute("INSERT INTO asks (id, summary, question, options, recommendation, recommended, answer_choice, answer_other, answered_at, answered_by, why, updated_why, state, answer) VALUES (7, 's7', 'q7', ?, 'take A', 1, NULL, NULL, '2026-11-01T10:00:00Z', 'michael', 'why', NULL, 'answered', 'can u run them for me?')", (opts,))
         con.commit()
         con.close()
         DR.LEDGER_DB = db
@@ -585,7 +587,8 @@ class LedgerAsks(Base):
         self.assertEqual(by_id["ledger-ask-1"]["expected"], "take")
         self.assertEqual(by_id["ledger-ask-2"]["expected"], "other")
         self.assertEqual(by_id["ledger-ask-3"]["expected"], "other")
-        self.assertEqual(set(by_id), {"ledger-ask-1", "ledger-ask-2", "ledger-ask-3"})
+        self.assertEqual(by_id["ledger-ask-7"]["expected"], "other")
+        self.assertEqual(set(by_id), {"ledger-ask-1", "ledger-ask-2", "ledger-ask-3", "ledger-ask-7"})
         self.assertEqual(by_id["ledger-ask-1"]["date"], "2026-11-01")
 
 
@@ -596,14 +599,14 @@ class LedgerFilterCounted(Base):
         con = sqlite3.connect(db)
         con.execute("""CREATE TABLE asks (id INTEGER, summary TEXT, question TEXT, options TEXT,
             recommendation TEXT, recommended INTEGER, answer_choice INTEGER, answer_other TEXT,
-            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT)""")
+            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT, answer TEXT)""")
         opts = json.dumps([{"title": "A", "consequence": "a"}, {"title": "B", "consequence": "b"}])
         rows = [
             (1, "s1", "q1", opts, "take A", 1, 1, None, "2026-11-01T10:00:00Z", "michael", "why", None, "answered"),
             (2, "s2", "q2", opts, "take A", 1, None, None, None, None, "why", None, "open"),
             (3, "s3", "q3", opts, "take A", 1, 1, None, "2026-11-01T10:00:00Z", "coordinator", "why", None, "answered"),
         ]
-        con.executemany("INSERT INTO asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.executemany("INSERT INTO asks (id, summary, question, options, recommendation, recommended, answer_choice, answer_other, answered_at, answered_by, why, updated_why, state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         con.commit()
         con.close()
         DR.LEDGER_DB = db
@@ -1196,9 +1199,9 @@ class JudgeInputs(Base):
         con = sqlite3.connect(db)
         con.execute("""CREATE TABLE asks (id INTEGER, summary TEXT, question TEXT, options TEXT,
             recommendation TEXT, recommended INTEGER, answer_choice INTEGER, answer_other TEXT,
-            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT)""")
+            answered_at TEXT, answered_by TEXT, why TEXT, updated_why TEXT, state TEXT, answer TEXT)""")
         opts = json.dumps([{"title": "A", "consequence": "a"}, {"title": "B", "consequence": "b"}])
-        con.execute("INSERT INTO asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO asks (id, summary, question, options, recommendation, recommended, answer_choice, answer_other, answered_at, answered_by, why, updated_why, state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (7, "LEDGER-SUMMARY", "LEDGER-QUESTION", opts, "LEDGER-REC", 1, 2, "SENT-LEDGER-ANSWER",
                      "2026-11-01T10:00:00Z", "michael", "SENT-LEDGER-WHY", "SENT-LEDGER-UPDATED", "answered"))
         con.commit()

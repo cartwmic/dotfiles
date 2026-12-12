@@ -356,7 +356,9 @@ def build_gold():
 
 
 def build_ledger_asks(skipped=None):
-    """The ledger's answered asks as cases. When a Counter is passed, the asks the filter leaves out are counted in it by reason."""
+    """The ledger's answered asks as cases. When a Counter is passed, the asks the filter leaves out are counted in it by reason.
+    An answer given only in words (the `answer` column, with no choice and no other text) is free text with no choice, so it is
+    a case with expected "other", as an answer_other row is."""
     if not os.path.exists(LEDGER_DB):
         return []
     con = sqlite3.connect(f"file:{LEDGER_DB}?mode=ro", uri=True)
@@ -365,7 +367,7 @@ def build_ledger_asks(skipped=None):
                   answer_other, answered_at, answered_by, why, updated_why, state
            FROM asks
            WHERE recommended IS NOT NULL
-             AND (answer_choice IS NOT NULL OR answer_other IS NOT NULL)
+             AND (answer_choice IS NOT NULL OR answer_other IS NOT NULL OR TRIM(COALESCE(answer, '')) <> '')
              AND (answered_by = 'michael' OR answered_by IS NULL)
              AND NOT (state = 'relayed' AND answered_by IS NULL AND
                       (why LIKE '%housekeeping%' OR updated_why LIKE '%housekeeping%'))
