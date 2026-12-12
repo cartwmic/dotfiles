@@ -3209,11 +3209,37 @@ dropWorktree(repo, r.result);
 """)
 
 
+# A transient outage at the final owner-comment check pauses the run on a card. Retry reads the comments again; the reviews are not redone and the record is written once.
+CHANGE_OUTAGE_JS = repair_note_js(r"""
+const run = async (answer, mode) => {
+  setCs('clean');
+  scripted({ implement: writes('a.txt'), 'diff-review-*': () => { setCs('unavailable'); return 'VERDICT: PASS'; } });
+  script.answer = (n) => (n.startsWith('comment-sync-outage') ? answer(n) : 'approve');
+  const p = changePayload(repo, { commentSync: { shartifact: 'abc123' } });
+  const r = await runAsync('change', p);
+  return { p, r, calls: names(r.calls) };
+};
+const retryClean = await run(() => (setCs('clean'), { choice: 'retry' }));
+same([retryClean.r.result.outcome, retryClean.calls.filter((c) => c.startsWith('implement')).length, retryClean.calls.filter((c) => c.startsWith('diff-review-')).length, fs.existsSync(recordFileFor(retryClean.p.name))], ['completed', 1, 2, true], 'an outage, then Retry reads clean: one record, no second build or review');
+same(logRows().filter((x) => x.run === retryClean.p.name && x.stage === 'comment-sync-outage').map((x) => x.outcome), ['retry'], 'the outage row says retry, once');
+dropWorktree(repo, retryClean.r.result);
+const retryUnread = await run(() => (setCs('unread'), { choice: 'retry' }));
+same([retryUnread.r.result.outcome, fs.existsSync(recordFileFor(retryUnread.p.name))], ['comments-unread', false], 'an outage, then Retry reads unread: comments-unread, no record');
+dropWorktree(repo, retryUnread.r.result);
+const stopped = await run(() => ({ choice: 'stop' }));
+same([stopped.r.result.outcome, fs.existsSync(recordFileFor(stopped.p.name))], ['comment-sync-unavailable', false], 'Stop during an outage: comment-sync-unavailable, no record');
+dropWorktree(repo, stopped.r.result);
+""")
+
+
 class ChangeRepairNoteTests(unittest.TestCase):
     """The owner's note on a Continue goes to that one repair's builder."""
 
     def test_continue_note_reaches_the_gaps_repair_brief_and_no_later_round(self):
         run_harness("repair-note-gaps", REPAIR_NOTE_GAPS_JS)
+
+    def test_final_comment_outage_pauses_on_a_card_and_retry_records_once(self):
+        run_harness("change-outage", CHANGE_OUTAGE_JS)
 
     def test_continue_note_reaches_the_review_repair_brief(self):
         run_harness("repair-note-review", REPAIR_NOTE_REVIEW_JS)

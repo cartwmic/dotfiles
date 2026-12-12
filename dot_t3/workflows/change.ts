@@ -854,7 +854,12 @@ async function verifyVouchSignOff(file: string): Promise<boolean> {
   return v.code === 0 && v.stdout.trim() === `${file}: passed at level sign-off`;
 }
 
-/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
+/** How bad one target's code is when targets are combined: a local failure (2, 3 or any unknown code) beats unread (1), which beats an outage (4), which beats clean (0). A local failure is never hidden behind an outage. */
+function worstSeverity(c: number): number {
+  return c === 0 ? 0 : c === 4 ? 1 : c === 1 ? 2 : 3;
+}
+
+/** `comment-sync check` on every target the caller named. 0 clean, 1 unread owner comments, 4 a transient outage (the service could not be reached), anything else (2 bad arguments, 3 unreadable, no binary) a failure. */
 async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promise<{ code: number; detail: string }> {
   const targets: string[][] = [];
   if (cs.pr?.trim()) targets.push(["--pr", cs.pr.trim()]);
@@ -863,9 +868,13 @@ async function checkComments(cs: { pr?: string; shartifacts: string[] }): Promis
   const detail: string[] = [];
   for (const t of targets) {
     const res = await runCommand(commentSyncBin(), ["check", ...t], { timeout: 120_000 });
-    const c = res.code === null ? 3 : res.code;
-    if (c !== 0) detail.push(res.stdout.trim().slice(0, 300) || `comment-sync ${t.join(" ")} exit ${c}`);
-    if (c >= 2 || (c === 1 && code === 0)) code = Math.max(code, c);
+    // A 120 s hang is most likely a stalled remote (comment-sync's own calls time out sooner), so it reads as an outage; the detail says it timed out.
+    const c = res.code === null ? (res.timedOut ? 4 : 3) : res.code;
+    if (c !== 0) {
+      const text = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n").slice(0, 300);
+      detail.push(res.timedOut ? `${text} comment-sync ${t.join(" ")} timed out after 120 s`.trim() : text || `comment-sync ${t.join(" ")} exit ${c}`);
+    }
+    if (worstSeverity(c) > worstSeverity(code)) code = c;
   }
   return { code, detail: detail.join("\n") };
 }
@@ -1626,7 +1635,7 @@ workflow(
           Effect.gen(function* () {
             const t0 = Date.now();
             const out = yield* Effect.promise(() => checkComments({ pr: csPr, shartifacts: [...shartifactIds] }));
-            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : "failed", Date.now() - t0);
+            appendStageLog(payload.name, stepName, out.code === 0 ? "clean" : out.code === 1 ? "unread" : out.code === 4 ? "unavailable" : "failed", Date.now() - t0);
             return out;
           }),
         );
@@ -3277,7 +3286,45 @@ workflow(
         yield* planeProgress("closeout", "closeout published", /^https?:\/\//.test(closeout.detail) ? [{ label: "Closeout", url: closeout.detail }] : []);
       }
       if (hasCommentTargets()) {
-        const cs = yield* commentGate("comment-sync-final");
+        let cs = yield* commentGate("comment-sync-final");
+        // A transient outage pauses the run here, on an owner card: Retry reads the comments again (the reviews are journaled, so nothing is redone); Stop ends the run with nothing recorded.
+        // A card timeout asks again with no second notice, so the run stays held at this check; only the owner's Stop ends it. Nothing is recorded while the check is unavailable.
+        let outageAsks = 0;
+        let quiet = false;
+        while (cs.code === 4) {
+          outageAsks += 1;
+          const k = outageAsks;
+          const outageOpt = yield* askOwner(
+            `comment-sync-outage-n${k}`,
+            {
+              title:
+                `comment-sync could not reach its service while checking the owner comments of "${payload.name}" (attempt ${k}): ${cs.detail.slice(0, 400)}. ` +
+                `Retry reads the comments again; Stop ends the run with nothing recorded.`,
+              choices: [
+                { value: "retry", description: "Read the comments again" },
+                { value: "stop", description: "Stop the run; nothing is recorded" },
+              ],
+              notify: !quiet,
+            },
+            owner,
+          );
+          const outageChoice = Option.isSome(outageOpt) ? String(outageOpt.value.choice ?? "") : "timeout";
+          yield* step(
+            `log-comment-sync-outage-n${k}`,
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendStageLog(payload.name, "comment-sync-outage", outageChoice || "none", undefined, { attempt: k });
+              return { ok: true };
+            }),
+          );
+          if (outageChoice === "timeout") {
+            quiet = true;
+            continue;
+          }
+          if (outageChoice !== "retry") return yield* endWith("comment-sync-unavailable", `comment-sync could not reach its service and the owner chose ${outageChoice || "none"}; nothing was recorded.\n${cs.detail}`, workDir, wt.branch);
+          quiet = false;
+          cs = yield* commentGate(`comment-sync-final-r${k}`);
+        }
         if (cs.code === 1) return yield* endWith("comments-unread", `Unread owner comments arrived during the run: read and ack them, then rerun.\n${cs.detail}`, workDir, wt.branch);
         if (cs.code !== 0) return yield* endWith("comment-sync-failed", `comment-sync could not check the comments: ${cs.detail}`, workDir, wt.branch);
       }
