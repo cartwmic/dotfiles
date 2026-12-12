@@ -918,6 +918,38 @@ class RealCards(Base):
                  agent_step("revise-plan-r2-file", "RETRIED PLAN"), ask_step("approve-plan-o1", "approve")]
         self.assertEqual(DR.plan_text(steps), "RETRIED PLAN")
 
+    def test_the_plan_is_the_file_the_owner_saw_not_the_chat_reply(self):
+        # The revision's chat reply is not the plan. The owner saw the plan file as the last read-plan-file step read it.
+        def envelope(text):
+            return json.dumps({"outcome": "plan-file", "text": text})
+        steps = [agent_step("explore-and-plan", "FIRST CHAT REPLY"), plain_step("read-plan-file-x", envelope("FIRST FILE TEXT")),
+                 agent_step("revise-plan-r2", "REVISION CHAT REPLY"), plain_step("read-plan-file-r2", envelope("LAST FILE TEXT")),
+                 ask_step("approve-plan-o1", "approve")]
+        self.assertEqual(DR.plan_text(steps), "LAST FILE TEXT")
+
+    def test_a_plan_cut_by_the_journal_is_decoded_up_to_the_cut_and_the_card_says_so(self):
+        # The journal keeps the first 8,000 characters of a step's result, then an ellipsis. The plan is decoded up to the cut,
+        # whatever the cut splits (an escape sequence included), and the card lists the full plan as missing.
+        plan = "".join("line %d of the plan\n" % i for i in range(900))
+        whole = json.dumps({"outcome": "plan-file", "text": plan})
+        self.assertGreater(len(whole), 8000)
+        for cut in range(7995, 8005):
+            with self.subTest(cut=cut):
+                steps = [plain_step("read-plan-file-x", whole[:cut] + "…")]
+                text = DR.plan_text(steps)
+                self.assertTrue(plan.startswith(text))
+                self.assertGreater(len(text), 7000)  # the escapes make 8,000 journal characters about 7,600 plan characters
+        steps = [plain_step("read-plan-file-x", whole[:8000] + "…")]
+        inputs = DR.card_inputs("run-intent", "approve-plan", "change", "change cut-one", steps)
+        self.assertIn(DR.CUT_PLAN_MISSING, inputs["missing"])
+
+    def test_a_whole_short_plan_file_is_not_marked_missing(self):
+        steps = [plain_step("read-plan-file-x", json.dumps({"outcome": "plan-file", "text": "SHORT PLAN"})),
+                 ask_step("approve-plan", "approve")]
+        self.assertEqual(DR.plan_text(steps), "SHORT PLAN")
+        inputs = DR.card_inputs("run-intent", "approve-plan", "change", "change short-one", steps)
+        self.assertNotIn(DR.CUT_PLAN_MISSING, inputs["missing"])
+
     def test_the_artifact_is_the_latest_round_and_the_old_name_still_matches(self):
         # write-plan-artifact-o<k> carries the round; round zero has no suffix. Journals before the 2026-12-06 rename say write-intent-artifact.
         steps = [plain_step("write-plan-artifact", {"url": "ROUND ZERO"}), plain_step("write-plan-artifact-o1", {"url": "ROUND ONE"})]

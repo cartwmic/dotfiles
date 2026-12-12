@@ -539,9 +539,54 @@ def review_record(steps):
     return {rev: dict(step_result(s), step=s["name"]) for rev, s in sorted(reviewer_steps(steps).items())}
 
 
+# The steps that read the plan file: read-plan-file-x for the first plan, read-plan-file-r<n> for a revision, and read-plan-file-r<n>-file
+# when a revision had to write the file again. The plan the owner was asked to approve is the last one read.
+PLAN_FILE_STEP = re.compile(r"read-plan-file-(?:x|r\d+(?:-file)?)")
+# The step returns {"outcome": "plan-file", "text": <the plan>} as a JSON string. T3 keeps the first 8,000 characters of a result and
+# marks a cut with an ellipsis, so a cut result is not valid JSON. A result this long (JOURNAL_CUT_MIN) was cut.
+PLAN_FILE_ENVELOPE = re.compile(r'\{\s*"outcome"\s*:\s*"plan-file"\s*,\s*"text"\s*:\s*"')
+JOURNAL_CUT_MIN = 7900
+CUT_PLAN_MISSING = "the full plan text (the journal keeps only its first 8,000 characters)"
+
+
+def plan_file_result(steps):
+    """The raw result of the last step that read the plan file, or None."""
+    for s in reversed(steps):
+        if PLAN_FILE_STEP.fullmatch(s.get("name", "")) and isinstance(s.get("result"), str):
+            return s["result"]
+    return None
+
+
+def plan_file_text(raw):
+    """The plan text in a read-plan-file result. A result that is the whole JSON object gives its text. A result cut by T3 is not
+    valid JSON: its text is decoded up to the cut, dropping the ellipsis and any escape sequence the cut split. A result that is
+    not the envelope at all is the plain text."""
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+        return obj["text"]
+    m = PLAN_FILE_ENVELOPE.match(raw)
+    if not m:
+        return raw
+    body = raw[m.end():]
+    if body.endswith("…"):
+        body = body[:-1]
+    while True:
+        try:
+            return json.loads('"' + body + '"')
+        except ValueError:
+            body = body[:-1]
+
+
 def plan_text(steps):
-    """The plan the owner was asked to approve: the last revision, else the first plan. A revision that did not write the plan file
-    is asked again as revise-plan-r<n>-file, and that retry's plan is the one the owner saw."""
+    """The plan the owner was asked to approve: the plan file as the last read-plan-file step got it. Only when no run read the
+    plan file, the last revision's reply, else the first plan's. A revision that did not write the plan file is asked again as
+    revise-plan-r<n>-file, and that retry's plan is the one the owner saw."""
+    raw = plan_file_result(steps)
+    if raw is not None:
+        return plan_file_text(raw)
     for s in reversed(steps):
         if s.get("kind") == "agent" and re.fullmatch(r"revise-plan-r\d+(?:-file)?", s.get("name", "")) and isinstance(s.get("result"), str):
             return s["result"]
@@ -577,6 +622,9 @@ def card_inputs(gate, name, workflow, title, before):
     if gate == "run-intent":
         inputs["plan"] = plan_text(before)
         inputs["missing"] = list(MISSING_CARD_TEXT)
+        raw = plan_file_result(before)
+        if raw is not None and len(raw) >= JOURNAL_CUT_MIN:
+            inputs["missing"].append(CUT_PLAN_MISSING)
     elif gate == "adopt-intent":
         inputs["stored_intent"] = last_result(before, "load-prior-record", "storedIntent")
         inputs["missing"] = list(MISSING_CARD_TEXT)
