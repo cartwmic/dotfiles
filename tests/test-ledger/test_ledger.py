@@ -101,25 +101,17 @@ class JudgeRule(unittest.TestCase):
         self.assertTrue(out["pass"])
         self.assertEqual(out["counts"]["ran"], 1)
 
-    def test_failed_only_fails_the_gate(self):
+    def test_failed_only_is_not_judged_by_this_gate(self):
         out = self.judge({"n1": [row("a::broken", "failed", "boom")]})
-        self.assertFalse(out["pass"])
-        self.assertEqual(out["failed_tests"], ["a::broken"])
-        self.assertEqual(out["not_run"], [])
+        self.assertTrue(out["pass"])
+        self.assertEqual(out["failed_not_judged"], ["a::broken"])
 
-    def test_failed_on_one_node_and_skipped_on_another_fails_the_gate(self):
+    def test_failed_on_one_node_and_skipped_on_another_is_not_not_run(self):
         out = self.judge({
             "n1": [row("a::t", "failed", "boom")],
             "n2": [row("a::t", "skipped", "no browser")],
         })
-        self.assertFalse(out["pass"])
-        self.assertEqual(out["failed_tests"], ["a::t"])
-
-    def test_list_entry_does_not_cover_a_failed_test(self):
-        out = self.judge({"n1": [row("a::broken", "failed", "boom")]}, [entry(tests=["a::*"])])
-        self.assertFalse(out["pass"])
-        self.assertEqual(out["skipped_approved"], [])
-        self.assertEqual(out["failed_tests"], ["a::broken"])
+        self.assertTrue(out["pass"])
 
     def test_unrecorded_rows_count_as_not_run(self):
         out = self.judge({"n1": [row("a/t.js::(no junit output)", "unrecorded", "runner wrote no results")]})
@@ -414,14 +406,6 @@ class Gate(ScratchCli):
                                       "jobs": [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}]})
         code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
         self.assertEqual(code, 3)
-
-    def test_selective_run_with_a_failed_test_exits_1_and_says_what_to_do(self):
-        self.job("j1", rows_text([row("tests/a/test_x.py::T.broken", "failed", "boom")]))
-        run = self.run_file(["tests/a"], [{"node": "n1", "job_id": "j1", "state": "done", "exit": 0}])
-        code, out = self.cli("gate", "--run", run, "--today", "2026-12-10")
-        self.assertEqual(code, 1)
-        self.assertEqual(out["failed_tests"], ["tests/a/test_x.py::T.broken"])
-        self.assertIn("failed on a cluster node", out["guidance"])
 
     def test_list_entry_with_no_decision_refuses_a_passing_run(self):
         self.job("j1", rows_text([row("tests/a/test_x.py::T.ok", "passed")]))

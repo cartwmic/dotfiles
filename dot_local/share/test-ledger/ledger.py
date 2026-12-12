@@ -22,9 +22,8 @@ confirm_entries() checks the approval records (kind list-entry, list-merged, rec
 does not read that file; gate (the CLI) passes it only the entries that confirm_entries kept.
 silent_suites() is the full-run check that every suite on the run list recorded at least one row.
 
-Gate rule (owner's words, intent point 2): every test must have a passed row on at least one node. A test with a failed row
-and no passed row fails the run, and no list entry covers it. A test with only skipped or unrecorded rows is not run, unless
-a valid entry covers it. A test with a passed row on any node is fine.
+Gate rule (owner's words): a test is not run only if it has at least one row, every row is skipped or unrecorded,
+and no valid entry covers it. A test with a passed row on any node is run. A test with only failed rows is not judged.
 """
 
 import ast
@@ -549,11 +548,11 @@ def judge(run, node_rows, raw_entries, today, earlier_ok=frozenset(), silent=Non
     return {
         "commit": run.get("commit"),
         "pr": pr,
-        "pass": not not_run and not failed and not invalid and not ended,
+        "pass": not not_run and not invalid and not ended,
         "not_run": not_run,
         "invalid_entries": invalid,
         "skipped_approved": approved,
-        "failed_tests": failed,
+        "failed_not_judged": failed,
         "ended_early": ended,
         "counts": {
             "ran": ran, "failed": len(failed), "skipped": len(skipped),
@@ -594,7 +593,7 @@ def explain(test_id, node_rows, raw_entries, pr, today):
     elif "passed" in results:
         verdict = "passed on some node: run, not judged as missing"
     elif "failed" in results:
-        verdict = "failed on some node and passed on none: fails the gate, and no list entry covers it"
+        verdict = "failed rows only: not judged by this gate"
     else:
         slug = covering_slug(test_id, [(r["node"], r["result"], r["reason"]) for r in rows], valid)
         verdict = (f"skipped on every node, covered by {slug}" if slug else

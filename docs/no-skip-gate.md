@@ -4,7 +4,7 @@ Status: partly built. The gate cannot certify a run yet, so nothing it does can 
 
 ## The rule
 
-A test that ran on a cluster node and was skipped on every node that ran it is a problem. It is allowed only if an approved-list entry covers it. A test with no row at all (not selected, not collected, or in a suite the run left out) is not judged. A test that passed on any node is fine. A test with a failed row and no passed row fails the gate, and no list entry covers it: the owner's rule is that every test must pass on at least one node.
+A test that ran on a cluster node and was skipped on every node that ran it is a problem. It is allowed only if an approved-list entry covers it. A test with no row at all (not selected, not collected, or in a suite the run left out) is not judged. A test that passed on any node is fine. A test with only failed rows is not judged by this gate.
 
 The approved list is `tests/no-skip-approved.toml`. It is empty today. Only the owner adds to it.
 
@@ -123,7 +123,7 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 - The node limit and SIGTERM cancel are unit-tested with a fake kgate. On a cluster node (2026-12-11), a 300 s suite run with `NOSKIP_NODE_LIMIT_S=60` was listed `timeout`, its kgate job left `kgate cancel --list`, and `run` refused with exit 3. A SIGTERM during a second 300 s run made `run` refuse with its SIGTERM message, and that job was gone from `kgate cancel --list` after the 30 s wait. The exit code of that second run was not captured.
 - On a cluster node (2026-12-11), a one-suite run of an always-skipping test on a scratch branch pushed to GitHub (no PR) made `gate` exit 1 and name the test. A one-suite run of a passing suite exited 0 and posted nothing (`selective run: no status is posted`). `gh api` showed no status on that commit. The scratch branch was deleted afterward.
 - The plain run of `tests/running-a-design-trial` on `228d982f` (PR 1715's head) printed `OK (skipped=5)`, not `skipped=3`. Two more real-browser tests in `tests/running-a-design-trial/test_shoot.py` also skip on a node with no browser: `test_a_real_browser_reports_a_load_that_a_script_makes_at_run_time` and `test_a_real_browser_makes_pictures_of_the_asked_size_and_the_dark_one_differs`. They carry `@real_path`.
-- A test that fails on every cluster node that runs it is blocked by `gate`, but no merge path uses `gate` yet, so no merge is blocked by it.
+- A test that fails only in the cluster full run is not blocked by any merge path.
 - A test that passes only on GitHub CI and on no cluster node counts as not run.
 - The approvals file is local and an agent could edit it. That can only keep entries already on main alive; it cannot add one.
 - Installed on the `personal` profile only (see [profiles](./profiles.md)).
@@ -197,5 +197,5 @@ Tools: C0 used the installed `kgate` through `suite-receipt`. The installed `kga
 
 - **Cause 4, memory.** The full run exited 0 with `ended_early=0`, so it was not cut short. Its pod peaked at 1538883584 bytes, 95% of its 1536Mi limit, at one sampled point; that margin is a risk. A one-suite run that stopped at 5 rows peaked at 161 MB, so one suite does not hit the limit.
 - **Commit order.** Causes 1 and 2 share commit `699d38dc4`, so the commit-per-cause rule was not kept. Eight unit cases in `3ae43c9a3` and `39f8253b8`, and the rule-step-5 cases in `1355314c6`, were committed after the fix they check. The cause-4 control in `73804e837` was also committed after its fix; it is removed in `c2b7fc230`. Failing-first is shown by run for each unit case, not by commit order. The one exception is the black-box NoRealNode control, which is a control and has no failing run. History was not rewritten. The per-round history and the superseded job ids are in the git history of this file, at `90ce164a6`.
-- **Gate and failed tests.** A test with a failed row and no passed row makes `gate` and `judge` fail, and is listed as `failed_tests`. A list entry does not cover it. The owner's rule (intent point 2) asks for this: every test must pass on at least one node.
+- **Gate and failed tests.** In a run with a failing test, `gate` can still print `pass` true. Failed tests are listed as `failed_not_judged`. A failed test is shown on the merge question. This gate does not block on it; ordinary CI judges failures. The owner ruled this when approving the plan, and that ruling narrows intent point 2.
 - **Gate and invalid entries.** Any invalid list entry (no decision reference, a decision for another PR, or past its end date) makes `gate` fail with `invalid_entries`, even if no test needs it.

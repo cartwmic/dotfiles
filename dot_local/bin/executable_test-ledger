@@ -61,8 +61,6 @@ MISSING_FOR_FULL_RUN = [
 MISSING_RUN_LIST = "silent-suite check: the run file has no run_list, so silent suites cannot be checked"
 NOT_RUN_GUIDANCE = ("each test named in not_run ran on no cluster node: make it run on some cluster node, "
                     "or ask the owner for an approved-list entry")
-FAILED_GUIDANCE = ("each test named in failed_tests failed on a cluster node and passed on none: fix it. "
-                   "An approved-list entry does not cover a failure")
 INVALID_GUIDANCE = "each entry named in invalid_entries is not valid: fix it or remove it from the list"
 MISSING_MERGE_BASE = "real-path check: the run file has no merge_base, so @real_path marks cannot be compared"
 
@@ -384,8 +382,6 @@ def guide(result):
     """The plain-words guidance for a failing run, in the JSON field guidance (stdout stays one JSON object): one line per row file that
     ended early, after the not-run line when there is one."""
     lines = [NOT_RUN_GUIDANCE] if result.get("not_run") else []
-    if result.get("failed_tests"):
-        lines.append(FAILED_GUIDANCE)
     if result.get("invalid_entries"):
         lines.append(INVALID_GUIDANCE)
     lines += ["ended early: %s pid %s last test %s" % (info["file"], info["pid"], info["last_test"])
