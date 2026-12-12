@@ -413,6 +413,13 @@ def file_issue(slug, title, body):
     return int(found.group(1))
 
 
+def issue_body(old, host):
+    """The three parts the issue rule asks for: Problem, Wanted and Done when."""
+    return ("## Problem\n\nThe agent pods' T3 pin (`[t3Pin]` in `.chezmoidata.toml`) is %s and the host's T3 is %s. T3 refuses a link between two versions.\n\n"
+            "## Wanted\n\nMove `[t3Pin]` (and `[t3PinNext]` unless it is newer) to %s, with the sha256s read from the release's `SHA256SUMS`.\n\n"
+            "## Done when\n\nThe pin PR is merged and the next pod start installs %s. Filed by `t3_pin_check.py --open-prs`.\n" % (old, host, host, host))
+
+
 def make_plane_item(title, text):
     """The Plane item the adopt run holds for this PR (a run holds one item; no PR shares one). Returns its key, for example AGENT-248."""
     out = run(["plane-item", "create", PLANE_PROJECT, "--title", title, "--text", text]).stdout.strip()
@@ -465,7 +472,7 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
     if dry_run:
         return ("(dry run) would file an issue, make a Plane item in %s, open dotfiles PR %r from %s (first line `Closes #<issue>`, last line `Plane: <item>`), and start "
                 "the adopt `change` run for it\n%s\nand write its agent record:\n%s" % (PLANE_PROJECT, title, branch, shared, record_text(BUMP_DECISIONS)))
-    issue = file_issue(slug, title, shared.split("## Why")[0].strip() + "\n\nMade by `t3_pin_check.py --open-prs`.\n")
+    issue = file_issue(slug, title, issue_body(pin["version"], host))
     item = make_plane_item(title, "Pin bump to T3 %s. Opened by t3_pin_check.py --open-prs; merged through the adopt change run and the merge gate." % host)
     body = "Closes #%d\n\n%s\nPlane: %s\n" % (issue, shared, item)
     handle = write_temp(body)
