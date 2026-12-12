@@ -3173,6 +3173,52 @@ class ChangeAdoptTests(unittest.TestCase):
         self.assertEqual(out["approvedIntentText"], "NORMAL-INTENT")
 
 
+def repair_note_js(body):
+    """A change run on the normal path (CHANGE_COMMON), one scenario per run: the repair cards' answers and the builder briefs are checked."""
+    return CHANGE_COMMON + "runScenario(async () => {\n" + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n"
+
+
+REPAIR_NOTE_GAPS_JS = repair_note_js(r"""
+const GAPS = 'VERDICT: GAPS\nASK 1 | explicit | dropped | a.txt:1';
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-gaps-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-gaps-r2' ? { choice: 'continue', reason: 'NOTE-GAPS-SENTINEL' } : n === 'repair-stop-gaps-r3' ? { choice: 'continue' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-gaps-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-gaps-f1', 'fix-gaps-f2'], 'two gaps fixes ran');
+same(brief('fix-gaps-f1').includes('NOTE-GAPS-SENTINEL'), false, 'the first fix has no owner note');
+same([brief('fix-gaps-f2').includes('NOTE-GAPS-SENTINEL'), brief('fix-gaps-f2').includes('a.txt:1'), brief('fix-gaps-f2').includes('NOTE-INTENT-SENTINEL')], [true, true, true], 'the Continue fix has the note, the findings and the Owner Intent');
+fixes.filter((c) => c.name !== 'fix-gaps-f2').forEach((c) => { if (c.opts.brief.includes('NOTE-GAPS-SENTINEL')) fail(`${c.name} inherited a note from an earlier round`); });
+dropWorktree(repo, r.result);
+""")
+
+REPAIR_NOTE_REVIEW_JS = repair_note_js(r"""
+const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+script.answer = (n) => (n === 'repair-stop-review-r2' ? { choice: 'continue', reason: 'NOTE-REVIEW-SENTINEL' } : 'abort');
+const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
+const r = await runAsync('change', p);
+const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
+const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
+same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran');
+same(brief('fix-review-f1').includes('NOTE-REVIEW-SENTINEL'), false, 'the first review fix has no owner note');
+same([brief('fix-review-f2').includes('NOTE-REVIEW-SENTINEL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [true, true], 'the Continue review fix has the note and the Owner Intent');
+dropWorktree(repo, r.result);
+""")
+
+
+class ChangeRepairNoteTests(unittest.TestCase):
+    """The owner's note on a Continue goes to that one repair's builder."""
+
+    def test_continue_note_reaches_the_gaps_repair_brief_and_no_later_round(self):
+        run_harness("repair-note-gaps", REPAIR_NOTE_GAPS_JS)
+
+    def test_continue_note_reaches_the_review_repair_brief(self):
+        run_harness("repair-note-review", REPAIR_NOTE_REVIEW_JS)
+
+
 class SuiteReceiptTests(unittest.TestCase):
     """AGENT-38: the builder brief tells a builder to run its suites through `suite-receipt` (the brief's text is checked in the change-loop and slices
     scenarios above). These cases run the real helper in a scratch repo, so what the brief promises, a retry that skips what already passed, is shown to hold.

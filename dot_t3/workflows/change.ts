@@ -1732,7 +1732,7 @@ workflow(
           return { ok: true };
         }),
       );
-    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget.
+    // True when the loop may run another round: inside the budget, or the owner (asked) chose to continue for another budget. `note` is what the owner wrote with that Continue ("" if nothing).
     const mayRepairMore = (kind: RepairKind, tag: string, round: number) =>
       Effect.gen(function* () {
         const over = yield* step(
@@ -1742,7 +1742,7 @@ workflow(
             return { over: Date.now() - repairStartedAt[kind] > repairBudgetMs() };
           }),
         );
-        if (!over.over) return true;
+        if (!over.over) return { ok: true, note: "" };
         const opt = yield* askOwner(
           `repair-budget-${kind}-${tag}`,
           {
@@ -1756,9 +1756,9 @@ workflow(
         );
         const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
         yield* logRepairStop(kind, `${tag}-budget`, "budget", choice, round);
-        if (choice !== "continue") return false;
+        if (choice !== "continue") return { ok: false, note: "" };
         yield* startRepairClock(kind, `-${tag}`);
-        return true;
+        return { ok: true, note: String(opt.value.note ?? opt.value.reason ?? "").trim() };
       });
 
     // The builder is told its folder only when it is known: the run's worktree does not exist until T3 makes it for the first builder call.
@@ -1969,7 +1969,7 @@ workflow(
             yield* logRepairStop("plan", `r${n}`, verdict.verdict, "plan-blockers", n - 1);
             break;
           }
-          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1))) {
+          if (!(yield* mayRepairMore("plan", `r${n}`, n - 1)).ok) {
             planStop = "budget: the repair loop ran past its time budget";
             break;
           }
@@ -2705,6 +2705,8 @@ workflow(
         }),
       );
     const fixLim = stageLimit("fix");
+    // The owner's note from a Continue on a repair card goes to that one repair's builder, after the findings. Empty when there is no note.
+    const ownerNoteBlock = (note: string) => (note ? `\n\n## Owner's note for this repair round\n${note}` : "");
     const fixAgent = (name: string, title: string, goal: string) =>
       Effect.gen(function* () {
         const res = yield* agent(name, {
@@ -2723,6 +2725,9 @@ workflow(
       const sfx = fixRounds > 0 ? `-f${fixRounds}` : "";
       // An adopt run that checks the same commit again (the owner chose Continue on its gaps) gets its own step names, so T3 does not replay the first pass.
       const reSfx = isAdopt && checkinSeq > 0 ? `-c${checkinSeq}` : "";
+      // The owner's notes for the repair this round may make. Declared per round, so a later round never inherits one.
+      let gapsNote = "";
+      let reviewNote = "";
 
       // A real commit, so `head` means something and the diff is `baseSha..HEAD`. Async: git runs without blocking the event loop.
       // An adopt run reads its pinned head and changes nothing (no add, no commit): see verifyAdoptHead.
@@ -2899,9 +2904,12 @@ workflow(
           } else {
             const verdict = yield* judgeRepair("gaps", `c${c}`, gapsRounds);
             if (verdict.verdict !== "progress") fixIt = false;
-            else if (!(yield* mayRepairMore("gaps", `c${c}`, g - 1))) {
-              fixIt = false;
-              gapChoice = "abort";
+            else {
+              const more = yield* mayRepairMore("gaps", `c${c}`, g - 1);
+              if (!more.ok) {
+                fixIt = false;
+                gapChoice = "abort";
+              } else gapsNote = more.note;
             }
             if (!fixIt && gapChoice !== "abort") {
               const gapOpt = yield* askOwner(
@@ -2922,12 +2930,16 @@ workflow(
               gapReason = Option.isSome(gapOpt) ? String(gapOpt.value.reason ?? gapOpt.value.note ?? "").trim() : "";
               yield* logRepairStop("gaps", `r${g}`, verdict.verdict, gapChoice, g - 1);
               fixIt = gapChoice === "continue";
-              if (fixIt) yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
+              if (fixIt) {
+                gapsNote = gapReason;
+                yield* startRepairClock("gaps", `-stop-r${g}`); // the time the owner took to answer is not repair time
+              }
             }
           }
           if (fixIt) {
             const n = fixRounds + 1;
-            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}`);
+            const fixed = yield* fixAgent(`fix-gaps-f${n}`, `Fix check-in gaps: ${payload.name}`, `Fix the gaps the dropped-asks check-in found. Do not change what already passes.\n\n${gapText}${ownerNoteBlock(gapsNote)}`);
+            gapsNote = "";
             fixRounds = n;
             implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
             continue;
@@ -3069,7 +3081,9 @@ workflow(
         } else {
           const verdict = yield* judgeRepair("review", `f${fixRounds}`, reviewRounds);
           if (verdict.verdict === "progress") {
-            willFix = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            const more = yield* mayRepairMore("review", `f${fixRounds}`, r - 1);
+            willFix = more.ok;
+            if (more.ok) reviewNote = more.note;
           } else {
             const stopOpt = yield* askOwner(
               `repair-stop-review-r${r}`,
@@ -3087,7 +3101,10 @@ workflow(
             const stopChoice = Option.isSome(stopOpt) ? String(stopOpt.value.choice ?? "") : "timeout";
             yield* logRepairStop("review", `r${r}`, verdict.verdict, stopChoice, r - 1);
             willFix = stopChoice === "continue";
-            if (willFix) yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
+            if (willFix) {
+              reviewNote = Option.isSome(stopOpt) ? String(stopOpt.value.note ?? stopOpt.value.reason ?? "").trim() : "";
+              yield* startRepairClock("review", `-stop-r${r}`); // the time the owner took to answer is not repair time
+            }
           }
         }
       }
@@ -3113,7 +3130,8 @@ workflow(
       }
       const n = fixRounds + 1;
       const findings = reviews.filter((r) => r.verdict !== "pass").map((r) => `${r.name}:\n${r.text}`).join("\n\n");
-      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}`);
+      const fixed = yield* fixAgent(`fix-review-f${n}`, `Fix review findings: ${payload.name}`, `Fix what the diff review found. Do not change what already passes.\n\n${findings}${ownerNoteBlock(reviewNote)}`);
+      reviewNote = "";
       fixRounds = n;
       implSummary += ` | fix ${n}: ${cutText(String(fixed?.value ?? ""), 120).text}`;
     }
