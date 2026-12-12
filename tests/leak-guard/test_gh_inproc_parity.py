@@ -12,7 +12,7 @@ import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 
-VOLATILE = {"utc", "ts", "at", "duration_s", "dur_s", "id", "pid", "time", "elapsed_s", "claude_s", "seconds"}      # clocks and process ids differ between any two runs
+VOLATILE = {"utc", "ts", "at", "duration_s", "dur_s", "id", "pid", "time", "elapsed_s", "claude_s", "wall_s", "seconds"}      # clocks and process ids differ between any two runs
 
 
 def stable(value):
