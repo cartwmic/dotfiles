@@ -1,4 +1,4 @@
-"""The shared suite-list format: `scripts/test-changed --plain` produces it, and `test-ledger --suites` reads it. suite-list-check is the checker both
+"""The shared suite-list format: `scripts/test-changed --plain` produces it, and `test-ledger run --suites FILE` reads it. suite-list-check is the checker both
 sides use. The dotfiles side is proven here; the test-ledger side runs when test-ledger is on PATH and otherwise prints NOT PROVEN."""
 import shutil
 import subprocess
@@ -44,13 +44,15 @@ class TestSuiteListFormat(unittest.TestCase):
             fixture.tmp.cleanup()
 
     def test_test_ledger_leg(self):
+        """test-ledger reads the list through `test-ledger run --suites FILE`, which starts cluster jobs, so a unit test only checks that the option is
+        there and says one folder per line. The reading itself was run live (see the PR body)."""
         if shutil.which("test-ledger") is None:
-            print("NOT PROVEN: test-ledger --suites (Retro lead): test-ledger is not on PATH here", file=sys.stderr)
+            print("NOT PROVEN: test-ledger run --suites (Retro lead): test-ledger is not on PATH here", file=sys.stderr)
             return
-        good = (HERE / "fixtures/suite-list.txt").read_text()
-        bad = (HERE / "fixtures/suite-list-bad.txt").read_text()
-        self.assertEqual(subprocess.run(["test-ledger", "--suites"], input=good, capture_output=True, text=True).returncode, 0)
-        self.assertNotEqual(subprocess.run(["test-ledger", "--suites"], input=bad, capture_output=True, text=True).returncode, 0)
+        out = subprocess.run(["test-ledger", "run", "--help"], capture_output=True, text=True)
+        # --help exits 2 here: test-ledger turns the argparse exit into its own usage-error code, but still prints the help.
+        self.assertIn("--suites", out.stdout)
+        self.assertIn("one suite folder per line", " ".join(out.stdout.split()))
 
 
 if __name__ == "__main__":
