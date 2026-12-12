@@ -989,7 +989,7 @@ FLAG_ROWS = {
     ("python", ""): "m:=,c:=,W:=,X:=,check-hash-based-pycs=",  # the interpreter's options before the script or `-m module`
     ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color",  # `python -m unittest`: every option it has; the rest are test names or `discover`
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
-    ("test-changed", ""): "list,slow,h:help",  # scripts/test-changed in this repo
+    ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
     ("session-cost", ""): "days=,now=,since=,until=,db=,refresh,snapshot?,h:help",
     ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
@@ -1733,7 +1733,7 @@ def _js_args(words):
 
 
 # This repo's whole-suite drivers: each runs many suites, so it goes to the cluster like `npm test`. The spelling in the refusal and the guard log is the fixed value.
-SUITE_DRIVERS = {"ci-linux.sh": "ci-linux.sh", "ci-par.py": "ci-par.py", "ci-par": "ci-par.py", "test-changed": "test-changed", "check-untested-hunks.py": "check-untested-hunks.py"}
+SUITE_DRIVERS = {"ci-linux.sh": "ci-linux.sh", "ci-par.py": "ci-par.py", "ci-par": "ci-par.py", "ci-suite": "ci-suite", "test-changed": "test-changed", "check-untested-hunks.py": "check-untested-hunks.py"}
 # A runner script is known by its file name: `run_tests.py`, `linux_check.py`, `ci-check.sh`, `test_all.py`. The name is a fixed shape (no free text), so it is also the spelling in the refusal and the log.
 RUNNER_SCRIPT = re.compile(r"(?:run[_-]?(?:all[_-]?)?tests?|(?:linux|mac|ci|full|all)[_-](?:check|tests?)|tests?[_-](?:all|runner|suite))\.(?:py|sh)")
 TEST_FOLDER = re.compile(r"(?:^|/)tests?(?:/|$)")
@@ -1756,10 +1756,10 @@ def _python_command(words):
 
 
 def _suite_driver(script, args):
-    """The fixed name of a whole-suite driver (`scripts/ci-linux.sh`), else None. `test-changed --list` prints the selection and runs nothing."""
+    """The fixed name of a whole-suite driver (`scripts/ci-linux.sh`), else None. `test-changed --list`, `--plain` and `--commands` print the selection and run nothing."""
     base = _base(script)
     name = SUITE_DRIVERS.get(base) or (base if RUNNER_SCRIPT.fullmatch(base) else None)
-    if name == "test-changed" and any(normalise([("test-changed", "")], args).has(flag) for flag in ("list", "help")):
+    if name == "test-changed" and any(normalise([("test-changed", "")], args).has(flag) for flag in ("list", "help", "plain", "commands")):
         return None
     return name
 

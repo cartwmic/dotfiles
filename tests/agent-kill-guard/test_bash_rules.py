@@ -1392,6 +1392,8 @@ class Heavy(unittest.TestCase):
         ("python3 scripts/ci-par.py tests/x", "ci-par.py"), ("scripts/ci-par.py --per-test tests/heavy-gate", "ci-par.py"), ("python3 -u scripts/ci-par.py", "ci-par.py"),
         ("python3 scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"), ("scripts/check-untested-hunks.py origin/main HEAD", "check-untested-hunks.py"),
         ("scripts/test-changed", "test-changed"), ("scripts/test-changed --slow origin/main", "test-changed"), ("python3 scripts/test-changed", "test-changed"),
+        # scripts/ci-suite runs a selected suite through ci-par.py: a bare run is heavy, like ci-par.py itself.
+        ("scripts/ci-suite tests/agent-events", "ci-suite"), ("python3 scripts/ci-suite tests/x", "ci-suite"),
         # A runner script by its name, and a parallel run over a test folder by any program. 2026-11-30: `python3 tools/linux_check.py --jobs 6` (tests/t3-hub six times at once) took the host load to 42.
         ("python3 tools/linux_check.py --jobs 6", "linux_check.py"), ("python3 tools/linux_check.py", "linux_check.py"), ("tools/linux_check.py --jobs 6", "linux_check.py"),
         ("python3 -u tools/linux_check.py --jobs=6", "linux_check.py"), ("timeout 3000 python3 tools/linux_check.py --jobs 6", "linux_check.py"),
@@ -1439,6 +1441,9 @@ class Heavy(unittest.TestCase):
         "run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'",
         "run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh", "kgate -- python3 scripts/ci-par.py tests/x", "kgate -- pytest tests",
         "kgate -- python3 -m unittest discover", "kgate -- scripts/test-changed", "run-and-wake -- kgate -- python3 -m pytest",
+        # the selected-suite runs: ci-suite under kgate, and the list modes of test-changed (they only print)
+        "kgate -- scripts/ci-suite tests/agent-events", "run-and-wake -- kgate -- scripts/ci-suite tests/agent-events",
+        "scripts/test-changed --plain origin/main", "scripts/test-changed --plain --slow", "scripts/test-changed --commands tests/x",
         "run-and-wake -- kgate -- python3 tools/linux_check.py --jobs 6", "kgate --cpu 6 -- python3 tools/linux_check.py --jobs 6",
         "kgate -- python3 tools/x.py --jobs 6 tests/t3-hub", "ssh kgate-host python3 tools/linux_check.py --jobs 6",
         # not a runner and not a parallel run over a test folder
