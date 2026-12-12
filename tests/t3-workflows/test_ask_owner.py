@@ -103,9 +103,10 @@ same(sendsAtAsk, 1, 'the notice was sent before the ask card opened');
 same(sends().length, 1, 'one notice');
 const sent = sends()[0];
 same(sent.args, ['thread', 'send', 'coord-thread', '-'], 't3 arguments (the message goes on stdin)');
-// 'approve-x' has no row in the mover table, so it counts as an owner gate: the notice is one line that names gate-park (B2 fold).
-for (const want of ['probe', 'r1', 'approve-x', 'gate-park']) if (!sent.stdin.includes(want)) fail(`the notice lacks ${want}: ${sent.stdin}`);
+for (const want of ['probe', 'r1', 'approve-x', 'Approve X?', 'https://example.test/pr/1', 'merge', 'hold']) if (!sent.stdin.includes(want)) fail(`the notice lacks ${want}: ${sent.stdin}`);
+// 'approve-x' has no row in the mover table, so it counts as an owner gate: the notice is one line that also names gate-park (B2 fold).
 if (sent.stdin.trim().includes('\n')) fail(`an owner gate's notice is not one line: ${sent.stdin}`);
+if (!sent.stdin.includes("gate-park 'approve-x'")) fail(`an owner gate's notice lacks the gate-park hint: ${sent.stdin}`);
 same(asks.length, 1, 'one ask');
 same(asks[0].opts.title, 'Approve X?', 'a delivered notice leaves the card title alone');
 same(answer._tag, 'Some', 'the answer is what T3.ask returned');
