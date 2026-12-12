@@ -1,5 +1,5 @@
 """Golden effects of the two work-profile scripts: docs/work-mac/work-mac-instances.sh and the work mode of
-dot_t3/private_userdata/modify_settings.json.tmpl.
+dot_t3/private_userdata/modify_private_settings.json.tmpl.
 
 With GOLDEN_EFFECTS_DIR set, every run of one of them that a test makes is recorded, one JSON line per run: the test id, the run's
 place in that test, its arguments and stdin, exit code, stdout and stderr, every git command it ran (argv, through a logging shim

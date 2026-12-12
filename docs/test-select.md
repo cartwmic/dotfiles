@@ -1,0 +1,71 @@
+# test-select: row shapes and switch-off
+
+> **Status: nothing reads this yet.** This page is the contract for PR 2, which wires a `test-select` step into `change.ts`. Until PR 2 merges, no change run writes these rows, `CHANGE_TEST_SELECT` does nothing, and the only parts that exist are the tools it will call (`scripts/test-changed --plain` and `--commands`, `scripts/ci-suite`, `scripts/suite-list-check`, the seconds table).
+
+Once PR 2 lands, dotfiles change runs (`dot_t3/workflows/change.ts`) will run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
+
+## Rows
+
+All rows go to `~/.local/state/agent-ops/workflows.jsonl`.
+
+### `test-select` (one row per change run that reaches selection)
+
+Written by `change.ts` once, after the builder's test turn. It holds the decision and the timing together.
+
+| field | meaning |
+|---|---|
+| `utc`, `workflow` (`change`), `run`, `stage` (`test-select`) | as every row |
+| `outcome` | `selective` (only the listed suites ran), `full` (the full check ran: refused, errored, or selector missing) or `off` (`CHANGE_TEST_SELECT=off`) |
+| `mode` | `on` or `off` |
+| `selected` | suite folders that ran (`[]` when `full` or `off`) |
+| `commands` | the `folder<TAB>command` pairs the builder was given, in order |
+| `refused` | `true` or `false` |
+| `reason` | `null`, `shared`, `unmapped`, `only-full`, `empty`, `error` or `missing-script` |
+| `reason_paths` | the changed paths that caused the refusal (`[]` when not refused) |
+| `skipped_slow` | slow folders named and not run |
+| `slow_kept` | slow folders kept because skipping would leave nothing |
+| `unmeasured` | folders with no seconds row (they run and are named) |
+| `select_seconds` | time the selector took |
+| `seconds` | wall-clock time around the builder's test turn (the turn that runs the list or the full check) |
+| `full_baseline_seconds` | median `seconds` of the last 3 earlier `test-select` rows with `outcome` `full` or `off`; `"unknown"` when there are none |
+| `selected_head` | the commit the list was made for |
+| `head` | `HEAD` after the test turn (a fix the turn commits makes this differ from `selected_head`) |
+
+**Deviation from intent item 5, stated:** intent item 5 names one row with `seconds` and `full_baseline_seconds`. This is that one row. Nothing else is written for timing.
+
+**Known gap, stated:** a test turn that times out (the 1,800 s `test-run` limit) or errors never reaches the row write, because no step runs after an agent turn fails. Such a run has no `test-select` row. The existing timeout path handles the run. The report cannot count it. This is the owner's single-row decision; a second row would fix it and is not in this run.
+
+**Saving per row** (read by the report, not written):
+- `selective`: `full_baseline_seconds - seconds`.
+- `full`: `min(0, full_baseline_seconds - seconds) - select_seconds` (always negative).
+- `off` and `unknown` baselines: left out of the saving.
+
+### `select-miss` (written by the triage agent, not by code)
+
+A triage agent appends this row when a full run fails on something the selective run passed. No script writes it in this run: the owner dropped the miss writer. `proven` is that agent's verdict.
+
+```json
+{"utc": "...", "workflow": "change", "run": "<run id>", "stage": "select-miss",
+ "outcome": "proven" | "dismissed", "selective_head": "<sha>", "full_head": "<sha>",
+ "failing_suite": "tests/<folder>", "failing_test": "<name or unknown>",
+ "proven": true | false, "verdict_by": "<who>", "note": "<why>"}
+```
+
+`proven` is the verdict; `outcome` mirrors it (`proven` when true, `dismissed` when false).
+
+## Switch-off numbers
+
+Read them with `scripts/test-select-report`, when it exists. Otherwise read the rows above by hand.
+
+- **Coupling misses:** 2 or more `select-miss` rows with `proven: true` in any 20 consecutive `selective` changes: switch off.
+- **Saving:** median saving over the last 20 `test-select` rows under 60 s: switch off. Refusals count as negative.
+
+## Ways back
+
+- `CHANGE_TEST_SELECT=off` (from PR 2 on): the step runs the full check every time and logs `outcome: off`.
+- Revert PR 2, the one that wires the step in. PR 1 is inert tools and needs no way back.
+
+## Not in this doc
+
+- The full-suite-per-PR rule (playbook fab9b713) is unchanged.
+- `loop-engine`, agent-kit, coordinator and homelab-v2 are not in scope; selection is dotfiles-only.

@@ -89,7 +89,7 @@ class TextModeRepoContext(RepoContextBase):
         for target, blocks in ((TARGET, True), (OTHER, False)):
             with self.subTest(target):
                 body = self.body("see the Halcyon docs\n")
-                run_env = {**os.environ, "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), **self.judge("Halcyon")}
+                run_env = {**os.environ, "CLAUDE_CONFIG_DIR": "", "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), **self.judge("Halcyon")}
                 done = subprocess.run([sys.executable, str(SCRIPT), "text", "--repo", target, body], cwd=other, capture_output=True, text=True, env=run_env, timeout=60)
                 sent = (self.fake / "stdin.txt").read_text()
                 self.assertEqual(done.returncode, 1 if blocks else 0, done.stderr)
@@ -102,7 +102,7 @@ class TextModeRepoContext(RepoContextBase):
         lonely.mkdir()
         subprocess.run(["git", "init", "-q", "-b", "main", str(lonely)], check=True)
         (lonely / "body.txt").write_text("see the Halcyon docs\n")
-        env = {**os.environ, "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), **self.judge("Halcyon")}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": "", "HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE": str(self.fake), **self.judge("Halcyon")}
         done = subprocess.run([sys.executable, str(SCRIPT), "text", "body.txt"], cwd=lonely, capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(done.returncode, 1, done.stderr)   # no tracking refs, so Halcyon is new here
         self.assertNotIn("do not report them", (self.fake / "stdin.txt").read_text())

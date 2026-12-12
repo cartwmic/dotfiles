@@ -9,8 +9,10 @@
 // Shared state (exact, do not rename): open-items.json `{ version, updatedAt, items: { <key>: { kind, key, runId, workflow, detail, firstSeen, lastStep, lastStepAt, toldPauseCount, owner, carded } } }`.
 // Log rows (workflows.jsonl): outer `workflow: "watchdog-hourly"`, `run`, `stage: "open-items"`, `action` (open-seen, open-told, open-carded, open-cleared, or a diagnostic), `outcome`,
 // and `itemWorkflow` (the paused run's workflow name). The outer workflow is never the paused run's name, so scanMissedWakes never counts an item row as a wake of that workflow.
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
 
 const HOUR_MS = 3_600_000;
 const LADDER = { step1h: HOUR_MS, step4h: 4 * HOUR_MS, step12h: 12 * HOUR_MS, repeatAfter12h: 12 * HOUR_MS };
@@ -70,6 +72,15 @@ export interface OpenDeps {
   t3QuestionsFile: string;
   pendingAsks: () => Map<string, number>;
   openDisabled: boolean;
+  // STEWARD_WATCHDOG_GATES (gateSendsOn). Optional so an older caller keeps today's behaviour, which is on. Nothing reads it yet: the gate
+  // messages that it switches off are built in B3.
+  gatesOn?: boolean;
+}
+
+// STEWARD_WATCHDOG_GATES, the switch for the gate messages (B3). On when unset or empty; off only when the process env or watchdog.env says
+// exactly 0, the same rule as STEWARD_WATCHDOG_OPEN (watchdogCheckOff in stewards.ts). The file value is passed in, so this stays pure.
+export function gateSendsOn(processValue: string | undefined, fileValue: string | undefined): boolean {
+  return (processValue ?? "").trim() !== "0" && (fileValue ?? "").trim() !== "0";
 }
 
 export interface OpenResult {
@@ -402,7 +413,7 @@ export function stalledCardPayload(
 export type OwnerLookup = { kind: "owner"; owner: string; title: string } | { kind: "error"; detail: string };
 const THREAD_GONE = /no longer available|not found/i;
 
-function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: OpenDeps): Promise<OwnerLookup> {
+function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Pick<OpenDeps, "runCmd" | "t3Bin">): Promise<OwnerLookup> {
   return (async (): Promise<OwnerLookup> => {
     const bare = (id: string) => id.trim().replace(/^mcp:/, "");
     if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator", title: "" };
@@ -467,7 +478,7 @@ function writeItems(file: string, nowIso: string, items: Record<string, OpenItem
 }
 
 // One row in the workflow log, under the watchdog's envelope. A log that cannot be written never changes the scan.
-function openRow(deps: OpenDeps, action: string, outcome: string, extra: Record<string, unknown> = {}): void {
+function openRow(deps: Pick<OpenDeps, "appendWorkflowRow">, action: string, outcome: string, extra: Record<string, unknown> = {}): void {
   try {
     deps.appendWorkflowRow({ workflow: "watchdog-hourly", run: "watchdog-hourly", stage: "open-items", action, outcome, ...extra });
   } catch {
@@ -801,3 +812,142 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
 }
 
 export { LADDER as LADDER_MS };
+
+// ---- gate tracking (gate mover run B, step B1): record every open gate in open-items.json; send nothing ----
+// `open-items --json` lists the open gates (owner, agent, null and unknown movers). Each scan upserts them into open-items.json under the lock that
+// processOpenItems takes, keeps every other entry as it is, and deletes a gate that left the list (row open-cleared). Exit 2 (mover table missing)
+// still prints a valid list: the gates are tracked with mover "unknown" and gates-table-missing is logged. Any other failure is gates-untracked.
+// Every row's action equals its outcome, and no outcome ends in -failed (the watchdog counts those as failures).
+
+const GATE_LIST_TIMEOUT_MS = 60_000;
+
+export interface GateTrackDeps {
+  runCmd: OpenDeps["runCmd"];
+  t3Bin: string;
+  openItemsBin: string;
+  appendWorkflowRow: OpenDeps["appendWorkflowRow"];
+  openItemsPath: string;
+  coordinatorThreadId: string;
+}
+
+export interface GateTrackResult {
+  ran: boolean;
+  ok: boolean;
+  trackedAt: string;
+  tracked: number;
+  waitingThreads: string[];
+  detail: string;
+}
+
+export function trackGates(now: number, deps: GateTrackDeps): Promise<GateTrackResult> {
+  return (async (): Promise<GateTrackResult> => {
+    const nowIso = new Date(now).toISOString();
+    const started = performance.now();
+    // Every row has an id (as gate-park's rows do) and duration_ms, the real time since this tracking call began.
+    const row = (action: string, extra: Record<string, unknown> = {}) =>
+      openRow(deps, action, action, { id: crypto.randomBytes(16).toString("hex"), duration_ms: Math.round(performance.now() - started), utc: nowIso, ...extra });
+    const failed = (reason: string): GateTrackResult => {
+      row("gates-untracked", { reason });
+      return { ran: true, ok: false, trackedAt: nowIso, tracked: 0, waitingThreads: [], detail: reason };
+    };
+    let res: CommandResult;
+    try {
+      res = await deps.runCmd(deps.openItemsBin, ["--json"], { timeout: GATE_LIST_TIMEOUT_MS });
+    } catch (err) {
+      return failed(firstLine(String((err as Error).message ?? err)));
+    }
+    if (res.timedOut) return failed("open-items --json timed out");
+    if (res.code !== 0 && res.code !== 2) return failed(`open-items --json exit ${res.code}`);
+    let listed: unknown;
+    try {
+      listed = JSON.parse(String(res.stdout));
+    } catch {
+      return failed("open-items --json printed no JSON");
+    }
+    if (!Array.isArray(listed)) return failed("open-items --json printed no list");
+    if (res.code === 2) row("gates-table-missing", { detail: firstLine(res.stderr) });
+    const gates: any[] = listed.filter((e: any) => e && typeof e === "object" && e.kind === "gate" && typeof e.key === "string" && e.key !== "");
+
+    const lockPath = path.join(path.dirname(deps.openItemsPath), "open-items.lock");
+    let stamp: string | null;
+    try {
+      stamp = takeLock(lockPath, now);
+    } catch (err) {
+      return failed(`open-items lock unavailable: ${firstLine(String((err as Error).message ?? err))}`);
+    }
+    if (stamp === null) return failed("open-items.lock is held by another scan");
+    const ownStamp: string = stamp;
+    try {
+      const { items } = readItems(deps.openItemsPath);
+      const next: Record<string, any> = { ...items };
+      const listedKeys = new Set<string>();
+      for (const g of gates) {
+        const key: string = g.key;
+        listedKeys.add(key);
+        const old: any = items[key] && items[key].kind === "gate" ? items[key] : null;
+        const folded: any[] = Array.isArray(g.folded_cards) ? g.folded_cards : [];
+        const cardRunIds: string[] = folded.map((c) => c?.runId).filter((r): r is string => typeof r === "string");
+        const questionThread = typeof g.thread === "string" ? g.thread : "";
+        let ownerThread: string;
+        let resolveThreadId: string;
+        if (old) {
+          ownerThread = old.ownerThread;
+          resolveThreadId = typeof old.resolveThreadId === "string" ? old.resolveThreadId : questionThread;
+        } else {
+          // A new gate: its owner is looked up once, as a paused run's is (stalled-items.ts:638): `t3 workflow show <runId> --json`, its
+          // resolve-thread step, then ownerOf. A failed show keeps the question's thread as the raw id; a failed lookup keeps the raw resolve id.
+          // Either way the row says so (owner-lookup-error, not -failed).
+          const runId = typeof g.runId === "string" ? g.runId : "";
+          const showed = runId === "" ? { kind: "error" as const, detail: "the gate has no run id" }
+            : classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", runId, "--json"], { timeout: 5000 }));
+          if (showed.kind !== "ok") {
+            resolveThreadId = questionThread;
+            ownerThread = questionThread;
+            row("owner-lookup-error", { key, gate: key, runId: g.runId ?? null, detail: showed.detail });
+          } else {
+            resolveThreadId = extractPausedStep(showed.data, "").resolveThreadId;
+            const looked = await ownerOf(resolveThreadId, deps.coordinatorThreadId, deps);
+            if (looked.kind === "owner") ownerThread = looked.owner;
+            else {
+              ownerThread = resolveThreadId;
+              row("owner-lookup-error", { key, gate: key, runId: g.runId ?? null, detail: looked.detail });
+            }
+          }
+        }
+        for (const c of folded) {
+          if (typeof c?.runId === "string" && !(old?.cardRunIds ?? []).includes(c.runId)) {
+            row("gate-duplicate", { key, gate: key, item: g.item ?? key, card: c.runId, rule: c.rule ?? null });
+          }
+        }
+        // open-items sets complete when the question is whole (a card can be opened on it). The first scan that sees it sets carded and logs open-carded.
+        const complete = g.complete === true;
+        const carded = old?.carded === true || complete;
+        if (complete && old?.carded !== true) row("open-carded", { kind: "gate", source: "open-items", key, gate: key });
+        next[key] = {
+          kind: "gate", key, runId: g.runId ?? null, mover: g.mover ?? null, ownerThread,
+          resolveThreadId,
+          firstSeen: old ? old.firstSeen : nowIso, carded, cardRunIds,
+        };
+      }
+      // A gate that left the list is cleared. Paused-run and other entries are not touched.
+      for (const [k, v] of Object.entries(items) as Array<[string, any]>) {
+        if (!v || v.kind !== "gate" || listedKeys.has(k)) continue;
+        row("open-cleared", { kind: "gate", key: k, gate: k, mover: v.mover ?? null, carded: v.carded === true, ageMs: Math.max(0, now - Date.parse(v.firstSeen)) });
+        delete next[k];
+      }
+      writeItems(deps.openItemsPath, nowIso, next);
+      // Self-check: every gate of this list must now be in the file.
+      const after = readItems(deps.openItemsPath).items as Record<string, any>;
+      const missing = [...listedKeys].filter((k) => !(after[k] && after[k].kind === "gate"));
+      for (const k of missing) row("gate-track-miss", { key: k, gate: k });
+      return {
+        ran: true, ok: missing.length === 0, trackedAt: nowIso, tracked: listedKeys.size, waitingThreads: [],
+        detail: missing.length === 0 ? "" : `${missing.length} gate(s) missing after the write`,
+      };
+    } catch (err) {
+      return failed(firstLine(String((err as Error).message ?? err)));
+    } finally {
+      releaseLock(lockPath, ownStamp);
+    }
+  })();
+}

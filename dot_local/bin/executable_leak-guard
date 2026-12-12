@@ -52,10 +52,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 MAX_BYTES = 200_000          # what one layer-2 call is sent; pre-commit refuses more, pre-push splits into chunks
 CHUNK_BYTES = 180_000        # the most of the change one layer-2 call carries at pre-push
+L2_WORKERS = 8               # layer-2 calls in flight at once for one push; LEAK_GUARD_L2_WORKERS can lower it (1 to 8), for the tests
 CLAUDE_TIMEOUT_S = int(os.environ.get("LEAK_GUARD_TIMEOUT_S", "120"))   # the env var is for the tests
 MODEL = os.environ.get("LEAK_GUARD_MODEL", "claude-haiku-5-5")
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -253,18 +256,60 @@ def read_list(path, what):
         raise Block("setup", "%s %s cannot be read (%s)" % (what, path, e.strerror), 1, "%s cannot be read" % what)
 
 
+# One flags value for every term: the compile and the literal parse below both take it, so they cannot drift apart.
+TERM_FLAGS = re.I
+try:
+    from re import _parser as _rp     # Python 3.11+
+except ImportError:                   # older Pythons
+    import sre_parse as _rp
+
+
+def required_literal(raw, flags):
+    """The longest run of consecutive top-level literal characters that every match of the term contains, lowercased, or None. None unless the
+    flags fold case, the run is 3 or more ASCII characters, and the parse succeeds. Any failure is None, so the full regex runs: never a skip."""
+    try:
+        parsed = _rp.parse(raw, flags)
+        if not (flags & re.I) or not (parsed.state.flags & re.I):
+            return None
+        runs, run = [], []
+        for op, arg in parsed.data:
+            if op == _rp.LITERAL:
+                run.append(arg)
+            else:
+                runs.append(run)
+                run = []
+        runs.append(run)
+        lit = "".join(chr(c) for c in max(runs, key=len))
+        return lit.lower() if len(lit) >= 3 and lit.isascii() else None
+    except Exception:
+        return None
+
+
+def term_hits(text, terms):
+    """The numbers of the terms that match text. A term with a required literal is searched only if the lowercased text holds the literal. That skip
+    is for ASCII text only: case folding can map a non-ASCII letter to an ASCII one (the Kelvin sign to k), so non-ASCII text always gets the full regex."""
+    ascii_text, low = text.isascii(), text.lower()
+    return [number for number, rx, lit in terms if (lit is None or not ascii_text or lit in low) and rx.search(text)]
+
+
 def layer1(lines, terms_path):
-    """Hits as "file:line: term N". N is the 1-based position of the term among the terms (blank and `#` lines skipped). The term's text is never output."""
+    """Hits as "file:line: term N". N is the 1-based position of the term among the terms (blank and `#` lines skipped). The term's text is never output.
+    Each distinct line text is matched once, then its hits are written for every (file, line, commit) that carries it, in the input's order."""
     terms = []
     for raw in read_list(terms_path, "terms file"):
         if raw.strip() and not raw.lstrip().startswith("#"):
             try:
-                terms.append((len(terms) + 1, re.compile(raw, re.I)))
+                rx = re.compile(raw, TERM_FLAGS)
             except re.error as e:
                 raise Block("layer 1", "term %d of the terms file %s is not a valid regex (%s)" % (len(terms) + 1, terms_path, e.msg), 1)
+            terms.append((len(terms) + 1, rx, required_literal(raw, TERM_FLAGS)))
     if not terms:
         raise Block("setup", "terms file %s has no terms" % terms_path, 1)
-    return ["%s:%d: term %d%s" % (f, n, number, " [commit %s]" % c[:8] if c else "") for f, n, text, c in lines for number, rx in terms if rx.search(text)]
+    found = {}
+    for _, _, text, _ in lines:
+        if text not in found:
+            found[text] = term_hits(text, terms)
+    return ["%s:%d: term %d%s" % (f, n, number, " [commit %s]" % c[:8] if c else "") for f, n, text, c in lines for number in found[text]]
 
 
 PSEUDO = ("COMMIT-HEADER", "COMMIT-MESSAGE", "TAG-OBJECT")
@@ -358,15 +403,53 @@ def result_event(out):
         return None
 
 
+# The user settings keys a sign-in can need. Only these are copied into the layer-2 call; nothing that sets the judge (model, hooks, memory, permissions,
+# output style, plugins) is in either list, so the judge is the same whatever the user's file holds.
+AUTH_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "forceLoginMethod")
+AUTH_ENV_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "ANTHROPIC_BASE_URL",
+                 "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+                 "CLAUDE_CODE_SKIP_VERTEX_AUTH", "ANTHROPIC_BEDROCK_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_PROFILE", "AWS_ACCESS_KEY_ID",
+                 "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION",
+                 "GOOGLE_APPLICATION_CREDENTIALS", "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY", "HTTPS_PROXY",
+                 "HTTP_PROXY", "NO_PROXY")
+
+
+def claude_auth_settings(tmpdir):
+    """Path of a settings file, in tmpdir, holding only the sign-in fields of the user's Claude settings file (CLAUDE_CONFIG_DIR's settings.json if set,
+    else ~/.claude/settings.json), or None when there are none. Written 0600 so the values never reach argv. Any other shape drops that field: the root and
+    env must be objects, and each kept value a string. A missing, unreadable or non-JSON file gives None, so the call signs in as it would today."""
+    try:
+        with open(os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or home(".claude"), "settings.json")) as f:
+            src = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(src, dict):
+        return None
+    keep = {k: src[k] for k in AUTH_KEYS if isinstance(src.get(k), str)}
+    env = src.get("env")
+    kept_env = {k: env[k] for k in AUTH_ENV_KEYS if isinstance(env, dict) and isinstance(env.get(k), str)}
+    if kept_env:
+        keep["env"] = kept_env
+    if not keep:
+        return None
+    fd = os.open(os.path.join(tmpdir, "settings.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(keep, f)
+    return os.path.join(tmpdir, "settings.json")
+
+
 def claude_layer2(prompt):
     exe = shutil.which("claude")
     if not exe:
         raise Block("layer 2", "the claude CLI is not on PATH", 2)
-    cmd = [exe, "-p", "--model", MODEL, "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
-           "--disable-slash-commands", "--no-session-persistence", "--output-format", "json", "--system-prompt", SYSTEM]
     t0 = time.time()
     try:
-        with tempfile.TemporaryDirectory() as cwd:   # no project files, no CLAUDE.md of this repo
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as auth_dir:   # no project files, no CLAUDE.md of this repo; the sign-in copy
+            auth = claude_auth_settings(auth_dir)
+            cmd = [exe, "-p", "--model", MODEL, "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
+                   "--disable-slash-commands", "--no-session-persistence", "--output-format", "json", "--system-prompt", SYSTEM]
+            if auth:   # the sign-in fields only (claude_auth_settings); --setting-sources "" still drops the user's file for everything else
+                cmd += ["--settings", auth]
             done = subprocess.run(cmd, input=prompt.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=CLAUDE_TIMEOUT_S, cwd=cwd)
     except subprocess.TimeoutExpired:
         raise Block("layer 2", "claude gave no answer in %d s (timed out)" % CLAUDE_TIMEOUT_S, 2)
@@ -446,6 +529,86 @@ def layer2(prompt):
         return claude_layer2(prompt)
     except SpendLimit as limited:
         return pi_layer2(prompt, limited)     # the one retried failure; every other claude failure still fails closed above
+
+
+def l2_workers():
+    """The pool size: L2_WORKERS, or LEAK_GUARD_L2_WORKERS when it is a whole number from 1 to L2_WORKERS. Any other value blocks: a setting that is not
+    understood never runs a different pool from the one asked for."""
+    raw = os.environ.get("LEAK_GUARD_L2_WORKERS")
+    if raw is None:
+        return L2_WORKERS
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= L2_WORKERS:
+        raise Block("layer 2", "LEAK_GUARD_L2_WORKERS must be a whole number from 1 to %d" % L2_WORKERS, 2)
+    return n
+
+
+def _l2_before(i):
+    """A hook the tests replace, to hold part i's judge call until a test says go. It does nothing in a run."""
+    return None
+
+
+def judge_parts(prompts, trees):
+    """One result per part, in part order, for run()'s walk: ("ok", leak, findings, known, one), ("err", exception), or None (not started, cancelled or
+    without a result). A leaking part is split by split_findings here, in its worker. With one part, the judge runs in this thread and errors propagate
+    as they always did. Otherwise the parts run in a pool of l2_workers() threads. A part is skipped only when a lower part has already blocked or failed,
+    so every part up to the first block in part order is judged. An error is stored, not raised, so the walk meets it in part order."""
+    n = len(prompts)
+    if n == 1:      # no pool and no setting to read: pre-commit and a one-chunk push behave exactly as before
+        prompt, data = prompts[0]
+        leak, findings, one = layer2(prompt)
+        known = []
+        if leak:
+            findings, known = split_findings(findings, data, trees)
+        return [("ok", leak, findings, known, one)]
+    workers = l2_workers()
+    lock = threading.Lock()
+    lowest = [n + 1]     # the lowest part that has blocked or failed so far; it only goes down
+
+    def block_at(i):
+        with lock:
+            lowest[0] = min(lowest[0], i)
+
+    def judge(i):
+        try:
+            _l2_before(i)
+            with lock:
+                if i > lowest[0]:
+                    return None
+            prompt, data = prompts[i - 1]
+            leak, findings, one = layer2(prompt)
+            known = []
+            if leak:
+                findings, known = split_findings(findings, data, trees)
+            if leak and (findings or not known):
+                block_at(i)
+            return ("ok", leak, findings, known, one)
+        except BaseException as e:     # fail closed: the error is the part's verdict, and the walk raises it in part order
+            block_at(i)
+            return ("err", e)
+
+    results = [None] * n
+    with ThreadPoolExecutor(max_workers=min(workers, n)) as pool:
+        futures = {}
+        try:
+            for i in range(1, n + 1):
+                futures[pool.submit(judge, i)] = i
+            for fut in as_completed(futures):
+                if fut.cancelled():
+                    continue
+                results[futures[fut] - 1] = fut.result()
+                with lock:
+                    low = lowest[0]
+                for other, j in futures.items():
+                    if j > low:
+                        other.cancel()
+        finally:
+            for other in futures:
+                other.cancel()     # on any exit, nothing not yet started is judged
+    return results
 
 
 def remote_repo(url):
@@ -780,16 +943,24 @@ def run(mode, stdin_lines, remote, url="", target=None):
         extra = {"chunks": len(prompts), "claude_s": 0.0, "cost_usd": 0.0}
         judges = []
         skipped = 0
-        for i, (prompt, data) in enumerate(prompts, 1):
-            leak, findings, one = layer2(prompt)
+        t_judge = time.time()
+        results = judge_parts(prompts, trees)
+        extra["wall_s"] = round(time.time() - t_judge, 2)
+        for i, res in enumerate(results, 1):     # the walk: part order, stopping at the first block, as the sequential loop did
+            if res is None:
+                raise Block("layer 2", "part %d of %d was not judged" % (i, len(prompts)), 2)
+            if res[0] == "err":
+                if isinstance(res[1], Exception):
+                    raise res[1]
+                raise Block("layer 2", "part %d of %d stopped (%s)" % (i, len(prompts), type(res[1]).__name__), 2,
+                            "a part stopped: " + type(res[1]).__name__)
+            _, leak, findings, known, one = res
             extra["claude_s"] = round(extra["claude_s"] + one["claude_s"], 2)
             extra["cost_usd"] += one["cost_usd"] or 0.0
             judges.append(one["judge"])
             if "pi_s" in one:
                 extra["pi_s"] = round(extra.get("pi_s", 0.0) + one["pi_s"], 2)
-            known = []
             if leak:
-                findings, known = split_findings(findings, data, trees)
                 skipped += len(known)
                 for f in known:
                     print("leak-guard: skipped, its name is already in the repository: %s:%s: %s" % (f.get("file"), f.get("line"), str(f.get("name"))[:120]), file=sys.stderr)

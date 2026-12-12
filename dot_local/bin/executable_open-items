@@ -256,6 +256,8 @@ def gate_mover(name, table):
 # Page-backed asks by name: used only when the table is missing (then no row says it). Same names as the table's pageBacked rows.
 PAGE_BACKED_NAME = re.compile("(?:approve-plan|approve-adopt-intent|approve-merge|plan-blockers)(?:-o[0-9]+)?")
 RECOMMEND_OUTCOME = "gate-recommended"
+# The recommendation sources gate-park (and its old name gate-recommend) write. A refused card's row (decision-refused) is never one of them.
+RECOMMEND_SOURCES = ("gate-park", "gate-recommend")
 
 
 def workflow_log():
@@ -289,7 +291,7 @@ def ranked_recommendation(key, card_text):
     """(recommendation, also): the latest gate-recommend row for the gate wins; else the card's own recommendation. Rows from a refused card (decision-refused) never
     replace it; they are listed in `also` as {text, by}."""
     rows = [row for row in recommendation_rows() if row["gate"] == key]
-    mine = [row for row in rows if row.get("source") == "gate-recommend" and isinstance(row.get("text"), str) and row["text"].strip()]
+    mine = [row for row in rows if row.get("source") in RECOMMEND_SOURCES and isinstance(row.get("text"), str) and row["text"].strip()]
     also = [{"text": row["text"].strip(), "by": str(row.get("by") or "")} for row in rows
             if row.get("source") == "decision-refused" and isinstance(row.get("text"), str) and row["text"].strip()]
     winner = mine[-1]["text"].strip() if mine else card_text

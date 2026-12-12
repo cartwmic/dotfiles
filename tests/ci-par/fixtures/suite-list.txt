@@ -1,0 +1,2 @@
+tests/ci-par
+tests/t3-workflows

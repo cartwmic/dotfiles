@@ -161,7 +161,8 @@ def _guard_check(real):
         if key not in inproc._STARTED:
             inproc._STARTED.add(key)
             return real(*args, **kw)
-        status, out, err = inproc._execute(guard, cmd[1:], b"", dict(os.environ), None, guard, isolated=False)   # a shebang start: not -I
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}   # the wrapper's env drops the host's config folder (WrapperBase.env)
+        status, out, err = inproc._execute(guard, cmd[1:], b"", env, None, guard, isolated=False)   # a shebang start: not -I
         _write_all(1, out)
         _write_all(2, err)
         return subprocess.CompletedProcess(cmd, status)
