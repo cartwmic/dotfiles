@@ -258,9 +258,20 @@ def pin_table_edit(text, table, version, sums):
     return head + sep + body + nxt + tail
 
 
+def table_version(text, table):
+    m = re.search(r'(?ms)^\[%s\][ \t]*$.*?^version = "([^"]*)"' % table, text)
+    if not m:
+        raise Stop(EXIT_NOT_READ, "no [%s] version in %s" % (table, DOTFILES_PIN_FILE))
+    return m.group(1)
+
+
 def dotfiles_edit(text, version, sums):
-    """Both tables move: [t3PinNext] may not be older than [t3Pin] (tests/t3-pin-check SecondTable), and a bump is the newest build."""
-    return pin_table_edit(pin_table_edit(text, "t3Pin", version, sums), "t3PinNext", version, sums)
+    """[t3Pin] moves. [t3PinNext] (one pod ahead of the others) moves with it unless it is already newer: a bump never moves a pin back,
+    and tests/t3-pin-check SecondTable needs it no older than [t3Pin]."""
+    text = pin_table_edit(text, "t3Pin", version, sums)
+    if compare(table_version(text, "t3PinNext"), version) < 0:
+        text = pin_table_edit(text, "t3PinNext", version, sums)
+    return text
 
 
 def steward_edit(text, version, sums):
@@ -383,7 +394,7 @@ BUMP_DECISIONS = "#3685"  # the decision that has the checker open these PRs
 
 def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
     title = "t3 pin: %s" % host
-    body = ("## What changes\n\nMoves `[t3Pin]` from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
+    body = ("## What changes\n\nMoves `[t3Pin]` (and `[t3PinNext]` when it is older) from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
             "Made by `t3_pin_check.py --open-prs`; it does not merge.\n\n"
             "## Why\n\nThe agent pods and the host must run one T3 release. The budget-steward image pin moves in a matching PR in that repo.\n\n"
             "## How it was checked\n\nThe sha256s are the linux lines of the release's `SHA256SUMS` (%s), not a copy by hand. The install checks the archive against them, "

@@ -302,10 +302,21 @@ class BumpMovesBothTables(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("t3_pin_check", SCRIPT)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        old = '[t3Pin]\nversion = "1"\nsha256X64 = "a"\nsha256Arm64 = "b"\n\n[other]\nversion = "keep"\n\n[t3PinNext]\nversion = "1"\nsha256X64 = "a"\nsha256Arm64 = "b"\n'
-        new = mod.dotfiles_edit(old, "2", {"x64": "c", "arm64": "d"})
-        table = '\nversion = "2"\nsha256X64 = "c"\nsha256Arm64 = "d"\n'
+        o, n = "0.1.16-nightly.20261210.1", "0.1.17-nightly.20261211.1"
+        old = '[t3Pin]\nversion = "%s"\nsha256X64 = "a"\nsha256Arm64 = "b"\n\n[other]\nversion = "keep"\n\n[t3PinNext]\nversion = "%s"\nsha256X64 = "a"\nsha256Arm64 = "b"\n' % (o, o)
+        new = mod.dotfiles_edit(old, n, {"x64": "c", "arm64": "d"})
+        table = '\nversion = "%s"\nsha256X64 = "c"\nsha256Arm64 = "d"\n' % n
         self.assertEqual(new, "[t3Pin]" + table + '\n[other]\nversion = "keep"\n\n[t3PinNext]' + table)
+
+    def test_a_second_table_already_newer_is_left_alone(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t3_pin_check", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        old = ('[t3Pin]\nversion = "0.1.16-nightly.20261210.1"\nsha256X64 = "a"\nsha256Arm64 = "b"\n\n'
+               '[t3PinNext]\nversion = "0.1.18-nightly.20261212.1"\nsha256X64 = "e"\nsha256Arm64 = "f"\n')
+        new = mod.dotfiles_edit(old, "0.1.17-nightly.20261211.1", {"x64": "c", "arm64": "d"})
+        self.assertEqual(new, old.replace('"0.1.16-nightly.20261210.1"', '"0.1.17-nightly.20261211.1"').replace('"a"', '"c"').replace('"b"', '"d"'))
 
     def test_a_file_without_the_second_table_stops(self):
         import importlib.util
@@ -313,7 +324,7 @@ class BumpMovesBothTables(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         with self.assertRaises(mod.Stop):
-            mod.dotfiles_edit('[t3Pin]\nversion = "1"\nsha256X64 = "a"\nsha256Arm64 = "b"\n', "2", {"x64": "c", "arm64": "d"})
+            mod.dotfiles_edit('[t3Pin]\nversion = "0.1.16-nightly.20261210.1"\nsha256X64 = "a"\nsha256Arm64 = "b"\n', "0.1.17-nightly.20261211.1", {"x64": "c", "arm64": "d"})
 
 
 class InStep(Case):
