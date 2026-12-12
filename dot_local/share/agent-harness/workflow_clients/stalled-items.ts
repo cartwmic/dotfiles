@@ -878,17 +878,31 @@ export function trackGates(now: number, deps: GateTrackDeps): Promise<GateTrackR
         const old: any = items[key] && items[key].kind === "gate" ? items[key] : null;
         const folded: any[] = Array.isArray(g.folded_cards) ? g.folded_cards : [];
         const cardRunIds: string[] = folded.map((c) => c?.runId).filter((r): r is string => typeof r === "string");
+        const questionThread = typeof g.thread === "string" ? g.thread : "";
         let ownerThread: string;
+        let resolveThreadId: string;
         if (old) {
           ownerThread = old.ownerThread;
+          resolveThreadId = typeof old.resolveThreadId === "string" ? old.resolveThreadId : questionThread;
         } else {
-          // A new gate: its owner is looked up once. A failed lookup keeps the raw thread id, and the row says so.
-          const thread = typeof g.thread === "string" ? g.thread : "";
-          const looked = await ownerOf(thread, deps.coordinatorThreadId, deps);
-          if (looked.kind === "owner") ownerThread = looked.owner;
-          else {
-            ownerThread = thread;
-            row("owner-lookup-error", { key, gate: key, runId: g.runId ?? null, detail: looked.detail });
+          // A new gate: its owner is looked up once, as a paused run's is (stalled-items.ts:638): `t3 workflow show <runId> --json`, its
+          // resolve-thread step, then ownerOf. A failed show keeps the question's thread as the raw id; a failed lookup keeps the raw resolve id.
+          // Either way the row says so (owner-lookup-error, not -failed).
+          const runId = typeof g.runId === "string" ? g.runId : "";
+          const showed = runId === "" ? { kind: "error" as const, detail: "the gate has no run id" }
+            : classifyShowResult(await deps.runCmd(deps.t3Bin, ["workflow", "show", runId, "--json"], { timeout: 5000 }));
+          if (showed.kind !== "ok") {
+            resolveThreadId = questionThread;
+            ownerThread = questionThread;
+            row("owner-lookup-error", { key, gate: key, runId: g.runId ?? null, detail: showed.detail });
+          } else {
+            resolveThreadId = extractPausedStep(showed.data, "").resolveThreadId;
+            const looked = await ownerOf(resolveThreadId, deps.coordinatorThreadId, deps);
+            if (looked.kind === "owner") ownerThread = looked.owner;
+            else {
+              ownerThread = resolveThreadId;
+              row("owner-lookup-error", { key, gate: key, runId: g.runId ?? null, detail: looked.detail });
+            }
           }
         }
         for (const c of folded) {
@@ -902,7 +916,7 @@ export function trackGates(now: number, deps: GateTrackDeps): Promise<GateTrackR
         if (complete && old?.carded !== true) row("open-carded", { kind: "gate", source: "open-items", key, gate: key });
         next[key] = {
           kind: "gate", key, runId: g.runId ?? null, mover: g.mover ?? null, ownerThread,
-          resolveThreadId: typeof g.thread === "string" ? g.thread : "",
+          resolveThreadId,
           firstSeen: old ? old.firstSeen : nowIso, carded, cardRunIds,
         };
       }
