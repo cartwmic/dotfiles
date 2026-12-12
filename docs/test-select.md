@@ -1,6 +1,8 @@
 # test-select: row shapes and switch-off
 
-Dotfiles change runs (`dot_t3/workflows/change.ts`) run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
+> **Status: nothing reads this yet.** This page is the contract for PR 2, which wires a `test-select` step into `change.ts`. Until PR 2 merges, no change run writes these rows, `CHANGE_TEST_SELECT` does nothing, and the only parts that exist are the tools it will call (`scripts/test-changed --plain` and `--commands`, `scripts/ci-suite`, `scripts/suite-list-check`, the seconds table).
+
+Once PR 2 lands, dotfiles change runs (`dot_t3/workflows/change.ts`) will run only the suites `scripts/test-changed --plain` selects, or the full check (`scripts/ci-linux.sh`, on kgate) when it refuses. This page is the contract for the log rows the run writes and reads. Owner intent: selective tests, approved 2026-12-12 (design card `selective-tests-design-20261211`, page v6).
 
 ## Rows
 
@@ -60,8 +62,8 @@ Read them with `scripts/test-select-report`, when it exists. Otherwise read the 
 
 ## Ways back
 
-- `CHANGE_TEST_SELECT=off`: the step runs the full check every time and logs `outcome: off`.
-- Revert the one PR that added this.
+- `CHANGE_TEST_SELECT=off` (from PR 2 on): the step runs the full check every time and logs `outcome: off`.
+- Revert PR 2, the one that wires the step in. PR 1 is inert tools and needs no way back.
 
 ## Not in this doc
 
