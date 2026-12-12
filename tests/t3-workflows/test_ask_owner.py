@@ -8,8 +8,13 @@ The wrapper runs against the same strict stand-in for the T3 runtime as the t3_w
 """
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +23,21 @@ import ask_ban  # noqa: E402
 from harness_lib import REPO, run_harness  # noqa: E402
 
 ASK_OWNER = REPO / "dot_local/share/agent-harness/workflow_clients/ask-owner.ts"
+DECISION_ANSWER = REPO / "dot_local/bin/executable_decision-answer"
+
+# A stand-in for the T3 wait that decision-answer signals. It delivers only to the run and the card it waits on (the WAIT_T3_RUN and WAIT_T3_NAME env values); anything else is kept, as T3 keeps it.
+WAIT_T3 = """#!PYTHON
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["WAIT_T3_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"argv": args}) + "\\n")
+run = args[args.index("--run") + 1]
+wait = args[args.index("--wait") + 1]
+if run == os.environ["WAIT_T3_RUN"] and wait == os.environ["WAIT_T3_NAME"]:
+    print("Delivered.")
+else:
+    print("Kept until a run waits for it.")
+"""
 
 # Common setup for the scenarios: the wrapper loaded through the same loader the deployed-file tests use, and a probe that runs a generator as one workflow run.
 SETUP = r"""
@@ -920,7 +940,7 @@ same(L.calls(), ['show grant 56', 'show grant 56'], 'the grant is read before th
 const sent = sends();
 same(sent.length, 1, 'one notice, to the Coordinator thread');
 same(sent[0].args, ['thread', 'send', 'coord-thread', '-'], 'the notice goes to the Coordinator');
-if (!sent[0].stdin.includes('Delegated gate `approve-plan` under grant 56')) fail('the notice lacks the delegated text: ' + sent[0].stdin);
+if (!sent[0].stdin.includes('Delegated card `delegated-approve-plan` under grant 56, T3 run T1')) fail('the notice lacks the delegated text: ' + sent[0].stdin);
 const card = asks[0].opts;
 same(card.title.split('\n')[0], 'Delegated under grant 56: read the grant words with `ledger show grant 56`', 'first line of the card');
 same(card.links, ownerOpts.links, 'the owner card links are kept');
@@ -932,6 +952,52 @@ const row = answered().pop();
 same([row.ask, row.answeredBy, row.fallthrough, row.delegated, row.grant, row.t3RunId], ['delegated-approve-plan', 'judge', null, true, '56', 'T1'], 'the row');
 same(row.reason, 'Matches grant 56: the plan is in scope.', 'the reason is on the row');
 """)
+
+    def test_a_card_of_a_run_with_no_t3_run_id_goes_to_the_owner_with_no_notice_and_no_ledger_read(self):
+        scenario("delegate-no-run-id", DELEGATE_SETUP + r"""
+setSwitch('on'); esc.flag = false;
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, { ...ctx, delegation: { grant: '56', isEscalated: () => false, markEscalated: () => {} } }); });
+same(asks.map((a) => a.name), ['approve-plan'], 'the owner card only');
+same(answered().pop().fallthrough, 'no T3 run id', 'the row says why');
+same(L.calls(), [], 'no ledger call');
+same(sends().filter((s) => s.stdin.includes('Delegated card')).length, 0, 'no delegated notice: a judge could not answer it');
+""")
+
+    def test_the_notice_the_judge_reads_names_the_card_and_run_that_decision_answer_signals(self):
+        out = scenario("delegate-notice-to-answer", DELEGATE_SETUP + r"""
+setSwitch('on'); esc.flag = false;
+script.answer = () => ({ choice: 'approve', reason: 'stands in for the judge' });
+await probe(function* () { return yield* ao.askOwner('approve-plan', { ...ownerOpts, delegate: delegate() }, ctxE); });
+out.notice = sends().map((s) => s.stdin).find((t) => t.includes('Delegated card'));
+out.waitName = asks[0].name;
+out.runId = ctxE.t3RunId;
+""")
+        notice = out["notice"]
+        run = re.search(r"--run (\S+)", notice).group(1)
+        wait = re.search(r"--wait ([^\s`]+)", notice).group(1)
+        self.assertEqual((run, wait), (out["runId"], out["waitName"]), notice)
+        tmp = Path(tempfile.mkdtemp(prefix="notice-answer-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fake = tmp / "t3"
+        fake.write_text(WAIT_T3.replace("PYTHON", sys.executable), encoding="utf-8")
+        fake.chmod(0o755)
+        env = {**os.environ, "DECISION_T3_BIN": str(fake), "DECISION_CLI_LOG": str(tmp / "decision-cli.jsonl"), "XDG_STATE_HOME": str(tmp / "state"),
+               "WAIT_T3_LOG": str(tmp / "t3-calls.jsonl"), "WAIT_T3_RUN": out["runId"], "WAIT_T3_NAME": out["waitName"]}
+
+        def judge_answers(to_run, to_wait, reason):
+            # The judge's command, as the judging-delegated-gates skill gives it: the reason on stdin.
+            return subprocess.run([sys.executable, str(DECISION_ANSWER), "send", "--run", to_run, "--wait", to_wait, "--id", f"ans-{to_run}-1", "--choice", "approve", "--reason-stdin"],
+                                  input=reason + "\n", capture_output=True, text=True, env=env, timeout=120)
+
+        reason = "Judge under grant 56: the plan is in scope."
+        done = judge_answers(run, wait, reason)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "Delivered."), done.stderr)
+        sent = [json.loads(line)["argv"] for line in (tmp / "t3-calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sent[-1][:7], ["workflow", "signal", "--run", "T1", "--wait", "delegated-approve-plan", "--id"], sent)
+        self.assertEqual(json.loads(sent[-1][-1]), {"choice": "approve", "reason": reason})
+        # The owner's card has the bare gate name. A judge aimed at that name is kept, not delivered to the owner's card.
+        kept = judge_answers(run, "approve-plan", reason)
+        self.assertEqual((kept.returncode, kept.stdout.strip()), (3, "Kept until a run waits for it."), kept.stderr)
 
     def test_a_judge_escalate_or_a_bad_answer_falls_through_to_the_owner_card_and_escalates_the_run(self):
         scenario("delegate-fallthrough", DELEGATE_SETUP + r"""

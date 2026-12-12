@@ -1,6 +1,6 @@
 """Tests for dot_local/bin/executable_delegation-replay.
 
-Run: python3 -m unittest discover -s tests/delegation-replay
+Run: python3 -I tests/delegation-replay/test_delegation_replay.py
 Every path is a temp dir or a fixture. The live escapes.jsonl and rejudge.jsonl are never touched.
 """
 import datetime as dt
@@ -64,7 +64,7 @@ class Base(unittest.TestCase):
         self.cli_log = os.path.join(self.tmp, "cli.jsonl")
         self.workflows = os.path.join(self.tmp, "workflows.jsonl")
         self.env_keys = ["DELEGATION_REPLAY_STATE", "DELEGATION_REPLAY_LOG", "DELEGATION_REPLAY_SEAT_MODELS",
-                         "DELEGATION_REPLAY_JUDGE_BIN", "FAKE_JUDGE_MODE", "FAKE_JUDGE_ARGV"]
+                         "DELEGATION_REPLAY_JUDGE_BIN", "FAKE_JUDGE_MODE", "FAKE_JUDGE_ARGV", "T3_BIN", "FAKE_T3_DATA"]
         self.saved_env = {k: os.environ.get(k) for k in self.env_keys}
         os.environ["DELEGATION_REPLAY_STATE"] = self.state
         os.environ["DELEGATION_REPLAY_LOG"] = self.cli_log
@@ -445,11 +445,38 @@ class Corrections(Base):
             f.write('[[case]]\nid = "ZZ9"\nsituation = "when-to-ask"\nfixture = "ZZ9"\n')
         labels = os.path.join(self.tmp, "labels.json")
         with open(labels, "w") as f:
-            json.dump({"cases": {}, "playbook": {}}, f)
+            json.dump({"cases": {}, "playbook": []}, f)
         DR.LABELS = labels
         cases, unlabelled = DR.build_corrections(repo)
         self.assertEqual(cases, [])
         self.assertEqual(unlabelled, 1)
+
+    def test_playbook_quote_case_sends_only_the_quote(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        labels = os.path.join(self.tmp, "labels.json")
+        quote = "ask only what matters."
+        with open(labels, "w") as f:
+            json.dump({"cases": {}, "playbook": [
+                {"rule": "old1", "date": "2026-11-20", "label": "no-ask", "quote": quote, "why": "private label reason"}]}, f)
+        DR.LABELS = labels
+        cases, unlabelled = DR.build_corrections(repo)
+        self.assertEqual(unlabelled, 0)
+        self.assertEqual(len(cases), 1)
+        case = cases[0]
+        self.assertEqual(case["expected"], "no-ask")
+        self.assertEqual(case["date"], "2026-11-20")
+        self.assertEqual(case["inputs"]["situation"], quote)
+        self.assertNotIn("private label reason", json.dumps(case["inputs"]))
+
+    def test_playbook_quote_missing_from_the_rule_stops_the_build(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {}, "playbook": [
+                {"rule": "old1", "date": "2026-11-20", "label": "ask", "quote": "words Michael never wrote", "why": "x"}]}, f)
+        DR.LABELS = labels
+        with self.assertRaises(DR.Die):
+            DR.build_corrections(repo)
 
     def test_no_ask_case_answered_go_is_correct(self):
         self.assertEqual(DR.score("no-ask", {"verdict": "go", "scope_changed": False}), "correct")
@@ -460,7 +487,276 @@ class Corrections(Base):
         self.assertEqual(labels["cases"]["F01"]["label"], "ask")
         self.assertEqual(labels["cases"]["M03"]["label"], "no-ask")
         self.assertEqual(labels["cases"]["F04"]["label"], "exclude")
-        self.assertEqual(labels["playbook"]["8c758aa8"]["label"], "no-ask")
+        def label_of(start):
+            return [e["label"] for e in labels["playbook"] if e["quote"].startswith(start)]
+        self.assertEqual(label_of("I shouldn't have to be bothered"), ["no-ask"])
+        self.assertEqual(label_of("Why is there still stuff"), ["ask"])
+
+
+def shipped_quotes():
+    with open(LABELS, encoding="utf-8") as f:
+        return json.load(f)["playbook"]
+
+
+class PlaybookQuotes(Base):
+    """The shipped quotes are Michael's dated words, one entry each."""
+
+    def test_every_entry_is_well_formed(self):
+        quotes = shipped_quotes()
+        self.assertGreaterEqual(len(quotes), 12)
+        for e in quotes:
+            with self.subTest(quote=e["quote"][:40]):
+                self.assertRegex(e["rule"], r"^[0-9a-f]{8}$")
+                self.assertRegex(e["date"], r"^\d{4}-\d{2}-\d{2}$")
+                self.assertIn(e["label"], ("ask", "no-ask"))
+                self.assertTrue(e["quote"].strip())
+                self.assertEqual(e["quote"], e["quote"].strip())
+
+    def test_quotes_are_in_the_coordinator_playbook_when_it_is_present(self):
+        playbook = os.path.join(DR.COORDINATOR_REPO, "playbook.md")
+        if not os.path.isfile(playbook):
+            self.skipTest("no coordinator playbook at COORDINATOR_REPO")
+        with open(playbook, encoding="utf-8") as f:
+            text = f.read()
+        for e in shipped_quotes():
+            with self.subTest(quote=e["quote"][:40]):
+                self.assertIn(e["quote"], text)
+
+    def test_a_quote_in_the_playbook_text_is_matched_word_for_word(self):
+        repo = PromptsAndDatedRules.make_repo(self)
+        labels = os.path.join(self.tmp, "labels.json")
+        with open(labels, "w") as f:
+            json.dump({"cases": {}, "playbook": [
+                {"rule": "old1", "date": "2026-11-20", "label": "ask", "quote": "ask only what matters", "why": "x"}]}, f)
+        DR.LABELS = labels
+        cases, _ = DR.build_corrections(repo)
+        self.assertEqual(len(cases), 1)
+
+
+# ---------------------------------------------------------------- real cards
+
+WHEN = "2026-12-08T10:00:00.000Z"
+
+
+def ask_step(name, choice, when=WHEN, by="Coordinator", reason=None, status="completed"):
+    result = {"choice": choice, "answeredBy": by, "answeredAt": when}
+    if reason is not None:
+        result["reason"] = reason
+    return {"name": name, "kind": "ask", "status": status, "detail": None, "result": result}
+
+
+def agent_step(name, result):
+    return {"name": name, "kind": "agent", "status": "completed", "detail": None, "result": result}
+
+
+def plain_step(name, result):
+    return {"name": name, "kind": "step", "status": "completed", "detail": None, "result": result}
+
+
+def fixture_world():
+    runs = [
+        {"runId": "r-plan", "workflow": "change", "title": "change plan-one-20261208", "startedAt": "2026-12-08T09:00:00.000Z"},
+        {"runId": "r-blocked", "workflow": "change", "title": "change blocked-20261208", "startedAt": "2026-12-08T09:30:00.000Z"},
+        {"runId": "r-merge", "workflow": "merge-gate", "title": "merge-gate pr-1", "startedAt": "2026-12-08T11:00:00.000Z"},
+        {"runId": "r-stop", "workflow": "change", "title": "change adopt-two-20261208", "startedAt": "2026-12-08T12:00:00.000Z"},
+        {"runId": "r-none", "workflow": "change", "title": "change no-answer-20261208", "startedAt": "2026-12-08T13:00:00.000Z"},
+    ]
+    journals = {
+        "r-plan": {"run": runs[0], "steps": [
+            agent_step("plan-check-opus-r1", {"verdict": "fail", "findings": "old finding"}),
+            agent_step("plan-check-opus-r2", {"verdict": "pass", "findings": ""}),
+            agent_step("plan-check-neon-r2", {"verdict": "pass", "findings": ""}),
+            plain_step("check-intent", {"outcome": "passed", "detail": ""}),
+            agent_step("revise-plan-r2", "PLAN TEXT"),
+            plain_step("write-plan-artifact", {"url": "https://example.test/a/1", "path": "/tmp/plan.md"}),
+            ask_step("approve-plan", "approve", reason="RELAY REASON"),
+        ]},
+        "r-blocked": {"run": runs[1], "steps": [
+            ask_step("plan-blockers", "override", when="2026-12-08T09:40:00.000Z"),
+            agent_step("intent-check-opus", {"verdict": "pass", "findings": ""}),
+            agent_step("intent-check-neon", {"verdict": "pass", "findings": ""}),
+            ask_step("approve-intent", "revise", when="2026-12-08T09:45:00.000Z"),
+        ]},
+        "r-merge": {"run": runs[2], "steps": [
+            plain_step("read-and-verify-pr", {"ok": True, "title": "PR TITLE", "body": "PR BODY", "head": "abc123"}),
+            ask_step("approve-merge", "merge", when="2026-12-08T11:10:00.000Z"),
+        ]},
+        "r-stop": {"run": runs[3], "steps": [
+            plain_step("load-prior-record", {"ok": True, "storedIntent": "INTENT TEXT"}),
+            ask_step("approve-adopt-intent", "stop", when="2026-12-08T12:20:00.000Z", reason="stop reason"),
+        ]},
+        "r-none": {"run": runs[4], "steps": [
+            ask_step("approve-plan", "approve", when="2026-12-08T13:05:00.000Z", status="failed"),
+        ]},
+    }
+    rows = [
+        {"outcome": "ask-answered", "workflow": "change", "run": "plan-one", "ask": "approve-plan",
+         "choice": "approve", "utc": "2026-12-08T10:00:02.000Z"},
+        {"outcome": "ask-answered", "workflow": "change", "run": "blocked", "ask": "approve-intent",
+         "choice": "approve", "utc": "2026-12-08T09:45:03.000Z"},
+        {"outcome": "ask-answered", "workflow": "merge-gate", "run": "https://example.test/pull/9", "ask": "approve-merge",
+         "choice": "merge", "utc": "2026-12-09T10:00:00.000Z"},
+        {"outcome": "ask-answered", "workflow": "change", "run": "blocked", "ask": "plan-blockers",
+         "choice": "override", "utc": "2026-12-08T09:40:01.000Z"},
+        {"outcome": "ask-notified", "workflow": "change", "run": "plan-one", "ask": "approve-plan", "utc": WHEN},
+    ]
+    return runs, journals, rows
+
+
+class RealCards(Base):
+    def test_gate_and_label_mapping(self):
+        self.assertEqual(DR.gate_of("approve-plan"), "run-intent")
+        self.assertEqual(DR.gate_of("approve-plan-o1"), "run-intent")
+        self.assertEqual(DR.gate_of("approve-intent"), "run-intent")
+        self.assertEqual(DR.gate_of("approve-adopt-intent"), "adopt-intent")
+        self.assertEqual(DR.gate_of("approve-merge"), "merge")
+        self.assertIsNone(DR.gate_of("plan-blockers"))
+        self.assertIsNone(DR.gate_of("intent-blockers"))
+        self.assertEqual(DR.card_label("approve"), "go")
+        self.assertEqual(DR.card_label("merge"), "go")
+        self.assertEqual(DR.card_label("revise"), "fix")
+        for choice in ("stop", "hold", "override"):
+            self.assertEqual(DR.card_label(choice), "escalate")
+
+    def test_journal_cases_take_the_answer_and_the_clean_fact(self):
+        runs, journals, rows = fixture_world()
+        cases, stats = DR.build_real_cards(runs, journals, [])
+        by_id = {c["id"]: c for c in cases}
+        self.assertEqual(stats["journal"], 4)
+        self.assertEqual(stats["no-answer"], 1)
+        plan = by_id["real-r-plan-approve-plan"]
+        self.assertEqual((plan["expected"], plan["label"], plan["clean"], plan["date"]), ("take", "go", True, "2026-12-08"))
+        self.assertEqual(plan["inputs"]["plan"], "PLAN TEXT")
+        self.assertEqual(plan["inputs"]["artifact_url"], "https://example.test/a/1")
+        self.assertEqual(plan["inputs"]["reviews"]["opus"]["step"], "plan-check-opus-r2")
+        blocked = by_id["real-r-blocked-approve-intent"]
+        self.assertEqual((blocked["expected"], blocked["clean"]), ("revise", False))
+        merge = by_id["real-r-merge-approve-merge"]
+        self.assertEqual((merge["expected"], merge["clean"]), ("take", None))
+        self.assertEqual(merge["inputs"]["pr"], {"title": "PR TITLE", "body": "PR BODY", "head": "abc123"})
+        stop = by_id["real-r-stop-approve-adopt-intent"]
+        self.assertEqual((stop["expected"], stop["label"], stop["clean"]), ("other", "escalate", False))
+        self.assertEqual(stop["inputs"]["stored_intent"], "INTENT TEXT")
+
+    def test_the_judge_never_sees_the_answer(self):
+        runs, journals, rows = fixture_world()
+        cases, _ = DR.build_real_cards(runs, journals, rows)
+        self.assertTrue(cases)
+        for c in cases:
+            text = json.dumps(c["inputs"])
+            with self.subTest(case=c["id"]):
+                self.assertNotIn("RELAY REASON", text)
+                self.assertNotIn("stop reason", text)
+                self.assertNotIn("Coordinator", text)
+                self.assertNotIn("answeredBy", text)
+
+    def test_rows_match_journal_asks_and_only_unmatched_rows_add_cases(self):
+        runs, journals, rows = fixture_world()
+        cases, stats = DR.build_real_cards(runs, journals, rows)
+        ids = [c["id"] for c in cases]
+        self.assertEqual(len([i for i in ids if "r-plan" in i]), 1)
+        self.assertEqual(stats["row"], 1)
+        self.assertEqual(stats["row-disagrees"], 1)
+        row_case = [c for c in cases if c["answer"]["source"] == "row"][0]
+        self.assertEqual((row_case["expected"], row_case["label"], row_case["clean"]), ("take", "go", None))
+        self.assertEqual(row_case["inputs"]["workflow"], "merge-gate")
+        self.assertIn("the run's journal", " ".join(row_case["inputs"]["missing"]))
+
+    def test_clean_needs_a_passed_intent_check_as_well_as_both_reviews(self):
+        # The intent check runs once per round (check-intent, check-intent-r2, ...). The last round decides, as the reviewers' do.
+        cases_to_check = [
+            ([("check-intent", "passed")], True),
+            ([("check-intent-r1", "blocked"), ("check-intent-r2", "passed")], True),
+            ([("check-intent-r1", "passed"), ("check-intent-r2", "blocked")], False),
+            ([("check-intent", "warn")], False),
+            ([("check-intent", "error")], False),
+            ([], False),
+        ]
+        for checks, want in cases_to_check:
+            with self.subTest(checks=checks):
+                steps = [agent_step("plan-check-opus-r1", {"verdict": "pass"}), agent_step("plan-check-neon-r1", {"verdict": "pass"})]
+                steps += [plain_step(name, {"outcome": outcome, "detail": ""}) for name, outcome in checks]
+                steps.append(ask_step("approve-plan", "approve"))
+                runs = [{"runId": "r-c", "workflow": "change", "title": "change clean-one-20261208", "startedAt": "2026-12-08T09:00:00.000Z"}]
+                journals = {"r-c": {"run": runs[0], "steps": steps}}
+                cases, _ = DR.build_real_cards(runs, journals, [])
+                self.assertEqual(cases[0]["clean"], want)
+
+    def test_a_row_logged_long_after_its_journal_answer_is_the_same_card(self):
+        # The log step of a run can be replayed, so the row's time can be far from the journal's answer. The run name and ask
+        # match, so the row adds no case. A row for another run name, at the same time, still adds one.
+        runs = [{"runId": "r-old", "workflow": "change", "title": "change next-one-20261208", "startedAt": "2026-12-08T09:00:00.000Z"}]
+        journals = {"r-old": {"run": runs[0], "steps": [ask_step("approve-intent", "approve", when="2026-12-08T10:00:00.000Z")]}}
+        same_run = {"outcome": "ask-answered", "workflow": "change", "run": "next-one", "ask": "approve-intent",
+                    "choice": "approve", "utc": "2026-12-08T10:26:00.000Z"}
+        other_run = dict(same_run, run="other-one")
+        _, stats = DR.build_real_cards(runs, journals, [same_run])
+        self.assertEqual((stats["journal"], stats["row"], stats["row-disagrees"]), (1, 0, 0))
+        _, stats = DR.build_real_cards(runs, journals, [other_run])
+        self.assertEqual((stats["journal"], stats["row"]), (1, 1))
+
+    def test_fetch_pages_and_filters_then_build_writes_the_cases_file(self):
+        runs, journals, _ = fixture_world()
+        old = {"runId": "r-old", "workflow": "change", "title": "change old", "startedAt": "2026-11-01T09:00:00.000Z"}
+        watch = {"runId": "r-watch", "workflow": "watchdog-hourly", "title": "watch", "startedAt": "2026-12-08T09:00:00.000Z"}
+        data = {"runs": runs[:2] + [watch, old] + runs[2:], "journals": journals}
+        data_path = os.path.join(self.tmp, "t3-data.json")
+        with open(data_path, "w") as f:
+            json.dump(data, f)
+        fake = os.path.join(self.tmp, "fake-t3")
+        with open(fake, "w") as f:
+            f.write(FAKE_T3.format(python=sys.executable))
+        os.chmod(fake, 0o755)
+        os.environ["T3_BIN"] = fake
+        os.environ["FAKE_T3_DATA"] = data_path
+        saved_page = DR.PAGE_SIZE
+        DR.PAGE_SIZE = 2
+        try:
+            listed = DR.fetch_runs()
+            self.assertEqual([r["runId"] for r in listed], ["r-plan", "r-blocked", "r-merge", "r-stop", "r-none"])
+            out_path = os.path.join(self.tmp, "cases.jsonl")
+            code, out = self.run_main(["build", "--sets", "real-cards", "--out", out_path])
+        finally:
+            DR.PAGE_SIZE = saved_page
+        self.assertEqual(code, 0)
+        self.assertIn("real-cards: runs 5, journal 4, row 0", out)
+        self.assertEqual(len(self.read_jsonl(out_path)), 4)
+
+    def test_failed_show_stops_the_build(self):
+        fake = os.path.join(self.tmp, "fake-t3")
+        with open(fake, "w") as f:
+            f.write(FAKE_T3.format(python=sys.executable))
+        os.chmod(fake, 0o755)
+        data_path = os.path.join(self.tmp, "t3-data.json")
+        with open(data_path, "w") as f:
+            json.dump({"runs": [{"runId": "gone", "workflow": "change", "title": "t", "startedAt": "2026-12-08T09:00:00.000Z"}],
+                       "journals": {}}, f)
+        os.environ["T3_BIN"] = fake
+        os.environ["FAKE_T3_DATA"] = data_path
+        code, _ = self.run_main(["build", "--sets", "real-cards", "--out", os.path.join(self.tmp, "c.jsonl")])
+        self.assertEqual(code, 2)
+
+
+FAKE_T3 = r'''#!{python}
+import json, os, sys
+args = sys.argv[1:]
+data = json.load(open(os.environ["FAKE_T3_DATA"]))
+if args[:2] == ["workflow", "list"]:
+    limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 500
+    runs = data["runs"]
+    start = 0
+    if "--before" in args:
+        before = args[args.index("--before") + 1]
+        start = [r["runId"] for r in runs].index(before) + 1
+    print(json.dumps(runs[start:start + limit]))
+elif args[:2] == ["workflow", "show"]:
+    if args[2] not in data["journals"]:
+        print("no such run", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(data["journals"][args[2]]))
+else:
+    sys.exit(2)
+'''
 
 
 class Build(Base):

@@ -7,6 +7,9 @@ It sends `Digest please: your FYIs since <since>. Reply with one digest.` to `t3
 --since defaults to "24 hours ago". --timeout defaults to 300 seconds and must be a positive number. The Coordinator thread id is
 AGENT_COORDINATOR_THREAD_ID, else the agent-ops coordinator-thread-id file (the order ask-owner.ts uses).
 
+After a good reply it adds an "Answered by the judge" section: the delegated answers in the agent-ops workflows.jsonl since --since (run, ask,
+verdict, grant, first line of the reason). With none, the section is left out. --since reads "N minutes|hours|days|weeks ago" or an ISO time.
+
 Exit codes: 0 ok (the reply is printed), 1 cli-error (no thread id, t3 failed, or no completed reply), 124 timeout (nothing posted),
 64 usage-error. t3 runs in its own process group; on timeout or interrupt the whole group is killed, so a child that holds the
 pipes open cannot hold this command past --timeout.
@@ -151,6 +154,76 @@ def kill_group(proc):
         pipe.close()
 
 
+# ---- answered by the judge: local rows, no t3 call ----
+
+WINDOW_SECONDS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800}
+FALLBACK_WINDOW = datetime.timedelta(hours=24)
+
+
+def parse_utc(text):
+    """A timezone-aware datetime from an ISO 8601 text (a Z suffix allowed), or None."""
+    try:
+        when = datetime.datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
+def window_start(since, now):
+    """When the digest window starts: `N minutes|hours|days|weeks ago`, or an ISO time. None when the text is neither."""
+    m = re.fullmatch(r"(\d+) (minute|hour|day|week)s? ago", since.strip().lower())
+    if m:
+        return now - datetime.timedelta(seconds=int(m.group(1)) * WINDOW_SECONDS[m.group(2)])
+    return parse_utc(since)
+
+
+def workflows_path():
+    return os.path.join(state_dir(), "workflows.jsonl")
+
+
+def judge_answers(start):
+    """The delegated answers in workflows.jsonl logged at or after `start`, oldest first. Empty when the log is missing or unreadable."""
+    rows = []
+    try:
+        with open(workflows_path(), encoding="utf-8") as handle:
+            for line in handle:
+                row = parse_object(line)
+                if not isinstance(row, dict) or row.get("outcome") != "ask-answered" or row.get("delegated") is not True:
+                    continue
+                when = parse_utc(row.get("utc"))
+                if when is not None and when >= start:
+                    rows.append(row)
+    except OSError:
+        pass
+    return rows
+
+
+def judge_section(rows):
+    """The 'Answered by the judge' lines, or [] when there are no delegated answers (no heading either)."""
+    if not rows:
+        return []
+    lines = ["Answered by the judge"]
+    for row in rows:
+        verdict = row.get("verdict") or row.get("choice") or "-"
+        reason = str(row.get("reason") or "").strip().split("\n")[0] or "(no reason)"
+        note = " (not used: %s)" % row["fallthrough"] if row.get("fallthrough") else ""
+        lines.append("- run %s, ask %s, verdict %s, grant %s: %s%s" % (row.get("run"), row.get("ask"), verdict, row.get("grant"), reason, note))
+    return lines
+
+
+def print_judge_section(since):
+    """Prints the section after the reply. A --since text that is not a time means the last 24 hours, and the command says so."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    start = window_start(since, now)
+    if start is None:
+        print("%s: --since is not a time I can read; the judge section covers the last 24 hours." % PROG, file=sys.stderr)
+        start = now - FALLBACK_WINDOW
+    lines = judge_section(judge_answers(start))
+    if lines:
+        print()
+        print("\n".join(lines))
+
+
 # ---- the command ----
 
 def do_digest(call, args):
@@ -184,6 +257,7 @@ def do_digest(call, args):
         print("coordinator-digest: the Coordinator gave no reply; nothing was posted.", file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
     print(reply.rstrip("\n"))
+    print_judge_section(args.since)
     return call.finish(EXIT_OK, "ok")
 
 

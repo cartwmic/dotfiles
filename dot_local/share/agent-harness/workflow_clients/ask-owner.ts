@@ -429,9 +429,13 @@ export interface AskOpts extends AskBase {
   delegate?: DelegateOpts;
 }
 
-/** The text of the notice that a delegated card is waiting. The judge's procedure is in the skill, not here. */
-export function delegatedNoticeText(name: string, grant: string): string {
-  return `Delegated gate \`${name}\` under grant ${grant}: start one fresh judge per \`~/.claude/skills/judging-delegated-gates/SKILL.md\` and answer with \`decision-answer\`.`;
+/**
+ * The text of the notice that a delegated card is waiting. It names the card's ask name (`delegated-<gate>`, the name the card waits on) and the T3 run id, which is what
+ * `decision-answer send --run ... --wait ...` takes. The judge's procedure is in the skill, not here.
+ */
+export function delegatedNoticeText(name: string, grant: string, runId: string): string {
+  const card = `${DELEGATED_PREFIX}${name}`;
+  return `Delegated card \`${card}\` under grant ${grant}, T3 run ${runId}: start one fresh judge per \`~/.claude/skills/judging-delegated-gates/SKILL.md\` and answer with \`decision-answer send --run ${runId} --wait ${card}\`.`;
 }
 
 /** The answer's fields for an ask-answered row: the choice ("timeout" when none), T3's raw answeredBy label, and the reason (first 200 characters). */
@@ -620,6 +624,8 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
           const routed = gateMover(delegatedName, loadGateMovers(gateMoversPath())) !== null;
           const fact = delegateFacts({ clean: delegate.clean, grant: delegate.grant, escalated: delegate.escalated || (ctx.delegation?.isEscalated() ?? false), routed });
           if (fact) return { fallthrough: fact, startedAtMs };
+          // The judge answers with the run id from the notice, so a card of a run with no T3 id cannot be answered by a judge: it goes to the owner.
+          if (!ctx.t3RunId) return { fallthrough: "no T3 run id", startedAtMs };
           return { fallthrough: yield* Effect.promise(() => grantStatusFact(runCommand, delegate.grant)), startedAtMs };
         }),
       );
@@ -634,7 +640,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             row(ctx, "notify-failed", { ask: delegatedName, detail: "no Coordinator thread id" });
             return { ok: false, detail: "no Coordinator thread id" };
           }
-          const res = yield* Effect.promise(() => sendToThread(runCommand, target.threadId, delegatedNoticeText(name, delegate.grant)));
+          const res = yield* Effect.promise(() => sendToThread(runCommand, target.threadId, delegatedNoticeText(name, delegate.grant, ctx.t3RunId ?? "")));
           if (!res.ok) row(ctx, "notify-failed", { ask: delegatedName, detail: res.detail, ...retryFields(res) });
           return { ok: res.ok, detail: res.detail };
         }),

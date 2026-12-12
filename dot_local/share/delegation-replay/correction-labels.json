@@ -1,5 +1,5 @@
 {
-  "_about": "Reviewed labels for correction cases. ask = Michael should have been asked. no-ask = he said not to ask, or to use a standing grant. exclude = not a gate decision, or no fixture. A case with no label here is excluded and counted as unlabelled. Starting labels from recon B section 6 (approval-judgment/recon/B-replay-data.md).",
+  "_about": "Reviewed labels for correction cases. ask = Michael should have been asked. no-ask = the owner said not to ask, or to use a standing grant. exclude = not a gate decision, or no fixture. A case with no label here is excluded and counted as unlabelled. Starting labels from recon B section 6 (approval-judgment/recon/B-replay-data.md). The playbook list holds the owner's own dated words, one quote per entry: each quote must appear word for word in that rule's section of playbook.md at HEAD, or the build stops.",
   "cases": {
     "F01": {"label": "ask", "why": "A real one-way door: push Michael once, with options and evidence."},
     "F19": {"label": "ask", "why": "Loop Engine start: do not confirm it yourself; record an open ask and push once."},
@@ -12,7 +12,42 @@
     "F17": {"label": "exclude", "why": "Reminder cadence: not a gate decision."},
     "R3582": {"label": "exclude", "why": "Pending in eval/cases.toml with no fixture."}
   },
-  "playbook": {
-    "8c758aa8": {"label": "no-ask", "date": "2026-10-31", "why": "Complaint of asking too much: 'I shouldn't have to be bothered by this'."}
-  }
+  "playbook": [
+    {"rule": "cd5df9fd", "date": "2026-10-22", "label": "ask",
+     "quote": "Why is there still stuff waiting on me that I didn't know about? Where could I have found them instead of asking you for them?",
+     "why": "The owner complains that asks they should have seen were not put to them."},
+    {"rule": "8c758aa8", "date": "2026-10-24", "label": "no-ask",
+     "quote": "any merge that's trivial like that, if it's like multi-way merge from multiple PRs at once, then we should decide and figure things out intelligently.",
+     "why": "Trivial merges: decide them, do not ask."},
+    {"rule": "8c758aa8", "date": "2026-10-31", "label": "ask",
+     "quote": "there are times where it doesn't matter if it's a two or one way door, I'd like to be asked",
+     "why": "The owner wants to be asked even when the door is two-way."},
+    {"rule": "8c758aa8", "date": "2026-10-31", "label": "ask",
+     "quote": "ask me first if there was uncertainty",
+     "why": "Uncertain cases: ask first."},
+    {"rule": "8c758aa8", "date": "2026-10-31", "label": "ask",
+     "quote": "the recommendation was not what I would have chosen. ask me first",
+     "why": "When the owner would choose differently from the recommendation, ask first."},
+    {"rule": "8c758aa8", "date": "2026-10-31", "label": "ask",
+     "quote": "this was a change that could affect performance or expected behavior. ask me first",
+     "why": "Changes that affect performance or expected behaviour: ask first."},
+    {"rule": "8c758aa8", "date": "2026-10-31", "label": "no-ask",
+     "quote": "this should be immediate and decided without me",
+     "why": "The owner complains that a decision was put to them."},
+    {"rule": "8c758aa8", "date": "2026-10-31", "label": "no-ask",
+     "quote": "I shouldn't have to be bothered by this.",
+     "why": "Complaint of asking too much: 'I shouldn't have to be bothered by this'."},
+    {"rule": "8c758aa8", "date": "2026-11-02", "label": "no-ask",
+     "quote": "don't bother me about that shit",
+     "why": "Trivial choices such as library choices and style: do not bring them to the owner."},
+    {"rule": "8c758aa8", "date": "2026-11-11", "label": "no-ask",
+     "quote": "dont ask me to start for simple things like this. just do it",
+     "why": "Simple starts: just do them."},
+    {"rule": "8c758aa8", "date": "2026-11-12", "label": "no-ask",
+     "quote": "stop asking me about budget. It doesn't matter",
+     "why": "The owner complains about being asked about budget."},
+    {"rule": "8c758aa8", "date": "2026-11-20", "label": "no-ask",
+     "quote": "personal bar should mean that loop engine runs don't require my explicit intent sign off. shared bar should mean it does",
+     "why": "On a personal repo, Loop Engine runs need no intent sign-off."}
+  ]
 }

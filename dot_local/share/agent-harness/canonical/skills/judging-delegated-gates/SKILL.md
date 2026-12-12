@@ -76,7 +76,7 @@ Pick one class. When two fit, pick the one that protects more: `one-way-door` ov
 
 ## For the Coordinator
 
-The Coordinator thread runs this section. It is the only place that starts judges. The mechanism is in code; this section is the judgment step and the follow-up.
+The Coordinator thread runs this section. It is the only place that starts judges. The mechanism is in code; this section is the judgment step and the follow-up. `coordinator-digest` lists each delegated answer in its window under "Answered by the judge".
 
 ### Launch one judge per card
 

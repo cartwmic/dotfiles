@@ -7,7 +7,10 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
 
     python3 tests/t3-workflows/test_decision_cli.py
 """
+import datetime
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -209,6 +212,23 @@ class Answer(Base):
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
+    def test_a_delegated_gate_card_gets_the_judges_choice_and_reason(self):
+        # The send the judging-delegated-gates skill tells the judge to make (its step 6). A delegated card is named delegated-<gate>, and
+        # its choices each need a reason, plus escalate. The run must get the choice and the reason, both as the judge wrote them.
+        reason = "Judge under grant 56: the plan stays inside the grant.\n"
+        r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-1",
+                                  "--choice", "approve", "--reason-stdin"], stdin=reason, env=self.replies("Delivered.\n"))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "Delivered."), r.stderr)
+        self.assertEqual(self.t3_calls()[0]["argv"], [
+            "workflow", "signal", "--run", "run-7", "--wait", "delegated-approve-plan", "--id", "ans-run-7-1",
+            '{"choice":"approve","reason":"Judge under grant 56: the plan stays inside the grant."}'])
+        self.assertEqual(self.last()["outcome"], "ok")
+        r = self.run_cmd(ANSWER, ["send", "--run", "run-7", "--wait", "delegated-approve-merge", "--id", "ans-run-7-1",
+                                  "--choice", "escalate", "--reason-stdin"], stdin="judge error: missing input diff\n",
+                         env=self.replies("Delivered.\n"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[1]["argv"][-1]), {"choice": "escalate", "reason": "judge error: missing input diff"})
+
     def test_a_usage_error_exits_64_and_is_logged(self):
         r = self.run_cmd(ANSWER, ["send", "--run", "run-1"])
         self.assertEqual(r.returncode, 64)
@@ -383,6 +403,57 @@ class Digest(Base):
         self.digest("--since", "yesterday 09:00", env=self.replies(json.dumps({"status": "completed", "reply": "x"})))
         self.assertIn("since yesterday 09:00.", self.t3_calls()[0]["stdin"])
 
+    def judge_rows(self, rows):
+        path = self.tmp / "state" / "agent-ops" / "workflows.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    @staticmethod
+    def ago(**delta):
+        when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(**delta)
+        return when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def test_delegated_answers_in_the_window_get_a_section_after_the_reply(self):
+        self.judge_rows([
+            {"outcome": "ask-answered", "delegated": True, "run": "run-a", "ask": "delegated-approve-plan", "choice": "approve",
+             "grant": "56", "reason": "Fits the grant.\nSecond line.", "answeredBy": "judge", "fallthrough": None, "utc": self.ago(hours=1)},
+            {"outcome": "ask-answered", "delegated": True, "run": "run-b", "ask": "delegated-approve-merge", "choice": "merge",
+             "grant": "56", "reason": "Merged within the grant.", "answeredBy": "judge-rejected", "fallthrough": "choice not allowed",
+             "utc": self.ago(hours=2)},
+            {"outcome": "ask-answered", "delegated": True, "run": "run-old", "ask": "delegated-approve-plan", "choice": "approve",
+             "grant": "56", "reason": "old", "answeredBy": "judge", "fallthrough": None, "utc": self.ago(days=5)},
+            {"outcome": "ask-answered", "delegated": False, "run": "run-owner", "ask": "approve-plan", "choice": "approve",
+             "utc": self.ago(hours=1)},
+        ])
+        r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\n"})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "FYI one\n\nAnswered by the judge\n"
+                         "- run run-a, ask delegated-approve-plan, verdict approve, grant 56: Fits the grant.\n"
+                         "- run run-b, ask delegated-approve-merge, verdict merge, grant 56: Merged within the grant. "
+                         "(not used: choice not allowed)\n")
+
+    def test_no_delegated_answers_in_the_window_means_no_heading(self):
+        self.judge_rows([{"outcome": "ask-answered", "delegated": True, "run": "run-old", "ask": "delegated-approve-plan",
+                          "choice": "approve", "grant": "56", "reason": "old", "utc": self.ago(days=5)}])
+        r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\n"})))
+        self.assertEqual((r.returncode, r.stdout), (0, "FYI one\n"))
+
+    def test_a_since_text_that_is_not_a_time_uses_the_last_24_hours_and_says_so(self):
+        self.judge_rows([{"outcome": "ask-answered", "delegated": True, "run": "run-a", "ask": "delegated-approve-plan",
+                          "choice": "approve", "grant": "56", "reason": "Fits.", "utc": self.ago(hours=1)}])
+        r = self.digest("--since", "yesterday 09:00", env=self.replies(json.dumps({"status": "completed", "reply": "x\n"})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Answered by the judge", r.stdout)
+        self.assertIn("--since is not a time", r.stderr)
+
+    def test_a_reply_that_is_not_ok_prints_no_section(self):
+        self.judge_rows([{"outcome": "ask-answered", "delegated": True, "run": "run-a", "ask": "delegated-approve-plan",
+                          "choice": "approve", "grant": "56", "reason": "Fits.", "utc": self.ago(hours=1)}])
+        r = self.digest("--since", "24 hours ago", env=self.replies(json.dumps({"status": "failed", "reply": "x"})))
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("Answered by the judge", r.stdout)
+
+
     def test_the_thread_id_comes_from_the_state_file_when_the_env_has_none_or_a_bad_one(self):
         state = self.tmp / "state" / "agent-ops"
         state.mkdir(parents=True)
@@ -503,6 +574,21 @@ class Digest(Base):
         # on exit even if it is an unreaped zombie, so the probe would get the lock (not alive).
         self.assertTrue(alive, "grandchild already exited; coordinator-digest did not return at --timeout")
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
+
+    def test_the_since_text_becomes_a_start_time_for_the_judge_section(self):
+        # The window forms: N minutes, hours, days or weeks ago, or an ISO time. Anything else is None (the command then uses 24 hours).
+        loader = importlib.machinery.SourceFileLoader("coordinator_digest", str(DIGEST))
+        spec = importlib.util.spec_from_loader("coordinator_digest", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        utc = datetime.timezone.utc
+        now = datetime.datetime(2026, 12, 11, 12, 0, tzinfo=utc)
+        self.assertEqual(mod.window_start("24 hours ago", now), now - datetime.timedelta(hours=24))
+        self.assertEqual(mod.window_start("1 day ago", now), now - datetime.timedelta(days=1))
+        self.assertEqual(mod.window_start("2 weeks ago", now), now - datetime.timedelta(weeks=2))
+        self.assertEqual(mod.window_start("30 minutes ago", now), now - datetime.timedelta(minutes=30))
+        self.assertEqual(mod.window_start("2026-12-10T08:00:00Z", now), datetime.datetime(2026, 12, 10, 8, tzinfo=utc))
+        self.assertIsNone(mod.window_start("yesterday 09:00", now))
 
 
 class Logging(Base):

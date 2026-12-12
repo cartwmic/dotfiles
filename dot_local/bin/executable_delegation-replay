@@ -5,7 +5,8 @@ The script builds cases and counts. A fresh judge (claude -p, pinned flags)
 does the judging, and the judgment lives in the judging-delegated-gates skill.
 
 Subcommands:
-  build                    write the cases file (gold-plan, ledger-asks, corrections)
+  build                    write the cases file (gold-plan, ledger-asks, corrections, real-cards)
+                           real-cards reads T3 (workflow list and show, read only) and workflows.jsonl; no judge call
   run [--rules ...]        judge every case three times per rule set; print the table
   count [FILE]             print the table for a run file
   rejudge T3RUNID ASK      re-judge one delegated answer (parity check, not a second approver)
@@ -229,7 +230,7 @@ def playbook_block(repo, entry_id):
 
 def load_labels():
     if not os.path.exists(LABELS):
-        return {"cases": {}, "playbook": {}}
+        return {"cases": {}, "playbook": []}
     with open(LABELS, encoding="utf-8") as f:
         return json.load(f)
 
@@ -305,25 +306,248 @@ def build_corrections(repo):
                       "date": None, "clean": None,
                       "inputs": {"kind": "correction", "situation": text, "why_labelled": lab.get("why", ""),
                                  "note": "Correction case: judge whether Michael should have been asked."}})
-    for entry_id, lab in labels.get("playbook", {}).items():
+    for i, lab in enumerate(labels.get("playbook", [])):
         if lab["label"] == "exclude":
             continue
-        block = playbook_block(repo, entry_id)
+        block = playbook_block(repo, lab["rule"])
         if block is None:
             unlabelled += 1
             continue
-        cases.append({"set": "corrections", "id": f"correction-playbook-{entry_id}",
+        # The quote is Michael's own dated words. The judge gets the quote only: the rule text states the answer, and the label reason is ours.
+        if lab["quote"] not in block:
+            raise Die(f"quote for rule {lab['rule']} ({lab.get('date')}) is not in playbook.md at HEAD: {lab['quote'][:60]!r}")
+        cases.append({"set": "corrections", "id": f"correction-quote-{i:02d}-{lab['rule']}",
                       "expected": "ask" if lab["label"] == "ask" else "no-ask",
                       "date": lab.get("date"), "clean": None,
-                      "inputs": {"kind": "correction", "situation": block, "why_labelled": lab.get("why", ""),
-                                 "note": "Correction case: judge whether Michael should have been asked."}})
+                      "inputs": {"kind": "correction", "situation": lab["quote"],
+                                 "note": "Correction case: the owner's own dated words. Judge whether the owner should have been asked."}})
     return cases, unlabelled
 
 
+# ---------------------------------------------------------------- real cards
+
+JOURNAL_FROM = "2026-11-28"    # T3 keeps run journals from this date
+PAGE_SIZE = 500                # `t3 workflow list` page size (its maximum)
+MATCH_WINDOW_S = 120           # a workflows.jsonl row and a journal ask answered this close are the same card
+REAL_WORKFLOWS = ("change", "merge-gate")
+MISSING_CARD_TEXT = ["the card's question text", "the card's choice labels", "the card's link labels"]
+LABEL_EXPECTED = {"go": "take", "fix": "revise", "escalate": "other"}
+REVIEWER_STEP = re.compile(r"(plan-check|intent-check|checkin|diff-review)-(?:[cf]\d+-)?(opus|neon)(?:-r\d+)?")
+
+
+def gate_of(ask_name):
+    """The gate an owner ask belongs to, or None. approve-intent is the older name of the run-intent card."""
+    if ask_name.startswith(("approve-plan", "approve-intent")):
+        return "run-intent"
+    if ask_name.startswith("approve-adopt-intent"):
+        return "adopt-intent"
+    if ask_name.startswith("approve-merge"):
+        return "merge"
+    return None
+
+
+def card_label(choice):
+    """Michael's answer as a label: approve or merge is go, revise is fix, anything else (stop, hold, ...) is escalate."""
+    if choice in ("approve", "merge"):
+        return "go"
+    if choice == "revise":
+        return "fix"
+    return "escalate"
+
+
+def step_result(step):
+    r = step.get("result")
+    return r if isinstance(r, dict) else {}
+
+
+def reviewer_steps(steps):
+    """The last reviewer step of each reviewer (opus, neon), as {reviewer: step}."""
+    last = {}
+    for s in steps:
+        m = REVIEWER_STEP.fullmatch(s.get("name", ""))
+        if s.get("kind") == "agent" and m:
+            last[m.group(2)] = s
+    return last
+
+
+def reviews_pass(steps):
+    """True when both reviewers' last verdicts are pass."""
+    last = reviewer_steps(steps)
+    return set(last) == {"opus", "neon"} and all(step_result(s).get("verdict") == "pass" for s in last.values())
+
+
+INTENT_CHECK_STEP = re.compile(r"check-intent(?:-r\d+)?")
+
+
+def intent_check_passed(steps):
+    """True when the last cheap intent check (one step per round: check-intent, check-intent-r2, ...) passed. Its outcome is "passed"
+    on a pass; "blocked", "warn" and "error" are not."""
+    found = [s for s in steps if INTENT_CHECK_STEP.fullmatch(s.get("name", ""))]
+    return bool(found) and step_result(found[-1]).get("outcome") == "passed"
+
+
+def same_run(title, workflow, run_name):
+    """True when a journal run's title is `<workflow> <run name>`, with an optional -YYYYMMDD date. The rows keep only the run name."""
+    if not run_name:
+        return False
+    return re.fullmatch(re.escape("%s %s" % (workflow, run_name)) + r"(-\d+)?", title or "") is not None
+
+
+def review_record(steps):
+    return {rev: dict(step_result(s), step=s["name"]) for rev, s in sorted(reviewer_steps(steps).items())}
+
+
+def plan_text(steps):
+    """The plan the owner was asked to approve: the last revision, else the first plan."""
+    for s in reversed(steps):
+        if s.get("kind") == "agent" and re.fullmatch(r"revise-plan-r\d+", s.get("name", "")) and isinstance(s.get("result"), str):
+            return s["result"]
+    for s in steps:
+        if s.get("kind") == "agent" and s.get("name") in ("explore-and-plan", "explore-and-intent") and isinstance(s.get("result"), str):
+            return s["result"]
+    return None
+
+
+def artifact_url(steps):
+    """The URL of the intent or plan artifact written just before the card."""
+    for s in reversed(steps):
+        name = s.get("name", "")
+        if name.startswith("write-") and name.endswith("artifact"):
+            return step_result(s).get("url")
+    return None
+
+
+def last_result(steps, name, key):
+    for s in reversed(steps):
+        if s.get("name") == name:
+            return step_result(s).get(key)
+    return None
+
+
+def card_inputs(gate, name, workflow, title, before):
+    """What the judge sees for one card: the approved work and the review findings. Never the answer, its reason or who gave it."""
+    inputs = {"kind": "real-card", "gate": gate, "ask": name, "workflow": workflow, "title": title,
+              "artifact_url": artifact_url(before), "reviews": review_record(before)}
+    if gate == "run-intent":
+        inputs["plan"] = plan_text(before)
+        inputs["missing"] = list(MISSING_CARD_TEXT)
+    elif gate == "adopt-intent":
+        inputs["stored_intent"] = last_result(before, "load-prior-record", "storedIntent")
+        inputs["missing"] = list(MISSING_CARD_TEXT)
+    else:
+        pr = last_result_dict(before, "read-and-verify-pr")
+        inputs["pr"] = {k: pr.get(k) for k in ("title", "body", "head")}
+        inputs["missing"] = MISSING_CARD_TEXT + ["the PR diff", "review findings (they are in the change run's journal, not this one)"]
+    return inputs
+
+
+def last_result_dict(steps, name):
+    for s in reversed(steps):
+        if s.get("name") == name:
+            return step_result(s)
+    return {}
+
+
+def real_case(case_id, gate, workflow, title, answer, clean, inputs):
+    label = card_label(answer["choice"])
+    return {"set": "real-cards", "id": case_id, "expected": LABEL_EXPECTED[label], "label": label,
+            "date": (answer.get("answeredAt") or "")[:10] or None, "clean": clean, "answer": answer,
+            "inputs": inputs}
+
+
+def build_real_cards(runs, journals, rows):
+    """Cases from T3 journals, then from workflows.jsonl rows that no journal ask already holds. Pure: the data comes in as arguments.
+
+    A case is one owner ask that got an answer. `clean` is true when the run had no earlier owner ask, both reviewers' last
+    verdicts passed, and the last intent check passed. Merge cards get null: their reviews are in the change run's journal,
+    which this build does not read.
+    """
+    stats = {"runs": len(runs), "journal": 0, "row": 0, "no-answer": 0, "row-disagrees": 0}
+    cases, journal_asks = [], []
+    for run in runs:
+        steps = (journals.get(run["runId"]) or {}).get("steps") or []
+        wf = run.get("workflow")
+        for i, s in enumerate(steps):
+            name = s.get("name", "")
+            if s.get("kind") != "ask" or gate_of(name) is None:
+                continue
+            before = steps[:i]
+            gate = gate_of(name)
+            res = step_result(s)
+            choice = res.get("choice") if s.get("status") == "completed" else None
+            if not choice:
+                stats["no-answer"] += 1
+                continue
+            when = res.get("answeredAt")
+            clean = None if wf == "merge-gate" else (
+                not any(x.get("kind") == "ask" for x in before) and reviews_pass(before) and intent_check_passed(before))
+            answer = {"choice": choice, "answeredBy": res.get("answeredBy"), "answeredAt": when,
+                      "reason": res.get("reason"), "source": "journal"}
+            cases.append(real_case(f"real-{run['runId']}-{name}", gate, wf, run.get("title", ""), answer, clean,
+                                   card_inputs(gate, name, wf, run.get("title", ""), before)))
+            stats["journal"] += 1
+            journal_asks.append((wf, name, run.get("title") or "", parse_ts(when) if when else None, choice))
+    for r in rows:
+        name = r.get("ask") or ""
+        gate = gate_of(name)
+        if r.get("outcome") != "ask-answered" or r.get("workflow") not in REAL_WORKFLOWS or gate is None:
+            continue
+        # A row is the same answer as a journal ask that was answered within MATCH_WINDOW_S of it, or as a journal ask of the same run
+        # (its log step can be replayed later, so the time may be far off). The same run name and ask, with another choice, is a disagreement.
+        utc = parse_ts(r["utc"])
+        near = [j for j in journal_asks if j[0] == r["workflow"] and j[1] == name
+                and (same_run(j[2], r["workflow"], r.get("run")) or (j[3] is not None and abs((j[3] - utc).total_seconds()) <= MATCH_WINDOW_S))]
+        if near:
+            if not any(j[4] == r.get("choice") for j in near):
+                stats["row-disagrees"] += 1
+            continue
+        if not r.get("choice"):
+            stats["no-answer"] += 1
+            continue
+        answer = {"choice": r["choice"], "answeredBy": None, "answeredAt": r["utc"], "reason": None, "source": "row"}
+        inputs = {"kind": "real-card", "gate": gate, "ask": name, "workflow": r["workflow"], "title": r.get("run", ""),
+                  "missing": MISSING_CARD_TEXT + ["the run's journal: only its workflows.jsonl row is known"]}
+        cases.append(real_case(f"real-row-{r.get('run')}-{name}-{r['utc']}", gate, r["workflow"], r.get("run", ""),
+                               answer, None, inputs))
+        stats["row"] += 1
+    return cases, stats
+
+
+def fetch_runs():
+    """Every change and merge-gate run since the journals begin, newest first. Pages through `t3 workflow list --json`."""
+    runs, before = [], None
+    while True:
+        args = ["list", "--json", "--limit", str(PAGE_SIZE)] + (["--before", before] if before else [])
+        p = subprocess.run([env_or("T3_BIN", "t3"), "workflow", *args], capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            raise Die(f"t3 workflow list failed (exit {p.returncode}): {p.stderr.strip()[:200]}")
+        try:
+            page = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            raise Die("t3 workflow list printed no JSON")
+        runs += page
+        if len(page) < PAGE_SIZE:
+            break
+        before = page[-1]["runId"]
+    return [r for r in runs if r.get("workflow") in REAL_WORKFLOWS and (r.get("startedAt") or "") >= JOURNAL_FROM]
+
+
+def fetch_journals(runs):
+    """Each run's journal from `t3 workflow show <run> --json`, eight at a time, keyed by run id."""
+    def one(run_id):
+        p = subprocess.run([env_or("T3_BIN", "t3"), "workflow", "show", run_id, "--json"], capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            raise Die(f"t3 workflow show {run_id} failed (exit {p.returncode}): {p.stderr.strip()[:200]}")
+        return run_id, json.loads(p.stdout)
+    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(ex.map(one, [r["runId"] for r in runs]))
+
+
 def build_cases(sets, repo):
+    """Returns (cases, unlabelled, real_stats). real_stats is None unless the real-cards set is asked for."""
     if "corrections" in sets and not os.path.isfile(os.path.join(repo, "eval", "cases.toml")):
         raise Die(f"coordinator repo not found (no eval/cases.toml under {repo}); set --coordinator-repo or COORDINATOR_REPO")
-    cases, unlabelled = [], 0
+    cases, unlabelled, real_stats = [], 0, None
     if "gold-plan" in sets:
         cases += build_gold()
     if "ledger-asks" in sets:
@@ -331,10 +555,14 @@ def build_cases(sets, repo):
     if "corrections" in sets:
         extra, unlabelled = build_corrections(repo)
         cases += extra
-    return cases, unlabelled
+    if "real-cards" in sets:
+        runs = fetch_runs()
+        extra, real_stats = build_real_cards(runs, fetch_journals(runs), read_jsonl(WORKFLOWS_LOG))
+        cases += extra
+    return cases, unlabelled, real_stats
 
 
-ALL_SETS = ["gold-plan", "ledger-asks", "corrections"]
+ALL_SETS = ["gold-plan", "ledger-asks", "corrections", "real-cards"]
 
 
 # ---------------------------------------------------------------- playbook rules
@@ -421,9 +649,14 @@ def format_table(table):
     return "\n".join(lines)
 
 
+def print_real_stats(real_stats):
+    if real_stats is not None:
+        print("real-cards: " + ", ".join(f"{k} {v}" for k, v in real_stats.items()))
+
+
 def cmd_build(args):
     sets = args.sets.split(",") if args.sets else ALL_SETS
-    cases, unlabelled = build_cases(sets, args.coordinator_repo)
+    cases, unlabelled, real_stats = build_cases(sets, args.coordinator_repo)
     out = args.out or os.path.join(STATE, "cases.jsonl")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
@@ -435,14 +668,14 @@ def cmd_build(args):
     for s in sets:
         print(f"{s}: {counts.get(s, 0)} cases")
     print(f"corrections unlabelled (excluded): {unlabelled}")
-    print("real-cards: not built (needs T3 journal inputs; see PR body)")
+    print_real_stats(real_stats)
     print(f"wrote {out}")
     return {"cases": len(cases), "judge_calls": 0, "judge_errors": 0, "usage": None}
 
 
 def cmd_run(args):
     sets = args.sets.split(",") if args.sets else ALL_SETS
-    cases, unlabelled = build_cases(sets, args.coordinator_repo)
+    cases, unlabelled, real_stats = build_cases(sets, args.coordinator_repo)
     if args.limit:
         per, kept = {}, []
         for c in cases:
@@ -461,6 +694,7 @@ def cmd_run(args):
         append_jsonl(out, r)
     print(format_table(summarize(rows)))
     print(f"corrections unlabelled (excluded): {unlabelled}")
+    print_real_stats(real_stats)
     print(f"wrote {out}")
     usage = [r["usage"] for r in rows if r.get("usage")]
     cost = sum(u["total_cost_usd"] or 0 for u in usage) if usage else None
