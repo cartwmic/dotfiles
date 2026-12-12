@@ -51,7 +51,7 @@ RENDERED = [
     "run_onchange_after_10_mise_bootstrap.sh.tmpl",
     # tests/hub
     "dot_codex/modify_private_config.toml.tmpl",
-    "dot_t3/private_userdata/modify_settings.json.tmpl",
+    "dot_t3/private_userdata/modify_private_settings.json.tmpl",
     # tests/t3-hub (its seat files walk one fixed folder of the source, the canonical skills, through fleet_seat)
     "dot_claude/fleet/mcp.json.tmpl",
     "dot_claude/fleet/mcp-computer.json.tmpl",
