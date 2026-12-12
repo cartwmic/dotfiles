@@ -140,6 +140,7 @@ class RoutingTest(Repo):
         self.assertIn("| after [A1.aaaa] |", row)
         self.assertIn('partial, unlocated: guide has "Plain text."', row)
         self.assertNotIn("PARTIAL", row)
+        self.assertNotIn("edit [", row)
 
     def test_an_unlocated_partial_counts_as_partial_in_the_summary_the_json_and_the_log(self):
         # the grader graded it PARTIAL: the counts, the rate and the log say so, though the to-do row reads MISSING
@@ -153,7 +154,6 @@ class RoutingTest(Repo):
         self.assertEqual((rec["rows"][0]["grade"], rec["rows"][0]["state"]), ("PARTIAL", "MISSING"))
         row = log_rows()[-1]
         self.assertEqual((row["outcome"], row["partial"], row["missing"], row["partial_unlocated"]), ("ok", 1, 0, 1))
-        self.assertNotIn("edit [", row)
 
     def test_a_missing_fact_is_anchored_after_the_nearest_line_citing_its_file_and_a_range_uses_its_start(self):
         rows, _ = self.route("F1 | core | limit | the limit is five | src/a.py:5\n", "F1 | MISSING | -\n")
