@@ -60,7 +60,7 @@ For Claude Code, `mcp_scope`, `compaction_window` and `advisor.enabled` are mark
 
 ## T3 adapters
 
-`t3_adapters` in `seats.json` says how each harness's seat instances are made in T3. The personal T3 template (`dot_t3/private_userdata/modify_settings.json.tmpl`) reads it. The probe notes, decisions and deferrals for run 3 are in the run 3 PR body, not here.
+`t3_adapters` in `seats.json` says how each harness's seat instances are made in T3. The personal T3 template (`dot_t3/private_userdata/modify_private_settings.json.tmpl`) reads it. The probe notes, decisions and deferrals for run 3 are in the run 3 PR body, not here.
 
 - One entry per harness (`claude`, `antigravity`, `pi`, `codex`, `cursor`), with these fields:
   - `enabled`: the flag. Off until that harness's adapter run turns it on.
