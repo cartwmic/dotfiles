@@ -736,6 +736,23 @@ const fileRun = await dlgRun(fileIntentRecord);
 same(fileRun.asked, ['delegated-approve-merge'], 'a real intent file and no inline text: the merge is offered to the judge');
 same([fileRun.answered.ask, fileRun.answered.delegated, fileRun.answered.fallthrough], ['delegated-approve-merge', true, null], 'the judge answered the delegated card');
 same([fileRun.res.merged, fileRun.res.outcome], [true, 'merged'], 'the judge merge goes ahead');
+// Each record below is a merge the judge would be offered, but for the one thing it lacks (merge-gate.ts, the `clean` fact of approve-merge). Each one keeps the card with the owner, and the row says unclean.
+const keepsWithOwner = async (what, record) => {
+  const run = await dlgRun(record);
+  same([run.asked, run.answered.ask, run.answered.delegated, run.answered.fallthrough], [['approve-merge'], 'approve-merge', false, 'unclean'], `${what}: the merge card stays with the owner, not the judge`);
+};
+const dlgBase = { grant: '56', escalated: false, intentFile, intentSha: sha256(fs.readFileSync(intentFile, 'utf8')) };
+await keepsWithOwner('an inline intent text on the record, with an intent file as well', writeRecord({ ...dlgBase, intentText: INTENT }));
+await keepsWithOwner('an approved intent text on the record, with an intent file as well', writeRecord({ ...dlgBase, approvedIntentText: INTENT }));
+await keepsWithOwner('a kit run (the record names one)', writeRecord({ ...dlgBase, kitRun: 'run-1' }));
+await keepsWithOwner('a record that says it was escalated', writeRecord({ ...dlgBase, escalated: true }));
+await keepsWithOwner('a record with no grant', writeRecord({ escalated: false, intentFile, intentSha: dlgBase.intentSha }));
+await keepsWithOwner('a record with no intent file named', writeRecord({ grant: '56', escalated: false }));
+// a triaged record whose review failed: its triage clears the finding, so the record is accepted, but a review did not pass. The head is the fixture's, so its triage refs match.
+const TRIAGED = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tests/t3-workflows/fixtures/finding-triage-record.json'), 'utf8'));
+setGh({ pr: { headRefOid: TRIAGED.head } });
+await keepsWithOwner('a review that did not pass (a triaged record, its failed review cleared by triage)', writeRecord({ ...TRIAGED, checkin: { state: 'passed', head: TRIAGED.head }, planeItem: 'WORK-12', ...dlgBase }));
+resetGh();
 script.store.clear();
 if (dlgKeepLedger === undefined) delete process.env.LEDGER_BIN; else process.env.LEDGER_BIN = dlgKeepLedger;
 console.log(JSON.stringify({ ok: true }));
@@ -1699,6 +1716,103 @@ same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1
 }
 if (!brief(r, 'implement').includes('OWNER-FILE-PLAN-SENTINEL') || brief(r, 'implement').includes('Revised in chat only')) fail('the builder must get the revised file plan');
 same(logRows().filter((x) => x.run === p13.name && x.stage === 'planner-reply').map((x) => [x.call, x.outcome, x.retry === true]), [['explore', 'plan-file', false], ['revise-r1', 'failed:unchanged', false], ['revise-r1-file', 'plan-file', true]], 'owner revise: the planner-reply rows');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+# The judge's offer of the plan card (change.ts approve-plan, its `delegate` fact). The switch is on and grant 56 is active, so only the clean fact and the run's own
+# escalation decide where the card goes. An owner card's row is read as [ask, delegated, fallthrough]: the fallthrough is the reason the judge was not used.
+CHANGE_DELEGATION = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const INTENT_TEXT = 'OWNER-INTENT-DELEGATION-SENTINEL';
+const dlgKeepLedger = process.env.LEDGER_BIN;
+process.env.LEDGER_BIN = fakeBin('ledger-grant-56', "echo '[active] grant 56: GRANT WORDS'");
+script.store.set('standing-delegation', 'on');
+const askNames = () => asks.map((a) => a.name);
+const rowsOf = (name) => logRows().filter((x) => x.workflow === 'change' && x.run === name && x.stage === 'ask-owner' && x.outcome === 'ask-answered');
+const rowOf = (name, ask) => rowsOf(name).filter((x) => x.ask === ask).pop();
+const triple = (row) => (row ? [row.ask, row.delegated, row.fallthrough] : null);
+const judgeYes = { choice: 'approve', reason: 'Grant 56 covers this plan.' };
+const overrideIt = { choice: 'override', reason: 'owner accepts the open point' };
+const reviseIt = { choice: 'revise', reason: 'make step 2 smaller' };
+const NO_SUMMARY = 'A plan with no four-label summary.';
+// (b) each case: the card stays with the owner. The judge is never offered a card, and the approve-plan row says it was not clean.
+const ownerKeeps = (what, p, want) => {
+  same(askNames(), want, `(b) ${what}: the questions asked`);
+  same(asks.filter((a) => a.name.startsWith('delegated-')).length, 0, `(b) ${what}: the judge was offered a card`);
+  same(triple(rowOf(p.name, 'approve-plan')), ['approve-plan', false, 'unclean'], `(b) ${what}: the approve-plan row says the card was not clean`);
+};
+
+// (a) a clean plan: no blockers, no override, both reviewers pass and the intent check passes. The judge is offered the card and its answer row says delegated.
+reset();
+script.answer = (n) => (n === 'delegated-approve-plan' ? judgeYes : 'approve');
+let p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+let r = await done(p);
+same(r.result.outcome, 'completed', '(a) a clean plan run completes');
+same(askNames(), ['delegated-approve-plan'], '(a) a clean plan: the card asked is delegated-approve-plan');
+same(triple(rowOf(p.name, 'delegated-approve-plan')), ['delegated-approve-plan', true, null], '(a) the answer row says delegated true, with no fallthrough');
+same(rowOf(p.name, 'delegated-approve-plan').answeredBy, 'judge', '(a) the answer row says the judge answered');
+// (d) a run that never reached the owner: grant 56 on the record, and escalated false
+same([recordOf(r.result).grant, recordOf(r.result).escalated], ['56', false], '(d) the record of a run that never reached the owner: grant 56, escalated false');
+
+// (b) each of these keeps the card with the owner.
+// A reviewer fails the plan. At the shared bar that is a blocker, so Michael is asked first and overrides it.
+reset();
+script.reply = (name) => (name.startsWith('plan-check-neon') ? 'VERDICT: FAIL\nnope' : passReply(name));
+script.answer = (n) => (n === 'plan-blockers' ? overrideIt : 'approve');
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+ownerKeeps('a reviewer fails the plan', p, ['plan-blockers', 'approve-plan']);
+
+// The intent check refuses the plan (blocked). That is a blocker too, and Michael overrides it.
+reset();
+setIntentMode('refused');
+script.answer = (n) => (n === 'plan-blockers' ? overrideIt : 'approve');
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+ownerKeeps('the intent check blocked the plan and Michael overrode it', p, ['plan-blockers', 'approve-plan']);
+
+// A plan with no Summary is a blocker of its own, and Michael overrides it. Every revise gives a new text, so the plan file always changes.
+reset();
+script.reply = (name) => (name === 'explore-and-plan' ? NO_SUMMARY : name.startsWith('revise-plan-') ? `${NO_SUMMARY} ${name}` : passReply(name));
+script.answer = (n) => (n === 'plan-blockers' ? overrideIt : 'approve');
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+ownerKeeps('the plan has no Summary (a blocker) and Michael overrode it', p, ['plan-blockers', 'approve-plan']);
+
+// No owner intent, so the intent check does not run. No blocker is raised, the outcome is not-run, and the card still goes to Michael.
+reset();
+script.answer = () => 'approve';
+p = changePayload(repo, { bar: 'shared', grant: '56' });
+r = await done(p);
+ownerKeeps('the intent check did not run (no owner intent)', p, ['approve-plan']);
+
+// (c) Michael answers one plan card herself (a reviewer fails until then, so the first card is not clean and he answers revise). The next round is clean, but its card
+// is never offered to the judge: the run is escalated and stays with him.
+reset();
+let fixed = false;
+script.reply = (name) => (name.startsWith('plan-check-neon') && !fixed ? 'VERDICT: FAIL\nnope' : passReply(name));
+script.answer = (n) => { if (n === 'plan-blockers') return overrideIt; if (n === 'approve-plan') { fixed = true; return reviseIt; } return 'approve'; };
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT, grant: '56' });
+r = await done(p);
+same(r.result.outcome, 'completed', '(c) the owner revises, the next round is clean, and the owner approves it: the run completes');
+same(askNames(), ['plan-blockers', 'approve-plan', 'approve-plan-o1'], '(c) the questions: the blocker, the first plan card, then the next round\'s card');
+same(asks.filter((a) => a.name === 'delegated-approve-plan-o1').length, 0, '(c) the next round\'s card was never offered to the judge');
+same(triple(rowOf(p.name, 'approve-plan-o1')), ['approve-plan-o1', false, 'escalated'], '(c) that card\'s row says the run had escalated');
+same([recordOf(r.result).grant, recordOf(r.result).escalated], ['56', true], '(d) the record of a run Michael answered: grant 56, escalated true');
+
+// (d) a run with no grant: the record says grant null, and its plan card falls through to Michael
+reset();
+script.answer = () => 'approve';
+p = changePayload(repo, { bar: 'shared', ownerIntent: INTENT_TEXT });
+r = await done(p);
+same(recordOf(r.result).grant, null, '(d) a run with no grant: the record says grant null');
+same(triple(rowOf(p.name, 'approve-plan')), ['approve-plan', false, 'no grant'], '(d) and its plan card falls through: no grant');
+
+script.store.clear();
+if (dlgKeepLedger === undefined) delete process.env.LEDGER_BIN; else process.env.LEDGER_BIN = dlgKeepLedger;
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -3709,6 +3823,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_r2b_chat_note_cannot_replace_plan_file(self):
         run_harness("change-plan-file-r2b", CHANGE_PLAN_FILE_R2B)
+
+    def test_change_sends_a_clean_plan_card_to_the_judge_and_keeps_every_other_plan_card_and_every_later_card_with_the_owner(self):
+        run_harness("change-delegation", CHANGE_DELEGATION)
 
     def test_change_sends_the_owners_revise_back_to_the_planner_and_runs_the_same_gate_again(self):
         run_harness("change-owner-revise", CHANGE_OWNER_REVISE)
