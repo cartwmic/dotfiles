@@ -1048,7 +1048,8 @@ function _runFakeGhInproc(a) {
     if (!post && route.endsWith('/branches/main')) { const req = st.gateRequired !== false; return { code: 0, stdout: JSON.stringify({ name: 'main', protected: true, protection: { enabled: true, required_status_checks: { contexts: req ? ['merge-gate/passed', 'fast'] : ['fast'], checks: req ? [{ context: 'merge-gate/passed', app_id: null }, { context: 'fast', app_id: 15368 }] : [{ context: 'fast', app_id: 15368 }] } } }) + '\n', stderr: '' }; }
     if (!post && route.endsWith('/rules/branches/main')) return { code: 0, stdout: '[[]]\n', stderr: '' };
     if (!post && /\/git\/trees\/[0-9a-f]+/.test(route)) return { code: 0, stdout: JSON.stringify({ truncated: false, tree: ['README.md', 'src/a.ts'].map((path) => ({ path, type: 'blob' })) }) + '\n', stderr: '' };
-    if (!post && /\/pulls\/\d+\/files$/.test(route)) return { code: 0, stdout: '', stderr: '' };
+    // The PR's file list (merge-gate reads it to decide whether the PR changes design-principles.md): the scenario's st.pr.files, as the spawned stand-in prints it.
+    if (!post && /\/pulls\/\d+\/files$/.test(route)) return { code: 0, stdout: ((st.pr && st.pr.files) || []).map((f) => f.path).join('\n') + '\n', stderr: '' };
     const fields = {};
     a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
     if (post && /\/statuses\/[0-9a-f]+$/.test(route)) {
