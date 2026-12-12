@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 SCRIPT = ROOT / "dot_local/user_scripts/executable_install_t3.sh"
+CHECKER = ROOT / "dot_local/user_scripts/executable_t3_pin_check.py"
 TEMPLATE = ROOT / "run_onchange_after_05_container_tools.sh.tmpl"
 LOG_TEMPLATE = ROOT / "run_onchange_after_06_t3_pin_log.sh.tmpl"
 PIN = "0.1.10-nightly.20261116.4800"
@@ -95,7 +96,7 @@ class PinnedInstall(unittest.TestCase):
         write_exec(self.home / ".local/bin/t3", f'#!/bin/sh\necho "t3 v{version}"\n')
 
     def run_script(self, x64=None, arm64=None, **extra):
-        env = {"PATH": f"{Path(self.tmp.name) / 'bin'}:/usr/bin:/bin", "HOME": str(self.home), "T3CODE_HOME": str(self.home / ".t3"), "CALLS": str(self.calls), "DATE_COUNTER": str(Path(self.tmp.name) / "date-counter"), "T3_PIN_VERSION": PIN,
+        env = {"PATH": f"{Path(self.tmp.name) / 'bin'}:/usr/bin:/bin", "HOME": str(self.home), "T3CODE_HOME": str(self.home / ".t3"), "T3_PIN_CHECK": str(CHECKER), "CALLS": str(self.calls), "DATE_COUNTER": str(Path(self.tmp.name) / "date-counter"), "T3_PIN_VERSION": PIN,
                "T3_PIN_SHA256_X64": self.sha if x64 is None else x64, "T3_PIN_SHA256_ARM64": self.sha if arm64 is None else arm64,
                "T3CODE_RELEASE_BASE_URL": f"file://{self.mirror}", "T3_INSTALL_URL": f"file://{self.installer}", **extra}
         return subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
@@ -260,10 +261,88 @@ class PinnedInstall(unittest.TestCase):
         shutil.rmtree(self.home / ".t3")
         self.calls.write_text("")
         r = subprocess.run(["/bin/sh", str(SCRIPT)], cwd=self.home, capture_output=True, text=True, timeout=60, env={
-            "PATH": f"{Path(self.tmp.name) / 'bin'}:/usr/bin:/bin", "HOME": str(self.home), "T3CODE_HOME": ".t3", "CALLS": str(self.calls), "T3_PIN_VERSION": PIN,
+            "PATH": f"{Path(self.tmp.name) / 'bin'}:/usr/bin:/bin", "HOME": str(self.home), "T3CODE_HOME": ".t3", "T3_PIN_CHECK": str(CHECKER), "CALLS": str(self.calls), "T3_PIN_VERSION": PIN,
             "T3_PIN_SHA256_X64": self.sha, "T3_PIN_SHA256_ARM64": self.sha, "T3CODE_RELEASE_BASE_URL": f"file://{self.mirror}", "T3_INSTALL_URL": f"file://{self.installer}"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.versions / PIN / ".verified-by-install_t3").exists())
+
+    # The pod runs the build service-state.json names (the service launcher reads it), so the pin has to move that file too.
+    def state(self, active, **more):
+        path = self.home / ".t3/runtime/service-state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"protocol": 4, "activeVersion": active, **more}))
+        return path
+
+    def test_the_pin_moves_the_build_the_launcher_runs_and_keeps_the_old_file(self):
+        path = self.state("0.1.9")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text()), {"protocol": 4, "activeVersion": PIN})
+        self.assertEqual(json.loads(path.with_name(f"service-state.json.before-{PIN}").read_text())["activeVersion"], "0.1.9")
+        self.assertIn(f"moved from 0.1.9 to {PIN}", r.stdout)
+
+    def test_a_pod_already_on_the_pin_still_gets_its_state_file_moved(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        path = self.state("0.1.9", update={"id": "x", "status": "committed"})
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.installed(), [f"installer version={PIN}"])   # nothing installed again
+        self.assertEqual(json.loads(path.read_text()), {"protocol": 4, "activeVersion": PIN})   # the finished update record is dropped
+
+    def test_a_state_file_already_on_the_pin_is_not_rewritten(self):
+        path = self.state(PIN)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(path.with_name(f"service-state.json.before-{PIN}").exists())
+
+    def test_a_state_file_newer_than_the_pin_is_never_moved_back(self):
+        newer = "0.1.10-nightly.20261117.4900"
+        path = self.state(newer)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], newer)
+        self.assertIn("not older than the pin", r.stdout)
+
+    def test_a_pod_on_the_stable_release_is_not_moved_back_to_a_nightly_pin(self):
+        stable = PIN.split("-")[0]   # semver: the release 0.1.10 is newer than its own nightly 0.1.10-nightly.*
+        path = self.state(stable)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], stable)
+        self.assertIn("not older than the pin", r.stdout)
+
+    def test_a_pod_on_an_older_nightly_of_the_same_release_is_moved(self):
+        path = self.state(PIN.split("-")[0] + "-nightly.20261101.4000")
+        r = self.run_script()
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], PIN, r.stdout + r.stderr)
+
+    def test_when_the_version_rule_cannot_answer_nothing_moves(self):
+        path = self.state("0.1.9")
+        r = self.run_script(T3_PIN_CHECK=str(Path(self.tmp.name) / "missing.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], "0.1.9")
+        self.assertIn("could not compare", r.stdout)
+
+    def test_the_move_is_written_to_the_persistent_log(self):
+        self.state("0.1.9")
+        r = self.run_script(XDG_STATE_HOME=str(self.home / "state"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = [json.loads(l) for l in (self.home / "state/t3-pin/log.jsonl").read_text().splitlines()]
+        moved = [l for l in lines if l["event"] == "service_state_moved"]
+        self.assertEqual(len(moved), 1)
+        self.assertEqual((moved[0]["path"], moved[0]["target"]), (str(self.home / ".t3/runtime/service-state.json"), PIN))
+
+    def test_a_state_file_with_an_update_in_flight_is_left_alone(self):
+        path = self.state("0.1.9", update={"id": "x", "status": "downloading"})
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(path.read_text())["activeVersion"], "0.1.9")
+        self.assertIn("update in flight", r.stdout)
+
+    def test_a_pod_with_no_state_file_gets_none_made(self):
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.home / ".t3/runtime/service-state.json").exists())
 
     def test_a_pod_already_on_the_pin_downloads_and_installs_nothing(self):
         self.assertEqual(self.run_script().returncode, 0)

@@ -507,11 +507,19 @@ def main(argv=None):
     parser.add_argument("--open-prs", action="store_true", help="open one bump PR per repo whose pin is behind the host (never merges)")
     parser.add_argument("--dry-run", action="store_true", help="with --open-prs: print each diff and PR body; push and open nothing")
     parser.add_argument("--notify", action="store_true", help="on drift, post once a day to the coordinator inbox")
+    parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="print -1, 0 or 1 (A older than, equal to, newer than B) by this script's version rule and exit; install_t3.sh asks it")
     parser.add_argument("--dotfiles-source", default=os.environ.get("CHEZMOI_SOURCE_DIR") or str(home / ".local/share/chezmoi"))
     parser.add_argument("--steward-repo", default=os.environ.get("T3_PIN_CHECK_STEWARD_REPO") or str(home / "git/budget-steward"))
     parser.add_argument("--release-base", default=os.environ.get("T3_PIN_CHECK_RELEASE_BASE") or RELEASE_BASE)
     parser.add_argument("--coordinator-state", default=os.environ.get("COORDINATOR_STATE_DIR") or None, help="the folder holding inbox.sock; with none, --notify says it posted nothing")
     args = parser.parse_args(argv)
+    if args.compare:
+        try:
+            print(compare(*args.compare))
+            return EXIT_IN_STEP
+        except Stop as stop:
+            print("[%s] stopped: %s" % (NAME, stop), file=sys.stderr)
+            return stop.code
     log = make_log()
     try:
         host = read_host()
