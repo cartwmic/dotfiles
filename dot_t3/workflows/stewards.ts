@@ -503,7 +503,7 @@ const STEWARDS: StewardSpec[] = [
     period: DAILY,
     project: SCRATCH_PROJECT,
     task:
-      "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. " +
+      "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
       `Read-only: change nothing. List each item with its link. ${REPLY_RULE}`,
   },
   {

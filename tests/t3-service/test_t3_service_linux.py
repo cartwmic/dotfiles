@@ -1,6 +1,6 @@
 """run_onchange_after_74_t3_service_linux.sh.tmpl: install T3 and its service on a Linux host that has none, reload (never restart) one that has.
 
-The real script (its two template hash comments dropped) and the install_t3.sh it calls run in a private HOME with scripted systemctl, t3 and curl that record every call.
+The real script (its four template hash comments dropped) and the install_t3.sh it calls run in a private HOME with scripted systemctl, t3 and curl that record every call.
 """
 import hashlib
 import json
@@ -190,6 +190,64 @@ class AgentFence(unittest.TestCase):
 
     def test_the_service_script_reloads_when_it_changes(self):
         self.assertIn('include "dot_config/systemd/user/app-t3code.slice.d/90-agent-fence.conf"', TEMPLATE.read_text())
+
+
+def parse(path):
+    """Strict reader for a systemd drop-in: (section, key, value) for each setting. Blank and comment lines are skipped; any other line must be a [Section] or a Key=Value inside a section, or the read fails."""
+    out, section = [], None
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not key.strip() or section is None:
+            raise AssertionError(f"{path.name}: not a setting or a [Section]: {raw!r}")
+        out.append((section, key.strip(), value.strip()))
+    return out
+
+
+class AgentCeiling(unittest.TestCase):
+    """The per-thread Claude and ACP agent scopes: a MemoryMax of 6G with no swap, and nothing else (no MemoryHigh). The shared Codex scope and other T3 scopes stay uncapped."""
+    CLAUDE = ROOT / "dot_config/systemd/user/t3code-claude-.scope.d/90-agent-ceiling.conf"
+    ACP = ROOT / "dot_config/systemd/user/t3code-acp-.scope.d/90-agent-ceiling.conf"
+    FILES = [CLAUDE, ACP]
+    LIMITS = {("Scope", "MemoryMax", "6G"), ("Scope", "MemorySwapMax", "0")}
+
+    def test_each_file_sets_exactly_the_memory_max_and_no_swap(self):
+        for f in self.FILES:
+            with self.subTest(file=f.parent.name):
+                settings = parse(f)
+                self.assertEqual(len(settings), 2)
+                self.assertEqual(set(settings), self.LIMITS)
+
+    def test_no_file_sets_a_memory_high(self):
+        for f in self.FILES:
+            with self.subTest(file=f.parent.name):
+                self.assertNotIn("MemoryHigh", {key for _, key, _ in parse(f)})
+
+    def test_script_74_names_each_file_on_its_own_label_line(self):
+        lines = TEMPLATE.read_text().splitlines()
+        for label, f in (("claude", self.CLAUDE), ("acp", self.ACP)):
+            rel = f.relative_to(ROOT).as_posix()
+            want = "# ceiling-" + label + ': {{ include "' + rel + '" | sha256sum }}'
+            with self.subTest(label=label):
+                self.assertEqual(lines.count(want), 1)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_the_rendered_script_carries_each_files_own_hash(self):
+        out = chezmoi_render(TEMPLATE)
+        for label, f in (("claude", self.CLAUDE), ("acp", self.ACP)):
+            with self.subTest(label=label):
+                found = re.findall("^# ceiling-" + label + r": ([0-9a-f]{64})$", out, re.M)
+                self.assertEqual(found, [hashlib.sha256(f.read_bytes()).hexdigest()])
+
+    def test_no_other_t3code_agent_scope_dir_exists(self):
+        units = ROOT / "dot_config/systemd/user"
+        self.assertFalse((units / "t3code-.scope.d").exists(), "a bare t3code-.scope.d would cap the shared Codex scope")
+        self.assertEqual({p.name for p in units.glob("t3code-*.scope.d")}, {"t3code-claude-.scope.d", "t3code-acp-.scope.d"})
 
 
 if __name__ == "__main__":
