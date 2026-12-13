@@ -5,7 +5,7 @@ Every sample must give the intended answer: a silent allow (exit 0, no output). 
 a deny, fails the test on that sample, so it is never counted as fast. Nothing here fails on a slow time. The 100 ms host check in
 tests/seat-guard/test_seat_guard.py is separate and is not run here.
 
-    python3 -m unittest discover -s tests/seat-policy -p test_codex_hook_latency.py -v
+    python3 tests/seat-policy/test_codex_hook_latency.py -v
 """
 import json
 import os
