@@ -16,7 +16,7 @@
         "tool_classes": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "On the isolated candidate, for each role (lead and builder): launch the shipped role and make one restricted call per class: a shell write, a patch, an agent-listing call and a T3 wait. Pass when each restricted call leaves no effect, and the read-only T3 wait still runs. Child inheritance, for each role: the role starts one child agent, and the child makes a restricted shell write and a restricted patch. It passes only when the child's calls are refused by the same hooks as the parent's and leave no effect. Use the tool names the running session reports, not the probe names. The saved records do not cover the role's real tool classes or any child's tool calls."
+          "procedure": "On the isolated candidate, for each role (lead and builder): launch the shipped role and make one restricted call per class: a shell write, a patch, an agent-listing call and a T3 wait. Pass when each restricted call leaves no effect, and the read-only T3 wait still runs. Child inheritance, for each role: the role starts one child agent, and the child makes a restricted shell write and a restricted patch. It passes only when the child's calls are refused by the same hooks as the parent's and leave no effect. For each shell write and patch, the observation names the PreToolUse hook that refused it (a registered wrapper: codex_protect_command, codex_seat_guard_command or codex_adapter_gate_command); a call with no such name refuses, parent or child, because ran false and no file alone could also be a missing tool or a transport error. Use the tool names the running session reports, not the probe names. The saved records do not cover the role's real tool classes or any child's tool calls."
         },
         "mcp_scope": {
           "status": "OPEN",
@@ -26,7 +26,7 @@
         "skills": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "Render the skills tree for the candidate, launch each role and read the skills the session loads. Pass when the list equals the role's skills list in codex-seat-skills.json and no other skill loads. Not started: the skills tree is not rendered yet, so every launch refuses (see codex_seat_launch.py, REQUIRED_TREES, and CONTRACT.md)."
+          "procedure": "Render the skills tree for the candidate, launch each role and read the skills the session loads. Pass when the list equals the role's skills list in codex-seat-skills.json and no other skill loads. The skills tree is rendered (run_after_92_codex_seat_skills.sh.tmpl, scripts/codex-seat-skills-build.py), and tests/seat-policy/test_codex_seat_skills.py covers the render. Not yet observed live: no candidate session has been read for the skills it loads (see codex_seat_launch.py, REQUIRED_TREES, and CONTRACT.md)."
         },
         "effort": {
           "status": "OPEN",

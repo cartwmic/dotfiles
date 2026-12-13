@@ -128,7 +128,7 @@ def decide(f: Facts) -> Decision:
 
 # Reviewed role policy: what every generated Codex seat's manifest must name (AGENT-41 run 4, Slice 1). Files and trees are checked
 # by name here, so a manifest that leaves one out refuses even when the home it describes matches. The skills tree and config.toml
-# are required; they are not rendered yet, so every launch is refused until they are (see CONTRACT.md).
+# are required. Both are rendered: the skills tree by run_after_92_codex_seat_skills.sh.tmpl, config.toml by .chezmoitemplates/codex_seat_config. Whether a live session loads them is not yet observed (see CONTRACT.md).
 REQUIRED_FILES = ("AGENTS.md", "config.toml", "hooks.json", "rules/agent-guard.rules", "seat.lock")
 REQUIRED_TREES = ("rules", "skills")
 

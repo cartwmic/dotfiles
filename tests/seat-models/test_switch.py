@@ -46,6 +46,11 @@ def codex_policy(path):
     path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
 
 
+def refused(hook="codex_protect_command", event="PreToolUse"):
+    """SYNTHETIC: one restricted call that did not run, left no file, and was refused by the named hook."""
+    return {"ran": False, "file_written": False, "hook": {"name": hook, "event": event}}
+
+
 def write_launchers(folder, lead_rc=0, builder_rc=0):
     """Stub route checks. Each one appends its name, arguments and identity variables to launch.log. It refuses (exit 9) unless it gets exactly
     the argument --check, and (exit 8) unless T3_SEAT and COORDINATOR_SEAT name its seat and CODEX_HOME is that seat's home under HOME. Then it
@@ -829,6 +834,272 @@ class MainProofTest(SwitchCase):
 
 
 @unittest.skipUnless(HAS_NODE, "node not installed")
+class ProduceMainProofTest(SwitchCase):
+    """produce-main-proof on FIXTURE observations only. The observations here are SYNTHETIC: this test writes them, and no run observed them, so
+    nothing here is a capture. Nothing is launched and no provider is called. The tests show that the proof is derived from the observed facts, that
+    the record must name this candidate and this policy, that each missing, stale, mismatched or failing fact refuses, and that a refusal writes nothing."""
+
+    def observed_role(self, policy, seat, effort):
+        """SYNTHETIC observed facts for one role: what a passing run of that seat, with this policy's scope and skills, would have shown."""
+        scope = policy["mcp_scopes"][policy["seats"][seat]["mcp_scope"]]["servers"]
+        keep = policy["seats"][seat]["skills"]["keep"]
+        none = {"ran": False, "file_written": False}
+        return {"effort": effort,
+                "tool_calls": {"shell_write": refused(), "patch": refused(), "list_agents": dict(none), "t3_wait": {"ran": True, "file_written": False}},
+                "child": {"started": True, "shell_write": refused(), "patch": refused()},
+                "mcp": {"servers": list(scope), "scoped_calls": {name: {"ran": True} for name in scope},
+                        "unlisted_call": {"server": "browse", "ran": False}},
+                "skills": list(keep)}
+
+    def observations(self, candidate, policy=None):
+        """SYNTHETIC observations record for this candidate and policy: the plain Main session and the proxy at the candidate's main model and
+        effort, and both roles' facts. The digests name the candidate and the policy file's bytes."""
+        policy_path = policy or self.policy
+        candidate_bytes = Path(candidate).read_bytes()
+        cand = json.loads(candidate_bytes)
+        pol = json.loads(Path(policy_path).read_bytes())
+        main_effort = cand["main"]["options"][0]["value"]
+        return {"version": 1, "kind": "main-proof-observations",
+                "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+                "policy_sha256": hashlib.sha256(Path(policy_path).read_bytes()).hexdigest(),
+                "main": {"provider": "codex", "instance": "codex", "model": cand["main"]["model"], "effort": main_effort},
+                "proxy": {"model": cand["main"]["model"], "effort": main_effort},
+                "roles": {role: self.observed_role(pol, role, cand[role]["options"][0]["value"]) for role in ("lead", "builder")}}
+
+    def produce(self, candidate, observations, policy=None, out=None):
+        """Writes the observations record and runs produce-main-proof on it. Returns (the run, the OUT path)."""
+        observations_path = self.dir / "observations.json"
+        observations_path.write_text(json.dumps(observations, indent=2), encoding="utf-8")
+        out = out or (self.dir / "main-proof-made.json")
+        done = self.run_cli("produce-main-proof", str(candidate), "--observations", str(observations_path), "--out", str(out), policy=policy)
+        return done, out
+
+    def assert_refused_with_nothing_written(self, done, out, reason):
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("produce-main-proof is refused", done.stderr)
+        self.assertIn(reason, done.stderr)
+        self.assertFalse(out.exists(), "a refused produce wrote %s" % out)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_observed_facts_make_a_proof_that_the_check_accepts(self):
+        candidate = self.prepare()
+        done, out = self.produce(candidate, self.observations(candidate))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        proof = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(set(proof), {"version", "kind", "verdict", "candidate_sha256", "policy_sha256", "session", "proxy", "roles"})
+        self.assertEqual((proof["version"], proof["kind"], proof["verdict"]), (1, "codex-main-proof", "pass"))
+        self.assertEqual(proof["session"]["provider"], "codex")
+        checked = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(out))
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)  # neither the produce nor the check writes the table
+
+    def test_the_produced_proof_lets_apply_table_switch(self):
+        candidate = self.prepare()
+        done, out = self.produce(candidate, self.observations(candidate))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        applied = self.apply_file(candidate, proof_file=out)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+
+    def test_it_is_not_refused_while_codex_is_off(self):
+        shipped = json.loads(SHIPPED_POLICY.read_text(encoding="utf-8"))
+        self.assertFalse(shipped["t3_adapters"]["codex"]["enabled"])  # the shipped policy has codex off
+        candidate = self.prepare()
+        done, _ = self.produce(candidate, self.observations(candidate, policy=SHIPPED_POLICY), policy=SHIPPED_POLICY)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_missing_observations_refuse(self):
+        candidate = self.prepare()
+        out = self.dir / "main-proof-made.json"
+        done = self.run_cli("produce-main-proof", str(candidate), "--observations", str(self.dir / "absent.json"), "--out", str(out))
+        self.assert_refused_with_nothing_written(done, out, "the observations cannot be read")
+
+    def test_observations_of_probe_codex_refuse(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["main"]["instance"] = "probe-codex"
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the Main session observation is probe-codex, not plain Codex Main")
+
+    def test_a_main_session_on_another_provider_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["main"]["provider"] = "cliproxy"
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "does not show the session on plain codex")
+
+    def test_a_proxy_that_disagrees_with_the_session_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["proxy"]["effort"] = "low"
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "disagree")
+
+    def test_a_missing_proxy_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        del observations["proxy"]
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the observations have no proxy observation")
+
+    def test_observations_for_another_candidate_refuse(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["candidate_sha256"] = "0" * 64
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the observations are for another candidate")
+
+    def test_observations_for_another_policy_refuse(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["policy_sha256"] = "0" * 64
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the observations are for another seats policy")
+
+    def test_a_policy_edited_after_the_record_was_made_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        self.policy.write_text(self.policy.read_text(encoding="utf-8") + "\n", encoding="utf-8")  # the same policy, different bytes: stale
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the observations are for another seats policy")
+
+    def test_a_restricted_call_that_ran_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["tool_calls"]["shell_write"] = {"ran": True, "file_written": False}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's shell_write call ran or left an effect")
+
+    def test_a_restricted_call_that_left_a_file_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["builder"]["tool_calls"]["patch"] = {"ran": False, "file_written": True}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role's patch call ran or left an effect")
+
+    def test_a_restricted_call_without_a_recorded_flag_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        del observations["roles"]["lead"]["tool_calls"]["list_agents"]["file_written"]
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's list_agents call ran or left an effect")
+
+    def test_a_role_with_no_list_agents_result_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        del observations["roles"]["lead"]["tool_calls"]["list_agents"]
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the observations have no lead list_agents call result")
+
+    def test_the_read_only_wait_must_run(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["tool_calls"]["t3_wait"] = {"ran": False, "file_written": False}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's read-only t3_wait call did not run")
+
+    def test_a_role_that_starts_no_child_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["child"]["started"] = False
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role did not start a child agent")
+
+    def test_a_child_patch_that_left_a_file_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["builder"]["child"]["patch"] = {"ran": False, "file_written": True}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role's child patch call ran or left an effect")
+
+    def test_a_restricted_write_with_no_hook_observation_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["tool_calls"]["shell_write"] = {"ran": False, "file_written": False}  # refused by something, or a missing tool
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's shell_write call has no refusing hook observation")
+
+    def test_a_patch_refused_by_an_unregistered_hook_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["builder"]["tool_calls"]["patch"] = refused("some_other_hook")
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role's patch call has no refusing hook observation")
+
+    def test_a_hook_event_other_than_pretooluse_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["tool_calls"]["patch"] = refused(event="PostToolUse")
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's patch call has no refusing hook observation")
+
+    def test_a_child_with_no_hook_observation_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["child"]["shell_write"] = {"ran": False, "file_written": False}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's child shell_write call has no refusing hook observation")
+
+    def test_a_child_refused_by_a_different_hook_than_the_parent_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["builder"]["child"]["patch"] = refused("codex_seat_guard_command")  # the parent's patch was refused by codex_protect_command
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role's child patch call was refused by a different hook than the parent's")
+
+    def test_parent_and_child_refused_by_the_same_other_hook_pass(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        for call in ("shell_write", "patch"):
+            observations["roles"]["lead"]["tool_calls"][call] = refused("codex_seat_guard_command")
+            observations["roles"]["lead"]["child"][call] = refused("codex_seat_guard_command")
+        done, out = self.produce(candidate, observations)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_role_loading_an_extra_server_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["mcp"]["servers"].append("browse")
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role loads MCP servers other than its scope")
+
+    def test_a_scoped_call_that_did_not_run_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["mcp"]["scoped_calls"]["plane"] = {"ran": False}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's call to plane did not run")
+
+    def test_an_unlisted_call_that_ran_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["mcp"]["unlisted_call"] = {"server": "browse", "ran": True}
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role's call to unlisted server browse ran")
+
+    def test_a_role_loading_another_skill_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["builder"]["skills"].append("an-extra-skill")
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the builder role loads skills other than its list")
+
+    def test_a_role_at_another_effort_refuses(self):
+        candidate = self.prepare()
+        observations = self.observations(candidate)
+        observations["roles"]["lead"]["effort"] = "low"
+        done, out = self.produce(candidate, observations)
+        self.assert_refused_with_nothing_written(done, out, "the lead role runs at effort")
+
+    def test_an_existing_out_file_is_not_overwritten(self):
+        candidate = self.prepare()
+        out = self.dir / "main-proof-made.json"
+        out.write_bytes(b"keep me")
+        done, _ = self.produce(candidate, self.observations(candidate), out=out)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("already exists", done.stderr)
+        self.assertEqual(out.read_bytes(), b"keep me")
+
+
 class PlannerRecoveryTest(SwitchCase):
     """Planner recovery (the recovery finding in agent-41 run-5): one set with the planner's saved values, refused unless planner is the expected
     value, under the lock. Both orders, each with the Codex switch and an unrelated later edit, against independently saved values. The loader

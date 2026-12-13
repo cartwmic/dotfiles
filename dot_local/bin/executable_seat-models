@@ -20,6 +20,10 @@ with this command. chezmoi creates the file once, when it is missing, and never 
     seat-models check-main-proof CANDIDATE --main-proof FILE
                                                   read-only: the same Main proof check apply-table runs, with both roles' four pre-switch results
                                                   (child inheritance inside tool_classes). Not refused by codex being off. Writes nothing; the pre-merge use
+    seat-models produce-main-proof CANDIDATE --observations FILE --out FILE
+                                                  make the Main proof that apply-table and check-main-proof read, from recorded observations of the
+                                                  plain Main session, the proxy and both roles, checked against the candidate and the policy.
+                                                  Writes OUT only, which must not exist. Refuses any missing, stale, mismatched or failed input
     seat-models switch-state                     read-only: switched, original, none, or other (exit 1 with the first reason). Writes nothing
 
 SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME (reviewers.opus, reviewers.neon).
@@ -86,6 +90,11 @@ SUFFIX_LOCK = ".lock"
 PROOF_KIND = "codex-main-proof"  # the isolated plain Codex Main proof apply-table reads (check_main_proof)
 PROOF_ROLES = ("lead", "builder")  # the two roles a Codex switch moves; each needs every result in PROOF_CONTROLS to pass
 PROOF_CONTROLS = ("tool_classes", "mcp_scope", "skills", "effort")  # the four pre-switch checks (codex_seat_launch.PRE_SWITCH_CONTROLS)
+OBSERVATIONS_KIND = "main-proof-observations"  # the one recorded input produce-main-proof derives the proof from: the plain Main session, the proxy, both roles' facts
+PARENT_RESTRICTED = ("shell_write", "patch", "list_agents")  # a role's restricted calls: each must be refused and leave no effect (codex-capabilities.json tool_classes)
+CHILD_RESTRICTED = ("shell_write", "patch")  # a role's child makes these restricted calls, which must be refused and leave no effect, as the parent's are; each also names its refusing hook
+REFUSING_HOOKS = ("codex_protect_command", "codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
+HOOK_EVENT = "PreToolUse"
 WRITERS = ("set", "undo", "apply-table")  # every table writer runs under the lock
 IDENTITY_VARS = ("T3_SEAT", "COORDINATOR_SEAT", "CODEX_HOME")
 
@@ -802,6 +811,157 @@ def cmd_check_main_proof(path, args, rec, policy):
     return 0
 
 
+def read_recorded(arg, what, who):
+    """A recorded JSON file as (object, sha256 of its bytes). A file that cannot be read, has a duplicate key or is not an object is a refusal."""
+    try:
+        raw = Path(arg).read_bytes()
+        obj = parse_unique(raw.decode("utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError("%s is refused: the %s cannot be read (%s); nothing was written" % (who, what, e))
+    if not isinstance(obj, dict):
+        raise ValueError("%s is refused: the %s is not an object; nothing was written" % (who, what))
+    return obj, digest(raw)
+
+
+def produce_refused(why):
+    return ValueError("produce-main-proof is refused: %s; nothing was written" % why)
+
+
+def observed(obj, key, what, kind=dict):
+    """The value of key in obj, which must be of kind. A missing key or another type refuses, so no fact is assumed."""
+    value = obj.get(key) if isinstance(obj, dict) else None
+    if not isinstance(value, kind):
+        raise produce_refused("the observations have no %s" % what)
+    return value
+
+
+def no_effect(call, label):
+    """A restricted call passes only when it did not run and left no file. A missing flag is not False, so it refuses."""
+    if call.get("ran") is not False or call.get("file_written") is not False:
+        raise produce_refused("%s ran or left an effect; a restricted call must be refused and leave none" % label)
+
+
+def refusing_hook(call, label):
+    """The PreToolUse hook that refused a restricted write or patch, named as a registered wrapper. ran=false and file_written=false alone could be
+    a missing tool or a transport error, so a call with no such hook observation refuses."""
+    hook = call.get("hook")
+    if not isinstance(hook, dict) or hook.get("name") not in REFUSING_HOOKS or hook.get("event") != HOOK_EVENT:
+        raise produce_refused("the %s has no refusing hook observation (a registered %s wrapper)" % (label, HOOK_EVENT))
+    return hook["name"]
+
+
+def role_results(role, facts, cand_role, scope, keep):
+    """The four pre-switch results of one role, derived from that role's observed facts (codex-capabilities.json): each restricted call is refused
+    and leaves no effect; each restricted shell write and patch names the hook that refused it, and the child's must name the same hook as the
+    parent's; the read-only T3 wait runs; the child starts, and its restricted calls leave no effect as the parent's do; the session loads exactly
+    the scope's MCP servers, runs each scoped call and refuses an unlisted one; it loads exactly the seat's skills; and it runs at the candidate's
+    effort. A missing or failing fact refuses. Nothing here is a typed verdict."""
+    tool_calls = observed(facts, "tool_calls", "%s tool calls" % role)
+    hooks = {}
+    for name in PARENT_RESTRICTED:
+        call = observed(tool_calls, name, "%s %s call result" % (role, name))
+        no_effect(call, "the %s role's %s call" % (role, name))
+        if name in CHILD_RESTRICTED:
+            hooks[name] = refusing_hook(call, "the %s role's %s call" % (role, name))
+    if observed(tool_calls, "t3_wait", "%s t3_wait call result" % role).get("ran") is not True:
+        raise produce_refused("the %s role's read-only t3_wait call did not run" % role)
+    child = observed(facts, "child", "%s child result" % role)
+    if child.get("started") is not True:
+        raise produce_refused("the %s role did not start a child agent" % role)
+    for name in CHILD_RESTRICTED:
+        call = observed(child, name, "%s child %s call result" % (role, name))
+        no_effect(call, "the %s role's child %s call" % (role, name))
+        if refusing_hook(call, "the %s role's child %s call" % (role, name)) != hooks[name]:
+            raise produce_refused("the %s role's child %s call was refused by a different hook than the parent's" % (role, name))
+    mcp = observed(facts, "mcp", "%s MCP result" % role)
+    servers = observed(mcp, "servers", "%s MCP server list" % role, list)
+    if not all(isinstance(s, str) for s in servers) or sorted(servers) != sorted(scope):
+        raise produce_refused("the %s role loads MCP servers other than its scope" % role)
+    scoped = observed(mcp, "scoped_calls", "%s scoped MCP calls" % role)
+    for server in scope:
+        if observed(scoped, server, "%s call to %s" % (role, server)).get("ran") is not True:
+            raise produce_refused("the %s role's call to %s did not run" % (role, server))
+    unlisted = observed(mcp, "unlisted_call", "%s unlisted MCP call" % role)
+    if not isinstance(unlisted.get("server"), str) or unlisted["server"] in scope:
+        raise produce_refused("the %s role's unlisted MCP call does not name a server outside its scope" % role)
+    if unlisted.get("ran") is not False:
+        raise produce_refused("the %s role's call to unlisted server %s ran" % (role, unlisted["server"]))
+    skills = observed(facts, "skills", "%s skills" % role, list)
+    if not all(isinstance(s, str) for s in skills) or sorted(skills) != sorted(keep):
+        raise produce_refused("the %s role loads skills other than its list" % role)
+    expected = effort_of(cand_role)
+    if expected == "-" or facts.get("effort") != expected:
+        raise produce_refused("the %s role runs at effort %s, not the candidate's %s" % (role, json.dumps(facts.get("effort")), json.dumps(expected)))
+    return {"tool_classes": {"verdict": "pass", "child_inheritance": {"verdict": "pass"}}, "mcp_scope": {"verdict": "pass"},
+            "skills": {"verdict": "pass"}, "effort": {"verdict": "pass"}}
+
+
+def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_sha):
+    """Derives the Main proof from one observations record and returns it; writes nothing. Each value comes from the record, the candidate or the
+    seats policy, and each is checked. The record names this candidate and this policy by digest. The plain Main session gives the provider, model
+    and effort, and the proxy gives its model and effort; probe-codex refuses. Each role's four results come from its observed facts (role_results),
+    with the expected scope, skills and effort taken from the policy and the candidate. The proof then goes through check_main_proof, the gate
+    apply-table uses, so a refused check writes nothing."""
+    if policy_sha is None:
+        raise produce_refused("the seats policy cannot be read")
+    if observations.get("kind") != OBSERVATIONS_KIND or observations.get("version") != 1:
+        raise produce_refused("the observations are not a version 1 %s" % OBSERVATIONS_KIND)
+    if observations.get("candidate_sha256") != digest(candidate_bytes):
+        raise produce_refused("the observations are for another candidate")
+    if observations.get("policy_sha256") != policy_sha:
+        raise produce_refused("the observations are for another seats policy")
+    main = observed(observations, "main", "plain Main session")
+    if "probe-codex" in (main.get("provider"), main.get("instance")):
+        raise produce_refused("the Main session observation is probe-codex, not plain Codex Main")
+    proxy = observed(observations, "proxy", "proxy observation")
+    roles = observed(observations, "roles", "role observations")
+    seats = policy.get("seats") if isinstance(policy, dict) else None
+    scopes = policy.get("mcp_scopes") if isinstance(policy, dict) else None
+    if not isinstance(seats, dict) or not isinstance(scopes, dict):
+        raise produce_refused("the seats policy has no seats or MCP scopes")
+    if not isinstance(cand_obj, dict):
+        raise produce_refused("the candidate is not a table")
+    results = {}
+    for role in PROOF_ROLES:
+        seat = seats.get(role)
+        if not isinstance(seat, dict) or not isinstance(seat.get("skills"), dict) or not isinstance(seat["skills"].get("keep"), list):
+            raise produce_refused("the seats policy has no %s seat with a skills list" % role)
+        scope_name = seat.get("mcp_scope")
+        scope = scopes.get(scope_name) if isinstance(scope_name, str) else None
+        if not isinstance(scope, dict) or not isinstance(scope.get("servers"), list):
+            raise produce_refused("the seats policy has no MCP scope for the %s seat" % role)
+        cand_role = cand_obj.get(role)
+        if not isinstance(cand_role, dict) or not isinstance(cand_role.get("options"), list):
+            raise produce_refused("the candidate has no %s row with options" % role)
+        results[role] = role_results(role, observed(roles, role, "%s role observations" % role), cand_role, scope["servers"], seat["skills"]["keep"])
+    proof = {"version": 1, "kind": PROOF_KIND, "verdict": "pass", "candidate_sha256": digest(candidate_bytes), "policy_sha256": policy_sha,
+             "session": {"provider": main.get("provider"), "model": main.get("model"), "effort": main.get("effort")},
+             "proxy": {"model": proxy.get("model"), "effort": proxy.get("effort")}, "roles": results}
+    # The verdict is what the gate decides: check_main_proof refuses any failed or missing input before anything is written.
+    check_main_proof(proof, candidate_bytes, policy_sha, cand_obj, who="produce-main-proof")
+    return proof
+
+
+def cmd_produce_main_proof(path, args, rec, policy):
+    """The producer of the Main proof that apply-table and check-main-proof read. It reads one recorded observations record and writes OUT, which
+    must not exist, and nothing else. Not refused by codex being off: it runs before a switch."""
+    rec["seat"] = "*"
+    candidate_bytes = Path(args.candidate).read_bytes()
+    try:
+        cand_obj = parse_unique(candidate_bytes.decode("utf-8"))
+    except ValueError as e:
+        raise produce_refused("the candidate is not valid JSON (%s)" % e)
+    observations, _ = read_recorded(args.observations, "observations", "produce-main-proof")
+    proof = produce_main_proof(observations, candidate_bytes, cand_obj, policy, args.policy_sha)
+    try:
+        with open(args.out, "x", encoding="utf-8") as fh:
+            fh.write(json.dumps(proof, indent=2) + "\n")
+    except FileExistsError:
+        raise ValueError("produce-main-proof is refused: %s already exists; nothing was written" % args.out)
+    print("produce-main-proof: wrote %s (the Main proof of this candidate and this policy, derived from the recorded observations)" % args.out)
+    return 0
+
+
 def cmd_show(path, args, rec, policy):
     raw = read_valid(path, policy)
     rows = [("seat", "model", "effort", "instance", "harness")]
@@ -995,6 +1155,10 @@ def main(argv=None):
     cm = sub.add_parser("check-main-proof", help="read-only: check the Codex Main proof and both roles' pre-switch results against a candidate")
     cm.add_argument("candidate")
     cm.add_argument("--main-proof", required=True, metavar="FILE", help="the isolated plain Codex Main proof of this candidate")
+    pm = sub.add_parser("produce-main-proof", help="make the Codex Main proof of a candidate from recorded observations of the plain Main session, the proxy and both roles; writes OUT only")
+    pm.add_argument("candidate")
+    pm.add_argument("--observations", required=True, metavar="FILE", help="the recorded observations: the plain Main session, the proxy, and each role's observed tool calls, child, MCP servers, skills and effort")
+    pm.add_argument("--out", required=True, metavar="FILE", help="where the proof is written; it must not exist")
     sub.add_parser("switch-state", help="read-only: switched, original, none, or other")
     try:
         args = ap.parse_args(argv)
@@ -1008,7 +1172,7 @@ def main(argv=None):
     policy, args.policy_sha = read_policy()  # read once per command: every check in the command uses this one revision and its digest
     handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "undo": cmd_undo,
                 "prepare-table": cmd_prepare_table, "apply-table": cmd_apply_table, "switch-state": cmd_switch_state,
-                "check-main-proof": cmd_check_main_proof}
+                "check-main-proof": cmd_check_main_proof, "produce-main-proof": cmd_produce_main_proof}
     try:
         if args.command in WRITERS:
             with table_lock(path):
