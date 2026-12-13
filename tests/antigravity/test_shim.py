@@ -128,6 +128,15 @@ class Shim(unittest.TestCase):
         self.assertIn("agy ran", self.calls.read_text())
         self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
 
+    def test_a_planner_seat_refuses_to_start_agy_when_the_bridge_exits_non_zero_and_logs_it(self):
+        (self.home / ".local/user_scripts/antigravity_bridge.py").write_text("import sys\nsys.exit(3)\n")
+        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
+        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
+        self.assertIn("refused", self.lines()[-1]["detail"])
+        self.assertEqual({l["profile"] for l in self.lines()}, {digest("agy-seat-planner")[:12]})
+
     def test_every_launch_is_one_line_naming_the_profile_so_launches_can_be_counted(self):
         profile = self.new_profile()
         for _ in range(3):
