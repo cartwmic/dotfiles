@@ -904,18 +904,20 @@ interface SliceRun {
 
 // What a reviewer hands back. T3 decodes the reply against `returns` and re-asks twice on a misfit; after that `agent.try` gives `failed`, and that is a blocker, never a pass.
 // The plan review, the diff review and the closeout review share one shape. `deferrals` are the findings the reviewer defers to an open Plane item (`key` is `PROJ-N`); only the diff review may use them.
-const ReviewReturns = Schema.Struct({
+const ReviewFields = {
   verdict: Schema.Literals(["pass", "fail"]),
   findings: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
-});
+};
+const ReviewReturns = Schema.Struct(ReviewFields);
 // Ordinary diff reviews only: the findings are an array, one item per finding, so a builder can answer each one (finding triage). Plan, adoption and closeout reviews keep ReviewReturns.
-const DiffReviewReturns = Schema.Struct({
+const DiffReviewFields = {
   verdict: Schema.Literals(["pass", "fail"]),
   findings: Schema.Array(Schema.String),
   notes: Schema.String,
   deferrals: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
-});
+};
+const DiffReviewReturns = Schema.Struct(DiffReviewFields);
 // The builder's answer to a diff review's findings (finding triage). One disposition per finding ref. Unused fields are empty strings.
 const TriageReturns = Schema.Struct({
   dispositions: Schema.Array(
@@ -1621,7 +1623,7 @@ workflow(
     // Ordinary diff reviews decode DiffReviewReturns: `findings` is an array, one string per blocking finding, and `notes` is a separate string.
     const DIFF_REPLY = "Reply with the structured result only: `verdict` (pass or fail); `findings`, an array with one string per blocking finding (what is wrong and why), empty when you pass and at least one when you fail; `notes` (anything else the builder should know that is not a finding; empty string if none); and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false) =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false, reassess = false) =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -1629,12 +1631,19 @@ workflow(
           title,
           brief: `Seat: Reviewer — ${r.label}\n${prompt}`,
           ...(worktreePath ? { workspace: { type: "existing_worktree", worktreePath } } : {}),
-          returns: diff ? DiffReviewReturns : ReviewReturns,
+          returns: reassess
+            ? Schema.Struct({ ...(diff ? DiffReviewFields : ReviewFields), simplerAlternative: Schema.String })
+            : diff ? DiffReviewReturns : ReviewReturns,
           interactionMode: "plan",
           timeout: lim.timeout,
         });
         yield* agentUsage(agentName, res);
-        const out = diff ? diffReviewedFrom(r.name, res) : reviewedFrom(r.name, res);
+        let out = diff ? diffReviewedFrom(r.name, res) : reviewedFrom(r.name, res);
+        if (reassess && res.outcome === "done" && out.verdict === "pass") {
+          const reason = (res.value as { simplerAlternative: string }).simplerAlternative?.trim();
+          if (reason) out.text += `\nSimplicity: ${reason}`;
+          else out = { name: r.name, verdict: "fail", failed: true, text: "VERDICT: FAIL\nMissing simplicity reassessment" };
+        }
         if (out.failed) {
           yield* step(
             `log-reviewer-failed-${agentName}`,
@@ -3336,6 +3345,27 @@ workflow(
         treeBase = base.snapshot;
       }
 
+      // Judge the whole change on every reviewed revision, including adoption. Only the reviewers can reject it.
+      const pragmatism = yield* step(
+        `pragmatism${sfx}`,
+        { returns: Schema.String },
+        Effect.gen(function* () {
+          const started = Date.now();
+          const stat = verify.diffStat.replace(/ [+-]+$/gm, "");
+          const summary = cutText(stat, 6000, "tail");
+          logInputCut(payload.name, "pragmatism-stat", 6000, summary, { head });
+          const result = yield* Effect.promise(() =>
+            runCommand(agentCheckBin(process.env.CHANGE_AGENT_CHECK_BIN), ["pragmatism"], {
+              timeout: 10_000,
+              input: JSON.stringify({ intent: `Bar: ${bar}\n${ownerIntentText || payload.goal}`, summary: summary.text }),
+            }));
+          const word = result.code === 0 ? result.stdout.trim() : "";
+          const outcome = word === "clear" || word === "reassess" ? word : "unavailable";
+          appendStageLog(payload.name, "pragmatism", outcome, Date.now() - started, { head });
+          return outcome;
+        }),
+      );
+      const reassess = pragmatism !== "clear";
       // Fresh-context diff review by every configured reviewer, against Owner Intent verbatim. The change passes only if all of them say PASS.
       const reviewMark = yield* markStageStart(`mark-review-start${sfx}`);
       const diffLim = stageLimit("diffReview");
@@ -3343,12 +3373,13 @@ workflow(
       const reviewPrompt =
         `${reviewHeader("Diff", diffLim)}\n` +
         `Goal: ${payload.goal}\n\n` +
+        (reassess ? `Pragmatism check: ${pragmatism}. Independently reassess the whole diff against the original need. Include a nonblank simplerAlternative field naming the smallest alternative and the concrete requirement or observed failure that rules it out, or identify removable machinery in findings. The score alone is never a finding.\n` : "") +
         `Diff stat in worktree ${workDir}:\n${verify.diffStat}\n\n` +
         `Inspect the git diff in ${workDir} (git -C ${workDir} diff ${baseSha}..HEAD). Do not edit files. ${isAdopt ? STRUCTURED_REPLY : DIFF_REPLY} A finding you defer instead of requiring a fix goes in \`deferrals\` and reads exactly \`DEFER (PROJ-N): what is deferred\` (\`key\` PROJ-N, \`text\` what is deferred), where PROJ-N is an open Plane work item.${reviewEarlier}`;
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt, reassess)),
       );
       reviewCount += 1;
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
