@@ -529,6 +529,22 @@ class HomeVariables(ProtectCase):
     def test_a_computed_path_read_passes(self):
         self.assert_allowed(self.shell('cat "$DIR/out"'))
 
+    def test_a_home_variable_then_a_computed_name_passes(self):
+        # The literal prefix is the home itself. It names no protected path: only a protected root beneath home is judged.
+        self.assert_allowed(self.shell('mkdir -p "$HOME/$DIR/out"'))
+
+    def test_a_tilde_then_a_computed_name_passes(self):
+        self.assert_allowed(self.shell('mkdir -p ~/$DIR/out'))
+
+    def test_a_root_prefix_then_a_computed_name_passes(self):
+        self.assert_allowed(self.shell('mkdir -p "/$DIR/out"'))
+
+    def test_a_dot_prefix_then_a_computed_name_passes_from_home(self):
+        self.assert_allowed(self.shell('mkdir -p "./$DIR/out"', cwd=self.home))
+
+    def test_a_computed_prefix_under_the_seat_table_folder_is_refused(self):
+        self.assert_refused(self.shell('mkdir -p "$HOME/.config/agent-harness/$X"'), "codex_shell_boundary")
+
     def test_a_substitution_beside_a_named_protected_target_is_refused(self):
         # The old substitution-plus-slash clause is gone. This case is refused by the named target, not by the clause.
         self.assert_refused(self.shell('echo "$(date)" > "$HOME/.config/agent-harness/seat-models.json"'), "codex_shell_boundary")

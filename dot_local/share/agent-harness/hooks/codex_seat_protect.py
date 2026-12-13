@@ -223,6 +223,13 @@ def _path_mentions(word, cwd, home, locs):
     return protected(path, home, locs)
 
 
+def _home_or_above(path, home):
+    """True when path is the home or one of its ancestors, including the root. Every protected root lies beneath the home, so such a prefix
+    would match all of them while naming none of them."""
+    home = os.path.normpath(home)
+    return path == home or home.startswith(os.path.join(path, ""))
+
+
 def _prefix_names_protected(word, cwd, home, locs):
     """A computed word ($ or a backtick) with a slash names a protected path when the literal text before its first computed character is
     inside a protected tree, or leads into a protected root or the seat table's file. A word with no literal text before its first computed
@@ -235,6 +242,8 @@ def _prefix_names_protected(word, cwd, home, locs):
     path = os.path.normpath(_absolute(prefix, cwd))
     if any(_seat_io().inside(path, tree) for tree in locs["trees"]):
         return True
+    if _home_or_above(path, home):  # the home, its ancestors and / are not compared below; roots beneath home still are
+        return False
     roots = locs["exact"] | locs["trees"] | {os.path.join(d, TABLE_NAME) for d in locs["table"]}
     return any(root.startswith(path) for root in roots)
 
