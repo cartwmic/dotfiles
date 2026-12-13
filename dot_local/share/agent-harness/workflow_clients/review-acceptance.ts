@@ -193,3 +193,72 @@ function answerProblem(reply: unknown, mode: string): string | null {
   if (!nonblank(a.reason)) return "a follow-up needs a reason";
   return null;
 }
+
+/**
+ * Whether every expected reviewer gave exactly one usable reply: the execution-completeness check for one review round. Pure: no I/O, it never
+ * mutates its inputs and it never throws on plain data. Consumers are the review stages and #1810, which call it before they count a round.
+ * It makes no verdict decision: a genuine negative review with `failed: false` is a reply, not a failure. The caller decodes each stage result and
+ * sets `failed`; the helper never builds the expected list from the replies and never infers completion from their count, empty responses or a
+ * missing flag.
+ *
+ * Inputs: `expectedNames` is the run's seat-snapshot reviewer names. `replies` holds one already-decoded result per entry, `{ name, failed }`, where
+ * `failed` is the caller's value; other fields are ignored.
+ * Rules:
+ * 1. An invalid expected list (not an array, empty, or an entry that is not a string or is blank after trim) returns
+ *    { ok: false, missing: [], duplicate: [], unexpected: [], failed: [] } whatever the replies are.
+ * 2. Names match exactly. trim() is used only to test for a blank name.
+ * 3. A name repeated in the expected list goes into `duplicate`; the rest of the check runs on the unique names.
+ * 4. A reply that is not a non-null object, or whose name is not a nonblank string, goes into `unexpected` as the positional marker `reply[<i>]`,
+ *    where i is its index in the replies. It satisfies no name and its `failed` is not read. A valid reply named `reply[<i>]` and such a marker
+ *    become one entry, because every list holds unique names.
+ * 5. A valid reply name repeated among the replies goes into `duplicate`.
+ * 6. `missing`: the unique expected names that no valid reply carries.
+ * 7. `unexpected`: the valid reply names that are not expected, plus the markers of rule 4.
+ * 8. `failed`: each valid reply name, expected or not, with at least one reply whose `failed` is not the boolean false.
+ * 9. `ok` is true only when the expected list is valid and all four lists are empty.
+ * Every list is unique and sorted with the default sort (code-unit order). Lookups use Map and Set only, so names such as `constructor` are plain names.
+ * Consumers: a stage calls this for its roster; the roster is the one the run saved, not one the replies imply.
+ */
+export function rosterRoundCheck(
+  replies: ReadonlyArray<{ name: string; failed?: unknown }>,
+  expectedNames: readonly string[],
+): { ok: boolean; missing: string[]; duplicate: string[]; unexpected: string[]; failed: string[] } {
+  const orderNames = (names: Iterable<string>): string[] => [...names].sort();
+  if (!Array.isArray(expectedNames) || expectedNames.length === 0 || expectedNames.some((n) => typeof n !== "string" || n.trim() === "")) {
+    return { ok: false, missing: [], duplicate: [], unexpected: [], failed: [] };
+  }
+  const expected = new Set<string>();
+  const duplicateNames = new Set<string>();
+  for (const name of expectedNames) {
+    if (expected.has(name)) duplicateNames.add(name);
+    expected.add(name);
+  }
+  const seen = new Map<string, number>();
+  const failedBy = new Map<string, boolean>();
+  const unexpectedNames = new Set<string>();
+  const replyList: unknown[] = Array.isArray(replies) ? replies : [];
+  for (let i = 0; i < replyList.length; i++) {
+    const reply: any = replyList[i];
+    const name = reply !== null && typeof reply === "object" && typeof reply.name === "string" && reply.name.trim() !== "" ? reply.name : null;
+    if (name === null) {
+      unexpectedNames.add(`reply[${i}]`);
+      continue;
+    }
+    const count = seen.get(name) ?? 0;
+    if (count > 0) duplicateNames.add(name);
+    seen.set(name, count + 1);
+    if (!expected.has(name)) unexpectedNames.add(name);
+    failedBy.set(name, (failedBy.get(name) ?? false) || reply.failed !== false);
+  }
+  const missing = new Set<string>();
+  for (const name of expectedNames) if (!seen.has(name)) missing.add(name);
+  const failedNames = [...failedBy.keys()].filter((name) => failedBy.get(name) === true);
+  const result = {
+    missing: orderNames(missing),
+    duplicate: orderNames(duplicateNames),
+    unexpected: orderNames(unexpectedNames),
+    failed: orderNames(failedNames),
+  };
+  const ok = result.missing.length === 0 && result.duplicate.length === 0 && result.unexpected.length === 0 && result.failed.length === 0;
+  return { ok, ...result };
+}
