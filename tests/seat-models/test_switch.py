@@ -859,6 +859,31 @@ class MainProofTest(SwitchCase):
         proof = self.roles_proof(candidate, lambda roles: roles["builder"].pop("session"))
         self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "builder role session has no observed session facts")
 
+    def shared_id_proof(self, candidate, mutate):
+        """SYNTHETIC: the Main proof of this candidate with one session id changed by mutate (the whole proof is passed). Every other field still passes."""
+        proof = json.loads(self.make_proof(candidate).read_text(encoding="utf-8"))
+        mutate(proof)
+        path = self.dir / ("shared-id-proof-%d.json" % self.proofs)
+        path.write_text(json.dumps(proof, indent=2), encoding="utf-8")
+        return path
+
+    def test_sessions_that_share_one_session_id_are_refused_and_nothing_is_written(self):
+        candidate = self.prepare()
+        cases = {
+            "the builder reuses the lead's id": lambda p: p["roles"]["builder"]["session"].update(session_id="synthetic-lead-session"),
+            "the plain Main session reuses the lead's id": lambda p: p["session"].update(session_id="synthetic-lead-session"),
+            "the plain Main session reuses the builder's id": lambda p: p["session"].update(session_id="synthetic-builder-session"),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(case=label):
+                proof = self.shared_id_proof(candidate, mutate)
+                self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "gives one session id to more than one of the plain Main session")
+                before = self.folder_without_log()
+                done = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(proof))
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("check-main-proof is refused: the Main proof gives one session id to more than one", done.stderr)
+                self.assertEqual(self.folder_without_log(), before, "a refused pre-merge check writes nothing")
+
     def test_the_pre_merge_check_refuses_a_role_session_on_another_instance_and_writes_nothing(self):
         candidate = self.prepare()
         proof = self.roles_proof(candidate, lambda roles: roles["lead"]["session"].update(provider="seat-builder-codex"))
@@ -1042,6 +1067,29 @@ class ProduceMainProofTest(SwitchCase):
                 self.session_record(observations, who)["provider"] = "probe-codex"
                 done, out = self.produce(candidate, observations)
                 self.assert_refused_with_nothing_written(done, out, "%s is probe-codex, not its candidate instance %s" % (subject, instance))
+
+    def test_a_named_instance_that_is_probe_codex_or_not_the_provider_refuses_for_each_session(self):
+        """A record that names an instance must name the provider the session ran on, and probe-codex never passes. The contradiction refuses
+        before the session's fields are copied, so it cannot be dropped and pass."""
+        candidate = self.prepare()
+        for who, subject, _instance in self.SESSIONS:
+            for named in ("probe-codex", "some-other-codex"):
+                with self.subTest(session=who, named=named):
+                    observations = self.observations(candidate)
+                    record = self.session_record(observations, who)
+                    record["instance"] = named
+                    done, out = self.produce(candidate, observations)
+                    self.assert_refused_with_nothing_written(done, out, '%s names instance "%s" on provider "%s"' % (subject, named, record["provider"]))
+
+    def test_sessions_that_share_one_session_id_refuse_on_produce_with_nothing_written(self):
+        candidate = self.prepare()
+        cases = (("builder", "lead"), ("main", "lead"), ("main", "builder"))  # (session that takes the id, session whose id it takes)
+        for taker, owner in cases:
+            with self.subTest(taker=taker, owner=owner):
+                observations = self.observations(candidate)
+                self.session_record(observations, taker)["session_id"] = self.session_record(observations, owner)["session_id"]
+                done, out = self.produce(candidate, observations)
+                self.assert_refused_with_nothing_written(done, out, "gives one session id to more than one of the plain Main session")
 
     def test_a_main_session_on_another_provider_refuses(self):
         candidate = self.prepare()

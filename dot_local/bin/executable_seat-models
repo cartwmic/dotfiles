@@ -805,7 +805,8 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
     """apply-table's gate on plain Codex Main, and the pre-merge check (check-main-proof, the same function). Read only: nothing is launched and
     nothing is written here. The proof must be a version 1 codex-main-proof that names this candidate and this seats policy, records a pass,
     shows, for the plain Main session and for each role in PROOF_ROLES, the session's id, its candidate instance, model and effort, and records a pass for each role on
-    each result in PROOF_CONTROLS, with child inheritance passing inside tool_classes. Each refusal is a ValueError, raised before any write."""
+    each result in PROOF_CONTROLS, with child inheritance passing inside tool_classes. The three session ids must all differ. Each refusal is a ValueError,
+    raised before any write."""
     def refused(why):
         return ValueError("%s is refused: the Main proof %s; nothing was written" % (who, why))
 
@@ -849,6 +850,9 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
         problem = session_problem(results.get("session"), cand_obj[role], cand_obj[role].get("instanceId"), "%s role session" % role)
         if problem:  # each role's session runs on its own candidate instance, at its own model and effort
             raise ValueError("%s is refused: the Main proof%s; nothing was written" % (who, problem))
+    ids = [proof["session"]["session_id"]] + [roles[role]["session"]["session_id"] for role in PROOF_ROLES]
+    if len(set(ids)) != len(ids):  # the plain Main session, the lead and the builder are separate sessions: no two may share a session id
+        raise refused("gives one session id to more than one of the plain Main session, the lead role and the builder role; each must be a separate session")
 
 
 def cmd_check_main_proof(path, args, rec, policy):
@@ -950,9 +954,15 @@ def role_results(role, facts, cand_role, scope, keep):
             "skills": {"verdict": "pass"}, "effort": {"verdict": "pass"}}
 
 
-def session_copy(obj):
-    """The four observed facts of one session (SESSION_FACTS), copied from the record. A fact the record lacks is None, and the gate refuses it:
-    nothing is assumed, and no proxy value is used."""
+def session_copy(obj, subject):
+    """The four observed facts of one session (SESSION_FACTS), copied from the record. Contradictory evidence refuses before any field is dropped: an
+    instance the record names must be the provider it ran on, and probe-codex never passes. A fact the record lacks is None, and the gate refuses it.
+    Nothing is assumed, and no proxy value is used."""
+    if "instance" in obj:
+        instance, provider = obj["instance"], obj.get("provider")
+        if instance == "probe-codex" or instance != provider:
+            raise produce_refused("the %s names instance %s on provider %s; a named instance must be the provider it ran on, and probe-codex never passes"
+                                  % (subject, json.dumps(instance), json.dumps(provider)))
     return {key: obj.get(key) for key in SESSION_FACTS}
 
 
@@ -991,9 +1001,9 @@ def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_s
             raise produce_refused("the candidate has no %s row with options" % role)
         facts = observed(roles, role, "%s role observations" % role)
         results[role] = role_results(role, facts, cand_role, scope["servers"], seat["skills"]["keep"])
-        results[role]["session"] = session_copy(facts)
+        results[role]["session"] = session_copy(facts, "%s role session" % role)
     proof = {"version": 1, "kind": PROOF_KIND, "verdict": "pass", "candidate_sha256": digest(candidate_bytes), "policy_sha256": policy_sha,
-             "session": session_copy(main), "roles": results}
+             "session": session_copy(main, "plain Main session"), "roles": results}
     # The verdict is what the gate decides: check_main_proof refuses any failed or missing input before anything is written.
     check_main_proof(proof, candidate_bytes, policy_sha, cand_obj, who="produce-main-proof")
     return proof
