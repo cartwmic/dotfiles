@@ -1,0 +1,925 @@
+"""seat-models switch (AGENT-41 run 4, Slice 5): prepare-table, apply-table, undo of a pending switch, switch-state, the lock and the missing-table refusal.
+
+Every test runs the command on a scratch table, a scratch policy with codex on (unless a test names the shipped policy), and stub launchers
+in a scratch folder. No test reaches the installed launchers, the real log or the real table. SEAT_MODELS_CMD names another copy of the
+command (the red run uses the HEAD copy); the default is this worktree's command.
+"""
+import base64
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_seat_models import HAS_NODE, loader_says  # the workflow loader's answer for a table, as the shared corpus asks it
+
+REPO = Path(__file__).resolve().parents[2]
+CLI = Path(os.environ.get("SEAT_MODELS_CMD") or REPO / "dot_local/bin/executable_seat-models")
+# The switch tests start from the live personal shape (main on codex, reviewers neon then opus). The seed fixture stays as test_seed and
+# test_seat_models use it; it is not changed here.
+SWITCH_FIXTURE = Path(__file__).resolve().parent / "fixtures/switch-seat-models.json"
+SHIPPED_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
+LOADER = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"  # the workflow loader: its answer is what the dispatch checks read
+# The reviewed replacement entries, written out here so a change to the command's copy fails a test.
+REVIEWED = {
+    "lead": {"label": "GPT 6.3 Astra high (via Codex)", "instanceId": "seat-lead-codex", "model": "gpt-6.3-astra",
+             "options": [{"id": "reasoningEffort", "value": "high"}]},
+    "builder": {"label": "GPT 6.3 Astra high (via Codex)", "instanceId": "seat-builder-codex", "model": "gpt-6.3-astra",
+                "options": [{"id": "reasoningEffort", "value": "high"}]},
+}
+LEAD_LABEL = REVIEWED["lead"]["label"]
+ROW_KEYS = ["id", "utc", "action", "seat", "from", "to", "outcome", "reason", "exit", "duration_ms"]
+
+
+def codex_policy(path):
+    """The shipped policy with codex switched on, as adapter_on('codex') does in test_seat_models.py."""
+    policy = json.loads(SHIPPED_POLICY.read_text(encoding="utf-8"))
+    policy["t3_adapters"]["codex"]["enabled"] = True
+    path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
+
+
+def write_launchers(folder, lead_rc=0, builder_rc=0):
+    """Stub route checks. Each one appends its name, arguments and identity variables to launch.log. It refuses (exit 9) unless it gets exactly
+    the argument --check, and (exit 8) unless T3_SEAT and COORDINATOR_SEAT name its seat and CODEX_HOME is that seat's home under HOME. Then it
+    exits with its code."""
+    folder.mkdir(parents=True, exist_ok=True)
+    log = folder / "launch.log"
+    for seat, rc in (("lead", lead_rc), ("builder", builder_rc)):
+        name = "codex-seat-launch-" + seat
+        body = (
+            '#!/bin/sh\n'
+            'echo "%(name)s $* T3_SEAT=$T3_SEAT COORDINATOR_SEAT=$COORDINATOR_SEAT CODEX_HOME=$CODEX_HOME" >> "%(log)s"\n'
+            'if [ $# -ne 1 ] || [ "$1" != "--check" ]; then echo "%(name)s: wrong arguments" >&2; exit 9; fi\n'
+            'if [ "$T3_SEAT" != "%(seat)s" ] || [ "$COORDINATOR_SEAT" != "%(seat)s" ] || [ "$CODEX_HOME" != "$HOME/.t3/codex-seats/%(seat)s" ]; then\n'
+            '  echo "%(name)s: wrong identity" >&2; exit 8\n'
+            'fi\n'
+            '[ %(rc)d -eq 0 ] || { echo "%(name)s: not ready" >&2; exit %(rc)d; }\n'
+            'exit 0\n'
+        ) % {"name": name, "log": log, "seat": seat, "rc": rc}
+        exe = folder / name
+        exe.write_text(body, encoding="utf-8")
+        exe.chmod(0o755)
+
+
+def value_bounds(text, key):
+    """(start, end) of the top-level value of key in text: the characters a splice may change."""
+    m = re.search(r'"%s"\s*:\s*' % re.escape(key), text)
+    _, end = json.JSONDecoder().raw_decode(text, m.end())
+    return m.end(), end
+
+
+def load_cli():
+    """The command as a module, for the in-process tests (its file name has a dash, so it is loaded by path)."""
+    loader = importlib.machinery.SourceFileLoader("seat_models_cli", str(CLI))
+    spec = importlib.util.spec_from_loader("seat_models_cli", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class SwitchCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.file = self.dir / "seat-models.json"
+        shutil.copy(SWITCH_FIXTURE, self.file)
+        self.file.chmod(0o640)  # a mode the switch must keep
+        self.original = self.file.read_bytes()
+        self.policy = self.dir / "seats.json"
+        codex_policy(self.policy)
+        self.home = self.dir / "home"  # production finds the route checks in HOME/.local/bin; a scratch HOME holds stubs only
+        self.launch_dir = self.home / ".local" / "bin"
+        write_launchers(self.launch_dir)
+        self.launch_log = self.launch_dir / "launch.log"
+        self.log = self.dir / "seat-models.jsonl"
+
+    def run_cli(self, *args, policy=None, extra=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SEAT_MODELS_") and k not in ("SEATS_POLICY_PATH", "XDG_STATE_HOME")}
+        env.update({"SEAT_MODELS_PATH": str(self.file), "SEAT_MODELS_LOG": str(self.log), "SEATS_POLICY_PATH": str(policy or self.policy),
+                    "HOME": str(self.home)})
+        for k, v in (extra or {}).items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        return subprocess.run(["python3", str(CLI), *args], capture_output=True, text=True, env=env)
+
+    def prepare(self):
+        """A new candidate file each call: prepare-table never replaces an existing file."""
+        self.candidates = getattr(self, "candidates", 0) + 1
+        out = self.dir / ("candidate-%d.json" % self.candidates)
+        done = self.run_cli("prepare-table", str(out))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return out
+
+    def apply(self, policy=None, extra=None):
+        return self.apply_file(self.prepare(), policy=policy, extra=extra)
+
+    def apply_file(self, candidate, policy=None, extra=None, proof_file=None):
+        """apply-table with a synthetic Main proof of this candidate (or the proof file given)."""
+        proof = proof_file if proof_file is not None else self.make_proof(candidate, policy)
+        return self.run_cli("apply-table", str(candidate), "--main-proof", str(proof), policy=policy, extra=extra)
+
+    def make_proof(self, candidate, policy=None, **changes):
+        """SYNTHETIC offline evidence of the Codex Main proof for this candidate: its own digests, a pass, and the candidate's main model and effort
+        as both the session and the proxy saw them. changes replace fields. Nothing is launched and no provider is called."""
+        candidate_bytes = Path(candidate).read_bytes()
+        main = json.loads(candidate_bytes)["main"]
+        seen = {"model": main["model"], "effort": main["options"][0]["value"]}
+        proof = {"version": 1, "kind": "codex-main-proof", "verdict": "pass",
+                 "evidence": "SYNTHETIC offline test evidence: not a live run and not a provider result",
+                 "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+                 "policy_sha256": hashlib.sha256((policy or self.policy).read_bytes()).hexdigest(),
+                 "session": dict(seen, provider="codex"), "proxy": dict(seen)}
+        proof.update(changes)
+        self.proofs = getattr(self, "proofs", 0) + 1
+        path = self.dir / ("proof-%d.json" % self.proofs)
+        path.write_text(json.dumps(proof, indent=2), encoding="utf-8")
+        return path
+
+    def folder_without_log(self):
+        """Every file in the scratch folder except the log: what a writer may change."""
+        return {k: v for k, v in self.snapshot_of_folder().items() if k != "seat-models.jsonl"}
+
+    def proof_and_policy_sha(self, candidate):
+        """The parsed synthetic proof of this candidate and the digest of the policy file, for the in-process calls to apply_table."""
+        proof = json.loads(self.make_proof(candidate).read_text(encoding="utf-8"))
+        return proof, hashlib.sha256(self.policy.read_bytes()).hexdigest()
+
+    def rows(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def snapshot_of_folder(self):
+        """Every file in the scratch folder, by name, except the lock file (switch-state and writers create it; it holds no table bytes)."""
+        return {p.name: p.read_bytes() for p in self.dir.iterdir() if p.is_file() and not p.name.endswith(".lock")}
+
+    def set_scout_label(self, label):
+        scout = json.loads(SWITCH_FIXTURE.read_text(encoding="utf-8"))["scout"]
+        return self.run_cli("set", "scout", "--model", scout["model"], "--instance", scout["instanceId"],
+                            "--effort", scout["options"][0]["value"], "--label", label)
+
+    def snapshot_path(self):
+        return self.dir / "seat-models.json.switch-orig"
+
+
+class PrepareAndApplyTest(SwitchCase):
+    def test_prepare_table_writes_the_two_row_candidate_and_leaves_the_table_alone(self):
+        out = self.dir / "candidate.json"
+        done = self.run_cli("prepare-table", str(out))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        candidate = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual({k: candidate[k] for k in REVIEWED}, REVIEWED)
+        original = json.loads(self.original)
+        self.assertEqual({k: v for k, v in candidate.items() if k not in REVIEWED}, {k: v for k, v in original.items() if k not in REVIEWED})
+        self.assertEqual(oct(out.stat().st_mode & 0o777), "0o600")
+        again = self.run_cli("prepare-table", str(out))  # never replaces an existing candidate
+        self.assertNotEqual(again.returncode, 0)
+
+    def test_prepare_and_apply_are_refused_while_codex_is_off(self):
+        done = self.run_cli("prepare-table", str(self.dir / "c.json"), policy=SHIPPED_POLICY)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("codex is off", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        applied = self.apply(policy=SHIPPED_POLICY)
+        self.assertEqual(applied.returncode, 1, applied.stdout)
+        self.assertIn("codex is off", applied.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertFalse(self.snapshot_path().exists())
+
+    def test_apply_switches_lead_and_builder_keeps_the_original_and_the_mode(self):
+        candidate_path = self.prepare()
+        candidate = candidate_path.read_bytes()
+        done = self.apply_file(candidate_path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.file.read_bytes(), candidate)
+        self.assertEqual(oct(self.file.stat().st_mode & 0o777), "0o640")
+        snap = self.snapshot_path()
+        self.assertEqual(oct(snap.stat().st_mode & 0o777), "0o400")
+        envelope = json.loads(snap.read_text(encoding="utf-8"))
+        self.assertEqual(envelope["kind"], "switch-original")
+        kept = base64.b64decode(envelope["bytes_b64"])
+        self.assertEqual(kept, self.original)
+        self.assertEqual(envelope["sha256"], hashlib.sha256(self.original).hexdigest())
+        self.assertFalse((self.dir / "seat-models.json.bak").exists(), "apply writes one snapshot and no backup of it")
+        state = self.run_cli("switch-state")
+        self.assertEqual(state.returncode, 0, state.stderr)
+        self.assertIn("switched", state.stdout)
+
+    def test_a_candidate_that_changes_anything_else_is_refused(self):
+        candidate = json.loads(self.prepare().read_text(encoding="utf-8"))
+        candidate["scout"]["label"] = "Changed by hand"
+        bad = self.dir / "bad.json"
+        bad.write_text(json.dumps(candidate, indent=2), encoding="utf-8")
+        done = self.apply_file(bad)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the candidate changes scout, outside the two switched rows", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertFalse(self.snapshot_path().exists())
+
+    def test_a_candidate_whose_lead_row_is_not_the_reviewed_entry_is_refused(self):
+        candidate = json.loads(self.prepare().read_text(encoding="utf-8"))
+        candidate["lead"]["model"] = "claude-sonnet-5-5"
+        bad = self.dir / "bad.json"
+        bad.write_text(json.dumps(candidate, indent=2), encoding="utf-8")
+        done = self.apply_file(bad)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the candidate's lead row is not the reviewed entry", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_a_candidate_with_a_duplicate_key_is_refused(self):
+        bad = self.dir / "dup.json"
+        bad.write_text('{"version": 1, "version": 1}', encoding="utf-8")
+        done = self.run_cli("apply-table", str(bad))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("duplicate key version", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_a_repeat_apply_preflights_again_and_keeps_the_first_snapshot(self):
+        self.assertEqual(self.apply().returncode, 0)
+        first = self.snapshot_path().read_bytes()
+        calls_before = len(self.launch_log.read_text().splitlines())
+        again = self.apply_file(self.prepare())
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("already switched", again.stdout)
+        self.assertEqual(self.snapshot_path().read_bytes(), first)
+        self.assertEqual(len(self.launch_log.read_text().splitlines()), calls_before + 2, "both route checks must run again")
+
+    def test_a_route_that_is_missing_or_not_ready_refuses_before_anything_is_written(self):
+        (self.launch_dir / "codex-seat-launch-lead").unlink()
+        done = self.apply()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the lead route is not ready", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertFalse(self.snapshot_path().exists())
+        self.assertFalse((self.dir / "seat-models.json.bak").exists())
+
+        write_launchers(self.launch_dir, builder_rc=1)
+        done = self.apply()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the builder route is not ready", done.stderr)
+        self.assertIn("exit 1", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_a_route_check_that_times_out_refuses(self):
+        module = load_cli()
+        write_launchers(self.launch_dir)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(module.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex-seat-launch-lead", 120)):
+            with self.assertRaises(ValueError) as cm:
+                module.real_check_routes()
+        self.assertIn("timed out after 120 s", str(cm.exception))
+
+    def test_a_switch_pending_refuses_a_table_that_is_neither_original_nor_candidate(self):
+        self.assertEqual(self.apply().returncode, 0)
+        lead = json.loads(self.file.read_text(encoding="utf-8"))
+        lead["lead"]["label"] = "Hand edit"
+        self.file.write_text(json.dumps(lead, indent=2), encoding="utf-8")
+        done = self.apply_file(self.prepare())
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("neither its original nor the candidate: undo first", done.stderr)
+
+    def test_a_garbage_snapshot_from_an_interrupted_publish_refuses_the_apply(self):
+        self.snapshot_path().write_text("{ partial", encoding="utf-8")
+        done = self.apply()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("switch-orig cannot be read", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+
+class UndoTest(SwitchCase):
+    def test_undo_restores_the_exact_original_bytes_when_nothing_else_changed(self):
+        self.assertEqual(self.apply().returncode, 0)
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertFalse(self.snapshot_path().exists())
+        self.assertFalse((self.dir / "seat-models.json.bak").exists(), "the apply's backup must leave the swap path")
+        undone = self.dir / "seat-models.json.switch-orig.undone"
+        self.assertEqual(oct(undone.stat().st_mode & 0o777), "0o400")
+        row = self.rows()[-1]
+        self.assertEqual((row["action"], row["seat"], row["outcome"], row["reason"]), ("undo", "*", "ok", "switch-undo"))
+        self.assertEqual(row["exit"], 0)
+
+    def test_undo_restores_only_the_two_rows_after_an_unrelated_edit_and_a_hand_edit(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.set_scout_label("Edited scout label").returncode, 0)
+        text = self.file.read_text(encoding="utf-8")
+        self.assertIn(LEAD_LABEL, text)
+        self.file.write_text(text.replace(LEAD_LABEL, "Hand edit", 1), encoding="utf-8")
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        restored = json.loads(self.file.read_text(encoding="utf-8"))
+        original = json.loads(self.original)
+        self.assertEqual(restored["lead"], original["lead"])
+        self.assertEqual(restored["builder"], original["builder"])
+        self.assertEqual(restored["scout"]["label"], "Edited scout label", "the unrelated edit must be kept")
+
+    def test_undo_works_with_codex_off(self):
+        self.assertEqual(self.apply().returncode, 0)
+        done = self.run_cli("undo", policy=SHIPPED_POLICY)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_a_second_undo_refuses_with_would_reapply_switch(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        again = self.run_cli("undo")
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("would-reapply-switch", again.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        row = self.rows()[-1]
+        self.assertEqual(row["outcome"], "refused")
+        self.assertIn("would-reapply-switch", row["reason"])
+
+    def test_a_backup_holding_codex_routes_is_refused_even_with_codex_off(self):
+        candidate = self.prepare()
+        (self.dir / "seat-models.json.bak").write_bytes(candidate.read_bytes())
+        done = self.run_cli("undo", policy=SHIPPED_POLICY)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("would-reapply-switch: the backup holds Codex routes", done.stderr)
+        self.assertNotIn("not a route", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertEqual((self.dir / "seat-models.json.bak").read_bytes(), candidate.read_bytes())
+
+    def test_a_second_complete_cycle_applies_and_restores_again(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertTrue(self.snapshot_path().exists())
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        retired = sorted(p.name for p in self.dir.iterdir() if ".switch-orig.undone" in p.name)
+        self.assertEqual(retired, ["seat-models.json.switch-orig.undone"], "the second undo replaces the first retired record")
+
+    def test_a_missing_table_is_refused_by_undo_and_switch_state_and_the_snapshot_is_kept(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.file.unlink()
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("is missing: escalate", done.stderr)
+        self.assertTrue(self.snapshot_path().exists())
+        self.assertFalse(self.file.exists(), "a refused undo writes no table")
+        self.assertEqual(self.run_cli("switch-state").returncode, 1)
+
+
+class SwitchStateTest(SwitchCase):
+    def test_none_before_any_switch(self):
+        done = self.run_cli("switch-state")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("switch state: none", done.stdout)
+
+    def test_switched_after_apply(self):
+        self.assertEqual(self.apply().returncode, 0)
+        done = self.run_cli("switch-state")
+        self.assertEqual((done.returncode, "switched" in done.stdout), (0, True))
+
+    def test_original_after_undo(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        done = self.run_cli("switch-state")
+        self.assertEqual((done.returncode, "original" in done.stdout), (0, True), done.stdout + done.stderr)
+
+    def test_other_when_managed_routes_have_no_snapshot(self):
+        self.file.write_text(self.prepare().read_text(encoding="utf-8"), encoding="utf-8")
+        done = self.run_cli("switch-state")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("switch state is other", done.stderr)
+        self.assertIn("no switch snapshot is pending", done.stderr)
+
+    def test_other_when_the_pending_snapshot_is_invalid(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.snapshot_path().unlink()
+        self.snapshot_path().write_text("not an envelope", encoding="utf-8")
+        done = self.run_cli("switch-state")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("switch state is other", done.stderr)
+
+    def test_switch_state_changes_nothing_and_writes_no_log_row(self):
+        self.assertEqual(self.apply().returncode, 0)
+        before = self.snapshot_of_folder()
+        self.assertEqual(self.run_cli("switch-state").returncode, 0)
+        self.assertEqual(self.snapshot_of_folder(), before)
+        self.assertEqual([r["action"] for r in self.rows()], ["prepare-table", "apply-table"])
+
+
+class LockJournalAndLogTest(SwitchCase):
+    def test_a_held_lock_refuses_every_writer_and_switch_state(self):
+        handle = os.open(str(self.dir / "seat-models.json.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, handle)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        wait = {"SEAT_MODELS_LOCK_WAIT": "0.2"}
+        for args in (("switch-state",), ("undo",), ("set", "scout", "--model", "x", "--instance", "seat-scout", "--effort", "low", "--label", "x")):
+            done = self.run_cli(*args, extra=wait)
+            self.assertEqual(done.returncode, 1, args)
+            self.assertIn("another seat-models writer holds", done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+
+    def test_an_unwritable_log_still_gives_the_result_and_says_so(self):
+        done = self.apply(extra={"SEAT_MODELS_LOG": str(self.dir)})  # a folder cannot be opened as the log
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("the log row was not written", done.stderr)
+        self.assertTrue(self.snapshot_path().exists())
+
+    def test_the_apply_row_has_the_ten_fields_and_the_digests(self):
+        self.assertEqual(self.apply().returncode, 0)
+        row = self.rows()[-1]
+        self.assertEqual(list(row), ROW_KEYS)
+        self.assertEqual((row["action"], row["seat"], row["outcome"], row["exit"]), ("apply-table", "*", "ok", 0))
+        self.assertIn("@sha256:", row["from"])
+        self.assertIn("@sha256:", row["to"])
+        self.assertNotEqual(row["from"], row["to"])
+
+    def test_a_refused_apply_is_logged_with_its_reason(self):
+        done = self.apply(policy=SHIPPED_POLICY)
+        self.assertEqual(done.returncode, 1)
+        row = self.rows()[-1]
+        self.assertEqual((row["action"], row["outcome"]), ("apply-table", "refused"))
+        self.assertIn("codex is off", row["reason"])
+
+
+class RecoveryAndSpliceTest(SwitchCase):
+    def test_each_route_check_gets_its_own_identity_whatever_the_caller_sets(self):
+        done = self.apply(extra={"T3_SEAT": "builder", "COORDINATOR_SEAT": "coordinator", "CODEX_HOME": "/elsewhere"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        homes = self.home / ".t3" / "codex-seats"
+        self.assertEqual(self.launch_log.read_text(encoding="utf-8").splitlines()[-2:], [
+            "codex-seat-launch-lead --check T3_SEAT=lead COORDINATOR_SEAT=lead CODEX_HOME=%s" % (homes / "lead"),
+            "codex-seat-launch-builder --check T3_SEAT=builder COORDINATOR_SEAT=builder CODEX_HOME=%s" % (homes / "builder"),
+        ])
+
+    def test_launcher_env_sets_the_three_identity_variables_for_its_seat(self):
+        module = load_cli()
+        conflicting = {"T3_SEAT": "builder", "COORDINATOR_SEAT": "coordinator", "CODEX_HOME": "/elsewhere", "HOME": str(self.home)}
+        with mock.patch.dict(os.environ, conflicting):
+            env = module.launcher_env("lead")
+        self.assertEqual((env["T3_SEAT"], env["COORDINATOR_SEAT"], env["CODEX_HOME"]),
+                         ("lead", "lead", str(self.home / ".t3" / "codex-seats" / "lead")))
+
+    def test_a_candidate_file_changed_during_the_route_checks_refuses(self):
+        module = load_cli()
+        candidate = self.prepare()
+        policy = json.loads(self.policy.read_text(encoding="utf-8"))
+
+        def change_candidate():
+            candidate.write_bytes(candidate.read_bytes() + b" ")
+
+        proof, policy_sha = self.proof_and_policy_sha(candidate)
+        with self.assertRaises(ValueError) as cm:
+            module.apply_table(self.file, candidate, policy, change_candidate, main_proof=proof, policy_sha=policy_sha)
+        self.assertIn("the candidate file changed during the route checks", str(cm.exception))
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertFalse(self.snapshot_path().exists())
+
+    def test_a_table_changed_during_the_route_checks_refuses(self):
+        module = load_cli()
+        candidate = self.prepare()
+        policy = json.loads(self.policy.read_text(encoding="utf-8"))
+        changed = self.original + b" "
+
+        def change_table():
+            self.file.write_bytes(changed)
+
+        proof, policy_sha = self.proof_and_policy_sha(candidate)
+        with self.assertRaises(ValueError) as cm:
+            module.apply_table(self.file, candidate, policy, change_table, main_proof=proof, policy_sha=policy_sha)
+        self.assertIn("the table changed during the route checks", str(cm.exception))
+        self.assertEqual(self.file.read_bytes(), changed)
+        self.assertFalse(self.snapshot_path().exists())
+
+    def test_an_edit_made_before_the_switch_survives_the_undo(self):
+        self.assertEqual(self.set_scout_label("Label before switch").returncode, 0)
+        after_set = self.file.read_bytes()
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        self.assertEqual(self.file.read_bytes(), after_set)
+
+    def test_an_ambiguous_table_is_other_and_undo_refuses(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.file.write_text('{"version": 1, "version": 1}', encoding="utf-8")
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("duplicate key version", done.stderr)
+        state = self.run_cli("switch-state")
+        self.assertEqual(state.returncode, 1)
+        self.assertIn("switch state is other", state.stderr)
+
+    def test_set_changes_only_the_bytes_of_the_seat_it_changes(self):
+        before = self.file.read_text(encoding="utf-8")
+        done = self.set_scout_label("Label changed by set")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = self.file.read_text(encoding="utf-8")
+        bs, be = value_bounds(before, "scout")
+        as_, ae = value_bounds(after, "scout")
+        self.assertEqual(before[:bs], after[:as_])
+        self.assertEqual(before[be:], after[ae:])
+        self.assertIn("Label changed by set", after[as_:ae])
+
+    def test_a_reviewer_set_changes_only_that_reviewers_bytes(self):
+        fixture = json.loads(SWITCH_FIXTURE.read_text(encoding="utf-8"))
+        reviewer = next(r for r in fixture["reviewers"] if r["name"] == "opus")  # a seat-reviewer route; neon is antigravity
+        before = self.file.read_text(encoding="utf-8")
+        done = self.run_cli("set", "reviewers." + reviewer["name"], "--model", reviewer["model"], "--instance", reviewer["instanceId"],
+                            "--effort", reviewer["options"][0]["value"], "--label", "Reviewer label changed by set")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = self.file.read_text(encoding="utf-8")
+        bs, be = value_bounds(before, "reviewers")
+        as_, ae = value_bounds(after, "reviewers")
+        self.assertEqual(before[:bs], after[:as_])
+        self.assertEqual(before[be:], after[ae:])
+        self.assertIn("Reviewer label changed by set", after[as_:ae])
+
+    def test_backups_and_the_snapshot_are_not_group_or_world_readable(self):
+        self.assertEqual(self.set_scout_label("Label before switch").returncode, 0)
+        self.assertEqual((self.dir / "seat-models.json.bak").stat().st_mode & 0o077, 0)
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.snapshot_path().stat().st_mode & 0o777, 0o400)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        self.assertEqual((self.dir / "seat-models.json.bak").read_bytes(), self.original, "a scoped undo leaves an unrelated backup as it was")
+        self.assertEqual((self.dir / "seat-models.json.switch-orig.undone").stat().st_mode & 0o077, 0)
+
+    def test_a_scoped_undo_leaves_an_unrelated_backup_untouched(self):
+        """A backup left by an earlier set is not apply's, so the scoped undo neither unlinks nor rewrites it."""
+        self.assertEqual(self.set_scout_label("Label before switch").returncode, 0)
+        bak = self.dir / "seat-models.json.bak"
+        before = bak.read_bytes()
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(bak.read_bytes(), before, "apply writes no backup")
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        self.assertEqual(bak.read_bytes(), before)
+        self.assertEqual(oct(bak.stat().st_mode & 0o777), "0o600")
+
+    def test_a_plain_undo_after_a_scoped_undo_never_reactivates_the_switch(self):
+        candidate = self.prepare()
+        self.assertEqual(self.apply_file(candidate).returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        restored = self.file.read_bytes()
+        bak = self.dir / "seat-models.json.bak"
+        bak.write_bytes(candidate.read_bytes())  # a backup that holds the switch
+        done = self.run_cli("undo")  # the table is still the restored bytes
+        self.assertEqual((done.returncode, "would-reapply-switch" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(self.file.read_bytes(), restored)
+        self.file.write_bytes(restored + b"\n")  # a later hand edit: the identity rule no longer applies
+        done = self.run_cli("undo")
+        self.assertEqual((done.returncode, "the backup holds Codex routes" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(self.file.read_bytes(), restored + b"\n")
+        self.assertEqual(bak.read_bytes(), candidate.read_bytes())
+
+
+class ReviewFixesTest(SwitchCase):
+    """Parity's recovery review: a linked backup is refused before anything changes; a single Codex row with no snapshot is refused."""
+
+    def test_a_backup_path_that_is_a_link_is_refused_before_anything_changes(self):
+        sentinel = self.dir / "sentinel.txt"
+        sentinel.write_text("keep me", encoding="utf-8")
+        (self.dir / "seat-models.json.bak").symlink_to(sentinel)
+        done = self.set_scout_label("Label with a linked backup")
+        self.assertEqual((done.returncode, "symbolic link" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        done = self.apply()
+        self.assertEqual((done.returncode, "symbolic link" in done.stderr), (1, True), done.stderr)
+        self.assertFalse(self.snapshot_path().exists(), "the snapshot must not be published before the refusal")
+        done = self.run_cli("undo")
+        self.assertEqual((done.returncode, "symbolic link" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_a_table_with_one_codex_row_and_no_snapshot_is_refused_by_apply_and_undo(self):
+        obj = json.loads(self.prepare().read_text(encoding="utf-8"))
+        obj["builder"] = json.loads(self.original)["builder"]  # the lead is switched, the builder is not
+        self.file.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        done = self.apply()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("already has Codex routes and no switch snapshot", done.stderr)
+        self.assertFalse(self.snapshot_path().exists())
+        self.assertEqual(self.run_cli("switch-state").returncode, 1)
+        (self.dir / "seat-models.json.bak").write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        before = self.file.read_bytes()
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("would-reapply-switch", done.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_a_plain_undo_never_removes_codex_routes_without_the_snapshot(self):
+        """Item 3: a restore needs the pending snapshot. With the snapshot gone, undo refuses both when the backup holds the original and when the
+        table has a single managed row."""
+        self.assertEqual(self.apply().returncode, 0)
+        self.snapshot_path().unlink()
+        (self.dir / "seat-models.json.bak").write_bytes(self.original)  # an ordinary backup holding the original
+        before = self.file.read_bytes()
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("needs the pending switch snapshot", done.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
+        obj = json.loads(before)  # one managed row: the lead switched, the builder original
+        obj["builder"] = json.loads(self.original)["builder"]
+        self.file.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        before = self.file.read_bytes()
+        done = self.run_cli("undo")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("needs the pending switch snapshot", done.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
+
+
+class SwitchFixtureTest(unittest.TestCase):
+    def test_the_switch_fixture_is_the_personal_shape_with_neon_then_opus(self):
+        fixture = json.loads(SWITCH_FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(fixture["main"]["instanceId"], "codex")
+        self.assertEqual([r["name"] for r in fixture["reviewers"]], ["neon", "opus"])
+
+
+class MainProofTest(SwitchCase):
+    """apply-table reads the isolated Codex Main proof before anything is written. Each refusal leaves the table, the folder and the route checks
+    untouched. Only a proof that names this candidate and this policy, records a pass, and shows the candidate's main model and effort as both
+    the session and the proxy saw them is accepted. The evidence here is synthetic (make_proof)."""
+
+    def assert_refused_before_any_write(self, args, reason, policy=None):
+        before = self.folder_without_log()
+        launched = self.launch_log.read_text(encoding="utf-8") if self.launch_log.exists() else ""
+        done = self.run_cli("apply-table", *args, policy=policy)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(reason, done.stderr)
+        self.assertEqual(self.folder_without_log(), before, "nothing may be written: the table, the snapshot and the backup alike")
+        after = self.launch_log.read_text(encoding="utf-8") if self.launch_log.exists() else ""
+        self.assertEqual(after, launched, "no route check runs for a refused proof")
+        self.assertEqual(self.rows()[-1]["outcome"], "refused")
+
+    def test_a_matching_proof_is_accepted_and_the_switch_is_made(self):
+        candidate = self.prepare()
+        done = self.apply_file(candidate)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.run_cli("switch-state").returncode, 0)
+
+    def test_apply_without_a_proof_is_refused(self):
+        candidate = self.prepare()
+        self.assert_refused_before_any_write([str(candidate)], "the Main proof is missing")
+
+    def test_an_unreadable_proof_is_refused(self):
+        candidate = self.prepare()
+        garbage = self.dir / "proof-garbage.json"
+        garbage.write_text("{ not json", encoding="utf-8")
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(garbage)], "the Main proof cannot be read")
+
+    def test_a_proof_of_another_kind_is_refused(self):
+        candidate = self.prepare()
+        other = self.make_proof(candidate, kind="route-probe")
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(other)], "is not a version 1 codex-main-proof")
+
+    def test_a_proof_made_for_an_earlier_candidate_is_stale_and_refused(self):
+        first = self.prepare()
+        stale = self.make_proof(first)
+        self.assertEqual(self.set_scout_label("Scout label before the second candidate").returncode, 0)
+        second = self.prepare()
+        self.assertNotEqual(first.read_bytes(), second.read_bytes())
+        self.assert_refused_before_any_write([str(second), "--main-proof", str(stale)], "another candidate")
+
+    def test_a_proof_with_the_wrong_candidate_digest_is_refused(self):
+        candidate = self.prepare()
+        wrong = self.make_proof(candidate, candidate_sha256="0" * 64)
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong)], "another candidate")
+
+    def test_a_proof_with_the_wrong_policy_digest_is_refused(self):
+        candidate = self.prepare()
+        wrong = self.make_proof(candidate, policy_sha256=hashlib.sha256(b"another seats policy").hexdigest())
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong)], "another seats policy")
+
+    def test_a_proof_that_did_not_pass_is_refused(self):
+        candidate = self.prepare()
+        failed = self.make_proof(candidate, verdict="fail")
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(failed)], "did not pass")
+
+    def test_a_proof_with_the_wrong_model_in_session_and_proxy_is_refused(self):
+        candidate = self.prepare()
+        wrong = self.make_proof(candidate, session={"model": "gpt-0-wrong", "effort": "high"}, proxy={"model": "gpt-0-wrong", "effort": "high"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong)], "shows model gpt-0-wrong")
+
+    def test_a_proof_with_the_wrong_effort_in_session_and_proxy_is_refused(self):
+        candidate = self.prepare()
+        wrong = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "low"}, proxy={"model": "gpt-6.3-astra", "effort": "low"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong)], "shows effort low")
+
+    def test_a_session_and_a_proxy_that_disagree_on_the_model_are_refused(self):
+        candidate = self.prepare()
+        split = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-0-wrong", "effort": "high"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(split)], "disagree")
+
+    def test_a_session_and_a_proxy_that_disagree_on_the_effort_are_refused(self):
+        candidate = self.prepare()
+        split = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-6.3-astra", "effort": "low"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(split)], "disagree")
+
+    def test_a_proof_whose_session_ran_on_codex_is_accepted(self):
+        candidate = self.prepare()
+        proof = self.make_proof(candidate)
+        self.assertEqual(json.loads(proof.read_text(encoding="utf-8"))["session"]["provider"], "codex")
+        done = self.apply_file(candidate, proof_file=proof)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_session_on_another_provider_is_refused_even_with_the_same_model_and_effort(self):
+        candidate = self.prepare()
+        other = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high", "provider": "claude"},
+                                proxy={"model": "gpt-6.3-astra", "effort": "high"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(other)], "does not show the session on plain codex")
+
+    def test_a_session_with_no_provider_is_refused(self):
+        candidate = self.prepare()
+        bare = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-6.3-astra", "effort": "high"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(bare)], "does not show the session on plain codex")
+
+    def test_a_candidate_whose_main_is_not_plain_codex_is_refused(self):
+        candidate = self.prepare()
+        cand_obj = json.loads(candidate.read_bytes())
+        cand_obj["main"]["instanceId"] = "claude-hub"  # the same model and effort, on another provider's route
+        proof = json.loads(self.make_proof(candidate).read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError) as caught:
+            load_cli().check_main_proof(proof, candidate.read_bytes(), proof["policy_sha256"], cand_obj)
+        self.assertIn("not plain Codex", str(caught.exception))
+
+    def test_a_missing_policy_digest_is_refused_even_when_the_proof_has_none(self):
+        """With no policy digest, the gate refuses: a missing digest must never match a proof's missing one (None == None)."""
+        candidate = self.prepare()
+        cand_obj = json.loads(candidate.read_bytes())
+        proof = json.loads(self.make_proof(candidate, policy_sha256=None).read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError) as caught:
+            load_cli().check_main_proof(proof, candidate.read_bytes(), None, cand_obj)
+        self.assertIn("the seats policy cannot be read", str(caught.exception))
+
+    def test_the_policy_is_read_once_and_its_digest_is_of_the_bytes_parsed(self):
+        """One read of the seats policy gives both the object and its digest. A second read that returns other bytes changes neither."""
+        original = self.policy.read_bytes()
+        changed = original + b" "  # the same JSON, other bytes: only a second read would see them
+        cli = load_cli()
+        with mock.patch.dict(os.environ, {"SEATS_POLICY_PATH": str(self.policy)}), \
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=[original, changed]) as reads:
+            obj, sha = cli.read_policy()
+        self.assertEqual(reads.call_count, 1, "the policy file is read once")
+        self.assertEqual(sha, hashlib.sha256(original).hexdigest(), "the digest of the bytes that were parsed")
+        self.assertEqual(obj, json.loads(original))
+
+
+@unittest.skipUnless(HAS_NODE, "node not installed")
+class PlannerRecoveryTest(SwitchCase):
+    """Planner recovery (the recovery finding in agent-41 run-5): one set with the planner's saved values, refused unless planner is the expected
+    value, under the lock. Both orders, each with the Codex switch and an unrelated later edit, against independently saved values. The loader
+    must load the table after every step."""
+
+    def setUp(self):
+        super().setUp()
+        p = json.loads(SWITCH_FIXTURE.read_text(encoding="utf-8"))["planner"]
+        self.planner = p
+        self.saved = {"model": p["model"], "instance": p["instanceId"], "effort": p["options"][0]["value"], "label": p["label"]}
+        self.original_rows = json.loads(self.original)
+
+    def table(self):
+        return json.loads(self.file.read_text(encoding="utf-8"))
+
+    def section(self, key):
+        text = self.file.read_text(encoding="utf-8")
+        s, e = value_bounds(text, key)
+        return text[s:e]
+
+    # The planner change each recovery order keeps: an independently valid route, through the shared writer (amended.md line 169).
+    NEW_PLANNER = {"model": "claude-sonnet-5-5", "effort": "high", "label": "Sonnet 5.5 high (via Claude Code)"}
+    NEW_PLANNER_ROW = {"instanceId": "seat-planner", "model": "claude-sonnet-5-5", "options": [{"id": "effort", "value": "high"}]}
+
+    def planner_set(self, model, effort, label):
+        return self.run_cli("set", "planner", "--model", model, "--instance", "seat-planner", "--effort", effort, "--label", label)
+
+    def restore_planner(self):
+        """The one command that restores the planner: the saved prior values, expecting the planner values the switch left."""
+        s, n = self.saved, self.NEW_PLANNER
+        return self.run_cli("set", "planner", "--model", s["model"], "--instance", s["instance"], "--effort", s["effort"], "--label", s["label"],
+                            "--expect-model", n["model"], "--expect-instance", "seat-planner", "--expect-effort", n["effort"],
+                            "--expect-label", n["label"])
+
+    def switch_with_planner_change_and_later_edit(self):
+        """The Codex switch, then the planner change, then an unrelated later edit: both changes applied, and an edit after them."""
+        self.assertEqual(self.apply().returncode, 0)
+        n = self.NEW_PLANNER
+        self.assertEqual(self.planner_set(n["model"], n["effort"], n["label"]).returncode, 0)
+        self.assertEqual(self.set_scout_label("Scout edited later").returncode, 0)
+
+    def dispatch_of_bytes(self, text):
+        """What the workflow loader dispatches for lead, planner and builder from these table bytes: the loader's own modelOf answer, read
+        through node from a scratch copy of the table (never the live file)."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        table = folder / "seat-models.json"
+        table.write_bytes(text)
+        script = ("import { loadSeatModels, modelOf } from %s;\n"
+                  "const s = loadSeatModels();\n"
+                  "console.log(JSON.stringify({lead: modelOf(s.lead), planner: modelOf(s.planner), builder: modelOf(s.builder)}));\n") % json.dumps(str(LOADER))
+        done = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], capture_output=True,
+                              text=True, env={**os.environ, "SEAT_MODELS_PATH": str(table), "SEATS_POLICY_PATH": str(self.policy)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def dispatch(self):
+        return self.dispatch_of_bytes(self.file.read_bytes())
+
+    def assert_loads(self):
+        self.assertEqual(loader_says(self.file, self.policy), "ok")
+
+    @staticmethod
+    def without_values(text, keys):
+        """The file's text with the named top-level values cut out: every other byte, in order."""
+        out, pos = [], 0
+        for s, e in sorted(value_bounds(text, k) for k in keys):
+            out.append(text[pos:s])
+            pos = e
+        out.append(text[pos:])
+        return "".join(out)
+
+    def value_of(self, text, key):
+        s, e = value_bounds(text, key)
+        return text[s:e]
+
+    def test_order_a_planner_restore_then_codex_undo(self):
+        self.switch_with_planner_change_and_later_edit()
+        reference = self.dispatch_of_bytes(self.original)  # the loader's answer for the table before any change
+        before_restore = self.file.read_text(encoding="utf-8")
+        self.assertEqual(self.dispatch()["lead"]["instanceId"], "seat-lead-codex", "before recovery: the Codex lead is dispatched")
+        self.assertEqual(self.dispatch()["planner"]["model"], self.NEW_PLANNER["model"], "before recovery: the newer planner is dispatched")
+        done = self.restore_planner()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after_restore = self.file.read_text(encoding="utf-8")
+        # step 1: only the planner changed; every other byte (lead, builder, scout, the reviewers) is what it was
+        self.assertEqual(self.without_values(after_restore, ["planner"]), self.without_values(before_restore, ["planner"]))
+        self.assertEqual(self.value_of(after_restore, "planner"), self.value_of(self.original.decode("utf-8"), "planner"), "the original planner bytes")
+        self.assertEqual(self.dispatch()["planner"], reference["planner"], "the planner dispatches as it did before the switch")
+        self.assertEqual(self.dispatch()["lead"]["instanceId"], "seat-lead-codex", "the Codex lead is still dispatched")
+        self.assertEqual(self.run_cli("switch-state").returncode, 0, "the Codex snapshot is still pending")
+        self.assert_loads()
+
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        after_undo = self.file.read_text(encoding="utf-8")
+        # step 2: lead and builder are the original bytes; the planner, scout and reviewers are untouched
+        self.assertEqual(self.without_values(after_undo, ["lead", "builder"]), self.without_values(after_restore, ["lead", "builder"]))
+        for key in ("lead", "builder"):
+            self.assertEqual(self.value_of(after_undo, key), self.value_of(self.original.decode("utf-8"), key), key)
+        self.assertEqual(self.dispatch(), reference, "after the undo, lead, planner and builder dispatch as before the switch")
+        self.assertEqual(self.table()["scout"]["label"], "Scout edited later")
+        self.assertFalse((self.dir / "seat-models.json.switch-orig").exists())
+        self.assert_loads()
+
+    def test_order_b_codex_undo_then_planner_restore(self):
+        self.switch_with_planner_change_and_later_edit()
+        reference = self.dispatch_of_bytes(self.original)
+        before_undo = self.file.read_text(encoding="utf-8")
+        newer_planner = self.dispatch()["planner"]
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        after_undo = self.file.read_text(encoding="utf-8")
+        # step 1: lead and builder are the original bytes; the newer planner, scout and reviewers are untouched
+        self.assertEqual(self.without_values(after_undo, ["lead", "builder"]), self.without_values(before_undo, ["lead", "builder"]))
+        for key in ("lead", "builder"):
+            self.assertEqual(self.value_of(after_undo, key), self.value_of(self.original.decode("utf-8"), key), key)
+        self.assertEqual(self.dispatch(), {"lead": reference["lead"], "builder": reference["builder"], "planner": newer_planner},
+                         "one undo: the original lead and builder dispatch, and the newer planner dispatch is kept")
+        self.assertEqual(self.dispatch()["planner"]["model"], self.NEW_PLANNER["model"])
+        self.assertFalse((self.dir / "seat-models.json.switch-orig").exists())
+        self.assert_loads()
+
+        self.assertEqual(self.restore_planner().returncode, 0)
+        after_restore = self.file.read_text(encoding="utf-8")
+        # step 2: only the planner changed, and its bytes are the original planner bytes
+        self.assertEqual(self.without_values(after_restore, ["planner"]), self.without_values(after_undo, ["planner"]))
+        self.assertEqual(self.value_of(after_restore, "planner"), self.value_of(self.original.decode("utf-8"), "planner"), "the original planner bytes")
+        self.assertEqual(self.dispatch(), reference, "after the planner restore, all three dispatch as before the switch")
+        self.assertEqual(self.table()["scout"]["label"], "Scout edited later")
+        self.assert_loads()
+
+    def test_a_planner_change_keeps_the_row_layout_and_changes_only_its_values(self):
+        """set rewrites only the values that differ: the planner's inline options list stays inline, and every other byte is kept."""
+        before = self.file.read_text(encoding="utf-8")
+        n = self.NEW_PLANNER
+        self.assertEqual(self.planner_set(n["model"], n["effort"], n["label"]).returncode, 0)
+        after = self.file.read_text(encoding="utf-8")
+        self.assertIn('"options": [{ "id": "effort", "value": "high" }]', after, "the inline options list is kept inline")
+        self.assertEqual(self.without_values(after, ["planner"]), self.without_values(before, ["planner"]))
+        self.assertEqual(self.table()["planner"]["model"], n["model"])
+
+    def test_a_planner_restore_refuses_an_intervening_planner_edit_without_writing(self):
+        self.switch_with_planner_change_and_later_edit()
+        self.assertEqual(self.planner_set("claude-haiku-5-5", "xhigh", "Haiku 5.5 xhigh (via Claude Code)").returncode, 0)  # an intervening edit
+        before = self.file.read_bytes()
+        done = self.restore_planner()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("not the expected value", done.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(self.dispatch()["planner"]["model"], "claude-haiku-5-5", "the intervening edit is what the loader dispatches")
+
+
+if __name__ == "__main__":
+    unittest.main()

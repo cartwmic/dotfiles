@@ -1,0 +1,71 @@
+{{- /* AGENT-41 run 4, Slice 2: the static manifest of the Codex seat homes, installed as ~/.local/share/agent-harness/codex-seat-manifest.json and read by the launcher (codex_seat_io.load_seat_spec). Every expected value comes from the reviewed source: each file digest is the sha256 of the same codex_seat_home output that the readonly_ files under dot_t3/private_codex-seats/ render, and the registrations are read from the same codex_seat_hooks document as hooks.json. No seat home is read. Lead and builder only. config.toml is pinned to the canonical parse of the reviewed codex_seat_config text (hooks.state removed), so Codex's own trust writes never change it. Skill rows (skills/<name>/<path>) come from codex-seat-skills.json: canonical files are digested here from their sources, external files from the reviewed inventory. A skill whose external root is absent stays in the manifest, so its launch is refused by name. Personal profile only (.chezmoiignore). */ -}}
+{{- /* hooks/list reports each event under its lower camel name (scripts/codex-seat-probe HOOK_EVENTS); hooks.json uses the Claude-style name. An event missing here fails the render. */ -}}
+{{- $hookEvents := dict "PreToolUse" "preToolUse" "Stop" "stop" "UserPromptSubmit" "userPromptSubmit" -}}
+{{- /* Role dependencies (AGENT-41 run 4): read from the one inventory, dot_local/share/agent-harness/seats/codex-seat-dependencies.json. Each
+row is rendered here, so render, preflight and protection share one list. A row's digest is the sha256 of its source as chezmoi
+renders it (includeTemplate for a .tmpl, include otherwise), under this root context; its mode is 0755 for an executable_ source, else
+0644. Each seat's "dependencies" names every row its role needs at its installed path; the launcher refuses any such name
+the manifest does not carry. */ -}}
+{{- $home := .chezmoi.homeDir -}}
+{{- $inv := (fromJson (include "dot_local/share/agent-harness/seats/codex-seat-dependencies.json")).dependencies -}}
+{{- $seatsDoc := fromJson (include "dot_local/share/agent-harness/seats/seats.json") -}}
+{{- $skillInv := (fromJson (include "dot_local/share/agent-harness/seats/codex-seat-skills.json")).skills -}}
+{{- $seats := dict -}}
+{{- range $seat := (list "lead" "builder") -}}
+{{-   $hooks := fromJson (includeTemplate "codex_seat_hooks" (dict "seat" $seat "ctx" $)) -}}
+{{-   $regs := list -}}
+{{-   range $event, $groups := $hooks.hooks -}}
+{{-     if not (hasKey $hookEvents $event) -}}{{ fail (printf "codex seat manifest: no hooks/list event name for %s" $event) }}{{- end -}}
+{{-     range $gi, $g := $groups -}}
+{{-       range $hi, $h := $g.hooks -}}
+{{-         $r := dict "key" (printf "hooks.json:%s:%d:%d" $event $gi $hi) "event_name" (index $hookEvents $event) "command" $h.command "source" "hooks.json" -}}
+{{-         if hasKey $g "matcher" -}}{{- $_ := set $r "matcher" $g.matcher -}}{{- end -}}
+{{-         $regs = append $regs $r -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $files := dict -}}
+{{-   range $f := (list "AGENTS.md" "hooks.json" "seat.lock" "rules/agent-guard.rules") -}}
+{{-     $_ := set $files $f (printf "%s:0444" (sha256sum (includeTemplate "codex_seat_home" (dict "seat" $seat "file" $f "ctx" $)))) -}}
+{{-   end -}}
+{{-   $_ := set $files "config.toml" (printf "%s:0600" (sha256sum (toJson (fromToml (includeTemplate "codex_seat_config" (dict "seat" $seat "ctx" $)))))) -}}
+{{-   $_ := set $files "rules" "dir:0700" -}}
+{{-   $_ := set $files "skills" "dir:0700" -}}
+{{-   range $name := (index $seatsDoc.seats $seat).skills.keep -}}
+{{-     $entry := index $skillInv $name -}}
+{{-     $_ := set $files (printf "skills/%s" $name) "dir:0700" -}}
+{{-     range $d := $entry.dirs -}}
+{{-       $_ := set $files (printf "skills/%s/%s" $name $d) "dir:0700" -}}
+{{-     end -}}
+{{-     range $f, $sha := $entry.files -}}
+{{-       $key := printf "skills/%s/%s" $name $f -}}
+{{-       $mode := ternary "0555" "0444" (has $f $entry.executable) -}}
+{{-       if eq $entry.source "external" -}}
+{{-         $_ := set $files $key (printf "%s:%s" $sha $mode) -}}
+{{-       else -}}
+{{-         $src := printf "dot_local/share/agent-harness/canonical/skills/%s/%s" $name $f -}}
+{{-         if hasKey $entry.sources $f -}}{{- $src = index $entry.sources $f -}}{{- end -}}
+{{-         $body := "" -}}
+{{-         if hasSuffix ".tmpl" $src -}}{{- $body = includeTemplate $src $ -}}{{- else -}}{{- $body = include $src -}}{{- end -}}
+{{-         $_ := set $files $key (printf "%s:%s" (sha256sum $body) $mode) -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $deps := list -}}
+{{-   range $d := $inv -}}
+{{-     if has $seat $d.roles -}}
+{{-       $deps = append $deps $d.installed -}}
+{{-       $mode := "0644" -}}
+{{-       if hasPrefix "executable_" (base $d.source) -}}{{- $mode = "0755" -}}{{- end -}}
+{{-       $digest := "" -}}
+{{-       if hasSuffix ".tmpl" $d.source -}}
+{{-         $digest = sha256sum (includeTemplate $d.source $) -}}
+{{-       else -}}
+{{-         $digest = sha256sum (include $d.source) -}}
+{{-       end -}}
+{{-       $_ := set $files (printf "%s/%s" $home $d.installed) (printf "%s:%s" $digest $mode) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $_ := set $seats $seat (dict "files" $files "trees" (list "rules" "skills") "dependencies" $deps "registrations" $regs) -}}
+{{- end -}}
+{{- dict "version" 1 "seats" $seats | toPrettyJson -}}

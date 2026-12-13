@@ -1,0 +1,4 @@
+#!/bin/sh
+# codex-seat-launch-lead: the fixed-seat wrapper for the Codex lead seat (AGENT-41 run 4, Slice 1). It passes the literal seat to
+# codex-seat-launch, which checks T3_SEAT and COORDINATOR_SEAT against it. A second --seat argument is refused by the launcher.
+exec /usr/bin/python3 -I -B "$(dirname "$0")/codex-seat-launch" --seat lead "$@"

@@ -1,0 +1,152 @@
+{{- /* AGENT-41 run 4, Slice 2: after a full apply, copy each dedicated Codex seat's keep-list skills into its home (~/.t3/codex-seats/<seat>/skills),
+from the canonical deployed tree (~/.local/share/agent-harness/canonical/skills) and from each approved external root. The entries come from
+codex-seat-skills.json, built by scripts/codex-seat-skills-build.py. Owned by the personal Linux host only, not in container mode: on any other
+profile this renders empty and chezmoi runs nothing. A missing external root leaves that skill absent, and the manifest then refuses the launch by name.
+The script checks every path it may write before it changes anything: a symlink on one of those paths refuses the whole run. A file that already
+matches is not written again. Cleanup touches only managed paths: a skill folder named in the inventory and not kept, and an entry inside a kept
+skill that the inventory does not list. Names are handled as path objects, never split from text. A scoped apply runs no scripts. */ -}}
+{{- $owner := and (eq .profile "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
+{{- if $owner -}}
+{{- $seatsDoc := fromJson (include "dot_local/share/agent-harness/seats/seats.json") -}}
+{{- $skillInv := (fromJson (include "dot_local/share/agent-harness/seats/codex-seat-skills.json")).skills -}}
+{{- $skills := dict -}}
+{{- range $name, $entry := $skillInv -}}
+{{- $items := list -}}
+{{- range $d := $entry.dirs -}}
+{{- $items = append $items (list "dir" "0700" $d) -}}
+{{- end -}}
+{{- range $f, $_ := $entry.files -}}
+{{- $items = append $items (list "file" (ternary "0555" "0444" (has $f $entry.executable)) $f) -}}
+{{- end -}}
+{{- $skills = set $skills $name (dict "root" $entry.root "entries" $items) -}}
+{{- end -}}
+{{- $keep := dict "lead" (index $seatsDoc.seats "lead").skills.keep "builder" (index $seatsDoc.seats "builder").skills.keep -}}
+{{- $plan := dict "keep" $keep "skills" $skills "inventory" (keys $skillInv | sortAlpha) -}}
+#!/bin/sh
+# Copies each skill into the seat home as the manifest names it: real files, no symlinks, the modes the manifest pins (0444, 0555 for an
+# executable, 0700 for a directory). Run as the owner of the seat homes. The work is one Python program, fed the plan below: it first checks
+# every path (a symlink on the way refuses the run before anything changes), then copies, then removes only managed paths.
+set -eu
+
+python3 -I - <<'CODEX_SKILLS'
+import filecmp
+import json
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+PLAN = json.loads(r'''{{ $plan | toJson }}''')
+HOME = Path(os.environ["HOME"])
+ROOT = HOME / ".t3" / "codex-seats"
+SEATS = ("lead", "builder")
+
+
+def refuse(message):
+    print("codex-seat-skills: refused: %s; nothing was changed" % message, file=sys.stderr)
+    sys.exit(1)
+
+
+def check_owned(path):
+    """Refuses unless path resolves to itself under the account home, so no symlink sits on its way."""
+    if Path(os.path.realpath(path)) != Path(os.path.realpath(HOME)) / path.relative_to(HOME):
+        refuse("%s has a symlink on its path" % path)
+
+
+def managed_dirs(seat):
+    """The managed skill folders of one seat: each keep-list name and each inventory name, under <seat>/skills. Nothing else is walked."""
+    return [ROOT / seat / "skills" / name for name in sorted(set(PLAN["keep"][seat]) | set(PLAN["inventory"]))]
+
+
+def check_no_links(path):
+    """Refuses on a symlink at a managed skill folder or anywhere inside one. Parents are checked by check_owned; session data is not walked."""
+    if path.is_symlink():
+        refuse("a symlink at %s" % path)
+    if path.is_dir():
+        for dirpath, dirnames, filenames in os.walk(path):
+            for name in dirnames + filenames:
+                if os.path.islink(os.path.join(dirpath, name)):
+                    refuse("a symlink at %s" % os.path.join(dirpath, name))
+
+
+def remove(path):
+    """Removes one managed path. A symlink is unlinked, never followed."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def is_mode(path, mode):
+    return stat.S_IMODE(os.lstat(path).st_mode) == int(mode, 8)
+
+
+def set_mode(path, mode):
+    if not is_mode(path, mode):
+        os.chmod(path, int(mode, 8))
+
+
+def sync_skill(seat, name, info):
+    dst = ROOT / seat / "skills" / name
+    src = Path(info["root"]) if os.path.isabs(info["root"]) else HOME / info["root"]
+    if not src.is_dir():
+        remove(dst)
+        print("codex-seat-skills: skipped %s for %s: no skill source at %s" % (name, seat, src))
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    set_mode(dst, "0700")
+    wanted = set()
+    for kind, mode, rel in info["entries"]:
+        wanted.add(Path(rel))
+        target = dst / rel
+        if kind == "dir":
+            if target.is_file() or target.is_symlink():
+                remove(target)
+            target.mkdir(parents=True, exist_ok=True)
+            set_mode(target, mode)
+            continue
+        source = src / rel
+        if target.is_file() and not target.is_symlink() and is_mode(target, mode) and filecmp.cmp(source, target, shallow=False):
+            continue
+        remove(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        os.chmod(target, int(mode, 8))
+    for dirpath, dirnames, filenames in os.walk(dst):
+        for child in dirnames + filenames:
+            path = Path(dirpath, child)
+            if path.relative_to(dst) not in wanted:
+                remove(path)
+    print("codex-seat-skills: installed %s for %s" % (name, seat))
+
+
+def prune_seat(seat, keep, inventory):
+    """Removes a managed skill folder that the keep list no longer names. Folders the inventory does not name are left alone."""
+    for name in inventory:
+        path = ROOT / seat / "skills" / name
+        if name not in keep and os.path.lexists(path):
+            remove(path)
+            print("codex-seat-skills: removed %s for %s: no longer in the keep list" % (name, seat))
+
+
+for seat in SEATS:
+    seat_dir = ROOT / seat
+    check_owned(seat_dir)
+    check_owned(seat_dir / "skills")
+    for name in PLAN["keep"][seat]:
+        check_owned(seat_dir / "skills" / name)
+    for path in managed_dirs(seat):
+        if os.path.lexists(path):
+            check_no_links(path)
+
+for seat in SEATS:
+    skills = ROOT / seat / "skills"
+    skills.mkdir(parents=True, exist_ok=True)
+    set_mode(skills, "0700")
+    for name in PLAN["keep"][seat]:
+        sync_skill(seat, name, PLAN["skills"][name])
+    prune_seat(seat, PLAN["keep"][seat], PLAN["inventory"])
+print("codex-seat-skills: done")
+CODEX_SKILLS
+{{- end -}}

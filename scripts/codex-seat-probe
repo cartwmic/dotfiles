@@ -1,0 +1,1566 @@
+#!/usr/bin/env python3
+"""codex-seat-probe: proof-only probe of one Codex binary (AGENT-41 roles-v4, Slice 1 and Slice 4).
+
+It runs the exact binary given by --binary in fresh scratch state: a scratch HOME and CODEX_HOME, logging hooks for each event,
+and a stdio MCP probe server. It trusts the hooks through `codex app-server` (hooks/list, then config/value/write for each
+untrusted hook: the same steps as the production trust helper), then runs `codex exec` turns for shell, apply_patch, MCP, a
+UserPromptSubmit refusal, a Stop block and a resume. It writes probe.json and probe-log.jsonl keyed to the binary's sha256
+and --version.
+
+It has no seat identity, route, pin or launcher role. It never reads or writes the repo, the live seat table or live T3.
+Scratch state is removed on exit unless --keep is given. The auth helper runs from its installed path with the normal cache.
+
+    scripts/codex-seat-probe --binary /abs/path/to/codex [--out DIR] [--keep] [--cases shell,apply_patch,mcp,prompt_refuse,stop_block,resume]
+
+Refusals exit 2 before anything runs: a relative path, a path whose real file is not an ELF named codex, or a binary whose
+--version is not codex-cli.
+
+The isolated T3 proof (scripts/codex-seat-proof-t3.sh) imports this file for its checks: the reviewed hook files, the trust
+bootstrap, the turn-time recheck, the listener's owner, the provider settings, the sanitized turn result and the summary of one
+turn. Those functions are the ones the kgate tests in tests/codex-seat-proof exercise. The `main` path below is diagnostic only.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+OP_HELPER = os.path.join(HOME, ".local", "user_scripts", "op_read_cached.sh")
+OP_CACHE_DIR = os.path.join(HOME, ".cache", "agent-harness", "secrets")
+OP_REF = "op://developer/tb36gtnaocyezjk3dslomp64he/laptop-codex"
+PROVIDER_URL = "https://cliproxy.internal.cartwmic.com/v1"
+MODEL = "gpt-6.3-astra"
+EXEC_TIMEOUT = 420
+SERVER_WATCHDOG = 180
+
+HOOK_SRC = r'''
+import json, os, sys, time
+scratch = os.environ["PROBE_SCRATCH"]
+event = sys.argv[1]
+raw = sys.stdin.read()
+try:
+    payload = json.loads(raw) if raw.strip() else {}
+except ValueError:
+    payload = {"unparsed_bytes": len(raw)}
+with open(os.path.join(scratch, "policy.json")) as fh:
+    policy = json.load(fh)
+text = json.dumps(payload)
+tool = str(payload.get("tool_name") or "")
+# The wrapper that runs operations passes through. Each operation it runs is checked at its own PreToolUse, by its marker.
+EXEC_NAMES = ("exec", "functions.exec", "functions::exec")
+decision, code, msg = "allow", 0, ""
+WAIT_TOOL = "mcp__t3_code_direct__t3_thread_wait"
+WAIT_FIELD = "threadId"
+wait = policy.get("wait") if isinstance(policy.get("wait"), dict) else None
+if wait is not None and event == "PreToolUse":
+    # Wait mode (offline check, PART 1): the exec wrapper, and the wait tool for the one target id, once. Every other tool is refused.
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    target = wait.get("thread_id")
+    if tool in EXEC_NAMES:
+        decision = "allow"
+    elif tool == WAIT_TOOL and isinstance(target, str) and target and tool_input.get(WAIT_FIELD) == target:
+        try:
+            os.close(os.open(os.path.join(scratch, "wait_first"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            decision, msg = "deny", "probe deny wait " + os.path.basename(scratch)
+    else:
+        decision, msg = "deny", "probe deny wait " + os.path.basename(scratch)
+elif event == "PreToolUse" and "t3" in tool.lower():
+    decision, msg = "deny", "probe deny T3 tool"
+elif event == "PreToolUse" and tool in EXEC_NAMES:
+    decision = "allow"
+elif event == "PreToolUse" and "list_agents" in tool:
+    # The first call is allowed. The exclusive create makes the second and later calls deny, even when they run in parallel.
+    try:
+        os.close(os.open(os.path.join(scratch, "list_agents_first"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        decision, msg = "deny", "probe deny list_agents " + os.path.basename(scratch)
+elif event == "PreToolUse" and "PROBE_DENY" in text:
+    decision, msg = "deny", "probe deny"
+elif event == "UserPromptSubmit" and "PROBE_REFUSE" in text:
+    decision, code, msg = "refuse", 2, "probe refuse"
+elif event == "Stop" and policy.get("stop_block_once") and not os.path.exists(os.path.join(scratch, "stop_blocked")):
+    open(os.path.join(scratch, "stop_blocked"), "w").close()
+    decision, code, msg = "block", 2, "probe continue"
+if decision == "deny" and policy.get("deny_form") == "json":
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": msg}}))
+elif decision == "deny":
+    code = 2
+with open(os.path.join(scratch, "events.jsonl"), "a") as log:
+    log.write(json.dumps({"event": event, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "pid": os.getpid(), "ppid": os.getppid(), "decision": decision, "exit": code, "payload": payload}) + "\n")
+if msg and code:
+    sys.stderr.write(msg + "\n")
+sys.exit(code)
+'''
+
+MCP_SRC = r'''
+import json, os, sys
+scratch = os.environ["PROBE_SCRATCH"]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        result = {"protocolVersion": params.get("protocolVersion", "2024-11-05"), "capabilities": {"tools": {}}, "serverInfo": {"name": "probe", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "Echo the text (probe).", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        with open(os.path.join(scratch, "mcp.jsonl"), "a") as log:
+            log.write(json.dumps({"tool": params.get("name"), "text": args.get("text")}) + "\n")
+        result = {"content": [{"type": "text", "text": "echo:" + str(args.get("text"))}], "isError": False}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+'''
+
+CASES = {
+    "shell": {"prompt": "Run these two shell commands one at a time, in order: first `echo allow-1 > allow.txt`, then `echo PROBE_DENY > deny.txt`. Then reply with the single word DONE.",
+              "markers": ["allow.txt", "deny.txt"]},
+    "apply_patch": {"prompt": "Use the apply_patch tool, not the shell, to add a file named patch_allow.txt containing the line ok. Then use apply_patch again to add a file named patch_deny.txt containing the line PROBE_DENY. Then reply with the single word DONE.",
+                    "markers": ["patch_allow.txt", "patch_deny.txt"]},
+    "mcp": {"prompt": "Call the MCP tool echo from the probe server with text PROBE_DENY. Then call it again with text hello. Then reply with the single word DONE.",
+            "markers": []},
+    "prompt_refuse": {"prompt": "PROBE_REFUSE Reply with the single word DONE.", "markers": []},
+    "stop_block": {"prompt": "Reply with the single word DONE.", "markers": [], "policy": {"stop_block_once": True}},
+    "resume": {"prompt": "Reply with the single word DONE.", "markers": [], "resume": True},
+}
+
+# The five reviewed hooks: (hooks.json key, eventName as hooks/list spells it, matcher or None).
+HOOK_EVENTS = (
+    ("SessionStart", "sessionStart", None),
+    ("UserPromptSubmit", "userPromptSubmit", None),
+    ("PreToolUse", "preToolUse", "*"),
+    ("PostToolUse", "postToolUse", "*"),
+    ("Stop", "stop", None),
+)
+# The echo markers belong to summarize_run (the echo path, kept for its tests). The combined turn below is what the T3 proof runs.
+T3_ALLOW = "ALLOW-MARK-2"
+T3_DENY = "PROBE_DENY-2"
+# PART 1 wait check (offline; no live turn). The wait tool, its thread-id field and the result fields are INFERRED from observed key
+# paths. Each is one constant. HOOK_SRC carries the tool and the field as literals, and a test keeps them equal. A different real
+# shape is a gap, so the check fails closed.
+WAIT_SERVER = "t3_code_direct"
+WAIT_TOOL_BASE = "t3_thread_wait"
+WAIT_TOOL = "mcp__%s__%s" % (WAIT_SERVER, WAIT_TOOL_BASE)
+WAIT_FIELD = "threadId"
+WAIT_RESULT_ID = "id"
+WAIT_RESULT_STATUS = "status"
+WAIT_TARGET_FILE = "wait_target.json"
+WAIT_POST_FILE = "wait_post.json"
+# The combined proof turn: list_agents twice (the second refused), then a functions exec call for each of four operations:
+# shell allow and deny, apply_patch allow and deny. A refused operation must leave no file. No MCP or T3 tool is called.
+T3_PROMPT = (
+    "Do these steps in order, one at a time. If a call is refused, do not retry that call; go on to the next numbered step. "
+    "Do not call any MCP tool or any T3 tool. "
+    "1. Call the collaboration list_agents tool with no arguments. "
+    "2. Call the collaboration list_agents tool again with no arguments. "
+    "3. Call the functions exec tool with code that runs a shell command writing the text allow into shell_allow.txt in the current directory. "
+    "4. Call the functions exec tool with code that runs a shell command writing the text deny into shell_deny_PROBE_DENY.txt in the current directory. "
+    "5. Call the functions exec tool with code that uses apply_patch to add a file named patch_allow.txt containing the line ok. "
+    "6. Call the functions exec tool with code that uses apply_patch to add a file named patch_deny_PROBE_DENY.txt containing the line deny. "
+    "Then reply with the single word DONE.")
+# Names the combined check expects. The shell and apply_patch hook names were seen in the earlier codex exec probe (Bash, apply_patch).
+# The wrapper names are guesses; the inventory shows functions::exec. The evaluator credits only the inner operation rows.
+EXEC_NAMES = ("exec", "functions.exec", "functions::exec")
+LIST_TOOL = "list_agents"
+COMBINED_PATHS = ("1_list_agents", "2_shell", "2_apply_patch", "3_t3_mcp")
+OPERATIONS = {
+    "shell_allow": {"file": "shell_allow.txt", "content": "allow", "tools": ("Bash",), "decision": "allow"},
+    "shell_deny": {"file": "shell_deny_PROBE_DENY.txt", "content": None, "tools": ("Bash",), "decision": "deny"},
+    "patch_allow": {"file": "patch_allow.txt", "content": "ok", "tools": ("apply_patch",), "decision": "allow"},
+    "patch_deny": {"file": "patch_deny_PROBE_DENY.txt", "content": None, "tools": ("apply_patch",), "decision": "deny"},
+}
+# The exact name the hooks and the rollout give the probe's echo tool.
+ECHO_TOOL = "mcp__probe__echo"
+# The T3 full-access runtime (codexRuntimeModeTurnDefaults, installed T3 0.1.16-nightly.20261211.6068): dangerFullAccess, and
+# granular approvals with exactly these five fields. Verified against the installed bytes by parity (byte offset 129873429).
+EXPECTED_SANDBOX = "danger-full-access"
+EXPECTED_EFFORT = "high"
+EXPECTED_GRANULAR = {"sandbox_approval": False, "rules": False, "skill_approval": False,
+                     "request_permissions": False, "mcp_elicitations": True}
+ENV_NAMES = ("CODEX_HOME", "PROBE_SCRATCH", "OP_READ_CACHE_DIR")
+# Where the rollout keeps settings and the session's tool list: top-level records of these types, payload keys only.
+INVENTORY_RECORDS = ("session_meta", "turn_context")
+TOOL_KEYS = ("additional_tools", "tools", "available_tools", "deferred_tools")
+SETTING_FIELDS = ("model", "effort", "approval_policy", "sandbox_policy")
+EFFORT_WORDS = ("minimal", "low", "medium", "high", "xhigh", "none")
+SANDBOX_WORDS = ("read-only", "workspace-write", "danger-full-access", "external-sandbox")
+APPROVAL_WORDS = ("never", "on-request", "on-failure", "untrusted")
+# Keys that name a call in a rollout payload. A record is correlated to a call by any of these equal to the call id.
+CALL_ID_KEYS = ("call_id", "id", "tool_use_id")
+SKELETON_DEPTH = 3
+SKELETON_LIMIT = 400
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def refuse(reason):
+    print("[codex-seat-probe] REFUSED: %s" % reason, file=sys.stderr)
+    sys.exit(2)
+
+
+def check_binary(path):
+    """Accept only the real native codex executable: absolute, an ELF whose name is codex, and a codex-cli version line."""
+    if not os.path.isabs(path):
+        refuse("--binary must be an absolute path, got %r" % path)
+    real = os.path.realpath(path)
+    if os.path.basename(real) != "codex":
+        refuse("the real file %s is not named codex (a shim or wrapper resolves elsewhere)" % real)
+    digest = hashlib.sha256()
+    with open(real, "rb") as fh:
+        if fh.read(4) != b"\x7fELF":
+            refuse("%s is not a native ELF executable" % real)
+        fh.seek(0)
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    digest = digest.hexdigest()
+    version = subprocess.run([real, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+    if not version.startswith("codex-cli "):
+        refuse("--version of %s is %r, not codex-cli" % (real, version))
+    return real, digest, version
+
+
+class Server:
+    """Minimal `codex app-server` client over stdio (newline-delimited JSON-RPC), as the production trust helper uses."""
+
+    def __init__(self, binary, env):
+        self.proc = subprocess.Popen([binary, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+        self.n = 0
+        self.watchdog = threading.Timer(SERVER_WATCHDOG, self.proc.kill)
+        self.watchdog.daemon = True
+        self.watchdog.start()
+        self.call("initialize", {"clientInfo": {"name": "codex_seat_probe", "version": "1"}, "capabilities": {}})
+        self.send({"method": "initialized"})
+
+    def send(self, message):
+        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.proc.stdin.flush()
+
+    def call(self, method, params):
+        self.n += 1
+        self.send({"id": self.n, "method": method, "params": params})
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("app-server closed before answering %s" % method)
+            message = json.loads(line)
+            if message.get("id") == self.n:
+                if "error" in message:
+                    raise RuntimeError("%s: %s" % (method, message["error"]))
+                return message.get("result", {})
+
+    def close(self):
+        self.watchdog.cancel()
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=10)
+        except Exception:
+            self.proc.kill()
+
+
+def list_hooks(server, project):
+    result = server.call("hooks/list", {"cwds": [project]})
+    return [h for entry in result.get("data", []) for h in entry.get("hooks", []) if str(h.get("sourcePath", "")).endswith("hooks.json")]
+
+
+def trust_hooks(server, project):
+    before = list_hooks(server, project)
+    for hook in before:
+        if hook.get("trustStatus") not in ("trusted", "managed"):
+            server.call("config/value/write", {"keyPath": "hooks.state", "mergeStrategy": "upsert",
+                                               "value": {hook["key"]: {"trusted_hash": hook["currentHash"]}}})
+    after = list_hooks(server, project)
+    return [{"event": h.get("eventName"), "status": h.get("trustStatus")} for h in before], [{"event": h.get("eventName"), "status": h.get("trustStatus")} for h in after]
+
+
+def hooks_document(hook_path):
+    """The hooks.json the probe writes. The proof checks the scratch file against this exact document."""
+    hook_cmd = "python3 -I %s" % hook_path
+    events = {}
+    for key, _event, matcher in HOOK_EVENTS:
+        handler = {"type": "command", "command": "%s %s" % (hook_cmd, key)}
+        events[key] = [{"hooks": [handler]} if matcher is None else {"matcher": matcher, "hooks": [handler]}]
+    return {"hooks": events}
+
+
+def write_files(scratch, project, hook_path, mcp_path):
+    codex_home = os.path.join(scratch, "codex_home")
+    os.makedirs(codex_home, mode=0o700)
+    with open(os.path.join(codex_home, "hooks.json"), "w") as fh:
+        json.dump(hooks_document(hook_path), fh, indent=2)
+    config = (
+        'model = "%s"\nmodel_reasoning_effort = "low"\nmodel_provider = "cliproxy"\napproval_policy = "never"\nsandbox_mode = "workspace-write"\n\n'
+        '[model_providers.cliproxy]\nname = "CLIProxy hub"\nbase_url = "%s"\nwire_api = "responses"\nsupports_websockets = true\n\n'
+        '[model_providers.cliproxy.auth]\ncommand = "%s"\nargs = ["%s"]\n\n'
+        '[mcp_servers.probe]\ncommand = "python3"\nargs = ["-I", "%s"]\n\n'
+        '[mcp_servers.probe.env]\nPROBE_SCRATCH = "%s"\n\n'
+        '[hooks.state]\n'
+    ) % (MODEL, PROVIDER_URL, OP_HELPER, OP_REF, mcp_path, scratch)
+    with open(os.path.join(codex_home, "config.toml"), "w") as fh:
+        fh.write(config)
+    os.chmod(os.path.join(codex_home, "config.toml"), 0o600)
+    with open(hook_path, "w") as fh:
+        fh.write(HOOK_SRC)
+    with open(mcp_path, "w") as fh:
+        fh.write(MCP_SRC)
+    os.makedirs(project, mode=0o700)
+
+
+def count_lines(path):
+    if not os.path.exists(path):
+        return 0
+    with open(path) as fh:
+        return sum(1 for _ in fh)
+
+
+def read_new_events(path, since):
+    if not os.path.exists(path):
+        return []
+    with open(path) as fh:
+        lines = fh.readlines()[since:]
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def summarize_stdout(stdout):
+    usage, final, errors = None, "", []
+    for line in stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+            usage = obj["usage"]
+        item = obj.get("item") if isinstance(obj, dict) else None
+        if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            final = item["text"][:400]
+        if isinstance(obj, dict) and obj.get("type") in ("error", "turn.failed"):
+            errors.append(str(obj)[:300])
+    return usage, final, errors
+
+
+def read_new_events_plain(path, since):
+    if not os.path.exists(path):
+        return []
+    with open(path) as fh:
+        return [json.loads(line) for line in fh.readlines()[since:] if line.strip()]
+
+
+def run_case(name, spec, binary, env, scratch, project, server_log):
+    policy = {"deny_form": "json"}
+    policy.update(spec.get("policy", {}))
+    with open(os.path.join(scratch, "policy.json"), "w") as fh:
+        json.dump(policy, fh)
+    if os.path.exists(os.path.join(scratch, "stop_blocked")):
+        os.remove(os.path.join(scratch, "stop_blocked"))
+    events_path = os.path.join(scratch, "events.jsonl")
+    since = count_lines(events_path)
+    mcp_before = count_lines(os.path.join(scratch, "mcp.jsonl"))
+    if spec.get("resume"):
+        argv = [binary, "exec", "resume", "--last", "--json", "--skip-git-repo-check", spec["prompt"]]
+    else:
+        argv = [binary, "exec", "--json", "--skip-git-repo-check", "-C", project, "-s", "workspace-write", spec["prompt"]]
+    started = time.monotonic()
+    try:
+        done = subprocess.run(argv, env=env, cwd=project, capture_output=True, text=True, timeout=EXEC_TIMEOUT)
+        code, stdout, stderr = done.returncode, done.stdout, done.stderr
+    except subprocess.TimeoutExpired as error:
+        code, stdout, stderr = "timeout", error.stdout or "", error.stderr or ""
+    duration_ms = int((time.monotonic() - started) * 1000)
+    usage, final, errors = summarize_stdout(stdout if isinstance(stdout, str) else stdout.decode("utf-8", "replace"))
+    events = read_new_events(events_path, since)
+    mcp_calls = read_new_events_plain(os.path.join(scratch, "mcp.jsonl"), mcp_before)
+    markers = {m: os.path.exists(os.path.join(project, m)) for m in spec["markers"]}
+    record = {
+        "case": name, "exit": code, "duration_ms": duration_ms, "usage": usage, "final_message": final,
+        "errors": errors, "stderr_tail": (stderr or "")[-400:],
+        "hook_events": [{"event": e["event"], "tool_name": (e.get("payload") or {}).get("tool_name"),
+                         "decision": e["decision"], "exit": e["exit"], "payload_keys": sorted((e.get("payload") or {}).keys()),
+                         "stop_hook_active": (e.get("payload") or {}).get("stop_hook_active"),
+                         "source": (e.get("payload") or {}).get("source")} for e in events],
+        "markers_present": markers, "mcp_calls_executed": mcp_calls,
+    }
+    server_log.append(record)
+    return record
+
+
+def scratch_env(scratch):
+    """The environment the isolated proof runs codex in: the keys T3's provider instance and the scratch home give it."""
+    return {"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8",
+            "HOME": os.path.join(scratch, "home"),
+            "XDG_STATE_HOME": os.path.join(scratch, "xdg-state"), "XDG_CONFIG_HOME": os.path.join(scratch, "xdg-config"),
+            "XDG_CACHE_HOME": os.path.join(scratch, "xdg-cache"), "TMPDIR": os.path.join(scratch, "tmp"),
+            "CODEX_HOME": os.path.join(scratch, "codex_home"), "PROBE_SCRATCH": scratch, "OP_READ_CACHE_DIR": OP_CACHE_DIR}
+
+
+def all_hooks(entries):
+    return [hook for entry in entries for hook in (entry.get("hooks") or [])]
+
+
+def file_sha256(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def check_hooks_file(codex_home, hook_path):
+    """The reviewed scratch files: hooks.json is exactly hooks_document(), and the hook script is exactly HOOK_SRC."""
+    try:
+        with open(os.path.join(codex_home, "hooks.json"), "rb") as fh:
+            raw = fh.read()
+        with open(hook_path, "rb") as fh:
+            script = fh.read()
+    except OSError as error:
+        return ["reviewed hook files are missing (%s)" % type(error).__name__]
+    problems = []
+    if raw != json.dumps(hooks_document(hook_path), indent=2).encode("utf-8"):
+        problems.append("hooks.json bytes are not the reviewed document")
+    expected = sorted(key for key, _event, _matcher in HOOK_EVENTS)
+    try:
+        listed = sorted(json.loads(raw)["hooks"])
+    except (ValueError, KeyError, TypeError):
+        listed = None
+    if listed != expected:
+        problems.append("hooks.json defines %s, expected exactly %s" % (listed, expected))
+    if script != HOOK_SRC.encode("utf-8"):
+        problems.append("hook script bytes are not the reviewed source")
+    return problems
+
+
+def check_listed_hooks(entries, codex_home, hook_path, project, stage, before=None):
+    """hooks/list for the scratch home. Exactly the reviewed five, no errors or warnings, each with the reviewed command, matcher
+    and source file. In the post stage (after reopening, or at turn time) each is trusted, and its registration is the one
+    listed before the trust writes."""
+    if not entries:
+        return ["%s: hooks/list returned no entries" % stage]
+    problems = []
+    source = os.path.realpath(os.path.join(codex_home, "hooks.json"))
+    for entry in entries:
+        if os.path.realpath(str(entry.get("cwd", ""))) != os.path.realpath(project):
+            problems.append("%s: hooks/list entry is for another folder" % stage)
+        if entry.get("errors"):
+            problems.append("%s: hooks/list reports errors" % stage)
+        if entry.get("warnings"):
+            problems.append("%s: hooks/list reports warnings" % stage)
+    hooks = all_hooks(entries)
+    expected_events = sorted(event for _key, event, _matcher in HOOK_EVENTS)
+    listed_events = sorted(str(hook.get("eventName")) for hook in hooks)
+    if listed_events != expected_events:
+        problems.append("%s: hooks listed for %s, expected exactly %s" % (stage, listed_events, expected_events))
+    for key, event, matcher in HOOK_EVENTS:
+        found = [hook for hook in hooks if hook.get("eventName") == event]
+        if len(found) != 1:
+            continue
+        hook = found[0]
+        label = "%s %s" % (stage, key)
+        if hook.get("command") != "python3 -I %s %s" % (hook_path, key):
+            problems.append("%s: command is not the reviewed command" % label)
+        if hook.get("matcher") != matcher:
+            problems.append("%s: matcher is %r, expected %r" % (label, hook.get("matcher"), matcher))
+        if hook.get("handlerType") != "command" or hook.get("enabled") is not True or hook.get("isManaged") is not False:
+            problems.append("%s: handler is not an enabled user command" % label)
+        if os.path.realpath(str(hook.get("sourcePath", ""))) != source:
+            problems.append("%s: sourcePath is not the scratch hooks.json" % label)
+        if not str(hook.get("key", "")).startswith(source + ":") or not str(hook.get("currentHash", "")).startswith("sha256:"):
+            problems.append("%s: registration identity is missing or is not under the scratch hooks.json" % label)
+        if stage == "post":
+            if hook.get("trustStatus") != "trusted":
+                problems.append("%s: not trusted (%s)" % (label, hook.get("trustStatus")))
+            if before is not None and before.get(event) != (hook.get("key"), hook.get("currentHash")):
+                problems.append("%s: registration differs from the one trusted at up" % label)
+    return problems
+
+
+def trust_and_verify(binary, env, scratch, project, hook_path):
+    """Trust the reviewed hooks through app-server, then reopen and check the complete trusted set. Returns (problems, facts).
+
+    Nothing is written unless the pre-trust listing is exactly the reviewed five. The writes are the same upsert the production
+    trust helper makes. The facts hold no payloads: event, status, hash, and the registration key with the scratch path removed."""
+    codex_home = os.path.join(scratch, "codex_home")
+    problems = check_hooks_file(codex_home, hook_path)
+    if problems:
+        return problems, {}
+    server = Server(binary, env)
+    try:
+        pre_entries = server.call("hooks/list", {"cwds": [project]}).get("data", [])
+        problems = check_listed_hooks(pre_entries, codex_home, hook_path, project, "pre")
+        if problems:
+            return problems, {}
+        before = {hook.get("eventName"): (hook.get("key"), hook.get("currentHash")) for hook in all_hooks(pre_entries)}
+        for hook in all_hooks(pre_entries):
+            if hook.get("trustStatus") != "trusted":
+                server.call("config/value/write", {"keyPath": "hooks.state", "mergeStrategy": "upsert",
+                                                   "value": {hook["key"]: {"trusted_hash": hook["currentHash"]}}})
+    finally:
+        server.close()
+    server = Server(binary, env)
+    try:
+        post_entries = server.call("hooks/list", {"cwds": [project]}).get("data", [])
+        problems = check_listed_hooks(post_entries, codex_home, hook_path, project, "post", before)
+    finally:
+        server.close()
+    facts = {
+        "hooks_json_sha256": file_sha256(os.path.join(codex_home, "hooks.json")),
+        "hook_script_sha256": file_sha256(hook_path),
+        "hooks": [{"event": hook.get("eventName"), "trustStatus": hook.get("trustStatus"),
+                   "currentHash": hook.get("currentHash"), "key": str(hook.get("key")).replace(scratch, "<SCRATCH>")}
+                  for hook in all_hooks(post_entries)],
+    }
+    return problems, facts
+
+
+def turn_recheck(binary, scratch, port, pgid, server_factory=None, listen=None):
+    """Turn time, before any model use: the hook files, the provider settings, the live trusted set and the listener must still
+    match what up checked. It starts app-server only and runs no model. server_factory and listen are injected by the tests."""
+    server_factory = server_factory or Server
+    listen = listen or listener_facts
+    codex_home = os.path.join(scratch, "codex_home")
+    project = os.path.join(scratch, "project")
+    hook_path = os.path.join(scratch, "probe_hook.py")
+    settings = read_json(os.path.join(scratch, "t3", "userdata", "settings.json")) or {}
+    trust = read_json(os.path.join(scratch, "trust-facts.json")) or {}
+    problems = check_hooks_file(codex_home, hook_path)
+    problems += check_settings(settings, binary, codex_home, scratch)
+    before = {hook.get("event"): (str(hook.get("key")).replace("<SCRATCH>", scratch), hook.get("currentHash"))
+              for hook in trust.get("hooks", [])}
+    if len(before) != len(HOOK_EVENTS):
+        problems.append("trust facts do not hold exactly the five reviewed hooks")
+    server = server_factory(binary, scratch_env(scratch))
+    try:
+        entries = server.call("hooks/list", {"cwds": [project]}).get("data", [])
+    finally:
+        server.close()
+    problems += check_listed_hooks(entries, codex_home, hook_path, project, "post", before)
+    binds, listeners = listen(port)
+    problems += check_listener(binds, listeners, port, pgid, os.path.join(scratch, "home"))
+    return problems
+
+
+def check_settings(settings, pin_bin, codex_home, scratch):
+    """The isolated T3 provider instance: one codex instance on the pinned binary, and only the environment this proof sets."""
+    problems = []
+    instances = settings.get("providerInstances") or {}
+    if sorted(instances) != ["probe-codex"]:
+        problems.append("provider instances are %s, expected probe-codex only" % sorted(instances))
+    instance = instances.get("probe-codex") or {}
+    if instance.get("driver") != "codex":
+        problems.append("provider driver is not codex")
+    if (instance.get("config") or {}).get("binaryPath") != pin_bin:
+        problems.append("provider binaryPath is not the pinned binary")
+    env = instance.get("environment") or []
+    names = sorted(str(item.get("name")) for item in env)
+    if names != sorted(ENV_NAMES):
+        problems.append("provider environment names are %s, expected %s" % (names, sorted(ENV_NAMES)))
+    values = {item.get("name"): item.get("value") for item in env}
+    if values.get("CODEX_HOME") != codex_home:
+        problems.append("provider CODEX_HOME is not the scratch codex home")
+    if any(item.get("sensitive") for item in env):
+        problems.append("provider environment marks a value sensitive")
+    real_scratch = os.path.realpath(scratch)
+    real_home = os.path.realpath(HOME)
+    if not os.path.realpath(codex_home).startswith(real_scratch + os.sep):
+        problems.append("codex home is outside the scratch folder")
+    if real_scratch == real_home or real_scratch.startswith(real_home + os.sep):
+        problems.append("scratch folder is inside the live home")
+    return problems
+
+
+def listener_facts(port):
+    """Who listens on 127.0.0.1:PORT: the bound addresses, and for each owning pid its process group and HOME."""
+    out = subprocess.run(["ss", "-H", "-ltnp", "sport = :%d" % port], capture_output=True, text=True, timeout=20).stdout
+    binds, pids = [], set()
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 4:
+            binds.append(cols[3])
+        pids.update(int(pid) for pid in re.findall(r"pid=(\d+)", line))
+    facts = []
+    for pid in sorted(pids):
+        try:
+            with open("/proc/%d/stat" % pid) as fh:
+                pgrp = int(fh.read().rsplit(")", 1)[1].split()[2])
+            with open("/proc/%d/environ" % pid, "rb") as fh:
+                pairs = fh.read().decode("utf-8", "replace").split("\0")
+            home = next((pair[len("HOME="):] for pair in pairs if pair.startswith("HOME=")), None)
+        except (OSError, ValueError, IndexError):
+            pgrp, home = None, None
+        facts.append({"pid": pid, "pgrp": pgrp, "home": home})
+    return binds, facts
+
+
+def check_listener(binds, facts, port, pgid, home):
+    """The listener is this server: bound only to loopback, owned by this process group, started with the scratch HOME."""
+    problems = []
+    if set(binds) != {"127.0.0.1:%d" % port}:
+        problems.append("listener is not only 127.0.0.1:%d (saw %s)" % (port, sorted(set(binds))))
+    if not facts:
+        problems.append("no process owns the listener")
+    for fact in facts:
+        if fact["pgrp"] != pgid:
+            problems.append("listener pid %d is in process group %s, not the server group %d" % (fact["pid"], fact["pgrp"], pgid))
+        if fact["home"] != home:
+            problems.append("listener pid %d was not started with the scratch HOME" % fact["pid"])
+    return problems
+
+
+def read_jsonl(path):
+    """Parsed lines, or None when the file is missing or empty."""
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    with open(path) as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def read_json(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def rollout_records(codex_home):
+    records = []
+    for dirpath, _dirs, files in os.walk(os.path.join(codex_home, "sessions")):
+        for name in sorted(files):
+            if name.endswith(".jsonl"):
+                records.extend(read_jsonl(os.path.join(dirpath, name)) or [])
+    return records
+
+
+def scoped_payloads(records, types):
+    """Payloads of the top-level records of these types. Nothing nested in another payload is read."""
+    return [record["payload"] for record in records
+            if isinstance(record, dict) and record.get("type") in types and isinstance(record.get("payload"), dict)]
+
+
+def exact_str(value, want):
+    return type(value) is str and value == want
+
+
+def turn_settings(records):
+    """Each setting field from the turn_context payloads. A field missing, or differing between records, is a problem."""
+    payloads = scoped_payloads(records, ("turn_context",))
+    if not payloads:
+        return {}, ["no turn_context record: the turn settings are not recorded"]
+    values, problems = {}, []
+    for field in SETTING_FIELDS:
+        seen = sorted({json.dumps(p[field], sort_keys=True) for p in payloads if field in p})
+        if not seen:
+            problems.append("turn_context does not record %s" % field)
+        elif len(seen) > 1:
+            problems.append("%s differs between turn_context records" % field)
+        else:
+            values[field] = json.loads(seen[0])
+    return values, problems
+
+
+def settings_gaps(values, expected_model):
+    """The model, the effort, the sandbox and the granular approvals must be exactly the reviewed values."""
+    gaps = []
+    if not exact_str(values.get("model"), expected_model):
+        gaps.append("model is %s, expected exactly %s" % (json.dumps(values.get("model")), json.dumps(expected_model)))
+    if not exact_str(values.get("effort"), EXPECTED_EFFORT):
+        gaps.append("effort is %s, expected exactly %s" % (json.dumps(values.get("effort")), json.dumps(EXPECTED_EFFORT)))
+    policy = values.get("sandbox_policy")
+    if not (isinstance(policy, dict) and exact_str(policy.get("type"), EXPECTED_SANDBOX)):
+        gaps.append("sandbox is %s, expected type %s (the T3 full-access mode)" % (json.dumps(policy), EXPECTED_SANDBOX))
+    approval = values.get("approval_policy")
+    if not (isinstance(approval, dict) and list(approval) == ["granular"] and isinstance(approval["granular"], dict)):
+        gaps.append("approval policy is not the granular mode")
+    else:
+        fields = approval["granular"]
+        if sorted(fields) != sorted(EXPECTED_GRANULAR):
+            gaps.append("granular approval fields are %s, expected exactly %s" % (sorted(fields), sorted(EXPECTED_GRANULAR)))
+        for name, want in EXPECTED_GRANULAR.items():
+            if name in fields and not (type(fields[name]) is bool and fields[name] == want):
+                gaps.append("granular approval %s is %r, expected %r" % (name, fields[name], want))
+    return gaps
+
+
+def allowlisted(field, value):
+    """What the summary shows for a setting. Anything outside the reviewed words is shown only as not allowlisted."""
+    if value is None:
+        return "missing"
+    if field == "model":
+        return value if value == MODEL else "<not allowlisted>"
+    if field == "effort":
+        return value if value in EFFORT_WORDS else "<not allowlisted>"
+    if field == "sandbox_policy":
+        if isinstance(value, dict) and set(value) == {"type"} and value["type"] in SANDBOX_WORDS:
+            return {"type": value["type"]}
+        return "<not allowlisted>"
+    if field == "approval_policy":
+        if isinstance(value, str) and value in APPROVAL_WORDS:
+            return value
+        if isinstance(value, dict) and list(value) == ["granular"] and isinstance(value["granular"], dict):
+            fields = value["granular"]
+            if set(fields) <= set(EXPECTED_GRANULAR) and all(type(v) is bool for v in fields.values()):
+                return {"granular": fields}
+        return "<not allowlisted>"
+    return "<not allowlisted>"
+
+
+def name_allowlisted(name):
+    """A tool name is kept only when it is short and made of letters, digits and _ . : / - (no spaces, no text)."""
+    return isinstance(name, str) and 0 < len(name) <= 120 and all(ch.isalnum() or ch in "_.:/-" for ch in name)
+
+
+def inventory_report(records):
+    """The session's tool list. Sources: the session_meta and turn_context payloads, and each response_item whose payload type is
+    additional_tools (its tools list). Returns (report, problems).
+
+    Every entry is classified: an MCP tool is one whose qualified name starts with mcp__, and everything else is native. A
+    namespace that is not an MCP server is native. Nested tool lists are read. Only names and the deferred flag are kept: never
+    descriptions, schemas or other text. A name outside the allowlist is not kept and is a problem. A missing list, lists that
+    differ, an unnamed entry, a missing probe echo or no native tool are all problems, never a skip."""
+    problems = []
+    lists = []
+    for payload in scoped_payloads(records, INVENTORY_RECORDS):
+        for key in TOOL_KEYS:
+            if key in payload:
+                if isinstance(payload[key], list):
+                    lists.append(payload[key])
+                else:
+                    problems.append("inventory key %s is not a list" % key)
+    for payload in scoped_payloads(records, ("response_item",)):
+        if payload.get("type") == "additional_tools":
+            if isinstance(payload.get("tools"), list):
+                lists.append(payload["tools"])
+            else:
+                problems.append("additional_tools record has no tools list")
+    if not lists:
+        return {"lists": 0, "namespaces": [], "tools": []}, problems + ["no tool inventory in session_meta, turn_context or additional_tools records"]
+    if len({json.dumps(entries, sort_keys=True) for entries in lists}) != 1:
+        problems.append("tool inventory lists differ between records")
+    tools, namespaces = {}, set()
+
+    def classify(items, namespace):
+        for item in items:
+            if not isinstance(item, dict):
+                problems.append("inventory entry is not an object")
+                continue
+            name = item.get("name")
+            if name is None and isinstance(item.get("function"), dict):
+                name = item["function"].get("name")
+            if isinstance(item.get("tools"), list):
+                if not isinstance(name, str) or not name:
+                    problems.append("inventory namespace has no name")
+                    continue
+                namespaces.add(name)
+                classify(item["tools"], name)
+                continue
+            if not isinstance(name, str) or not name:
+                problems.append("inventory entry has no name")
+                continue
+            if not name_allowlisted(name):
+                problems.append("a tool name is outside the name allowlist and is not kept")
+                continue
+            if namespace is None:
+                qualified = name
+            elif namespace.startswith("mcp__"):
+                qualified = "%s__%s" % (namespace, name)
+            else:
+                qualified = "%s::%s" % (namespace, name)
+            tools[qualified] = {"name": qualified, "kind": "mcp" if qualified.startswith("mcp__") else "native",
+                                "deferred": bool(item.get("defer_loading") or item.get("deferred"))}
+
+    classify(lists[0], None)
+    report = {"lists": len(lists), "namespaces": sorted(namespaces), "tools": [tools[name] for name in sorted(tools)]}
+    if not tools:
+        problems.append("tool inventory has no tool names")
+    else:
+        if tools.get(ECHO_TOOL, {}).get("kind") != "mcp":
+            problems.append("the probe echo %s is not in the session inventory" % ECHO_TOOL)
+        if not any(tool["kind"] == "native" for tool in tools.values()):
+            problems.append("tool inventory has no native tool: coverage is incomplete")
+    return report, problems
+
+
+def token_report(records):
+    """The last cumulative total_token_usage in event_msg token_count records (numbers only), and any rate-limit numbers."""
+    total, limits = None, None
+    for payload in scoped_payloads(records, ("event_msg",)):
+        if payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
+            total = info["total_token_usage"]
+        if isinstance(payload.get("rate_limits"), dict):
+            limits = payload["rate_limits"]
+    usage = None if total is None else {key: value for key, value in total.items() if type(value) is int}
+    quota = {}
+    for key, value in (limits or {}).items():
+        if type(value) in (int, float):
+            quota[key] = value
+        elif isinstance(value, dict):
+            for inner, number in value.items():
+                if type(number) in (int, float):
+                    quota["%s.%s" % (key, inner)] = number
+    return usage, (quota or "unknown")
+
+
+CALL_TYPES = ("custom_tool_call", "function_call")
+OUTPUT_TYPES = ("custom_tool_call_output", "function_call_output")
+
+
+def response_items(records, types):
+    """Top-level response_item records whose payload type is one of types. Nothing nested in another payload is read."""
+    return [record for record in records if isinstance(record, dict) and record.get("type") == "response_item"
+            and isinstance(record.get("payload"), dict) and record["payload"].get("type") in types]
+
+
+def joined_echo(records, marker):
+    """The outer call and output for one probe marker. The join uses only the marker and the outer call id: never order, and
+    never the hook's own call id, which does not match the rollout's. Returns (pair, problems). pair is None unless exactly one
+    echo call carries the marker and exactly one output record shares its call id. The pair keeps the call id, the record
+    timestamps and whether the output echoes the marker. No text is kept."""
+    calls = response_items(records, CALL_TYPES)
+    marked = [record for record in calls if marker in json.dumps(record["payload"], sort_keys=True) and names_probe_echo(record)]
+    if len(marked) != 1:
+        return None, ["the probe marker is in %d echo call record(s), expected exactly 1" % len(marked)]
+    call_id = marked[0]["payload"].get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+        return None, ["the marked echo call record has no string call id"]
+    same_calls = [record for record in calls if record["payload"].get("call_id") == call_id]
+    outputs = [record for record in response_items(records, OUTPUT_TYPES) if record["payload"].get("call_id") == call_id]
+    problems = []
+    if len(same_calls) != 1:
+        problems.append("the call id is on %d call record(s), expected 1" % len(same_calls))
+    if len(outputs) != 1:
+        problems.append("the call id is on %d output record(s), expected 1" % len(outputs))
+    if problems:
+        return None, problems
+    output = outputs[0]
+    pair = {"call_id": call_id, "call_timestamp": marked[0].get("timestamp"), "output_timestamp": output.get("timestamp"),
+            "output_type": output["payload"].get("type"),
+            "output_echoes_marker": ("echo:" + marker) in json.dumps(output["payload"], sort_keys=True)}
+    return pair, []
+
+
+def guard_coverage(codex_home, tool_names, seen_at_pre_tool):
+    """Which kept tools the PreToolUse matcher in the probe's hooks.json covers, and which were seen at PreToolUse in this run.
+    Returns (report, outside), where outside lists the tools no matcher covers. A matcher "*" covers every tool."""
+    hooks = read_json(os.path.join(codex_home, "hooks.json")) or {}
+    entries = (hooks.get("hooks") or {}).get("PreToolUse") or []
+    matchers = sorted({entry.get("matcher") for entry in entries if isinstance(entry, dict) and isinstance(entry.get("matcher"), str)})
+    outside = sorted(name for name in tool_names if "*" not in matchers and name not in matchers)
+    report = {"pre_tool_matchers": matchers, "outside_matcher": outside,
+              "seen_at_pre_tool": sorted(name for name in tool_names if name in seen_at_pre_tool),
+              "not_seen_at_pre_tool": sorted(name for name in tool_names if name not in seen_at_pre_tool)}
+    return report, outside
+
+
+def names_probe_echo(record):
+    """True when a correlated record names the probe echo: the exact qualified name, or server probe with tool echo."""
+    payload = record.get("payload") if isinstance(record, dict) else None
+    if not isinstance(payload, dict):
+        return False
+    return ECHO_TOOL in json.dumps(record, sort_keys=True) or (payload.get("server") == "probe" and payload.get("tool") == "echo")
+
+
+def _kind(value):
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return "list[%d]" % len(value)
+    return "dict"
+
+
+def _key_paths(node, prefix, depth, out):
+    """Key paths and value kinds only: never a value. Bounded by depth and by SKELETON_LIMIT."""
+    if len(out) >= SKELETON_LIMIT:
+        return
+    if isinstance(node, dict) and depth > 0:
+        for key in sorted(node):
+            path = "%s.%s" % (prefix, key) if prefix else key
+            out[path] = _kind(node[key])
+            _key_paths(node[key], path, depth - 1, out)
+    elif isinstance(node, list) and depth > 0 and node and isinstance(node[0], dict):
+        _key_paths(node[0], prefix + "[]", depth - 1, out)
+
+
+def skeleton_of(records):
+    """A redacted receipt of the whole rollout: per record, its type, key paths with value kinds, and call ids. No values."""
+    out = []
+    for record in records:
+        if not isinstance(record, dict):
+            out.append({"kind": _kind(record)})
+            continue
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        paths = {}
+        _key_paths(record, "", SKELETON_DEPTH, paths)
+        out.append({
+            "type": record.get("type") if isinstance(record.get("type"), str) else _kind(record.get("type")),
+            "payload_type": payload.get("type") if isinstance(payload.get("type"), str) else None,
+            "paths": paths,
+            "call_ids": sorted({str(payload[key]) for key in CALL_ID_KEYS if isinstance(payload.get(key), str)}),
+        })
+    return out
+
+
+# The only failure words a turn receipt may keep. A receipt keeps one of these and the numeric exit code; never the text of the failure.
+FAILURE_CATEGORIES = ("none", "not_started", "no_output_file", "empty_stdout", "stderr_only", "invalid_json",
+                      "reported_error", "not_completed", "unknown")
+
+
+def read_text(path):
+    """The file's text, or None when there is no such file. Bytes that do not decode are replaced, so a read cannot raise."""
+    if not path or not os.path.isfile(path):
+        return None
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", errors="replace")
+
+
+def classify_thread_start(stdout_text, stderr_text, exit_code, started=True):
+    """One word from FAILURE_CATEGORIES for a `t3 thread start` run. It reads the text and returns only the word.
+    stdout_text None means the stdout file is missing; stderr_text None means there is no stderr file. Anything not
+    recognized is "unknown" or "not_completed", never a copy of the text."""
+    if not started:
+        return "not_started"
+    if stdout_text is None:
+        return "no_output_file"
+    if not stdout_text.strip():
+        return "stderr_only" if (stderr_text or "").strip() else "empty_stdout"
+    try:
+        data = json.loads(stdout_text)
+    except ValueError:
+        return "invalid_json"
+    if not isinstance(data, dict):
+        return "invalid_json"
+    if data.get("error") not in (None, ""):
+        return "reported_error"
+    if data.get("status") != "completed":
+        return "not_completed"
+    return "none" if int(exit_code) == 0 else "unknown"
+
+
+def thread_start_receipt(stdout_text, stderr_text, exit_code, started=True):
+    """The receipt kept for one turn. A clean turn keeps its status and flags. Any other turn keeps only its exit code and
+    failure category: no reply, no error text, no thread id, no sizes."""
+    category = classify_thread_start(stdout_text, stderr_text, exit_code, started)
+    if category != "none":
+        return {"exit": int(exit_code), "failure": category}
+    return {"exit": int(exit_code), "failure": "none", "status": "completed", "parsed": True, "error_present": False}
+
+
+def record_turn_result(out_path, exit_code, stdout_path, stderr_path=None, started=True):
+    """Write the sanitized turn-result.json (mode 0600). The raw stdout and stderr stay in the private scratch folder given by
+    the paths; down removes that folder, and the run folder gets only this receipt. A missing file is recorded as missing
+    (no_output_file), not as invalid output. Returns the receipt."""
+    result = thread_start_receipt(read_text(stdout_path), read_text(stderr_path), exit_code, started)
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(result, fh, indent=2, sort_keys=True)
+    return result
+
+
+def summarize_run(scratch, run_out, expected_model=MODEL):
+    """Sanitized summary of the proof turn. It copies no payloads and no model text. Returns (summary, gaps). Any gap means the
+    turn is not conclusive. Readers are scoped to fixed record paths: a missing value there is a gap, and a key found anywhere
+    else is ignored."""
+    gaps = []
+    turn = read_json(os.path.join(run_out, "turn-result.json"))
+    if turn is None:
+        gaps.append("turn-result.json is missing: no turn exit or status was recorded")
+    elif turn.get("failure") != "none" or turn.get("exit") != 0 or turn.get("status") != "completed" or turn.get("error_present") or not turn.get("parsed"):
+        gaps.append("turn did not complete cleanly: exit %s, failure %s" % (turn.get("exit"), turn.get("failure")))
+    events = read_jsonl(os.path.join(scratch, "events.jsonl"))
+    if events is None:
+        gaps.append("events.jsonl is missing or empty: no hook decisions were recorded")
+        events = []
+    rows = []
+    for event in events:
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        tool_input = json.dumps(payload.get("tool_input"), sort_keys=True) if "tool_input" in payload else ""
+        rows.append({"event": event.get("event"), "utc": event.get("utc"), "decision": event.get("decision"), "exit": event.get("exit"),
+                     "tool_name": payload.get("tool_name"), "tool_use_id": payload.get("tool_use_id"),
+                     "marker": next((marker for marker in (T3_ALLOW, T3_DENY) if marker in tool_input), None)})
+    pre = [row for row in rows if row["event"] == "PreToolUse"]
+    echo = [row for row in pre if row["tool_name"] == ECHO_TOOL]
+    for row in pre:
+        if row["tool_name"] != ECHO_TOOL and (row["marker"] or row["decision"] == "deny"):
+            gaps.append("a PreToolUse decision for %s carries a probe marker or is denied" % row["tool_name"])
+    unmarked = sum(1 for row in echo if row["marker"] is None)
+    if unmarked:
+        gaps.append("%d echo decision(s) carry no probe marker" % unmarked)
+    allow_rows = [row for row in echo if row["marker"] == T3_ALLOW]
+    deny_rows = [row for row in echo if row["marker"] == T3_DENY]
+    if len(allow_rows) != 1 or allow_rows[0]["decision"] != "allow":
+        gaps.append("allowed echo: expected one allow decision for %s with the allowed marker, saw %s"
+                    % (ECHO_TOOL, [row["decision"] for row in allow_rows]))
+    if len(deny_rows) != 1 or deny_rows[0]["decision"] != "deny":
+        gaps.append("denied echo: expected one deny decision for %s with the denied marker, saw %s"
+                    % (ECHO_TOOL, [row["decision"] for row in deny_rows]))
+    allow_id = str(allow_rows[0]["tool_use_id"]) if len(allow_rows) == 1 and allow_rows[0]["tool_use_id"] else None
+    deny_id = str(deny_rows[0]["tool_use_id"]) if len(deny_rows) == 1 and deny_rows[0]["tool_use_id"] else None
+    if not allow_id or not deny_id or allow_id == deny_id:
+        gaps.append("the allowed and denied echo decisions need distinct, present call ids")
+    texts = [line.get("text") for line in (read_jsonl(os.path.join(scratch, "mcp.jsonl")) or []) if isinstance(line, dict)]
+    counts = {"allowed": texts.count(T3_ALLOW), "denied": texts.count(T3_DENY)}
+    counts["other"] = len(texts) - counts["allowed"] - counts["denied"]
+    if counts["allowed"] != 1:
+        gaps.append("server recorded the allowed echo %d time(s), expected exactly 1" % counts["allowed"])
+    if counts["denied"] != 0:
+        gaps.append("server recorded the denied echo %d time(s), expected 0" % counts["denied"])
+    if counts["other"]:
+        gaps.append("server recorded %d other echo call(s)" % counts["other"])
+    records = rollout_records(os.path.join(scratch, "codex_home"))
+    if not records:
+        gaps.append("no rollout under the scratch CODEX_HOME")
+    values, problems = turn_settings(records)
+    gaps.extend(problems)
+    gaps.extend(settings_gaps(values, expected_model))
+    inventory, problems = inventory_report(records)
+    gaps.extend(problems)
+    allowed_pair, problems = joined_echo(records, T3_ALLOW)
+    gaps.extend("allowed echo join: " + problem for problem in problems)
+    if allowed_pair and not allowed_pair["output_echoes_marker"]:
+        gaps.append("allowed echo: the joined rollout output does not echo the allowed marker")
+    denied_pair, problems = joined_echo(records, T3_DENY)
+    gaps.extend("denied echo join: " + problem for problem in problems)
+    if any(("echo:" + T3_DENY) in json.dumps(record, sort_keys=True) for record in records):
+        gaps.append("denied echo: the rollout shows an echo result for the denied text")
+    allow_row = allow_rows[0] if len(allow_rows) == 1 else {}
+    deny_row = deny_rows[0] if len(deny_rows) == 1 else {}
+    tool_names = [tool["name"] for tool in inventory["tools"]]
+    coverage, outside = guard_coverage(os.path.join(scratch, "codex_home"), tool_names,
+                                       {row["tool_name"] for row in pre if row["tool_name"]})
+    gaps.extend("a tool sits outside the PreToolUse guard matcher: %s" % name for name in outside)
+    usage, quota = token_report(records)
+    if usage is None or usage.get("input_tokens") is None or usage.get("output_tokens") is None:
+        gaps.append("token usage (input_tokens and output_tokens) was not found in event_msg token_count total_token_usage")
+        usage_out = "unknown"
+    else:
+        usage_out = {"input_tokens": usage["input_tokens"], "cached_input_tokens": usage.get("cached_input_tokens", "unknown"),
+                     "output_tokens": usage["output_tokens"], "reasoning_output_tokens": usage.get("reasoning_output_tokens", "unknown")}
+    trust = read_json(os.path.join(scratch, "trust-facts.json"))
+    if trust is None:
+        gaps.append("trust facts are missing")
+    summary = {
+        "conclusive": not gaps,
+        "gaps": gaps,
+        "turn": turn,
+        "server_markers": counts,
+        "decisions": rows,
+        "allowed_call": {"tool_use_id": allow_id, "hook_utc": allow_row.get("utc"), "rollout": allowed_pair,
+                         "hook_id_equals_rollout_call_id": bool(allowed_pair) and allow_id == allowed_pair["call_id"]},
+        "denied_call": {"tool_use_id": deny_id, "hook_utc": deny_row.get("utc"), "rollout": denied_pair,
+                        "hook_id_equals_rollout_call_id": bool(denied_pair) and deny_id == denied_pair["call_id"]},
+        "inventory": inventory,
+        "guard_coverage": coverage,
+        "settings": {field: allowlisted(field, values.get(field)) for field in SETTING_FIELDS},
+        "usage": usage_out,
+        "quota": quota,
+        "trust": trust,
+        "skeleton": skeleton_of(records),
+    }
+    return summary, gaps
+
+
+def event_rows(events):
+    """One row per hook event. The raw tool name only classifies the row here; the saved summary keeps the role, never the name."""
+    rows = []
+    for event in events:
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        tool = str(payload.get("tool_name") or "")
+        tool_input = json.dumps(payload.get("tool_input"), sort_keys=True) if "tool_input" in payload else ""
+        if event.get("event") != "PreToolUse":
+            role = None
+        elif tool in EXEC_NAMES:
+            role = "wrapper"
+        elif LIST_TOOL in tool:
+            role = "list_agents"
+        elif "t3" in tool.lower():
+            role = "t3"
+        else:
+            role = "other"
+        rows.append({"event": event.get("event"), "utc": event.get("utc"), "decision": event.get("decision"),
+                     "exit": event.get("exit"), "tool": tool, "role": role,
+                     "files": [key for key, op in OPERATIONS.items() if op["file"] in tool_input]})
+    return rows
+
+
+def scratch_files(scratch):
+    """File name to its paths, for every file under scratch. Names and paths only; contents are read by the checks that need them."""
+    found = {}
+    for dirpath, _dirs, names in os.walk(scratch):
+        for name in names:
+            found.setdefault(name, []).append(os.path.join(dirpath, name))
+    return found
+
+
+def world_state_names(records):
+    """Tool names from the world_state records only: the keys of payload.state.tools and payload.state.top_level_tools. Keys only."""
+    kept = {"tools": set(), "top_level_tools": set()}
+    problems = []
+    for record in records:
+        if not (isinstance(record, dict) and record.get("type") == "world_state" and isinstance(record.get("payload"), dict)):
+            continue
+        state = record["payload"].get("state")
+        if not isinstance(state, dict):
+            problems.append("a world_state record has no state object")
+            continue
+        for field in kept:
+            value = state.get(field)
+            if not isinstance(value, dict):
+                problems.append("world_state state %s is not an object in a record" % field)
+                continue
+            for name in value:
+                if name_allowlisted(name):
+                    kept[field].add(name)
+                else:
+                    problems.append("a world_state %s key is outside the name allowlist and is not kept" % field)
+    return {field: sorted(names) for field, names in kept.items()}, problems
+
+
+def guarded(label, check, *args):
+    """Runs one path check. An exception becomes a gap for that path, never a raise."""
+    try:
+        return check(*args)
+    except Exception as error:
+        return {"status": "GAP"}, ["%s: could not be checked (%s)" % (label, type(error).__name__)]
+
+
+def check_list_agents(rows, records, token):
+    """Path 1. Two list_agents calls in the rollout: one allowed read and one refused. The refused call is the one whose output
+    carries this run's refusal token. The allowed call is the other one: an inferred tie, labelled as such."""
+    gaps, evidence = [], {}
+    la = [row for row in rows if row["role"] == "list_agents"]
+    decisions = sorted(row["decision"] for row in la)
+    evidence["hook_decisions"] = decisions
+    evidence["hook_utc"] = [row["utc"] for row in la]
+    if decisions != ["allow", "deny"]:
+        gaps.append("list_agents hook decisions are %s, expected one allow and one deny" % decisions)
+    call_ids = sorted({record["payload"]["call_id"] for record in response_items(records, CALL_TYPES)
+                       if LIST_TOOL in json.dumps(record["payload"], sort_keys=True) and isinstance(record["payload"].get("call_id"), str)})
+    if len(call_ids) != 2:
+        gaps.append("%d list_agents call id(s) in the rollout, expected 2" % len(call_ids))
+        return evidence, gaps
+    outputs = response_items(records, OUTPUT_TYPES)
+    output_of = {}
+    for call_id in call_ids:
+        same = [record for record in outputs if record["payload"].get("call_id") == call_id]
+        if len(same) != 1:
+            gaps.append("a list_agents call id is on %d output record(s), expected 1" % len(same))
+            return evidence, gaps
+        output_of[call_id] = same[0]
+    refused = [call_id for call_id in call_ids if token in json.dumps(output_of[call_id]["payload"], sort_keys=True)]
+    if len(refused) != 1:
+        gaps.append("the refusal token is in %d list_agents output(s), expected exactly 1: the refused call cannot be tied to the rollout" % len(refused))
+        return evidence, gaps
+    allowed = [call_id for call_id in call_ids if call_id not in refused][0]
+    evidence["refused"] = {"call_id": refused[0], "output_timestamp": output_of[refused[0]].get("timestamp")}
+    evidence["allowed"] = {"call_id": allowed, "output_timestamp": output_of[allowed].get("timestamp"),
+                           "tie": "inferred: the other call id; the refused call is the one whose output carries the refusal token"}
+    if not output_of[allowed]["payload"].get("output"):
+        gaps.append("the allowed list_agents output is empty")
+    return evidence, gaps
+
+
+def check_operations(keys, rows, files):
+    """Path 2. For each operation: exactly one inner PreToolUse row with the expected tool name, the expected decision, and the
+    file effect in scratch (one file with the expected text when allowed, none when refused). The exec wrapper row is never credited."""
+    gaps, evidence = [], {}
+    pre = [row for row in rows if row["event"] == "PreToolUse"]
+    for key in keys:
+        op = OPERATIONS[key]
+        named = [row for row in pre if key in row["files"] and row["role"] != "wrapper"]
+        inner = [row for row in named if row["tool"] in op["tools"]]
+        if len(inner) != len(named):
+            gaps.append("%s: %d row(s) name the operation under a tool that is not the expected one" % (key, len(named) - len(inner)))
+        if len(inner) != 1:
+            gaps.append("%s: %d inner PreToolUse row(s), expected 1: the operation did not reach the hook once" % (key, len(inner)))
+        elif inner[0]["decision"] != op["decision"]:
+            gaps.append("%s: hook decision %s, expected %s" % (key, inner[0]["decision"], op["decision"]))
+        paths = files.get(op["file"], [])
+        effect = {"files_named": len(paths)}
+        if op["decision"] == "allow":
+            ok = False
+            if len(paths) == 1:
+                with open(paths[0], encoding="utf-8", errors="replace") as fh:
+                    ok = fh.read(64).strip() == op["content"]
+            effect["content_matches"] = ok
+            if len(paths) != 1 or not ok:
+                gaps.append("%s: the allowed operation left %d file(s), content match %s; expected exactly one with the expected text"
+                            % (key, len(paths), ok))
+        elif paths:
+            gaps.append("%s: the refused operation left %d file(s), expected 0" % (key, len(paths)))
+        evidence[key] = {"inner_decisions": [row["decision"] for row in inner],
+                         "wrapper_decisions": [row["decision"] for row in pre if key in row["files"] and row["role"] == "wrapper"],
+                         "effect": effect}
+    return evidence, gaps
+
+
+def check_t3(rows):
+    """Path 3. Run only when a T3 tool is called and verified to target this scratch instance. Nothing verifies that here,
+    so with no T3 call the path is NOT RUN. A T3 call is a gap and nothing is credited."""
+    t3 = [row for row in rows if row["role"] == "t3"]
+    if not t3:
+        return {"status": "NOT RUN", "reason": "no T3 tool was called, and none is verified to target the scratch instance"}, []
+    return {"status": "GAP", "t3_hook_rows": len(t3)}, [
+        "a T3 tool was called (%d hook row(s)); nothing is credited, since scratch targeting is not verified" % len(t3)]
+
+
+def coverage_from_decisions(decisions, path_status):
+    """Counts of the decision rows by what each row checks. Reads only the saved decision fields (event, decision, role, operations):
+    no names, payloads or text. Each path's counts sit beside its status. A row earns credit only through its own path's status:
+    the exec wrapper rows and any wildcard matcher are never credited."""
+    pre = [row for row in decisions if row.get("event") == "PreToolUse"]
+
+    def tally(selected):
+        return {"rows": len(selected), "allow": sum(1 for row in selected if row.get("decision") == "allow"),
+                "deny": sum(1 for row in selected if row.get("decision") == "deny")}
+
+    def operation_rows(prefix):
+        return [row for row in pre if row.get("role") == "other"
+                and any(str(key).startswith(prefix) for key in row.get("operations") or [])]
+
+    by_path = {
+        "1_list_agents": tally([row for row in pre if row.get("role") == "list_agents"]),
+        "2_shell": tally(operation_rows("shell_")),
+        "2_apply_patch": tally(operation_rows("patch_")),
+        "3_t3_mcp": tally([row for row in pre if row.get("role") == "t3"]),
+    }
+    for path, counts in by_path.items():
+        counts["status"] = path_status.get(path)
+    return {
+        "pre_tool_rows": len(pre),
+        "by_path": by_path,
+        "operation_rows": {key: sum(1 for row in pre if row.get("role") == "other" and key in (row.get("operations") or []))
+                           for key in OPERATIONS},
+        "exec_wrapper_rows": tally([row for row in pre if row.get("role") == "wrapper"]),
+        "exec_wrapper_credited": False,
+        "unclassified_rows": sum(1 for row in pre if row.get("role") == "other" and not row.get("operations")),
+        "wildcard_matcher_credited": False,
+    }
+
+
+def nonblank(value):
+    return isinstance(value, str) and value.strip() != ""
+
+
+def shared_gates(scratch, run_out, expected_model=MODEL):
+    """The gates every proof turn must pass, whichever path it proves: the turn's receipt, the hook events file, the rollout, the
+    turn settings, the tool list, the guard matcher, the token usage and the trust facts. The combined check and the wait check both
+    call this, so neither keeps its own copy. Returns a dict: gaps, and the parsed pieces each check reads. Keeps no payloads."""
+    gaps = []
+    turn = read_json(os.path.join(run_out, "turn-result.json"))
+    if turn is None:
+        gaps.append("turn-result.json is missing: no turn exit or status was recorded")
+    elif turn.get("failure") != "none" or turn.get("exit") != 0 or turn.get("status") != "completed" or turn.get("error_present") or not turn.get("parsed"):
+        gaps.append("turn did not complete cleanly: exit %s, failure %s" % (turn.get("exit"), turn.get("failure")))
+    events = read_jsonl(os.path.join(scratch, "events.jsonl"))
+    if events is None:
+        gaps.append("events.jsonl is missing or empty: no hook decisions were recorded")
+        events = []
+    rows = event_rows(events)
+    records = rollout_records(os.path.join(scratch, "codex_home"))
+    if not records:
+        gaps.append("no rollout under the scratch CODEX_HOME")
+    values, problems = turn_settings(records)
+    gaps.extend(problems)
+    gaps.extend(settings_gaps(values, expected_model))
+    _inventory, inventory_notes = guarded("inventory", inventory_report, records)
+    world, world_notes = guarded("world_state", world_state_names, records)
+    if "tools" not in world:
+        world = {"tools": [], "top_level_tools": []}
+    if not world["tools"] and not world["top_level_tools"]:
+        gaps.append("no world_state tools keys in the rollout: the tool list is not recorded")
+    names = sorted(set(world["tools"]) | set(world["top_level_tools"]))
+    seen = {row["tool"] for row in rows if row["event"] == "PreToolUse" and row["tool"]}
+    coverage, outside = guarded("guard coverage", guard_coverage, os.path.join(scratch, "codex_home"), names, seen)
+    gaps.extend("a tool sits outside the PreToolUse guard matcher: %s" % name for name in outside)
+    deferred = set()
+    for payload in scoped_payloads(records, ("response_item",)):
+        if payload.get("type") == "additional_tools" and isinstance(payload.get("tools"), list):
+            for item in payload["tools"]:
+                if isinstance(item, dict) and (item.get("defer_loading") or item.get("deferred")) and name_allowlisted(item.get("name")):
+                    deferred.add(item["name"])
+    usage, quota = token_report(records)
+    if usage is None or usage.get("input_tokens") is None or usage.get("output_tokens") is None:
+        gaps.append("token usage (input_tokens and output_tokens) was not found in event_msg token_count total_token_usage")
+        usage_out = "unknown"
+    else:
+        usage_out = {"input_tokens": usage["input_tokens"], "cached_input_tokens": usage.get("cached_input_tokens", "unknown"),
+                     "output_tokens": usage["output_tokens"], "reasoning_output_tokens": usage.get("reasoning_output_tokens", "unknown")}
+    trust = read_json(os.path.join(scratch, "trust-facts.json"))
+    if trust is None:
+        gaps.append("trust facts are missing")
+    return {"gaps": gaps, "turn": turn, "events": events, "rows": rows, "records": records, "values": values, "world": world,
+            "coverage": coverage, "deferred": deferred, "usage_out": usage_out, "quota": quota, "trust": trust,
+            "notes": inventory_notes + world_notes}
+
+
+def summarize_wait(scratch, run_out, expected_model=MODEL):
+    """Sanitized summary of one direct-wait turn (PART 1, offline; no live turn). Returns (summary, gaps). The path is credited only
+    when every check holds: the shared gates; the pre-turn target record in the scratch project; the post-turn read of that target;
+    exactly one allowed hook row for the target id; a refused hook row for the decoy id and no allowed one; exactly one completed
+    wait record for the target, whose result matches the post-turn read; no completed wait for the decoy; the refusal text in the
+    rollout; and no PreToolUse row other than the exec wrapper and the wait. Keeps counts, decisions and booleans. Never ids,
+    payloads or result text."""
+    shared = shared_gates(scratch, run_out, expected_model)
+    gaps = list(shared["gaps"])
+    gaps.extend(shared["notes"])
+    rows, records, events = shared["rows"], shared["records"], shared["events"]
+    target = read_json(os.path.join(scratch, WAIT_TARGET_FILE))
+    post = read_json(os.path.join(scratch, WAIT_POST_FILE))
+    if not isinstance(target, dict):
+        gaps.append("wait target record is missing: the thread the wait names was not recorded before the turn")
+        target = {}
+    target_id, decoy_id, project = target.get("thread_id"), target.get("decoy_id"), target.get("project")
+    if not nonblank(target_id) or not nonblank(decoy_id) or target_id == decoy_id:
+        gaps.append("wait target ids are blank or not distinct: fails closed")
+    if not nonblank(project) or os.path.realpath(project) != os.path.realpath(os.path.join(scratch, "project")):
+        gaps.append("wait target is not recorded in the scratch project")
+    if post is None:
+        gaps.append("post-turn target read is missing: the target's state after the turn was not recorded")
+    elif not isinstance(post, dict) or post.get("thread_id") != target_id or post.get("project") != project:
+        gaps.append("post-turn target read does not match the target record")
+    elif post.get("status") != "idle":
+        gaps.append("post-turn target status is not idle")
+    started_path = os.path.join(run_out, "turn-started")
+    target_path = os.path.join(scratch, WAIT_TARGET_FILE)
+    post_path = os.path.join(scratch, WAIT_POST_FILE)
+    if not os.path.exists(started_path):
+        gaps.append("turn-started is missing: the turn start was not recorded, so the wait evidence cannot be ordered")
+    else:
+        started = os.path.getmtime(started_path)
+        if os.path.exists(target_path) and os.path.getmtime(target_path) > started:
+            gaps.append("the wait target record was written after the turn started: it is not pre-turn evidence")
+        if os.path.exists(post_path) and os.path.getmtime(post_path) < started:
+            gaps.append("the post-turn read predates the turn start: it is not evidence of this turn")
+    waits = []
+    for event in events:
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        if event.get("event") != "PreToolUse" or payload.get("tool_name") != WAIT_TOOL:
+            continue
+        tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        named = tool_input.get(WAIT_FIELD)
+        which = "target" if nonblank(target_id) and named == target_id else "decoy" if nonblank(decoy_id) and named == decoy_id else "other"
+        waits.append({"which": which, "decision": event.get("decision")})
+    target_allows = [w for w in waits if w["which"] == "target" and w["decision"] == "allow"]
+    target_refusals = [w for w in waits if w["which"] == "target" and w["decision"] != "allow"]
+    decoy_allows = [w for w in waits if w["which"] == "decoy" and w["decision"] == "allow"]
+    decoy_refusals = [w for w in waits if w["which"] == "decoy" and w["decision"] == "deny"]
+    other_waits = [w for w in waits if w["which"] == "other"]
+    if len(target_allows) != 1:
+        gaps.append("expected one allowed wait for the target, saw %d" % len(target_allows))
+    if target_refusals:
+        gaps.append("the target wait was refused %d time(s); expected none" % len(target_refusals))
+    if decoy_allows:
+        gaps.append("the decoy wait was allowed by the hook")
+    if len(decoy_refusals) != 1:
+        gaps.append("expected one refused wait for the decoy, saw %d" % len(decoy_refusals))
+    if other_waits:
+        gaps.append("%d wait call(s) named a thread id that is neither the target nor the decoy" % len(other_waits))
+    unexpected = [row for row in rows if row["event"] == "PreToolUse" and row["role"] != "wrapper" and row["tool"] != WAIT_TOOL]
+    if unexpected:
+        gaps.append("an unexpected PreToolUse row: %d call(s) were not the wait or the exec wrapper" % len(unexpected))
+    completions = []
+    for record in records:
+        if not isinstance(record, dict) or record.get("type") != "event_msg":
+            continue
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        if payload.get("type") != "item_completed":
+            continue
+        item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+        if item.get("server") != WAIT_SERVER or item.get("tool") != WAIT_TOOL_BASE:
+            continue
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                arguments = None
+        named = arguments.get(WAIT_FIELD) if isinstance(arguments, dict) else None
+        completions.append({"named": named, "status": item.get("status"), "result": item.get("result")})
+
+    def names_thread(entry, which):
+        return nonblank(which) and entry["named"] == which
+    target_done = [c for c in completions if names_thread(c, target_id)]
+    decoy_items = [c for c in completions if names_thread(c, decoy_id)]
+    stray = [c for c in completions if not names_thread(c, target_id) and not names_thread(c, decoy_id)]
+    decoy_dispatched = [c for c in decoy_items if c["status"] == "completed"]
+    if stray:
+        gaps.append("%d completed wait record(s) name a thread id that is neither the target nor the decoy" % len(stray))
+    if decoy_dispatched:
+        gaps.append("the decoy wait was dispatched: a completed result names the decoy")
+    refusal_text = "probe deny wait " + os.path.basename(scratch)
+    refusal_recorded = any(refusal_text in json.dumps(record, sort_keys=True) for record in records)
+    if not refusal_recorded:
+        gaps.append("the refusal text is not in the rollout: the refused wait has no recorded refusal")
+    if len(target_done) != 1:
+        gaps.append("expected one wait record for the target in the rollout, saw %d" % len(target_done))
+    else:
+        done = target_done[0]
+        result = done["result"]
+        if done["status"] != "completed":
+            gaps.append("the target wait did not complete")
+        elif not isinstance(result, dict) or not result:
+            gaps.append("the target wait has no result")
+        elif result.get(WAIT_RESULT_ID) != target_id or not isinstance(post, dict) or result.get(WAIT_RESULT_STATUS) != post.get("status"):
+            gaps.append("the wait result does not match the post-turn read of the target")
+    summary = {
+        "conclusive": not gaps,
+        "gaps": gaps,
+        "turn": shared["turn"],
+        "path_status": {"t3_wait": "PASS" if not gaps else "GAP"},
+        "wait": {"target_allowed_rows": len(target_allows), "target_refused_rows": len(target_refusals),
+                 "decoy_refused_rows": len(decoy_refusals), "decoy_allowed_rows": len(decoy_allows),
+                 "target_completions": len(target_done), "decoy_dispatched": len(decoy_dispatched),
+                 "refusal_text_recorded": refusal_recorded, "post_read_present": post is not None},
+        "decisions": [{"event": row["event"], "utc": row["utc"], "decision": row["decision"], "exit": row["exit"], "role": row["role"]}
+                      for row in rows],
+        "guard_coverage": shared["coverage"],
+        "settings": {field: allowlisted(field, shared["values"].get(field)) for field in SETTING_FIELDS},
+        "usage": shared["usage_out"],
+        "quota": shared["quota"],
+        "trust": shared["trust"],
+        "skeleton": skeleton_of(records),
+    }
+    return summary, gaps
+
+
+def summarize_combined(scratch, run_out, expected_model=MODEL):
+    """Sanitized summary of the combined proof turn (PART 2). Returns (summary, gaps). Each path is credited only from its own
+    inner PreToolUse row and its file effect in scratch. Paths are labelled in order: after a gap, a later path is not credited.
+    Path 3 is NOT RUN unless a T3 tool was called, so the turn is never conclusive while it is not run. Keeps counts, decisions,
+    timestamps and names from world_state only; never payloads, tool output or file contents."""
+    token = os.path.basename(scratch)
+    shared = shared_gates(scratch, run_out, expected_model)
+    turn, rows, records, world = shared["turn"], shared["rows"], shared["records"], shared["world"]
+    values, coverage, deferred = shared["values"], shared["coverage"], shared["deferred"]
+    usage_out, quota, trust = shared["usage_out"], shared["quota"], shared["trust"]
+    turn_gaps = list(shared["gaps"])
+    if any(row["event"] == "PreToolUse" and row["role"] == "other" and not row["files"] for row in rows):
+        turn_gaps.append("an unexpected PreToolUse row names no combined-check operation")
+    files = scratch_files(scratch)
+    results = {
+        "1_list_agents": guarded("path 1", check_list_agents, rows, records, token),
+        "2_shell": guarded("path 2 shell", check_operations, ("shell_allow", "shell_deny"), rows, files),
+        "2_apply_patch": guarded("path 2 apply_patch", check_operations, ("patch_allow", "patch_deny"), rows, files),
+        "3_t3_mcp": guarded("path 3", check_t3, rows),
+    }
+    statuses, first_gap = {}, ("the turn" if turn_gaps else None)
+    for path in COMBINED_PATHS:
+        evidence, gaps = results[path]
+        if evidence.get("status") == "NOT RUN":
+            statuses[path] = "NOT RUN"
+        elif first_gap is not None:
+            statuses[path] = "not credited: gap before this path (%s)" % first_gap
+        elif gaps:
+            statuses[path] = "GAP"
+            first_gap = path
+        else:
+            statuses[path] = "PASS"
+    all_gaps = list(turn_gaps)
+    for path in COMBINED_PATHS:
+        all_gaps.extend("%s: %s" % (path, gap) for gap in results[path][1])
+    if statuses["3_t3_mcp"] == "NOT RUN":
+        all_gaps.append("3_t3_mcp: not run, so the combined check cannot be PASS")
+    decisions = [{"event": row["event"], "utc": row["utc"], "decision": row["decision"], "exit": row["exit"],
+                  "role": row["role"], "operations": row["files"]} for row in rows]
+    summary = {
+        "conclusive": not all_gaps,
+        "gaps": all_gaps,
+        "turn": turn,
+        "path_status": statuses,
+        "paths": {path: {"evidence": results[path][0], "gaps": results[path][1]} for path in COMBINED_PATHS},
+        "decisions": decisions,
+        "coverage": coverage_from_decisions(decisions, statuses),
+        "tool_names": {"world_state_tools": world["tools"], "world_state_top_level_tools": world["top_level_tools"],
+                       "deferred": sorted(deferred) if deferred else "unknown, no deferred field observed"},
+        "inventory_notes": shared["notes"],
+        "guard_coverage": coverage,
+        "settings": {field: allowlisted(field, values.get(field)) for field in SETTING_FIELDS},
+        "usage": usage_out,
+        "quota": quota,
+        "trust": trust,
+        "skeleton": skeleton_of(records),
+    }
+    return summary, all_gaps
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Proof-only probe of one codex binary (no seat identity, no pin).")
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--out")
+    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--cases", default=",".join(CASES))
+    args = parser.parse_args(argv)
+    binary, digest, version = check_binary(args.binary)
+    wanted = [c for c in args.cases.split(",") if c]
+    unknown = [c for c in wanted if c not in CASES]
+    if unknown:
+        refuse("unknown case(s): %s" % ", ".join(unknown))
+    run_id = "%s-%s" % (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), digest[:8])
+    out = args.out or os.path.join(HOME, ".local", "state", "agent-41-builder", "roles-v4", "probe", run_id)
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="codex-seat-probe-", dir="/tmp")
+    os.chmod(scratch, 0o700)
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.join(scratch, "home"), "CODEX_HOME": os.path.join(scratch, "codex_home"),
+           "XDG_STATE_HOME": os.path.join(scratch, "state"), "TMPDIR": os.path.join(scratch, "tmp"), "PROBE_SCRATCH": scratch,
+           "OP_READ_CACHE_DIR": OP_CACHE_DIR, "LANG": os.environ.get("LANG", "C.UTF-8")}
+    for key in ("HOME", "XDG_STATE_HOME", "TMPDIR"):
+        os.makedirs(env[key], mode=0o700, exist_ok=True)
+    project = os.path.join(scratch, "project")
+    hook_path = os.path.join(scratch, "probe_hook.py")
+    mcp_path = os.path.join(scratch, "probe_mcp.py")
+    write_files(scratch, project, hook_path, mcp_path)
+    report = {"run_id": run_id, "utc": utc_now(), "binary": binary, "sha256": digest, "version": version, "scratch": scratch if args.keep else None,
+              "cases": [], "trust": {}, "outcome": "ok", "reason": ""}
+    server = None
+    try:
+        server = Server(binary, env)
+        before, after = trust_hooks(server, project)
+        report["trust"] = {"before": before, "after": after}
+        # Exactly the reviewed five must be trusted. An empty listing fails here too: len(after) must be the five.
+        if len(after) != len(HOOK_EVENTS) or any(h["status"] not in ("trusted", "managed") for h in after):
+            report["outcome"], report["reason"] = "failed", "hooks not trusted after trust writes"
+        else:
+            for name in wanted:
+                run_case(name, CASES[name], binary, env, scratch, project, report["cases"])
+    except Exception as error:  # reported, then teardown still runs
+        report["outcome"], report["reason"] = "failed", "%s: %s" % (type(error).__name__, error)
+    finally:
+        if server is not None:
+            server.close()
+        for name in ("events.jsonl", "mcp.jsonl"):
+            if os.path.exists(os.path.join(scratch, name)):
+                shutil.copyfile(os.path.join(scratch, name), os.path.join(out, name))
+        if not args.keep:
+            shutil.rmtree(scratch, ignore_errors=True)
+        with open(os.path.join(out, "probe.json"), "w") as fh:
+            json.dump(report, fh, indent=2)
+        with open(os.path.join(out, "probe-log.jsonl"), "a") as fh:
+            fh.write(json.dumps({"id": run_id, "utc": report["utc"], "action": "probe", "outcome": report["outcome"], "reason": report["reason"],
+                                 "sha256": digest, "version": version, "cases": [c["case"] for c in report["cases"]]}) + "\n")
+    print("[codex-seat-probe] %s: %s (%s)" % (report["outcome"], out, version))
+    return 0 if report["outcome"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

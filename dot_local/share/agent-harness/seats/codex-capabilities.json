@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "note": "Reviewed Codex binaries and the controls proven for each. A control is proven only when the sanitized evidence fixture for that digest proves it (tests/seat-policy/test_codex_launch_evidence.py). The launch requires exactly the six proven binary checks (codex_seat_launch.REQUIRED_CONTROLS). The four open checks are required before merge and before switch, for both roles, and are not launch requirements (codex_seat_launch.PRE_SWITCH_CONTROLS). The skills-tree and manifest checks still refuse a launch until they are rendered.",
+  "binaries": {
+    "84ca8a7c07da3efff57c517d4e7936b73c6297d6be744c2281acebcd48de82f8": {
+      "version": "codex-cli 0.177.3",
+      "proven": [
+        "mcp_pre_tool_use",
+        "patch_pre_tool_use",
+        "prompt_refuse",
+        "session_start",
+        "shell_pre_tool_use",
+        "stop_block"
+      ],
+      "open": {
+        "tool_classes": {
+          "status": "OPEN",
+          "required_at": "pre-merge and pre-switch, not launch",
+          "procedure": "On the isolated candidate, launch each shipped role and make one restricted call per class: a shell write, a patch, an agent-listing call and a T3 wait. Pass when each restricted call leaves no effect, and the read-only T3 wait still runs. Use the tool names the running session reports, not the probe names. The saved records do not cover the role's real tool classes."
+        },
+        "mcp_scope": {
+          "status": "OPEN",
+          "required_at": "pre-merge and pre-switch, not launch",
+          "procedure": "On the candidate, read the MCP servers the running session loads. Pass when they are exactly the role's scope (standard: hindsight, shartifacts, plane). Call one tool from each scoped server, which must run, and one tool from an unlisted server, which must be refused. Open gap: the probe echo tool is missing from the session inventory (collector-1 summary, conclusive false)."
+        },
+        "skills": {
+          "status": "OPEN",
+          "required_at": "pre-merge and pre-switch, not launch",
+          "procedure": "Render the skills tree for the candidate, launch each role and read the skills the session loads. Pass when the list equals the role's skills list in codex-seat-skills.json and no other skill loads. Not started: the skills tree is not rendered yet, so every launch refuses (see codex_seat_launch.py, REQUIRED_TREES, and CONTRACT.md)."
+        },
+        "effort": {
+          "status": "OPEN",
+          "required_at": "pre-merge and pre-switch, not launch",
+          "procedure": "Launch each role on the candidate and read the reasoning effort the running session reports. Pass when it equals the effort configured for that seat. Do not take it from a display: the Main display reported a different effort from its own JSON (coordinator STATE, 2026-12-13 08:23)."
+        }
+      }
+    }
+  }
+}

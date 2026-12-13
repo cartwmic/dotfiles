@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import suite_receipt_fixture as SRF  # noqa: E402
 import node_worker  # noqa: E402
+from harness_lib import full_seat, real_route, scratch_policy  # noqa: E402
 from harness_lib import AGENT_CHECK_DIR, CHANGE_COMMON, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_SYSTEMD_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LIFECYCLE, OMARCHY_STEWARDS, PLANE_CLIENT, REMOVED_STEWARDS, SKILLS_DIR, WF_DIR, run_harness, workflow_source  # noqa: E402
 
 
@@ -3805,6 +3806,25 @@ console.log(JSON.stringify(changeRun.calls.map((c) => [c.name, c.opts.model ? c.
 });
 """
 
+# The same change run as CHANGE_DISPATCH, for a refusal case. It prints the outcome, the summary and the agent calls made, instead of failing, so a
+# test reads the decoded summary (not the escaped JSON inside a failure message) and can assert that no agent call was made (AGENT-41 run 4, #5804).
+CHANGE_REFUSAL = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+reset();
+const tmpRepo = newRepo();
+setBar(tmpRepo, 'shared');
+const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91' });
+console.log(JSON.stringify({ outcome: changeRun.result.outcome, summary: changeRun.result.summary, calls: changeRun.calls.map((c) => c.name) }));
+});
+"""
+
+
+def change_refusal(models, policy=None):
+    """Run the change table on `models` under `policy` and return what the run decided: its outcome, its summary and the names of the agent calls
+    it made. A refused table makes none."""
+    return run_harness("change-refusal", CHANGE_REFUSAL, models=models, policy=policy)
+
 
 class ChangeDispatchProofTest(unittest.TestCase):
     """AGENT-41 run 3, change level of the dispatch proof (the steward level is in test_t3_workflows_stewards.py). On each adapter harness a
@@ -3818,22 +3838,26 @@ class ChangeDispatchProofTest(unittest.TestCase):
     # agent-name prefix -> the seat it dispatches for; a name not listed here must have no instance id
     RULES = (("explore-and-plan", "planner"), ("implement", "builder"), ("plan-check-", "reviewer"), ("checkin-c1-", "reviewer"),
              ("diff-review-", "reviewer"), ("closeout-review-", "reviewer"))
+    # Each seeded reviewer's own route (AGENT-41 run 4, #5804): opus is a Claude reviewer on seat-reviewer; neon is Antigravity on the hand-made route.
+    REVIEWER_ROUTES = {"opus": "seat-reviewer", "neon": "antigravity"}
 
     def test_change_dispatches_each_seat_on_the_instance_the_seat_file_names_for_each_adapter_harness(self):
         policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
         base = json.loads(self.SEED.read_text(encoding="utf-8"))
-        for harness in ("codex", "antigravity", "pi"):
+        # Test-edit (AGENT-41 run 4, Slice 3): codex is not in this prefix loop (it has no prefix; its route is seat-{seat}-codex, lead and builder
+        # only). Its dispatch is test_change_dispatches_the_builder_on_its_dedicated_codex_route_and_refuses_it_for_every_other_role below.
+        for harness in ("antigravity", "pi"):
             prefix = policy["t3_adapters"][harness]["prefix"]
             with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
                 models = json.loads(json.dumps(base))
-                models["planner"]["instanceId"] = prefix + "planner"
-                models["builder"]["instanceId"] = prefix + "builder"
-                models["builder_small"]["instanceId"] = prefix + "builder"
-                for reviewer in models["reviewers"]:
-                    reviewer["instanceId"] = prefix + "reviewer"
+                models["planner"] = full_seat(models["planner"], prefix + "planner", harness)
+                models["builder"] = full_seat(models["builder"], prefix + "builder", harness)
+                models["builder_small"] = full_seat(models["builder_small"], prefix + "builder", harness)
+                models["reviewers"] = [full_seat(r, prefix + "reviewer", harness) for r in models["reviewers"]]
                 path = Path(td) / "seat-models.json"
                 path.write_text(json.dumps(models), encoding="utf-8")
-                calls = run_harness("change-dispatch", CHANGE_DISPATCH, models=path)
+                # AGENT-41 run 4 (amended.md:104): a route is valid only on an enabled adapter, so the positive runs on a scratch policy with it on.
+                calls = run_harness("change-dispatch", CHANGE_DISPATCH, models=path, policy=scratch_policy(td, harness))
                 dispatched = [(name, iid) for name, iid in calls if iid is not None]
                 self.assertGreater(len(dispatched), 0)
                 seen = set()
@@ -3844,6 +3868,103 @@ class ChangeDispatchProofTest(unittest.TestCase):
                         self.assertEqual(iid, prefix + seat)
                         seen.add(seat)
                 self.assertEqual(seen, {"planner", "builder", "reviewer"})
+                # Each seeded reviewer dispatched, on this harness's route only: a reviewer that disappears from the run fails here (#5804).
+                for who in self.REVIEWER_ROUTES:
+                    self.assertEqual({iid for name, iid in dispatched if name.endswith("-" + who)}, {prefix + "reviewer"}, who)
+                # Single-fault negatives on the same table, one change each (AGENT-41 run 4, amended.md:104). Each asserts the loader's reason.
+                _, option, _ = real_route(harness)
+                # The summary is decoded, so each reason is the loader's whole text: the quoted value, the harness name and the allowed values.
+                for fault, change, reason in (
+                    ("disabled route", None, re.escape("planner points to %splanner, which is not a route" % prefix)),
+                    ("effort value not allowed", {"options": [{"id": option, "value": "xhigh"}]},
+                     re.escape('planner effort "xhigh" is not allowed on %s (allowed: %s)' % (harness, ", ".join(policy["t3_adapters"][harness]["effort_values"])))),
+                    ("effort option missing", {"options": []}, re.escape("planner needs the %s option" % option)),
+                ):
+                    with self.subTest(fault=fault):
+                        bad = json.loads(json.dumps(models))
+                        if change is not None:
+                            bad["planner"].update(change)
+                        bad_path = Path(td) / ("seat-models-%s.json" % fault.replace(" ", "-"))
+                        bad_path.write_text(json.dumps(bad), encoding="utf-8")
+                        policy_for_fault = None if change is None else scratch_policy(td, harness)
+                        refused = change_refusal(bad_path, policy_for_fault)
+                        self.assertEqual(refused["outcome"], "config-failed")
+                        self.assertEqual(refused["calls"], [])
+                        self.assertRegex(refused["summary"], reason)
+
+    def test_change_dispatches_the_builder_on_its_dedicated_codex_route_and_refuses_it_for_every_other_role(self):
+        """AGENT-41 run 4, Slice 3 (amended.md: only lead and builder get a dedicated Codex route; a wrong role or a disabled route is refused
+        in the readers and in dispatch). With codex enabled, implement (builder) runs on seat-builder-codex and the other roles keep their
+        seeded routes (each reviewer on its own: opus on seat-reviewer, neon on antigravity). A planner, builder_small or reviewer pointed at either route refuses the table, and so does the builder route
+        while codex is disabled (the shipped policy)."""
+        policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
+        base = json.loads(self.SEED.read_text(encoding="utf-8"))
+        policy["t3_adapters"]["codex"]["enabled"] = True
+        base_models = json.loads(json.dumps(base))
+        base_models["builder"] = full_seat(base_models["builder"], "seat-builder-codex", "codex")
+        base_models["planner"]["instanceId"] = "seat-planner"
+        base_models["builder_small"]["instanceId"] = "seat-builder"
+        # The reviewers keep their seeded routes (AGENT-41 run 4, #5804): the reviewer loop that put both on seat-reviewer is gone.
+        self.assertEqual({r["name"]: r["instanceId"] for r in base_models["reviewers"]}, self.REVIEWER_ROUTES)
+        with tempfile.TemporaryDirectory() as td:
+            on = Path(td) / "seats-codex-on.json"
+            on.write_text(json.dumps(policy), encoding="utf-8")
+            path = Path(td) / "seat-models.json"
+            path.write_text(json.dumps(base_models), encoding="utf-8")
+            calls = run_harness("change-dispatch", CHANGE_DISPATCH, models=path, policy=on)
+            dispatched = [(name, iid) for name, iid in calls if iid is not None]
+            self.assertIn(("implement", "seat-builder-codex"), dispatched)
+            for name, iid in dispatched:
+                seat = next((s for k, s in self.RULES if name == k or (k.endswith("-") and name.startswith(k))), None)
+                with self.subTest(call=name):
+                    self.assertIsNotNone(seat, f"{name} dispatches on {iid} but no seat is listed for it")
+                    if seat == "reviewer":
+                        # A reviewer dispatch is compared with its own seeded route, not with a shared one.
+                        who = next((n for n in self.REVIEWER_ROUTES if name.endswith("-" + n)), None)
+                        self.assertIsNotNone(who, f"{name} is not a dispatch for a seeded reviewer")
+                        expected = self.REVIEWER_ROUTES[who]
+                    else:
+                        expected = "seat-builder-codex" if seat == "builder" else "seat-" + seat
+                    self.assertEqual(iid, expected)
+            # The full expected set: the planner on its seat, and each seeded reviewer dispatched on its own route and nowhere else. A reviewer
+            # that disappears from the run fails here (AGENT-41 run 4, #5804).
+            self.assertIn(("explore-and-plan", "seat-planner"), dispatched)
+            for who, route in self.REVIEWER_ROUTES.items():
+                self.assertEqual({iid for name, iid in dispatched if name.endswith("-" + who)}, {route}, who)
+            for role, bad in (("planner", "seat-builder-codex"), ("builder_small", "seat-builder-codex"),
+                              ("planner", "seat-lead-codex")):
+                with self.subTest(role=role, instance=bad), tempfile.TemporaryDirectory() as td2:
+                    wrong = json.loads(json.dumps(base_models))
+                    wrong[role]["instanceId"] = bad
+                    refused = Path(td2) / "seat-models.json"
+                    refused.write_text(json.dumps(wrong), encoding="utf-8")
+                    refused_run = change_refusal(refused, on)
+                    self.assertEqual(refused_run["outcome"], "config-failed")
+                    self.assertEqual(refused_run["calls"], [])
+                    self.assertRegex(refused_run["summary"], "the dedicated .* route; only .* may use it")
+            # Single-fault negatives on the valid codex builder (AGENT-41 run 4, amended.md:104): one change each, the loader's reason asserted.
+            for fault, change, reason in (
+                ("model not listed", {"model": "claude-haiku-5-5"}, re.escape("is not a current codex model")),
+                ("effort value not allowed", {"options": [{"id": "reasoningEffort", "value": "ultrathink"}]},
+                 re.escape('builder effort "ultrathink" is not allowed on codex (allowed: %s)' % ", ".join(policy["t3_adapters"]["codex"]["effort_values"]))),
+                ("effort option missing", {"options": [{"id": "effort", "value": "high"}]}, re.escape("builder needs the reasoningEffort option")),
+            ):
+                with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td4:
+                    bad = json.loads(json.dumps(base_models))
+                    bad["builder"].update(change)
+                    bad_path = Path(td4) / "seat-models.json"
+                    bad_path.write_text(json.dumps(bad), encoding="utf-8")
+                    refused_fault = change_refusal(bad_path, on)
+                    self.assertEqual(refused_fault["outcome"], "config-failed")
+                    self.assertEqual(refused_fault["calls"], [])
+                    self.assertRegex(refused_fault["summary"], reason)
+            with tempfile.TemporaryDirectory() as td3:
+                off = Path(td3) / "seat-models.json"
+                off.write_text(json.dumps(base_models), encoding="utf-8")
+                refused_off = change_refusal(off, None)
+                self.assertEqual(refused_off["outcome"], "config-failed")
+                self.assertEqual(refused_off["calls"], [])
+                self.assertRegex(refused_off["summary"], "which is not a route")
 
 
 def tearDownModule():

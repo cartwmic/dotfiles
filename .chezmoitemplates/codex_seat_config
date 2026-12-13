@@ -1,0 +1,77 @@
+{{- /* AGENT-41 run 4, Slice 2: the reviewed config.toml of one dedicated Codex seat. Call: includeTemplate "codex_seat_config" (dict "seat" "lead" "ctx" .).
+Read by the seat's modify script (dot_t3/private_codex-seats/private_<seat>/modify_private_config.toml.tmpl) and by the manifest, which pins its canonical
+parse. It holds: the cliproxy route (CLIProxy provider, op_read_cached.sh auth); hooks on; this seat's compaction window (seats.json compaction_window,
+key model_auto_compact_token_limit: found in the pinned codex binary, unproven by a turn); child agents from the seat's policy (seats.json deny_tool_classes
+and allow_tool_classes for helper, agent_control and t3_orchestration: features.multi_agent, true only when all three are allowed, false when none is, and
+a partial split fails, because Codex cannot split them); and this seat's MCP servers: the names of its mcp_scopes entry, converted from fleet_mcp_servers
+the way apply_harness_config.sh converts personal servers. Only that set is rendered. No comment is output: Codex appends trust tables before the last comment.
+The modify script keeps [hooks.state] tables from the existing file and writes an empty header when there are none. */ -}}
+{{- $seats := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
+{{- $seatName := .seat -}}
+{{- $ctx := .ctx -}}
+{{- $policy := index $seats.seats $seatName -}}
+{{- $scope := index $seats.mcp_scopes $policy.mcp_scope -}}
+{{- $fleet := (includeTemplate "fleet_mcp_servers" $ctx | fromJson).mcpServers -}}
+{{- if ne (toJson (sortAlpha (keys $fleet))) (toJson (sortAlpha $scope.servers)) -}}
+{{-   fail (printf "codex seat config (%s): fleet_mcp_servers has %v but the %s scope names %v" $seatName (sortAlpha (keys $fleet)) $policy.mcp_scope $scope.servers) -}}
+{{- end -}}
+{{- $childClasses := list "helper" "agent_control" "t3_orchestration" -}}
+{{- $deny := default (list) $policy.deny_tool_classes -}}
+{{- $restricted := hasKey $policy "allow_tool_classes" -}}
+{{- $childOn := 0 -}}
+{{- range $c := $childClasses -}}
+{{-   if and (not (has $c $deny)) (or (not $restricted) (has $c $policy.allow_tool_classes)) -}}
+{{-     $childOn = add $childOn 1 -}}
+{{-   end -}}
+{{- end -}}
+{{- if and (gt $childOn 0) (lt $childOn 3) -}}
+{{-   fail (printf "codex seat config (%s): its child-agent classes are only partly allowed (helper, agent_control, t3_orchestration); features.multi_agent cannot split them" $seatName) -}}
+{{- end -}}
+model_provider = "cliproxy"
+model_auto_compact_token_limit = {{ $policy.compaction_window }}
+
+[features]
+hooks = true
+multi_agent = {{ if eq $childOn 3 }}true{{ else }}false{{ end }}
+
+[model_providers.cliproxy]
+name = "CLIProxy hub"
+base_url = "https://cliproxy.internal.cartwmic.com/v1"
+wire_api = "responses"
+supports_websockets = true
+
+[model_providers.cliproxy.auth]
+command = {{ printf "%s/.local/user_scripts/op_read_cached.sh" $ctx.chezmoi.homeDir | quote }}
+args = ["op://developer/tb36gtnaocyezjk3dslomp64he/laptop-codex"]
+{{- range $name := $scope.servers }}
+{{-   $srv := index $fleet $name }}
+
+[mcp_servers.{{ $name }}]
+{{- if hasKey $srv "command" }}
+command = {{ $srv.command | quote }}
+{{- if hasKey $srv "args" }}
+{{-   $argv := list }}
+{{-   range $a := $srv.args }}{{ $argv = append $argv (quote $a) }}{{ end }}
+args = [{{ join ", " $argv }}]
+{{- end }}
+{{- else }}
+url = {{ $srv.url | quote }}
+{{-   $plain := list }}
+{{-   $env := list }}
+{{-   if hasKey $srv "headers" }}
+{{-     range $k, $v := $srv.headers }}
+{{-       if and (hasPrefix "${" $v) (hasSuffix ":-}" $v) }}
+{{-         $env = append $env (printf "%s = %s" (quote $k) (quote (trimSuffix ":-}" (trimPrefix "${" $v)))) }}
+{{-       else }}
+{{-         $plain = append $plain (printf "%s = %s" (quote $k) (quote $v)) }}
+{{-       end }}
+{{-     end }}
+{{-   end }}
+{{- if $plain }}
+http_headers = { {{ join ", " $plain }} }
+{{- end }}
+{{- if $env }}
+env_http_headers = { {{ join ", " $env }} }
+{{- end }}
+{{- end }}
+{{- end }}
