@@ -8,7 +8,8 @@
 # bypass it, because T3 ignores PATH for that one.
 # Every launch with GEMINI_HOME set is one `shim-launch` line in ~/.local/state/antigravity-bridge/log.jsonl (profile: its first 12 characters), so launches
 # can be counted against the profiles the bridge made links in. Fails open: a bridge error is a `shim-fault` line and agy starts anyway, except for a planner seat
-# (T3_SEAT=planner): it logs the fault and exits 2 without starting agy when the bridge exits non-zero or is missing. It never calls itself:
+# (T3_SEAT=planner): it logs the fault and exits 2 without starting agy when the bridge exits non-zero or is missing, or when ~/.gemini/config/hooks.json
+# (the file the bridge links every profile's hooks.json to) is missing. It never calls itself:
 # the real agy is the first agy on PATH that is not this file, and AGY_SHIM_ACTIVE stops a second pass.
 state="${XDG_STATE_HOME:-$HOME/.local/state}/antigravity-bridge"
 bridge="$HOME/.local/user_scripts/antigravity_bridge.py"
@@ -39,6 +40,10 @@ if [ -z "${AGY_SHIM_ACTIVE:-}" ] && [ -n "${GEMINI_HOME:-}" ]; then
       exit 2
     fi
     log_fault "the bridge script or python3 is missing; agy started anyway"
+  fi
+  if [ "${T3_SEAT:-}" = planner ] && [ ! -f "$HOME/.gemini/config/hooks.json" ]; then
+    log_fault "the hooks file is missing; planner launch refused"
+    exit 2
   fi
 fi
 AGY_SHIM_ACTIVE=1

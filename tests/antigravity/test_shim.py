@@ -137,6 +137,31 @@ class Shim(unittest.TestCase):
         self.assertIn("refused", self.lines()[-1]["detail"])
         self.assertEqual({l["profile"] for l in self.lines()}, {digest("agy-seat-planner")[:12]})
 
+    def test_a_planner_seat_refuses_to_start_agy_when_the_hooks_file_is_missing_and_logs_it(self):
+        (self.home / ".gemini/config/hooks.json").unlink()
+        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
+        self.assertIn(("skip-source-missing", "config/hooks.json"), {(l["action"], l["path"]) for l in self.lines()})
+        self.assertEqual([l["action"] for l in self.lines()].count("shim-fault"), 1)
+        self.assertEqual(self.lines()[-1]["action"], "shim-fault")
+        self.assertIn("refused", self.lines()[-1]["detail"])
+        self.assertEqual(self.lines()[-1]["profile"], digest("agy-seat-planner")[:12])
+
+    def test_a_planner_seat_with_the_hooks_file_present_starts_agy_once(self):
+        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1, "one start")
+        self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
+
+    def test_an_ordinary_launch_with_the_hooks_file_missing_still_starts_agy_once(self):
+        (self.home / ".gemini/config/hooks.json").unlink()
+        r = self.run_shim(self.new_profile("antigravity"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1, "one start")
+        self.assertIn("skip-source-missing", {l["action"] for l in self.lines()})
+        self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
+
     def test_every_launch_is_one_line_naming_the_profile_so_launches_can_be_counted(self):
         profile = self.new_profile()
         for _ in range(3):
