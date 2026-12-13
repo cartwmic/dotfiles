@@ -162,6 +162,28 @@ class Shim(unittest.TestCase):
         self.assertIn("skip-source-missing", {l["action"] for l in self.lines()})
         self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
 
+    def test_a_planner_seat_refuses_when_the_source_exists_but_the_bridge_made_no_link(self):
+        profile = self.t3 / digest("agy-seat-planner")
+        profile.mkdir(parents=True)  # no config/ folder: the bridge makes no link and exits 0
+        r = self.run_shim(profile, seat="planner")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
+        self.assertFalse((profile / "config/hooks.json").exists())
+        self.assertEqual([l["action"] for l in self.lines()].count("shim-fault"), 1)
+        self.assertEqual(self.lines()[-1]["action"], "shim-fault")
+        self.assertIn("hooks file", self.lines()[-1]["detail"])
+
+    def test_a_planner_seat_with_its_own_hooks_file_and_no_source_starts_agy_once(self):
+        (self.home / ".gemini/config/hooks.json").unlink()
+        profile = self.new_profile("agy-seat-planner")
+        (profile / "config/hooks.json").write_text('{"hooks": {"mine": {}}}')
+        r = self.run_shim(profile, seat="planner")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1, "one start")
+        self.assertFalse((profile / "config/hooks.json").is_symlink(), "the profile's own file is kept")
+        self.assertIn("skip-source-missing", {l["action"] for l in self.lines()})
+        self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
+
     def test_every_launch_is_one_line_naming_the_profile_so_launches_can_be_counted(self):
         profile = self.new_profile()
         for _ in range(3):
