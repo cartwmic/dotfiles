@@ -136,6 +136,19 @@ class LaunchCheckTest(unittest.TestCase):
         path.unlink()
         self.assertIn("missing %s" % path, self.manifest_problems(files))
 
+    def test_the_browse_core_is_a_required_dependency_and_a_missing_one_refuses_the_launch(self):
+        rel = ".local/share/agent-harness/hooks/browse_only.py"
+        path = self.deployed(rel)
+        files = {str(path): self.entry(path)}
+
+        def browse_problems(**kw):
+            return [p for p in self.manifest_problems(files, dependencies=[rel], **kw) if "browse_only" in p]
+
+        self.assertEqual(browse_problems(), [], "a named browse core on disk with its digest passes this check")
+        path.unlink()
+        self.assertIn("missing %s" % path, browse_problems())
+        self.assertIn("required dependency missing from the manifest: %s" % rel, self.manifest_problems({}, dependencies=[rel]))
+
     def test_a_changed_digest_refuses_the_launch(self):
         rel, path = self.comment_sync()
         files = {str(path): self.entry(path)}

@@ -145,7 +145,7 @@ class SeatGuardForCodex(GuardCalls):
                 self.assertTrue(reason.startswith("deny_class"), reason)
 
     def test_an_unmapped_child_operation_is_refused(self):
-        decision, reason = self.run_guard("lead", "lead", "collaboration::spawn_agent")
+        decision, reason = self.run_guard("lead", "lead", "collaboration::fork_agent")
         self.assertEqual(decision, "deny")
         self.assertTrue(reason.startswith("codex_unknown_tool"), reason)
 
@@ -265,7 +265,9 @@ class CodexConformanceCells(GuardCalls):
         ("mcp__hindsight__recall", "allow", None), ("mcp__shartifacts__create_artifact", "allow", None), ("mcp__plane__page", "allow", None),
         ("mcp__t3-code__t3_thread_wait", "allow", None), ("mcp__t3_code_direct__t3_thread_wait", "allow", None),
         ("mystery_tool_zz", "deny", "codex_unknown_tool"), ("mcp__browse__navigate", "deny", "codex_unknown_tool"),
-        ("mcp__mystery__run", "deny", "codex_unknown_tool"), ("collaboration::spawn_agent", "deny", "codex_unknown_tool"),
+        ("mcp__mystery__run", "deny", "codex_unknown_tool"), ("collaboration::spawn_agent", "allow", None), ("collaboration::wait_agent", "allow", None),
+        ("collaboration::send_input", "allow", None), ("collaboration::resume_agent", "allow", None), ("collaboration::close_agent", "allow", None),
+        ("collaboration::fork_agent", "deny", "codex_unknown_tool"),
         ("collaboration::list_agents", "deny", "deny_class"), ("ReportFindings", "deny", "deny_class"),
         ("ScheduleWakeup", "deny", "deny_class"), ("Workflow", "deny", "deny_class"), ("Artifact", "deny", "deny_class"),
     )

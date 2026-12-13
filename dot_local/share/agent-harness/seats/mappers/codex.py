@@ -19,8 +19,15 @@ import re
 
 TOOL_ALIASES = {"apply_patch": "Edit",
                 # The observed child listing (combined-1). Its Claude name is ListAgents, in the unused_orchestration class, which
-                # lead and builder deny. Other observed child operations have no mapping yet, so they stay unclassified and are refused.
-                "collaboration::list_agents": "ListAgents"}
+                # lead and builder deny.
+                "collaboration::list_agents": "ListAgents",
+                # The recorded child-agent names (CONTRACT.md, from the pinned binary) map to their policy classes, so the shared policy
+                # judges them: spawn_agent and wait_agent are helper (Agent); send_input and resume_agent are agent_control (SendMessage);
+                # close_agent is agent_control (TaskStop). Whether a child runs under the parent's hooks is not proven: proof is required
+                # before merge and before switch (CONTRACT.md, child agents). A bare name without the collaboration:: prefix stays unmapped and is refused.
+                "collaboration::spawn_agent": "Agent", "collaboration::wait_agent": "Agent",
+                "collaboration::send_input": "SendMessage", "collaboration::resume_agent": "SendMessage",
+                "collaboration::close_agent": "TaskStop"}
 T3_ALIASES = ("mcp__t3_code_direct__", "mcp__t3-code__")
 T3_CANONICAL = "mcp__t3-code__"
 PATCH_FILE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File): (.+?)\s*$")

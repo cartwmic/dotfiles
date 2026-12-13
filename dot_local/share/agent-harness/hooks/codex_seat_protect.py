@@ -7,8 +7,11 @@ It keeps the guard's decision unchanged. The rules (amended.md lines 123-131, as
 - A shell command that names a protected path is allowed only when it is one plain read from the signed list (cat, ls, sha256sum, grep,
   head, stat) or `codex-seat-launch --check`. Every other command that names one is refused: redirects, compound commands, substitutions,
   env or command prefixes, interpreters, and unparseable text.
-- $HOME, ${HOME} and a leading ~ are expanded before a command or patch name is judged. A path that is still computed ($ or a backtick
-  after that, and a slash) is refused unless the command is one plain read.
+- $HOME, ${HOME} and a leading ~ are expanded before a command or patch name is judged. A computed path ($ or a backtick, and a slash) is
+  refused unless the command is one plain read and its literal text before the first computed character names or leads into a protected
+  path. A computed word with no literal text before it is not judged (the limit in CONTRACT.md).
+- Every non-shell input (apply_patch targets and move destinations, Write, NotebookEdit, MCP and classified tools) is also judged by the
+  browse-only rule core, hooks/browse_only.py. A core that cannot load refuses the action.
 - A shell command that starts a nested agent or launcher, changes the seat table, or sets an identity, home, policy or override variable is
   refused, whether or not it names a path.
 - A patch that touches a protected path is refused, and so is a patch that names no file.
@@ -19,7 +22,7 @@ The protected set is read from the shared inventory, not from a list kept here: 
 codex_seat_io.paths_for (the manifest, the trust record, the launch log, the seat homes, the capabilities and the policy). The Codex binary the trust state records is not one of them: it is T3's file, checked by digest at each launch. The seat table and every recovery file beside it, and the hook, seat, agent-check, coordinator and vouch trees, are fixed here.
 
 Limits (recorded in CONTRACT.md): a path computed inside an interpreter or a $(...) that does not name a protected path in text is not
-seen; a write by the same user that does not go through this hook is not stopped by it.
+seen; a computed path that starts with a variable is not judged; a write by the same user that does not go through this hook is not stopped by it.
 
 main() answers with the mapper's native deny: JSON on stdout with exit 0. Any crash in decide() is a refused action, never a silent allow.
 The home is the installed layout's home (install_home: the launchers' own rule, codex_seat_io.install_root). $HOME, the password database
@@ -220,6 +223,22 @@ def _path_mentions(word, cwd, home, locs):
     return protected(path, home, locs)
 
 
+def _prefix_names_protected(word, cwd, home, locs):
+    """A computed word ($ or a backtick) with a slash names a protected path when the literal text before its first computed character is
+    inside a protected tree, or leads into a protected root or the seat table's file. A word with no literal text before its first computed
+    character is not judged: nothing says where it points (the limit in CONTRACT.md)."""
+    if "/" not in word or not _computed(word):
+        return False
+    prefix = word[:min(word.index(c) for c in "$`" if c in word)]
+    if not prefix:
+        return False
+    path = os.path.normpath(_absolute(prefix, cwd))
+    if any(_seat_io().inside(path, tree) for tree in locs["trees"]):
+        return True
+    roots = locs["exact"] | locs["trees"] | {os.path.join(d, TABLE_NAME) for d in locs["table"]}
+    return any(root.startswith(path) for root in roots)
+
+
 def decide_shell(command, cwd, home, locs):
     if not isinstance(command, str) or not command.strip():
         return _deny("codex_bad_payload", "the shell payload has no command text")
@@ -244,7 +263,7 @@ def decide_shell(command, cwd, home, locs):
         first = segments[0]
         plain = os.path.basename(first[0]) in READ_ONLY or (os.path.basename(first[0]) == "codex-seat-launch" and first[1:] == ["--check"])
     substitutes = "$(" in text or "`" in text
-    computed = any(_computed(word) and "/" in word for word in words) or (substitutes and any("/" in word for word in words))
+    computed = any(_prefix_names_protected(word, cwd, home, locs) for word in words) or (substitutes and any("/" in word for word in words))
     if computed and not plain:
         return _deny("codex_shell_boundary", "a computed path may name a protected path, so the command is refused")
     if not named:
@@ -287,6 +306,60 @@ def decide_write(tool_input, cwd, home, locs):
     return _named_paths(names, cwd, home, locs, "write", "codex_write_unprotected")
 
 
+def _absolute(path, cwd):
+    return path if os.path.isabs(path) else os.path.join(cwd, path)
+
+
+def _browse_core():
+    """The browse-only rule table: hooks/browse_only.py beside this hook, loaded by path as a module of its own (never `import`, so a planted
+    module of that name cannot replace it). A core that does not load raises, and the caller refuses."""
+    return _module("browse_only", Path(__file__).resolve().parent / "browse_only.py")
+
+
+def decide_browse(mapped, tool_input, cwd, home):
+    """The browse-only guard judges every non-shell input. Each apply_patch target and move destination is judged as an Edit. Each Write or
+    NotebookEdit target (file_path, notebook_path or path, the names decide_write reads) is judged as a file_path, through the same absolute
+    path handling. Every other input is judged under its mapped name. Shell input is judged by the shell rules and the Bash wiring. The core
+    gets no read port: a non-shell decision never reads a file. A core that cannot load, or raises, refuses the action."""
+    try:
+        core = _browse_core()
+        if mapped == "Edit":
+            try:
+                names = _mapper().patch_paths(tool_input.get("command"))
+            except ValueError:
+                return None  # decide_patch refuses a patch it cannot read
+            calls = [("Edit", {"file_path": _absolute(expand_home_text(name, home), cwd)}) for name in names]
+        elif mapped in ("Write", "NotebookEdit"):
+            names = [tool_input.get(key) for key in ("file_path", "notebook_path", "path")]
+            calls = [(mapped, {"file_path": _absolute(expand_home_text(name, home), cwd)})
+                     for name in names if isinstance(name, str) and name]
+        else:
+            calls = [(mapped, tool_input)]
+        for name, body in calls:
+            refusal = core.decide(name, body, None, home)
+            if refusal:
+                return _deny("codex_browse_only", refusal[2])
+    except Exception:
+        return _deny("codex_browse_unavailable", "the browse-only guard could not run, so the action is refused")
+    return None
+
+
+def decide_protected(mapped, tool_input, cwd, home):
+    """The protect rules for one mapped tool: the shell, patch and write rules, and the tools the guard judges. Nothing here runs the command."""
+    if mapped in ("Bash", "Monitor"):
+        return decide_shell(tool_input.get("command"), cwd, home, locations(home))
+    if mapped == "Edit":
+        return decide_patch(tool_input.get("command"), cwd, home, locations(home))
+    if mapped in ("Write", "NotebookEdit"):
+        return decide_write(tool_input, cwd, home, locations(home))
+    if mapped.startswith("mcp__"):
+        return _allow("codex_mcp_left_to_guard")
+    seat_policy, policy = _policy()
+    if seat_policy.tool_class(policy, mapped) is not None:
+        return _allow("codex_classified_left_to_guard")
+    return _deny("codex_unknown_tool", "the tool is not a known Codex tool, so it is refused")
+
+
 def decide(payload, home):
     """The decision for one PreToolUse payload: {outcome: allow|deny, rule, reason}. Nothing here runs the command."""
     if not isinstance(payload, dict):
@@ -301,18 +374,10 @@ def decide(payload, home):
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return _deny("codex_bad_payload", "the payload has no tool input")
-    if mapped in ("Bash", "Monitor"):
-        return decide_shell(tool_input.get("command"), cwd, home, locations(home))
-    if mapped == "Edit":
-        return decide_patch(tool_input.get("command"), cwd, home, locations(home))
-    if mapped in ("Write", "NotebookEdit"):
-        return decide_write(tool_input, cwd, home, locations(home))
-    if mapped.startswith("mcp__"):
-        return _allow("codex_mcp_left_to_guard")
-    seat_policy, policy = _policy()
-    if seat_policy.tool_class(policy, mapped) is not None:
-        return _allow("codex_classified_left_to_guard")
-    return _deny("codex_unknown_tool", "the tool is not a known Codex tool, so it is refused")
+    verdict = decide_protected(mapped, tool_input, cwd, home)
+    if verdict["outcome"] == "allow" and mapped not in ("Bash", "Monitor"):
+        return decide_browse(mapped, tool_input, cwd, home) or verdict  # the browse core runs only on what the protect rules allow
+    return verdict
 
 
 FALLBACK_REASON = "the protect hook could not load its mapper, so the action is refused"

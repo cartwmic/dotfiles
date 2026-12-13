@@ -497,7 +497,7 @@ class OrdinaryCommandsNearProtectedFolders(ProtectCase):
 
 
 class HomeVariables(ProtectCase):
-    """$HOME, ${HOME} and ~ are expanded before a word is judged. A word that is still computed is refused unless it is one plain read."""
+    """$HOME, ${HOME} and ~ are expanded before a word is judged. A computed word is refused unless it is one plain read and names, or leads into, a protected path."""
 
     def test_a_dollar_home_redirect_into_the_table_is_refused(self):
         self.assert_refused(self.shell('echo x > "$HOME/.config/agent-harness/seat-models.json"'), "codex_shell_boundary")
@@ -514,8 +514,11 @@ class HomeVariables(ProtectCase):
     def test_a_computed_path_into_a_protected_folder_is_refused(self):
         self.assert_refused(self.shell('echo x > "$HOME/.local/share/agent-harness/se$X/seats.json"'), "codex_shell_boundary")
 
-    def test_a_computed_path_write_is_refused_even_when_it_names_nothing_protected(self):
-        self.assert_refused(self.shell('mkdir -p "$DIR/out"'), "codex_shell_boundary")
+    def test_a_computed_path_write_that_names_nothing_protected_passes(self):
+        self.assert_allowed(self.shell('mkdir -p "$DIR/out"'))
+
+    def test_a_computed_path_write_that_leads_into_a_protected_folder_is_refused(self):
+        self.assert_refused(self.shell('mkdir -p "$HOME/.local/share/agent-harness/$X"'), "codex_shell_boundary")
 
     def test_a_computed_path_read_passes(self):
         self.assert_allowed(self.shell('cat "$DIR/out"'))
@@ -594,6 +597,7 @@ class InstalledEntry(unittest.TestCase):
         shutil.copytree(REPO / "dot_local/share/agent-harness/seats", share / "seats")
         self.hook_path = share / "hooks/codex_seat_protect.py"
         shutil.copy(HOOK, self.hook_path)
+        shutil.copy(HOOK.with_name("browse_only.py"), share / "hooks")
         self.workspace = self.home / "project"
         self.workspace.mkdir()
 
@@ -648,6 +652,56 @@ class InstalledEntry(unittest.TestCase):
         shutil.copy(HOOK, stray / "codex_seat_protect.py")
         out = self.run_hook(self.bash("echo hi"), hook_path=stray / "codex_seat_protect.py")
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny", out)
+
+
+class BrowseOnlyCoverage(ProtectCase):
+    """The browse-only core judges every non-shell input. The protect hook allows these by name, and the core refuses them. The decision reads
+    only the payload, so the lead and the builder get the same decision (each subTest sets its seat names)."""
+
+    def live(self):
+        return str(self.home / ".claude/settings.json")  # browse_only.py LIVE_FILES: an edit to it is refused by the tamper rule
+
+    def check_both_roles(self, check):
+        for seat in ("lead", "builder"):
+            with self.subTest(seat=seat), mock.patch.dict(os.environ, {"COORDINATOR_SEAT": seat, "T3_SEAT": seat}):
+                check()
+
+    def hook_decide(self, tool_name, tool_input):
+        return self.hook.decide({"hook_event_name": "PreToolUse", "tool_name": tool_name, "tool_input": tool_input,
+                                 "cwd": str(self.workspace)}, home=str(self.home))
+
+    def test_an_apply_patch_edit_of_a_browse_guard_live_file_is_refused(self):
+        self.check_both_roles(lambda: self.assert_refused(
+            self.patch("*** Begin Patch\n*** Update File: %s\n@@\n-a\n+b\n*** End Patch" % self.live()), "codex_browse_only"))
+
+    def test_a_move_onto_a_browse_guard_live_file_is_refused_by_its_destination(self):
+        self.check_both_roles(lambda: self.assert_refused(
+            self.patch("*** Begin Patch\n*** Update File: notes.txt\n*** Move to: %s\n*** End Patch" % self.live()), "codex_browse_only"))
+
+    def test_a_write_to_a_browse_guard_live_file_is_refused(self):
+        self.check_both_roles(lambda: self.assert_refused(self.hook_decide("Write", {"file_path": self.live()}), "codex_browse_only"))
+
+    def test_a_write_or_notebook_edit_named_only_by_path_or_notebook_path_is_judged_too(self):
+        def check():
+            self.assert_refused(self.hook_decide("Write", {"path": self.live()}), "codex_browse_only")
+            self.assert_refused(self.hook_decide("NotebookEdit", {"notebook_path": self.live()}), "codex_browse_only")
+        self.check_both_roles(check)
+
+    def test_an_mcp_tool_of_the_browser_family_is_refused(self):
+        self.check_both_roles(lambda: self.assert_refused(self.hook_decide("mcp__t3-code__preview_open", {}), "codex_browse_only"))
+
+    def test_ordinary_non_shell_inputs_still_pass(self):
+        def check():
+            self.assert_allowed(self.patch("*** Begin Patch\n*** Add File: notes/x.txt\n+hi\n*** End Patch"))
+            self.assert_allowed(self.hook_decide("mcp__hindsight__recall", {"query": "x"}))
+        self.check_both_roles(check)
+
+    def test_a_browse_core_that_cannot_load_refuses_every_non_shell_input(self):
+        def check():
+            with mock.patch.object(self.hook, "_browse_core", side_effect=OSError("missing")):
+                self.assert_refused(self.patch("*** Begin Patch\n*** Add File: notes/x.txt\n+hi\n*** End Patch"), "codex_browse_unavailable")
+                self.assert_refused(self.hook_decide("mcp__hindsight__recall", {"query": "x"}), "codex_browse_unavailable")
+        self.check_both_roles(check)
 
 
 if __name__ == "__main__":
