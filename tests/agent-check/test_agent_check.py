@@ -192,6 +192,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         p = self.root / "state/guard.jsonl"
         return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
 
+    def test_pragmatism_sends_full_principles_and_logs_only_metrics(self):
+        principles = (PKG.parent / "design-principles.md").read_text()
+        for summary, expected in [("POSITIVE_CASE", "reassess"), ("tiny edit", "clear")]:
+            r = self._run("pragmatism", stdin_text=json.dumps({"intent": "original ask", "summary": summary}))
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, expected), r.stderr)
+            request = _StubHandler.requests_seen[-1]
+            for part in ("original ask", principles, summary):
+                self.assertIn(part, request["state"]["text"])
+            self.assertIn("overengineering", request["questions"]["q1"]["instructions"])
+            row = self._action_logs()[-1]
+            self.assertEqual((row["outcome"], row["input_tokens"]), (expected, 120))
+            self.assertNotIn("original ask", str(row))
+        self.assertNotEqual(self._run("pragmatism", stdin_text="{}").returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
     def test_s201_refuse_once_then_let_through_and_mode_off(self):
         msg = self.root / "s201.txt"
         msg.write_text("No - T3 Code doesn't have workflows and has no built-in state machine.")

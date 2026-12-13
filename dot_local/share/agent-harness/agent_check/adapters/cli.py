@@ -149,6 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_triage.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_triage.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
 
+    pragmatism = sub.add_parser("pragmatism", help="Check intent against a cumulative diff summary on stdin. Prints clear or reassess.")
+    pragmatism.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+
     p_churn = sub.add_parser("churn", help="Say whether a plan, gap or review loop is making progress (JSON on stdin); prints JSON. Kill switch: mode churn-judge off.")
     p_churn.add_argument("--model", default=DEFAULT_MODEL, help="Approved OpenRouter decision model.")
     p_churn.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="HTTP timeout seconds per question.")
@@ -273,6 +276,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         classifier = OpenRouterDecisionAdapter(timeout_s=args.timeout)
+        if args.cmd == "pragmatism":
+            data = json.load(sys.stdin)
+            if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k].strip() for k in ("intent", "summary")):
+                raise ValueError("pragmatism requires intent and summary")
+            if data["summary"] == "(diff stat unavailable)":
+                raise ValueError("missing diff stat")
+            principles = (Path(__file__).resolve().parents[2] / "design-principles.md").read_text(encoding="utf-8")
+            if not principles.strip():
+                raise ValueError("empty design principles")
+            result = classifier.classify(
+                DEFAULT_MODEL,
+                "Based on the evidence for this change, is the team likely overengineering instead of implementing the simplest elegant solution first?",
+                f"Owner intent and constraints:\n{data['intent']}\n\nDesign principles:\n{principles}\n\nAccumulated diff summary:\n{data['summary']}",
+            )
+            outcome = "reassess" if result.positive else "clear"
+            log.record_action(
+                action_id=_new_id(), utc=_utc_now(), action=args.cmd, rule="", playbook_id="", model=result.model,
+                mode="", outcome=outcome, confidence=result.confidence, duration_ms=int((time.monotonic() - started) * 1000),
+                session=session, input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=result.cost_usd,
+            )
+            print(outcome)
+            return 0
+
         if args.cmd in ("stop", "bench"):
             # Shared by both: one retry of a transient failure inside one wall-clock deadline (stop: whole run; bench: each question).
             classifier = RetryingClassifier(
