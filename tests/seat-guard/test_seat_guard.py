@@ -46,6 +46,43 @@ def lines(log):
         return [json.loads(x) for x in f if x.strip()]
 
 
+def tolerant_rows(log):
+    """The log's JSON object rows, for the Cursor owner evidence only: a missing file, a directory or an unreadable log gives no rows, and a bad line is skipped."""
+    try:
+        with open(log, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return []
+    rows = []
+    for x in text.splitlines():
+        try:
+            row = json.loads(x)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def before_ids_of(log):
+    """The ids of the rows in the log now. A later row is fresh only when its id is not in this set."""
+    return {r["id"] for r in tolerant_rows(log) if isinstance(r.get("id"), str) and r["id"]}
+
+
+def cursor_owner_verdict(p, log, before_ids, tool):
+    """Proof credit for a Cursor owner reply. A silent exit 1 earns "credit" only with exactly one fresh record from this call, an owner row
+    with the same tool name. Anything else is "inconclusive" (missing, stale, unwritable or mismatched evidence). It never says "denied"."""
+    if not (p.returncode == 1 and p.stdout == "" and p.stderr == ""):
+        return "inconclusive"
+    fresh = [r for r in tolerant_rows(log) if isinstance(r.get("id"), str) and r["id"] and r["id"] not in before_ids]
+    if len(fresh) != 1:
+        return "inconclusive"
+    r = fresh[0]
+    matches = (r.get("kind") == "tool" and r.get("rule") == "owner" and r.get("outcome") == "allow" and r.get("seat") == ""
+               and r.get("harness") == "cursor" and r.get("tool") == tool)
+    return "credit" if matches else "inconclusive"
+
+
 def guard_path(home):
     return os.path.join(home, ".local/share/agent-harness/seats/seat_guard.py")
 
@@ -147,10 +184,47 @@ def main(*, enforce_latency):
             rows = lines(flog)
             check(len(rows) == 1 and rows[0]["rule"] in (rule, "policy_problem", "crash") and rows[0]["outcome"] == "deny",
                   "fault %s (%s): one deny line (%s)" % (fault, harness, [r.get("rule") for r in rows]))
+            before_ids = before_ids_of(flog)
             owner_p = run(owner_cmd(scout_cmd, harness, fresh), {}, stdin, fresh, flog)
             want = (owner_p.returncode == 0 and owner_p.stderr == "") if harness == "claude" else (owner_p.returncode == 1 and owner_p.stdout == "")
             check(want, "fault %s (%s): no seat set gives the owner answer (exit %d)" % (fault, harness, owner_p.returncode))
+            if harness == "cursor":
+                verdict = cursor_owner_verdict(owner_p, flog, before_ids, None if fault == "bad_stdin" else "Read")
+                check(verdict == "credit", "fault %s (cursor): owner answer earns credit only with a fresh matching record (%s)" % (
+                    fault, verdict if verdict == "credit" else "inconclusive: no fresh matching record"))
             shutil.rmtree(fresh, ignore_errors=True)
+    # Cursor owner evidence: a silent exit 1 earns credit only with a fresh matching record. Three real calls: a, a valid owner call with a writable
+    # log (credit); b, a valid owner call whose log is a directory (the real answer is unchanged, the verdict is inconclusive); c, a broken silent
+    # stub with a stale line (inconclusive, the log is unchanged). "old" is the naive check (exit 1 and empty stdout), which accepts b and c.
+    ev_home = make_home(tempfile.mkdtemp(prefix="seat-guard-evidence-"))
+    ev_cmd = owner_cmd(scout_cmd, "cursor", ev_home)
+    ev_payload = json.dumps({"tool_name": "Read"})
+    ev_dir = tempfile.mkdtemp(prefix="seat-guard-evidence-logs-")
+    log_a = os.path.join(ev_dir, "a.jsonl")
+    pa = run(ev_cmd, {}, ev_payload, ev_home, log_a)
+    va = cursor_owner_verdict(pa, log_a, set(), "Read")
+    print("cursor-owner-evidence a old=%s verdict=%s" % (pa.returncode == 1 and pa.stdout == "", va))
+    check(va == "credit", "cursor owner evidence a: a valid owner call with a fresh matching record earns credit (%s)" % va)
+    log_b = os.path.join(ev_dir, "b-is-a-directory")
+    os.mkdir(log_b)
+    pb = run(ev_cmd, {}, ev_payload, ev_home, log_b)
+    vb = cursor_owner_verdict(pb, log_b, before_ids_of(log_b), "Read")
+    print("cursor-owner-evidence b old=%s verdict=%s" % (pb.returncode == 1 and pb.stdout == "", vb))
+    check(pb.returncode == 1 and pb.stdout == "" and pb.stderr == "", "cursor owner evidence b: the real owner answer is unchanged (exit %d)" % pb.returncode)
+    check(vb == "inconclusive", "cursor owner evidence b: an unwritable log gives no credit (%s)" % vb)
+    log_c = os.path.join(ev_dir, "c.jsonl")
+    with open(log_a, "rb") as f:
+        stale = f.read()
+    with open(log_c, "wb") as f:
+        f.write(stale)  # the owner row of case a, already in the log before the stub runs, so it is stale
+    before_c = before_ids_of(log_c)
+    pc = run('python3 -I -c "import sys; sys.stdin.read(); sys.exit(1)"', {}, ev_payload, ev_home, log_c)
+    vc = cursor_owner_verdict(pc, log_c, before_c, "Read")
+    with open(log_c, "rb") as f:
+        after_c = f.read()
+    print("cursor-owner-evidence c old=%s verdict=%s" % (pc.returncode == 1 and pc.stdout == "", vc))
+    check(vc == "inconclusive", "cursor owner evidence c: a broken silent stub with a stale line gives no credit (%s)" % vc)
+    check(after_c == stale, "cursor owner evidence c: the stub writes nothing to the log")
     # Unknown --harness with a seat set: the claude shape (exit 2) is the fail-closed answer, and exactly one crash line is logged for the seat.
     bogus_log = os.path.join(parent, "bogus-seat.jsonl")
     bogus = run('python3 -I "%s" --harness bogus --seat scout' % guard_path(home), {"COORDINATOR_SEAT": "scout"}, json.dumps({"tool_name": "Read"}), home, bogus_log)
