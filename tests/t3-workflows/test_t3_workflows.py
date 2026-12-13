@@ -3520,7 +3520,7 @@ dropWorktree(repo, r.result);
 REPAIR_BUDGET_REVIEW_JS = repair_note_js(r"""
 process.env.CHANGE_REPAIR_BUDGET_MS = '1';
 const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
-scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL\nBUDGET-FINDING-SENTINEL the check repeats', 'fix-review-*': fixWrites });
 queueChurn('progress');
 script.answer = (n) => (n === 'repair-budget-review-f1' ? { choice: 'continue' } : 'abort');
 const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
@@ -3529,7 +3529,7 @@ const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
 const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
 same(asks.map((a) => a.name).includes('repair-budget-review-f1'), true, 'the review budget card opened');
 same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran after the budget card');
-same([brief('fix-review-f2').includes("Owner's note"), brief('fix-review-f2').includes('VERDICT: FAIL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [false, true, true], 'Continue with no note: no note block, findings and Owner Intent kept');
+same([brief('fix-review-f2').includes("Owner's note"), brief('fix-review-f2').includes('BUDGET-FINDING-SENTINEL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [false, true, true], 'Continue with no note: no note block, the review finding and Owner Intent kept');
 dropWorktree(repo, r.result);
 """)
 

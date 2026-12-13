@@ -1156,7 +1156,7 @@ console.log(JSON.stringify({
 ADOPT_FINDING_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
 scripted({
-  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] },
+  'diff-review-neon': { verdict: 'fail', findings: 'the duplicate check already runs in verify', notes: '', deferrals: [] },
   'fix-review-f1': () => { throw new Error('an adopt run never edits'); },
   'assess-review-r1': () => { throw new Error('an adopt run never assesses'); },
 });

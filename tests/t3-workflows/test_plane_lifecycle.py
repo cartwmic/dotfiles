@@ -326,7 +326,19 @@ console.log(JSON.stringify({ ok: true }));
 runScenario(async () => {
 const repo = newRepo();
 let round = 0;
-script.reply = (name) => { if (name.startsWith('diff-review-neon') && !name.includes('-f')) return 'VERDICT: FAIL\nneeds more'; return passReply(name); };
+script.reply = (name, opts, ctx) => {
+  if (name.startsWith('diff-review-neon') && !name.includes('-f')) return 'VERDICT: FAIL\nneeds more';
+  // The repair step gets a real edit, committed, so the tree and HEAD move and the next review runs. Its answer marks each ref fixed, with the check that proves it.
+  if (name === 'fix-review-f1') {
+    // Only the prelude is loaded here (not the change helpers), so the edit and its commit are written out.
+    fs.writeFileSync(path.join(ctx.worktreePath, 'duplicate.txt'), 'the duplicate check is gone\n');
+    execFileSync('git', ['-C', ctx.worktreePath, 'add', '-A']);
+    execFileSync('git', ['-C', ctx.worktreePath, 'commit', '-q', '-m', 'remove the duplicate check']);
+    const refs = [...opts.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref) => ({ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the duplicate check no longer runs twice' })) };
+  }
+  return passReply(name);
+};
 const p = changePayload(repo, {});
 const r = await runAsync('change', p);
 dropWorktree(repo, r.result);
