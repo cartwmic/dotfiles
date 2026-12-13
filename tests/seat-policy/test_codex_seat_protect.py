@@ -517,14 +517,25 @@ class HomeVariables(ProtectCase):
     def test_a_computed_path_write_that_names_nothing_protected_passes(self):
         self.assert_allowed(self.shell('mkdir -p "$DIR/out"'))
 
+    def test_a_mktemp_substitution_then_a_write_into_it_passes(self):
+        self.assert_allowed(self.shell('DIR=$(mktemp -d) && mkdir -p "$DIR/out"'))
+
+    def test_an_ordinary_git_commit_with_a_substitution_message_passes_as_payload(self):
+        self.assert_allowed(self.shell('git commit -m "$(cat /tmp/msg)"'))
+
     def test_a_computed_path_write_that_leads_into_a_protected_folder_is_refused(self):
         self.assert_refused(self.shell('mkdir -p "$HOME/.local/share/agent-harness/$X"'), "codex_shell_boundary")
 
     def test_a_computed_path_read_passes(self):
         self.assert_allowed(self.shell('cat "$DIR/out"'))
 
-    def test_a_substitution_that_builds_a_protected_path_is_refused(self):
-        self.assert_refused(self.shell("echo x > $(echo .local)/share/agent-harness/seats/seats.json"), "codex_shell_boundary")
+    def test_a_substitution_beside_a_named_protected_target_is_refused(self):
+        # The old substitution-plus-slash clause is gone. This case is refused by the named target, not by the clause.
+        self.assert_refused(self.shell('echo "$(date)" > "$HOME/.config/agent-harness/seat-models.json"'), "codex_shell_boundary")
+
+    def test_a_substitution_that_builds_a_path_with_no_named_target_passes(self):
+        # Replaces the old refusal of $(echo .local)/share/... (accepted limit, recorded in CONTRACT.md).
+        self.assert_allowed(self.shell("echo x > $(echo .local)/share/agent-harness/seats/seats.json"))
 
     def test_a_patch_with_a_home_variable_to_an_ordinary_file_passes(self):
         self.assert_allowed(self.patch("*** Begin Patch\n*** Add File: $HOME/notes/x.txt\n+hi\n*** End Patch"))

@@ -36,7 +36,6 @@ MUTANTS = [
     ("$HOME is expanded before a path is judged", HOOK, "    text = HOME_PLAIN.sub(lambda m: home, text)", "    text = text"),
     ("a leading ~ is expanded before a path is judged", HOOK, "    return HOME_TILDE.sub(lambda m: home, text)", "    return text"),
     ("a computed path is refused", HOOK, "    if computed and not plain:", "    if False:"),
-    ("a substitution that builds a path is refused", HOOK, '(substitutes and any("/" in word for word in words))', "(False)"),
     ("a plain read is allowed", HOOK, "plain = os.path.basename(first[0]) in READ_ONLY or", "plain = os.path.basename(first[0]) in () or"),
     ("a command that is not a read is allowed through", HOOK, "plain = os.path.basename(first[0]) in READ_ONLY or", "plain = True or"),
     ("codex-seat-launch --check is allowed", HOOK, 'and first[1:] == ["--check"])', "and False)"),

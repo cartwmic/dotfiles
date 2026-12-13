@@ -262,8 +262,7 @@ def decide_shell(command, cwd, home, locs):
     if single and segments[0]:
         first = segments[0]
         plain = os.path.basename(first[0]) in READ_ONLY or (os.path.basename(first[0]) == "codex-seat-launch" and first[1:] == ["--check"])
-    substitutes = "$(" in text or "`" in text
-    computed = any(_prefix_names_protected(word, cwd, home, locs) for word in words) or (substitutes and any("/" in word for word in words))
+    computed = any(_prefix_names_protected(word, cwd, home, locs) for word in words)
     if computed and not plain:
         return _deny("codex_shell_boundary", "a computed path may name a protected path, so the command is refused")
     if not named:

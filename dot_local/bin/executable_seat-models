@@ -17,7 +17,10 @@ with this command. chezmoi creates the file once, when it is missing, and never 
                                                   switch lead and builder to Codex. The candidate must be exactly prepare-table's output for the
                                                   current table; FILE is the isolated plain Codex Main proof of that candidate (read only, nothing is
                                                   launched); each managed route's launcher must pass --check. Refused while codex is off
-    seat-models switch-state                      read-only: switched, original, none, or other (exit 1 with the first reason). Writes nothing
+    seat-models check-main-proof CANDIDATE --main-proof FILE
+                                                  read-only: the same Main proof check apply-table runs, with both roles' four pre-switch results
+                                                  (child inheritance inside tool_classes). Not refused by codex being off. Writes nothing; the pre-merge use
+    seat-models switch-state                     read-only: switched, original, none, or other (exit 1 with the first reason). Writes nothing
 
 SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME (reviewers.opus, reviewers.neon).
 SEAT_MODELS_PATH points the command at another file (tests do). Exit 0 ok, 1 the file or the change is refused, 2 a bad command line.
@@ -81,6 +84,8 @@ SUFFIX_SNAPSHOT = ".switch-orig"
 SUFFIX_UNDONE = ".switch-orig.undone"
 SUFFIX_LOCK = ".lock"
 PROOF_KIND = "codex-main-proof"  # the isolated plain Codex Main proof apply-table reads (check_main_proof)
+PROOF_ROLES = ("lead", "builder")  # the two roles a Codex switch moves; each needs every result in PROOF_CONTROLS to pass
+PROOF_CONTROLS = ("tool_classes", "mcp_scope", "skills", "effort")  # the four pre-switch checks (codex_seat_launch.PRE_SWITCH_CONTROLS)
 WRITERS = ("set", "undo", "apply-table")  # every table writer runs under the lock
 IDENTITY_VARS = ("T3_SEAT", "COORDINATOR_SEAT", "CODEX_HOME")
 
@@ -719,22 +724,23 @@ def real_check_routes():
             raise ValueError("apply-table is refused: the %s route is not ready (%s --check exit %d: %s)" % (seat, name, done.returncode, first))
 
 
-def read_main_proof(arg):
+def read_main_proof(arg, who="apply-table"):
     """The proof file as an object (a duplicate key refused), or None when no file was named. A file that cannot be read or parsed is a refusal."""
     if arg is None:
         return None
     try:
         return parse_unique(Path(arg).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        raise ValueError("apply-table is refused: the Main proof cannot be read (%s); nothing was written" % e)
+        raise ValueError("%s is refused: the Main proof cannot be read (%s); nothing was written" % (who, e))
 
 
-def check_main_proof(proof, candidate, policy_sha, cand_obj):
-    """apply-table's gate on plain Codex Main. Read only: nothing is launched and nothing is written here. The proof must be a version 1
-    codex-main-proof that names this candidate and this seats policy, records a pass, and shows the candidate's main model and effort as both
-    the session and the proxy saw them. Each refusal is a ValueError, raised before any write."""
+def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
+    """apply-table's gate on plain Codex Main, and the pre-merge check (check-main-proof, the same function). Read only: nothing is launched and
+    nothing is written here. The proof must be a version 1 codex-main-proof that names this candidate and this seats policy, records a pass,
+    shows the candidate's main model and effort as both the session and the proxy saw them, and records a pass for each role in PROOF_ROLES on
+    each result in PROOF_CONTROLS, with child inheritance passing inside tool_classes. Each refusal is a ValueError, raised before any write."""
     def refused(why):
-        return ValueError("apply-table is refused: the Main proof %s; nothing was written" % why)
+        return ValueError("%s is refused: the Main proof %s; nothing was written" % (who, why))
 
     if proof is None:
         raise refused("is missing (pass --main-proof FILE)")
@@ -763,6 +769,37 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj):
         raise refused("shows effort %s, not the candidate's Main effort %s" % (session.get("effort"), effort_of(main)))
     if session.get("provider") != "codex":  # the same model and effort on another provider's session is not plain Codex Main
         raise refused("does not show the session on plain codex (its provider is %s)" % json.dumps(session.get("provider")))
+    roles = proof.get("roles")  # both roles' four pre-switch results, so a switch is not made on a partial check
+    if not isinstance(roles, dict):
+        raise refused("has no per-role results")
+    for role in PROOF_ROLES:
+        results = roles.get(role)
+        if not isinstance(results, dict):
+            raise refused("has no pre-switch results for the %s role" % role)
+        for control in PROOF_CONTROLS:
+            result = results.get(control)
+            if result is None:
+                raise refused("has no %s result for the %s role" % (control, role))
+            if not isinstance(result, dict) or result.get("verdict") != "pass":
+                raise refused("did not pass the %s check for the %s role" % (control, role))
+        child = results["tool_classes"].get("child_inheritance")  # child inheritance is a result inside tool_classes
+        if child is None:
+            raise refused("has no child inheritance result for the %s role" % role)
+        if not isinstance(child, dict) or child.get("verdict") != "pass":
+            raise refused("did not pass child inheritance for the %s role" % role)
+
+
+def cmd_check_main_proof(path, args, rec, policy):
+    """The pre-merge use: the same Main proof check as apply-table, against a candidate, read only. Codex being off does not refuse it."""
+    rec["seat"] = "*"
+    candidate_bytes = Path(args.candidate).read_bytes()
+    try:
+        cand_obj = parse_unique(candidate_bytes.decode("utf-8"))
+    except ValueError as e:
+        raise ValueError("check-main-proof is refused: the candidate is not valid JSON (%s)" % e)
+    check_main_proof(read_main_proof(args.main_proof, who="check-main-proof"), candidate_bytes, args.policy_sha, cand_obj, who="check-main-proof")
+    print("check-main-proof: the Main proof names this candidate and this policy, passes, and passes both roles' pre-switch results; nothing was written")
+    return 0
 
 
 def cmd_show(path, args, rec, policy):
@@ -955,6 +992,9 @@ def main(argv=None):
     a = sub.add_parser("apply-table", help="switch lead and builder to Codex from a candidate made by prepare-table")
     a.add_argument("candidate")
     a.add_argument("--main-proof", default=None, metavar="FILE", help="the isolated plain Codex Main proof of this candidate (required)")
+    cm = sub.add_parser("check-main-proof", help="read-only: check the Codex Main proof and both roles' pre-switch results against a candidate")
+    cm.add_argument("candidate")
+    cm.add_argument("--main-proof", required=True, metavar="FILE", help="the isolated plain Codex Main proof of this candidate")
     sub.add_parser("switch-state", help="read-only: switched, original, none, or other")
     try:
         args = ap.parse_args(argv)
@@ -967,7 +1007,8 @@ def main(argv=None):
     path = seat_path()
     policy, args.policy_sha = read_policy()  # read once per command: every check in the command uses this one revision and its digest
     handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "undo": cmd_undo,
-                "prepare-table": cmd_prepare_table, "apply-table": cmd_apply_table, "switch-state": cmd_switch_state}
+                "prepare-table": cmd_prepare_table, "apply-table": cmd_apply_table, "switch-state": cmd_switch_state,
+                "check-main-proof": cmd_check_main_proof}
     try:
         if args.command in WRITERS:
             with table_lock(path):

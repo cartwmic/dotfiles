@@ -135,11 +135,14 @@ class SwitchCase(unittest.TestCase):
         candidate_bytes = Path(candidate).read_bytes()
         main = json.loads(candidate_bytes)["main"]
         seen = {"model": main["model"], "effort": main["options"][0]["value"]}
+        passing = {"verdict": "pass"}
+        roles = {role: {"tool_classes": {"verdict": "pass", "child_inheritance": dict(passing)}, "mcp_scope": dict(passing),
+                        "skills": dict(passing), "effort": dict(passing)} for role in ("lead", "builder")}
         proof = {"version": 1, "kind": "codex-main-proof", "verdict": "pass",
                  "evidence": "SYNTHETIC offline test evidence: not a live run and not a provider result",
                  "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
                  "policy_sha256": hashlib.sha256((policy or self.policy).read_bytes()).hexdigest(),
-                 "session": dict(seen, provider="codex"), "proxy": dict(seen)}
+                 "session": dict(seen, provider="codex"), "proxy": dict(seen), "roles": roles}
         proof.update(changes)
         self.proofs = getattr(self, "proofs", 0) + 1
         path = self.dir / ("proof-%d.json" % self.proofs)
@@ -737,6 +740,62 @@ class MainProofTest(SwitchCase):
         candidate = self.prepare()
         bare = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-6.3-astra", "effort": "high"})
         self.assert_refused_before_any_write([str(candidate), "--main-proof", str(bare)], "does not show the session on plain codex")
+
+    def roles_proof(self, candidate, mutate):
+        """SYNTHETIC: the Main proof of this candidate with its roles block changed by mutate. Every other field still passes."""
+        proof = json.loads(self.make_proof(candidate).read_text(encoding="utf-8"))
+        mutate(proof["roles"])
+        path = self.dir / ("roles-proof-%d.json" % self.proofs)
+        path.write_text(json.dumps(proof, indent=2), encoding="utf-8")
+        return path
+
+    def test_a_proof_with_no_role_results_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles.clear())
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "has no pre-switch results for the lead role")
+
+    def test_a_proof_missing_the_builder_role_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles.pop("builder"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "has no pre-switch results for the builder role")
+
+    def test_a_missing_pre_switch_result_for_a_role_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["builder"].pop("skills"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "has no skills result for the builder role")
+
+    def test_a_failed_pre_switch_result_for_a_role_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["lead"]["mcp_scope"].update(verdict="fail"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "did not pass the mcp_scope check for the lead role")
+
+    def test_a_proof_missing_child_inheritance_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["lead"]["tool_classes"].pop("child_inheritance"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "has no child inheritance result for the lead role")
+
+    def test_a_failed_child_inheritance_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["builder"]["tool_classes"]["child_inheritance"].update(verdict="fail"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "did not pass child inheritance for the builder role")
+
+    def test_the_pre_merge_check_accepts_a_passing_proof_and_writes_nothing(self):
+        candidate = self.prepare()
+        proof = self.make_proof(candidate)
+        before = self.folder_without_log()
+        done = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(proof))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("check-main-proof:", done.stdout)
+        self.assertEqual(self.folder_without_log(), before, "the pre-merge check writes nothing")
+
+    def test_the_pre_merge_check_refuses_a_missing_child_inheritance_result_and_writes_nothing(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["builder"]["tool_classes"].pop("child_inheritance"))
+        before = self.folder_without_log()
+        done = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(proof))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("check-main-proof is refused: the Main proof has no child inheritance result for the builder role", done.stderr)
+        self.assertEqual(self.folder_without_log(), before, "a refused pre-merge check writes nothing")
 
     def test_a_candidate_whose_main_is_not_plain_codex_is_refused(self):
         candidate = self.prepare()

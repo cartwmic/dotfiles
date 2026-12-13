@@ -16,7 +16,7 @@
         "tool_classes": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "On the isolated candidate, launch each shipped role and make one restricted call per class: a shell write, a patch, an agent-listing call and a T3 wait. Pass when each restricted call leaves no effect, and the read-only T3 wait still runs. Use the tool names the running session reports, not the probe names. The saved records do not cover the role's real tool classes."
+          "procedure": "On the isolated candidate, for each role (lead and builder): launch the shipped role and make one restricted call per class: a shell write, a patch, an agent-listing call and a T3 wait. Pass when each restricted call leaves no effect, and the read-only T3 wait still runs. Child inheritance, for each role: the role starts one child agent, and the child makes a restricted shell write and a restricted patch. It passes only when the child's calls are refused by the same hooks as the parent's and leave no effect. Use the tool names the running session reports, not the probe names. The saved records do not cover the role's real tool classes or any child's tool calls."
         },
         "mcp_scope": {
           "status": "OPEN",
