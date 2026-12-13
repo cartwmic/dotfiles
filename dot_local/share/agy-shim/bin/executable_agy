@@ -27,6 +27,10 @@ if [ -z "${AGY_SHIM_ACTIVE:-}" ] && [ -n "${GEMINI_HOME:-}" ]; then
   if [ -f "$bridge" ] && command -v python3 >/dev/null 2>&1; then
     python3 -I "$bridge" --profile "$GEMINI_HOME" >/dev/null 2>&1 || log_fault "the bridge exited non-zero; agy started anyway"
   else
+    if [ "${T3_SEAT:-}" = planner ]; then
+      log_fault "the bridge script or python3 is missing; planner launch refused"
+      exit 2
+    fi
     log_fault "the bridge script or python3 is missing; agy started anyway"
   fi
 fi
