@@ -340,16 +340,17 @@ class UndoTest(SwitchCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.file.read_bytes(), self.original)
 
-    def test_a_second_undo_refuses_with_would_reapply_switch(self):
+    def test_a_second_undo_with_no_backup_refuses_and_writes_nothing(self):
         self.assertEqual(self.apply().returncode, 0)
         self.assertEqual(self.run_cli("undo").returncode, 0)
+        before = self.folder_without_log()
         again = self.run_cli("undo")
         self.assertEqual(again.returncode, 1)
-        self.assertIn("would-reapply-switch", again.stderr)
-        self.assertEqual(self.file.read_bytes(), self.original)
+        self.assertIn("no backup to undo to", again.stderr)
+        self.assertEqual(self.folder_without_log(), before, "a refused undo writes nothing")
         row = self.rows()[-1]
         self.assertEqual(row["outcome"], "refused")
-        self.assertIn("would-reapply-switch", row["reason"])
+        self.assertIn("no backup to undo to", row["reason"])
 
     def test_a_backup_holding_codex_routes_is_refused_even_with_codex_off(self):
         candidate = self.prepare()
@@ -380,6 +381,46 @@ class UndoTest(SwitchCase):
         self.assertTrue(self.snapshot_path().exists())
         self.assertFalse(self.file.exists(), "a refused undo writes no table")
         self.assertEqual(self.run_cli("switch-state").returncode, 1)
+
+
+class ScopedUndoThenPlainUndoTest(SwitchCase):
+    """A plain undo after a scoped undo swaps with the .bak like any undo: the retired snapshot gates nothing. The Codex routes stay refused by
+    the backup and table checks. The no-backup refusal is UndoTest's test."""
+
+    def test_a_plain_undo_after_a_scoped_undo_restores_the_pre_set_bytes_and_redo_returns(self):
+        self.assertEqual(self.set_scout_label("Label before switch").returncode, 0)
+        self.assertEqual((self.dir / "seat-models.json.bak").read_bytes(), self.original, "the set keeps the table it replaced")
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)  # the scoped undo
+        self.assertEqual((self.dir / "seat-models.json.bak").read_bytes(), self.original, "the scoped undo keeps the set's backup")
+        scoped = self.file.read_bytes()
+        self.assertEqual(json.loads(scoped)["scout"]["label"], "Label before switch", "the scoped undo keeps the unrelated set")
+        done = self.run_cli("undo")  # the plain undo
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.file.read_bytes(), self.original, "the plain undo restores the pre-set bytes")
+        again = self.run_cli("undo")  # redo
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.file.read_bytes(), scoped, "a second undo swaps forward to the scoped bytes")
+
+    def test_a_plain_undo_is_refused_while_the_backup_holds_the_switch(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.set_scout_label("Label while switched").returncode, 0)  # a set while pending keeps the switched table as its backup
+        self.assertEqual(self.run_cli("undo").returncode, 0)  # the scoped undo
+        before = self.folder_without_log()
+        done = self.run_cli("undo")
+        self.assertEqual((done.returncode, "would-reapply-switch: the backup holds Codex routes" in done.stderr), (1, True), done.stderr)
+        self.assertEqual(self.folder_without_log(), before, "a refused undo writes nothing")
+
+    def test_switch_state_after_a_scoped_undo_is_original_identical_and_then_edited(self):
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertEqual(self.run_cli("undo").returncode, 0)
+        done = self.run_cli("switch-state")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("switch state: original (identical to the table a switch undo restored)", done.stdout)
+        self.assertEqual(self.set_scout_label("Edited after the undo").returncode, 0)
+        done = self.run_cli("switch-state")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("switch state: original (edited since a switch undo restored it)", done.stdout)
 
 
 class SwitchStateTest(SwitchCase):

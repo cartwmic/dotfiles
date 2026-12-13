@@ -40,8 +40,9 @@ sha256 and mode 0400) before it writes the candidate, and writes no backup of it
 Every table replacement is one atomic write, read back and checked. set changes only the bytes of the seat it changes, and keeps the table it
 replaces as seat-models.json.bak (the ordinary backup; the next write replaces it). Undo with a pending snapshot splices the original lead and
 builder bytes into the current table and keeps everything else. A missing table is refused, never guessed. The snapshot then moves to
-seat-models.json.switch-orig.undone, which replaces an earlier one. Undo refuses with would-reapply-switch when the table is what a switch undo restored, or when the backup
-holds Codex routes and the table does not. Each route's --check runs with its own T3_SEAT, COORDINATOR_SEAT and CODEX_HOME, set from its seat.
+seat-models.json.switch-orig.undone, which replaces an earlier one. A plain undo does not read it: switch-state reports it as identical or edited.
+A plain undo swaps with the .bak like any other undo. It refuses with would-reapply-switch when the backup holds Codex routes, and with
+"undo is refused" when the table holds them with no snapshot pending. Each route's --check runs with its own T3_SEAT, COORDINATOR_SEAT and CODEX_HOME, set from its seat.
 """
 import argparse
 import base64
@@ -1085,12 +1086,7 @@ def cmd_undo(path, args, rec, policy):
     bak = path.with_name(path.name + ".bak")
     rec["from"] = path.name
     rec["to"] = bak.name
-    undone = sibling(path, SUFFIX_UNDONE)
     current = read_bytes(path)
-    if undone.exists() and current is not None:
-        _, extra = read_envelope(undone, UNDONE_KIND)
-        if digest(current) == extra.get("restored_sha256"):
-            raise ValueError("would-reapply-switch: the table is the one a switch undo restored; undoing again would reapply the switch")
     if not bak.exists():
         raise ValueError("no backup to undo to: %s does not exist" % bak)
     try:
