@@ -2160,7 +2160,9 @@ const brief1 = r.calls.find((c) => c.name === 'checkin-c1-opus')?.opts.brief ?? 
 const closeoutBrief = r.calls.find((c) => c.name === 'closeout-review-opus')?.opts.brief ?? '';
 const planRound1 = churnInputs().find((c) => c.input.kind === 'plan')?.input.rounds[1] ?? {};
 const reviewRound2 = churnInputs().find((c) => c.input.kind === 'review')?.input.rounds[1] ?? {};
+const judged = JSON.parse(fs.readFileSync(path.join(intentCapture, 'pragmatism'), 'utf8'));
 const marked = {
+  'pragmatism-stat': judged.summary.includes('[cut: showing last 6000 of ') && judged.summary.includes('files changed') && cutRows('pragmatism-stat').some(x => x.head),
   'builder-report': brief1.includes(`[cut at 1500 of ${REPORT.length} characters]`) && cutRows('builder-report').length > 0,
   'proof-tail': brief1.includes(`[cut: showing last 4000 of `) && brief1.includes(TAIL) && cutRows('proof-tail').some((x) => x.mode === 'tail'),
   'intent-note': brief1.includes(`opus: ${NOTE_REPLY.slice(0, 1500)}\n[cut at 1500 of ${NOTE_REPLY.length} characters]`) && cutRows('intent-note').some((x) => x.reviewer === 'opus'),
@@ -2170,7 +2172,7 @@ const marked = {
   closeout: closeoutBrief.includes(`[cut at 40000 of ${CLOSEOUT.length} characters]`) && cutRows('closeout').some((x) => x.original === CLOSEOUT.length),
 };
 same(marked, Object.fromEntries(Object.keys(marked).map((k) => [k, true])), 'every reachable cut input is marked where its reader sees it and logged');
-same([...new Set(rows.map((x) => x.field))].sort(), ['builder-report', 'closeout', 'delta-diff', 'delta-diff-stat', 'intent-note', 'plan-diff', 'proof-tail'], 'the input-cut rows name the seven reachable sites');
+same([...new Set(rows.map((x) => x.field))].sort(), ['builder-report', 'closeout', 'delta-diff', 'delta-diff-stat', 'intent-note', 'plan-diff', 'pragmatism-stat', 'proof-tail'], 'the input-cut rows name all eight reachable sites');
 same(rows.every((x) => x.original > x.limit), true, 'every input-cut row records a cut (original longer than its limit)');
 
 // inputs that fit: a plain run writes no input-cut row and marks nothing
