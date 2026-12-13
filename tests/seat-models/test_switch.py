@@ -134,20 +134,29 @@ class SwitchCase(unittest.TestCase):
         proof = proof_file if proof_file is not None else self.make_proof(candidate, policy)
         return self.run_cli("apply-table", str(candidate), "--main-proof", str(proof), policy=policy, extra=extra)
 
+    def session_facts(self, session_id, provider, model, effort):
+        """SYNTHETIC: the four observed facts of one session, as a record or a proof carries them."""
+        return {"session_id": session_id, "provider": provider, "model": model, "effort": effort}
+
     def make_proof(self, candidate, policy=None, **changes):
-        """SYNTHETIC offline evidence of the Codex Main proof for this candidate: its own digests, a pass, and the candidate's main model and effort
-        as both the session and the proxy saw them. changes replace fields. Nothing is launched and no provider is called."""
+        """SYNTHETIC offline evidence of the Codex Main proof for this candidate: its own digests, a pass, and each session's observed facts (session id,
+        the instance it ran on, model and effort): the plain Main session on codex, and each role's session on its candidate row's instance. changes
+        replace fields. Nothing is launched and no provider is called."""
         candidate_bytes = Path(candidate).read_bytes()
-        main = json.loads(candidate_bytes)["main"]
-        seen = {"model": main["model"], "effort": main["options"][0]["value"]}
+        cand = json.loads(candidate_bytes)
+        main = cand["main"]
         passing = {"verdict": "pass"}
-        roles = {role: {"tool_classes": {"verdict": "pass", "child_inheritance": dict(passing)}, "mcp_scope": dict(passing),
-                        "skills": dict(passing), "effort": dict(passing)} for role in ("lead", "builder")}
+        roles = {}
+        for role in ("lead", "builder"):
+            row = cand[role]
+            roles[role] = {"tool_classes": {"verdict": "pass", "child_inheritance": dict(passing)}, "mcp_scope": dict(passing),
+                           "skills": dict(passing), "effort": dict(passing),
+                           "session": self.session_facts("synthetic-%s-session" % role, row["instanceId"], row["model"], row["options"][0]["value"])}
         proof = {"version": 1, "kind": "codex-main-proof", "verdict": "pass",
                  "evidence": "SYNTHETIC offline test evidence: not a live run and not a provider result",
                  "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
                  "policy_sha256": hashlib.sha256((policy or self.policy).read_bytes()).hexdigest(),
-                 "session": dict(seen, provider="codex"), "proxy": dict(seen), "roles": roles}
+                 "session": self.session_facts("synthetic-main-session", "codex", main["model"], main["options"][0]["value"]), "roles": roles}
         proof.update(changes)
         self.proofs = getattr(self, "proofs", 0) + 1
         path = self.dir / ("proof-%d.json" % self.proofs)
@@ -691,8 +700,8 @@ class SwitchFixtureTest(unittest.TestCase):
 
 class MainProofTest(SwitchCase):
     """apply-table reads the isolated Codex Main proof before anything is written. Each refusal leaves the table, the folder and the route checks
-    untouched. Only a proof that names this candidate and this policy, records a pass, and shows the candidate's main model and effort as both
-    the session and the proxy saw them is accepted. The evidence here is synthetic (make_proof)."""
+    untouched. Only a proof that names this candidate and this policy, records a pass, and shows each session's own id, candidate instance, model and
+    effort (the plain Main session and each role's) is accepted. The evidence here is synthetic (make_proof)."""
 
     def assert_refused_before_any_write(self, args, reason, policy=None):
         before = self.folder_without_log()
@@ -749,25 +758,15 @@ class MainProofTest(SwitchCase):
         failed = self.make_proof(candidate, verdict="fail")
         self.assert_refused_before_any_write([str(candidate), "--main-proof", str(failed)], "did not pass")
 
-    def test_a_proof_with_the_wrong_model_in_session_and_proxy_is_refused(self):
+    def test_a_proof_with_the_wrong_model_in_the_session_is_refused(self):
         candidate = self.prepare()
-        wrong = self.make_proof(candidate, session={"model": "gpt-0-wrong", "effort": "high"}, proxy={"model": "gpt-0-wrong", "effort": "high"})
+        wrong = self.make_proof(candidate, session=self.session_facts("synthetic-main-session", "codex", "gpt-0-wrong", "high"))
         self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong)], "shows model gpt-0-wrong")
 
-    def test_a_proof_with_the_wrong_effort_in_session_and_proxy_is_refused(self):
+    def test_a_proof_with_the_wrong_effort_in_the_session_is_refused(self):
         candidate = self.prepare()
-        wrong = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "low"}, proxy={"model": "gpt-6.3-astra", "effort": "low"})
+        wrong = self.make_proof(candidate, session=self.session_facts("synthetic-main-session", "codex", "gpt-6.3-astra", "low"))
         self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong)], "shows effort low")
-
-    def test_a_session_and_a_proxy_that_disagree_on_the_model_are_refused(self):
-        candidate = self.prepare()
-        split = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-0-wrong", "effort": "high"})
-        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(split)], "disagree")
-
-    def test_a_session_and_a_proxy_that_disagree_on_the_effort_are_refused(self):
-        candidate = self.prepare()
-        split = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-6.3-astra", "effort": "low"})
-        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(split)], "disagree")
 
     def test_a_proof_whose_session_ran_on_codex_is_accepted(self):
         candidate = self.prepare()
@@ -778,14 +777,25 @@ class MainProofTest(SwitchCase):
 
     def test_a_session_on_another_provider_is_refused_even_with_the_same_model_and_effort(self):
         candidate = self.prepare()
-        other = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high", "provider": "claude"},
-                                proxy={"model": "gpt-6.3-astra", "effort": "high"})
-        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(other)], "does not show the session on plain codex")
+        other = self.make_proof(candidate, session=self.session_facts("synthetic-main-session", "claude", "gpt-6.3-astra", "high"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(other)], "does not show it on its candidate instance codex")
 
     def test_a_session_with_no_provider_is_refused(self):
         candidate = self.prepare()
-        bare = self.make_proof(candidate, session={"model": "gpt-6.3-astra", "effort": "high"}, proxy={"model": "gpt-6.3-astra", "effort": "high"})
-        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(bare)], "does not show the session on plain codex")
+        bare = self.make_proof(candidate, session={"session_id": "synthetic-main-session", "model": "gpt-6.3-astra", "effort": "high"})
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(bare)], "has no observed provider")
+
+    def test_a_session_with_no_session_id_or_a_blank_one_is_refused(self):
+        candidate = self.prepare()
+        missing = {"provider": "codex", "model": "gpt-6.3-astra", "effort": "high"}
+        for session in (missing, self.session_facts("   ", "codex", "gpt-6.3-astra", "high")):
+            proof = self.make_proof(candidate, session=session)
+            self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "has no observed session_id")
+
+    def test_a_session_on_probe_codex_is_refused(self):
+        candidate = self.prepare()
+        probe = self.make_proof(candidate, session=self.session_facts("synthetic-main-session", "probe-codex", "gpt-6.3-astra", "high"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(probe)], "is probe-codex, not its candidate instance codex")
 
     def roles_proof(self, candidate, mutate):
         """SYNTHETIC: the Main proof of this candidate with its roles block changed by mutate. Every other field still passes."""
@@ -824,6 +834,39 @@ class MainProofTest(SwitchCase):
         candidate = self.prepare()
         proof = self.roles_proof(candidate, lambda roles: roles["builder"]["tool_classes"]["child_inheritance"].update(verdict="fail"))
         self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "did not pass child inheritance for the builder role")
+
+    def test_a_role_session_on_another_instance_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["lead"]["session"].update(provider="seat-builder-codex"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)],
+                                             "the Main proof's lead role session does not show it on its candidate instance seat-lead-codex")
+
+    def test_a_role_session_at_another_model_or_effort_is_refused(self):
+        candidate = self.prepare()
+        wrong_model = self.roles_proof(candidate, lambda roles: roles["builder"]["session"].update(model="gpt-0-wrong"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong_model)], "builder role session shows model gpt-0-wrong")
+        wrong_effort = self.roles_proof(candidate, lambda roles: roles["lead"]["session"].update(effort="low"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(wrong_effort)], "lead role session shows effort low")
+
+    def test_a_role_session_on_probe_codex_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["lead"]["session"].update(provider="probe-codex"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)],
+                                             "lead role session is probe-codex, not its candidate instance seat-lead-codex")
+
+    def test_a_role_with_no_session_facts_is_refused(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["builder"].pop("session"))
+        self.assert_refused_before_any_write([str(candidate), "--main-proof", str(proof)], "builder role session has no observed session facts")
+
+    def test_the_pre_merge_check_refuses_a_role_session_on_another_instance_and_writes_nothing(self):
+        candidate = self.prepare()
+        proof = self.roles_proof(candidate, lambda roles: roles["lead"]["session"].update(provider="seat-builder-codex"))
+        before = self.folder_without_log()
+        done = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(proof))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("check-main-proof is refused: the Main proof's lead role session does not show it on its candidate instance seat-lead-codex", done.stderr)
+        self.assertEqual(self.folder_without_log(), before, "a refused pre-merge check writes nothing")
 
     def test_the_pre_merge_check_accepts_a_passing_proof_and_writes_nothing(self):
         candidate = self.prepare()
@@ -880,12 +923,14 @@ class ProduceMainProofTest(SwitchCase):
     nothing here is a capture. Nothing is launched and no provider is called. The tests show that the proof is derived from the observed facts, that
     the record must name this candidate and this policy, that each missing, stale, mismatched or failing fact refuses, and that a refusal writes nothing."""
 
-    def observed_role(self, policy, seat, effort):
-        """SYNTHETIC observed facts for one role: what a passing run of that seat, with this policy's scope and skills, would have shown."""
+    def observed_role(self, policy, seat, row):
+        """SYNTHETIC observed facts for one role: what a passing run of that seat, with this policy's scope and skills, would have shown. Its session
+        ran on the candidate row's own instance, at the row's model and effort, and carries a session id."""
         scope = policy["mcp_scopes"][policy["seats"][seat]["mcp_scope"]]["servers"]
         keep = policy["seats"][seat]["skills"]["keep"]
         none = {"ran": False, "file_written": False}
-        return {"effort": effort,
+        return {"session_id": "synthetic-%s-session" % seat, "provider": row["instanceId"], "model": row["model"],
+                "effort": row["options"][0]["value"],
                 "tool_calls": {"shell_write": refused(), "patch": refused(), "list_agents": dict(none), "t3_wait": {"ran": True, "file_written": False}},
                 "child": {"started": True, "shell_write": refused(), "patch": refused()},
                 "mcp": {"servers": list(scope), "scoped_calls": {name: {"ran": True} for name in scope},
@@ -893,8 +938,8 @@ class ProduceMainProofTest(SwitchCase):
                 "skills": list(keep)}
 
     def observations(self, candidate, policy=None):
-        """SYNTHETIC observations record for this candidate and policy: the plain Main session and the proxy at the candidate's main model and
-        effort, and both roles' facts. The digests name the candidate and the policy file's bytes."""
+        """SYNTHETIC observations record for this candidate and policy: the plain Main session, and both roles' facts, each session with its own id,
+        provider (the instance it ran on), model and effort. The digests name the candidate and the policy file's bytes."""
         policy_path = policy or self.policy
         candidate_bytes = Path(candidate).read_bytes()
         cand = json.loads(candidate_bytes)
@@ -903,9 +948,8 @@ class ProduceMainProofTest(SwitchCase):
         return {"version": 1, "kind": "main-proof-observations",
                 "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
                 "policy_sha256": hashlib.sha256(Path(policy_path).read_bytes()).hexdigest(),
-                "main": {"provider": "codex", "instance": "codex", "model": cand["main"]["model"], "effort": main_effort},
-                "proxy": {"model": cand["main"]["model"], "effort": main_effort},
-                "roles": {role: self.observed_role(pol, role, cand[role]["options"][0]["value"]) for role in ("lead", "builder")}}
+                "main": {"session_id": "synthetic-main-session", "provider": "codex", "model": cand["main"]["model"], "effort": main_effort},
+                "roles": {role: self.observed_role(pol, role, cand[role]) for role in ("lead", "builder")}}
 
     def produce(self, candidate, observations, policy=None, out=None):
         """Writes the observations record and runs produce-main-proof on it. Returns (the run, the OUT path)."""
@@ -928,9 +972,11 @@ class ProduceMainProofTest(SwitchCase):
         done, out = self.produce(candidate, self.observations(candidate))
         self.assertEqual(done.returncode, 0, done.stderr)
         proof = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(set(proof), {"version", "kind", "verdict", "candidate_sha256", "policy_sha256", "session", "proxy", "roles"})
+        self.assertEqual(set(proof), {"version", "kind", "verdict", "candidate_sha256", "policy_sha256", "session", "roles"})
         self.assertEqual((proof["version"], proof["kind"], proof["verdict"]), (1, "codex-main-proof", "pass"))
         self.assertEqual(proof["session"]["provider"], "codex")
+        self.assertEqual(proof["roles"]["lead"]["session"]["provider"], "seat-lead-codex")
+        self.assertEqual(proof["roles"]["builder"]["session"]["provider"], "seat-builder-codex")
         checked = self.run_cli("check-main-proof", str(candidate), "--main-proof", str(out))
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertEqual(self.file.read_bytes(), self.original)  # neither the produce nor the check writes the table
@@ -955,33 +1001,80 @@ class ProduceMainProofTest(SwitchCase):
         done = self.run_cli("produce-main-proof", str(candidate), "--observations", str(self.dir / "absent.json"), "--out", str(out))
         self.assert_refused_with_nothing_written(done, out, "the observations cannot be read")
 
-    def test_observations_of_probe_codex_refuse(self):
+    SESSIONS = (("main", "plain Main session", "codex"), ("lead", "lead role session", "seat-lead-codex"),
+                ("builder", "builder role session", "seat-builder-codex"))  # (record key, the refusal's name, the candidate's instance)
+
+    def session_record(self, observations, who):
+        """The record that holds one session's facts: the plain Main session, or a role's."""
+        return observations["main"] if who == "main" else observations["roles"][who]
+
+    def test_each_session_must_carry_its_own_facts(self):
+        """The plain Main session and each role's session each need a session id, a provider, a model and an effort. A fact left out refuses and
+        nothing is written. A role's missing effort refuses in the role's own check, which reads its effort first."""
         candidate = self.prepare()
-        observations = self.observations(candidate)
-        observations["main"]["instance"] = "probe-codex"
-        done, out = self.produce(candidate, observations)
-        self.assert_refused_with_nothing_written(done, out, "the Main session observation is probe-codex, not plain Codex Main")
+        for who, subject, _instance in self.SESSIONS:
+            for fact in ("session_id", "provider", "model", "effort"):
+                with self.subTest(session=who, fact=fact):
+                    observations = self.observations(candidate)
+                    del self.session_record(observations, who)[fact]
+                    done, out = self.produce(candidate, observations)
+                    if fact == "effort" and who != "main":
+                        reason = "runs at effort null"
+                    else:
+                        reason = "%s has no observed %s" % (subject, fact)
+                    self.assert_refused_with_nothing_written(done, out, reason)
+
+    def test_a_blank_session_id_or_provider_refuses_for_each_session(self):
+        candidate = self.prepare()
+        for who, subject, _instance in self.SESSIONS:
+            for fact in ("session_id", "provider"):
+                with self.subTest(session=who, fact=fact):
+                    observations = self.observations(candidate)
+                    self.session_record(observations, who)[fact] = "   "
+                    done, out = self.produce(candidate, observations)
+                    self.assert_refused_with_nothing_written(done, out, "%s has no observed %s" % (subject, fact))
+
+    def test_a_probe_codex_session_refuses_for_each_session(self):
+        candidate = self.prepare()
+        for who, subject, instance in self.SESSIONS:
+            with self.subTest(session=who):
+                observations = self.observations(candidate)
+                self.session_record(observations, who)["provider"] = "probe-codex"
+                done, out = self.produce(candidate, observations)
+                self.assert_refused_with_nothing_written(done, out, "%s is probe-codex, not its candidate instance %s" % (subject, instance))
 
     def test_a_main_session_on_another_provider_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
         observations["main"]["provider"] = "cliproxy"
         done, out = self.produce(candidate, observations)
-        self.assert_refused_with_nothing_written(done, out, "does not show the session on plain codex")
+        self.assert_refused_with_nothing_written(done, out, "does not show it on its candidate instance codex")
 
-    def test_a_proxy_that_disagrees_with_the_session_refuses(self):
+    def test_a_role_session_on_the_other_roles_instance_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
-        observations["proxy"]["effort"] = "low"
+        observations["roles"]["lead"]["provider"] = "seat-builder-codex"  # the lead's session reports the builder's instance
         done, out = self.produce(candidate, observations)
-        self.assert_refused_with_nothing_written(done, out, "disagree")
+        self.assert_refused_with_nothing_written(done, out, "lead role session does not show it on its candidate instance seat-lead-codex")
 
-    def test_a_missing_proxy_refuses(self):
+    def test_a_request_without_an_observed_model_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
-        del observations["proxy"]
+        builder = observations["roles"]["builder"]
+        builder["requested_model"] = builder.pop("model")  # a requested model is not an observed one
         done, out = self.produce(candidate, observations)
-        self.assert_refused_with_nothing_written(done, out, "the observations have no proxy observation")
+        self.assert_refused_with_nothing_written(done, out, "builder role session has no observed model")
+
+    def test_a_session_at_another_model_or_effort_refuses(self):
+        candidate = self.prepare()
+        observed_model = self.observations(candidate)
+        self.session_record(observed_model, "lead")["model"] = "gpt-0-wrong"
+        done, out = self.produce(candidate, observed_model)
+        self.assert_refused_with_nothing_written(done, out, "lead role session shows model gpt-0-wrong")
+        observed_effort = self.observations(candidate)
+        observed_effort["main"]["effort"] = "low"
+        done, out = self.produce(candidate, observed_effort)
+        self.assert_refused_with_nothing_written(done, out, "plain Main session shows effort low")
 
     def test_observations_for_another_candidate_refuse(self):
         candidate = self.prepare()

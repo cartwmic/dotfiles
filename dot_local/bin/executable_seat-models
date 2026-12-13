@@ -22,7 +22,7 @@ with this command. chezmoi creates the file once, when it is missing, and never 
                                                   (child inheritance inside tool_classes). Not refused by codex being off. Writes nothing; the pre-merge use
     seat-models produce-main-proof CANDIDATE --observations FILE --out FILE
                                                   make the Main proof that apply-table and check-main-proof read, from recorded observations of the
-                                                  plain Main session, the proxy and both roles, checked against the candidate and the policy.
+                                                  plain Main session and both roles (each session's id, provider, model and effort), checked against the candidate and the policy.
                                                   Writes OUT only, which must not exist. Refuses any missing, stale, mismatched or failed input
     seat-models switch-state                     read-only: switched, original, none, or other (exit 1 with the first reason). Writes nothing
 
@@ -91,7 +91,8 @@ SUFFIX_LOCK = ".lock"
 PROOF_KIND = "codex-main-proof"  # the isolated plain Codex Main proof apply-table reads (check_main_proof)
 PROOF_ROLES = ("lead", "builder")  # the two roles a Codex switch moves; each needs every result in PROOF_CONTROLS to pass
 PROOF_CONTROLS = ("tool_classes", "mcp_scope", "skills", "effort")  # the four pre-switch checks (codex_seat_launch.PRE_SWITCH_CONTROLS)
-OBSERVATIONS_KIND = "main-proof-observations"  # the one recorded input produce-main-proof derives the proof from: the plain Main session, the proxy, both roles' facts
+SESSION_FACTS = ("session_id", "provider", "model", "effort")  # the observed facts of one session: the plain Main session, and each role's session
+OBSERVATIONS_KIND = "main-proof-observations"  # the one recorded input produce-main-proof derives the proof from: the plain Main session and both roles' facts, each session with its own id, provider, model and effort
 PARENT_RESTRICTED = ("shell_write", "patch", "list_agents")  # a role's restricted calls: each must be refused and leave no effect (codex-capabilities.json tool_classes)
 CHILD_RESTRICTED = ("shell_write", "patch")  # a role's child makes these restricted calls, which must be refused and leave no effect, as the parent's are; each also names its refusing hook
 REFUSING_HOOKS = ("codex_protect_command", "codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
@@ -778,10 +779,32 @@ def candidate_shape(cand_obj, who):
             raise refused("%s row %s" % (role, problem))
 
 
+def session_problem(session, row, instance, subject):
+    """Why one session's observed facts do not match the candidate row it runs, or None when they all match. session_id, provider, model and effort
+    must each be present and not blank. The provider must be the candidate's selected instance, and probe-codex never passes. The model and effort
+    must be the row's own. The proxy is not read: no fact here comes from it. The producer and the gate both call this, so a proof is checked the
+    same way however it was made."""
+    if not isinstance(session, dict):
+        return "'s %s has no observed session facts" % subject
+    for key in SESSION_FACTS:
+        if not _text(session.get(key)):
+            return "'s %s has no observed %s" % (subject, key)
+    provider = session["provider"]
+    if provider == "probe-codex":
+        return "'s %s is probe-codex, not its candidate instance %s" % (subject, instance)
+    if provider != instance:
+        return "'s %s does not show it on its candidate instance %s (its provider is %s)" % (subject, instance, json.dumps(provider))
+    if session["model"] != row.get("model"):
+        return "'s %s shows model %s, not the candidate's %s" % (subject, session["model"], row.get("model"))
+    if session["effort"] != effort_of(row):
+        return "'s %s shows effort %s, not the candidate's %s" % (subject, session["effort"], effort_of(row))
+    return None
+
+
 def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
     """apply-table's gate on plain Codex Main, and the pre-merge check (check-main-proof, the same function). Read only: nothing is launched and
     nothing is written here. The proof must be a version 1 codex-main-proof that names this candidate and this seats policy, records a pass,
-    shows the candidate's main model and effort as both the session and the proxy saw them, and records a pass for each role in PROOF_ROLES on
+    shows, for the plain Main session and for each role in PROOF_ROLES, the session's id, its candidate instance, model and effort, and records a pass for each role on
     each result in PROOF_CONTROLS, with child inheritance passing inside tool_classes. Each refusal is a ValueError, raised before any write."""
     def refused(why):
         return ValueError("%s is refused: the Main proof %s; nothing was written" % (who, why))
@@ -802,18 +825,9 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
         raise refused("is for another seats policy (its policy digest differs)")
     if proof.get("verdict") != "pass":
         raise refused("did not pass (verdict %s)" % json.dumps(proof.get("verdict")))
-    session, proxy = proof.get("session"), proof.get("proxy")
-    if not isinstance(session, dict) or not isinstance(proxy, dict):
-        raise refused("has no session and proxy results")
-    if session.get("model") != proxy.get("model") or session.get("effort") != proxy.get("effort"):
-        raise refused("records a session and a proxy that disagree")
-    main = cand_obj["main"]
-    if session.get("model") != main["model"]:
-        raise refused("shows model %s, not the candidate's Main model %s" % (session.get("model"), main["model"]))
-    if session.get("effort") != effort_of(main):
-        raise refused("shows effort %s, not the candidate's Main effort %s" % (session.get("effort"), effort_of(main)))
-    if session.get("provider") != "codex":  # the same model and effort on another provider's session is not plain Codex Main
-        raise refused("does not show the session on plain codex (its provider is %s)" % json.dumps(session.get("provider")))
+    problem = session_problem(proof.get("session"), cand_obj["main"], "codex", "plain Main session")  # another provider's session is not plain Codex Main
+    if problem:  # the problem starts with "'s", so it joins "the Main proof" with no space
+        raise ValueError("%s is refused: the Main proof%s; nothing was written" % (who, problem))
     roles = proof.get("roles")  # both roles' four pre-switch results, so a switch is not made on a partial check
     if not isinstance(roles, dict):
         raise refused("has no per-role results")
@@ -832,6 +846,9 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
             raise refused("has no child inheritance result for the %s role" % role)
         if not isinstance(child, dict) or child.get("verdict") != "pass":
             raise refused("did not pass child inheritance for the %s role" % role)
+        problem = session_problem(results.get("session"), cand_obj[role], cand_obj[role].get("instanceId"), "%s role session" % role)
+        if problem:  # each role's session runs on its own candidate instance, at its own model and effort
+            raise ValueError("%s is refused: the Main proof%s; nothing was written" % (who, problem))
 
 
 def cmd_check_main_proof(path, args, rec, policy):
@@ -933,12 +950,18 @@ def role_results(role, facts, cand_role, scope, keep):
             "skills": {"verdict": "pass"}, "effort": {"verdict": "pass"}}
 
 
+def session_copy(obj):
+    """The four observed facts of one session (SESSION_FACTS), copied from the record. A fact the record lacks is None, and the gate refuses it:
+    nothing is assumed, and no proxy value is used."""
+    return {key: obj.get(key) for key in SESSION_FACTS}
+
+
 def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_sha):
     """Derives the Main proof from one observations record and returns it; writes nothing. Each value comes from the record, the candidate or the
-    seats policy, and each is checked. The record names this candidate and this policy by digest. The plain Main session gives the provider, model
-    and effort, and the proxy gives its model and effort; probe-codex refuses. Each role's four results come from its observed facts (role_results),
-    with the expected scope, skills and effort taken from the policy and the candidate. The proof then goes through check_main_proof, the gate
-    apply-table uses, so a refused check writes nothing."""
+    seats policy, and each is checked. The record names this candidate and this policy by digest. The plain Main session and each role's session
+    each give their own session id, provider (the instance they ran on), model and effort; probe-codex refuses. Each role's four results come from
+    its observed facts (role_results), with the expected scope, skills and effort taken from the policy and the candidate. The proof then goes
+    through check_main_proof, the gate apply-table uses, so a refused check writes nothing."""
     if policy_sha is None:
         raise produce_refused("the seats policy cannot be read")
     if observations.get("kind") != OBSERVATIONS_KIND or observations.get("version") != 1:
@@ -948,9 +971,6 @@ def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_s
     if observations.get("policy_sha256") != policy_sha:
         raise produce_refused("the observations are for another seats policy")
     main = observed(observations, "main", "plain Main session")
-    if "probe-codex" in (main.get("provider"), main.get("instance")):
-        raise produce_refused("the Main session observation is probe-codex, not plain Codex Main")
-    proxy = observed(observations, "proxy", "proxy observation")
     roles = observed(observations, "roles", "role observations")
     seats = policy.get("seats") if isinstance(policy, dict) else None
     scopes = policy.get("mcp_scopes") if isinstance(policy, dict) else None
@@ -969,10 +989,11 @@ def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_s
         cand_role = cand_obj.get(role)
         if not isinstance(cand_role, dict) or not isinstance(cand_role.get("options"), list):
             raise produce_refused("the candidate has no %s row with options" % role)
-        results[role] = role_results(role, observed(roles, role, "%s role observations" % role), cand_role, scope["servers"], seat["skills"]["keep"])
+        facts = observed(roles, role, "%s role observations" % role)
+        results[role] = role_results(role, facts, cand_role, scope["servers"], seat["skills"]["keep"])
+        results[role]["session"] = session_copy(facts)
     proof = {"version": 1, "kind": PROOF_KIND, "verdict": "pass", "candidate_sha256": digest(candidate_bytes), "policy_sha256": policy_sha,
-             "session": {"provider": main.get("provider"), "model": main.get("model"), "effort": main.get("effort")},
-             "proxy": {"model": proxy.get("model"), "effort": proxy.get("effort")}, "roles": results}
+             "session": session_copy(main), "roles": results}
     # The verdict is what the gate decides: check_main_proof refuses any failed or missing input before anything is written.
     check_main_proof(proof, candidate_bytes, policy_sha, cand_obj, who="produce-main-proof")
     return proof
@@ -1186,9 +1207,9 @@ def main(argv=None):
     cm = sub.add_parser("check-main-proof", help="read-only: check the Codex Main proof and both roles' pre-switch results against a candidate")
     cm.add_argument("candidate")
     cm.add_argument("--main-proof", required=True, metavar="FILE", help="the isolated plain Codex Main proof of this candidate")
-    pm = sub.add_parser("produce-main-proof", help="make the Codex Main proof of a candidate from recorded observations of the plain Main session, the proxy and both roles; writes OUT only")
+    pm = sub.add_parser("produce-main-proof", help="make the Codex Main proof of a candidate from recorded observations of the plain Main session and both roles; writes OUT only")
     pm.add_argument("candidate")
-    pm.add_argument("--observations", required=True, metavar="FILE", help="the recorded observations: the plain Main session, the proxy, and each role's observed tool calls, child, MCP servers, skills and effort")
+    pm.add_argument("--observations", required=True, metavar="FILE", help="the recorded observations: the plain Main session and each role's session id, provider, model and effort, and each role's observed tool calls, child, MCP servers and skills")
     pm.add_argument("--out", required=True, metavar="FILE", help="where the proof is written; it must not exist")
     sub.add_parser("switch-state", help="read-only: switched, original, none, or other")
     try:
