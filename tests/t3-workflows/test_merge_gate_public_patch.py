@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""merge-gate gives `agent-check intent` the exact patch of a public PR, as untrusted evidence beside the file stats, only when publicPatchEvidence passes every check.
+
+Positive: PR #1847 (public, from its own repository; head 311756c1..., reviewed base 75d3eda..., two files). Its pinned compare diff is fixtures/public-pr-1847.patch.json (sha256 9dd0cc... once joined), read from GitHub.
+A base branch that has moved on, with the same merge base, is sent too.
+Negative: each case gives the check the file stats alone, byte for byte as before, and names its reason in the check-plan log row: a private, unknown or internal source repository; a fork, or a
+source GitHub does not name; a record with no reviewed base; an oversized patch; a patch GitHub does not give; a head or base tip that moved while the patch was read; a different merge base;
+a patch that is not whole text (a binary file, a hunk one line short, a cut final newline) or does not match the file stats. A PR head that is not the reviewed head is blocked before any patch is read.
+
+Same stand-in T3 runtime as test_t3_workflows.py (run_harness). public_gh.js is the stand-in for the repository, compare and patch routes; the PR's own reads go to the shared stand-in gh.
+
+    python3 -B tests/t3-workflows/test_merge_gate_public_patch.py -v
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_t3_workflows import run_harness  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+# The fixture is stored one line per JSON entry, so its line of one space is not trailing whitespace to git; the patch is those lines joined, plus a final newline.
+PATCH = "\n".join(json.loads((HERE / "fixtures" / "public-pr-1847.patch.json").read_text(encoding="utf-8"))["lines"]) + "\n"
+PATCH_SHA256 = "9dd0ccbe675564f634c003de93419ab9307d485a8c4e14235599dbc5f376ef29"
+HELPER = HERE / "public_gh.js"
+
+# The scenario's own helpers. They run after `head` (the PATCH and HELPER constants) and before each body.
+PRELUDE_JS = r"""
+const PR = 'https://github.com/cartwmic/dotfiles/pull/1847';
+const HEAD_1847 = '311756c1acaeb2b3f9c09cf0495d078172511f09';
+const BASE_1847 = '75d3edaaac788af3b003700eeee2cd701cb3f96e';
+const BASE_MOVED = 'f'.repeat(40);
+const STATS = 'dot_local/share/agy-shim/bin/executable_agy | +9 -2\ntests/antigravity/test_shim.py | +9 -0';
+const FILES = [{ path: 'dot_local/share/agy-shim/bin/executable_agy', additions: 9, deletions: 2 }, { path: 'tests/antigravity/test_shim.py', additions: 9, deletions: 0 }];
+const NOT_OWN = 'the PR is not from its own repository (a fork, or its source is not known)';
+const NOT_WHOLE = 'the patch is not whole text (a cut hunk, a binary file or a repeated file)';
+const NO_REVIEW = 'the change record names no reviewed base and head';
+const INTENT = 'Keep the agy shim fail-open for every seat but the planner.\n';
+const intentFile = path.join(tmpRoot, 'owner-intent-1847.txt');
+fs.writeFileSync(intentFile, INTENT);
+const PUBLIC = { private: false, visibility: 'public', full_name: 'cartwmic/dotfiles' };
+const PRIVATE = { private: true, visibility: 'private', full_name: 'cartwmic/dotfiles' };
+script.answer = () => 'merge';
+
+// The stand-in gh for the new routes: PUB_GH_CFG holds the answers, PUB_GH_CALLS logs each call, PUB_GH_NEXT is the shared stand-in.
+const pubCfg = path.join(tmpRoot, 'public-gh-cfg.json');
+const pubCallsFile = path.join(tmpRoot, 'public-gh-calls.jsonl');
+const pubDir = path.join(tmpRoot, 'public-gh-bin');
+fs.mkdirSync(pubDir);
+fs.writeFileSync(path.join(pubDir, 'gh'), `#!/bin/sh\nexec '${process.execPath}' '${PUB_HELPER}' "$@"\n`, { mode: 0o755 });
+process.env.PATH = `${pubDir}:${process.env.PATH}`;
+process.env.PUB_GH_CFG = pubCfg;
+process.env.PUB_GH_CALLS = pubCallsFile;
+process.env.PUB_GH_NEXT = path.join(ghDir, 'gh');
+const cfgWith = (over) => fs.writeFileSync(pubCfg, JSON.stringify({ repos: { 'cartwmic/dotfiles': PUBLIC }, mergeBase: BASE_1847, patch: PATCH, ...over }));
+const pubCalls = () => (fs.existsSync(pubCallsFile) ? fs.readFileSync(pubCallsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const fetchedPatch = () => pubCalls().some((a) => a.includes('Accept: application/vnd.github.diff'));
+const compareCalls = (calls) => calls.filter((a) => a.some((x) => String(x).includes('/compare/')));
+
+// One merge-gate run on PR 1847. `cfg` answers the stand-in, `pr` overrides the PR's fields, `record` the change record's.
+const runCase = async ({ cfg = {}, pr = {}, record = {} } = {}) => {
+  cfgWith(cfg);
+  fs.rmSync(pubCallsFile, { force: true });
+  setGh({ pr: { headRefOid: HEAD_1847, baseRefOid: BASE_1847, isCrossRepository: false, headRepository: { name: 'dotfiles', nameWithOwner: 'cartwmic/dotfiles' }, headRepositoryOwner: { login: 'cartwmic' }, changedFiles: 2, files: FILES, state: 'OPEN', body: 'Plane: WORK-12\n', ...pr } });
+  setIntentMode('pass');
+  clearMerges();
+  asks.length = 0;
+  const changeRecord = writeRecord({ head: HEAD_1847, baseSha: BASE_1847, checkin: { state: 'passed', head: HEAD_1847, reason: '' }, intentFile, intentSha: sha256(INTENT), ...record });
+  const before = intentCalls().length;
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord, intentFile })).result;
+  const row = logRows().filter((r) => r.workflow === 'merge-gate' && r.action === 'check-plan' && r.prUrl === PR).pop();
+  const ran = intentCalls().length > before;
+  return { out, row, ran, delivered: ran ? intentCaptured('delivered') : null, calls: pubCalls() };
+};
+
+// A withheld case: the check got the file stats alone, it passed, and the log row says why the patch was not sent.
+const statsOnly = (c, reason, what) => {
+  same(c.delivered, STATS, `${what}: the check got the file stats alone`);
+  same(c.row && c.row.patch, `withheld: ${reason}`, `${what}: the check-plan row says why the patch was withheld`);
+  same(c.row && c.row.outcome, 'passed', `${what}: the check ran and passed`);
+};
+"""
+
+
+def scenario(name, body):
+    head = f"const PATCH = {json.dumps(PATCH)};\nconst PUB_HELPER = {json.dumps(str(HELPER))};\n"
+    return run_harness(name, "runScenario(async () => {\n" + head + PRELUDE_JS + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n")
+
+
+POSITIVE = r"""
+const ok = await runCase({});
+same(ok.ran, true, 'the intent check ran on PR 1847');
+same(ok.delivered.startsWith(STATS + '\n\n'), true, 'the file stats come first, as before');
+const m = /^UNTRUSTED PUBLIC PR PATCH \((\d+) bytes, sha256 ([0-9a-f]{64})\):[^\n]*\nBEGIN UNTRUSTED PATCH ([0-9a-f]{24})\n([\s\S]*)END UNTRUSTED PATCH \3$/.exec(ok.delivered.slice(STATS.length + 2));
+if (!m) fail(`the patch block is missing or malformed: ${JSON.stringify(ok.delivered)}`);
+same(m[4], PATCH, 'the text between the markers is the PR patch, byte for byte');
+same([Number(m[1]), m[2]], [Buffer.byteLength(PATCH, 'utf8'), sha256(PATCH)], 'the header names the patch size and sha256');
+same(Buffer.byteLength(ok.delivered, 'utf8') <= 16 * 1024, true, 'the delivered text is within the bound');
+same(fetchedPatch(), true, 'the patch was read from GitHub');
+same(ok.row && ok.row.patch, 'sent', 'the check-plan row says the patch was sent');
+
+// Main moved on after the change was reviewed. The reviewed base is still the merge base of the reviewed head, so the patch is sent, compared from the PR's current base tip.
+const moved = await runCase({ pr: { baseRefOid: BASE_MOVED } });
+same(moved.delivered !== null && moved.delivered.startsWith(STATS + '\n\n'), true, 'a base branch that moved on, with the same merge base: the patch is sent');
+same(moved.row && moved.row.patch, 'sent', 'a base branch that moved on, with the same merge base: the row says sent');
+same(compareCalls(moved.calls).some((a) => a.includes(`repos/cartwmic/dotfiles/compare/${BASE_MOVED}...${HEAD_1847}`)), true, 'the patch is compared from the PR\'s current base tip to the reviewed head');
+"""
+
+VISIBILITY = r"""
+const cases = [
+  ['a private base repository', { cfg: { repos: { 'cartwmic/dotfiles': PRIVATE } } }],
+  ['an API error for the base repository', { cfg: { repos: { 'cartwmic/dotfiles': 'error' } } }],
+  ['no visibility field', { cfg: { repos: { 'cartwmic/dotfiles': { private: false, full_name: 'cartwmic/dotfiles' } } } }],
+  ['internal visibility', { cfg: { repos: { 'cartwmic/dotfiles': { ...PUBLIC, visibility: 'internal' } } } }],
+];
+for (const [what, c] of cases) {
+  const r = await runCase(c);
+  statsOnly(r, 'a source repository is not public', what);
+  same(fetchedPatch(), false, `${what}: the patch was never read`);
+}
+"""
+
+SOURCE = r"""
+const cases = [
+  ['a fork PR', { pr: { isCrossRepository: true, headRepository: { name: 'dotfiles' }, headRepositoryOwner: { login: 'someone' } } }, NOT_OWN],
+  ['a PR whose source GitHub does not say', { pr: { isCrossRepository: null } }, NOT_OWN],
+  ['a PR with no head repository', { pr: { headRepository: null } }, NOT_OWN],
+  ['a PR whose head belongs to another account', { pr: { headRepositoryOwner: { login: 'someone' } } }, NOT_OWN],
+  ['a PR with no base tip', { pr: { baseRefOid: '' } }, "the PR's base tip is not known"],
+  ['a PR whose changed-file count is not its file stats', { pr: { changedFiles: 3 } }, 'the file stats are not the whole PR'],
+];
+for (const [what, c, reason] of cases) {
+  const r = await runCase(c);
+  statsOnly(r, reason, what);
+  same(compareCalls(r.calls).length, 0, `${what}: nothing was compared`);
+  same(fetchedPatch(), false, `${what}: the patch was never read`);
+}
+"""
+
+REFUSALS = r"""
+const big = await runCase({ cfg: { patch: PATCH + '+' + 'x'.repeat(16 * 1024) + '\n' } });
+statsOnly(big, 'the patch is over the size bound', 'an oversized patch');
+
+const unread = await runCase({ cfg: { patch: null } });
+statsOnly(unread, 'the patch could not be read', 'a patch GitHub does not give');
+
+const moved = await runCase({ cfg: { moveHead: 'd'.repeat(40) } });
+statsOnly(moved, 'the PR changed while its patch was read', 'a head that moved while the patch was read');
+
+const movedBase = await runCase({ cfg: { moveBase: BASE_MOVED } });
+statsOnly(movedBase, 'the PR changed while its patch was read', 'a base branch that moved while the patch was read');
+
+const otherBase = await runCase({ cfg: { mergeBase: 'e'.repeat(40) } });
+statsOnly(otherBase, 'the reviewed base is not the merge base of the reviewed head', 'a different merge base');
+same(fetchedPatch(), false, 'a different merge base: the patch was never read');
+
+const lostFile = await runCase({ cfg: { patch: PATCH.slice(0, PATCH.indexOf('diff --git a/tests/')) } });
+statsOnly(lostFile, "the patch's files or line counts are not the PR's file stats", 'a patch that lost its last file');
+
+const cut = await runCase({ cfg: { patch: PATCH.slice(0, -1) } });
+statsOnly(cut, NOT_WHOLE, 'a patch cut before its final newline');
+
+const binary = PATCH.slice(0, PATCH.indexOf('diff --git a/tests/')) + 'diff --git a/tests/antigravity/test_shim.py b/tests/antigravity/test_shim.py\nindex 644436512..f2650a4f1 100644\nBinary files a/tests/antigravity/test_shim.py and b/tests/antigravity/test_shim.py differ\n';
+const binaryRun = await runCase({ cfg: { patch: binary } });
+statsOnly(binaryRun, NOT_WHOLE, 'a binary file in place of its hunks');
+
+const cutHunk = PATCH.replace('@@ -128,6 +128,15 @@', '@@ -128,6 +128,16 @@');
+if (cutHunk === PATCH) fail('the fixture has no hunk header to cut');
+const cutRun = await runCase({ cfg: { patch: cutHunk } });
+statsOnly(cutRun, NOT_WHOLE, 'a hunk one line short of its header, with the file totals unchanged');
+
+const noBase = await runCase({ record: { baseSha: '' } });
+statsOnly(noBase, NO_REVIEW, 'a record with no reviewed base');
+same(fetchedPatch(), false, 'a record with no reviewed base: the patch was never read');
+
+const wrongHead = await runCase({ pr: { headRefOid: 'c'.repeat(40) } });
+same([wrongHead.out.merged, wrongHead.ran, compareCalls(wrongHead.calls).length, fetchedPatch()], [false, false, 0, false], 'a PR head that is not the reviewed head is blocked before any patch is read');
+"""
+
+
+class PublicPatchEvidence(unittest.TestCase):
+    def test_the_public_patch_of_pr_1847_reaches_the_check_byte_for_byte(self):
+        self.assertEqual(hashlib.sha256(PATCH.encode("utf-8")).hexdigest(), PATCH_SHA256, "the fixture is not the pinned compare diff")
+        scenario("public-patch-positive", POSITIVE)
+
+    def test_a_private_or_unknown_source_repository_sends_the_file_stats_alone(self):
+        scenario("public-patch-visibility", VISIBILITY)
+
+    def test_a_fork_or_an_unnamed_source_sends_the_file_stats_alone(self):
+        scenario("public-patch-source", SOURCE)
+
+    def test_an_oversized_moved_mismatched_or_partial_patch_sends_the_file_stats_alone(self):
+        scenario("public-patch-refusals", REFUSALS)
+
+
+if __name__ == "__main__":
+    unittest.main()
