@@ -326,7 +326,7 @@ console.log(JSON.stringify({ ok: true }));
 runScenario(async () => {
 const repo = newRepo();
 let round = 0;
-script.reply = (name) => { if (name.startsWith('diff-review-neon') && !name.includes('-f')) return 'VERDICT: FAIL'; return passReply(name); };
+script.reply = (name) => { if (name.startsWith('diff-review-neon') && !name.includes('-f')) return 'VERDICT: FAIL\nneeds more'; return passReply(name); };
 const p = changePayload(repo, {});
 const r = await runAsync('change', p);
 dropWorktree(repo, r.result);
