@@ -327,6 +327,7 @@ const NAMED_QUOTE = 'NAMED-QUOTE-SENTINEL keep the delivered path as it is';
 const NAMED_LINE2 = `refused requirement 7/18 (0.97) "${NAMED_QUOTE}"`;
 const PLAIN_LINE1 = 'agent-check [intent-preservation / playbook:cd5df9fd]: flagged (confidence=0.96, model=m); disable with agent-check mode intent-preservation off';
 const intentBin = fakeBin('agent-check-intent', [
+  `if [ "$1" = pragmatism ]; then cat > '${intentCapture}/pragmatism'; echo "\${TEST_JUDGE:-clear}"; exit; fi`,
   `echo "$@" >> '${intentCapture}/calls.log'`,
   `while [ $# -gt 0 ]; do case "$1" in --messages) cp "$2" '${intentCapture}/messages';; --diff-stat) cp "$2" '${intentCapture}/delivered';; --asks) cp "$2" '${intentCapture}/asks';; esac; shift; done`,
   `mode=$(cat '${intentMode}')`,
@@ -1109,6 +1110,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
         return { code: 1, stdout: '', stderr: 'vouch: not passed\n' };
       });
     }
+    if (bin === intentBin && args[0] === 'pragmatism') return _realChildProcess.execFile(bin, args, opts, cb);
     if (bin === intentBin) {
       if (!_inprocState.intent) { _inprocState.intent = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => {

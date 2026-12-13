@@ -4,6 +4,7 @@ The agent guard rails (the PR gates, the review log and the Bash rules) land on 
 
 | Gate | Personal | Work | Where it lands | Test that proves it |
 |---|---|---|---|---|
+| Change workflow simplicity reassessment | yes | no, the change workflow is personal only | `.t3/workflows/change.ts`, `.local/share/agent-harness/agent_check/adapters/cli.py` | `tests/t3-workflows/test_t3_workflows.py`, `tests/agent-check/test_agent_check.py` |
 | PR body check: `pr-body-check` | yes | yes (the work render is the shim as it was, with no Plane gate) | `.local/bin/pr-body-check`, `.local/bin/agent-refuse` | `tests/pr-body-check/test_pr_body_check.py`, `tests/pr-body-check/test_plane_gate.py`, `tests/profiles/test_gate_coverage.py` |
 | Agent record path and import: `pr-record` | yes (`path` and `src-path` natively, with no coordinator checkout; `import` is refused there) | yes | `.local/bin/pr-record`, `.local/bin/agent-refuse` | `tests/pr-record/test_pr_record.py`, `tests/profiles/test_gate_coverage.py` |
 | Open or edit a PR through the body check: `pr-open` | yes | yes | `.local/bin/pr-open` | `tests/pr-open/test_pr_open.py`, `tests/profiles/test_gate_coverage.py` |

@@ -2160,7 +2160,9 @@ const brief1 = r.calls.find((c) => c.name === 'checkin-c1-opus')?.opts.brief ?? 
 const closeoutBrief = r.calls.find((c) => c.name === 'closeout-review-opus')?.opts.brief ?? '';
 const planRound1 = churnInputs().find((c) => c.input.kind === 'plan')?.input.rounds[1] ?? {};
 const reviewRound2 = churnInputs().find((c) => c.input.kind === 'review')?.input.rounds[1] ?? {};
+const judged = JSON.parse(fs.readFileSync(path.join(intentCapture, 'pragmatism'), 'utf8'));
 const marked = {
+  'pragmatism-stat': judged.summary.includes('[cut: showing last 6000 of ') && judged.summary.includes('files changed') && cutRows('pragmatism-stat').some(x => x.head),
   'builder-report': brief1.includes(`[cut at 1500 of ${REPORT.length} characters]`) && cutRows('builder-report').length > 0,
   'proof-tail': brief1.includes(`[cut: showing last 4000 of `) && brief1.includes(TAIL) && cutRows('proof-tail').some((x) => x.mode === 'tail'),
   'intent-note': brief1.includes(`opus: ${NOTE_REPLY.slice(0, 1500)}\n[cut at 1500 of ${NOTE_REPLY.length} characters]`) && cutRows('intent-note').some((x) => x.reviewer === 'opus'),
@@ -2170,7 +2172,7 @@ const marked = {
   closeout: closeoutBrief.includes(`[cut at 40000 of ${CLOSEOUT.length} characters]`) && cutRows('closeout').some((x) => x.original === CLOSEOUT.length),
 };
 same(marked, Object.fromEntries(Object.keys(marked).map((k) => [k, true])), 'every reachable cut input is marked where its reader sees it and logged');
-same([...new Set(rows.map((x) => x.field))].sort(), ['builder-report', 'closeout', 'delta-diff', 'delta-diff-stat', 'intent-note', 'plan-diff', 'proof-tail'], 'the input-cut rows name the seven reachable sites');
+same([...new Set(rows.map((x) => x.field))].sort(), ['builder-report', 'closeout', 'delta-diff', 'delta-diff-stat', 'intent-note', 'plan-diff', 'pragmatism-stat', 'proof-tail'], 'the input-cut rows name all eight reachable sites');
 same(rows.every((x) => x.original > x.limit), true, 'every input-cut row records a cut (original longer than its limit)');
 
 // inputs that fit: a plain run writes no input-cut row and marks nothing
@@ -3285,13 +3287,39 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
-# The step names and agent calls of a normal full run on origin/main (captured before the adopt change): the normal path must not change.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+# The normal run checks pragmatism before the existing reviewers, with no extra agents.
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 
 class ChangeAdoptTests(unittest.TestCase):
     """#1580: a change run adopts an existing branch. Each test is one design point; each fails on origin/main."""
+
+    def test_pragmatism_requires_reassessment_from_existing_reviewers(self):
+        run_harness("pragmatism", ADOPT_FIXTURE + r"""
+runScenario(async () => {
+  process.env.TEST_JUDGE = 'reassess';
+  scripted({ 'diff-review-*': { verdict: 'pass', findings: '', deferrals: [], simplerAlternative: '  ' } });
+  const { r, p } = await adoptRun({ adoptBranch: 'feat' });
+  const input = JSON.parse(fs.readFileSync(path.join(intentCapture, 'pragmatism'), 'utf8'));
+  if (!input.intent.includes('ADOPT-INTENT-SENTINEL') || !input.summary.includes('a.txt')) fail('missing original intent or diff');
+  same(logRows().filter(x => x.run === p.name && x.stage === 'pragmatism').map(x => x.outcome), ['reassess'], 'one judge decision');
+  if (r.result.outcome === 'completed' || fs.existsSync(recordFileFor(p.name))) fail('a blank reassessment passed');
+  for (const [word, expected] of [['clear', false], ['reassess', true], ['garbage', true]]) {
+    process.env.TEST_JUDGE = word;
+    scripted({ implement: writes('small.txt'), 'diff-review-*': (name, opts) => {
+      same(!!opts.returns.simplerAlternative, expected, 'review contract');
+      same(opts.brief.includes('simplerAlternative'), expected, 'review brief');
+      return { verdict: 'pass', findings: [], notes: '', deferrals: [], ...(expected ? { simplerAlternative: 'The required file already consists of a single line.' } : {}) };
+    } });
+    const run = await done(changePayload(repo, { goal: 'write one line' }));
+    same(run.result.outcome, 'completed', 'reviewers can accept justified work');
+    same(run.calls.filter(c => c.name.startsWith('diff-review-')).length, 2, 'no extra reviewers');
+  }
+  delete process.env.TEST_JUDGE;
+  console.log(JSON.stringify({ok:true}));
+});
+""")
 
     def test_change_adopt_fails_closed_when_head_does_not_descend_from_current_main(self):
         run_harness("adopt-not-rebased", ADOPT_TESTS_JS)
@@ -3660,7 +3688,7 @@ class T3WorkflowsTests(unittest.TestCase):
         code = "\n".join(line for line in source.splitlines() if not line.strip().startswith("//"))
         self.assertNotRegex(code, r"worktree[\"', ]+(add|remove|prune)\b")
         # a reply is read through a schema
-        self.assertIn("returns: diff ? DiffReviewReturns : ReviewReturns", source)
+        self.assertIn("diff ? DiffReviewReturns : ReviewReturns", source)
         self.assertIn("returns: CheckinReturns", source)
         self.assertRegex(source, r"workspace: \{ type: \"worktree\"")
         # a requirement row is `requirement`, never the banned bare word
