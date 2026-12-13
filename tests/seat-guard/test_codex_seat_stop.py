@@ -1,6 +1,6 @@
 """Codex builder Stop (AGENT-41 run 4, Slice 4, amended.md line 133): `seat_stop.py --harness codex`.
 
-The stream shape is the one the probe observed (scripts/codex-seat-probe, Stop branch): a refusal is exit 2 with the reason on stderr and
+The stream shape is the one the removed diagnostic probe recorded (its Stop branch, historical evidence): a refusal is exit 2 with the reason on stderr and
 nothing on stdout; a stop that stands is exit 0 and silent. The payload's hook_event_name must be Stop, and stop_hook_active is passed to the
 hook as a bool. Only the builder has a codex rule. T3_SEAT and COORDINATOR_SEAT must both be set and name the same seat.
 

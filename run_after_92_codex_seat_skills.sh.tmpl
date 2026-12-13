@@ -4,7 +4,8 @@ codex-seat-skills.json, built by scripts/codex-seat-skills-build.py. Owned by th
 profile this renders empty and chezmoi runs nothing. A missing external root leaves that skill absent, and the manifest then refuses the launch by name.
 The script checks every path it may write before it changes anything: a symlink on one of those paths refuses the whole run. A file that already
 matches is not written again. Cleanup touches only managed paths: a skill folder named in the inventory and not kept, and an entry inside a kept
-skill that the inventory does not list. Names are handled as path objects, never split from text. A scoped apply runs no scripts. */ -}}
+skill that the inventory does not list. Names are handled as path objects, never split from text. A scoped apply runs no scripts. The work runs only
+when t3_adapters.codex.enabled is true in seats.json; while that flag is false the rendered script does nothing and writes nothing, as run_after_93 does. */ -}}
 {{- $owner := and (eq .profile "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
 {{- if $owner -}}
 {{- $seatsDoc := fromJson (include "dot_local/share/agent-harness/seats/seats.json") -}}
@@ -27,6 +28,7 @@ skill that the inventory does not list. Names are handled as path objects, never
 # executable, 0700 for a directory). Run as the owner of the seat homes. The work is one Python program, fed the plan below: it first checks
 # every path (a symlink on the way refuses the run before anything changes), then copies, then removes only managed paths.
 set -eu
+{{- if $seatsDoc.t3_adapters.codex.enabled }}
 
 python3 -I - <<'CODEX_SKILLS'
 import filecmp
@@ -149,4 +151,6 @@ for seat in SEATS:
     prune_seat(seat, PLAN["keep"][seat], PLAN["inventory"])
 print("codex-seat-skills: done")
 CODEX_SKILLS
+{{- end }}
+exit 0
 {{- end -}}

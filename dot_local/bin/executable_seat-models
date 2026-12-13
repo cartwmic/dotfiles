@@ -743,6 +743,40 @@ def read_main_proof(arg, who="apply-table"):
         raise ValueError("%s is refused: the Main proof cannot be read (%s); nothing was written" % (who, e))
 
 
+def options_problem(entry):
+    """Why entry's options are not an array of { id: text, value: text or boolean } (the table loader's rule in _check_seat), or None when they are."""
+    options = entry.get("options")
+    if not isinstance(options, list):
+        return "has no options array"
+    for o in options:
+        if not isinstance(o, dict) or not _text(o.get("id")) or not (isinstance(o.get("value"), bool) or _text(o.get("value"))):
+            return "has an options entry that is not { id: text, value: text or boolean }"
+    return None
+
+
+def candidate_shape(cand_obj, who):
+    """The candidate must be a table, its main row must have a text model and a well-formed options array, and its lead and builder rows must each
+    have a well-formed options array. Any other shape is a refusal (a ValueError that main logs), never a traceback, and nothing is written."""
+    def refused(why):
+        return ValueError("%s is refused: the candidate %s; nothing was written" % (who, why))
+
+    if not isinstance(cand_obj, dict):
+        raise refused("is not a table (its top level must be an object)")
+    main = cand_obj.get("main")
+    if not isinstance(main, dict) or not _text(main.get("model")):
+        raise refused("has no main row with a text model")
+    problem = options_problem(main)
+    if problem:
+        raise refused("main row %s" % problem)
+    for role in PROOF_ROLES:
+        row = cand_obj.get(role)
+        if not isinstance(row, dict):
+            raise refused("has no %s row" % role)
+        problem = options_problem(row)
+        if problem:
+            raise refused("%s row %s" % (role, problem))
+
+
 def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
     """apply-table's gate on plain Codex Main, and the pre-merge check (check-main-proof, the same function). Read only: nothing is launched and
     nothing is written here. The proof must be a version 1 codex-main-proof that names this candidate and this seats policy, records a pass,
@@ -757,7 +791,8 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
         raise refused("cannot be checked: the seats policy cannot be read")
     if not isinstance(proof, dict) or proof.get("version") != 1 or proof.get("kind") != PROOF_KIND:
         raise refused("is not a version 1 %s" % PROOF_KIND)
-    route = cand_obj.get("main", {}).get("instanceId")
+    candidate_shape(cand_obj, who)  # before any candidate field is read, so a malformed candidate refuses here, not in a traceback
+    route = cand_obj["main"].get("instanceId")
     if route != "codex":  # the candidate's Main must be the plain Codex route, not another provider's route with the same model
         raise refused("is for a Main route that is not plain Codex (the candidate's Main route is %s)" % json.dumps(route))
     if proof.get("candidate_sha256") != digest(candidate):
@@ -882,8 +917,9 @@ def role_results(role, facts, cand_role, scope, keep):
         if observed(scoped, server, "%s call to %s" % (role, server)).get("ran") is not True:
             raise produce_refused("the %s role's call to %s did not run" % (role, server))
     unlisted = observed(mcp, "unlisted_call", "%s unlisted MCP call" % role)
-    if not isinstance(unlisted.get("server"), str) or unlisted["server"] in scope:
-        raise produce_refused("the %s role's unlisted MCP call does not name a server outside its scope" % role)
+    server = unlisted.get("server")
+    if not isinstance(server, str) or not server.strip() or server != server.strip() or server in scope:
+        raise produce_refused("the %s role's unlisted MCP call does not name a server outside its scope (the name must be non-empty and not padded with whitespace)" % role)
     if unlisted.get("ran") is not False:
         raise produce_refused("the %s role's call to unlisted server %s ran" % (role, unlisted["server"]))
     skills = observed(facts, "skills", "%s skills" % role, list)
@@ -919,8 +955,7 @@ def produce_main_proof(observations, candidate_bytes, cand_obj, policy, policy_s
     scopes = policy.get("mcp_scopes") if isinstance(policy, dict) else None
     if not isinstance(seats, dict) or not isinstance(scopes, dict):
         raise produce_refused("the seats policy has no seats or MCP scopes")
-    if not isinstance(cand_obj, dict):
-        raise produce_refused("the candidate is not a table")
+    candidate_shape(cand_obj, "produce-main-proof")  # before the role rows and the Main row are read
     results = {}
     for role in PROOF_ROLES:
         seat = seats.get(role)

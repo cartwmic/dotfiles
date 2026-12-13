@@ -183,7 +183,7 @@ class CopyScriptTest(unittest.TestCase):
                     continue
                 deploy_canonical(entry, name, deployed)
         script = scratch / "copy.sh"
-        script.write_text(home_tests.render_bytes(COPY_SCRIPT.read_text(), str(dep.RENDER_HOME)).decode("utf-8"))
+        script.write_text(full_copy_script())
         done = subprocess.run(["sh", str(script)], env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
                               capture_output=True, text=True, timeout=300)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -221,18 +221,26 @@ def deployed_canonical():
 
 
 @functools.cache
-def full_copy_script():
+def shipped_copy_script():
+    """The copy script as the repo renders it: the Codex flag is off there, so no copy work is in the text."""
     return home_tests.render_bytes(COPY_SCRIPT.read_text(), str(dep.RENDER_HOME)).decode("utf-8")
 
 
 @functools.cache
+def full_copy_script():
+    """The copy script with the Codex flag on, so its work is in the text. The flag is set in a scratch seats.json; the repo's stays off."""
+    return copy_script_with_lead_keep(tuple(keep_names("lead")))
+
+
+@functools.cache
 def copy_script_with_lead_keep(names):
-    """The copy script rendered with the lead's keep list set to `names`. The scratch source holds only the seat list (edited), the
-    inventory and the container template, so the repo itself is not changed."""
+    """The copy script rendered with the Codex flag on and the lead's keep list set to `names`. The scratch source holds only the seat list
+    (edited), the inventory and the container template, so the repo itself is not changed."""
     src = Path(tempfile.mkdtemp(prefix="codex-skills-keep-"))
     atexit.register(shutil.rmtree, str(src), True)
     doc = json.loads(SEATS_JSON.read_text())
     doc["seats"]["lead"]["skills"]["keep"] = list(names)
+    doc["t3_adapters"]["codex"]["enabled"] = True
     seats_dir = src / "dot_local" / "share" / "agent-harness" / "seats"
     seats_dir.mkdir(parents=True)
     (seats_dir / "seats.json").write_text(json.dumps(doc))
@@ -265,6 +273,43 @@ def snapshot(root):
     st = os.lstat(root)
     out["."] = (stat.S_IMODE(st.st_mode), st.st_mtime_ns, st.st_size, False)
     return out
+
+
+class CopyScriptFlagTest(unittest.TestCase):
+    """run_after_92 honours t3_adapters.codex.enabled as run_after_93 does. The shipped flag is off: the rendered script carries no copy work, and
+    a full apply on an account with the canonical skills writes nothing. With the flag on, the work is in the text and runs. No test changes the repo's flag."""
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="codex-skills-flag-"))
+        self.addCleanup(shutil.rmtree, self.scratch, True)
+        self.home = self.scratch / "account"
+        shutil.copytree(deployed_canonical(), self.home / ".local" / "share" / "agent-harness" / "canonical" / "skills")
+
+    def run_script(self, text):
+        script = self.scratch / "copy.sh"
+        script.write_text(text, encoding="utf-8")
+        return subprocess.run(["sh", str(script)], env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)},
+                              capture_output=True, text=True, timeout=300)
+
+    def test_the_shipped_flag_is_off(self):
+        self.assertFalse(json.loads(SEATS_JSON.read_text())["t3_adapters"]["codex"]["enabled"])
+
+    def test_flag_off_renders_no_copy_work_and_a_full_apply_writes_nothing(self):
+        shipped = shipped_copy_script()
+        self.assertNotIn("python3 -I", shipped)
+        self.assertNotIn("CODEX_SKILLS", shipped)
+        before = snapshot(self.home)
+        done = self.run_script(shipped)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((self.home / ".t3").exists(), "a full apply with the flag off created the seat homes")
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_flag_on_renders_the_copy_work_and_it_installs_the_keep_list(self):
+        enabled = full_copy_script()
+        self.assertIn("python3 -I", enabled)
+        done = self.run_script(enabled)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((self.home / ".t3" / "codex-seats" / "lead" / "skills").is_dir())
 
 
 class CopyScriptGuardTest(unittest.TestCase):

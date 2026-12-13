@@ -37,7 +37,7 @@ FROZEN_COMMANDS = ("codex_guard_command", "codex_comment_sync_command", "codex_c
                    "codex_agent_check_stop_command")
 # Slice 4 wrappers: the artifact gate through codex-hook-adapter, and the protect hook. Each writes the native deny itself when its program cannot run.
 SLICE4_COMMANDS = ("codex_adapter_gate_command", "codex_protect_command")
-# The eventName hooks/list reports for each hooks.json event: the mapping scripts/codex-seat-probe records (HOOK_EVENTS). It is typed
+# The eventName hooks/list reports for each hooks.json event: the mapping the removed diagnostic probe recorded (historical evidence). It is typed
 # here, not imported from the template, so the rendered manifest is checked against an independent copy.
 HOOK_EVENT_NAMES = {"PreToolUse": "preToolUse", "Stop": "stop", "UserPromptSubmit": "userPromptSubmit"}
 # The canonical text an AGENTS.md carries: the shared instructions, the playbook, and the hindsight guide only for a full seat.

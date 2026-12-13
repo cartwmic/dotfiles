@@ -878,6 +878,7 @@ class ProduceMainProofTest(SwitchCase):
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertIn("produce-main-proof is refused", done.stderr)
         self.assertIn(reason, done.stderr)
+        self.assertNotIn("Traceback", done.stderr, done.stderr)
         self.assertFalse(out.exists(), "a refused produce wrote %s" % out)
         self.assertEqual(self.file.read_bytes(), self.original)
 
@@ -1098,6 +1099,98 @@ class ProduceMainProofTest(SwitchCase):
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertIn("already exists", done.stderr)
         self.assertEqual(out.read_bytes(), b"keep me")
+
+    # SYNTHETIC malformed candidates: each mutation breaks one Main or option row, and the reason is the one the refusal must name. Every case
+    # is checked on produce-main-proof and on check-main-proof: a clean refusal, a logged refusal row, no traceback, and nothing written.
+    MALFORMED_ROWS = (
+        ("the main row is null", lambda c: c.__setitem__("main", None), "has no main row with a text model"),
+        ("the main row has no model", lambda c: c["main"].pop("model"), "has no main row with a text model"),
+        ("the main model is not text", lambda c: c["main"].__setitem__("model", 7), "has no main row with a text model"),
+        ("the main model is blank", lambda c: c["main"].__setitem__("model", "  "), "has no main row with a text model"),
+        ("the main row has no options", lambda c: c["main"].pop("options"), "main row has no options array"),
+        ("the main options are not an array", lambda c: c["main"].__setitem__("options", "high"), "main row has no options array"),
+        ("a main option is not an object", lambda c: c["main"].__setitem__("options", ["high"]), "main row has an options entry that is not"),
+        ("a main option has no value", lambda c: c["main"].__setitem__("options", [{"id": "reasoningEffort"}]), "main row has an options entry that is not"),
+        ("a main option has a blank id", lambda c: c["main"].__setitem__("options", [{"id": " ", "value": "high"}]), "main row has an options entry that is not"),
+        ("the lead row is missing", lambda c: c.pop("lead"), "has no lead row"),
+        ("the builder row is null", lambda c: c.__setitem__("builder", None), "has no builder row"),
+        ("a lead option is malformed", lambda c: c["lead"].__setitem__("options", [5]), "lead row has an options entry that is not"),
+    )
+
+    def malformed(self, candidate, mutate):
+        """SYNTHETIC: the valid candidate with one part changed by mutate, written beside it. Returns (path, bytes)."""
+        cand = json.loads(Path(candidate).read_bytes())
+        mutate(cand)
+        raw = json.dumps(cand, indent=2).encode("utf-8")
+        path = self.dir / "malformed.json"
+        path.write_bytes(raw)
+        return path, raw
+
+    def observations_for_bytes(self, valid, raw):
+        """SYNTHETIC observations of the valid candidate, bound to the digest of raw (the malformed candidate's bytes)."""
+        observations = self.observations(valid)
+        observations["candidate_sha256"] = hashlib.sha256(raw).hexdigest()
+        return observations
+
+    def assert_logged_refusal(self, action, reason):
+        row = self.rows()[-1]
+        self.assertEqual((row["action"], row["outcome"]), (action, "refused"))
+        self.assertIn(reason, row["reason"])
+
+    def assert_check_refused(self, done, reason):
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("check-main-proof is refused", done.stderr)
+        self.assertIn(reason, done.stderr)
+        self.assertNotIn("Traceback", done.stderr, done.stderr)
+        self.assert_logged_refusal("check-main-proof", reason)
+
+    def test_a_malformed_candidate_refuses_on_produce_with_nothing_written(self):
+        for name, mutate, reason in self.MALFORMED_ROWS:
+            with self.subTest(case=name):
+                candidate = self.prepare()
+                path, raw = self.malformed(candidate, mutate)
+                done, out = self.produce(path, self.observations_for_bytes(candidate, raw))
+                self.assert_refused_with_nothing_written(done, out, reason)
+                self.assert_logged_refusal("produce-main-proof", reason)
+
+    def test_a_malformed_candidate_refuses_on_check_main_proof_with_nothing_written(self):
+        for i, (name, mutate, reason) in enumerate(self.MALFORMED_ROWS):
+            with self.subTest(case=name):
+                candidate = self.prepare()
+                done, proof = self.produce(candidate, self.observations(candidate), out=self.dir / ("proof-%d.json" % i))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                path, _ = self.malformed(candidate, mutate)
+                before = self.folder_without_log()
+                checked = self.run_cli("check-main-proof", str(path), "--main-proof", str(proof))
+                self.assert_check_refused(checked, reason)
+                self.assertEqual(self.folder_without_log(), before, "a refused check writes nothing")
+
+    def test_a_candidate_that_is_a_json_array_refuses_on_produce_and_on_check(self):
+        candidate = self.prepare()
+        raw = b'[{"main": null}]'
+        path = self.dir / "malformed.json"
+        path.write_bytes(raw)
+        reason = "the candidate is not a table"
+        done, out = self.produce(path, self.observations_for_bytes(candidate, raw))
+        self.assert_refused_with_nothing_written(done, out, reason)
+        self.assert_logged_refusal("produce-main-proof", reason)
+        valid, proof = self.produce(candidate, self.observations(candidate))
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        before = self.folder_without_log()
+        checked = self.run_cli("check-main-proof", str(path), "--main-proof", str(proof))
+        self.assert_check_refused(checked, reason)
+        self.assertEqual(self.folder_without_log(), before, "a refused check writes nothing")
+
+    def test_an_empty_or_padded_unlisted_server_name_refuses_on_produce(self):
+        reason = "the lead role's unlisted MCP call does not name a server outside its scope"
+        for server in ("", "   ", " browse", "browse "):
+            with self.subTest(server=server):
+                candidate = self.prepare()
+                observations = self.observations(candidate)
+                observations["roles"]["lead"]["mcp"]["unlisted_call"] = {"server": server, "ran": False}
+                done, out = self.produce(candidate, observations)
+                self.assert_refused_with_nothing_written(done, out, reason)
+                self.assert_logged_refusal("produce-main-proof", reason)
 
 
 class PlannerRecoveryTest(SwitchCase):
