@@ -288,5 +288,138 @@ def slice_of_its_own(out):
     return out
 
 
+class CopyIntoTreeTest(unittest.TestCase):
+    """_make_source refuses a destination that is its tree or inside it, before any copy; a destination outside the tree still copies.
+
+    Every case uses a tiny synthetic tree under a temporary folder. The refusals replace shutil.copytree with a sentinel that cannot copy, so
+    on a base without the guard the case fails with the sentinel's message, and nothing is copied either way."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.tree = self.make_tree(self.base / "tree")
+        self.ext = self.base / "externals.toml"   # beside the tree, not in it
+        self.ext.write_text("# the copy's externals, written by the test\n")
+
+    def make_tree(self, root):
+        root.mkdir()
+        (root / source_tree.EXTERNALS).write_text("# the tree's own externals, stand-ins not needed here\n")
+        (root / "a.txt").write_text("alpha\n")
+        return root
+
+    def expected_copy(self, before):
+        """The tree as a copy holds it: the same entries, with the test's externals file in place of the tree's."""
+        return {**before, source_tree.EXTERNALS: ("file", self.ext.read_bytes())}
+
+    def assertRefused(self, copy, tree=None, stat=None):
+        """_make_source(copy, tree=tree) raises ValueError before copying: copytree is never called and the tree is unchanged.
+        `stat`, when given, replaces os.stat only while _make_source runs."""
+        tree = tree or self.tree
+        before = tree_of(tree)
+        sentinel = unittest.mock.patch.object(source_tree.shutil, "copytree", side_effect=AssertionError("copytree was called: the guard did not stop it"))
+        with sentinel as copytree:
+            with self.assertRaisesRegex(ValueError, "inside the tree it copies"):
+                if stat is None:
+                    source_tree._make_source(copy, self.ext, tree=tree)
+                else:
+                    with unittest.mock.patch.object(source_tree.os, "stat", stat):
+                        source_tree._make_source(copy, self.ext, tree=tree)
+        self.assertEqual(copytree.call_count, 0)
+        self.assertEqual(tree_of(tree), before, "the tree changed")
+
+    def test_refuses_equal(self):
+        self.assertRefused(self.tree)
+
+    def test_refuses_nested_missing_destination(self):
+        self.assertRefused(self.tree / "x" / "y" / "source")
+
+    def test_refuses_symlinked_parent(self):
+        """The link points at a folder inside the tree, not at the root: only resolving the link shows the copy is inside."""
+        sub = self.tree / "subdir"
+        sub.mkdir()
+        (self.base / "link").symlink_to(sub)
+        self.assertRefused(self.base / "link" / "source")
+
+    def test_refuses_symlink_to_tree(self):
+        (self.base / "rootlink").symlink_to(self.tree)
+        self.assertRefused(self.base / "rootlink")
+
+    def test_refuses_dotdot_from_sibling(self):
+        self.assertRefused(self.base / "sib" / ".." / "tree" / "source")
+
+    def test_refuses_dotdot_inside(self):
+        (self.tree / "x").mkdir()
+        self.assertRefused(self.tree / "x" / ".." / "source")
+
+    def test_refuses_relative(self):
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.tree)
+        self.assertRefused(Path("tmp/source"))
+
+    def test_refuses_alternate_tree(self):
+        """source_for(tree) hands another checkout to _make_source, with that checkout as the tree."""
+        other = self.make_tree(self.base / "other")
+        self.assertNotEqual(other.resolve(), source_tree.REPO.resolve())
+        self.assertRefused(other / "t" / "source", tree=other)
+
+    def test_refuses_same_identity_alias(self):
+        """A case-insensitive disk (a Mac) names the tree `TREE` as well as `tree`: the guard must find the match by identity, not spelling.
+        On a case-sensitive disk (kgate) `TREE` is a separate folder, so os.stat is faked for that one path, and only while _make_source runs."""
+        (self.base / "probe").mkdir()
+        if (self.base / "PROBE").exists():   # case-insensitive: TREE is the tree itself, so no fake is needed
+            self.assertRefused(self.base / "TREE" / "tmp" / "source")
+            return
+        alias = self.base / "TREE"
+        alias.mkdir()
+        real_stat = os.stat
+        tree_stat = real_stat(self.tree)
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and Path(os.fspath(path)) == alias:
+                return tree_stat
+            return real_stat(path, *args, **kwargs)
+
+        self.assertRefused(alias / "tmp" / "source", stat=stat)
+
+    def test_copies_to_external_sibling(self):
+        out = self.base / "out"
+        before = tree_of(self.tree)
+        source_tree._make_source(out, self.ext, tree=self.tree)
+        self.assertEqual(tree_of(out), self.expected_copy(before))
+        self.assertEqual(tree_of(self.tree), before, "the tree changed")
+
+    def test_copies_to_prefix_sharing_sibling(self):
+        copy = self.base / "tree-copy"
+        before = tree_of(self.tree)
+        source_tree._make_source(copy, self.ext, tree=self.tree)
+        self.assertEqual(tree_of(copy), self.expected_copy(before))
+        self.assertEqual(tree_of(self.tree), before, "the tree changed")
+
+    def test_copies_into_existing_folder_keeps_symlinks(self):
+        (self.tree / "link").symlink_to("a.txt")
+        out = self.base / "part"
+        out.mkdir()
+        before = tree_of(self.tree)
+        source_tree._make_source(out, self.ext, tree=self.tree)
+        self.assertTrue((out / "link").is_symlink())
+        self.assertEqual(os.readlink(out / "link"), "a.txt")
+        self.assertEqual(tree_of(out), self.expected_copy(before))
+        self.assertEqual(tree_of(self.tree), before, "the tree changed")
+
+    def test_copies_to_case_distinct_sibling(self):
+        """On a case-sensitive disk (kgate) `Tree` and `tree` are two folders, so the copy is allowed."""
+        (self.base / "probe").mkdir()
+        if (self.base / "PROBE").exists():
+            self.skipTest("this disk ignores case: Tree is the tree itself, and the guard is right to refuse it")
+        (self.base / "Tree").mkdir()
+        copy = self.base / "Tree" / "source"
+        before = tree_of(self.tree)
+        source_tree._make_source(copy, self.ext, tree=self.tree)
+        self.assertEqual(tree_of(copy), self.expected_copy(before))
+        self.assertEqual(tree_of(self.tree), before, "the tree changed")
+
+
 if __name__ == "__main__":
     unittest.main()
