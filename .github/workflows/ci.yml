@@ -499,10 +499,9 @@ jobs:
   # macOS: the kubectl task test puts /usr/bin first on PATH, and the ubuntu runner image
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
-    # Pinned: since 2026-11-04 ~15:00Z GitHub assigns no runner to macos-latest (macos-26-arm64) or macos-26;
-    # jobs queue unassigned and are cancelled. macos-15 still gets runners (probe PR #170). Move back to
-    # macos-latest once its jobs are placed again.
-    runs-on: macos-15
+    # Temporary during the hosted macOS arm64 capacity outage: macos-15 waits for runners.
+    # Revert to macos-15 when its capacity returns.
+    runs-on: macos-latest
     needs: plan
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
     steps:
