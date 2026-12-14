@@ -13,6 +13,8 @@ import pwd
 import shlex
 import subprocess
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -179,23 +181,55 @@ def record_denials(home, hooks_path, seat, session_id, parent_id=None):
     return receipts
 
 
+@contextmanager
+def _recording(home, seat, action):
+    """One private record per operation. Never copy exception text from external code."""
+    home = Path(home).resolve(strict=True)
+    if home == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
+        raise SetupError("a disposable home is required")
+    path = home / ".local/state/agent-harness/codex-seat-capture.jsonl"
+    if path.resolve() != path:
+        raise SetupError("the capture log cannot be a link")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    start = time.monotonic()
+    row = {"id": str(uuid.uuid4()), "action": action, "mode": "offline-replay",
+           "seat": seat if seat in ("lead", "builder") else None, "utc": datetime.now(timezone.utc).isoformat()}
+    with open(path, "a", encoding="utf-8", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as log:
+        try:
+            if not row["seat"]:
+                raise SetupError("expected a managed Codex role")
+            yield row
+            row["outcome"] = "recorded"
+        except EvidenceError as error:
+            row.update(outcome="refused", reason=str(error))
+            raise
+        except Exception as error:
+            row.update(outcome="error", reason=type(error).__name__)
+            raise EvidenceError(action + " failed: " + row["reason"]) from None
+        finally:
+            row["duration_ms"] = round((time.monotonic() - start) * 1000, 3)
+            log.write(json.dumps(row) + "\n")
+
+
 def capture(server, home, seat, thread_id, parent_id=None):
     """Collect one thread's status and linked offline decisions, without creating a turn.
 
     The parent label is supplied by the driver, not proof of a native child.
     The disconnected server must be absent *and* its call explicitly refused.
     """
-    inventory, pages = server_inventory(server, thread_id)
-    if "offline_disconnected" in inventory:
-        raise EvidenceError("the inert MCP target is registered")
-    hooks = Path(home) / ".t3" / "codex-seats" / seat / "hooks.json"
-    decisions = record_denials(home, hooks, seat, thread_id, parent_id)
-    report = {"mode": "offline-replay", "thread": correlate(thread_id), "servers": inventory,
-              "pages": pages, "receipts": len(decisions), "decisions": decisions}
-    path = Path(home) / ".local/state/agent-harness/codex-seat-capture.jsonl"
-    with open(path, "a", encoding="utf-8", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as log:
-        log.write(json.dumps(report) + "\n")
-    return report
+    with _recording(home, seat, "capture") as row:
+        if isinstance(thread_id, str):
+            row["thread"] = correlate(thread_id)
+        row["step"] = "server inventory"
+        inventory, pages = server_inventory(server, thread_id)
+        row["pages"] = pages
+        if "offline_disconnected" in inventory:
+            raise EvidenceError("the inert MCP target is registered")
+        hooks = Path(home) / ".t3" / "codex-seats" / seat / "hooks.json"
+        row["step"] = "wrapper refusals"
+        decisions = record_denials(home, hooks, seat, thread_id, parent_id)
+        row.update(servers=inventory, receipts=len(decisions), decisions=decisions)
+    return row
 
 
 def skill_inventory(server, home, seat, cwd):
@@ -204,36 +238,38 @@ def skill_inventory(server, home, seat, cwd):
     Call on that role's app-server after its launcher preflight. This captures
     discovery only. Neither use nor an excluded-skill refusal can be inferred.
     """
-    from codex_seat_io import load_seat_spec, observe
+    with _recording(home, seat, "skill_inventory") as row:
+        row["step"] = "manifest comparison"
+        from codex_seat_io import load_seat_spec, observe
 
-    if seat not in ("lead", "builder"):
-        raise SetupError("expected a managed Codex role")
-    home = Path(home).resolve(strict=True)
-    folder = Path(".t3/codex-seats") / seat
-    spec = load_seat_spec(home / ".local/share/agent-harness/codex-seat-manifest.json", seat)
-    if not spec or "skills" not in spec["trees"] or (home / folder).resolve() != home / folder:
-        raise SetupError("expected the role's pinned home")
-    expected = {k: v for k, v in spec["files"].items() if k == "skills" or k.startswith("skills/")}
-    actual, problems = observe(home / folder, {"trees": ["skills"]})
-    if problems or not expected or actual != expected:
-        raise EvidenceError("the skill tree differs from its manifest")
-    params = {"cwds": [str(cwd)], "forceReload": True}
-    scan, = server.call("skills/list", params)["data"]
-    if scan["cwd"] != str(cwd) or scan["errors"] != []:
-        raise EvidenceError("skill discovery failed for the launch folder")
-    names = []
-    for skill in scan["skills"]:
-        name = skill["name"]
-        if (skill["enabled"] is not True or skill["scope"] != "user" or
-                skill["path"] != str(home / folder / "skills" / name / "SKILL.md")):
-            raise EvidenceError("unexpected skill source or disabled skill")
-        names.append(name)
+        home = Path(home).resolve(strict=True)
+        folder = Path(".t3/codex-seats") / seat
+        spec = load_seat_spec(home / ".local/share/agent-harness/codex-seat-manifest.json", seat)
+        if not spec or "skills" not in spec["trees"] or (home / folder).resolve() != home / folder:
+            raise SetupError("expected the role's pinned home")
+        expected = {k: v for k, v in spec["files"].items() if k == "skills" or k.startswith("skills/")}
+        actual, problems = observe(home / folder, {"trees": ["skills"]})
+        if problems or not expected or actual != expected:
+            raise EvidenceError("the skill tree differs from its manifest")
+        row["step"] = "unfiltered discovery"
+        params = {"cwds": [str(cwd)], "forceReload": True}
+        scan, = server.call("skills/list", params)["data"]
+        if scan["cwd"] != str(cwd) or scan["errors"] != []:
+            raise EvidenceError("skill discovery failed for the launch folder")
+        names = []
+        for skill in scan["skills"]:
+            name = skill["name"]
+            if (skill["enabled"] is not True or skill["scope"] != "user" or
+                    skill["path"] != str(home / folder / "skills" / name / "SKILL.md")):
+                raise EvidenceError("unexpected skill source or disabled skill")
+            names.append(name)
 
-    def digest(tree):
-        return hashlib.sha256(json.dumps(tree, sort_keys=True).encode()).hexdigest()
+        def digest(tree):
+            return hashlib.sha256(json.dumps(tree, sort_keys=True).encode()).hexdigest()
 
-    return {"folder": str(folder / "skills"), "manifest_sha256": digest(expected), "tree_sha256": digest(actual),
-            "discovered": sorted(names), "errors": scan["errors"], "forceReload": params["forceReload"]}
+        row["result"] = {"folder": str(folder / "skills"), "manifest_sha256": digest(expected), "tree_sha256": digest(actual),
+                         "discovered": sorted(names), "errors": scan["errors"], "forceReload": params["forceReload"]}
+    return row["result"]
 
 
 def excluded_skill(home, seat, name, before, after):
@@ -242,19 +278,25 @@ def excluded_skill(home, seat, name, before, after):
     The caller runs the launcher twice in scratch. Check the entire manifest
     after the refusal so a different extra file cannot satisfy the probe.
     """
-    from codex_seat_io import load_seat_spec, observe
+    with _recording(home, seat, "excluded_skill") as row:
+        row["step"] = "manifest comparison"
+        from codex_seat_io import load_seat_spec, observe
 
-    if seat not in ("lead", "builder") or not name or Path(name).name != name:
-        raise SetupError("expected a managed role and one skill name")
-    home = Path(home).resolve(strict=True)
-    folder = home / ".t3/codex-seats" / seat
-    spec = load_seat_spec(home / ".local/share/agent-harness/codex-seat-manifest.json", seat)
-    actual, problems = observe(folder, spec)
-    directory = "skills/" + name
-    added = sorted(actual.keys() - spec["files"].keys())
-    if (problems or not (folder / directory / "SKILL.md").is_file()
-            or added != [directory, directory + "/SKILL.md"]
-            or any(actual.get(key) != value for key, value in spec["files"].items())):
-        raise EvidenceError("the excluded skill was not the only manifest change")
-    return {"name": name, "added": added, "before_exit": before.returncode, "exit": after.returncode,
-            "reason": after.stderr.strip()}
+        if not name or Path(name).name != name:
+            raise SetupError("expected a managed role and one skill name")
+        home = Path(home).resolve(strict=True)
+        folder = home / ".t3/codex-seats" / seat
+        spec = load_seat_spec(home / ".local/share/agent-harness/codex-seat-manifest.json", seat)
+        actual, problems = observe(folder, spec)
+        directory = "skills/" + name
+        added = sorted(actual.keys() - spec["files"].keys())
+        if (problems or not (folder / directory / "SKILL.md").is_file()
+                or added != [directory, directory + "/SKILL.md"]
+                or any(actual.get(key) != value for key, value in spec["files"].items())):
+            raise EvidenceError("the excluded skill was not the only manifest change")
+        if (before.returncode != 0 or after.returncode != 78
+                or after.stderr.strip() != "codex-seat-launch: refused: manifest: unexpected file in a managed tree"):
+            raise EvidenceError("missing excluded skill launcher refusal")
+        row["result"] = {"name": name, "added": added, "before_exit": before.returncode, "exit": after.returncode,
+                         "reason": after.stderr.strip()}
+    return row["result"]
