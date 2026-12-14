@@ -724,6 +724,15 @@ class HeavyGate(unittest.TestCase):
         self.assertEqual(self.gate(env={"HEAVY_GATE_MIN_FREE_GB": "5"}).returncode, 0)
         self.assertEqual(self.gate(env={"HEAVY_GATE_MIN_FREE_GB": "0"}).returncode, 0)
 
+    def test_an_inherited_FLOOR_KB_does_not_lower_the_floor_and_still_reaches_the_job(self):
+        self.set_free(0.001)   # about 1 MB
+        result = self.gate(env={"FLOOR_KB": "0"})
+        self.assertEqual(result.returncode, 76, result.stderr)
+        self.assertIn("under the 15 GB floor", result.stderr)
+        self.set_free(500)   # ample: the job is admitted and must see the caller's FLOOR_KB=0
+        result = self.gate("--", "sh", "-c", '[ "$FLOOR_KB" = 0 ]', env={"FLOOR_KB": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_bad_floor_is_a_usage_error(self):
         for value in ("lots", "-1", "1.2.3"):
             with self.subTest(value):
