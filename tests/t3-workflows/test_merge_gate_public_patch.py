@@ -3,9 +3,10 @@
 
 Positive: PR #1847 (public, from its own repository; head 311756c1..., reviewed base 75d3eda..., two files). Its pinned compare diff is fixtures/public-pr-1847.patch.json (sha256 9dd0cc... once joined), read from GitHub.
 A base branch that has moved on, with the same merge base, is sent too.
-Negative: each case gives the check the file stats alone, byte for byte as before, and names its reason in the check-plan log row: a private, unknown or internal source repository; a fork, or a
-source GitHub does not name; a record with no reviewed base; an oversized patch; a patch GitHub does not give; a head or base tip that moved while the patch was read; a different merge base;
-a patch that is not whole text (a binary file, a hunk one line short, a cut final newline) or does not match the file stats. A PR head that is not the reviewed head is blocked before any patch is read.
+Negative: a fork, or a private or internal source repository, gets the file stats alone, byte for byte as before, and names its reason in the check-plan log row. A public PR whose patch cannot be shown whole is refused:
+the check does not run and the PR is blocked as plan-check-incomplete, with the reason in the log row. Refused: an unknown source, visibility or file list; a record with no reviewed base; a patch GitHub does not give;
+a head or base tip that moved while the patch was read; a different merge base; a patch that is not whole text (a binary file, a hunk one line short, a cut final newline, a stray line) or does not match the file stats.
+A PR head that is not the reviewed head is blocked before any patch is read.
 
 Same stand-in T3 runtime as test_t3_workflows.py (run_harness). public_gh.js is the stand-in for the repository, compare and patch routes; the PR's own reads go to the shared stand-in gh.
 
@@ -36,7 +37,10 @@ const BASE_1847 = '75d3edaaac788af3b003700eeee2cd701cb3f96e';
 const BASE_MOVED = 'f'.repeat(40);
 const STATS = 'dot_local/share/agy-shim/bin/executable_agy | +9 -2\ntests/antigravity/test_shim.py | +9 -0';
 const FILES = [{ path: 'dot_local/share/agy-shim/bin/executable_agy', additions: 9, deletions: 2 }, { path: 'tests/antigravity/test_shim.py', additions: 9, deletions: 0 }];
-const NOT_OWN = 'the PR is not from its own repository (a fork, or its source is not known)';
+const NOT_OWN = 'the PR is not from its own repository (a fork)';
+const NOT_KNOWN_SOURCE = "the PR's source is not known";
+const NOT_PUBLIC = 'a source repository is not public';
+const VIS_UNKNOWN = "a source repository's visibility is not known";
 const NOT_WHOLE = 'the patch is not whole text (a cut hunk, a binary file or a repeated file)';
 const NO_REVIEW = 'the change record names no reviewed base and head';
 const INTENT = 'Keep the agy shim fail-open for every seat but the planner.\n';
@@ -83,6 +87,15 @@ const statsOnly = (c, reason, what) => {
   same(c.row && c.row.patch, `withheld: ${reason}`, `${what}: the check-plan row says why the patch was withheld`);
   same(c.row && c.row.outcome, 'passed', `${what}: the check ran and passed`);
 };
+
+// A refused case: the check never ran, no byte count or sha256 is logged, and the PR is blocked visibly as plan-check-incomplete with that fixed reason.
+const refused = (c, reason, what) => {
+  same(c.ran, false, `${what}: the intent check did not run`);
+  same(c.row && c.row.patch, `refused: ${reason}`, `${what}: the check-plan row says why the patch was refused`);
+  same(c.row && c.row.outcome, 'incomplete', `${what}: the check-plan row is incomplete`);
+  same(c.row && 'patch_bytes' in c.row, false, `${what}: no byte count is logged for a patch that was not sent`);
+  same([c.out.merged, c.out.outcome], [false, 'blocked: plan-check-incomplete'], `${what}: the PR is blocked visibly`);
+};
 """
 
 
@@ -99,7 +112,7 @@ const m = /^UNTRUSTED PUBLIC PR PATCH \((\d+) bytes, sha256 ([0-9a-f]{64})\):[^\
 if (!m) fail(`the patch block is missing or malformed: ${JSON.stringify(ok.delivered)}`);
 same(m[4], PATCH, 'the text between the markers is the PR patch, byte for byte');
 same([Number(m[1]), m[2]], [Buffer.byteLength(PATCH, 'utf8'), sha256(PATCH)], 'the header names the patch size and sha256');
-same(Buffer.byteLength(ok.delivered, 'utf8') <= 16 * 1024, true, 'the delivered text is within the bound');
+same(ok.row && [ok.row.patch_bytes, ok.row.patch_sha256], [Buffer.byteLength(PATCH, 'utf8'), sha256(PATCH)], 'the check-plan row names the byte count and sha256 of the whole patch sent');
 same(fetchedPatch(), true, 'the patch was read from GitHub');
 same(ok.row && ok.row.patch, 'sent', 'the check-plan row says the patch was sent');
 
@@ -112,30 +125,32 @@ same(compareCalls(moved.calls).some((a) => a.includes(`repos/cartwmic/dotfiles/c
 
 VISIBILITY = r"""
 const cases = [
-  ['a private base repository', { cfg: { repos: { 'cartwmic/dotfiles': PRIVATE } } }],
-  ['an API error for the base repository', { cfg: { repos: { 'cartwmic/dotfiles': 'error' } } }],
-  ['no visibility field', { cfg: { repos: { 'cartwmic/dotfiles': { private: false, full_name: 'cartwmic/dotfiles' } } } }],
-  ['internal visibility', { cfg: { repos: { 'cartwmic/dotfiles': { ...PUBLIC, visibility: 'internal' } } } }],
+  ['a private base repository', { cfg: { repos: { 'cartwmic/dotfiles': PRIVATE } } }, 'stats', NOT_PUBLIC],
+  ['an API error for the base repository', { cfg: { repos: { 'cartwmic/dotfiles': 'error' } } }, 'refused', VIS_UNKNOWN],
+  ['no visibility field', { cfg: { repos: { 'cartwmic/dotfiles': { private: false, full_name: 'cartwmic/dotfiles' } } } }, 'refused', VIS_UNKNOWN],
+  ['internal visibility', { cfg: { repos: { 'cartwmic/dotfiles': { ...PUBLIC, visibility: 'internal' } } } }, 'stats', NOT_PUBLIC],
 ];
-for (const [what, c] of cases) {
+for (const [what, c, kind, reason] of cases) {
   const r = await runCase(c);
-  statsOnly(r, 'a source repository is not public', what);
+  if (kind === 'stats') statsOnly(r, reason, what);
+  else refused(r, reason, what);
   same(fetchedPatch(), false, `${what}: the patch was never read`);
 }
 """
 
 SOURCE = r"""
 const cases = [
-  ['a fork PR', { pr: { isCrossRepository: true, headRepository: { name: 'dotfiles' }, headRepositoryOwner: { login: 'someone' } } }, NOT_OWN],
-  ['a PR whose source GitHub does not say', { pr: { isCrossRepository: null } }, NOT_OWN],
-  ['a PR with no head repository', { pr: { headRepository: null } }, NOT_OWN],
-  ['a PR whose head belongs to another account', { pr: { headRepositoryOwner: { login: 'someone' } } }, NOT_OWN],
-  ['a PR with no base tip', { pr: { baseRefOid: '' } }, "the PR's base tip is not known"],
-  ['a PR whose changed-file count is not its file stats', { pr: { changedFiles: 3 } }, 'the file stats are not the whole PR'],
+  ['a fork PR', { pr: { isCrossRepository: true, headRepository: { name: 'dotfiles' }, headRepositoryOwner: { login: 'someone' } } }, 'stats', NOT_OWN],
+  ['a PR whose source GitHub does not say', { pr: { isCrossRepository: null } }, 'refused', NOT_KNOWN_SOURCE],
+  ['a PR with no head repository', { pr: { headRepository: null } }, 'refused', NOT_KNOWN_SOURCE],
+  ['a PR whose head belongs to another account', { pr: { headRepositoryOwner: { login: 'someone' } } }, 'refused', NOT_KNOWN_SOURCE],
+  ['a PR with no base tip', { pr: { baseRefOid: '' } }, 'refused', "the PR's base tip is not known"],
+  ['a PR whose changed-file count is not its file stats', { pr: { changedFiles: 3 } }, 'refused', 'the file stats are not the whole PR'],
 ];
-for (const [what, c, reason] of cases) {
+for (const [what, c, kind, reason] of cases) {
   const r = await runCase(c);
-  statsOnly(r, reason, what);
+  if (kind === 'stats') statsOnly(r, reason, what);
+  else refused(r, reason, what);
   same(compareCalls(r.calls).length, 0, `${what}: nothing was compared`);
   same(fetchedPatch(), false, `${what}: the patch was never read`);
 }
@@ -143,38 +158,38 @@ for (const [what, c, reason] of cases) {
 
 REFUSALS = r"""
 const big = await runCase({ cfg: { patch: PATCH + '+' + 'x'.repeat(16 * 1024) + '\n' } });
-statsOnly(big, 'the patch is over the size bound', 'an oversized patch');
+refused(big, NOT_WHOLE, 'an oversized patch');
 
 const unread = await runCase({ cfg: { patch: null } });
-statsOnly(unread, 'the patch could not be read', 'a patch GitHub does not give');
+refused(unread, 'the patch could not be read', 'a patch GitHub does not give');
 
 const moved = await runCase({ cfg: { moveHead: 'd'.repeat(40) } });
-statsOnly(moved, 'the PR changed while its patch was read', 'a head that moved while the patch was read');
+refused(moved, 'the PR changed while its patch was read', 'a head that moved while the patch was read');
 
 const movedBase = await runCase({ cfg: { moveBase: BASE_MOVED } });
-statsOnly(movedBase, 'the PR changed while its patch was read', 'a base branch that moved while the patch was read');
+refused(movedBase, 'the PR changed while its patch was read', 'a base branch that moved while the patch was read');
 
 const otherBase = await runCase({ cfg: { mergeBase: 'e'.repeat(40) } });
-statsOnly(otherBase, 'the reviewed base is not the merge base of the reviewed head', 'a different merge base');
+refused(otherBase, 'the reviewed base is not the merge base of the reviewed head', 'a different merge base');
 same(fetchedPatch(), false, 'a different merge base: the patch was never read');
 
 const lostFile = await runCase({ cfg: { patch: PATCH.slice(0, PATCH.indexOf('diff --git a/tests/')) } });
-statsOnly(lostFile, "the patch's files or line counts are not the PR's file stats", 'a patch that lost its last file');
+refused(lostFile, "the patch's files or line counts are not the PR's file stats", 'a patch that lost its last file');
 
 const cut = await runCase({ cfg: { patch: PATCH.slice(0, -1) } });
-statsOnly(cut, NOT_WHOLE, 'a patch cut before its final newline');
+refused(cut, NOT_WHOLE, 'a patch cut before its final newline');
 
 const binary = PATCH.slice(0, PATCH.indexOf('diff --git a/tests/')) + 'diff --git a/tests/antigravity/test_shim.py b/tests/antigravity/test_shim.py\nindex 644436512..f2650a4f1 100644\nBinary files a/tests/antigravity/test_shim.py and b/tests/antigravity/test_shim.py differ\n';
 const binaryRun = await runCase({ cfg: { patch: binary } });
-statsOnly(binaryRun, NOT_WHOLE, 'a binary file in place of its hunks');
+refused(binaryRun, NOT_WHOLE, 'a binary file in place of its hunks');
 
 const cutHunk = PATCH.replace('@@ -128,6 +128,15 @@', '@@ -128,6 +128,16 @@');
 if (cutHunk === PATCH) fail('the fixture has no hunk header to cut');
 const cutRun = await runCase({ cfg: { patch: cutHunk } });
-statsOnly(cutRun, NOT_WHOLE, 'a hunk one line short of its header, with the file totals unchanged');
+refused(cutRun, NOT_WHOLE, 'a hunk one line short of its header, with the file totals unchanged');
 
 const noBase = await runCase({ record: { baseSha: '' } });
-statsOnly(noBase, NO_REVIEW, 'a record with no reviewed base');
+refused(noBase, NO_REVIEW, 'a record with no reviewed base');
 same(fetchedPatch(), false, 'a record with no reviewed base: the patch was never read');
 
 const wrongHead = await runCase({ pr: { headRefOid: 'c'.repeat(40) } });

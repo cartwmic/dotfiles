@@ -10,7 +10,7 @@
 // The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" (another PR landed first) is retried; the answer is classified by GitHub's own message text
 // over stdout and stderr, and an HTTP 200 with `merged: true` is trusted. A failure that leaves the PR merged anyway (a timeout) is found by re-reading the PR.
 // `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("plan-blocked").
-// For a public PR from its own repository whose patch checks whole against the reviewed base and head, that check also gets the exact patch as delimited, untrusted evidence (`publicPatchEvidence`). Every other case gets the file stats alone, as before.
+// For a public PR from its own repository, that check also gets the whole verified patch as delimited, untrusted evidence (`publicPatchEvidence`). A public PR whose patch cannot be shown whole blocks as `plan-check-incomplete`, never as a pass. A fork or a source that is not public gets the file stats alone, as before.
 // A PR built with the agent kit's `change` run has no such record. Its payload names the run instead (`kitRun`, with the kit database and settings file when they are not the defaults). The gate reads the run with the kit's own `workflows show`, maps it to the same record shape
 // (`kitRunToRecord`) and checks that one shape with `validateChangeRecord`. The kit's own `change review-packet` proves the run's verified tree is the PR head's: it runs on a clean checkout of the head, and refuses when the tree differs. Every other check below runs for both kinds.
 // MERGE_GATE_WORKFLOWS_BIN, MERGE_GATE_CHANGE_BIN and MERGE_GATE_KIT_REMOTE (the git remote the PR head is fetched from; default the PR's GitHub repo) override the kit's `workflows` and `change` commands and that remote.
@@ -228,9 +228,6 @@ function parsePr(url: string): { owner: string; repo: string; number: string } |
   return m ? { owner: m[1], repo: m[2], number: m[3] } : null;
 }
 
-/** The most the intent check is given for one PR: its file stats and the patch together, in bytes. A PR over it goes to the check with its file stats alone, as before. */
-const PUBLIC_EVIDENCE_MAX_BYTES = 16 * 1024;
-
 /** A commit id: 40 lower-case hex digits. */
 const isSha40 = (s: string): boolean => /^[0-9a-f]{40}$/.test(s);
 
@@ -254,16 +251,26 @@ async function readPrSources(prUrl: string): Promise<{ head: string; base: strin
   }
 }
 
-/** True only when GitHub says `slug` is a public repository under that exact name. An error, a missing field or any other visibility is not public. */
-async function isPublicRepo(slug: string): Promise<boolean> {
+/** The fixed reason for a source repository whose visibility GitHub does not give under its own name. */
+const VISIBILITY_UNKNOWN = "a source repository's visibility is not known";
+
+/** GitHub's own answer on a source repository. `public` only when it says so under that exact name. `ineligible` when it says the repository is private or not public (the check then gets the file stats alone). Anything else is `incomplete`. Never throws. */
+type Visibility = { kind: "public" } | { kind: "ineligible"; reason: string } | { kind: "incomplete"; reason: string };
+
+async function repoVisibility(slug: string): Promise<Visibility> {
+  const notKnown: Visibility = { kind: "incomplete", reason: VISIBILITY_UNKNOWN };
   const res = await runCommand("gh", ["api", "--hostname", "github.com", `repos/${slug}`], { timeout: 15_000 });
-  if (res.code !== 0) return false;
+  if (res.code !== 0) return notKnown;
+  let j: Record<string, any> | null = null;
   try {
-    const j = JSON.parse(res.stdout);
-    return j.private === false && j.visibility === "public" && String(j.full_name ?? "").toLowerCase() === slug.toLowerCase();
+    j = JSON.parse(res.stdout);
   } catch {
-    return false;
+    return notKnown;
   }
+  if (!j || typeof j !== "object" || String(j.full_name ?? "").toLowerCase() !== slug.toLowerCase()) return notKnown;
+  if (j.private === true || (typeof j.visibility === "string" && j.visibility !== "public")) return { kind: "ineligible", reason: "a source repository is not public" };
+  if (j.private === false && j.visibility === "public") return { kind: "public" };
+  return notKnown;
 }
 
 /**
@@ -328,30 +335,40 @@ function untrustedPatchBlock(patch: string): string {
 }
 
 /**
- * The intent check's delivered text with the exact patch of a public PR, as untrusted evidence, or the reason it is not added. The patch goes only when every check passes:
+ * What the intent check may be given about a PR's patch. `sent`: the PR is from its own public repository and its whole verified patch is in hand. `ineligible`: a fork, or a source GitHub confirms is not public, so the check gets the file stats alone, as before.
+ * `incomplete`: anything else, which the step blocks as `plan-check-incomplete`. `sent` needs every check to pass:
  * the change record names a reviewed base and head, and the PR's head is the reviewed head;
- * the PR is from its own repository: GitHub says `isCrossRepository` is false and its head repository is the base repository (a fork, or a source GitHub does not name, is refused);
+ * the PR is from its own repository: GitHub says `isCrossRepository` is false and its head repository is the base repository (a fork is `ineligible`; a source GitHub does not name is `incomplete`);
  * that repository is public by GitHub's own answer, read before the patch and again after it;
+ * the file list is present and not empty, and its count is the PR's changed-file count;
  * the patch is one pinned compare from the PR's base tip to the reviewed head, and that compare's merge base is the reviewed base. A base branch that has moved on still passes; a different merge base does not;
- * the patch is whole text (see patchFileCounts) and its files and line counts are the PR's file stats; the delivered text stays within PUBLIC_EVIDENCE_MAX_BYTES;
+ * the patch is whole text (see patchFileCounts) and its files and line counts are the PR's file stats. There is no size bound: the whole patch is sent, or the PR is refused;
  * the PR's head, base tip and source are the same after the patch is read as before.
- * Every other case returns its reason, and the caller gives the check the file stats alone, as before. Never throws.
+ * `delivered` is the file stats and then the untrusted block of the whole patch. `bytes` and `sha256` are the patch as GitHub sent it, untrimmed. Never throws; every reason is a fixed string.
  */
-async function publicPatchEvidence(prUrl: string, record: Record<string, any>, files: Array<{ path: string; additions: number; deletions: number }>, stats: string): Promise<{ ok: true; delivered: string } | { ok: false; reason: string }> {
-  const no = (reason: string) => ({ ok: false as const, reason });
-  if (!/^https:\/\/github\.com\//.test(prUrl)) return no("the PR is not on github.com");
+type PatchEvidence = { kind: "sent"; delivered: string; bytes: number; sha256: string } | { kind: "ineligible"; reason: string } | { kind: "incomplete"; reason: string };
+
+async function publicPatchEvidence(prUrl: string, record: Record<string, any>, files: Array<{ path: string; additions: number; deletions: number }> | null, stats: string): Promise<PatchEvidence> {
+  const ineligible = (reason: string): PatchEvidence => ({ kind: "ineligible", reason });
+  const incomplete = (reason: string): PatchEvidence => ({ kind: "incomplete", reason });
+  if (!/^https:\/\/github\.com\//.test(prUrl)) return ineligible("the PR is not on github.com");
   const pr = parsePr(prUrl);
-  if (!pr) return no("the PR url is not understood");
-  const reviewedBase = String(record.baseSha ?? "").toLowerCase();
-  const reviewedHead = String(record.head ?? "").toLowerCase();
-  if (!isSha40(reviewedBase) || !isSha40(reviewedHead)) return no("the change record names no reviewed base and head");
+  if (!pr) return ineligible("the PR url is not understood");
   const repo = `${pr.owner}/${pr.repo}`.toLowerCase();
   const before = await readPrSources(prUrl);
-  if (!before || before.head !== reviewedHead) return no("the PR head is not the reviewed head");
-  if (!isSha40(before.base)) return no("the PR's base tip is not known");
-  if (before.cross !== false || before.headRepo !== repo) return no("the PR is not from its own repository (a fork, or its source is not known)");
-  if (before.changedFiles !== files.length) return no("the file stats are not the whole PR");
-  if (!(await isPublicRepo(repo))) return no("a source repository is not public");
+  if (!before) return incomplete("the PR's source could not be read");
+  if (before.cross === true) return ineligible("the PR is not from its own repository (a fork)");
+  if (before.cross !== false || before.headRepo !== repo) return incomplete("the PR's source is not known");
+  const visibility = await repoVisibility(repo);
+  if (visibility.kind === "ineligible") return ineligible(visibility.reason);
+  if (visibility.kind === "incomplete") return incomplete(visibility.reason);
+  const reviewedBase = String(record.baseSha ?? "").toLowerCase();
+  const reviewedHead = String(record.head ?? "").toLowerCase();
+  if (!isSha40(reviewedBase) || !isSha40(reviewedHead)) return incomplete("the change record names no reviewed base and head");
+  if (before.head !== reviewedHead) return incomplete("the PR head is not the reviewed head");
+  if (!isSha40(before.base)) return incomplete("the PR's base tip is not known");
+  if (!files || files.length === 0) return incomplete("the PR's file list is empty or unreadable");
+  if (before.changedFiles !== files.length) return incomplete("the file stats are not the whole PR");
   const pinned = `repos/${repo}/compare/${before.base}...${reviewedHead}`;
   const compare = await runCommand("gh", ["api", "--hostname", "github.com", pinned], { timeout: 30_000 });
   let mergeBase = "";
@@ -362,19 +379,19 @@ async function publicPatchEvidence(prUrl: string, record: Record<string, any>, f
       mergeBase = "";
     }
   }
-  if (mergeBase !== reviewedBase) return no("the reviewed base is not the merge base of the reviewed head");
+  if (mergeBase !== reviewedBase) return incomplete("the reviewed base is not the merge base of the reviewed head");
+  // A code other than 0 refuses. That covers a failed read, a timeout, and stdout over runCommand's 4 MiB buffer (which comes back with no code): a cut patch is never read as whole.
   const diff = await runCommand("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", pinned], { timeout: 30_000 });
-  if (diff.code !== 0) return no("the patch could not be read");
+  if (diff.code !== 0) return incomplete("the patch could not be read");
   const patch = diff.stdout;
-  const delivered = `${stats}\n\n${untrustedPatchBlock(patch)}`;
-  if (Buffer.byteLength(delivered, "utf8") > PUBLIC_EVIDENCE_MAX_BYTES) return no("the patch is over the size bound");
   const counts = patchFileCounts(patch);
-  if (!counts) return no("the patch is not whole text (a cut hunk, a binary file or a repeated file)");
-  if (counts.size !== files.length || files.some((f) => counts.get(f.path) !== `+${f.additions} -${f.deletions}`)) return no("the patch's files or line counts are not the PR's file stats");
+  if (!counts) return incomplete("the patch is not whole text (a cut hunk, a binary file or a repeated file)");
+  if (counts.size !== files.length || files.some((f) => counts.get(f.path) !== `+${f.additions} -${f.deletions}`)) return incomplete("the patch's files or line counts are not the PR's file stats");
   const after = await readPrSources(prUrl);
-  if (!after || after.head !== before.head || after.base !== before.base || after.cross !== before.cross || after.headRepo !== before.headRepo) return no("the PR changed while its patch was read");
-  if (!(await isPublicRepo(repo))) return no("a source repository stopped being public while the patch was read");
-  return { ok: true, delivered };
+  if (!after || after.head !== before.head || after.base !== before.base || after.cross !== before.cross || after.headRepo !== before.headRepo) return incomplete("the PR changed while its patch was read");
+  const again = await repoVisibility(repo);
+  if (again.kind !== "public") return incomplete("a source repository stopped being public while the patch was read");
+  return { kind: "sent", delivered: `${stats}\n\n${untrustedPatchBlock(patch)}`, bytes: Buffer.byteLength(patch, "utf8"), sha256: sha256Text(patch) };
 }
 
 const sleep = (ms: number) => timers.setTimeout(ms);
@@ -903,33 +920,76 @@ workflow(
         Effect.gen(function* () {
           if (intentFile && !fs.existsSync(intentFile)) return { outcome: "missing", detail: "intent file does not exist" };
           const t0 = Date.now();
+          // The log row's view of the patch. `sent` is set only after the check has returned, so the row never claims a handoff that did not happen.
           let patchEvidence = "not read";
-          const res = yield* Effect.promise(async () => {
+          let checkError = undefined as string | undefined; // local log only: checker diagnostics never reach blockWith or GitHub
+          let evidence = undefined as PatchEvidence | undefined;
+          const res = yield* Effect.promise(async (): Promise<{ outcome: string; detail: string; error?: string }> => {
             try {
-              // What the PR delivered: its changed files with their line counts, read without blocking the event loop.
-              const view = await runCommand("gh", ["pr", "view", payload.prUrl, "--json", "files"], { timeout: 15_000 });
-              const files = JSON.parse(view.stdout).files as Array<{ path: string; additions: number; deletions: number }>;
-              const delivered = files.map((f) => `${f.path} | +${f.additions} -${f.deletions}`).join("\n");
-              if (!delivered) return { outcome: "error" as const, detail: "diff stat unavailable" };
-              // The exact public PR patch rides along as untrusted evidence when publicPatchEvidence passes. Any other case gives the check the file stats alone, as before.
-              const evidence = await publicPatchEvidence(payload.prUrl, record, files, delivered);
-              patchEvidence = evidence.ok ? "sent" : `withheld: ${evidence.reason}`;
-              return await runAgentCheckIntent({
+              // What the PR delivered: its changed files with their line counts. A read that fails or does not parse gives no list, and publicPatchEvidence decides what that means.
+              let files = null as Array<{ path: string; additions: number; deletions: number }> | null;
+              try {
+                const view = await runCommand("gh", ["pr", "view", payload.prUrl, "--json", "files"], { timeout: 15_000 });
+                const parsed = view.code === 0 ? JSON.parse(view.stdout) : null;
+                files = Array.isArray(parsed?.files) ? parsed.files : null;
+              } catch {
+                files = null;
+              }
+              const stats = files ? files.map((f) => `${f.path} | +${f.additions} -${f.deletions}`).join("\n") : "";
+              // The whole verified patch rides along as untrusted evidence when publicPatchEvidence says `sent`. A confirmed ineligible source gets the file stats alone, as before.
+              evidence = await publicPatchEvidence(payload.prUrl, record, files, stats);
+              if (evidence.kind === "incomplete") {
+                patchEvidence = `refused: ${evidence.reason}`;
+                return { outcome: "incomplete", detail: evidence.reason };
+              }
+              if (evidence.kind === "ineligible") {
+                patchEvidence = `withheld: ${evidence.reason}`;
+                if (!stats) return { outcome: "error", detail: "diff stat unavailable" };
+              }
+              // The owner's intent is read before anything is handed to the check.
+              const ownerIntent = intentFile ? await fs.promises.readFile(intentFile, "utf8") : kitIntentText;
+              const out = await runAgentCheckIntent({
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
-                ownerIntent: intentFile ? await fs.promises.readFile(intentFile, "utf8") : kitIntentText,
-                delivered: evidence.ok ? evidence.delivered : delivered,
+                ownerIntent,
+                delivered: evidence.kind === "sent" ? evidence.delivered : stats,
                 turnKey: `merge-gate:${payload.prUrl}:${Date.now()}`,
               });
-            } catch {
-              return { outcome: "error" as const, detail: "diff stat or intent file unreadable" };
+              if (evidence.kind === "sent") {
+                if (out.outcome === "error") {
+                  // The whole patch went to a check that failed: nothing is claimed as judged, and the cause stays in the local row.
+                  patchEvidence = "not judged: the check failed";
+                  checkError = out.error ? `${out.detail}: ${out.error}` : out.detail;
+                  return { outcome: "incomplete", detail: "the check failed on the whole patch" };
+                }
+                patchEvidence = "sent";
+              }
+              return out;
+            } catch (err) {
+              checkError = String((err as Error)?.message ?? err).slice(0, 240);
+              if (!evidence || evidence.kind !== "ineligible") return { outcome: "incomplete", detail: "the patch evidence or intent could not be read" };
+              return { outcome: "error", detail: "diff stat or intent file unreadable" };
             }
           });
-          appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, bar, outcome: res.outcome, detail: res.detail, duration_ms: Date.now() - t0, patch: patchEvidence });
+          appendWorkflowLog({
+            action: "check-plan",
+            prUrl: payload.prUrl,
+            bar,
+            outcome: res.outcome,
+            detail: res.detail,
+            duration_ms: Date.now() - t0,
+            patch: patchEvidence,
+            ...(checkError ? { error: checkError } : {}),
+            ...(patchEvidence === "sent" && evidence?.kind === "sent" ? { patch_bytes: evidence.bytes, patch_sha256: evidence.sha256 } : {}),
+          });
           return { outcome: res.outcome, detail: res.detail };
         }),
       );
       if (intent.outcome === "missing") {
         return yield* blockWith("intent-file-missing", intent.detail);
+      }
+      // Only fixed strings reach this block: the detail is a reason written in the code, never checker output.
+      if (intent.outcome === "incomplete") {
+        return yield* blockWith("plan-check-incomplete", intent.detail);
       }
       if (isIntentRefusal(intent)) {
         return yield* blockWith("plan-blocked", `agent-check refused (${intent.outcome}: ${intent.detail})`, "plan-blocked");
