@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "A launch requires six binary checks established by the saved evidence, plus the rendered skills tree and manifest. For both lead and builder, verify the four open controls through real journeys before merge. T3 cannot report complete skill and server inventories or identify the registered hook behind a refusal. Keep those additional checks for activation. A successful merge check does not authorize a switch.",
+  "note": "A launch requires six binary checks established by the saved evidence, plus the rendered skills tree and manifest. For both lead and builder, verify the four open controls through real journeys before merge. T3 cannot report complete skill and server inventories or identify the registered hook behind a refusal. Activation requires separate evidence of skill enforcement, connected servers and the refusing hooks. A successful merge check does not authorize a switch.",
   "binaries": {
     "84ca8a7c07da3efff57c517d4e7936b73c6297d6be744c2281acebcd48de82f8": {
       "version": "codex-cli 0.177.3",
@@ -26,7 +26,7 @@
         "skills": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "Before merge, observe each role using an allowed skill during its task. Before activation, also compare the complete set of loaded skills with that role's list in codex-seat-skills.json. A rendered directory alone cannot establish what loaded."
+          "procedure": "Before merge, observe each role using an allowed skill during its task. Before activation, check the fixed skills tree against the role manifest. Run fresh, unfiltered skills/list for the launch folder and match every entry to the role policy. In a disposable copy, show that adding only one excluded skill changes the launcher check from success to a manifest refusal."
         },
         "effort": {
           "status": "OPEN",

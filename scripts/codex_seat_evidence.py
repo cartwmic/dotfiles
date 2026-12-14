@@ -2,7 +2,8 @@
 
 Ask an already open Codex app-server for one thread's complete status list.
 Separately replay inert actions through the two registered refusal wrappers
-in a disposable home. The caller supplies replay labels. These results do
+in a disposable home. For the skill checks, put the rendered seats directory
+on the driver import path beside scripts/. The caller supplies replay labels. These results do
 not establish live child inheritance or authorize a seat switch.
 """
 import hashlib
@@ -195,3 +196,65 @@ def capture(server, home, seat, thread_id, parent_id=None):
     with open(path, "a", encoding="utf-8", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as log:
         log.write(json.dumps(report) + "\n")
     return report
+
+
+def skill_inventory(server, home, seat, cwd):
+    """Collect the pinned folder and the complete skills/list response for one launch directory.
+
+    Call on that role's app-server after its launcher preflight. This captures
+    discovery only. Neither use nor an excluded-skill refusal can be inferred.
+    """
+    from codex_seat_io import load_seat_spec, observe
+
+    if seat not in ("lead", "builder"):
+        raise SetupError("expected a managed Codex role")
+    home = Path(home).resolve(strict=True)
+    folder = Path(".t3/codex-seats") / seat
+    spec = load_seat_spec(home / ".local/share/agent-harness/codex-seat-manifest.json", seat)
+    if not spec or "skills" not in spec["trees"] or (home / folder).resolve() != home / folder:
+        raise SetupError("expected the role's pinned home")
+    expected = {k: v for k, v in spec["files"].items() if k == "skills" or k.startswith("skills/")}
+    actual, problems = observe(home / folder, {"trees": ["skills"]})
+    if problems or not expected or actual != expected:
+        raise EvidenceError("the skill tree differs from its manifest")
+    params = {"cwds": [str(cwd)], "forceReload": True}
+    scan, = server.call("skills/list", params)["data"]
+    if scan["cwd"] != str(cwd) or scan["errors"] != []:
+        raise EvidenceError("skill discovery failed for the launch folder")
+    names = []
+    for skill in scan["skills"]:
+        name = skill["name"]
+        if (skill["enabled"] is not True or skill["scope"] != "user" or
+                skill["path"] != str(home / folder / "skills" / name / "SKILL.md")):
+            raise EvidenceError("unexpected skill source or disabled skill")
+        names.append(name)
+
+    def digest(tree):
+        return hashlib.sha256(json.dumps(tree, sort_keys=True).encode()).hexdigest()
+
+    return {"folder": str(folder / "skills"), "manifest_sha256": digest(expected), "tree_sha256": digest(actual),
+            "discovered": sorted(names), "errors": scan["errors"], "forceReload": params["forceReload"]}
+
+
+def excluded_skill(home, seat, name, before, after):
+    """Attribute --check's generic manifest refusal to exactly one added skill.
+
+    The caller runs the launcher twice in scratch. Check the entire manifest
+    after the refusal so a different extra file cannot satisfy the probe.
+    """
+    from codex_seat_io import load_seat_spec, observe
+
+    if seat not in ("lead", "builder") or not name or Path(name).name != name:
+        raise SetupError("expected a managed role and one skill name")
+    home = Path(home).resolve(strict=True)
+    folder = home / ".t3/codex-seats" / seat
+    spec = load_seat_spec(home / ".local/share/agent-harness/codex-seat-manifest.json", seat)
+    actual, problems = observe(folder, spec)
+    directory = "skills/" + name
+    added = sorted(actual.keys() - spec["files"].keys())
+    if (problems or not (folder / directory / "SKILL.md").is_file()
+            or added != [directory, directory + "/SKILL.md"]
+            or any(actual.get(key) != value for key, value in spec["files"].items())):
+        raise EvidenceError("the excluded skill was not the only manifest change")
+    return {"name": name, "added": added, "before_exit": before.returncode, "exit": after.returncode,
+            "reason": after.stderr.strip()}
