@@ -384,7 +384,7 @@ dropWorktree(repo, completed.result);
 expectNotice('completed', completed, 'completed');
 if (!completed.result.worktreePath || !endNotices(completed.result.name)[0].stdin.includes(`Worktree: ${completed.result.worktreePath}`)) fail('the completed notice does not name the worktree');
 
-script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL\nneeds more' : passReply(name));
+script.reply = (name) => (name.startsWith('diff-review') ? 'VERDICT: FAIL' : passReply(name));
 // a failing review is a churn stop now: the first round fixes, the second judge call (no progress) asks the owner, who aborts
 script.answer = (name) => (name.startsWith('repair-stop') ? 'abort' : 'approve');
 const reviewFailed = await runAsync('change', changePayload(repo, { notifyThreadId: NOTE }));
@@ -1008,7 +1008,7 @@ same(asks.map((a) => a.name), [], 'an incomplete plan round asks the owner nothi
 
 // a run with no owner intent is still gated by its reviewers (no agent-check step, no check-in)
 reset();
-scripted({ 'plan-check-neon*': 'VERDICT: FAIL\nneeds more' });
+scripted({ 'plan-check-neon*': 'VERDICT: FAIL' });
 script.answer = (n) => (n === 'plan-blockers' ? 'stop' : 'approve');
 p = changePayload(repo, {});
 r = await done(p);
@@ -2549,7 +2549,7 @@ same(table(p.name), [
   ['diff-review', 'neon', 'pass', 0, 'diff-review', 'fail', false],
 ], 'a closed deferral is logged as the fail it is');
 
-// 14. check-in blockers: each gap row of a reviewer is one blocker (two rows, two). A gaps verdict with no gap row is an unusable reply, not a blocker (see the roster round tests)
+// 14. check-in blockers: each gap row of a reviewer is one blocker (two rows, two). A gaps verdict with no gap row is an unusable reply, not a blocker
 reset();
 scripted({
   'checkin-c1-opus': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/a.ts:1\nASK 2 | explicit | dropped | src/b.ts:2',
