@@ -283,6 +283,18 @@ Ask before adding more nested `AGENTS.md` files. Do not create `~/AGENTS.md`.
 Claude and Codex already have `dot_claude/CLAUDE.md.tmpl` and
 `dot_codex/modify_AGENTS.md.tmpl`.
 
+## Paved roads
+
+Keep a compact table in the repo’s `AGENTS.md`. Give the shortest supported
+command, helper or pattern for each task. Use the same wording in gate errors.
+
+| Task | Dotfiles command or pattern |
+| --- | --- |
+| Fast tests | Use `scripts/test-changed --commands FOLDER` to print the selected suite command. On personal Linux, run it as shown below. |
+| Replays | Use `run_harness(scenario, body)` in [harness_lib.py](./tests/t3-workflows/harness_lib.py) for a workflow replay with private state. |
+| Heavy runs | On personal Linux, run `run-and-wake -- kgate -- CMD` from the checkout. |
+| Scaffolds | Start a skill with the [portable SKILL.md template](./dot_local/share/agent-harness/canonical/skills/writing-skills/SKILL.md#portable-format). |
+
 ## Completion and handoff
 
 Done means all of the following that apply:

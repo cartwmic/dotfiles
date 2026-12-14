@@ -115,4 +115,6 @@ The Gate lines in §2, §3 and §7 and items 1 and 2 below apply to new componen
 
 Fix a mistake agents repeat at the highest level that works, aimed at the pattern above the class, not the one case. Tiers, top first, as in the pyramid in the canonical instructions: codebase (API design, architecture, refactoring), static analysis (lints, types, compilers, tests, CI), verification (runtime, formal), prose, human review. Write an instruction late, because nothing fails when an agent skips it. The `correcting-repeated-mistakes` skill walks this.
 
+**Two-Halves Rule.** Pair a hard gate (pyramid Tier 2 or 3) that refuses the wrong path with a paved road (Tier 1) that takes fewer steps or lines than improvising. Every refusal must print the exact command, helper or pattern to use instead. Only a pure ban, such as force-pushing `main`, has no alternative. In that case, say exactly what to stop doing.
+
 Use the proportionality and trade-off checks in the existing design and review steps. Do not add separate gates for each check.

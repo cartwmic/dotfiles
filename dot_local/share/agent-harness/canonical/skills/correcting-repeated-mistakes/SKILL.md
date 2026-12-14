@@ -1,6 +1,6 @@
 ---
 name: correcting-repeated-mistakes
-description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern the class is an instance of (checked by a blind pass), searches the history for other cases, proposes one fix per tier of the enforcement pyramid (codebase, static analysis, verification, prose, human review) and builds the highest that works, proves the new check fails on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
+description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern the class is an instance of (checked by a blind pass), searches the history for other cases, proposes one fix per tier of the enforcement pyramid (codebase, static analysis, verification, prose, human review) and pairs the highest applicable gate with an easier path, proves the new check fails on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
 ---
 
 # Correcting repeated mistakes
@@ -43,7 +43,7 @@ Example: the class "an unsourced number" is an instance of the pattern "a claim 
 
 Search the history (as in step 1.4) for other instances of each pattern, not only of the class. Say which cases are the class and which only the pattern.
 
-## 3. One fix per tier, then pick
+## 3. Compare the tiers and pair the gate with the paved road
 
 For each pattern, write one fix at each tier of the enforcement pyramid (the canonical instructions' "Enforcement: the inverted pyramid", with the same tier contents), top first. "No fix at this tier" is allowed, with the reason.
 
@@ -53,7 +53,11 @@ For each pattern, write one fix at each tier of the enforcement pyramid (the can
 4. **Prose.** An instruction, only for judgment calls. Nothing fails when an agent skips it.
 5. **Human review.** What Michael still looks at, made cheap: one named check, in one place, with the evidence beside it.
 
-If deciding needs judgment, a check cannot own it: write the instruction and say so. Then pick which fix to build first and say why. It is usually the highest tier that works. Say why you passed over each higher one. The fixes for the other tiers stay as proposals, and are built only if the first fix proves not enough (§9).
+Apply the Two-Halves Rule in the design principles’ Enforcement section. For every pattern, build one fix with both halves. Leave other proposals on paper (§9).
+
+- Choose the highest tier that can refuse the mistake. Explain why any higher tier cannot. Keep judgment with the agent and gate the part a check can verify.
+- Find or build the repo’s shortest supported path. Start with the Paved roads table in `AGENTS.md` if present. Show how it saves steps or lines.
+- Write the steering error the gate will print. Give the exact command, helper or pattern to use. Only a pure ban has no paved road. Explain why and name the prohibited action in the error.
 
 Before you change a doc, schema or format, find what else reads or quotes it (grep for its name and path). Update those in the same change.
 
@@ -69,7 +73,7 @@ If your session cannot start subagents, do the pass yourself as a separate writt
 
 For each new check, show it fails on the real past failure and passes now: rerun the old commit, or a copy of the bad code. Run it the way the repo's gate runs it (CI, kgate or whatever the repo uses). A check you only saw pass is not proven.
 
-A fix that removes the mistake (an architecture fix) cannot fail on the past, because the mistake is gone. Add a guard check whose error names the fix, and show the guard fails on the past instance. Example: the fix drops line numbers from a doc; the guard fails on any line-number citation and says to cite the symbol instead.
+Capture the actual refusal on the old mistake, even when the paved road removes its cause. Follow the printed instruction and show the gate accepts the result. For a pure ban, show the refusal and its message.
 
 ## 6. Keep the record
 
@@ -79,4 +83,4 @@ A fix that removes the mistake (an architecture fix) cannot fail on the past, be
 
 ## 7. Reply
 
-One entry per class: the cause chain (for a single failure), the evidence (each case, with commits, finding ids or quotes), the pattern or patterns above it and where the evidence stops, a table of one fix per tier for each pattern, which fix you picked to build first and why each higher tier did not work, with the other tiers' fixes left as proposals, the blind-pass comparison, and the proof. If you found only one case, say: "This class rests on one case."
+One entry per class: the cause chain (for a single failure), the evidence (each case, with commits, finding ids or quotes), the pattern or patterns above it and where the evidence stops, a table of one fix per tier for each pattern, the chosen gate and why higher tiers did not work, the repo’s paved road (or why this is a pure ban), the exact steering error, the blind-pass comparison, and the proof. If you found only one case, say: "This class rests on one case."
