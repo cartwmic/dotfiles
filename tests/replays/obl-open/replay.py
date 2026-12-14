@@ -123,14 +123,20 @@ def fixtures():
 
 def privacy(ids):
     names = [Path.home().name, subprocess.check_output(["id", "-un"], text=True).strip()]
-    ids.update(n for n in names if len(n) >= 3 and n not in {"home", "root", "tmp"})
-    ids.add("coordinator-workspace")
+    accounts = {n for n in names if len(n) >= 3 and n not in {"home", "root", "tmp"}}
     if os.getenv("OBL_OPEN_DENY_FILE"):
         ids.update(line.strip() for line in Path(os.environ["OBL_OPEN_DENY_FILE"]).read_text().splitlines())
-    private = re.compile(r"/home/|/Users/|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|mcp:|\.jsonl:[0-9]+", re.I)
-    for path in [HERE / "PROVENANCE.md", *FIXTURES.glob("*.jsonl")]:
-        text = path.read_text()
-        for line, content in enumerate(text.splitlines(), 1):
+    private = re.compile(r"coordinator[-]workspace|/(?:home|Users)/|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|mcp[:]|\.jsonl:[0-9]+", re.I)
+    # The baseline supplies the old workflows. Both comparisons use the driver and fixtures at HEAD.
+    git("-C", HERE, "diff", "--quiet", "HEAD", "--", ".")
+    for name in git("-C", HERE, "ls-tree", "-r", "--name-only", "HEAD").decode().splitlines():
+        path = HERE / name
+        for line, content in enumerate(path.read_text().splitlines(), 1):
+            # The worker login can match the runtime name. Ignore only the actual imports and launch.
+            account_text = content
+            if name in {"threads.py", "handoffs.py"}:
+                account_text = re.sub(r"""require\('[n]ode:(?:fs|sqlite)'\)|\["[n]ode", "-e", """, "", content)
+            assert not any(n in account_text for n in accounts), f"account in {name} line {line}"
             assert not private.search(content) and not any(v and v in content for v in ids), (
                 f"private reference in {path.name} line {line}")
 

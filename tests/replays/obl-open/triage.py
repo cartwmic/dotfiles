@@ -39,8 +39,6 @@ def recorded(s, index, idle):
     append_rows(s.log, (dict(row, utc=iso(millis(row) + shift)) for row in failures))
     write_json(s.triage_file, dict(severity=verdict["triageSeverity"], recommended_action=verdict["triageAction"],
                                    summary="constructed summary for recorded verdict"))
-    if index == 0:
-        s.switch("PLAN_REPEAT", 0)
     s.source("obl", {"ok": True, "items": [{"id": "d1-idle", "tasks": []}] if idle else []})
     t = s.tick("recorded", tick + shift)
     data = read_json(s.triage_input)

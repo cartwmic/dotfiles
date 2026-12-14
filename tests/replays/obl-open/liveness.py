@@ -171,7 +171,7 @@ def l1_missed_handoff(s):
 
 
 def l1_ledger_and_repeat(s):
-    """L1-ledger and L2-L3: the idle and threadless rows are flagged once with one notice; no repeat at 17:50; one Main escalation; the idle row clears."""
+    """L1-ledger and L2-L3: the idle and threadless rows are flagged once with one notice; no repeat at 17:50; one Main escalation; both flags clear."""
     base = int(now_ms())
     append_rows(s.ops / "agent-check.jsonl", [{
         "utc": _at_ms(base - 5 * MIN), "action": "l23-constructed", "rule": "constructed",
@@ -189,10 +189,11 @@ def l1_ledger_and_repeat(s):
     later = [row for row in everything if row["name"] != "l23-active"]
     plan = [("l23-t1", 0, everything), ("l23-t2", 10 * MIN, everything), ("l23-t3", 121 * MIN, later),
             ("l23-t4", 131 * MIN, later), ("l23-t5", 141 * MIN, [])]
-    rows = {}
+    ticks = {}
     for key, offset, ledger in plan:
         s.source("ledger", ledger)
-        rows[key] = s.tick(key, ms=base + offset).rows
+        ticks[key] = s.tick(key, ms=base + offset)
+    rows = {key: tick.rows for key, tick in ticks.items()}
 
     def live(key, outcome, item):
         return sum(1 for r in rows[key] if r.get("action") == "watchdog-liveness"
@@ -219,15 +220,19 @@ def l1_ledger_and_repeat(s):
         problems.append(f"17:40 sent {notices} watchdog notices, want 1")
     if second_scan is None or second_scan.get("livenessFlagged") != 0:
         problems.append(f"17:50 flagged {(second_scan or {}).get('livenessFlagged')} new, want 0")
-    if _deliveries(rows["l23-t2"], "watchdog-alert"):
+    notice, = ticks["l23-t1"].sent("liveness")
+    assert notice["destination"] == s.coord and sorted(notice["items"]) == [idle, nothread]
+    assert sorted(ticks["l23-t1"].saved["liveness"]) == [idle, nothread]
+    if ticks["l23-t2"].texts or any(_deliveries(rows["l23-t2"], kind) for kind in ("watchdog-alert", "liveness")):
         problems.append("17:50 sent a duplicate notice")
     escalations = len(_deliveries(rows["l23-t3"], "main-escalation"))
     if escalations != 1:
         problems.append(f"+2h1m made {escalations} Main escalations, want 1")
     if _deliveries(rows["l23-t4"], "main-escalation"):
         problems.append("+2h11m made a second Main escalation")
-    if live("l23-t5", "cleared", idle) != 1:
-        problems.append("the cleared idle row was not logged cleared")
+    for item in (idle, nothread):
+        if live("l23-t5", "cleared", item) != 1 or item in ticks["l23-t5"].saved["liveness"]:
+            problems.append(f"{item} must clear once and leave the saved flags")
     assert not problems, "; ".join(problems)
 
 

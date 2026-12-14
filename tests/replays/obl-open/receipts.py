@@ -4,13 +4,14 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from uuid import UUID
 
 from scratch import append_rows, iso, now_ms
 
 MIN = 60_000
 HOUR = 60 * MIN
 CAP = 8_000
-ALIAS = "00000000-0000-4000-8000-00000000a11a"
+ALIAS = str(UUID(int=0xA11A, version=4))  # Fixed synthetic destination for the alias check.
 BLOCKED = {"semantic-triage", "notify-coordinator-card", "watchdog-alert", "handle-watchdog-choice"}
 
 
