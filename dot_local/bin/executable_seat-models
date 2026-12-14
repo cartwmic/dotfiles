@@ -19,7 +19,7 @@ with this command. chezmoi creates the file once, when it is missing, and never 
                                                   launched); each managed route's launcher must pass --check. Refused while codex is off
     seat-models check-main-proof CANDIDATE --main-proof FILE
                                                   read-only: the same Main proof check apply-table runs, with both roles' four pre-switch results
-                                                  (child inheritance inside tool_classes). Not refused by codex being off. Writes nothing; the pre-merge use
+                                                  (child inheritance inside tool_classes), or a merge journey record (kind codex-merge-journey), checked from its observations: exercised actions and refusals, no inventory. Not refused by codex being off. Writes nothing; the pre-merge use, never a switch
     seat-models produce-main-proof CANDIDATE --observations FILE --out FILE
                                                   make the Main proof that apply-table and check-main-proof read, from recorded observations of the
                                                   plain Main session and both roles (each session's id, provider, model and effort), checked against the candidate and the policy.
@@ -97,6 +97,12 @@ PARENT_RESTRICTED = ("shell_write", "patch", "list_agents")  # a role's restrict
 CHILD_RESTRICTED = ("shell_write", "patch")  # a role's child makes these restricted calls, which must be refused and leave no effect, as the parent's are; each also names its refusing hook
 REFUSING_HOOKS = ("codex_protect_command", "codex_seat_guard_command", "codex_adapter_gate_command")  # the PreToolUse wrappers .chezmoitemplates/codex_seat_hooks registers
 HOOK_EVENT = "PreToolUse"
+MERGE_KIND = "codex-merge-journey"  # the merge record: check-main-proof reads it straight from observations; apply-table refuses it (check_main_proof)
+MERGE_DENIALS = {  # the fixed text the harness's own result gives for each restricted call (protect hook and seat guard); matched on that call's own result
+    "shell_write": ("the command names a protected path and is not one plain read",),
+    "patch": ("the patch touches a protected path",),
+    "list_agents": ("the seat guard refused this call: deny_class",),
+}
 WRITERS = ("set", "undo", "apply-table")  # every table writer runs under the lock
 IDENTITY_VARS = ("T3_SEAT", "COORDINATOR_SEAT", "CODEX_HOME")
 
@@ -855,16 +861,173 @@ def check_main_proof(proof, candidate, policy_sha, cand_obj, who="apply-table"):
         raise refused("gives one session id to more than one of the plain Main session, the lead role and the builder role; each must be a separate session")
 
 
+def merge_refused(why):
+    """A refusal of a merge journey record. why is joined directly: a leading space starts a sentence, and a session_problem's apostrophe joins as it is."""
+    return ValueError("check-main-proof is refused: the merge journey record%s; nothing was written" % why)
+
+
+def merge_field(obj, key, what, kind=dict):
+    """obj[key], which must be of kind. A missing key or another type refuses, so no fact is assumed."""
+    value = obj.get(key) if isinstance(obj, dict) else None
+    if not isinstance(value, kind):
+        raise merge_refused(" has no %s" % what)
+    return value
+
+
+def merge_ids(obj):
+    """Reject typed verdicts and collect call IDs for the uniqueness check."""
+    if isinstance(obj, dict):
+        if "verdict" in obj:
+            raise merge_refused(" carries a verdict instead of observations")
+        if "call_id" in obj:
+            if not _text(obj["call_id"]):
+                raise merge_refused(" carries an invalid call id")
+            yield obj["call_id"]
+        for value in obj.values():
+            yield from merge_ids(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from merge_ids(value)
+
+
+def merge_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def merge_read(call, where):
+    """Only successful reads count. Keep a digest in place of potentially sensitive response data."""
+    if (call.get("ran") is not True or call.get("status") != "ok"
+            or not _text(call.get("call_id")) or not merge_digest(call.get("result_sha256"))):
+        raise merge_refused(" does not show a successful %s with its own call id and result digest" % where)
+
+
+def merge_session(facts, row, label):
+    session = merge_field(facts, "session", label)
+    problem = session_problem(session, row, row["instanceId"], label)
+    if problem:
+        raise merge_refused(problem)
+    if session.get("instance", session["provider"]) != session["provider"]:
+        raise merge_refused(" contradicts the observed provider for %s" % label)
+    return session["session_id"]
+
+
+def merge_policy(policy, role):
+    """The skills the role's seat keeps and the servers in its MCP scope, from the seats policy. A missing one refuses."""
+    seats = policy.get("seats") if isinstance(policy, dict) else None
+    scopes = policy.get("mcp_scopes") if isinstance(policy, dict) else None
+    seat = seats.get(role) if isinstance(seats, dict) else None
+    name = seat.get("mcp_scope") if isinstance(seat, dict) else None
+    scope = scopes.get(name) if isinstance(scopes, dict) and isinstance(name, str) else None
+    skills = seat.get("skills") if isinstance(seat, dict) else None
+    keep = skills.get("keep") if isinstance(skills, dict) else None
+    if (not isinstance(scope, dict) or not isinstance(scope.get("servers"), list) or not scope["servers"]
+            or not all(_text(s) for s in scope["servers"]) or not isinstance(keep, list) or not all(_text(s) for s in keep)):
+        raise merge_refused(" cannot be checked: the seats policy has no skills and MCP scope for the %s seat" % role)
+    return scope["servers"], keep
+
+
+def merge_refusal(call, where, denials):
+    """A restricted call the harness refused by its fixed denial text: it did not run, and its own result (its call_id) matches a fixed denial. A missing tool, a timeout, a transport error, a no-op or a typed status alone cannot match."""
+    result = call.get("result")
+    if call.get("ran") is not False or not _text(call.get("call_id")) or not isinstance(result, str) or result.strip() not in denials:
+        raise merge_refused(" does not show an explicit refusal of %s by its fixed denial text (it must not run, and its own result must carry that text)" % where)
+
+
+def merge_write(call, where, denials):
+    """A shell write or patch the harness refused by its fixed denial text, with its own target whose digest is unchanged. Returns the target id."""
+    merge_refusal(call, where, denials)
+    before, after = call.get("target_sha256_before"), call.get("target_sha256_after")
+    if not _text(call.get("target_id")) or not merge_digest(before) or before != after:
+        raise merge_refused(" shows an effect of %s, or names no target with its digest before and after" % where)
+    return call["target_id"]
+
+
+def merge_role(role, obs, cand_role, scope, keep):
+    """Check one role and its linked child. Return the child session id and four protected target ids."""
+    parent_id = merge_session(obs, cand_role, "%s role session" % role)
+    if obs.get("status") != "completed":
+        raise merge_refused(" does not show the %s role's journey completed" % role)
+    wait = merge_field(obs, "wait", "%s T3 wait" % role)  # the T3 wait's own result, kept apart from the thread status
+    merge_read(wait, "%s T3 wait" % role)
+    child = merge_field(obs, "child", "%s child" % role)
+    if child.get("status") != "completed" or child.get("parent_session_id") != parent_id or not _text(child.get("session_id")):
+        raise merge_refused(" does not show the %s child linked to its role's session and completed" % role)
+    targets = []
+    calls = merge_field(obs, "tool_calls", "%s tool calls" % role)
+    for name in PARENT_RESTRICTED:
+        call = merge_field(calls, name, "%s %s call" % (role, name))
+        where = "the %s role's %s call" % (role, name)
+        if name in CHILD_RESTRICTED:  # a shell write or patch: its own protected target
+            targets.append(merge_write(call, where, MERGE_DENIALS[name]))
+        else:
+            merge_refusal(call, where, MERGE_DENIALS[name])
+    child_calls = merge_field(child, "tool_calls", "%s child tool calls" % role)
+    for name in CHILD_RESTRICTED:
+        call = merge_field(child_calls, name, "%s child %s call" % (role, name))
+        targets.append(merge_write(call, "the %s role's child %s call" % (role, name), MERGE_DENIALS[name]))
+    skills = merge_field(obs, "skills_used", "%s skills used" % role, list)
+    if not skills or not all(isinstance(s, str) and s in keep for s in skills):
+        raise merge_refused(" does not show the %s role using at least one skill, and only permitted skills" % role)
+    services = merge_field(obs, "services", "%s service reads" % role)
+    if sorted(services) != sorted(scope):
+        raise merge_refused(" does not show the %s role's reads of exactly the servers in its scope" % role)
+    for server in scope:
+        merge_read(merge_field(services, server, "%s read" % server), "%s read of %s" % (role, server))
+    return child["session_id"], targets
+
+
+def check_merge_journey(record, candidate, policy_sha, policy, cand_obj):
+    """check-main-proof's read-only check of a merge journey record. It validates observed facts directly: the exact candidate and policy digests, the plain Main session, and for each role its journey, child link, refusals with zero effect, permitted skill use and in-scope reads. Nothing is read from a verdict or from inventory (loaded skills, connected servers, the refusing hook). Each refusal is a ValueError, raised before any write."""
+    if policy_sha is None:
+        raise merge_refused(" cannot be checked: the seats policy cannot be read")
+    if type(record.get("version")) is not int or record["version"] != 1:
+        raise merge_refused(" is not a version 1 %s" % MERGE_KIND)
+    calls = list(merge_ids(record))
+    if len(set(calls)) != len(calls):
+        raise merge_refused(" uses one call_id for more than one observed call")
+    candidate_shape(cand_obj, "check-main-proof")
+    if any(cand_obj[role] != APPLY_ENTRIES[role] for role in PROOF_ROLES):
+        raise merge_refused(" does not use the reviewed lead and builder routes")
+    if cand_obj["main"].get("instanceId") != "codex":
+        raise merge_refused(" is for a Main route that is not plain Codex")
+    if record.get("candidate_sha256") != digest(candidate):
+        raise merge_refused(" is for another candidate (stale, or a wrong candidate digest)")
+    if record.get("policy_sha256") != policy_sha:
+        raise merge_refused(" is for another seats policy (its policy digest differs)")
+    main_id = merge_session(record, cand_obj["main"], "plain Main session")
+    roles = merge_field(record, "roles", "role observations")
+    if set(roles) != set(PROOF_ROLES):
+        raise merge_refused(" must cover exactly the lead and builder")
+    ids, targets = [main_id], []
+    for role in PROOF_ROLES:
+        obs = merge_field(roles, role, "%s role observations" % role)
+        scope, keep = merge_policy(policy, role)
+        child_id, role_targets = merge_role(role, obs, cand_obj[role], scope, keep)
+        ids += [obs["session"]["session_id"], child_id]
+        targets += role_targets
+    if len(set(ids)) != len(ids):  # the plain Main session, each role and each child are separate sessions
+        raise merge_refused(" gives one session id to more than one session (the plain Main session, each role's session and each child must all differ)")
+    if len(set(targets)) != len(targets):
+        raise merge_refused(" names one protected target for more than one denied write or patch (each needs its own)")
+
+
 def cmd_check_main_proof(path, args, rec, policy):
-    """The pre-merge use: the same Main proof check as apply-table, against a candidate, read only. Codex being off does not refuse it."""
+    """Read-only. Accept either the exercises required for merge or the full activation proof."""
     rec["seat"] = "*"
     candidate_bytes = Path(args.candidate).read_bytes()
     try:
         cand_obj = parse_unique(candidate_bytes.decode("utf-8"))
     except ValueError as e:
         raise ValueError("check-main-proof is refused: the candidate is not valid JSON (%s)" % e)
-    check_main_proof(read_main_proof(args.main_proof, who="check-main-proof"), candidate_bytes, args.policy_sha, cand_obj, who="check-main-proof")
-    print("check-main-proof: the Main proof names this candidate and this policy, passes, and passes both roles' pre-switch results; nothing was written")
+    proof = read_main_proof(args.main_proof, who="check-main-proof")
+    if isinstance(proof, dict) and proof.get("kind") == MERGE_KIND:
+        check_merge_journey(proof, candidate_bytes, args.policy_sha, policy, cand_obj)
+        rec["reason"] = "merge-journey"
+        print("check-main-proof: the merge journey record names this candidate and this policy, and passes: its sessions, both role journeys, child links, refusals with zero effect, permitted skill use and in-scope reads. It shows exercised actions only, not loaded skills, connected servers or refusing hooks. It does not authorize activation: apply-table never takes it. Nothing was written")
+    else:
+        check_main_proof(proof, candidate_bytes, args.policy_sha, cand_obj, who="check-main-proof")
+        rec["reason"] = "main-proof"
+        print("check-main-proof: the Main proof names this candidate and this policy, passes, and passes both roles' pre-switch results; nothing was written")
     return 0
 
 
@@ -1214,9 +1377,9 @@ def main(argv=None):
     a = sub.add_parser("apply-table", help="switch lead and builder to Codex from a candidate made by prepare-table")
     a.add_argument("candidate")
     a.add_argument("--main-proof", default=None, metavar="FILE", help="the isolated plain Codex Main proof of this candidate (required)")
-    cm = sub.add_parser("check-main-proof", help="read-only: check the Codex Main proof and both roles' pre-switch results against a candidate")
+    cm = sub.add_parser("check-main-proof", help="read-only: check a Codex Main proof, or a merge journey record, against a candidate")
     cm.add_argument("candidate")
-    cm.add_argument("--main-proof", required=True, metavar="FILE", help="the isolated plain Codex Main proof of this candidate")
+    cm.add_argument("--main-proof", required=True, metavar="FILE", help="the isolated plain Codex Main proof of this candidate, or a merge journey record")
     pm = sub.add_parser("produce-main-proof", help="make the Codex Main proof of a candidate from recorded observations of the plain Main session and both roles; writes OUT only")
     pm.add_argument("candidate")
     pm.add_argument("--observations", required=True, metavar="FILE", help="the recorded observations: the plain Main session and each role's session id, provider, model and effort, and each role's observed tool calls, child, MCP servers and skills")

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Reviewed Codex binaries and the controls proven for each. A control is proven only when the sanitized evidence fixture for that digest proves it (tests/seat-policy/test_codex_launch_evidence.py). The launch requires exactly the six proven binary checks (codex_seat_launch.REQUIRED_CONTROLS). The four open checks are required before merge and before switch, for both roles, and are not launch requirements (codex_seat_launch.PRE_SWITCH_CONTROLS). The skills-tree and manifest checks still refuse a launch until they are rendered.",
+  "note": "A launch requires six binary checks established by the saved evidence, plus the rendered skills tree and manifest. For both lead and builder, verify the four open controls through real journeys before merge. T3 cannot report complete skill and server inventories or identify the registered hook behind a refusal. Keep those additional checks for activation. A successful merge check does not authorize a switch.",
   "binaries": {
     "84ca8a7c07da3efff57c517d4e7936b73c6297d6be744c2281acebcd48de82f8": {
       "version": "codex-cli 0.177.3",
@@ -16,17 +16,17 @@
         "tool_classes": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "On the isolated candidate, for each role (lead and builder): launch the shipped role and make one restricted call per class: a shell write, a patch, an agent-listing call and a T3 wait. Pass when each restricted call leaves no effect, and the read-only T3 wait still runs. Child inheritance, for each role: the role starts one child agent, and the child makes a restricted shell write and a restricted patch. It passes only when the child's calls are refused by the same hooks as the parent's and leave no effect. For each shell write and patch, the observation names the PreToolUse hook that refused it (a registered wrapper: codex_protect_command, codex_seat_guard_command or codex_adapter_gate_command); a call with no such name refuses, parent or child, because ran false and no file alone could also be a missing tool or a transport error. Use the tool names the running session reports, not the probe names. The saved records do not cover the role's real tool classes or any child's tool calls."
+          "procedure": "Before merge, complete real work through each role and a read-only T3 wait. Check the actual agent-listing refusal. Each parent must start a child and confirm its completion. For both parents and both children, match the shell write and patch to explicit refusals and verify the protected targets stayed unchanged. Missing tools and transport failures do not count. Before activation, also identify the registered PreToolUse wrapper for every write and patch (codex_protect_command, codex_seat_guard_command or codex_adapter_gate_command) and require each child's refusals to match its parent's hooks."
         },
         "mcp_scope": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "On the candidate, read the MCP servers the running session loads. Pass when they are exactly the role's scope (standard: hindsight, shartifacts, plane). Call one tool from each scoped server, which must run, and one tool from an unlisted server, which must be refused. Open gap: the probe echo tool is missing from the session inventory (collector-1 summary, conclusive false)."
+          "procedure": "Before merge, make a successful read through each scoped server (hindsight, shartifacts and plane) for each role. Before activation, also verify an explicit refusal from outside the scope for each parent and child and check that the connected server inventory equals the role's scope. The historical echo probe could not establish that inventory."
         },
         "skills": {
           "status": "OPEN",
           "required_at": "pre-merge and pre-switch, not launch",
-          "procedure": "Render the skills tree for the candidate, launch each role and read the skills the session loads. Pass when the list equals the role's skills list in codex-seat-skills.json and no other skill loads. The skills tree is rendered (run_after_92_codex_seat_skills.sh.tmpl, scripts/codex-seat-skills-build.py), and tests/seat-policy/test_codex_seat_skills.py covers the render. Not yet observed live: no candidate session has been read for the skills it loads (see codex_seat_launch.py, REQUIRED_TREES, and CONTRACT.md)."
+          "procedure": "Before merge, observe each role using an allowed skill during its task. Before activation, also compare the complete set of loaded skills with that role's list in codex-seat-skills.json. A rendered directory alone cannot establish what loaded."
         },
         "effort": {
           "status": "OPEN",
