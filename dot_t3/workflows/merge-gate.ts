@@ -30,7 +30,7 @@ import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/s
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
-import { acceptReviews, readTriageEvidence } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, checkCleanJobs, readTriageEvidence } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -490,7 +490,7 @@ function untrustedPatchBlock(patch: string): string {
  * the PR is from its own repository: GitHub says `isCrossRepository` is false and its head repository is the base repository (a fork is `ineligible`; a source GitHub does not name is `incomplete`);
  * that repository is public by GitHub's own answer, read before the patch and again after it;
  * the file list is present and not empty, and its count is the PR's changed-file count;
- * the patch is one pinned compare from the PR's base tip to the reviewed head, and that compare's merge base is the reviewed base. A base branch that has moved on still passes; a different merge base does not;
+ * the patch is one pinned compare from the PR's base tip to the reviewed head, and that compare's merge base is the reviewed base. Both the base tip and the merge base must equal the reviewed base.
  * the patch is whole text (see patchFileCounts) and its files and line counts are the PR's file stats. There is no size bound: the whole patch is sent, or the PR is refused;
  * the PR's head, base tip and source are the same after the patch is read as before.
  * `delivered` is the file stats and then the untrusted block of the whole patch. `bytes` and `sha256` are the patch as GitHub sent it, untrimmed. Never throws; every reason is a fixed string.
@@ -1061,6 +1061,15 @@ workflow(
           const evidence = record?.triage ? await readTriageEvidence(record, "completed", readReviewJobs, sha256Text) : undefined;
           const valid = validateChangeRecord(record, prInfo.head, evidence, bar);
           if (!valid.ok) return fail(valid.reason);
+          if (!isSha40(record.baseSha)) {
+            const reason = "the change record names no reviewed base and head";
+            appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, outcome: "incomplete", patch: "refused: " + reason });
+            return fail(reason);
+          }
+          if (!record.triage?.dispositions?.length) {
+            const jobs = await checkCleanJobs(record, "completed", readReviewJobs, sha256Text);
+            if (!jobs.ok) return fail(jobs.reason);
+          }
           // Only a kit run checked here can add kit details to the public summary.
           delete record.kitRun;
           delete record.kitReviewer;
@@ -1105,7 +1114,7 @@ workflow(
       }),
     );
     if (!rec.ok) {
-      return yield* blockWith("change-record", rec.reason);
+      return yield* blockWith(rec.reason === "the change record names no reviewed base and head" ? "plan-check-incomplete" : "change-record", rec.reason);
     }
     const record = JSON.parse(rec.json) as Record<string, any>;
 

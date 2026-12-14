@@ -279,7 +279,21 @@ function matchJobOrigin(input: unknown, sha256: (text: string) => string, triage
     if (rounds.length !== target.round || !(time(pin.endedAt) <= start)) return refuse("wrong review round or stale commit");
     if (!plain(result) || result.verdict !== "pass" || result.failed || result.invalidDeferral
         || (adopt ? result.findings !== "" : !Array.isArray(result.findings) || result.findings.length !== 0)
-        || !Array.isArray(result.deferrals) || result.deferrals.length !== 0) return refuse("no clean structured review vote");
+        || !Array.isArray(result.deferrals)) return refuse("no clean structured review vote");
+    if (result.deferrals.length) {
+      const checks = journal.steps.filter((s: any) => s?.name === "check-review-deferrals" + suffix);
+      const check = checks[0];
+      if (checks.length !== 1 || check.kind !== "step" || check.status !== "completed"
+          || !(end <= time(check.startedAt))) return refuse("missing deferral check for this review");
+      let checked;
+      try { checked = JSON.parse(check.result.json); } catch { return refuse("unreadable deferral check"); }
+      const votes = Array.isArray(checked?.reviews) ? checked.reviews.filter((v: any) => v?.name === a.reviewer) : [];
+      const vote = votes[0];
+      if (!Array.isArray(checked?.unverified) || checked.unverified.length || votes.length !== 1
+          || vote.verdict !== "pass" || vote.failed !== false || vote.invalidDeferral
+          || vote.voteSource?.stage !== step.name || vote.voteSource.threadId !== step.threadId
+          || vote.voteSource.output_sha256 !== a.output_sha256) return refuse("deferrals were not verified for this vote");
+    }
   } else {
     const built = a.fixRounds === 0 ? /^implement(?:-slice-.+)?$/.test(a.stage)
       : a.stage === "fix-gaps" + suffix || a.stage === "fix-review" + suffix;
@@ -393,6 +407,29 @@ export function resolveReviewVotes(
   return { ok: true, reason: "recorded review votes match the workflow journal", origins };
 }
 
+// Called after structural validation. The completed reader requires the
+// independent tree recorded by the writer after resolving the reviewed commit.
+export function checkCleanJobs(
+  r: any, phase: "write" | "completed", read: (workflow: string, stages: string[]) => Promise<any>,
+  sha256: (text: string) => string,
+): Promise<{ ok: boolean; reason: string }> {
+  return (async () => {
+    if (!exactText(r.workflowId) || !Array.isArray(r.reviews) || !r.reviews.every((v: any) => exactText(v?.voteSource?.stage))) {
+      return refuse("missing native review job pins");
+    }
+    const data = await read(r.workflowId, r.reviews.map((v: any) => v.voteSource.stage));
+    if (!data?.ok) return refuse(data?.reason || "execution-failure: review job read failed");
+    const target = { run: r.name, workflow: r.workflowId, head: r.head, tree: r.tree, base: r.baseSha, round: r.reviewRound };
+    if (phase === "completed") {
+      const writes = data.journal.steps.filter((s: any) => s.name === "write-change-record");
+      const write = writes[0];
+      if (writes.length !== 1 || write.kind !== "step" || write.status !== "completed"
+          || write.result?.ok !== true || write.result.tree !== target.tree) return refuse("the recorded tree differs from the writer's tree");
+    }
+    return resolveReviewVotes(r, target, data, data.familyByModel, phase, sha256);
+  })().catch(() => refuse("execution-failure: could not resolve clean review jobs"));
+}
+
 // Only the current proposal goes to each new thread. A vote binds the exact
 // target and every proposed answer, including private reasons and scope.
 export function triagePacket(r: any): string {
@@ -423,7 +460,7 @@ export function readTriageEvidence(
     const judges = r.expectedReviewers.slice(0, 2);
     const stages = [proposal, ...judges.map((name: string) => "confirm-r" + r.reviewRound + "-" + name)];
     const data = await read(r.workflowId, stages);
-    if (!data?.ok) return;
+    if (!data?.ok) return { readFailure: data?.reason || "execution-failure: review job read failed" };
     const { journal, reads } = data;
     const { run, reviewers, steps } = journal;
     if (run.runId !== r.workflowId || run.workflow !== "change" || reads.length !== stages.length
@@ -446,8 +483,8 @@ export function readTriageEvidence(
           : !(Date.parse(step.endedAt) <= Date.parse(pins[0].startedAt))) return;
       const assignment = { ...target, stage, attempt: step.attempts, fixRounds: r.reviewFixRounds,
         output_sha256: sha256(JSON.stringify(step.result)), role: i ? "judge" : "builder", blind: i > 0 };
-      const familyByModel = [...new Set<string>(threadRead.recentRuns.map((j: any) => j.executedModel))]
-        .map((executedModel) => ({ executedModel, family: /^(claude|gemini|gpt)-/.exec(executedModel)?.[1] }));
+      if (i > 0 && (threadRead.thread?.runCount !== 1 || threadRead.recentRuns?.length !== 1)) return;
+      const familyByModel = data.familyByModel;
       const match = matchJobOrigin({ target, assignment, journal, threadRead, familyByModel }, sha256, true);
       if (!match.ok || !match.origin) return;
       origins.push(match.origin);
@@ -469,13 +506,14 @@ export function readTriageEvidence(
       }
     }
     return { target, builder: origins[0], judges: origins.slice(1), confirmations };
-  })().catch(() => undefined);
+  })().catch(() => ({ readFailure: "execution-failure: could not resolve the review jobs" }));
 }
 
 function confirmationProblem(r: any, proposals: any[], evidence: unknown, bar: unknown): string | null {
   const ev = plain(evidence);
   const issue = (reason: string, proposal = proposals[0]) => `unconfirmed ${proposal.outcome}: ${reason}`;
   if (!ev) return issue("no host-resolved evidence");
+  if (ev.readFailure) return ev.readFailure;
   const t = plain(ev.target);
   if (!t || t.run !== r.name || typeof t.head !== "string" || t.head.toLowerCase() !== r.head.toLowerCase() || t.round !== r.reviewRound) {
     return issue("the evidence is for another run, head or round");

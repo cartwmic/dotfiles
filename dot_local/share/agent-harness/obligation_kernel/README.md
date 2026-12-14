@@ -4,8 +4,8 @@ A pure library (`kernel.ts`) and a command-line entry (`cli.ts`) that decide whe
 
 ## Callers
 
-- Callers: none yet. The native `change` and `merge-gate` workflows (`dot_t3/workflows/change.ts`, `merge-gate.ts`) do not call this library. They are not wired in this change, so no merge is decided by it.
-- The `obl` command (`dot_local/bin/executable_obl`) is the only caller. It runs the installed `cli.ts` with `node --experimental-strip-types`.
+- The native change workflow uses the installed `obl` command to record open work, waits, answers and terminal outcomes. The suite receipt wrapper runs `proof_run.py` on the isolated worker.
+- The `obl` command runs the installed `cli.ts` with Node. The merge gate does not yet evaluate the full obligation set.
 - The shared container checks in `validate.ts` are run by the CLI before any evaluation. Nothing else imports them yet.
 - Install: personal profile only. The root `.chezmoiignore` block "The obligation kernel" and the `docs/profiles.md` row gate the folder and the command. `chezmoi managed` lists both on personal and neither on axon-work-computer.
 
@@ -88,4 +88,4 @@ Each call appends one JSON line to `$OBL_LOG`, falling back to `$XDG_STATE_HOME/
 
 ## Way back
 
-Nothing calls the kernel yet, so reverting the install commit removes its only effect on the personal host. The kernel commits and the install commit are separate, so a revert can take either one.
+Revert the workflow callers before removing the installed command. Keep existing evidence files intact.

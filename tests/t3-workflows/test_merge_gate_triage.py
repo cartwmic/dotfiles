@@ -45,6 +45,7 @@ PRELUDE_JS = r"""
 const SHARED_PR = 'https://github.com/cartwmic/dotfiles/pull/7';
 const marker = '--- private reasons (not for notices) ---';
 const gate = async (rec, answer, prUrl = SHARED_PR, existingFile = undefined) => {
+  if (rec.workflowId === 'recorded-triage' && !rec.triage) rec = cleanGateInput(rec, {});
   // Only the existing gamma fixture needs a stand-in journal. Writer scenarios
   // read the original writer record and journal in the same harness.
   if (rec.workflowId === 'recorded-triage' && rec.triage && !recordedRuns.has(rec.workflowId)) {

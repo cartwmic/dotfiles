@@ -52,7 +52,7 @@ import type { SuiteReference } from "../../.local/share/agent-harness/workflow_c
 import { checkSuiteProof, runSuiteProof, suiteBudgetMs, suiteOverrun, suiteRoute } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
-import { acceptReviews, readTriageEvidence, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, checkCleanJobs, readTriageEvidence, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { ObligationRecord } from "../../.local/share/agent-harness/workflow_clients/obligations.ts";
@@ -763,6 +763,7 @@ interface PlaneClaim {
  * is the key: two runs with one name, or one that reclaims an item from another, cannot touch each other's file, and a run id with no file (a historical run, a call after `finish`) is a no-op for `onEnd`.
  */
 interface RunState {
+  obligationOpen?: boolean;
   claim: PlaneClaim | null;
 }
 function runStatePath(t3RunId: string): string {
@@ -794,8 +795,8 @@ function readRunState(t3RunId: string): RunState | null {
     return null;
   }
   try {
-    const c = (JSON.parse(text) as { claim?: Partial<PlaneClaim> | null }).claim;
-    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns } } : { claim: null };
+    const { claim: c, obligationOpen } = JSON.parse(text) as Partial<RunState>;
+    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns }, obligationOpen: obligationOpen === true } : { claim: null };
   } catch {
     return { claim: null };
   }
@@ -852,6 +853,11 @@ async function endCancelled(payload: { name: string; planeItem?: string; notifyT
     if (!state) return;
     const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${end.reason ? `: ${end.reason}` : ""}` };
     try {
+      if (state.obligationOpen) {
+        const closed = await appendObligation(t3RunId, "obligation-terminal", { id: "run:" + t3RunId, event: "terminal" });
+        safeLog(payload.name, "obligation-terminal", closed.ok ? "pass" : "execution-failure", undefined,
+          { t3_run: t3RunId, action_id: closed.actionId, reason: closed.reason });
+      }
       if (state.claim) await closePlaneClaim(payload.name, state.claim, cancelled, true);
       const thread = readThreadId(payload.notifyThreadId);
       await sendRunEndNotice(runCommand, "change", { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
@@ -1198,6 +1204,7 @@ workflow(
     // The Plane claim of this run, set by the `plane-start` step (a replay sets it again from the journaled result). Every way out passes `finish`, which closes the claim: a run that does not complete puts
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
     let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
+    let obligationOpen = false;
     let planeClosed = false;
     const closePlane = (result: ChangeResult) =>
       Effect.gen(function* () {
@@ -1240,6 +1247,12 @@ workflow(
       });
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
+        if (obligationOpen) {
+          const closed = yield* journalObligation("obligation-terminal", { event: "terminal" });
+          if (!closed.ok) result = { ...result, outcome: "execution-failure",
+            summary: "Could not close the open work record (" + closed.reason + "). Original outcome: " + result.outcome };
+          obligationOpen = false;
+        }
         if (!usageTotalLogged) {
           usageTotalLogged = true;
           yield* step(
@@ -1508,6 +1521,10 @@ workflow(
           const evidence = prior.triage ? yield* Effect.promise(() => readTriageEvidence(prior, "completed", readReviewJobs, sha256Text)) : undefined;
           const accepted = acceptReviews(prior, evidence, bar); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
           if (!accepted.ok) return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${accepted.reason}`);
+          if (!prior.triage?.dispositions?.length) {
+            const jobs = yield* Effect.promise(() => checkCleanJobs(prior, "completed", readReviewJobs, sha256Text));
+            if (!jobs.ok) return fail("adopt-failed", "priorRecord review jobs: " + jobs.reason);
+          }
           let slotReal = "";
           try {
             slotReal = fs.realpathSync(changeRecordPath(name));
@@ -1841,6 +1858,8 @@ workflow(
       waiting_on: null, next_check_by: null, plane_item: planeItem.toUpperCase(),
     });
     if (!opened.ok) return yield* endWith("execution-failure", `Could not confirm the open record (${opened.reason}). Nothing was built.`);
+    obligationOpen = true;
+    writeRunState(t3RunId, { claim: planeClaim, obligationOpen }, payload.name);
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
     // Declared outside the isAdopt split so the adopt path and the plan-and-build path share one set of outputs (the proof loop reads them).
@@ -3437,7 +3456,7 @@ workflow(
           }),
         },
         Effect.gen(function* () {
-          // Recheck the target after check-in. Untracked build caches are allowed.
+          // Recheck the target after check-in. The shell path allows untracked build caches. A suite receipt also requires a clean checkout.
           return yield* Effect.promise(async () => {
             const { diffStat } = proof;
             const rowExtra: Record<string, unknown> = { timeout_ms: verifyTimeoutMs };
@@ -4127,7 +4146,7 @@ workflow(
       }
       const written = yield* step(
         "write-change-record",
-        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String) }) },
         Effect.gen(function* () {
           const refusePins = (reason: string) => {
             appendStageLog(payload.name, "change-record", "refused", undefined, { reason: reason.slice(0, 300) });
@@ -4210,6 +4229,10 @@ workflow(
             appendStageLog(payload.name, "change-record", "refused", undefined, { reason: accepted.reason.slice(0, 300) });
             return { ok: false, path: "", detail: `review evidence refused: ${accepted.reason}`.slice(0, 300) };
           }
+          if (!record.triage) {
+            const jobs = yield* Effect.promise(() => checkCleanJobs(record, "write", readReviewJobs, sha256Text));
+            if (!jobs.ok) return refusePins(jobs.reason);
+          }
           try {
             fs.mkdirSync(path.dirname(file), { recursive: true });
             const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -4223,7 +4246,7 @@ workflow(
               intent_sha: inlineIntentSha,
               ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
             });
-            return { ok: true, path: file, detail: "written" };
+            return { ok: true, path: file, detail: "written", tree };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
             return { ok: false, path: "", detail: String(err).slice(0, 200) };

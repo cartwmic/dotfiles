@@ -622,8 +622,8 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS ok' }],
-    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', ...over };
+  const rec = cleanGateInput({ schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS ok' }],
+    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12' }, over);
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;
 }
@@ -1575,7 +1575,7 @@ const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearT
 globals.__loadHarnessFile = (rel) => {
   const mod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness', rel), globals);
   if (rel !== 'workflow_clients/review-jobs.ts') return mod;
-  return { ...mod, readReviewJobs: async (id, stages) => stages.some((stage) => stage.startsWith('confirm-r'))
+  return { ...mod, readReviewJobs: async (id, stages) => stages.some((stage) => stage.startsWith('confirm-r') || stage.startsWith('diff-review-'))
     ? fixtureJobs(mod, id, stages) : mod.readReviewJobs(id, stages) };
 };
 
@@ -1611,6 +1611,7 @@ function run(name, payload) {
 // The answers classify fixture facts. They confer no authority on any real commit.
 const recordedReadings = [
   {
+    "provider": "seat-reviewer",
     "model": "claude-opus-5-5",
     "source_sha256": "076ed18d23a04a8fedcd787161705f3ad69be31f07595c66eb42d46d9b4edbdc",
     "answers": {
@@ -1637,6 +1638,7 @@ const recordedReadings = [
     }
   },
   {
+    "provider": "antigravity",
     "model": "gemini-4-neon-medium",
     "source_sha256": "94d5263dd0be447d8d7b39a9443c93b4a76d71f4229f04123b25b4137778b680",
     "answers": {
@@ -1704,16 +1706,74 @@ function saveTriageRun(workflow, journal, outcomes) {
   }
   recordedRuns.set(workflow, { name: packet.run, steps, threads });
 }
+// Translate the existing decoded calls to the server's job shape. The provider
+// bindings below come from the same recorded host jobs as the fixture readings.
+function saveCleanRun(workflow, runName, journal, outcomes) {
+  const at = (n) => new Date(Date.UTC(2026, 11, 14, 0, 0, n)).toISOString();
+  const steps = Object.entries(journal).map(([name, result]) => ({
+    name, result, kind: 'step', status: 'completed', attempts: 1, startedAt: at(0), endedAt: at(1),
+  }));
+  const seats = JSON.parse(journal['load-seat-models'].json);
+  const threads = {};
+  let n = 2;
+  for (const [name, response] of Object.entries(outcomes)) {
+    if (!name.startsWith('diff-review-') || response.outcome !== 'done') continue;
+    const seat = seats.reviewers.find((r) => name === 'diff-review-' + r.name || name.startsWith('diff-review-' + r.name + '-f'));
+    const threadId = response.thread.threadId;
+    const providerInstanceId = seat.instanceId;
+    const executedModel = recordedReadings.find((v) => v.provider === providerInstanceId)?.model;
+    const startedAt = at(n++), endedAt = at(n++);
+    steps.push({ name, threadId, kind: 'agent', status: 'completed', attempts: 1, startedAt, endedAt, result: response.value });
+    threads[name] = { thread: { threadId, providerInstanceId, runCount: 1 },
+      recentRuns: [{ runId: workflow + '-' + threadId, status: 'completed', providerInstanceId, executedModel, startedAt, completedAt: endedAt }] };
+  }
+  for (const step of steps) {
+    if (step.name.startsWith('check-review-deferrals')) {
+      step.startedAt = at(n++); step.endedAt = at(n++);
+    }
+  }
+  recordedRuns.set(workflow, { name: runName, steps, threads });
+}
+
+// Gate-only scenarios already supply explicit votes. Keep overrides out of the
+// source journal so a changed verdict or a missing pin cannot repair itself.
+function cleanGateInput(defaults, over) {
+  const workflowId = 'fixture-' + recordedRuns.size;
+  const { head, baseSha, reviewSource, tree } = { reviewSource: { kind: 'full' }, tree: 'c'.repeat(40), ...defaults, ...over };
+  const adopted = reviewSource?.kind === 'adopt';
+  const reviewers = defaults.expectedReviewers.map((name, i) => ({ name, instanceId: seatModels.reviewers[i % seatModels.reviewers.length].instanceId }));
+  const journal = { 'load-seat-models': { ok: true, json: JSON.stringify({ reviewers }) },
+    'write-change-record': { ok: true, tree } };
+  if (adopted) journal['check-adopt-preconditions'] = { ok: true, baseSha, pinnedHead: head };
+  else {
+    journal['check-worktree-preconditions'] = { ok: true, baseSha };
+    journal['commit-work'] = { ok: true, head };
+  }
+  const outcomes = {};
+  const reviews = defaults.reviews.map((v) => {
+    const stage = 'diff-review-' + v.name, threadId = workflowId + '-' + v.name;
+    const value = { verdict: v.verdict, findings: adopted ? v.findings.join('\\n') : v.findings, notes: v.notes || '', deferrals: [] };
+    outcomes[stage] = { outcome: 'done', value, thread: { threadId } };
+    return { ...v, notes: value.notes, voteSource: { stage, threadId, output_sha256: sha256(JSON.stringify(value)) } };
+  });
+  saveCleanRun(workflowId, defaults.name, journal, outcomes);
+  return { ...defaults, workflowId, tree, reviewSource, reviews, reviewFixRounds: 0, fixRounds: 0, ...over };
+}
 function fixtureJobs(module, workflow, stages) {
   const writing = curWorkflow === 'change' && workflow === curRunId;
-  if (writing) saveTriageRun(workflow, script.journal, script.agentOutcomes);
+  if (writing) {
+    const journal = { ...script.replayJournal, ...script.journal };
+    const outcomes = { ...script.agentReplay, ...script.agentOutcomes };
+    if (stages.some((s) => s.startsWith('confirm-r'))) saveTriageRun(workflow, journal, outcomes);
+    else saveCleanRun(workflow, null, journal, outcomes);
+  }
   const saved = recordedRuns.get(workflow);
   if (!saved) return { ok: false, reason: 'No recorded run' };
   const run = { runId: workflow, workflow: 'change', status: writing ? 'running' : 'completed',
     result: writing ? null : { name: saved.name, outcome: 'completed' } };
   const plan = module.planReviewReads(JSON.stringify({ run, steps: saved.steps }), workflow, stages);
   if (!plan.ok) return plan;
-  return { ok: true, journal: plan.journal, reads: stages.map((stage) => ({ stage, threadRead: saved.threads[stage] })) };
+  return { ok: true, familyByModel: module.executedFamilies(), journal: plan.journal, reads: stages.map((stage) => ({ stage, threadRead: saved.threads[stage] })) };
 }
 
 let runIdSeq = 0;
@@ -1730,6 +1790,12 @@ async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
   curRunId = runId;
   try {
     const result = await runEffectSync(wf.body(payload, { id: runId }));
+    if (name === 'change' && result.outcome === 'completed' && recordedRuns.has(runId)) {
+      const saved = recordedRuns.get(runId);
+      saved.name = result.name;
+      if (script.journal['write-change-record']) saved.steps.push({ name: 'write-change-record', kind: 'step',
+        status: 'completed', result: script.journal['write-change-record'] });
+    }
     return { result, calls: agentCalls.slice(from), runId };
   } finally { curWorkflow = ''; curRunId = ''; }
 }

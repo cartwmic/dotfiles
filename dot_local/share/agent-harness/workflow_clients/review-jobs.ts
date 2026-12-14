@@ -34,8 +34,18 @@ export type ThreadRead = {
   recentRuns: Array<Record<string, unknown>>;
 };
 
+// Host-observed execution identities. A request or a prefix is never an alias
+// for an executed model. Unknown models require independent verification.
+export function executedFamilies() {
+  return [
+    { executedModel: "claude-haiku-5-5", family: "claude" },
+    { executedModel: "gemini-4-neon-medium", family: "gemini" },
+    { executedModel: "claude-opus-5-5", family: "claude" },
+  ];
+}
+
 export type ReviewJobsResult =
-  | { ok: true; journal: ReviewJournal; reads: Array<{ stage: string; threadRead: ThreadRead }> }
+  | { ok: true; familyByModel: ReturnType<typeof executedFamilies>; journal: ReviewJournal; reads: Array<{ stage: string; threadRead: ThreadRead }> }
   | { ok: false; reason: string };
 
 type Refusal = { ok: false; reason: string };
@@ -46,7 +56,7 @@ type Issued = { sessionId: string; token: unknown; subject: unknown; scopes: unk
 type McpReply = { session: string | undefined; result: Record<string, unknown> | null };
 
 export function readReviewJobs(workflowId: string, stages: string[]): Promise<ReviewJobsResult> {
-  return readJobs(workflowId, stages).catch(() => refuse("review job read failed"));
+  return readJobs(workflowId, stages).catch(() => readFailure("review job read failed"));
 }
 
 async function readJobs(workflowId: string, stages: string[]): Promise<ReviewJobsResult> {
@@ -56,7 +66,7 @@ async function readJobs(workflowId: string, stages: string[]): Promise<ReviewJob
   }
   const baseDir = process.env.T3CODE_HOME ? resolve(process.env.T3CODE_HOME) : join(homedir(), ".t3");
   const port = await localServerPort(baseDir);
-  if (port === null) return refuse("T3 server runtime does not belong to this workflow process");
+  if (port === null) return readFailure("T3 server runtime does not belong to this workflow process");
 
   const journalOut = await runT3(["workflow", "show", workflowId, "--json"], baseDir, CLI_JOURNAL_OUTPUT_BYTES);
   const plan = planReviewReads(journalOut, workflowId, stages);
@@ -68,20 +78,20 @@ async function readJobs(workflowId: string, stages: string[]): Promise<ReviewJob
     CLI_SMALL_OUTPUT_BYTES,
   );
   const issued = parseIssued(issuedOut);
-  if (!issued) return refuse("could not issue a read session");
+  if (!issued) return readFailure("could not issue a read session");
   const readOnly =
     issued.subject === READ_SUBJECT && Array.isArray(issued.scopes) && issued.scopes.length === 1 && issued.scopes[0] === READ_SCOPE;
 
   let result: ReviewJobsResult;
   let revoked = false;
   try {
-    result = readOnly ? await readThreads(port, issued.token, plan) : refuse("issued session is not read-only");
+    result = readOnly ? await readThreads(port, issued.token, plan) : readFailure("issued session is not read-only");
   } catch {
-    result = refuse("thread read failed");
+    result = readFailure("thread read failed");
   } finally {
     revoked = await revokeSession(baseDir, issued.sessionId);
   }
-  if (!revoked) return refuse("read session revocation not confirmed");
+  if (!revoked) return readFailure("read session revocation not confirmed");
   return result;
 }
 
@@ -108,7 +118,7 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
   const parsed = raw === null ? undefined : parseJson(raw);
   const run = isRecord(parsed) ? parsed.run : undefined;
   const rawSteps = isRecord(parsed) ? parsed.steps : undefined;
-  if (!isRecord(run) || !Array.isArray(rawSteps)) return refuse("workflow journal is unreadable");
+  if (!isRecord(run) || !Array.isArray(rawSteps)) return readFailure("workflow journal is unreadable");
   if (run.runId !== workflowId || run.workflow !== "change") return refuse("workflow is not the exact change run");
   if (typeof run.status !== "string" || (run.result != null && !isRecord(run.result))) return refuse("workflow result is malformed");
 
@@ -119,8 +129,9 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
     const requested = typeof step.name === "string" && wanted.has(step.name);
     if (requested && step.environmentId != null) return refuse("review step ran in another environment");
     const pinned = typeof step.name === "string" && /^(?:check-(?:worktree|adopt)-preconditions|commit-work(?:-f[1-9][0-9]*)?)$/.test(step.name);
-    const packet = typeof step.name === "string" && /^pin-triage-r[1-9][0-9]*$/.test(step.name);
-    if (packet && step.environmentId != null) return refuse("triage packet is not local");
+    const packet = step.name === "write-change-record" || typeof step.name === "string"
+      && /^(?:pin-triage-r[1-9][0-9]*|check-review-deferrals(?:-f[1-9][0-9]*)?)$/.test(step.name);
+    if (packet && step.environmentId != null) return refuse("review evidence step is not local");
     const pin = pinned && isRecord(step.result) ? step.result : null;
     steps.push({
       name: step.name,
@@ -240,7 +251,7 @@ async function revokeSession(baseDir: string, sessionId: string): Promise<boolea
 
 // The documented sequence on one session: initialize, initialized, then one t3_thread_read per stage thread.
 async function readThreads(port: number, token: unknown, plan: PlanOk): Promise<ReviewJobsResult> {
-  if (!exactText(token)) return refuse("issued session has no token");
+  if (!exactText(token)) return readFailure("issued session has no token");
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
   const init = await postMcp(port, headers, {
     jsonrpc: "2.0",
@@ -249,11 +260,11 @@ async function readThreads(port: number, token: unknown, plan: PlanOk): Promise<
     params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "review-jobs", version: "1" } },
   });
   const protocolVersion = init?.result?.protocolVersion;
-  if (!init || typeof protocolVersion !== "string") return refuse("T3 read session did not start");
+  if (!init || typeof protocolVersion !== "string") return readFailure("T3 read session did not start");
   if (init.session !== undefined) headers["Mcp-Session-Id"] = init.session;
   headers["MCP-Protocol-Version"] = protocolVersion;
   if (!(await postMcp(port, headers, { jsonrpc: "2.0", method: "notifications/initialized", params: {} }))) {
-    return refuse("T3 read session did not initialize");
+    return readFailure("T3 read session did not initialize");
   }
 
   const reads: Array<{ stage: string; threadRead: ThreadRead }> = [];
@@ -266,14 +277,15 @@ async function readThreads(port: number, token: unknown, plan: PlanOk): Promise<
       method: "tools/call",
       params: { name: "t3_thread_read", arguments: { threadId, limit: 1, maxCharsPerItem: 1, runLimit: RUN_LIMIT } },
     });
-    const threadRead = threadReadFrom(reply?.result ?? null, threadId);
-    if (!threadRead) return refuse(`thread read for stage ${stage} is not usable`);
+    if (!reply?.result || reply.result.isError === true) return readFailure("review thread read failed");
+    const threadRead = threadReadFrom(reply.result, threadId);
+    if (!threadRead) return refuse("incomplete or malformed review thread history");
     if (instanceId !== undefined && threadRead.thread.providerInstanceId !== instanceId) {
       return refuse("review thread is not on its assigned instance");
     }
     reads.push({ stage, threadRead });
   }
-  return { ok: true, journal: plan.journal, reads };
+  return { ok: true, familyByModel: executedFamilies(), journal: plan.journal, reads };
 }
 
 // Keeps only the fields resolveJobOrigin reads. A history shorter than runCount is refused: it cannot prove a unique match.
@@ -408,6 +420,10 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 function exactText(v: unknown): v is string {
   return typeof v === "string" && v.trim() !== "" && v === v.trim();
+}
+
+function readFailure(reason: string): Refusal {
+  return refuse("execution-failure: " + reason);
 }
 
 function refuse(reason: string): Refusal {
