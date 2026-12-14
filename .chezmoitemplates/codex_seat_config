@@ -34,6 +34,9 @@ model_auto_compact_token_limit = {{ $policy.compaction_window }}
 hooks = true
 multi_agent = {{ if eq $childOn 3 }}true{{ else }}false{{ end }}
 
+[skills.bundled]
+enabled = false
+
 [model_providers.cliproxy]
 name = "CLIProxy hub"
 base_url = "https://cliproxy.internal.cartwmic.com/v1"
