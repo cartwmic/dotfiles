@@ -11,13 +11,14 @@ redirect, a `$variable` or a typo would otherwise pass as a suite).
 import os
 import re
 
-# scripts/ci-par.py's argparse (scripts/ci-par.py:146-150), copied: each flag and the values after it. DIR is the folder a suite is.
+# Each scripts/ci-par.py flag and its arguments. DIR identifies the suite folder.
 PAR_FLAGS = {
     "--per-test": ("DIR",),
     "--split": ("N", "DIR"),
     "--shards": ("N", "DIR"),
     "--hold": ("ID",),
     "--hold-file": ("FILE",),
+    "--change-path": ("DIR",),
 }
 
 
@@ -31,7 +32,7 @@ def uncommented(text):
 
 
 def par_suites(words):
-    """The suite entries (SUITE[:PATTERN]) of one ci-par.py command's words. A flag's values are skipped; --split, --shards and --per-test name a DIR."""
+    """Read the suites named by positional arguments and by flags that take a DIR."""
     suites, i = [], 0
     while i < len(words):
         word = words[i]
