@@ -506,7 +506,9 @@ const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 const FULL_TESTS = { name: 'tests', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/2' };
 const FULL_BUDGET = { name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/3' };
 const defaultGh = () => ({
-  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, baseRefOid: 'b'.repeat(40), statusCheckRollup: [CLEAN_CI, FULL_TESTS, FULL_BUDGET], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, baseRefOid: 'b'.repeat(40), mergeCommit: { oid: 'e'.repeat(40) }, statusCheckRollup: [CLEAN_CI, FULL_TESTS, FULL_BUDGET], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  // Raw squash commit for the ordinary replay and lost-response inputs.
+  mergeCommit: { sha: 'e'.repeat(40), parents: [{ sha: 'b'.repeat(40) }], commit: { tree: { sha: 'c'.repeat(40) } } },
   statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false, mergeReplies: [], mergeAttempts: [],
 });
 const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
@@ -536,6 +538,7 @@ if (a[0] === 'pr' && a[1] === 'view') {
 if (a[0] === 'api') {
   const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
   const route = a.find((x) => x.startsWith('repos/')) || '';
+  if (!a.includes('-X') && st.mergeCommit && route.endsWith('/commits/' + st.mergeCommit.sha)) { console.log(JSON.stringify(st.mergeCommit)); process.exit(0); }
   if (!post && /\\/commits\\/[0-9a-f]+\\/statuses/.test(route)) { console.log(JSON.stringify(st.statuses)); process.exit(0); }
   // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
   if (!post && /\\/commits\\/[0-9a-f]+\\/check-runs(\\?|$)/.test(route)) {
@@ -1110,6 +1113,7 @@ function _runFakeGhInproc(a) {
   if (a[0] === 'api') {
     const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
     const route = a.find((x) => x.startsWith('repos/')) || '';
+    if (!a.includes('-X') && st.mergeCommit && route.endsWith('/commits/' + st.mergeCommit.sha)) return { code: 0, stdout: JSON.stringify(st.mergeCommit) + '\n', stderr: '' };
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
     // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
     if (!post && /\/commits\/[0-9a-f]+\/check-runs(\?|$)/.test(route)) {

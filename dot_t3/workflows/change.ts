@@ -1521,15 +1521,15 @@ workflow(
           const name = s(prior?.name);
           const head = s(prior?.head).toLowerCase();
           if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
-          const logReview = (result: { ok: boolean; reason: string }) => {
+          const logReview = (result: { ok: boolean; reason: string }, stage = "review-jobs") => {
             const status = reviewJobStatus(result);
-            appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "inherit", workflow_id: prior.workflowId, reason: result.reason.slice(0, 240) });
+            appendStageLog(payload.name, stage, status, undefined, { phase: "inherit", workflow_id: prior.workflowId, reason: result.reason.slice(0, 240) });
             return status;
           };
           const evidence = prior.triage ? yield* Effect.promise(() => readTriageEvidence(prior, "completed", readReviewJobs, sha256Text)) : undefined;
           const review = acceptReviews(prior, evidence, bar);
           if (!review.ok) {
-            const status = logReview(review);
+            const status = logReview(review, review.jobFailure ? "review-jobs" : "change-record");
             if (status === "execution-failure") return fail(status, review.reason);
             return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
           }
@@ -4247,7 +4247,9 @@ workflow(
           const accepted = review.ok && !record.triage?.dispositions?.length
             ? yield* Effect.promise(() => checkCleanJobs(record, "write", readReviewJobs, sha256Text)) : review;
           const status = reviewJobStatus(accepted);
-          appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "write", workflow_id: t3RunId, reason: accepted.reason.slice(0, 240) });
+          if (review.ok || review.jobFailure) {
+            appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "write", workflow_id: t3RunId, reason: accepted.reason.slice(0, 240) });
+          }
           if (!accepted.ok) {
             appendStageLog(payload.name, "change-record", status, undefined, { reason: accepted.reason.slice(0, 300) });
             return { ok: false, path: "", detail: accepted.reason.slice(0, 300), executionFailed: status === "execution-failure" };
