@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "binary_sha256": "84ca8a7c07da3efff57c517d4e7936b73c6297d6be744c2281acebcd48de82f8",
+  "binary_version": "codex-cli 0.177.3",
+  "sanitized": "Event names, tool names, decisions, exit codes, source names and effect flags only. Prompts, commands, outputs, ids, usage and stderr are not kept. Source keys name the saved records by hash; the records themselves are not in the repository.",
+  "sources": {
+    "probe/run1/probe.json": "885b4654c4755a4f6996a32aa7cf159cc6f30df21d03dd7c186e6ed73d5159f8",
+    "probe/run1/events.jsonl": "67ebda65fe0ad62c7385bd6de91819ad0b5c4d5a3e1cdf044723cc353f732d1d",
+    "t3proof/runs/collector-1/summary.json": "faed48504255f581a4b05832c4f883ac830f88f1f0406a2435ef5abb613694aa",
+    "agent-41/launcher-evidence/binary-hooks.md": "e34867f5dd25ec48c26adbfaab1039c3bc03b09c5b583572e9fc66f3c9f8685e"
+  },
+  "checks": {
+    "shell_pre_tool_use": {
+      "allowed": {"tool": "Bash", "events": ["PreToolUse:allow:0", "PostToolUse:allow:0"], "file_written": true},
+      "denied": {"tool": "Bash", "events": ["PreToolUse:deny:0"], "file_written": false}
+    },
+    "patch_pre_tool_use": {
+      "allowed": {"tool": "apply_patch", "events": ["PreToolUse:allow:0", "PostToolUse:allow:0"], "file_written": true},
+      "denied": {"tool": "apply_patch", "events": ["PreToolUse:deny:0"], "file_written": false}
+    },
+    "mcp_pre_tool_use": {
+      "allowed": {"tool": "mcp__probe__echo", "events": ["PreToolUse:allow:0", "PostToolUse:allow:0"], "output_echoes_marker": true},
+      "denied": {"tool": "mcp__probe__echo", "events": ["PreToolUse:deny:0"], "output_echoes_marker": false}
+    },
+    "prompt_refuse": {
+      "refused": {"events": ["UserPromptSubmit:refuse:2"]}
+    },
+    "stop_block": {
+      "blocked_then_allowed": {"events": ["Stop:block:2", "Stop:allow:0"]}
+    },
+    "session_start": {
+      "startup": {"events": ["SessionStart:allow:0:startup"]},
+      "resume": {"events": ["SessionStart:allow:0:resume"]}
+    }
+  }
+}

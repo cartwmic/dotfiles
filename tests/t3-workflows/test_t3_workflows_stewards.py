@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
+from harness_lib import full_seat, scratch_policy  # noqa: E402
 from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, PRINCIPLES, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
 
 
@@ -1023,6 +1024,26 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+STEWARD_CODEX_REFUSAL = r"""
+runScenario(async () => {
+const run = await runAsync('steward-x-list', {});
+same(run.result.outcome, 'config-failed', 'a scout on a dedicated codex route refuses the seat table');
+same(run.calls.length, 0, 'no steward runs when the table is refused');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+STEWARD_SCOUT_REFUSAL = r"""
+runScenario(async () => {
+const run = await runAsync('steward-x-list', {});
+same(run.result.outcome, 'config-failed', 'a scout on a disabled route refuses the seat table');
+same(run.calls.length, 0, 'no steward runs when the table is refused');
+console.log(JSON.stringify({ summary: run.result.summary }));
+});
+"""
+
+
 class T3WorkflowsTests(unittest.TestCase):
     def test_a_steward_dispatches_on_each_adapter_scout_instance_named_by_the_seat_file(self):
         """Stewards level of the dispatch proof. Codex, antigravity and Pi: the scout entry names <prefix>scout, and the steward dispatches on it.
@@ -1030,14 +1051,39 @@ class T3WorkflowsTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         base = json.loads(MODELS.read_text(encoding="utf-8"))
-        for harness in ("codex", "antigravity", "pi"):
+        # Test-edit (AGENT-41 run 4, Slice 3): codex is not in this prefix loop (no prefix; its routes are lead and builder only). Its refusal on
+        # the scout seat is test_a_steward_refuses_a_dedicated_codex_route_on_the_scout_seat below.
+        for harness in ("antigravity", "pi"):
             instance = policy["t3_adapters"][harness]["prefix"] + "scout"
             with self.subTest(harness=harness), tempfile.TemporaryDirectory() as td:
                 models = json.loads(json.dumps(base))
-                models["scout"]["instanceId"] = instance
+                models["scout"] = full_seat(models["scout"], instance, harness)
                 path = Path(td) / "seat-models.json"
                 path.write_text(json.dumps(models), encoding="utf-8")
-                run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,))
+                # AGENT-41 run 4 (amended.md:104): a route is valid only on an enabled adapter, so the positive runs on a scratch policy with it on.
+                run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, models=path, extra=(instance,), policy=scratch_policy(td, harness))
+                # Single-fault negative: the same valid table on the shipped policy, where this adapter is disabled. The steward's reason is asserted.
+                refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path)
+                self.assertIn("points to %s, which is not a route" % instance, refused["summary"])
+
+    def test_a_steward_refuses_a_dedicated_codex_route_on_the_scout_seat(self):
+        """AGENT-41 run 4, Slice 3: the dedicated Codex routes belong to lead and builder. A scout entry pointed at seat-builder-codex makes the
+        steward's loadSeatModels() refuse the table: config-failed, and no agent call. Checked with codex enabled (a copy of the policy with codex
+        on) and with it disabled (the shipped policy), where the route is unrouteable."""
+        repo = Path(__file__).resolve().parents[2]
+        policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
+        policy["t3_adapters"]["codex"]["enabled"] = True
+        base = json.loads(MODELS.read_text(encoding="utf-8"))
+        models = json.loads(json.dumps(base))
+        models["scout"]["instanceId"] = "seat-builder-codex"
+        with tempfile.TemporaryDirectory() as td:
+            on = Path(td) / "seats-codex-on.json"
+            on.write_text(json.dumps(policy), encoding="utf-8")
+            path = Path(td) / "seat-models.json"
+            path.write_text(json.dumps(models), encoding="utf-8")
+            for label, policy_path in (("enabled", on), ("disabled", None)):
+                with self.subTest(codex=label):
+                    run_harness("steward-codex-refusal", STEWARD_CODEX_REFUSAL, models=path, policy=policy_path)
 
     def test_stewards_are_the_four_requested_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)

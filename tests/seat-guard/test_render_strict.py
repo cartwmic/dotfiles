@@ -25,6 +25,9 @@ SEATS = ".local/share/agent-harness/seats/seats.json"
 CONTRACT_SOURCE = "dot_local/share/agent-harness/seats/CONTRACT.md"
 CONTRACT = ".local/share/agent-harness/seats/CONTRACT.md"
 DARWIN_MARKER_SOURCE = "Library/LaunchAgents/local.heavy-gate-watchdog.plist.tmpl"
+# The Codex seat manifest records the sha256 of every seat dependency, so a change to one of them also changes its "seats" key. That
+# derived difference is expected whenever a dependency changes, and each test names it instead of treating it as unrelated.
+MANIFEST = ".local/share/agent-harness/codex-seat-manifest.json"
 ONE = ("--os", "linux", "--profile", "personal")
 
 
@@ -48,6 +51,14 @@ def seed(tree, rel, text):
 
 def shown(p):
     return p.stdout[-2000:] + p.stderr[-2000:]
+
+
+def unexpected(p):
+    """The UNEXPECTED line of a gate run, or '' when it reports none."""
+    for line in p.stderr.splitlines():
+        if "UNEXPECTED differences:" in line:
+            return line
+    return ""
 
 
 class RenderStrictGate(unittest.TestCase):
@@ -83,10 +94,12 @@ class RenderStrictGate(unittest.TestCase):
         p = strict(seeded, *ONE)
         self.assertEqual(p.returncode, 1, shown(p))
         self.assertIn("DIFFERS personal/linux: " + SEAT_POLICY, p.stdout)
-        self.assertIn("UNEXPECTED differences: personal:" + SEAT_POLICY, p.stderr)
-        p = strict(seeded, *ONE, "--expect-differ", "personal:" + SEAT_POLICY)
+        self.assertIn("personal:" + SEAT_POLICY, unexpected(p))
+        self.assertIn("personal:" + MANIFEST + ":seats", unexpected(p))  # derived: the manifest records this file's digest
+        p = strict(seeded, *ONE, "--expect-differ", "personal:" + SEAT_POLICY, "--expect-differ", "personal:" + MANIFEST + ":seats")
         self.assertEqual(p.returncode, 0, shown(p))
-        p = strict(seeded, *ONE, "--expect-differ", "personal:" + SEAT_POLICY, "--expect-differ", "personal:no/such/target")
+        p = strict(seeded, *ONE, "--expect-differ", "personal:" + SEAT_POLICY, "--expect-differ", "personal:" + MANIFEST + ":seats",
+                   "--expect-differ", "personal:no/such/target")
         self.assertEqual(p.returncode, 1, "an expected spec that matches no difference must fail too")
         self.assertIn("expected to differ but identical: personal:no/such/target", p.stderr)
 
@@ -100,9 +113,10 @@ class RenderStrictGate(unittest.TestCase):
         p = strict(seeded, *ONE, "--expect-differ", "personal:%s:seats" % SEATS)
         self.assertEqual(p.returncode, 1, shown(p))
         self.assertIn("DIFFERS personal/linux: %s (top-level keys: tool_classes)" % SEATS, p.stdout)
-        self.assertIn("UNEXPECTED differences: personal:%s:tool_classes" % SEATS, p.stderr)
+        self.assertIn("personal:%s:tool_classes" % SEATS, unexpected(p))
+        self.assertIn("personal:%s:seats" % MANIFEST, unexpected(p))  # derived: the manifest records seats.json's digest
         self.assertIn("expected to differ but identical: personal:%s:seats" % SEATS, p.stderr)
-        p = strict(seeded, *ONE, "--expect-differ", "personal:%s:tool_classes" % SEATS)
+        p = strict(seeded, *ONE, "--expect-differ", "personal:%s:tool_classes" % SEATS, "--expect-differ", "personal:%s:seats" % MANIFEST)
         self.assertEqual(p.returncode, 0, shown(p))
 
     def test_a_mode_change_is_not_covered_by_a_keyed_spec(self):
@@ -173,7 +187,7 @@ class RenderStrictGate(unittest.TestCase):
             f.write("\n# seeded by test_render_strict: a personal-only difference\n")
         p = strict(seeded, *ONE, "--expect-differ", "axon-work-computer:" + SEAT_POLICY)
         self.assertEqual(p.returncode, 1, shown(p))
-        self.assertIn("UNEXPECTED differences: personal:" + SEAT_POLICY, p.stderr)
+        self.assertIn("personal:" + SEAT_POLICY, unexpected(p))
         self.assertIn("expected to differ but identical: axon-work-computer:" + SEAT_POLICY, p.stderr)
 
     def test_a_bare_target_or_unknown_profile_in_a_spec_fails_closed(self):
