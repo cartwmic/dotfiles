@@ -42,6 +42,10 @@ Each digest contributes to the cache key and is checked again on reuse. The ordi
 The wrapper rejects `SUITE_RECEIPT_KGATE_MODULE`, disabled caching, unhashable trees and missing or changed inputs.
 It checks the job log, worker hostname, exact output, zero skipped checks and cleanup on every pass and cache hit.
 
+The launcher can record a refusal even if the wrapper or shared helper changes before execution.
+A digest mismatch exits 64, invalid suite arguments exit 2 and an unreadable wrapper or helper exits 3.
+The caller checks the result against the matching action log before reporting a refusal.
+
 Read the final `OBL-RESULT` JSON line together with the process exit and the matching log entry. Failed attempts go to
 `suite-receipts/obl-failures/` and remain there for investigation. They are never reused. The three-day cache cleanup
 does not remove these files. Local records can share a writer. Before authorizing a change, the caller must independently

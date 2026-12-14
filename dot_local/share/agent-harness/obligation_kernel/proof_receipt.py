@@ -263,15 +263,9 @@ def obl_result(code, outcome, reasons, **ids):
     return code
 
 
-def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll):
+def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
     """A proof run. The host binding fixes every input; kgate runs the installed runner with CMD inside it. A pass is remembered only when
     every host check holds on return. Any other result leaves a failure receipt that is never reused, and exits nonzero."""
-    def refused(message, name=None):
-        if not record_failure(name or "refused", {"ok": False, "outcome": "refused", "reasons": [message], "suite": base["suite"], "utc": shared.utc()}):
-            print("proof_receipt: failed to persist refusal", file=sys.stderr)
-        shared.refuse("run", message, **base)
-        return obl_result(shared.REFUSED, "refused", [message], suite=base["suite"])
-
     if os.environ.get("SUITE_RECEIPT_DISABLE") == "1":
         return refused("an obligation proof run cannot be disabled (SUITE_RECEIPT_DISABLE)")
     if "SUITE_RECEIPT_KGATE_MODULE" in os.environ:
@@ -414,36 +408,35 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll):
     return done(0, "pass", [], lock_wait_expired=expired)
 
 
-def main(args):
+def main(args, digest, refused):
+    """The checked launcher owns refusal reporting even when neither file can be loaded."""
+    global shared, helper_sha
+    helper_sha = digest
+    try:
+        shared = pinned_module(HELPER, helper_sha)
+    except OSError:
+        return refused("receipt helper unreadable", outcome="execution-failure")
+    except ValueError:
+        return refused("receipt helper changed")
+
     t0 = time.monotonic()
     suite, run, argv = shared.parse_run(args)
     if suite is None:
-        return shared.refuse("run", run)
+        return refused(run, outcome="bad-input")
     run_name = run or os.environ.get("SUITE_RECEIPT_RUN") or None
     base = {"suite": suite, "run": run_name}
     if not shared.in_git_repo():
-        return shared.refuse("run", "not inside a git repo", **base)
+        return refused("not inside a git repo")
     try:
         lock_wait = float(os.environ.get("SUITE_RECEIPT_LOCK_WAIT") or 1800)
         lock_poll = float(os.environ.get("SUITE_RECEIPT_LOCK_POLL") or 0.5)
         if lock_wait < 0 or lock_poll <= 0:
             raise ValueError
     except ValueError:
-        return shared.refuse("run", "SUITE_RECEIPT_LOCK_WAIT and SUITE_RECEIPT_LOCK_POLL must be numbers (seconds)", **base)
+        return refused("invalid receipt lock wait or poll interval", outcome="bad-input")
     sig = shared.Signals()
 
     def finish(code, outcome, **extra):
         return shared.log("run", outcome, code, seconds=round(time.monotonic() - t0, 3), **base, **extra)
 
-    return run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll)
-
-
-if __name__ == "__main__":
-    if len(sys.argv) < 3 or not DIGEST.fullmatch(sys.argv[1]):
-        sys.exit("expected the host receipt helper digest and suite arguments")
-    helper_sha = sys.argv[1]
-    try:
-        shared = pinned_module(HELPER, helper_sha)
-    except (OSError, ValueError):
-        sys.exit("receipt helper unavailable or changed")
-    sys.exit(main(sys.argv[2:]))
+    return run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused)

@@ -188,14 +188,47 @@ async function newRows(offset: number, actionId: string): Promise<Array<Record<s
 
 // Execute the checked bytes even if the installed file changes between preparation and launch.
 const PINNED_WRAPPER = `
-import hashlib, sys
+import hashlib, json, os, secrets, sys, time
 from pathlib import Path
-digest, path = sys.argv[1:3]
-source = Path(path).read_bytes()
+
+digest, path, helper_digest, *args = sys.argv[1:]
+
+
+# Neither the wrapper nor the shared helper can be trusted to report its own replacement.
+def refused(message, key=None, *, outcome="refused"):
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
+    os.umask(0o077)
+    failures = state / "suite-receipts" / "obl-failures"
+    code = {"refused": 64, "bad-input": 2, "execution-failure": 3}[outcome]
+    suite = args[1] if len(args) >= 2 and args[0] == "--suite" else None
+    result = dict(ok=False, outcome=outcome, exit=code, reasons=[message], suite=suite)
+    row = dict(result, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), sub="run",
+               obligation=True, run=os.environ.get("SUITE_RECEIPT_RUN"), reason=message, key=key)
+    try:
+        failures.mkdir(mode=0o700, parents=True, exist_ok=True)
+        name = (key or outcome) + "-" + secrets.token_hex(16) + ".json"
+        with (failures / name).open("x") as f:
+            json.dump(row, f)
+        line = (json.dumps(row) + chr(10)).encode()
+        with (state / "suite-receipts.jsonl").open("ab", buffering=0) as f:
+            if f.write(line) != len(line):
+                raise OSError("short log write")
+    except OSError:
+        code = 3
+        result.update(exit=code, outcome="execution-failure", reasons=["cannot persist proof failure"])
+    print("OBL-RESULT " + json.dumps(result), flush=True)
+    return code
+
+
+try:
+    source = Path(path).read_bytes()
+except OSError:
+    sys.exit(refused("receipt wrapper unreadable", outcome="execution-failure"))
 if hashlib.sha256(source).hexdigest() != digest:
-    sys.exit("receipt wrapper changed")
-sys.argv = sys.argv[2:]
-exec(compile(source, path, "exec"), {"__name__": "__main__", "__file__": path})
+    sys.exit(refused("receipt wrapper changed"))
+module = {"__name__": "proof_receipt", "__file__": path}
+exec(compile(source, path, "exec"), module)
+sys.exit(module["main"](args, helper_digest, refused))
 `;
 
 /** The wrapper, launched once. Its stdin is closed at once; nothing else is passed in. */
@@ -361,8 +394,22 @@ async function proofRun(input: SuiteProofInput): Promise<Capture> {
     const args = ["-I", "-c", PINNED_WRAPPER, want.wrapperSha, tools.wrapper, want.helperSha, "--suite", SUITE, "--", ...ARGV];
     const ran = await runWrapper("python3", args, want.cwd, env, limit);
     if (ran.timedOut) return fail("timeout", true);
-    if (ran.code !== 0) return fail(ran.code === null ? "wrapper did not complete" : "wrapper exit " + ran.code);
+    if (ran.code === null) return fail("wrapper did not complete");
     const parsed = parseResult(ran.stdout);
+    if (ran.code !== 0) {
+      if (!parsed.ok) return fail("receipt execution failure, " + parsed.reason);
+      const v = parsed.value;
+      const expected = ran.code === 64 ? "refused" : ran.code === 2 ? "bad-input" : ran.code === 3 ? "execution-failure" : null;
+      if (expected && v.outcome === expected && v.ok === false && v.exit === ran.code && v.suite === SUITE &&
+          Array.isArray(v.reasons) && v.reasons.length === 1 && typeof v.reasons[0] === "string") {
+        const rows = await newRows(offset, actionId);
+        const row = rows[0];
+        if (rows.length !== 1 || row.obligation !== true || row.outcome !== expected || row.exit !== ran.code ||
+            row.suite !== SUITE || !same(row.reasons, v.reasons)) return fail("receipt execution failure, missing or inconsistent log");
+        return fail(expected + " (wrapper exit " + ran.code + "): " + v.reasons[0]);
+      }
+      return fail("wrapper exit " + ran.code);
+    }
     if (!parsed.ok) return fail(parsed.reason);
     const result = parsed.value;
     const bad = resultReasons(result);
