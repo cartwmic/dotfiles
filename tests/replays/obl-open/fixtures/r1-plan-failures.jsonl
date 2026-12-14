@@ -12,6 +12,7 @@
 {"item": "item-05", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-05", "stage": "plane-run-end", "utc": "2026-12-12T18:56:18.194Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-06", "stage": "end", "utc": "2026-12-12T18:56:37.188Z", "workflow": "change"}
 {"item": "item-06", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-06", "stage": "plane-run-end", "utc": "2026-12-12T18:56:37.194Z", "workflow": "change"}
+{"kind": "plan-gate-pass", "label": "historical-sanitized", "outcome": "passed-after-revise", "run": "pass-00", "stage": "plan-gate", "utc": "2026-12-12T18:58:29.537Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-07", "stage": "end", "utc": "2026-12-12T18:59:18.818Z", "workflow": "change"}
 {"item": "item-07", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-07", "stage": "plane-run-end", "utc": "2026-12-12T18:59:18.828Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-08", "stage": "end", "utc": "2026-12-12T19:00:49.027Z", "workflow": "change"}
@@ -22,6 +23,7 @@
 {"item": "item-10", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-10", "stage": "plane-run-end", "utc": "2026-12-12T19:03:34.162Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-11", "stage": "end", "utc": "2026-12-12T19:05:07.406Z", "workflow": "change"}
 {"item": "item-11", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-11", "stage": "plane-run-end", "utc": "2026-12-12T19:05:07.415Z", "workflow": "change"}
+{"kind": "plan-gate-pass", "label": "historical-sanitized", "outcome": "passed-after-revise", "run": "pass-01", "stage": "plan-gate", "utc": "2026-12-12T19:07:27.406Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-12", "stage": "end", "utc": "2026-12-12T19:10:54.190Z", "workflow": "change"}
 {"item": "item-12", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-12", "stage": "plane-run-end", "utc": "2026-12-12T19:10:54.219Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-13", "stage": "end", "utc": "2026-12-12T19:12:32.784Z", "workflow": "change"}
@@ -32,6 +34,7 @@
 {"item": "item-03", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-15", "stage": "plane-run-end", "utc": "2026-12-12T19:19:00.608Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-16", "stage": "end", "utc": "2026-12-12T19:19:02.128Z", "workflow": "change"}
 {"item": "item-04", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-16", "stage": "plane-run-end", "utc": "2026-12-12T19:19:02.139Z", "workflow": "change"}
+{"kind": "plan-gate-pass", "label": "historical-sanitized", "outcome": "passed-after-revise", "run": "pass-02", "stage": "plan-gate", "utc": "2026-12-12T19:20:57.782Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-17", "stage": "end", "utc": "2026-12-12T19:22:34.560Z", "workflow": "change"}
 {"item": "item-06", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-17", "stage": "plane-run-end", "utc": "2026-12-12T19:22:34.569Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-18", "stage": "end", "utc": "2026-12-12T19:26:21.403Z", "workflow": "change"}
@@ -52,5 +55,6 @@
 {"item": "item-14", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-25", "stage": "plane-run-end", "utc": "2026-12-12T19:41:43.968Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-26", "stage": "end", "utc": "2026-12-12T19:45:53.450Z", "workflow": "change"}
 {"item": "item-11", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-26", "stage": "plane-run-end", "utc": "2026-12-12T19:45:53.566Z", "workflow": "change"}
+{"kind": "plan-gate-pass", "label": "historical-sanitized", "outcome": "passed-after-revise", "run": "pass-03", "stage": "plan-gate", "utc": "2026-12-12T19:46:58.288Z", "workflow": "change"}
 {"kind": "end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-27", "stage": "end", "utc": "2026-12-12T19:49:39.034Z", "workflow": "change"}
 {"item": "item-06", "kind": "plane-run-end-plan-failed", "label": "historical-sanitized", "outcome": "plan-failed", "run": "run-27", "stage": "plane-run-end", "utc": "2026-12-12T19:49:39.043Z", "workflow": "change"}
