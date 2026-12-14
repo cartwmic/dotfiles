@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seat guard: allow or deny one tool call for a seat, from seats.json (the seat policy, read by seat_policy.py beside this file).
 
-Hook use: python3 -I seat_guard.py --harness claude|cursor [--seat S]   (the harness's payload on stdin)
+Hook use: python3 -I seat_guard.py --harness claude|cursor|pi [--seat S]   (the harness's payload on stdin)
 Replay:   python3 -I seat_guard.py --replay ID   (re-decides one logged call from its log line; exit 0 same, 1 differs, 2 unknown id,
           3 policy changed since the call, 4 not replayable)
 The seat is COORDINATOR_SEAT. With --seat S the env value must be exactly S (else seat_mismatch). With no seat at all this is an owner session: allow.
@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:  # python3 -I drops the script folder from sys.path; the kernel and the mappers load from here
     sys.path.insert(0, HERE)
 
-HARNESSES = ("claude", "cursor")
+HARNESSES = ("claude", "cursor", "pi")
 REPLAYABLE = ("unknown_seat", "allowed_class", "not_allowed_class", "deny_class", "default_allow")
 CTX = {"logged": False, "written": False, "code": None, "env_seat": "", "seat_flag": None, "harness": None, "seat": None}
 
@@ -94,7 +94,7 @@ def parse_args(argv):
     while i < len(argv):
         flag = argv[i]
         if flag not in ("--harness", "--seat") or i + 1 >= len(argv):
-            raise ValueError("usage: seat_guard.py --harness claude|cursor [--seat S] | --replay ID")
+            raise ValueError("usage: seat_guard.py --harness claude|cursor|pi [--seat S] | --replay ID")
         opts[flag[2:]] = argv[i + 1]
         i += 2
     return opts

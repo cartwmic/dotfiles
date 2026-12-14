@@ -215,6 +215,9 @@ bin/**
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/comment-sync
 .pi/agent/extensions/comment-sync/**
+# seat-guard (the Pi adapter of the seat guard): personal only, like the seats folder whose guard it runs.
+.pi/agent/extensions/seat-guard
+.pi/agent/extensions/seat-guard/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**

@@ -419,7 +419,10 @@ fi
 {{-   if eq (toString $w.seat_env) "T3_SEAT" }}
 {{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
 {{-   else }}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" (printf "%s %s" $w.seat_env $w.seat))) }}
+{{- /* A managed Pi seat launches as --name seat:<seat> with the explicit path of the deployed seat guard (seats/CONTRACT.md, "Seat guard"). Pi fails startup when that explicit path is missing, so the seat cannot run unguarded; T3 strips the path from its extension-free processes. Pi only; the owner instance pi is written below with no launch args. */}}
+{{-     $launch := printf "%s %s" $w.seat_env $w.seat }}
+{{-     if eq (toString $w.driver) "pi" }}{{ $launch = printf "--name seat:%s --extension %s/.pi/agent/extensions/seat-guard/index.ts" $w.seat $home }}{{ end }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" $launch)) }}
 {{-   end }}
 {{- end }}
 {{- if eq $hub "on" }}
