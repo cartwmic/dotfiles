@@ -3301,11 +3301,20 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
     }
   }
 
+  // L6 and R4 share a single gate snapshot. Either check can run on its own.
+  const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");
+  const repeatOn = !watchdogCheckOff("STEWARD_WATCHDOG_PLAN_REPEAT");
+  const gates = livenessOn || repeatOn ? readOpenGates(p.openItemsPath) : undefined;
+  if (gates?.error) {
+    found.sourceErrors += 1;
+    found.details.push(`source-error open-gates: ${gates.error}`);
+  }
+
   let ownerWaits: OwnerWaits | undefined;
   let liveStanding: string[] = [];
   // 0a. obl open and ledger workstreams (Trust 2.2a, L1, #5864). An open item with no live probe of its own is flagged missing-handoff. Only a new or changed flag counts (see oblLiveness), so an unchanged flag raises no second notice.
   // A missing source is quiet; an installed source that fails is a named source error. The two sources share one liveness pass, so a flag of one source is never cleared by a scan of the other.
-  if (!watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS")) {
+  if (livenessOn && gates) {
     const obl = await oblOpenSource(p.oblBin);
     const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
     ownerWaits = await ledgerOpenOwnerRefs(p.ledgerBin, ledgerSrc);
@@ -3332,8 +3341,8 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
           found.sourceErrors += 1;
           found.details.push("source-error ledger-asks: the open asks or workstreams could not be read; the wait check ran without them");
         }
-        // L6: an item whose thread waits on an open gate's owner is waiting on the owner, not stalled. The gate's ownerThread joins the open asks. (An unreadable file is counted by the repeat check below.)
-        const askRefs = new Set<string>([...asksRead.refs, ...readOpenGates(p.openItemsPath).owners]);
+        // L6: an item whose thread waits on an open gate's owner is waiting on the owner, not stalled. The gate's ownerThread joins the open asks.
+        const askRefs = new Set<string>([...asksRead.refs, ...gates.owners]);
         // The Coordinator thread the notice goes to: the configured id keys the saved flag, and the delivery record names where the text landed.
         const coordinatorNow = readThreadId().threadId;
         const live = await oblLiveness(items, p, now, alerted, covers, askRefs, coordinatorNow);
@@ -3394,13 +3403,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
   // 0. repeat plan failures (Trust 2.2a). The switch is read at every scan; off means no repeat alert at all.
   // The daily rows due at this scan are built here and written after the save (see the end of this function).
   const dailyRows: { day: string; fields: Record<string, unknown> }[] = [];
-  if (!watchdogCheckOff("STEWARD_WATCHDOG_PLAN_REPEAT")) {
-    // R4: the open gates, from open-items.json. A file that is there but unreadable is a named source error; the repeat check still runs.
-    const gates = readOpenGates(p.openItemsPath);
-    if (gates.error) {
-      found.sourceErrors += 1;
-      found.details.push(`source-error open-gates: ${gates.error}`);
-    }
+  if (repeatOn && gates) {
     const repeat = planRepeatScan(now, gates.runs);
     // Until a read succeeds, the saved flags stand (an unreadable log keeps the saved list as it was), except a flag whose saved run ids hold an open gate: the same gate check runs on saved state. Once a read succeeds, the standing list is set after this scan's fresh flags are recorded.
     standingRepeat = Object.keys(alerted.repeat ?? {}).filter((k) => heldAtGate((alerted.repeatRuns ?? {})[k] ?? [], gates.runs) === undefined);
@@ -3497,7 +3500,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
   // R6-R9: one Main escalation for the standing flags, open liveness and repeated plan failures, in one message. A flag is due once it has stood for two hours.
   // Standing flags together, five or more, make every unescalated one due, once per episode. A held item does not stand. Each flag is marked when its send is attempted,
   // so a failed send is counted once (sweepDeliveries) and is not sent again on every tick. The switches are read here: a switched-off check contributes no flags.
-  const repeatStanding = watchdogCheckOff("STEWARD_WATCHDOG_PLAN_REPEAT") ? [] : standingRepeat;
+  const repeatStanding = repeatOn ? standingRepeat : [];
   if (!alerted.repeatMain) alerted.repeatMain = {};
   const mainRepeat = alerted.repeatMain;
   const mainLive = alerted.mainEscalated;
@@ -3684,6 +3687,10 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
 function summarizeCandidates(c: Candidates): string {
   const parts = [
     c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
+    c.livenessFlagged ? `${c.livenessFlagged} new or changed liveness flags` : "",
+    c.planRepeatNew ? `${c.planRepeatNew} new or changed repeat flags` : "",
+    c.sourceErrors ? `${c.sourceErrors} source errors` : "",
+    c.readbackFailures ? `${c.readbackFailures} unconfirmed deliveries` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
     c.crashedRuns ? `${c.crashedRuns} crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",

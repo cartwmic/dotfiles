@@ -2,7 +2,7 @@
 # Replay driver for the watchdog (Trust 2.2a). Self-contained: it runs on a clean kgate pod.
 # Usage: bash tests/replays/obl-open/run.sh --ref <main|HEAD>
 # Every row prints PASS or FAIL <row> <reason>. There is no skip path.
-# Exit 0 only when every row passes. Unbuilt rows FAIL with "not built".
+# Exit 0 only when every row passes.
 set -uo pipefail
 
 pass=0
@@ -81,7 +81,7 @@ ok setup-stage
 stubs="$work/stubs"; mkdir -p "$stubs"
 cat > "$stubs/triage" <<'EOF'
 #!/bin/sh
-cat >/dev/null
+cat > "$SCRATCH_TRIAGE_INPUT" || exit 1
 if [ -n "$SCRATCH_TRIAGE_FILE" ] && [ -f "$SCRATCH_TRIAGE_FILE" ]; then cat "$SCRATCH_TRIAGE_FILE"; exit 0; fi
 printf '%s\n' '{"severity":"info","summary":"scratch stub triage","recommended_action":"ack"}'
 EOF
@@ -141,7 +141,7 @@ cat > "$stubs/t3-shim" <<'EOF'
 #   pre-send-read-fail        only the one-message read (the pre-send anchor) is refused.
 #   read-garbage              every read prints text that is not JSON.
 #   read-truncate THREAD TOKEN  a read of THREAD with more than one message omits the message before the one holding TOKEN (the anchor) and is padded to the requested size. Other threads pass through.
-#   drop-marker THREAD TOKEN    every read of THREAD omits the messages that hold TOKEN. Other threads pass through.
+#   drop-marker THREAD TOKEN    every multi-message read of THREAD omits the messages that hold TOKEN. Other threads pass through.
 #   thread-gone ID            a read-back read of ID (more than one message) is refused: thread is no longer available. Pre-send reads pass.
 #   thread-state ID           a read-back read of ID (more than one message) returns the thread with no messages. Pre-send reads pass.
 # SCRATCH_EVENT_LOG gets one line per fault hit (verdict hit) and per passed-through send or read (verdict pass): kind, verdict, original thread, mapped thread, detail.
@@ -237,8 +237,8 @@ if [ "$1" = thread ] && [ "$2" = show ]; then
         exit $?
       fi ;;
     drop-marker)
-      # The argument is THREAD TOKEN. Only reads of THREAD lose the messages that hold TOKEN.
-      if [ "$orig_id" = "${farg%% *}" ]; then
+      # The argument is THREAD TOKEN. Leave the one-message pre-send lookup intact.
+      if [ "${msgs_n:-0}" -gt 1 ] && [ "$orig_id" = "${farg%% *}" ]; then
         out=$("$SCRATCH_REAL_T3" "$@") || exit $?
         ev drop-marker hit "$orig_id" "$mapped_id" "$msgs_n"
         printf '%s' "$out" | python3 -I "$here/drop.py" "${farg#* }" "$SCRATCH_EVENT_LOG"
@@ -297,6 +297,7 @@ export SCRATCH_REAL_T3="$t3bin" SCRATCH_MAIN_PUBLIC="$main_pub_id" SCRATCH_MAIN_
 export SCRATCH_FAULT_FILE="$XDG_STATE_HOME/agent-ops/fault" SCRATCH_CANNED_FILE="$XDG_STATE_HOME/agent-ops/canned-threads.json"
 # Clean ticks start with no fault file at all (absent, not an empty file). A fault group creates it and removes it again.
 mkdir -p "$XDG_STATE_HOME/agent-ops"; rm -f "$SCRATCH_FAULT_FILE"
+export SCRATCH_TRIAGE_INPUT="$work/triage-input.json"
 export SCRATCH_SEND_DIR="$work/sends" SCRATCH_SEND_LOG="$work/sends.log" SCRATCH_READ_LOG="$work/reads.log" SCRATCH_TRIAGE_FILE="$stubs/triage-summary.json"
 mkdir -p "$SCRATCH_SEND_DIR"; : > "$SCRATCH_SEND_LOG"; : > "$SCRATCH_READ_LOG"
 export WATCHDOG_T3_BIN="$stubs/t3-shim" ASK_OWNER_T3_BIN="$stubs/t3-shim" WATCHDOG_TRIAGE_BIN="$stubs/triage"
@@ -311,21 +312,19 @@ srv=$!
 trap 'kill -TERM -- "-$srv" 2>/dev/null || kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null; if declare -F seq_exit >/dev/null; then seq_exit; fi; cleanup_scratch' EXIT
 trap 'exit 1' INT TERM HUP
 # Wait for the server's own readiness line before the first CLI call (an early CLI call raced server ownership).
+ready=0
+# safety-deadline: stop on a stuck server without letting a CLI call take ownership.
 for _ in $(seq 1 40); do
-  grep -qi "listening\|127.0.0.1:$port" "$work/server.log" 2>/dev/null && break
+  if grep -qi "listening\|127.0.0.1:$port" "$work/server.log" 2>/dev/null; then ready=1; break; fi
   kill -0 "$srv" 2>/dev/null || break
   sleep 1
 done
-up=0
-for _ in $(seq 1 60); do
-  if "$t3bin" workflow list --base-dir "$T3CODE_HOME" --json > "$work/list.out" 2> "$work/list.err"; then up=1; break; fi
-  kill -0 "$srv" 2>/dev/null || { echo "diagnostic: server process exited early"; break; }
-  sleep 1
-done
-if [ "$up" = 1 ]; then
-  ok setup-server
-else
-  bad setup-server "scratch server did not answer workflow list"
+if [ "$ready" != 1 ]; then
+  bad setup-server "scratch server did not report readiness"
+  exit 1
+fi
+fail_registration() {
+  bad setup-server "scratch server failed to answer workflow list"
   echo "diagnostic: server log, last 20 lines, cut to 200 characters"
   tail -n 20 "$work/server.log" | cut -c1-200
   echo "diagnostic: workflow list stderr, last 5 lines"
@@ -333,7 +332,17 @@ else
   echo "diagnostic: userdata entries and processes named t3 or node"
   ls -la "$T3CODE_HOME/userdata" 2>&1 | cut -c1-160 | head -20
   ps -eo pid,ppid,args 2>/dev/null | grep -E "t3|node" | grep -v grep | cut -c1-160 | head -10
-fi
+  exit 1
+}
+up=0
+# safety-deadline: a listening process that cannot list workflows is a setup failure.
+for _ in $(seq 1 60); do
+  if "$t3bin" workflow list --base-dir "$T3CODE_HOME" --json > "$work/list.out" 2> "$work/list.err"; then up=1; break; fi
+  kill -0 "$srv" 2>/dev/null || { echo "diagnostic: server process exited early"; break; }
+  sleep 1
+done
+[ "$up" = 1 ] || fail_registration
+ok setup-server
 
 # ---- Run capture. One path for every watchdog-hourly tick: registration, R1, R3, L1, L5, L6-L9, L7, R4-R5, R6-R9, the B1 faults, wrong-thread and empty, L8, L8-ledger, the source variants, L1-ledger and D1-routine.
 # drive_run KEY [NOW_MS] starts one run and settles only on that run's own id. It never calls ok or bad, so it is safe inside $(...). Callers read KEY.status.
@@ -441,16 +450,15 @@ def settle_or_flag():
     # A run this tick started must end before the tick returns, or a restore that follows could be written over by it. Waits up to two minutes; a run still live after that is written to KEY.live.
     if rid is None:
         return
-    deadline = time.time() + 120
+    deadline = time.monotonic() + 120
     while True:
         d = show(rid)
         status = run_of(d).get("status") if d is not None else None
         if status in TERMINAL:
             return
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             out("live", "%s\n" % (status or "unknown"))
             return
-        time.sleep(2)
 
 
 def write_slices():
@@ -576,7 +584,9 @@ if rid is None:
 
 alert = None
 settled = False
-for _ in range(150):
+# Each show is a blocking CLI call. Only this run's state can end the wait.
+deadline = time.monotonic() + 150
+while time.monotonic() < deadline:
     d = show(rid)
     if d is not None:
         run = run_of(d)
@@ -594,7 +604,6 @@ for _ in range(150):
                 finish(why)
             if alert is not None:
                 break
-    time.sleep(1)
 if not settled and alert is None:
     finish("not-settled-in-time")
 
@@ -617,7 +626,8 @@ if alert is not None:
         finish("ack-not-delivered")
     ack = {"run": rid, "signal_id": sig_id, "reply": reply, "seconds_from_ask": round(waited, 1)}
     out("ack.json", json.dumps(ack, sort_keys=True) + "\n")
-    for _ in range(300):
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
         d = show(rid)
         if d is not None:
             run = run_of(d)
@@ -628,7 +638,6 @@ if alert is not None:
                 break
             if state in BAD_END:
                 bad_end(d, state)
-        time.sleep(1)
     else:
         finish("ack-not-completed")
 
@@ -821,6 +830,7 @@ seq_end() {  # Puts the set-aside state back exactly and checks each file's dige
     # The EXIT trap owns server shutdown. seq_broken prevents a second restore.
     case "$seq_name" in
       r3x-progress) bad R3 "$seq_failed. Driver stopped with state set aside.${r3_hist:+ Historical: $r3_hist}${r3x_probs:-}" ;;
+      d1-recorded-*) bad D1 "$seq_failed. Driver stopped with state set aside." ;;
       l69) bad L6-L9 "$seq_failed. Driver stopped with state set aside." ;;
       l7) bad L7 "$seq_failed. Driver stopped with state set aside." ;;
       r4r5) bad R4-R5 "$seq_failed. Driver stopped with state set aside." ;;
@@ -2674,7 +2684,7 @@ else:
     probs.append("unknown check %s" % mode)
 print("; ".join(probs))
 PY
-  # FIVE: four flags at G1 and no escalation. A fifth at G2 (ten minutes in) gives one escalation naming all five. G3 reads it back and sends nothing new. G4, two and a half hours on, adds no escalation and no retry.
+  # FIVE: four flags at G1 and no escalation. A fifth at G2 (twenty minutes in, outside the twelve-minute routine window) gives one escalation naming all five. G3 reads it back and sends nothing new. G4, two and a half hours on, adds no escalation and no retry.
   if ! seq_begin five; then r6_note FIVE "$seq_failed"
   else
     five_t0=$(python3 -I -c 'import time; print(int(time.time() * 1000) - 3 * 3600000)')
@@ -2683,10 +2693,10 @@ PY
     cp -f "$alerted_json" "$work/g5-1.alerted.json" 2>/dev/null || true
     r6_note FIVE-G1 "$(python3 -I "$work/fresh-check.py" five-1 "$work" "$main_pub_id" 2>&1)"
     python3 -I "$work/seed-plan.py" "$r1_log" "$five_t0" five-2 >/dev/null 2>&1 || r6_note FIVE-SEED "could not write the fifth item's second failure"
-    five_st=$(run_slice g5-2 "$((five_t0 + 600000))"); rx_settled "$five_st" FIVE-G2
+    five_st=$(run_slice g5-2 "$((five_t0 + 1200000))"); rx_settled "$five_st" FIVE-G2
     cp -f "$alerted_json" "$work/g5-2.alerted.json" 2>/dev/null || true
     r6_note FIVE-G2 "$(python3 -I "$work/fresh-check.py" five-2 "$work" "$main_pub_id" 2>&1)"
-    five_st=$(run_slice g5-3 "$((five_t0 + 1200000))"); rx_settled "$five_st" FIVE-G3
+    five_st=$(run_slice g5-3 "$((five_t0 + 1800000))"); rx_settled "$five_st" FIVE-G3
     cp -f "$alerted_json" "$work/g5-3.alerted.json" 2>/dev/null || true
     r6_note FIVE-G3 "$(python3 -I "$work/fresh-check.py" five-3 "$work" "$main_pub_id" 2>&1)"
     # The G2 escalation read back in scratch Main by its marker (the Main thread read, not the send record).
@@ -3209,6 +3219,7 @@ def bf():
     chk(p, num(sc2, "candidateCount") == 0, "C2: the card tick had other candidates, or candidateCount is missing")
     cr2 = sent("bf-c2", "watchdog-alert", 2)
     chk(p, len(cr2) == 1 and cr2[0].get("destination") == coord, "C2: want one attempt-2 card retry to the Coordinator")
+    chk(p, len(cr2) == 1 and cr2[0].get("anchor") == "anchor", "C2: the retry did not capture a real message boundary")
     chk(p, not sent("bf-c2", "watchdog-alert", 1), "C2: a second card was opened")
     # The failed card tick sends no first attempt, asks no choice, and skips triage.
     chk(p, not rws("bf-c2", "watchdog-delivery", outcome="sent", attempt=1), "C2: a first attempt was sent on the failed card tick")
@@ -3790,8 +3801,8 @@ sv_st=$(run_slice obl-okfalse-1 "$((post_b1 + 1 * 3600000))")
 case "$sv_st" in completed|alert-pending) srcv_note OBL-OK-FALSE "$(python3 -I "$work/srcvar-check.py" obl "$work/obl-okfalse-1.rows" 2>&1)" ;; *) srcv_note OBL-OK-FALSE "did not settle (status ${sv_st:-none})" ;; esac
 rm -f "$stubs/obl"
 # ---- L8 (constructed source error, real scan path). The obl stub exits 1 for one tick. The scan must name the obl source error, send an alert card, and never report the tick quiet (no info-logged row).
-# The same tick carries the B1-send input: the triage summary is a constructed 138,000-character string, so the card notice must be cut to the cap (row B1-send).
-python3 -I -c 'import json, sys; json.dump({"severity": "info", "summary": "constructed B1 detail " * 6000, "recommended_action": "ack"}, open(sys.argv[1], "w", encoding="utf8"))' "$SCRATCH_TRIAGE_FILE"
+# The same tick carries the B1-send input: the triage summary is a constructed 1,100,000-character string, so the card notice must be cut to the cap (row B1-send).
+python3 -I -c 'import json, sys; json.dump({"severity": "info", "summary": "constructed B1 detail." * 50000, "recommended_action": "ack"}, open(sys.argv[1], "w", encoding="utf8"))' "$SCRATCH_TRIAGE_FILE"
 printf '#!/bin/sh\necho "constructed obl failure" >&2\nexit 1\n' > "$stubs/obl" && chmod +x "$stubs/obl"
 l8_st=$(run_slice l8-1 "$((post_b1 + 2 * 3600000))")
 rm -f "$stubs/obl" "$SCRATCH_TRIAGE_FILE"
@@ -3812,7 +3823,7 @@ print("ok" if not quiet else "info-logged after the failed obl read (%d row)" % 
 ' "$work/l8-1.rows" 2>/dev/null || echo unreadable)
   if [ "$l8_state" = ok ] && [ -z "$srcv_obl" ]; then ok L8
   else bad L8 "${l8_state}${srcv_obl:+; source variants:$srcv_obl}; want a named source error, an alert card and no quiet tick, for nonzero, invalid JSON and ok:false"; fi
-  # ---- B1-send (real send on the scratch server, the L8 card). The sent body of the card notice must be at most 8,000 characters, carry the saved marker, and name a full-detail file that exists and holds the whole 138,000-character text.
+  # ---- B1-send (real send on the scratch server, the L8 card). The sent body of the card notice must be at most 8,000 characters, carry the saved marker, and name a full-detail file that exists and holds the whole 1,100,000-character text.
   b1s_state=$(python3 -I - "$work/l8-1.rows" "$work/l8-1.sends" 0 <<'PY' 2>/dev/null || echo unreadable
 import sys, json, os, re
 rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf8") if l.strip()]
@@ -3829,7 +3840,8 @@ for c in cards:
     if len(body) > 8000: print("the sent body is %d characters, want at most 8000" % len(body)); sys.exit(0)
     m = re.search(r"full text at (.+?)\]", body)
     if not m or not os.path.isfile(m.group(1)): print("the full-detail path is missing or the file is not there"); sys.exit(0)
-    if os.path.getsize(m.group(1)) < 130000: print("the full-detail file is smaller than the constructed input"); sys.exit(0)
+    with open(m.group(1), encoding="utf8") as full:
+        if "constructed B1 detail." * 50000 not in full.read(): print("the full-detail file lost part of the 1.1 MB summary"); sys.exit(0)
 print("ok")
 PY
 )
@@ -4020,7 +4032,96 @@ if [ -z "$mr_bad" ]; then ok B1-main-receipt
 else bad B1-main-receipt "Main escalation before any fault not read back by anchor in Main: ${mr_bad}"; fi
 
 # ---- D1 (triage cannot downgrade a liveness flag). The L1 scan flagged two items, and the triage stub answers info and ack. On a build without the liveness check the same scan has no flag, and its triage ends info-logged: that is the miss on main.
-# Routine failures alone are not replayed here: this row checks only the liveness case, from the recorded L1 tick.
+# D1 replays the same failures twice per recorded verdict. Only the second
+# run adds a constructed idle item. No past suppression state was recorded.
+cat > "$work/d1.py" <<'PY'
+import datetime as dt
+import json
+import pathlib
+import sys
+
+mode, fixture, index, variant, root, log, reply, seam = sys.argv[1:]
+root = pathlib.Path(root)
+key = "d1-recorded-" + index + "-" + variant
+def require(ok, message):
+    if not ok:
+        sys.exit(key + ": " + message)
+
+groups, failures, scan = [], [], None
+for line in pathlib.Path(fixture).read_text().splitlines():
+    row = json.loads(line)
+    if row["kind"] == "failure-in-window" and scan is None:
+        failures.append(row)
+    elif row.get("action") == "watchdog-scan" and failures and scan is None:
+        scan = row
+    else:
+        require(scan and row.get("action") == "scheduled-run" and row["outcome"] == "info-logged", "unpaired verdict")
+        groups.append((failures, scan, row))
+        failures, scan = [], None
+require(len(groups) == 3 and not failures and not scan, "incomplete historical fixture")
+failures, recorded, verdict = groups[int(index)]
+flag = int(variant == "flag")
+def instant(row):
+    return dt.datetime.fromisoformat(row["utc"].replace("Z", "+00:00"))
+
+if mode == "seed":
+    tick = instant(recorded)
+    shift = dt.timedelta() if seam == "1" else dt.datetime.now(dt.timezone.utc) - tick
+    with open(log, "w", encoding="utf8") as out:
+        for row in failures:
+            row["utc"] = (instant(row) + shift).isoformat(timespec="milliseconds")
+            print(json.dumps(row), file=out)
+    # Only severity and action survived sanitization. The summary is constructed.
+    pathlib.Path(reply).write_text(json.dumps({"severity": verdict["triageSeverity"],
+        "recommended_action": verdict["triageAction"], "summary": "scratch recorded verdict " + index}))
+    print(int((tick + shift).timestamp() * 1000))
+    print(key, "clock shift (ms)", int(shift.total_seconds() * 1000), file=sys.stderr)
+else:
+    rows = [json.loads(line) for line in (root / (key + ".rows")).read_text().splitlines() if line.strip()]
+    scans = [r for r in rows if r.get("action") == "watchdog-scan"]
+    require(len(scans) == 1, "expected one scan")
+    actual = scans[0]
+    data = json.loads((root / "triage-input.json").read_text())
+    private = set("planRepeatFlagged planRepeatNew sourceErrors livenessFlagged waiverRefused waiverNew readbackFailures cardReadbackFailures cardNoticeFailures livenessSources livenessItems sourceStatus".split())
+    require(not private.intersection(data), "new scan fields reached triage")
+    require(data["workflowFailures"] == actual["workflowFailures"] == len(failures), "missing historical failures")
+    require(all(f'{r["workflow"]} {r["stage"]} {r["outcome"]}' in data["details"] for r in failures), "wrong failures reached triage")
+    require(actual.get("livenessFlagged", 0) == flag and actual["candidateCount"] == len(failures) + flag, "unexpected candidates")
+    stops = [r for r in rows if r.get("action") == "scheduled-run" and r.get("workflow") == "watchdog-hourly"]
+    require(len(stops) == 1 and all(stops[0].get(k) == verdict[k] for k in ("triageSeverity", "triageAction")), "wrong verdict")
+    expected = "alerted:ack" if flag else verdict["outcome"]
+    require(stops[0]["outcome"] == expected, "wrong outcome")
+    cards = [r for r in rows if r.get("action") == "watchdog-delivery" and r.get("kind") == "watchdog-alert" and r.get("outcome") == "sent"]
+    require(len(cards) == flag, "wrong number of cards")
+    print(key, "historical count", recorded["workflowFailures"], "fresh count", actual["workflowFailures"], expected)
+PY
+d1_replay() {
+  local key="d1-recorded-$1-$2" tick status
+  local args=("$fx/d1-recorded-scans.jsonl" "$1" "$2" "$work" "$r1_log" "$SCRATCH_TRIAGE_FILE" "$l1_seam")
+  rm -f "$SCRATCH_TRIAGE_INPUT" || return 1
+  tick=$(python3 -I "$work/d1.py" seed "${args[@]}") || return 1
+  if [ "$2" = flag ]; then
+    cat > "$stubs/obl" <<'EOF' || return 1
+#!/bin/sh
+echo '{"ok":true,"items":[{"id":"d1-idle","tasks":[]}]}'
+EOF
+    chmod +x "$stubs/obl" || return 1
+  fi
+  status=$(run_slice "$key" "$tick")
+  [ "$status" = completed ] || { echo "$key did not complete ($status)"; return 1; }
+  python3 -I "$work/d1.py" check "${args[@]}"
+}
+d1_recorded=""
+for d1_index in 0 1 2; do
+  for d1_variant in routine flag; do
+    d1_key="d1-recorded-$d1_index-$d1_variant"
+    if seq_begin "$d1_key"; then
+      d1_replay "$d1_index" "$d1_variant" || d1_recorded+=" $d1_key"
+      seq_end
+    fi
+    if [ -n "$seq_failed" ]; then d1_recorded+=" $seq_failed"; fi
+  done
+done
 d1_state=$(python3 -I -c '
 import sys, json
 # The L1 tick own capture only: its one scan row, and no info-logged row in that tick.
@@ -4031,8 +4132,8 @@ if int(scans[0].get("livenessFlagged") or 0) != 2: print("the L1 scan flagged %s
 late = [r for r in rows if r.get("outcome") == "info-logged"]
 print("ok" if not late else "info-logged in the flagged L1 tick (%d row)" % len(late))
 ' "$work/l1-1.rows" 2>/dev/null || echo unreadable)
-if [ "$d1_state" = ok ]; then ok D1
-else bad D1 "${d1_state}; triage must not downgrade a liveness flag"; fi
+if [ "$d1_state" = ok ] && [ -z "$d1_recorded" ]; then ok D1
+else bad D1 "${d1_state}${d1_recorded}; triage must not downgrade a liveness flag"; fi
 # ---- D1-routine (a routine failure alone still ends info-logged). One change failure row is seeded at the real clock. For this tick the obl source is empty and the repeat switch is off (a real switch, set in watchdog.env for one tick), so the only signal is one routine workflow failure.
 w_obl="$XDG_STATE_HOME/agent-ops/empty-obl.json"
 printf '{"ok": true, "items": []}\n' > "$w_obl"
