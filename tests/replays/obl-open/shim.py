@@ -106,12 +106,15 @@ if original == who and n > 1:
     if mode == "thread-state":
         event("read-state", detail=n)
         output({**real(), "messages": []})
-    if mode in {"read-truncate", "drop-marker"}:
+    if mode in {"read-truncate", "drop-marker", "drop-once"}:
         event(mode, detail=n)
         data = real()
         messages = data["messages"]
-        if mode == "drop-marker":
+        if mode in {"drop-marker", "drop-once"}:
             keep = [m for m in messages if token not in m["text"]]
+            if mode == "drop-once" and len(keep) < len(messages):
+                # The next receipt may need this same message as its boundary.
+                fault.unlink()
             append(events, "drop-count", f"dropped={len(messages) - len(keep)}")
             output({**data, "messages": keep})
         index = next((i for i, m in enumerate(messages) if token in m["text"]), None)

@@ -705,16 +705,21 @@ def retry_second(s):
     c = h.check
     h.seed("item-rt-2", "rt2", 580)
     rt5 = h.tick("rt-5", 580)
-    rt6 = h.tick("rt-6", 611, f"drop-marker {s.coord} item item-rt-2;")
-    rt7 = h.tick("rt-7", 642, f"drop-marker {s.coord} item item-rt-2;")
-    rt8 = h.tick("rt-8", 643)
-    s5 = srow(rt5, "plan-repeat")
-    m2 = s5.get("marker") if s5 else None
-    c(s5 is not None and s5.get("destination") == s.coord, "R5: want one notice for item-rt-2 to the Coordinator")
+    s5, = rt5.sent("plan-repeat", 1)
+    m2 = s5["marker"]
+    c(bool(m2) and s5["destination"] == s.coord, "R5: want one notice for item-rt-2 to the Coordinator")
+    rt6 = h.tick("rt-6", 611, f"drop-once {s.coord} {m2}")
     c(st_at(rt6, m2) == "readback-failed", f"R6: item-rt-2 notice not readback-failed at its deadline ({st_at(rt6, m2)})")
-    r6 = srow(rt6, "plan-repeat", 2)
-    c(r6 is not None and r6.get("destination") == s.coord, "R6: want one attempt-2 retry to the Coordinator")
-    m2r = r6.get("marker") if r6 else None
+    r6, = rt6.sent("plan-repeat", 2)
+    m2r = r6["marker"]
+    c(bool(m2r) and m2r != m2 and r6["destination"] == s.coord, "R6: want one fresh retry at the Coordinator")
+    rt7 = h.tick("rt-7", 642, f"drop-once {s.coord} {m2r}")
+    rt8 = h.tick("rt-8", 643)
+    for original, later in ((rt5, rt6), (rt6, rt7)):
+        c(dropped(later) == 1, "expected exactly one hidden repeat marker per deadline")
+        card, = original.sent("watchdog-alert", 1)
+        c(st_at(later, card["marker"]) == "confirmed", "the independent card was not confirmed")
+        c(num(later.scan, "cardReadbackFailures") == 0, "the fault also affected a card")
     c(st_at(rt7, m2r) == "readback-failed", f"R7: the retry was not readback-failed at its second deadline ({st_at(rt7, m2r)})")
     c(len(rws(rt7, "watchdog-readback", outcome="readback-failed", marker=m2r)) == 1, "R7: no readback-failed row for the second failure")
     c(not rt7.sent("plan-repeat"), "R7: a third send was made")

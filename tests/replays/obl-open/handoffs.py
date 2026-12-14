@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
+import subprocess
 import sys
 
 
@@ -20,24 +20,30 @@ def seed(s):
     # Only the pull request metadata is constructed. T3 created the threads and messages.
     ids = (s.ops / "handoffs").read_text().splitlines()
     assert len(set(ids)) == len(ids) == 20
-    with sqlite3.connect(db_path().as_uri() + "?mode=rw", uri=True) as conn:
-        for i, tid in enumerate(ids):
-            prs = [dict(repository=f"example/constructed-handoff-project-{i}", number=n,
-                        snapshot={"state": "open"}) for n in range(1, 16)]
-            updated = conn.execute("""UPDATE orchestration_v2_projection_threads
-                SET payload_json=json_set(payload_json, '$.pullRequests', json(?))
-                WHERE thread_id=?""", (json.dumps(prs), tid))
-            assert updated.rowcount == 1, "missing scratch handoff"
+    # Node's SQLite supports the scratch server's contentless FTS triggers.
+    script = """
+    const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    const update = db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json, '$.pullRequests', json(?)) WHERE thread_id=?");
+    for (const [i, id] of JSON.parse(require('node:fs').readFileSync(0, 'utf8')).entries()) {
+      const prs = Array.from({length: 15}, (_, j) => ({
+        repository: 'example/constructed-handoff-project-' + i, number: j + 1, snapshot: {state: 'open'}
+      }));
+      if (update.run(JSON.stringify(prs), id).changes !== 1) throw Error('missing scratch handoff');
+    }
+    db.exec('COMMIT');
+    db.close();
+    """
+    subprocess.run(["node", "-e", script, db_path()], input=json.dumps(ids), text=True, check=True, timeout=30)
     s.switch("QUIET", 1)
     return ids
 
 
 def install(s, env):
-    # If there is no sqlite3 executable, use Python's SQLite engine on the same
-    # database and the actual watchdog queries. Only the read-only CLI form is accepted.
+    assert shutil.which("sqlite3"), "missing SQLite CLI"
     helper = s.stubs / "handoffs"
     s.stub(helper.name, Path(__file__).read_text())
-    env.update(WATCHDOG_QUIET_BIN=helper, WATCHDOG_SQLITE_BIN=shutil.which("sqlite3") or helper,
+    env.update(WATCHDOG_QUIET_BIN=helper, WATCHDOG_SQLITE_BIN=shutil.which("sqlite3"),
                WATCHDOG_T3_QUESTIONS_FILE=s.work / "questions.json")
 
 
@@ -71,15 +77,8 @@ def check(s, t, ids):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["quiet"]:
-        items = json.load(sys.stdin)["threads"]
-        verdicts = [dict(threadId=r["threadId"], messageId=r["messageId"], step=r["step"], verdict="handoff")
-                    for r in items if len(r["openPrs"]) == 15]
-        print(json.dumps(dict(verdicts=verdicts, errors=[])))
-    else:
-        db = db_path()
-        assert sys.argv[1:] == ["-readonly", "-json", str(db)]
-        assert sys.stdin.readline().strip() == ".timeout 3000"
-        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3) as conn:
-            conn.row_factory = sqlite3.Row
-            print(json.dumps([dict(r) for r in conn.execute(sys.stdin.read())]))
+    assert sys.argv[1:] == ["quiet"]
+    items = json.load(sys.stdin)["threads"]
+    verdicts = [dict(threadId=r["threadId"], messageId=r["messageId"], step=r["step"], verdict="handoff")
+                for r in items if len(r["openPrs"]) == 15]
+    print(json.dumps(dict(verdicts=verdicts, errors=[])))
