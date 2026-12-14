@@ -65,7 +65,11 @@ def event(kind, verdict="hit", detail="-"):
 
 
 if args[1] == "send":
-    if mode == "send-fail" and (not arg or original == arg):
+    if mode == "send-fail" and (not who or original == who):
+        if token == "clear-pin":
+            pin = fault.with_name("coordinator-thread-id")
+            assert pin.read_text().strip() == who
+            pin.write_text("")
         append(sends + ".faulted", "faulted", original)
         event(mode)
         error("scratch fault: send refused")

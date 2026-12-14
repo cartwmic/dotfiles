@@ -49,6 +49,8 @@ The fixtures were made by a local script that is not committed. It kept only the
 | B1-empty, B1-wrong-thread, B1-faults, B1-retry | Empty threads, wrong destinations, failed reads and sends, and a single retry at the saved destination | Scratch delivery with controlled faults |
 | false-alert | Daily measures and follow-through | Constructed |
 
+The first refused repeat send also clears the destination in that disposable home before the alert card opens. The card must remain answerable, log one failed delivery and save its unsent marker. The replay restores the destination before the next scan.
+
 ## Current limits
 
 - The earlier replay omitted the four recorded passes after revision. Their plan-gate events replace the four constructed controls in R4-R5. They have no item or matching failure. The replay shifts their timestamps together. It can show that these rows raised no alert, but cannot show that a pass cleared an earlier failure. R3 and R6 check progress separately with constructed item histories.
@@ -58,29 +60,9 @@ The fixtures were made by a local script that is not committed. It kept only the
 - The closed wait uses an ask. It does not exercise every dependency type. The steward reply has structural coverage only. The installed schedule and live delivery require separate observation.
 - A missing card marker is simulated only on multi-message reads. The second-failure control hides only the exact repeat marker on its own read. It then requires the separate card to confirm against the real thread. The retry must take its boundary from a real message on the unmodified one-message lookup.
 
-## Results
+## Replay history
 
-Results are recorded below, one line per run: the ref, the UTC date, the driver's commit, and the totals.
-
-- Branch, `--ref HEAD` at `63b35f065`, UTC 2026-12-14 10:25 to 10:29: TOTALS pass=24 fail=11, exit 1. L8 failed once (sourceErrors=0). `B1-main-receipt` passed. Failing: the 10 "not built" rows.
-- Branch, `--ref HEAD` at `63b35f065`, rerun UTC 2026-12-14 10:29 to 10:33: TOTALS pass=25 fail=10, exit 1. L8 and L8-ledger passed. `B1-main-receipt` passed. Failing: the 10 "not built" rows (L6-L9, L7, B1-send, B1-empty, B1-wrong-thread, B1-faults, B1-retry, R4-R5, R6-R9, false-alert).
-- Branch, `--ref HEAD` at `35217afd1`, UTC 2026-12-14 10:44 to 10:48: TOTALS pass=26 fail=9, exit 1. Newly passing: B1-send (constructed 138,000-character card summary, sent body at most 8,000 characters with its marker and a full-detail file), L5 and L8 and L8-ledger (rows sliced by log offset, each run waited to settle), D1-routine (reads its tick slice, no sleep). Failing: the 9 "not built" rows (L6-L9, L7, B1-empty, B1-wrong-thread, B1-faults, B1-retry, R4-R5, R6-R9, false-alert).
-- Branch, `--ref HEAD` at `5b8d7fbca`, UTC 2026-12-14 10:04 to 10:07: TOTALS pass=24 fail=10, exit 1. Newly passing: L1-ledger, L2-L3 (constructed ledger rows, real field shape). Still passing: every row listed for `a08766ecb`. Failing: the 10 "not built" rows (L6-L9, L7, B1-send, B1-empty, B1-wrong-thread, B1-faults, B1-retry, R4-R5, R6-R9, false-alert).
-- Branch, `--ref HEAD` at `a08766ecb`, UTC 2026-12-14 09:47 to 09:50: TOTALS pass=22 fail=11, exit 1. Passing: setup-sha256, setup-stage, setup-server, setup-workflow-registered, scratch-threads, main-drift, structural-delivery, fixtures-present, R1-R2, R3, B1-card, ledger-obl-missing, L1, W1, L4, L5, L8, L8-ledger, B1-receipts, D1, D1-routine, PRIVACY. Failing: the 11 "not built" rows (L2-L3, L6-L9, L7, B1-send, B1-empty, B1-wrong-thread, B1-faults, B1-retry, R4-R5, R6-R9, false-alert).
-- Main, `--ref main`, UTC 2026-12-14 09:31 (driver at `2bf744224`): TOTALS pass=8 fail=25, exit 1. Every behaviour row fails on main.
-- Earlier branch runs: `71e1b0fcd` gave pass=19 fail=12 (W1 failed on the second scan's card). `cbfd59a0e` failed B1-card, D1 and L8: the new repeat count was not returned from the scan step, so the card guard always passed. That is fixed at `b538b1e00`, which gave pass=19 fail=13 (W1 and L8 failed).
-
-Each result is for the code head named above. The driver commit that ran it is the same head.
-
-## Later historical results
-
-These observations describe the named revisions. Later revisions added the missing paths and isolated manual runs from the timer.
-
-- Branch, `--ref HEAD` at `b37f69603`, UTC 2026-12-14 11:19 to 11:29: TOTALS pass=26 fail=9, exit 1. Newly passing: L7 (historical: this run used the invented `dependency` field, since replaced with a closed ask). Lost: B1-receipts (see below). Still passing: every other row listed for `35217afd1`, unchanged in behaviour.
-- Failing by design, because a sub-check is not built: L6-L9 (open gate), R4-R5 (unsupported holds, split items), R6-R9 (five-item escalation, log-error checks, off switch), B1-faults (five of seven faults), B1-retry (second-failure case), false-alert (no stewards writes or daily measure).
-- Failing on a driver defect, at that revision: B1-receipts counts every `readback-failed` row after its seed, and the new rows that run earlier add some (count 7); B1-wrong-thread (the card notice itself carries the marker, so the Coordinator read-back confirms the real send and the probe premise does not hold); B1-empty (three Main deliveries were still pending before the switch, and the escalation's anchor was not empty).
-- R6-R9 also failed one sub-check: a second Main escalation named the repeat item after the first.
-- Rows that did not settle: none.
+Early local runs on December 14 were incomplete. They exposed missing checks, a lost repeat count, delivery records shared between unrelated scans and a duplicate escalation. Their results do not establish coverage of the current driver. The results below refer to published revisions.
 
 - At `3c274ed0d` on 2026-12-14 the replay passed 30 groups and failed five. The failures were R6-R9, B1-faults, B1-wrong-thread, B1-retry and false-alert. The closed-ask case and Main receipt passed. Two manual runs captured an extra scan.
 - At `92bc609a4` on 2026-12-14 the replay passed 34 groups. R6-R9 failed because the fifth item's second failure was five minutes old at the second scan. It still counted as a routine failure. The next revision delayed the scan. The parallel replay restores the ten-minute cadence and requires both the routine detail and the escalation.
@@ -89,3 +71,6 @@ These observations describe the named revisions. Later revisions added the missi
 - On 2026-12-14 the first parallel attempt at `eb8fddc41` started 127 manual runs in 41 homes. After about 15 minutes the privacy check stopped on this document and no group verdicts were reported. The two initial comparisons stopped before any baseline behaviour was observed. The first expected a different checkout branch and the second expected a Main destination in the old watchdog.
 - On 2026-12-14 at `af7035d29` one project failed to register. Only five of the six triage comparisons ran. This incomplete baseline does not establish all three misses.
 - On 2026-12-14 at `bf9506983`, all eight comparisons on main reproduced the expected behaviour. The branch completed in 205 seconds with 32 passes and three failures. The old SQLite library could not update the scratch metadata, blocking B1-send and L8. Hiding a repeat notice on every read also hid the boundary of a separate card, failing B1-retry.
+
+- On 2026-12-14, `5331b4a1d` and `ff0968c05` passed 35 groups in 209.0 and 203.7 seconds respectively. Both cleared the flags by emptying the ledger, so neither demonstrated recovery with open items.
+- On 2026-12-14, `97b547d54` passed all 35 groups in 205.1 seconds. Its 127 manual scans across 40 homes included the two recorded follow-up times with the items still open. It did not exercise the scheduled trigger.

@@ -2949,7 +2949,7 @@ function takeDailyReports(alerted: Alerted, now: number, scanIso: string): { day
 type RepeatItem = { key: string; evidence: string; count: number; reasons: string[]; latestRun: string; owner: string };
 // `gateRuns` are the runs with an open gate (open-items.json). An item of a gated run is held, not flagged: it stays in the saved state, so it is not cleared and raised again later.
 // `clearedAt` is each item whose latest run made qualifying progress in the window: the time of that progress. The caller clears a flag only when it is after the flag was first seen.
-function planRepeatScan(now: number, gateRuns: Map<string, number> = new Map()): { flagged: number; sourceError: string; details: string[]; items?: RepeatItem[]; held?: string[]; heldAt?: Record<string, number>; runItems?: Map<string, string>; prepRuns?: { run: string; item: string; at: number }[]; clearedAt?: Map<string, number>; t3Runs?: Record<string, string[]> } {
+function planRepeatScan(now: number, gateRuns: Map<string, number> = new Map()): { flagged: number; sourceError: string; details: string[]; items?: RepeatItem[]; held?: string[]; runItems?: Map<string, string>; prepRuns?: { run: string; item: string; at: number }[]; clearedAt?: Map<string, number>; t3Runs?: Record<string, string[]> } {
   if (!fs.existsSync(LOG_PATH)) return { flagged: 0, sourceError: "", details: [] };
   const since = now - PLAN_REPEAT_WINDOW_MS;
   let window: { rows: Record<string, unknown>[]; reached: boolean };
@@ -3003,7 +3003,6 @@ function planRepeatScan(now: number, gateRuns: Map<string, number> = new Map()):
   const items: RepeatItem[] = [];
   const clearedAt = new Map<string, number>();
   const held: string[] = [];
-  const heldAt: Record<string, number> = {}; // a held item -> the earliest time one of its open gates was first seen (ms)
   const t3RunsOf: Record<string, string[]> = {}; // every item -> its episode's real T3 run ids, whatever its count. A saved flag keeps the gates of these ids while it stands (R4).
   for (const [key, runs] of groups) {
     // Only the latest run clears (#1576, R3). A run's progress clears the item only if no later-started run of the item had begun by the time of that progress, so a late progress row from an older run cannot clear.
@@ -3028,10 +3027,8 @@ function planRepeatScan(now: number, gateRuns: Map<string, number> = new Map()):
     t3RunsOf[key] = episode.map((r) => t3Of.get(r)).filter((t): t is string => t !== undefined);
     if (count >= PLAN_REPEAT_MIN_FAILURES) {
       // R4: an open gate whose runId is one of the episode's T3 run ids holds the item quietly. An unrecorded hold is not a record, so it alerts like any other flag.
-      const gateTimes = episode.map((r) => { const t3 = t3Of.get(r); return t3 === undefined ? undefined : gateRuns.get(t3); }).filter((t): t is number => t !== undefined);
-      if (gateTimes.length > 0) {
+      if (heldAtGate(t3RunsOf[key], gateRuns) !== undefined) {
         held.push(key);
-        heldAt[key] = Math.min(...gateTimes);
         continue;
       }
       // Count stops only for failed runs. Never substitute an earlier run's owner.
@@ -3049,7 +3046,7 @@ function planRepeatScan(now: number, gateRuns: Map<string, number> = new Map()):
   }
   // For the daily cohort: each run's build preparation in the window, with its item (empty when the window does not name one), and each run's item.
   const prepRuns = [...prepAt].map(([run, at]) => ({ run, item: runItem.get(run) ?? "", at }));
-  return { flagged: details.length, sourceError: "", details, items, held, heldAt, runItems: runItem, prepRuns, clearedAt, t3Runs: t3RunsOf };
+  return { flagged: details.length, sourceError: "", details, items, held, runItems: runItem, prepRuns, clearedAt, t3Runs: t3RunsOf };
 }
 
 // One path for every watchdog notice (Trust 2.2a): capped at 8,000 characters with a unique marker and a path to the full text, and each send is logged.
@@ -4078,7 +4075,6 @@ workflow(
       "notify-coordinator-card",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },
       Effect.gen(function* () {
-        if (!coordinatorId) return { ok: false };
         const sent = yield* Effect.promise(() => deliverNotice("watchdog-alert", coordinatorId, `"watchdog-alert" card: ${title}`));
         return { ok: sent.ok === true };
       }),

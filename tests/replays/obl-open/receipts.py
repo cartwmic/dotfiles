@@ -288,7 +288,18 @@ def coord_send_read(s):
     h = Home(s, passes=True)
     c = h.check
     h.seed("item-bf-1", "bf1", 0)
-    t1 = h.tick("bf-t1", 0, f"send-fail {s.coord}")
+    # The repeat send fails first. Lose the scratch destination before the card opens.
+    pin = s.ops / "coordinator-thread-id"
+    saved = pin.read_bytes()
+    try:
+        t1 = h.tick("bf-t1", 0, f"send-fail {s.coord} clear-pin")
+    finally:
+        pin.write_bytes(saved)
+    cards = rws(t1, "watchdog-delivery", kind="watchdog-alert")
+    c(acknowledged(t1) and not sends(t1), "T1: the card must open without sending to a missing destination")
+    c(len(cards) == 1 and cards[0]["destination"] == "" and cards[0]["outcome"] == "not-sent"
+      and cards[0]["notifyFailures"] == cards[0]["cardNoticeFailures"] == 1
+      and st_at(t1, cards[0]["marker"]) == "not-sent", "T1: missing card failure record or counts")
     c(hit(t1, "send-fail", s.coord), "T1: no send-fail hit on the Coordinator")
     c(len(rws(t1, "watchdog-delivery", kind="plan-repeat", outcome="not-sent")) == 1, "T1: want one not-sent notice")
     c((num(t1.scan, "notifyFailures") or 0) >= 1, "T1: notifyFailures is not counted")
