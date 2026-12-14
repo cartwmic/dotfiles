@@ -19,7 +19,8 @@ when this pod's own CPU use (its cgroup's cpu.stat) over the last tick is half a
 one a tick and at most 2 x JOBS at once (class Admission). Where the counter cannot be read there are never more than JOBS.
 Prints one JSON list on stdout, in the order of the suites:
 {"suite", "rc", "out", "secs", "cpu"}, where out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
-child's user+system CPU seconds with its own children's. The parent's own start and imports are paid once for all the suites.
+child's user+system CPU seconds with its own children's. start and end are when the child started and when its result was read, on
+time.monotonic(), a clock every process on the machine shares (scripts/ci-par.py uses them to time a measured suite). The parent's own start and imports are paid once for all the suites.
 """
 import json
 import os
@@ -205,8 +206,9 @@ def main():
                 with open(os.path.join(outdir, str(i)), encoding="utf-8", errors="replace") as f:
                     out = f.read()
                 os.unlink(os.path.join(outdir, str(i)))
-                done[i] = {"suite": specs[i], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started,
-                           "cpu": ru.ru_utime + ru.ru_stime}
+                ended = time.monotonic()
+                done[i] = {"suite": specs[i], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": ended - started,
+                           "cpu": ru.ru_utime + ru.ru_stime, "start": started, "end": ended}
     os.rmdir(outdir)
     json.dump([done[i] for i in range(len(specs))], sys.stdout)
     return 0
