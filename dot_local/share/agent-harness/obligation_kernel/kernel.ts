@@ -101,8 +101,8 @@ function unavailable(_ref: string): OwnerAnswer {
   return "unavailable";
 }
 
-export function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+export function contractDigest(c: Contract): string {
+  return createHash("sha256").update(JSON.stringify(c)).digest("hex");
 }
 
 function unproven(cause: Cause, detail?: string): Failure {
@@ -288,7 +288,7 @@ export function freeze(c: Contract, sentences: string[]): FreezeResult {
   for (const n of c.not_rows) known.push(n.text_sha256);
   const uncovered = sentences.filter((s) => known.indexOf(s) < 0);
   if (uncovered.length > 0) return { ok: false, uncovered };
-  return { ok: true, sha256: sha256Hex(JSON.stringify(c)) };
+  return { ok: true, sha256: contractDigest(c) };
 }
 
 function asDelta(v: unknown): Delta | undefined {

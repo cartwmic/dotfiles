@@ -1,11 +1,11 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { amend, evaluate, freeze, ownerNone, render, sha256Hex } from "./kernel.ts";
+import { amend, contractDigest, evaluate, freeze, ownerNone, render } from "./kernel.ts";
 import type { Contract, Delta, Evidence, Target } from "./kernel.ts";
 
-// Command-line entry for the obligation kernel. Exit codes: 0 holds, 1 refused, 2 bad input.
-// One JSON line per call goes to the measures log.
+// Command-line entry for the obligation kernel. Exit 0: holds or accepted. Exit 1: evidence refused.
+// Exit 2: malformed input (bad JSON or shape, missing file, unknown command, bad args) or unwritable log.
 
 class BadInput extends Error {}
 
@@ -29,7 +29,7 @@ function need(f: Flags, name: string): string {
   return v;
 }
 
-function load(path: string): { value: unknown; text: string } {
+function load(path: string): unknown {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -37,7 +37,7 @@ function load(path: string): { value: unknown; text: string } {
     throw new BadInput("no-file");
   }
   try {
-    return { value: JSON.parse(text), text };
+    return JSON.parse(text);
   } catch {
     throw new BadInput("bad-json");
   }
@@ -70,21 +70,21 @@ function contractOk(v: unknown): boolean {
 
 function targetOk(v: unknown): boolean {
   const t = v as Target;
-  return isObj(t) && typeof t.head === "string" && typeof t.author === "string" && (t.tree === undefined || typeof t.tree === "string") && (t.base === undefined || typeof t.base === "string");
+  return isObj(t) && typeof t.head === "string" && typeof t.author === "string" &&
+    (t.tree === undefined || typeof t.tree === "string") &&
+    (t.base === undefined || typeof t.base === "string");
 }
 
-function evidenceOk(v: unknown): boolean {
-  return Array.isArray(v) && v.every(isObj);
-}
+const evidenceOk = (v: unknown): boolean => Array.isArray(v) && v.every(isObj);
 
 function doEvaluate(f: Flags): Outcome {
   const contract = load(need(f, "contract"));
   const evidence = load(need(f, "evidence"));
   const target = load(need(f, "target"));
-  if (!contractOk(contract.value) || !evidenceOk(evidence.value) || !targetOk(target.value)) {
+  if (!contractOk(contract) || !evidenceOk(evidence) || !targetOk(target)) {
     throw new BadInput("bad-json");
   }
-  const result = evaluate(contract.value as Contract, evidence.value as Evidence[], target.value as Target, ownerNone());
+  const result = evaluate(contract as Contract, evidence as Evidence[], target as Target, ownerNone());
   const lines = render(result);
   if (result.verdict === "holds") lines.push("VERDICT holds");
   const unmet: string[] = [];
@@ -93,15 +93,15 @@ function doEvaluate(f: Flags): Outcome {
     else if (r.status === "unproven") unmet.push(r.row + ":" + r.causes.join(";"));
   }
   const code = result.verdict === "holds" ? 0 : 1;
-  return { code, lines, verdict: result.verdict, contractSha: sha256Hex(contract.text), unmet };
+  return { code, lines, verdict: result.verdict, contractSha: contractDigest(contract as Contract), unmet };
 }
 
 function doFreeze(f: Flags): Outcome {
   const contract = load(need(f, "contract"));
   const sentences = load(need(f, "sentences"));
-  if (!contractOk(contract.value)) throw new BadInput("bad-json");
-  const result = freeze(contract.value as Contract, asArray(sentences.value) as string[]);
-  const sha = sha256Hex(contract.text);
+  if (!contractOk(contract)) throw new BadInput("bad-json");
+  const result = freeze(contract as Contract, asArray(sentences) as string[]);
+  const sha = contractDigest(contract as Contract);
   if (result.ok) return { code: 0, lines: ["FROZEN " + result.sha256], verdict: "frozen", contractSha: sha, unmet: [] };
   const lines = ["REFUSED freeze uncovered=" + result.uncovered.length];
   return { code: 1, lines, verdict: "refused", contractSha: sha, unmet: [] };
@@ -110,16 +110,16 @@ function doFreeze(f: Flags): Outcome {
 function doAmend(f: Flags): Outcome {
   const contract = load(need(f, "contract"));
   const deltas = load(need(f, "deltas"));
-  if (!contractOk(contract.value)) throw new BadInput("bad-json");
-  const list = asArray(deltas.value);
-  const owner = ownerNone();
-  let current = contract.value as Contract;
+  if (!contractOk(contract)) throw new BadInput("bad-json");
+  const list = asArray(deltas);
+  const sha = contractDigest(contract as Contract);
+  let current = contract as Contract;
   const lines: string[] = [];
   let refused = 0;
   for (let i = 0; i < list.length; i = i + 1) {
     const delta = list[i] as Delta;
     const author = typeof delta?.author === "string" ? delta.author : "";
-    const result = amend(current, delta, author, owner);
+    const result = amend(current, delta, author, ownerNone());
     if (result.ok) {
       current = result.contract;
       lines.push("ACCEPTED delta=" + i);
@@ -129,7 +129,7 @@ function doAmend(f: Flags): Outcome {
     }
   }
   const code = refused > 0 ? 1 : 0;
-  return { code, lines, verdict: refused > 0 ? "refused" : "accepted", contractSha: sha256Hex(contract.text), unmet: [] };
+  return { code, lines, verdict: refused > 0 ? "refused" : "accepted", contractSha: sha, unmet: [] };
 }
 
 function run(cmd: string, rest: string[]): Outcome {

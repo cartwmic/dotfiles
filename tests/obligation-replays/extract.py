@@ -211,19 +211,24 @@ def resolve_tree(repo, target):
             capture_output=True, text=True, check=False,
         )
     except OSError:
-        fail("git is not available, no receipt")
+        raise BuildError("git is not available")
     if out.returncode != 0 or not out.stdout.strip():
-        fail("target " + target + " is not in the checkout (fetch the PR ref first), no receipt")
+        raise BuildError("target " + target + " is not in the checkout (fetch the PR ref first)")
     return out.stdout.strip()
 
 
 def guard_window(args):
     if sha256_file(args.log) != args.sha256:
         fail("capture sha256 differs from the pin, no receipt")
-    tree = resolve_tree(args.repo, args.target)
+    try:
+        tree = resolve_tree(args.repo, args.target)
+    except BuildError as err:
+        fail(str(err) + ", no receipt")
     if tree != args.tree:
         fail("resolved tree differs from the pinned tree, no receipt")
     rows = read_rows(args.log)
+    # watched_before counts deny rows at exactly the window start; watched_after counts rows in
+    # [start, end]. A changed digest therefore reflects deny rows in (start, end].
     receipt = {
         "reader": "guard-window",
         "key": WATCHED_KEY,
@@ -755,6 +760,7 @@ def check_all(srcs, only=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="extract.py")
+    parser.set_defaults(build_only=None)
     sub = parser.add_subparsers(dest="cmd")
     win = sub.add_parser("guard-window")
     win.add_argument("--log", required=True)
@@ -766,13 +772,18 @@ def main(argv):
     win.add_argument("--repo", default=REPO)
     bld = sub.add_parser("build")
     bld.add_argument("--sources", required=True)
-    bld.add_argument("--only", help="limit build to one case folder")
+    bld.add_argument("--only", dest="build_only", help="limit build to one case folder")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--sources", dest="check_sources", default=os.environ.get("OBL_REPLAY_SOURCES"))
     parser.add_argument("--only", help="limit build or --check to one case folder")
     args = parser.parse_args(argv)
     if args.cmd == "guard-window":
         return guard_window(args)
+    if args.check and args.cmd == "build":
+        parser.error("--check cannot be combined with build")
+    if args.only is not None and args.build_only is not None and args.only != args.build_only:
+        parser.error("two different --only names")
+    only = args.only if args.only is not None else args.build_only
     if args.cmd == "build" or args.check:
         try:
             srcs = load_sources(args.sources if args.cmd == "build" else args.check_sources)
@@ -781,14 +792,14 @@ def main(argv):
             return 2
         if args.cmd == "build":
             try:
-                built = build_all(srcs, args.only)
+                built = build_all(srcs, only)
             except (BuildError, OSError, subprocess.SubprocessError) as err:
                 print("extract: " + str(err), file=sys.stderr)
                 return 2
             print("built: " + ", ".join(built))
             return 0
         try:
-            matched, total, bad = check_all(srcs, args.only)
+            matched, total, bad = check_all(srcs, only)
         except (BuildError, OSError, subprocess.SubprocessError) as err:
             print("extract: " + str(err), file=sys.stderr)
             return 2
