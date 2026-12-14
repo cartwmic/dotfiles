@@ -245,14 +245,23 @@ export function checksAreClean(rollup: unknown, repo?: string, budget?: BudgetVe
   return { ok: true, detail: `${others.length} check(s) passed` };
 }
 
-/** What a change record must say for this PR head: pure, so a test can read each rule. Intent-file checks need the disk and `vouch`, and run in the workflow. */
-export function validateChangeRecord(rec: unknown, prHead: string, evidence?: unknown, bar?: string): { ok: boolean; reason: string; jobEvidenceIssue?: true } {
+type RecordCheck = { ok: boolean; reason: string; jobEvidenceIssue?: true };
+
+function recordHeadProblem(rec: unknown, prHead: string): RecordCheck | undefined {
   const r = rec as Record<string, any> | null;
   if (!r || typeof r !== "object" || Array.isArray(r)) return { ok: false, reason: "change record is not an object" };
   if (r.outcome !== "completed") return { ok: false, reason: `change record outcome is ${JSON.stringify(r.outcome)}, not completed` };
   if (typeof r.head !== "string" || !/^[0-9a-f]{40}$/i.test(r.head)) return { ok: false, reason: "change record head is not a 40-hex commit" };
   if (r.head.toLowerCase() !== String(prHead).toLowerCase()) return { ok: false, reason: "change record head is not the PR head: the PR changed since the change run" };
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return { ok: false, reason: "change record holds no reviews" };
+  return undefined;
+}
+
+/** What a change record must say for this PR head: pure, so a test can read each rule. Intent-file checks need the disk and `vouch`, and run in the workflow. */
+export function validateChangeRecord(rec: unknown, prHead: string, evidence?: unknown, bar?: string): RecordCheck {
+  const problem = recordHeadProblem(rec, prHead);
+  if (problem) return problem;
+  const r = rec as Record<string, any>;
   const reviews = acceptReviews(r, evidence, bar); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
   if (!reviews.ok) return reviews;
   const c = r.checkin;
@@ -1216,7 +1225,10 @@ workflow(
           } catch {
             return fail(kit ? "native adoption record unreadable" : "change record unreadable");
           }
-          const evidence = record?.triage ? await readTriageEvidence(record, "completed", readReviewJobs, sha256Text) : undefined;
+          // A stale or unfinished record cannot name review jobs for this PR.
+          const evidence = record?.triage && !recordHeadProblem(record, prInfo.head)
+            ? await readTriageEvidence(record, "completed", readReviewJobs, sha256Text)
+            : undefined;
           const valid = validateChangeRecord(record, prInfo.head, evidence, bar);
           const logReview = (result: { ok: boolean; reason: string }) => appendWorkflowLog({
             action: "review-jobs", prUrl: payload.prUrl, phase: "merge", workflow_id: record?.workflowId,
