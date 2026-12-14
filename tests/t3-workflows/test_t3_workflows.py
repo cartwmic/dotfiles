@@ -3084,7 +3084,7 @@ if (!String(rec.reviewSource.inheritedRecord).endsWith(`${full.name}.json`)) fai
 const row = logRows().find((x) => x.run === p.name && x.stage === 'adopt');
 same([row.outcome, row.inherited_record, row.owner_wait_ms, row.head, row.reviews.length], ['completed', true, 0, head, 2], 'the adopt stage row');
 // the unmodified merge-gate accepts the adopt record for its head, and checks the inherited intent
-const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ pr: { headRefOid: headSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
+const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ pr: { headRefOid: headSha, baseRefOid: fullRec.baseSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
 const mg = await mergeOn(recordFileFor(p.name), head);
 same([mg.merged, mg.outcome], [true, 'merged'], 'the unmodified merge-gate merges the adopt record');
 same(intentCaptured('messages'), 'INHERIT-INTENT-SENTINEL', 'merge-gate checked the inherited intent');
@@ -3171,7 +3171,7 @@ same(x.r.result.outcome, 'completed', 'the owner approves: the adopt run complet
 const approvedRec = recordOf(x.r.result);
 same([approvedRec.reviewSource.intentApprovedBy, approvedRec.intentText], ['owner-gate', 'GATE-INTENT-SENTINEL'], 'the record carries the approved intent and who approved it');
 setIntentMode('pass');
-setGh({ pr: { headRefOid: approvedRec.head, body: `Plane: ${x.p.planeItem}\n` } }); clearMerges();
+setGh({ pr: { headRefOid: approvedRec.head, baseRefOid: approvedRec.baseSha, body: `Plane: ${x.p.planeItem}\n` } }); clearMerges();
 const gmg = (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recordFileFor(x.p.name) })).result;
 same([gmg.merged, gmg.outcome, intentCaptured('messages')], [true, 'merged', 'GATE-INTENT-SENTINEL'], 'the unmodified merge-gate merges the owner-gated adopt record and checks its intent');
 // an intent longer than a question shows: the question names the file, and the file holds all of it
@@ -3298,7 +3298,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 # The normal run checks pragmatism before the existing reviewers, with no extra agents.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "obligation-open", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "obligation-terminal", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "obligation-open", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "obligation-terminal", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 

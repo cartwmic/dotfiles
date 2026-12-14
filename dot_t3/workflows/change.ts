@@ -52,7 +52,7 @@ import type { SuiteReference } from "../../.local/share/agent-harness/workflow_c
 import { checkSuiteProof, runSuiteProof, suiteBudgetMs, suiteOverrun, suiteRoute } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
-import { acceptReviews, checkCleanJobs, readTriageEvidence, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { ObligationRecord } from "../../.local/share/agent-harness/workflow_clients/obligations.ts";
@@ -796,7 +796,7 @@ function readRunState(t3RunId: string): RunState | null {
   }
   try {
     const { claim: c, obligationOpen } = JSON.parse(text) as Partial<RunState>;
-    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns }, obligationOpen: obligationOpen === true } : { claim: null };
+    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns }, obligationOpen: obligationOpen === true } : { claim: null, obligationOpen: obligationOpen === true };
   } catch {
     return { claim: null };
   }
@@ -1518,13 +1518,18 @@ workflow(
           const name = s(prior?.name);
           const head = s(prior?.head).toLowerCase();
           if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
+          const logReview = (result: { ok: boolean; reason: string }) => {
+            const status = reviewJobStatus(result);
+            appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "inherit", workflow_id: prior.workflowId, reason: result.reason.slice(0, 240) });
+            return status;
+          };
           const evidence = prior.triage ? yield* Effect.promise(() => readTriageEvidence(prior, "completed", readReviewJobs, sha256Text)) : undefined;
-          const accepted = acceptReviews(prior, evidence, bar); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
-          if (!accepted.ok) return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${accepted.reason}`);
-          if (!prior.triage?.dispositions?.length) {
-            const jobs = yield* Effect.promise(() => checkCleanJobs(prior, "completed", readReviewJobs, sha256Text));
-            if (!jobs.ok) return fail("adopt-failed", "priorRecord review jobs: " + jobs.reason);
+          const review = acceptReviews(prior, evidence, bar);
+          if (!review.ok) {
+            const status = logReview(review);
+            return fail(status === "execution-failure" ? status : "adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
           }
+          if (prior.triage?.dispositions?.length) logReview(review);
           let slotReal = "";
           try {
             slotReal = fs.realpathSync(changeRecordPath(name));
@@ -1574,6 +1579,11 @@ workflow(
           if (bar === "shared" && resolved.bar !== "shared") return fail("adopt-failed", `run ${name} ran on the ${resolved.bar} bar: a shared-bar adopt run does not inherit it`);
           if (!wrote) return fail("adopt-failed", `workflows.jsonl has no change-record row for run ${name} at head ${head.slice(0, 12)} that names priorRecord`);
           if (!rows.some((r) => r.stage === "end" && r.outcome === "completed")) return fail("adopt-failed", `run ${name} has no end row with outcome completed`);
+          if (!prior.triage?.dispositions?.length) {
+            const jobs = yield* Effect.promise(() => checkCleanJobs(prior, "completed", readReviewJobs, sha256Text));
+            const status = logReview(jobs);
+            if (!jobs.ok) return fail(status === "execution-failure" ? status : "adopt-failed", "priorRecord review jobs: " + jobs.reason);
+          }
           const approvedBefore = rows.some((r) => (r.stage === "plan-approval" || r.stage === "adopt-approval") && r.outcome === "approved") || wrote.intent_approved_by === "inherited-record";
           if (bar === "shared" && !approvedBefore) return fail("adopt-failed", `workflows.jsonl has no owner approval for run ${name}`);
           // Stored inline intent: the digest its run logged must be the digest of the text on the record, or the record was edited.
@@ -4144,9 +4154,14 @@ workflow(
         );
         if (!fin3.ok) return yield* endWith("tree-moved", fin3.detail, workDir, wt.branch);
       }
+      // A failed close must never leave a completed change record or end row.
+      const closed = yield* journalObligation("obligation-terminal", { event: "terminal" });
+      obligationOpen = false;
+      if (!closed.ok) return yield* endWith("execution-failure", "Could not close the open work record: " + closed.reason, workDir, wt.branch);
+      writeRunState(t3RunId, { claim: planeClaim }, payload.name);
       const written = yield* step(
         "write-change-record",
-        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String) }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
         Effect.gen(function* () {
           const refusePins = (reason: string) => {
             appendStageLog(payload.name, "change-record", "refused", undefined, { reason: reason.slice(0, 300) });
@@ -4224,14 +4239,14 @@ workflow(
           };
           // The review evidence is checked by the same rule merge-gate applies before anything is written, for an adopt run too. A refusal writes nothing.
           const evidence = record.triage ? yield* Effect.promise(() => readTriageEvidence(record, "write", readReviewJobs, sha256Text)) : undefined;
-          const accepted = acceptReviews(record, evidence, bar);
+          const review = acceptReviews(record, evidence, bar);
+          const accepted = review.ok && !record.triage
+            ? yield* Effect.promise(() => checkCleanJobs(record, "write", readReviewJobs, sha256Text)) : review;
+          const status = reviewJobStatus(accepted);
+          appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "write", workflow_id: t3RunId, reason: accepted.reason.slice(0, 240) });
           if (!accepted.ok) {
-            appendStageLog(payload.name, "change-record", "refused", undefined, { reason: accepted.reason.slice(0, 300) });
-            return { ok: false, path: "", detail: `review evidence refused: ${accepted.reason}`.slice(0, 300) };
-          }
-          if (!record.triage) {
-            const jobs = yield* Effect.promise(() => checkCleanJobs(record, "write", readReviewJobs, sha256Text));
-            if (!jobs.ok) return refusePins(jobs.reason);
+            appendStageLog(payload.name, "change-record", status, undefined, { reason: accepted.reason.slice(0, 300) });
+            return { ok: false, path: "", detail: accepted.reason.slice(0, 300), executionFailed: status === "execution-failure" };
           }
           try {
             fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -4253,7 +4268,7 @@ workflow(
           }
         }),
       );
-      if (!written.ok) return yield* endWith("record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
+      if (!written.ok) return yield* endWith(written.executionFailed ? "execution-failure" : "record-failed", `The change record could not be written: ${written.detail}`, workDir, wt.branch);
       recordFile = written.path;
       yield* planeProgress(
         "completed",

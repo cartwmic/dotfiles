@@ -506,7 +506,7 @@ const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 const FULL_TESTS = { name: 'tests', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/2' };
 const FULL_BUDGET = { name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/3' };
 const defaultGh = () => ({
-  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [CLEAN_CI, FULL_TESTS, FULL_BUDGET], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, baseRefOid: 'b'.repeat(40), statusCheckRollup: [CLEAN_CI, FULL_TESTS, FULL_BUDGET], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
   statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false, mergeReplies: [], mergeAttempts: [],
 });
 const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
@@ -948,7 +948,7 @@ function runAgent(name, opts) {
   const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
   const confirmation = /^confirm-r([1-9][0-9]*)-(.+)$/.exec(name);
   let value = confirmation
-    ? recordedDecision(JSON.parse(script.journal['pin-triage-r' + confirmation[1]]), seatModels.reviewers.findIndex((r) => r.name === confirmation[2]))
+    ? recordedDecision(JSON.parse(script.journal['pin-triage-r' + confirmation[1]] ?? script.replayJournal?.['pin-triage-r' + confirmation[1]]), seatModels.reviewers.findIndex((r) => r.name === confirmation[2]))
     : script.reply(name, opts, { worktreePath, planFile });
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
   if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
@@ -1611,7 +1611,6 @@ function run(name, payload) {
 // The answers classify fixture facts. They confer no authority on any real commit.
 const recordedReadings = [
   {
-    "provider": "seat-reviewer",
     "model": "claude-opus-5-5",
     "source_sha256": "076ed18d23a04a8fedcd787161705f3ad69be31f07595c66eb42d46d9b4edbdc",
     "answers": {
@@ -1638,7 +1637,6 @@ const recordedReadings = [
     }
   },
   {
-    "provider": "antigravity",
     "model": "gemini-4-neon-medium",
     "source_sha256": "94d5263dd0be447d8d7b39a9443c93b4a76d71f4229f04123b25b4137778b680",
     "answers": {
@@ -1721,7 +1719,9 @@ function saveCleanRun(workflow, runName, journal, outcomes) {
     const seat = seats.reviewers.find((r) => name === 'diff-review-' + r.name || name.startsWith('diff-review-' + r.name + '-f'));
     const threadId = response.thread.threadId;
     const providerInstanceId = seat.instanceId;
-    const executedModel = recordedReadings.find((v) => v.provider === providerInstanceId)?.model;
+    // Adapter dispatch scenarios deliberately route both seats through one provider.
+    // Replay the recorded model for each reviewer slot without changing the dispatched instance.
+    const executedModel = recordedReadings[seats.reviewers.indexOf(seat) % recordedReadings.length].model;
     const startedAt = at(n++), endedAt = at(n++);
     steps.push({ name, threadId, kind: 'agent', status: 'completed', attempts: 1, startedAt, endedAt, result: response.value });
     threads[name] = { thread: { threadId, providerInstanceId, runCount: 1 },
@@ -1793,8 +1793,10 @@ async function runAsync(name, payload, runId = `t3run-${++runIdSeq}`) {
     if (name === 'change' && result.outcome === 'completed' && recordedRuns.has(runId)) {
       const saved = recordedRuns.get(runId);
       saved.name = result.name;
-      if (script.journal['write-change-record']) saved.steps.push({ name: 'write-change-record', kind: 'step',
-        status: 'completed', result: script.journal['write-change-record'] });
+      const write = script.journal['write-change-record'] ?? script.replayJournal?.['write-change-record'];
+      if (write && !saved.steps.some((s) => s.name === 'write-change-record')) {
+        saved.steps.push({ name: 'write-change-record', kind: 'step', status: 'completed', result: write });
+      }
     }
     return { result, calls: agentCalls.slice(from), runId };
   } finally { curWorkflow = ''; curRunId = ''; }
@@ -1898,7 +1900,7 @@ const writes = (file, text = 'x\n', commit = true) => (name, opts, ctx) => {
 const recordOf = (res) => JSON.parse(fs.readFileSync(res.summary.match(/Change record: (\S+)/)[1], 'utf8'));
 const recordFileFor = (name) => path.join(tmpState, 'agent-ops', 'change-records', `${name}.json`);
 const endRows = (name) => logRows().filter((r) => r.workflow === 'change' && r.run === name && r.stage === 'end').map((r) => r.outcome);
-const reset = () => { script.replayJournal = null; script.manualPlanFile = false; script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
+const reset = () => { script.replayJournal = null; script.agentReplay = null; script.manualPlanFile = false; script.reply = passReply; script.answer = () => 'approve'; script.reason = () => 'a stated reason'; script.fails = () => null; asks.length = 0; fs.writeFileSync(churnCalls, ''); fs.writeFileSync(churnQueue, ''); setChurnDefault('churn'); setIntentMode('pass'); setCs('clean'); setVouch('ok'); };
 const done = async (payload) => { const r = await runAsync('change', payload); dropWorktree(repo, r.result); return r; };
 const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """

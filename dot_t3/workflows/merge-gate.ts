@@ -30,7 +30,7 @@ import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/s
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
-import { acceptReviews, checkCleanJobs, readTriageEvidence } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -641,15 +641,14 @@ function loggedIds(action: string, match: (row: Record<string, unknown>) => bool
   return ids;
 }
 
-/** Reads the PR's head commit and state without blocking the event loop. */
-async function readHead(prUrl: string): Promise<{ ok: boolean; head: string; state: string }> {
-  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,state"], { timeout: 30_000 });
+/** Read both tips together. Failure statuses can still be posted on a known head if the base is unavailable. */
+async function readPins(prUrl: string) {
+  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,baseRefOid,state"], { timeout: 30_000 });
   try {
-    if (res.code !== 0) return { ok: false, head: "", state: "" };
-    const j = JSON.parse(res.stdout);
-    return { ok: typeof j.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(j.headRefOid), head: String(j.headRefOid ?? ""), state: String(j.state ?? "") };
+    const j = res.code === 0 ? JSON.parse(res.stdout) : {};
+    return { ok: typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()), head: String(j.headRefOid ?? ""), base: typeof j.baseRefOid === "string" ? j.baseRefOid : "", state: String(j.state ?? "") };
   } catch {
-    return { ok: false, head: "", state: "" };
+    return { ok: false, head: "", base: "", state: "" };
   }
 }
 
@@ -658,13 +657,16 @@ async function readHead(prUrl: string): Promise<{ ok: boolean; head: string; sta
  * Before it posts, it lists the commit's statuses and logs any `merge-gate/*` status whose id the gate never logged as its own (`foreign-status`).
  * Never throws; a status that was not posted says why.
  */
-async function postGateStatus(prUrl: string, state: "success" | "failure", description: string, expectHead?: string): Promise<{ posted: boolean; detail: string; head: string }> {
+async function postGateStatus(prUrl: string, state: "success" | "failure", description: string, expectHead?: string, expectBase?: string): Promise<{ posted: boolean; detail: string; head: string }> {
   const pr = parsePr(prUrl);
   if (!pr) return { posted: false, detail: "pr url not understood", head: "" };
-  const now = await readHead(prUrl);
+  const now = await readPins(prUrl);
   if (!now.ok) return { posted: false, detail: "head unreadable", head: "" };
   if (now.state !== "OPEN") return { posted: false, detail: `state=${now.state}`, head: now.head };
   if (expectHead && now.head.toLowerCase() !== expectHead.toLowerCase()) return { posted: false, detail: "head moved since the record", head: now.head };
+  if (state === "success" && (!expectBase || !isSha40(expectBase) || now.base.toLowerCase() !== expectBase.toLowerCase())) {
+    return { posted: false, detail: "base moved since the record or could not be read", head: now.head };
+  }
   const base = `repos/${pr.owner}/${pr.repo}`;
   const listed = await runCommand("gh", ["api", `${base}/commits/${now.head}/statuses?per_page=100`], { timeout: 30_000 });
   try {
@@ -754,21 +756,30 @@ export function classifyMerge(res: { code: number | null; stdout: string; stderr
   return { kind: "failed", detail: res.code === 0 ? `merge not confirmed: ${said}` : `merge refused: ${said || `exit ${res.code}`}` };
 }
 
-/** Merges the PR in one call, pinned to `head` so GitHub refuses it if the head moved, and retries "Base branch was modified" (another PR landed first) a few times. A call that fails in a way that may still have merged is checked by reading the PR. */
-async function mergePr(prUrl: string, method: string, head: string): Promise<{ ok: boolean; kind: string; detail: string }> {
+/** GitHub pins only the head in this request. Re-read both tips before every attempt, including a retry.
+ * The base check is a preflight. Atomic protection still depends on the server. */
+async function mergePr(prUrl: string, method: string, head: string, base: string): Promise<{ ok: boolean; kind: string; detail: string }> {
   const pr = parsePr(prUrl);
   if (!pr) return { ok: false, kind: "failed", detail: "pr url not understood" };
   const attempts = Math.max(1, Math.floor(envMs("MERGE_GATE_MERGE_ATTEMPTS", 3)));
   const pause = envMs("MERGE_GATE_MERGE_RETRY_MS", 5_000);
   let last: { kind: string; detail: string } = { kind: "failed", detail: "no attempt" };
   for (let i = 1; i <= attempts; i++) {
+    const current = await readPins(prUrl);
+    if (!current.ok || current.head.toLowerCase() !== head.toLowerCase()) {
+      return { ok: false, kind: "head-moved", detail: "head moved after the pass" };
+    }
+    if (current.state === "MERGED") return { ok: true, kind: "merged", detail: "already merged on this head" };
+    if (current.state !== "OPEN" || !isSha40(base) || current.base.toLowerCase() !== base.toLowerCase()) {
+      return { ok: false, kind: "base-moved", detail: "the PR is no longer open on the reviewed base" };
+    }
     const res = await runCommand("gh", ["api", "-X", "PUT", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${head}`], { timeout: 60_000 });
     const got = classifyMerge(res);
     if (got.kind === "merged") return { ok: true, kind: "merged", detail: i > 1 ? `merged on attempt ${i}` : "merged" };
     last = got;
     // An error or a timeout may still have merged: the PR is read again, and counts as merged only on the head the record covers.
     if (got.kind !== "head-moved") {
-      const now = await readHead(prUrl);
+      const now = await readPins(prUrl);
       if (now.ok && now.state === "MERGED" && now.head.toLowerCase() === head.toLowerCase()) return { ok: true, kind: "merged", detail: "merged (confirmed by reading the PR)" };
     }
     if (got.kind !== "base-moved") break;
@@ -1060,16 +1071,22 @@ workflow(
           }
           const evidence = record?.triage ? await readTriageEvidence(record, "completed", readReviewJobs, sha256Text) : undefined;
           const valid = validateChangeRecord(record, prInfo.head, evidence, bar);
-          if (!valid.ok) return fail(valid.reason);
+          const logReview = (result: { ok: boolean; reason: string }) => appendWorkflowLog({
+            action: "review-jobs", prUrl: payload.prUrl, phase: "merge", workflow_id: record?.workflowId,
+            outcome: reviewJobStatus(result), reason: result.reason.slice(0, 240),
+          });
+          if (!valid.ok) {
+            logReview(valid);
+            return fail(valid.reason);
+          }
           if (!isSha40(record.baseSha)) {
             const reason = "the change record names no reviewed base and head";
             appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, outcome: "incomplete", patch: "refused: " + reason });
             return fail(reason);
           }
-          if (!record.triage?.dispositions?.length) {
-            const jobs = await checkCleanJobs(record, "completed", readReviewJobs, sha256Text);
-            if (!jobs.ok) return fail(jobs.reason);
-          }
+          const jobs = record.triage?.dispositions?.length ? valid : await checkCleanJobs(record, "completed", readReviewJobs, sha256Text);
+          logReview(jobs);
+          if (!jobs.ok) return fail(jobs.reason);
           // Only a kit run checked here can add kit details to the public summary.
           delete record.kitRun;
           delete record.kitReviewer;
@@ -1114,6 +1131,7 @@ workflow(
       }),
     );
     if (!rec.ok) {
+      if (rec.reason.startsWith("execution-failure:")) return yield* blockWith("execution-failure", rec.reason);
       return yield* blockWith(rec.reason === "the change record names no reviewed base and head" ? "plan-check-incomplete" : "change-record", rec.reason);
     }
     const record = JSON.parse(rec.json) as Record<string, any>;
@@ -1373,7 +1391,7 @@ workflow(
         const statusText = isTriaged(record)
           ? `change record ok; ${triageSummary(record)}; check-in ${record.checkin?.state}` // counts only, inside GitHub's 140-character status limit
           : `${record.kitRun ? `kit run ${String(record.kitRun).slice(0, 40)}` : "change record"} ok; reviewers passed; check-in ${record.checkin?.state}`;
-        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", statusText, record.head));
+        const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", statusText, record.head, record.baseSha));
         appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "success", posted: res.posted, detail: res.detail });
         return { ok: res.posted, detail: res.detail };
       }),
@@ -1386,17 +1404,7 @@ workflow(
       "merge-pr",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, kind: Schema.String }) },
       Effect.gen(function* () {
-        // The head is read again right before the merge: a push since the pass would otherwise merge code nobody reviewed.
-        const now = yield* Effect.promise(() => readHead(payload.prUrl));
-        if (!now.ok || now.head.toLowerCase() !== String(record.head).toLowerCase()) {
-          return { ok: false, detail: "head moved after the pass", kind: "head-moved" };
-        }
-        // A replayed step finds the PR already merged on this head: that is the answer, not a second merge.
-        if (now.state === "MERGED") {
-          appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "merged", detail: "already merged on this head" });
-          return { ok: true, detail: "merged", kind: "merged" };
-        }
-        const done = yield* Effect.promise(() => mergePr(payload.prUrl, method, String(record.head)));
+        const done = yield* Effect.promise(() => mergePr(payload.prUrl, method, String(record.head), String(record.baseSha)));
         if (!done.ok) return { ok: false, detail: done.detail, kind: done.kind };
         appendWorkflowLog({
           action: "merge-gate",
@@ -1409,7 +1417,7 @@ workflow(
       }),
     );
     if (!merged.ok) {
-      return yield* blockWith(merged.kind === "head-moved" || merged.kind === "merge-race-exhausted" ? merged.kind : "merge-failed", merged.detail);
+      return yield* blockWith(merged.kind === "head-moved" || merged.kind === "base-moved" || merged.kind === "merge-race-exhausted" ? merged.kind : "merge-failed", merged.detail);
     }
 
     // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.

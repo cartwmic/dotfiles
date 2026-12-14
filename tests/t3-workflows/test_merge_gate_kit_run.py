@@ -69,7 +69,7 @@ function kitShow({ answers, findings, dispositions = [], verified = PRHEAD, sche
 }
 const setShow = (show) => fs.writeFileSync(showFile, JSON.stringify(show));
 const PR = 'https://github.com/cartwmic/scratch/pull/7';
-setGh({ pr: { headRefOid: PRHEAD } });
+setGh({ pr: { headRefOid: PRHEAD, baseRefOid: BASE } });
 const kitGate = async (show, extra = {}) => { delete process.env.KIT_FAKE_MODE; if (extra.mode) process.env.KIT_FAKE_MODE = extra.mode; if (show) setShow(show); clearMerges(); fs.writeFileSync(kitCalls, '');
   const { mode, ...rest } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, kitRun: { id: 'run-1' }, ...rest })).result; };
 const blockedDetail = () => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';

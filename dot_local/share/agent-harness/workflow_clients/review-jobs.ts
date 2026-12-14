@@ -131,7 +131,7 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
     const pinned = typeof step.name === "string" && /^(?:check-(?:worktree|adopt)-preconditions|commit-work(?:-f[1-9][0-9]*)?)$/.test(step.name);
     const packet = step.name === "write-change-record" || typeof step.name === "string"
       && /^(?:pin-triage-r[1-9][0-9]*|check-review-deferrals(?:-f[1-9][0-9]*)?)$/.test(step.name);
-    if (packet && step.environmentId != null) return refuse("review evidence step is not local");
+    if ((pinned || packet) && (step.environmentId != null || step.kind !== "step")) return refuse("review evidence is not a local workflow step");
     const pin = pinned && isRecord(step.result) ? step.result : null;
     steps.push({
       name: step.name,

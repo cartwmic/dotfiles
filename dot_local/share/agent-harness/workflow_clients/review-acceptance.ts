@@ -231,12 +231,12 @@ function matchJobOrigin(input: unknown, sha256: (text: string) => string, triage
   if (!Number.isSafeInteger(a.fixRounds) || a.fixRounds < 0) return refuse("missing repair round");
   const suffix = a.fixRounds ? "-f" + a.fixRounds : "";
   const pins = journal.steps.filter((s: any) => s?.name === "check-worktree-preconditions" || s?.name === "check-adopt-preconditions");
-  if (pins.length !== 1 || pins[0].status !== "completed" || pins[0].result?.ok !== true
+  if (pins.length !== 1 || pins[0].kind !== "step" || pins[0].status !== "completed" || pins[0].result?.ok !== true
       || pins[0].result.baseSha !== target.base) return refuse("wrong or missing journal base");
   const adopt = pins[0].name === "check-adopt-preconditions";
   const commits = journal.steps.filter((s: any) => s?.name === "commit-work" + suffix);
   const pin = adopt ? pins[0] : commits.length === 1 ? commits[0] : null;
-  if (pin?.status !== "completed" || pin.result?.ok !== true
+  if (pin?.kind !== "step" || pin.status !== "completed" || pin.result?.ok !== true
       || (adopt ? pin.result.pinnedHead : pin.result.head) !== target.head) return refuse("wrong or missing journal head");
   if (!exactText(a.stage) || !["builder", "judge"].includes(a.role) || typeof a.blind !== "boolean") {
     return refuse("missing stage or review role");
@@ -407,6 +407,11 @@ export function resolveReviewVotes(
   return { ok: true, reason: "recorded review votes match the workflow journal", origins };
 }
 
+export function reviewJobStatus(result: { ok: boolean; reason: string }) {
+  if (result.ok) return "pass";
+  return result.reason.startsWith("execution-failure:") ? "execution-failure" : "refused";
+}
+
 // Called after structural validation. The completed reader requires the
 // independent tree recorded by the writer after resolving the reviewed commit.
 export function checkCleanJobs(
@@ -452,11 +457,11 @@ export function readTriageEvidence(
 ): Promise<unknown> {
   return (async () => {
     if (!r?.triage || !exactText(r.workflowId) || !Array.isArray(r.triage.dispositions)
-        || !Array.isArray(r.expectedReviewers) || !r.expectedReviewers.every(exactText)) return;
+        || !Array.isArray(r.expectedReviewers) || !r.expectedReviewers.every(exactText)) return { readFailure: "malformed triage assignment" };
     const proposal = r.triage.proposal;
     const assessment = "assess-review-r" + r.reviewRound;
     if (proposal !== assessment && !(Number.isSafeInteger(r.fixRounds) && r.fixRounds > r.reviewFixRounds
-        && proposal === "fix-review-f" + r.fixRounds)) return;
+        && proposal === "fix-review-f" + r.fixRounds)) return { readFailure: "unexpected proposal stage" };
     const judges = r.expectedReviewers.slice(0, 2);
     const stages = [proposal, ...judges.map((name: string) => "confirm-r" + r.reviewRound + "-" + name)];
     const data = await read(r.workflowId, stages);
@@ -464,13 +469,13 @@ export function readTriageEvidence(
     const { journal, reads } = data;
     const { run, reviewers, steps } = journal;
     if (run.runId !== r.workflowId || run.workflow !== "change" || reads.length !== stages.length
-        || !Array.isArray(reviewers) || JSON.stringify(reviewers.map((v: any) => v.name)) !== JSON.stringify(r.expectedReviewers)) return;
+        || !Array.isArray(reviewers) || JSON.stringify(reviewers.map((v: any) => v.name)) !== JSON.stringify(r.expectedReviewers)) return { readFailure: "workflow or reviewer roster mismatch" };
     if (phase === "write" ? run.status !== "running" || run.result != null
-        : run.status !== "completed" || run.result?.outcome !== "completed" || run.result?.name !== r.name) return;
+        : run.status !== "completed" || run.result?.outcome !== "completed" || run.result?.name !== r.name) return { readFailure: "wrong workflow state for confirmation" };
     const target = { run: r.name, workflow: r.workflowId, head: r.head, tree: r.tree, base: r.baseSha, round: r.reviewRound };
     const packet = triagePacket(r);
     const pins = steps.filter((s: any) => s.name === "pin-triage-r" + r.reviewRound);
-    if (pins.length !== 1 || pins[0].kind !== "step" || pins[0].status !== "completed" || pins[0].result !== packet) return;
+    if (pins.length !== 1 || pins[0].kind !== "step" || pins[0].status !== "completed" || pins[0].result !== packet) return { readFailure: "missing or stale proposal pin" };
     const digest = sha256(packet);
     const origins = [];
     const confirmations = [];
@@ -478,30 +483,30 @@ export function readTriageEvidence(
     for (const [i, stage] of stages.entries()) {
       const step = steps.find((s: any) => s.name === stage);
       const threadRead = reads.find((v: any) => v.stage === stage)?.threadRead;
-      if (!step?.result || !threadRead) return;
+      if (!step?.result || !threadRead) return { readFailure: "missing proposal or confirmation job" };
       if (i ? !(Date.parse(pins[0].endedAt) <= Date.parse(step.startedAt))
-          : !(Date.parse(step.endedAt) <= Date.parse(pins[0].startedAt))) return;
+          : !(Date.parse(step.endedAt) <= Date.parse(pins[0].startedAt))) return { readFailure: "job order does not match the proposal pin" };
       const assignment = { ...target, stage, attempt: step.attempts, fixRounds: r.reviewFixRounds,
         output_sha256: sha256(JSON.stringify(step.result)), role: i ? "judge" : "builder", blind: i > 0 };
-      if (i > 0 && (threadRead.thread?.runCount !== 1 || threadRead.recentRuns?.length !== 1)) return;
+      if (i > 0 && (threadRead.thread?.runCount !== 1 || threadRead.recentRuns?.length !== 1)) return { readFailure: "confirmation thread was reused" };
       const familyByModel = data.familyByModel;
       const match = matchJobOrigin({ target, assignment, journal, threadRead, familyByModel }, sha256, true);
-      if (!match.ok || !match.origin) return;
+      if (!match.ok || !match.origin) return { readFailure: match.reason };
       origins.push(match.origin);
       const result = step.result;
       if (i === 0) {
-        if (!Array.isArray(result.dispositions) || result.dispositions.length !== answers.length) return;
+        if (!Array.isArray(result.dispositions) || result.dispositions.length !== answers.length) return { readFailure: "proposal count differs from recorded answers" };
         for (const d of answers) {
           const original = result.dispositions.find((v: any) => v.ref === d.ref);
-          if (!original || ANSWER_KEYS.some((key) => original[key] !== d[key])) return;
+          if (!original || ANSWER_KEYS.some((key) => original[key] !== d[key])) return { readFailure: "the proposed disposition changed" };
         }
         continue;
       }
       if (match.origin.providerInstanceId !== reviewers[i - 1].instanceId || result.digest !== digest
-          || !Array.isArray(result.answers) || result.answers.length !== answers.length) return;
+          || !Array.isArray(result.answers) || result.answers.length !== answers.length) return { readFailure: "confirmation instance, digest or answer count differs" };
       for (const d of answers) {
         const response = result.answers.find((v: any) => v.ref === d.ref);
-        if (!response || !nonblank(response.reason)) return;
+        if (!response || !nonblank(response.reason)) return { readFailure: "missing confirmation or blank reason" };
         confirmations.push({ ...d, judge: match.origin.runId, confirms: response.verdict === "confirm" });
       }
     }

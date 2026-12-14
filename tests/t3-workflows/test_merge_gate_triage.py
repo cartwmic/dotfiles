@@ -64,7 +64,7 @@ const gate = async (rec, answer, prUrl = SHARED_PR, existingFile = undefined) =>
     }
     saveTriageRun(rec.workflowId, journal, outcomes);
   }
-  setGh({ pr: { headRefOid: rec.head, body: 'Plane: PROJ-41\n' } });
+  setGh({ pr: { headRefOid: rec.head, baseRefOid: rec.baseSha, body: 'Plane: PROJ-41\n' } });
   clearMerges();
   asks.length = 0;
   script.answer = () => answer;
