@@ -21,10 +21,9 @@ TOOL_ALIASES = {"apply_patch": "Edit",
                 # The observed child listing (combined-1). Its Claude name is ListAgents, in the unused_orchestration class, which
                 # lead and builder deny.
                 "collaboration::list_agents": "ListAgents",
-                # The recorded child-agent names (CONTRACT.md, from the pinned binary) map to their policy classes, so the shared policy
-                # judges them: spawn_agent and wait_agent are helper (Agent); send_input and resume_agent are agent_control (SendMessage);
-                # close_agent is agent_control (TaskStop). Whether a child runs under the parent's hooks is not proven: proof is required
-                # before merge and before switch (CONTRACT.md, child agents). A bare name without the collaboration:: prefix stays unmapped and is refused.
+                # Codex can join the collaboration namespace and operation without a separator.
+                # Match only the two helper operations. Bare names stay unclassified.
+                "collaborationspawn_agent": "Agent", "collaborationwait_agent": "Agent",
                 "collaboration::spawn_agent": "Agent", "collaboration::wait_agent": "Agent",
                 "collaboration::send_input": "SendMessage", "collaboration::resume_agent": "SendMessage",
                 "collaboration::close_agent": "TaskStop"}
