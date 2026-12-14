@@ -416,15 +416,10 @@ fi
 {{- $adapterSeats := includeTemplate "t3_adapter_seats" . | fromJson }}
 {{- range $id := $adapterSeats.owned }}{{ $owned = append $owned $id }}{{ end }}
 {{- range $id, $w := $adapterSeats.wanted }}
-{{-   if hasKey $w "binary" }}
-{{- /* Codex (AGENT-41 run 4, Slice 2): the instance runs the fixed per-seat launcher, never plain codex. Both identities and the absolute CODEX_HOME are set in the instance environment; no argument override reaches the launcher. */}}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false) (dict "name" "COORDINATOR_SEAT" "value" $w.seat "sensitive" false) (dict "name" "CODEX_HOME" "value" $w.home "sensitive" false)) "config" (dict "setupMode" "existing" "binaryPath" $w.binary)) }}
+{{-   if eq (toString $w.seat_env) "T3_SEAT" }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
 {{-   else }}
-{{-     if eq (toString $w.seat_env) "T3_SEAT" }}
-{{-       $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
-{{-     else }}
-{{-       $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" (printf "%s %s" $w.seat_env $w.seat))) }}
-{{-     end }}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" (printf "%s %s" $w.seat_env $w.seat))) }}
 {{-   end }}
 {{- end }}
 {{- if eq $hub "on" }}

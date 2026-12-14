@@ -3455,58 +3455,15 @@ console.log(JSON.stringify({ ok: true }));
 HANG_GUARD = 300
 
 
-def run_harness(scenario, body, models=MODELS, extra=(), policy=None):
-    """Run one scenario. `policy` (AGENT-41 run 4): a seats.json to read instead of the shipped one, for an enabled-route proof."""
+def run_harness(scenario, body, models=MODELS, extra=()):
     with tempfile.TemporaryDirectory() as td:
         # A private TMPDIR: a scenario that counts the temp files its client left must not count another run's (a run killed on its timeout leaves its own)
         private_tmp = Path(td) / "tmp"
         private_tmp.mkdir()
-        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(policy or SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
+        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
     if r.returncode != 0:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])
-
-
-SEATS_POLICY = SEATS / "seats.json"
-
-
-def real_route(harness):
-    """(model, effort option id, effort value) for a route, read from the real seat data (seats.json and the seat-models fixture), not typed in.
-    Each value is checked against the policy here, so a change to the real data fails in this helper, not in a dispatch case."""
-    policy = json.loads(SEATS_POLICY.read_text(encoding="utf-8"))
-    adapter = policy["t3_adapters"][harness]
-    option = policy["harnesses"][harness]["effort_option"]
-    if harness == "antigravity":
-        main = json.loads(MODELS.read_text(encoding="utf-8"))["main"]
-        model, value = main["model"], main["options"][0]["value"]
-        assert main["options"][0]["id"] == option, option
-    elif harness == "pi":
-        entry = policy["models"]["gpt-sol-high"]
-        assert entry["harness"] == "pi", entry
-        model, value = entry["model"], entry["effort"]
-    elif harness == "codex":
-        model, value = "gpt-6.1-sol", "high"
-        assert model in adapter["hidden_models"], model
-    else:
-        raise ValueError(harness)
-    assert value in adapter["effort_values"], value
-    return model, option, value
-
-
-def full_seat(seat, instance_id, harness):
-    """A seat entry the loader accepts on `harness`: its instance, its model, and its harness's effort option set to an allowed real value."""
-    model, option, value = real_route(harness)
-    return {**seat, "instanceId": instance_id, "model": model, "options": [{"id": option, "value": value}]}
-
-
-def scratch_policy(td, enable=None):
-    """A copy of the shipped seats.json in `td` with the adapter `enable` turned on. enable=None keeps the shipped flags."""
-    policy = json.loads(SEATS_POLICY.read_text(encoding="utf-8"))
-    if enable is not None:
-        policy["t3_adapters"][enable]["enabled"] = True
-    path = Path(td) / "seats-scratch.json"
-    path.write_text(json.dumps(policy), encoding="utf-8")
-    return path
 
 
 def workflow_source(name):

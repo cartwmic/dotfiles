@@ -13,7 +13,6 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "tests/seat-models/fixtures/seat-models.json"
 TS = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
 POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
 
@@ -56,20 +55,10 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertEqual(got, ["claude", "claude", "claude", "codex", "codex", "pi", "antigravity"])
 
     def test_generated_seat_instances_map_by_the_seat_prefix_and_the_adapter_prefix(self):
-        """Test-edit (AGENT-41 run 4, Slice 2): codex has no `prefix` any more (instance_pattern seat-{seat}-codex), so the retired
-        codex-seat-scout id maps to no harness. Slice 3 rejects it explicitly; here it is simply not a route."""
         got = self.call(("harnessOfInstance", "seat-lead"), ("harnessOfInstance", "seat-reviewer"),
                         ("harnessOfInstance", "agy-seat-lead"), ("harnessOfInstance", "pi-seat-builder"),
                         ("harnessOfInstance", "codex-seat-scout"))
-        # Test-edit (AGENT-41 run 4, Slice 3, lead item 2): only generated routes count. The live policy has antigravity and pi disabled, so
-        # agy-seat-* and pi-seat-* are not routes here (None), while the seat-* Claude rule still reads seat-lead and seat-reviewer as claude.
-        self.assertEqual([r["ok"] for r in got], ["claude", "claude", None, None, None])
-
-    def test_a_dedicated_codex_route_is_unrouteable_while_codex_is_disabled(self):
-        """AGENT-41 run 4 (Slice 3, plan line 50): the live policy has codex disabled, so no seat-<seat>-codex id is a route. Neither the
-        Claude seat-* rule nor anything else may pick one up."""
-        got = self.call(("harnessOfInstance", "seat-lead-codex"), ("harnessOfInstance", "seat-builder-codex"))
-        self.assertEqual([r["ok"] for r in got], [None, None])
+        self.assertEqual([r["ok"] for r in got], ["claude", "claude", "antigravity", "pi", "codex"])
 
     def test_an_unknown_or_bare_id_maps_to_null_and_never_throws(self):
         got = self.call(("harnessOfInstance", "mystery-1"), ("harnessOfInstance", "main"), ("harnessOfInstance", ""),
@@ -90,23 +79,15 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
 
     def test_withEffort_sets_the_harness_option_when_the_value_is_allowed(self):
         claude = seat("seat-lead", ("effort", "medium"), model="claude-sonnet-5-5")
-        codex = seat("codex")  # Test-edit (AGENT-41 run 4, Slice 2): a hand-made codex id, since seat-*-codex reads as Claude until Slice 3
+        codex = seat("codex-seat-scout")
         got = self.call(("withEffort", claude, "high"), ("withEffort", codex, "xhigh"))
         self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "high"}])
         self.assertEqual(got[1]["ok"]["options"], [{"id": "reasoningEffort", "value": "xhigh"}])
 
     def test_withEffort_refuses_a_value_the_harness_does_not_allow(self):
-        # Test-edit (AGENT-41 run 4, Slice 3, lead item 2): antigravity and pi are disabled in the live policy, so their prefixed ids are not
-        # routes. This test turns both on in a scratch copy so that it still tests the value check.
-        with tempfile.TemporaryDirectory(prefix="seat-agy-on-") as d:
-            policy = json.loads(POLICY.read_text(encoding="utf-8"))
-            policy["t3_adapters"]["antigravity"]["enabled"] = True
-            policy["t3_adapters"]["pi"]["enabled"] = True
-            path = Path(d) / "seats.json"
-            path.write_text(json.dumps(policy), encoding="utf-8")
-            antigravity = seat("agy-seat-reviewer", ("thought_level", "medium"))
-            pi = seat("pi-seat-builder")
-            got = run_calls([{"fn": "withEffort", "args": [antigravity, "xhigh"]}, {"fn": "withEffort", "args": [pi, "medium"]}], path)
+        antigravity = seat("agy-seat-reviewer", ("thought_level", "medium"))
+        pi = seat("pi-seat-builder")
+        got = self.call(("withEffort", antigravity, "xhigh"), ("withEffort", pi, "medium"))
         self.assertIn("not allowed on antigravity", got[0]["throws"])
         self.assertIn("not allowed on pi", got[1]["throws"])
 
@@ -128,107 +109,6 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertIn("no known harness", got[1]["throws"])
 
 
-LOAD_DRIVER = """
-import { pathToFileURL } from "node:url";
-const mod = await import(pathToFileURL(process.argv[2]).href);
-try { mod.loadSeatModels(); console.log(JSON.stringify({ ok: true })); } catch (e) { console.log(JSON.stringify({ throws: String(e.message) })); }
-"""
-
-SEAT_KEYS = ["main", "coordinator", "lead", "planner", "builder", "builder_small", "scout", "computer", "swarm_workers", "swarm_synthesis"]
-
-
-def models_with(**instances):
-    """A valid seat-models file (version 1, the fixture's seats) with the instances passed in. Test-edit (AGENT-41 run 4, Slice 3): both readers
-    now check version 1 and each seat's effort option and model, so a Codex route passed in also takes its own option (reasoningEffort) and a
-    model it can run (gpt-6.3-astra)."""
-    obj = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    for key, instance in instances.items():
-        if instance.endswith("-codex"):
-            obj[key] = {**obj[key], "instanceId": instance, "model": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "value": "high"}]}
-        else:
-            obj[key] = {**obj[key], "instanceId": instance}
-    return obj
-
-
-def load_with(models, policy_path):
-    """loadSeatModels() run on `models` under `policy_path`, reported as data (ok or the thrown message)."""
-    with tempfile.TemporaryDirectory(prefix="seat-load-") as d:
-        driver, seats_file = Path(d) / "driver.mjs", Path(d) / "seat-models.json"  # both ours, outside the repo
-        driver.write_text(LOAD_DRIVER)
-        seats_file.write_text(json.dumps(models))
-        env = dict(os.environ, SEATS_POLICY_PATH=str(policy_path), SEAT_MODELS_PATH=str(seats_file))
-        done = subprocess.run(["node", str(driver), str(TS)], env=env, capture_output=True, text=True, timeout=120)
-        if done.returncode != 0:
-            raise AssertionError("node failed: " + done.stderr)
-        return json.loads(done.stdout)
-
-
-class DedicatedCodexRoutesTest(unittest.TestCase):
-    """AGENT-41 run 4, Slice 3 (amended.md: only lead and builder get a dedicated Codex route; both readers reject disabled, retired,
-    unlisted and wrong-role routes). These run against a scratch copy of the policy with codex enabled, and the live policy (codex off)."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory(prefix="seat-codex-enabled-")
-        policy = json.loads(POLICY.read_text(encoding="utf-8"))
-        policy["t3_adapters"]["codex"]["enabled"] = True
-        cls.enabled = Path(cls.tmp.name) / "seats.json"
-        cls.enabled.write_text(json.dumps(policy), encoding="utf-8")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
-
-    def harness_under(self, policy_path, *ids):
-        return [r["ok"] for r in run_calls([{"fn": "harnessOfInstance", "args": [i]} for i in ids], policy_path)]
-
-    def test_the_two_listed_seats_read_as_codex_when_codex_is_enabled(self):
-        self.assertEqual(self.harness_under(self.enabled, "seat-lead-codex", "seat-builder-codex"), ["codex", "codex"])
-
-    def test_every_other_seat_or_role_on_a_codex_shaped_id_is_unrouteable_even_when_enabled(self):
-        ids = ["seat-planner-codex", "seat-reviewer-codex", "seat-scout-codex", "seat-computer-codex", "seat-main-codex",
-               "seat-coordinator-codex", "seat-builder_small-codex", "seat-swarm_workers-codex"]
-        self.assertEqual(self.harness_under(self.enabled, *ids), [None] * len(ids))
-
-    def test_a_retired_codex_seat_id_is_unrouteable(self):
-        ids = ["codex-seat-lead", "codex-seat-builder", "codex-seat-scout"]
-        self.assertEqual(self.harness_under(self.enabled, *ids), [None] * len(ids))
-        self.assertEqual(self.harness_under(POLICY, *ids), [None] * len(ids))
-
-    def test_the_live_policy_with_codex_disabled_routes_no_codex_seat_id(self):
-        ids = ["seat-lead-codex", "seat-builder-codex"]
-        self.assertEqual(self.harness_under(POLICY, *ids), [None, None])
-
-    def test_a_dedicated_route_reads_codex_effort_from_codex_when_enabled(self):
-        got = run_calls([{"fn": "withEffort", "args": [seat("seat-builder-codex"), "xhigh"]}], self.enabled)[0]
-        self.assertEqual(got["ok"]["options"], [{"id": "reasoningEffort", "value": "xhigh"}])
-
-    def test_loading_a_table_with_the_dedicated_routes_on_their_own_seats_succeeds(self):
-        models = models_with(lead="seat-lead-codex", builder="seat-builder-codex")
-        self.assertEqual(load_with(models, self.enabled), {"ok": True})
-
-    def test_loading_refuses_a_dedicated_route_on_a_seat_that_is_not_its_own(self):
-        """builder_small, planner, a reviewer, main and coordinator may not point at either dedicated route."""
-        cases = {"builder_small": "seat-builder-codex", "planner": "seat-lead-codex", "main": "seat-lead-codex",
-                 "coordinator": "seat-builder-codex", "scout": "seat-builder-codex"}
-        for key, instance in cases.items():
-            with self.subTest(seat=key, instance=instance):
-                got = load_with(models_with(**{key: instance}), self.enabled)
-                self.assertIn("throws", got, "a wrong-role route must refuse the table")
-
-    def test_loading_refuses_a_reviewer_on_a_dedicated_route(self):
-        models = models_with()
-        models["reviewers"][0]["instanceId"] = "seat-lead-codex"
-        self.assertIn("throws", load_with(models, self.enabled))
-
-    def test_loading_refuses_a_dedicated_route_while_codex_is_disabled(self):
-        self.assertIn("throws", load_with(models_with(lead="seat-lead-codex"), POLICY))
-
-    def test_loading_refuses_a_retired_codex_seat_id_on_any_seat(self):
-        self.assertIn("throws", load_with(models_with(lead="codex-seat-lead"), self.enabled))
-        self.assertIn("throws", load_with(models_with(lead="codex-seat-lead"), POLICY))
-
-
 class HelpersWithoutAPolicyFileTest(unittest.TestCase):
     def test_loading_a_missing_policy_gives_no_harness_option_or_adapter_and_does_not_throw(self):
         missing = Path("/nonexistent-run3-seats/seats.json")
@@ -239,9 +119,7 @@ class HelpersWithoutAPolicyFileTest(unittest.TestCase):
             {"fn": "adapterOf", "args": ["claude"]},
             {"fn": "harnessOfInstance", "args": ["mystery-1"]},
         ], missing)
-        # Test-edit (AGENT-41 run 4, Slice 3): with no policy there are no seat names, so seat-lead is not a Claude seat (fail closed). Before
-        # this, seat-* read as claude for any policy.
-        self.assertEqual([r.get("ok") for r in got], [None, None, None, None, None])
+        self.assertEqual([r.get("ok") for r in got], ["claude", None, None, None, None])
         self.assertNotIn("throws", json.dumps(got))
 
     def test_withEffort_still_refuses_when_the_policy_is_missing(self):

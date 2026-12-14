@@ -223,19 +223,11 @@
     "codex": {
       "enabled": false,
       "driver": "codex",
-      "instance_pattern": "seat-{seat}-codex",
-      "legacy_prefix": "codex-seat-",
-      "seats": [
-        "lead",
-        "builder"
-      ],
+      "prefix": "codex-seat-",
       "os": [
         "linux"
       ],
-      "seat_env": [
-        "T3_SEAT",
-        "COORDINATOR_SEAT"
-      ],
+      "seat_env": "T3_SEAT",
       "effort_values": [
         "low",
         "medium",
@@ -245,7 +237,6 @@
       ],
       "fast_reader_effort": "high",
       "hidden_models": [
-        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
         "gpt-6.1-terra",
