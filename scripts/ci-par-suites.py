@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run whole unittest suites, each in its own process forked from one process that has already started Python and imported unittest.
 
-usage: ci-par-suites.py JOBS SUITE[:PATTERN]...
+usage: ci-par-suites.py JOBS [--packed=DIR]... SUITE[:PATTERN]...
 
 Each SUITE[:PATTERN] runs as `python3 -m unittest discover -s SUITE -v [-p PATTERN]` would, from the current directory, in its own
 forked child: its own process, working directory, environment and exit status, as a new interpreter would give it, without paying the
@@ -17,8 +17,9 @@ with the working directory, as `-m` puts it. A child that finds the state change
 JOBS children run at once, in the order given. A suite that mostly waits uses a fraction of its CPU, so a pool of JOBS of them leaves CPUs idle:
 when this pod's own CPU use (its cgroup's cpu.stat) over the last tick is half a CPU or more below JOBS, one more child starts, at most
 one a tick and at most 2 x JOBS at once (class Admission). Where the counter cannot be read there are never more than JOBS.
+The files of a packed directory occupy at most min(JOBS, 4) slots together. Other suites can still use spare capacity.
 Prints one JSON list on stdout, in the order of the suites:
-{"suite", "rc", "out", "secs", "cpu"}, where out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
+{"suite", "rc", "out", "secs", "cpu", "start", "end"}, where out is what `python3 -m unittest discover ... -v` would have printed, and cpu is the
 child's user+system CPU seconds with its own children's. start and end are when the child started and when its result was read, on
 time.monotonic(), a clock every process on the machine shares (scripts/ci-par.py uses them to time a measured suite). The parent's own start and imports are paid once for all the suites.
 """
@@ -159,6 +160,10 @@ def run_suite(spec, out_path, resultclass=None):
 
 def main():
     jobs, specs = int(sys.argv[1]), sys.argv[2:]
+    packed = set()
+    while specs and specs[0].startswith("--packed="):
+        packed.add(specs.pop(0).split("=", 1)[1])
+    groups = [spec.partition(":")[0] for spec in specs]
     sys.stdout.flush()
     sys.stderr.flush()
     # the output files live in a folder made with os.mkdir, not tempfile: tempfile would cache its choice of folder in every child
@@ -175,7 +180,16 @@ def main():
     while pending or running:
         admission.read()
         while pending and (admission.may_start(len(running)) if can_watch else len(running) < jobs):
-            i, spec = pending.pop(0)
+            # Skip a full directory without holding up unrelated suites in the same pool.
+            slot = 0
+            if packed:
+                active = [groups[i] for i, _ in running.values()]
+                full = {d for d in packed if active.count(d) >= min(jobs, 4)}
+                if full:
+                    slot = next((k for k, (i, _) in enumerate(pending) if groups[i] not in full), None)
+                    if slot is None:
+                        break
+            i, spec = pending.pop(slot)
             pid = os.fork()
             if pid == 0:
                 for fd in pidfds.values():   # the other children's descriptors are not this suite's

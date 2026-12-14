@@ -23,7 +23,7 @@ SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one pe
 A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE`, heaviest first, in that same
 suite pool: its files share the pool's CPUs, and no second pool starts. Its counts are summed under the directory, and it prints its elapsed
 time from its first file to its last. A file its listing finds and no job runs, a spec named twice, or a file that runs a different number of
-tests from its listing (less those a class or module setUp skipped) fails the run.
+tests from its listing fails the run. A class or module setup skip leaves its tests unrun and fails that check.
 
 Both pools run at once. Prints the wall time and, for each failure, its name and its full output.
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
@@ -93,8 +93,8 @@ def list_tests(d, pattern="test*.py"):
     return r.stdout.split()
 
 
-# Seconds each file of a measured suite takes alone, on a 4-CPU pod. They order its files, heaviest first, so the longest start earliest. They order
-# the jobs and nothing else: a file not listed still runs, at the mean of the listed ones, and a listed file that is gone is ignored.
+# Sum of case durations in the four-CPU run at 6a5ef6a99, with the measured plane-sync scenario replacing the old one in stewards.
+# These weights set only the order. Every test file runs, including new ones, which get the mean weight.
 MEASURED_SECONDS = {
     "tests/t3-workflows": {
         "test_ask_owner.py": 23.345,
@@ -138,15 +138,6 @@ def module_ids(d):
     for tid in list_tests(d):
         files.setdefault(tid.split(".")[0] + ".py", []).append(tid)
     return files
-
-
-SETUP_SKIP = re.compile(r"(setUpClass|setUpModule) \(([\w.]+)\)[^\n]*\bskipped\b")   # unittest's line for a class or module setUp that skipped
-
-
-def setup_skipped(ids, output):
-    """How many of the listed ids a class or module setUp skipped. unittest reports that skip once and runs none of the tests under it, so `Ran` leaves them out."""
-    names = {m.group(2) for m in SETUP_SKIP.finditer(output)}
-    return sum(1 for tid in ids if tid.rsplit(".", 1)[0] in names or tid.split(".")[0] in names)
 
 
 HELD = []   # (job, seconds the output pipe stayed open after the job exited, holders): printed with the summary
@@ -250,7 +241,8 @@ def main():
 
         if args.suites:   # one process forks each suite from an interpreter that has imported unittest (scripts/ci-par-suites.py), SUITE_PROCESSES at a time
             # started first: it needs no listing, so it runs while the directories below are listed
-            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *args.suites],
+            packed = [f"--packed={d}" for d in measured]
+            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *args.suites],
                    None, "suites", None)
         # Each directory's jobs are forked from one process that finds the ids itself (scripts/ci-par-fork.py), so a directory's test modules are imported
         # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
@@ -293,6 +285,8 @@ def main():
             if kind == "suites":   # the suite runner's answer: one record per suite (a measured suite's files group under its directory)
                 try:
                     records = json.loads(out)
+                    if rc:
+                        raise ValueError("suite runner failed")
                 except ValueError:
                     failures += [(spec, secs, f"the suite runner gave no result (exit {rc}):\n{out}") for spec in args.suites]   # a FAIL line per suite, as the gate reads them
                 else:
@@ -318,7 +312,7 @@ def main():
                 results.append((name, rc, out, secs, group))
     wall = time.monotonic() - start
     # A measured suite must add up to its listing: each file the listing has gets a job, each job's spec gives exactly one record, and each
-    # record runs the tests the listing finds in its file, less those a class or module setUp skipped.
+    # record runs the tests the listing finds in its file.
     for d, specs in measured.items():
         if d in expect:
             run_files = {spec.split(":", 1)[1] for spec in specs}
@@ -334,10 +328,9 @@ def main():
         if name in group_of and group in expect:
             f = name.split(":", 1)[1]
             ids = expect[group].get(f, [])
-            skipped = setup_skipped(ids, output)
-            want, ran = len(ids) - skipped, counts(output)[0]
+            want, ran = len(ids), counts(output)[0]
             if ran != want:
-                failures.append((name, secs, f"incomplete: ran {ran} tests, expected {want} in {f} (the listing finds {len(ids)}, {skipped} under a setUp that skipped)"))
+                failures.append((name, secs, f"incomplete: ran {ran} tests, expected {want} in {f}"))
 
     for name, secs, output in failures:
         print(f"FAIL {name} ({secs:.1f}s)\n{output}")
