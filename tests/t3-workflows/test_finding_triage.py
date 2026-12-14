@@ -112,7 +112,8 @@ scripted({
       : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence for the second finding', check: '' })) };
   },
   // round 2: the same invalid finding comes back on the new head; a read-only assessment declines it
-  'assess-review-r2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'the check already runs in verify', check: '' })) }),
+  // Recorded answer B from both reviewers: the unreachable case fails the reality check.
+  'assess-review-r2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref, i) => ({ ref, outcome: 'declined', test: i === 0 ? 'useful' : 'real', section: '', scope: '', reason: i === 0 ? 'the check already runs in verify' : 'no caller reaches this case', check: '' })) }),
   'fix-review-f2': () => { throw new Error('no second edit may run after a clearing assessment'); },
 });
 const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
@@ -1032,7 +1033,8 @@ scripted({
       ? { ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the new file is written and the check runs' }
       : { ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence for the second finding', check: '' })) };
   },
-  'assess-review-r2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'the check already runs in verify', check: '' })) }),
+  // Recorded answer B from both reviewers: the unreachable case fails the reality check.
+  'assess-review-r2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref, i) => ({ ref, outcome: 'declined', test: i === 0 ? 'useful' : 'real', section: '', scope: '', reason: i === 0 ? 'the check already runs in verify' : 'no caller reaches this case', check: '' })) }),
   'fix-review-f2': () => { throw new Error('no second edit may run after a clearing assessment'); },
 });
 const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
@@ -1187,7 +1189,8 @@ scripted({
   implement: writes('a.txt'),
   'diff-review-neon': FAIL,
   'fix-review-f1': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'unresolved', test: '', section: '', scope: '', reason: 'a real fix is needed', check: '' })) }),
-  'fix-review-f2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref) => ({ ref, outcome: 'declined', test: 'useful', section: '', scope: '', reason: 'evidence', check: '' })) }),
+  // Recorded answer B from both reviewers: the unreachable case fails the reality check.
+  'fix-review-f2': (n, o) => ({ dispositions: refsOf(o.brief).map((ref, i) => ({ ref, outcome: 'declined', test: i === 0 ? 'useful' : 'real', section: '', scope: '', reason: 'evidence', check: '' })) }),
   'fix-review-f3': () => { throw new Error('the second repair already settled every finding'); },
 });
 const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
@@ -1258,7 +1261,8 @@ let asked = 0;
 script.answer = (name) => (/^repair-(stop|budget)-review/.test(name) ? decisions[asked++] : 'approve');
 scripted({
   implement: writes('a.txt'),
-  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify', 'a case no caller reaches'], notes: '', deferrals: [] },
+  // Recorded answer G from both reviewers: the race in the untouched shared retry helper predates this change.
+  'diff-review-neon': { verdict: 'fail', findings: ['The retry could race under a very slow disk; no such disk is in use here.', 'a case no caller reaches'], notes: '', deferrals: [] },
   'fix-review-f1': (n, o) => {
     const refs = refsOf(o.brief);
     return { dispositions: [
