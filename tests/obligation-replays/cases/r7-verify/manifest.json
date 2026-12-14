@@ -1,0 +1,17 @@
+{
+  "case": "r7-verify",
+  "cmd": "evaluate",
+  "inputs": {
+    "contract": "contract.json",
+    "evidence": "evidence.json",
+    "target": "target.json"
+  },
+  "legacy": "224 verifies without a command passed",
+  "sources": [
+    {
+      "kind": "capture",
+      "name": "workflows-log",
+      "sha256": "1fde6aa2f0a9573c3e24b27441417b3bdab608d2906c4058bc51d758a2ba3a18"
+    }
+  ]
+}

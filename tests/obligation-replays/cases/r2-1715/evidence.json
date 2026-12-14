@@ -1,0 +1,39 @@
+[
+  {
+    "command": "cea40e3b930d40e5dabcba4dfeb670ca9251c443ff11a456f1d3cfc8fdb3cd1a",
+    "covered": [
+      "tests/running-a-design-trial/test_check_design.py"
+    ],
+    "exit": 0,
+    "head": "228d982f2c8e",
+    "kind": "static",
+    "producer": "kgate",
+    "row": "T1",
+    "skipped": 3,
+    "tree": "2ee029b95504"
+  },
+  {
+    "command": "cea40e3b930d40e5dabcba4dfeb670ca9251c443ff11a456f1d3cfc8fdb3cd1a",
+    "covered": [
+      "tests/running-a-design-trial/test_shoot.py"
+    ],
+    "exit": 0,
+    "head": "228d982f2c8e",
+    "kind": "static",
+    "producer": "kgate",
+    "row": "T2",
+    "skipped": 2,
+    "tree": "2ee029b95504"
+  },
+  {
+    "command": "2226f4cc1cd0452fa7b3445624f2818c8d3029909fcc8262846fbad6548ee9c7",
+    "covered": [
+      "tests/running-a-design-trial/test_shoot.py"
+    ],
+    "head": "228d982f2c8e",
+    "kind": "static",
+    "producer": "verify-target",
+    "row": "T2",
+    "tree": "2ee029b95504"
+  }
+]

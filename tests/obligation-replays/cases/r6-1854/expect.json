@@ -1,0 +1,7 @@
+{
+  "exit": 1,
+  "lines": [
+    "REFUSED row=W-DENY causes=watched-path-changed",
+    "VERDICT unproven"
+  ]
+}
