@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seat guard: allow or deny one tool call for a seat, from seats.json (the seat policy, read by seat_policy.py beside this file).
 
-Hook use: python3 -I seat_guard.py --harness claude|cursor|codex [--seat S]   (the harness's payload on stdin)
+Hook use: python3 -I seat_guard.py --harness claude|cursor|codex|pi [--seat S]   (the harness's payload on stdin)
 Codex (AGENT-41 run 4): a Codex seat home passes --seat lead or --seat builder as a literal, so the role is bound by the home, not by the
 environment alone; an unknown tool name fails closed through the policy kernel. The answer is one line, seat-guard:allow or seat-guard:deny
 <fixed rule token>, which codex_seat_guard_command reads; that wrapper writes Codex's native deny JSON itself (exit 0).
@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:  # python3 -I drops the script folder from sys.path; the kernel and the mappers load from here
     sys.path.insert(0, HERE)
 
-HARNESSES = ("claude", "cursor", "codex")
+HARNESSES = ("claude", "cursor", "codex", "pi")
 REPLAYABLE = ("unknown_seat", "allowed_class", "not_allowed_class", "deny_class", "default_allow", "codex_unknown_tool", "mcp_scope")
 CODEX_SEATS = ("lead", "builder")  # the only literal seats a Codex home is built for
 CODEX_ALLOW = "seat-guard:allow"  # the one-line protocol the Codex wrapper checks; anything else is a refusal
@@ -118,7 +118,7 @@ def parse_args(argv):
     while i < len(argv):
         flag = argv[i]
         if flag not in ("--harness", "--seat") or i + 1 >= len(argv):
-            raise ValueError("usage: seat_guard.py --harness claude|cursor [--seat S] | --replay ID")
+            raise ValueError("usage: seat_guard.py --harness claude|cursor|codex|pi [--seat S] | --replay ID")
         opts[flag[2:]] = argv[i + 1]
         i += 2
     return opts

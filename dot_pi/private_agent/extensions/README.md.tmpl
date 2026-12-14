@@ -215,6 +215,9 @@ Gates live in the repo-root `.chezmoiignore`:
 | [bash-default-timeout](./bash-default-timeout/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [lead-turn-end](./lead-turn-end/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [refuse-pattern-kill](./refuse-pattern-kill/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
+{{- if eq .profile "personal" }}
+| [seat-guard](./seat-guard/README.md) | `personal` only (the seat guard it runs is personal only) |
+{{- end }}
 
 Do not deploy personal/homelab-only extensions onto `axon-work-computer`.
 
@@ -232,6 +235,9 @@ READMEs already in this tree:
 - [openrouter-gate](./openrouter-gate/README.md)
 - [pi-patch-guard](./pi-patch-guard/README.md)
 - [refuse-pattern-kill](./refuse-pattern-kill/README.md)
+{{- if eq .profile "personal" }}
+- [seat-guard](./seat-guard/README.md)
+{{- end }}
 - [catalog-overlay-nudge](./catalog-overlay-nudge/README.md)
 - [goal](./goal/README.md)
 - [inspect-prompt](./inspect-prompt/README.md)

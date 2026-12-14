@@ -2184,13 +2184,14 @@ class SeatInstanceFlagTest(unittest.TestCase):
     SEED = REPO / "dot_config/private_agent-harness/create_seat-models.json"
 
     def test_pi_flag_on_writes_one_instance_per_seat_carrying_the_seat_name_in_launch_args(self):
-        """Pi's seat_env is the launch argument --name (seats/CONTRACT.md, "T3 adapters"), so with the flag on each pi-seat-<seat> instance carries "--name <seat>" in its launchArgs and no environment. Pi's driver takes launchArgs as a string passed to pi --mode rpc; the live check is AGENT-223."""
+        """Pi's seat_env is the launch argument --name (seats/CONTRACT.md, "T3 adapters"), so with the flag on each pi-seat-<seat> instance carries "--name seat:<seat> --extension <the seat guard's absolute path under the render's home>" in its launchArgs and no environment. Pi's driver takes launchArgs as a string passed to pi --mode rpc; the live check is AGENT-223."""
         want = self.want_of(WorkModeTest.render_personal(scratch_source(pi=True), "linux"))
+        guard = f"{WorkModeTest._home}/.pi/agent/extensions/seat-guard/index.ts"
         for seat in self.SEATS:
             with self.subTest(seat=seat):
                 entry = want[f"pi-seat-{seat}"]
                 self.assertEqual((entry["driver"], entry["enabled"]), ("pi", True))
-                self.assertEqual(entry["config"], {"launchArgs": f"--name {seat}"})
+                self.assertEqual(entry["config"], {"launchArgs": f"--name seat:{seat} --extension {guard}"})
                 self.assertNotIn("environment", entry)
         self.assertEqual([k for k in want if k.startswith("codex-seat-") or k.startswith("agy-seat-")], [])
 
@@ -2257,7 +2258,7 @@ class SeatInstanceFlagTest(unittest.TestCase):
         """Resolution and render level (not a change or stewards run: that is not covered here). The adapters are read from seats.json:
         every harness with a non-null driver that lists linux. Each <prefix><seat> resolves to its harness and the personal Linux render (every
         flag on in a scratch copy) carries the seat name: in its environment as T3_SEAT (seat_env T3_SEAT, codex and antigravity), or in its
-        launchArgs as "<flag> <seat>" (seat_env a launch-argument flag, Pi). Hand-made ids (antigravity, pi, codex) carry no seat name and are
+        launchArgs as "<flag> <seat>" (seat_env a launch-argument flag), and for Pi as "--name seat:<seat> --extension <the seat guard's absolute path under the render's home>". Hand-made ids (antigravity, pi, codex) carry no seat name and are
         excluded. Claude: each seat-<seat> instance names seat-<seat>.json in its launchArgs."""
         policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
         block = policy["t3_adapters"]
@@ -2285,7 +2286,11 @@ class SeatInstanceFlagTest(unittest.TestCase):
                 elif seat_env == "T3_SEAT":
                     self.assertEqual(want[iid]["environment"], [{"name": "T3_SEAT", "value": seat, "sensitive": False}])
                 else:
-                    self.assertEqual(want[iid]["config"]["launchArgs"], f"{seat_env} {seat}")
+                    expected = f"{seat_env} {seat}"
+                    if harness == "pi":
+                        guard = f"{WorkModeTest._home}/.pi/agent/extensions/seat-guard/index.ts"
+                        expected = f"{seat_env} seat:{seat} --extension {guard}"
+                    self.assertEqual(want[iid]["config"]["launchArgs"], expected)
         for harness, iid, _ in cases:
             with self.subTest(resolves=iid):
                 self.assertEqual(resolved[iid], harness)
