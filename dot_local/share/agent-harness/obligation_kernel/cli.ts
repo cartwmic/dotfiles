@@ -48,8 +48,8 @@ function asArray(v: unknown): unknown[] {
   return v;
 }
 
-// Input shape only, so the kernel never crashes on it. A bad field type inside a row or an
-// evidence item is not checked here: evaluate refuses it with a named cause.
+// A malformed contract, target or evidence container gives bad-json (exit 2).
+// The evaluator checks individual evidence fields and reports unmet requirements (exit 1).
 const isObj = (v: unknown): boolean => typeof v === "object" && v !== null && !Array.isArray(v);
 const absentOrList = (v: unknown): boolean => v === undefined || Array.isArray(v);
 
