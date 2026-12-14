@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
 from harness_lib import full_seat, scratch_policy  # noqa: E402
-from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, PRINCIPLES, REPO, SEAT_NAMES, WATCHDOG, run_harness, workflow_source  # noqa: E402
+from harness_lib import APPROVALS, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, PRINCIPLES, REPO, SEAT_NAMES, WATCHDOG_PLANE_LOG_ONLY, run_harness, workflow_source  # noqa: E402
 
 
 STEWARDS = r"""
@@ -1124,7 +1124,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertEqual([r["parts"]["github"]["consecutive_failures"] for r in rows], [1, 2])
             self.assertIn("ts", rows[-1])
             with mock.patch.dict(os.environ, {"REAL_PLANE_LOG": str(e.log)}):
-                run_harness("watchdog", WATCHDOG)
+                run_harness("watchdog", WATCHDOG_PLANE_LOG_ONLY)
         finally:
             e.close()
 
