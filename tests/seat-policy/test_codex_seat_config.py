@@ -84,6 +84,7 @@ def expected_config(seat):
         "model_provider": "cliproxy",
         "model_auto_compact_token_limit": policy(seat)["compaction_window"],
         "features": {"hooks": True, "multi_agent": child_agents_allowed(seat)},
+        "skills": {"bundled": {"enabled": False}},
         "model_providers": {"cliproxy": {
             "name": "CLIProxy hub",
             "base_url": "https://cliproxy.internal.cartwmic.com/v1",
