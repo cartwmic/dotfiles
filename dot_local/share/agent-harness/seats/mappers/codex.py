@@ -18,9 +18,8 @@ import json
 import re
 
 TOOL_ALIASES = {"apply_patch": "Edit",
-                # The observed child listing (combined-1). Its Claude name is ListAgents, in the unused_orchestration class, which
-                # lead and builder deny.
-                "collaboration::list_agents": "ListAgents",
+                # Both observed listing names belong to the class that lead and builder deny.
+                "collaboration::list_agents": "ListAgents", "collaborationlist_agents": "ListAgents",
                 # Codex can join the collaboration namespace and operation without a separator.
                 # Match only the two helper operations. Bare names stay unclassified.
                 "collaborationspawn_agent": "Agent", "collaborationwait_agent": "Agent",
