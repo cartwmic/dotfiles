@@ -2,6 +2,7 @@
 """Run the Linux unittest suites in parallel (CI).
 
 usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold ID]... [--hold-file FILE]] [SUITE[:PATTERN]]...
+       ci-par.py --change-path tests/t3-workflows
 
 --per-test DIR   every test id that `unittest discover -s DIR` finds runs in its own process,
                  16 at a time, with DIR as the working directory. The processes are forked from one that has imported the test
@@ -17,6 +18,7 @@ usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold 
 --hold ID        with --shards: leave this test id out of the shards (a timing-bound test that fails under load). The caller runs
                  it, and an id that DIR does not hold is an error, so a stale name cannot drop a test unseen.
 --hold-file FILE one test id a line, each held as --hold ID holds it (blank lines are skipped).
+--change-path DIR  run the workflow suite alone with public fixtures and exclude the live notice.
 SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one per CPU at a time, run from the current directory (the repo
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
@@ -286,11 +288,14 @@ def main():
     ap.add_argument("--shards", nargs=2, metavar=("N", "DIR"))
     ap.add_argument("--hold", action="append", default=[], metavar="ID")
     ap.add_argument("--hold-file", metavar="FILE")
-    ap.add_argument("--change-path", action="store_true", help="the change path: tests/t3-workflows alone, selected as decision #5996 sets it")
+    ap.add_argument("--change-path", action="append", metavar="DIR", help="run tests/t3-workflows alone with public fixtures")
     ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
     args = ap.parse_args()
-    if args.change_path and (args.suites != ["tests/t3-workflows"] or args.per_test or args.split or args.shards or args.hold or args.hold_file):
-        ap.error("--change-path takes exactly one suite, tests/t3-workflows, and no other option")
+    change = args.change_path is not None
+    if change:
+        if args.change_path != ["tests/t3-workflows"] or args.suites or args.per_test or args.split or args.shards or args.hold or args.hold_file is not None:
+            ap.error("--change-path takes exactly one suite, tests/t3-workflows, and no other option")
+        args.suites = args.change_path
     if args.hold_file:
         try:
             args.hold += [line.strip() for line in open(args.hold_file) if line.strip()]
@@ -304,7 +309,6 @@ def main():
         ap.error("--shards N must be a positive integer")
 
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
-    change = args.change_path
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
         try:
