@@ -646,10 +646,17 @@ async function readPins(prUrl: string) {
   const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,baseRefOid,state"], { timeout: 30_000 });
   try {
     const j = res.code === 0 ? JSON.parse(res.stdout) : {};
-    return { ok: typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()), head: String(j.headRefOid ?? ""), base: typeof j.baseRefOid === "string" ? j.baseRefOid : "", state: String(j.state ?? "") };
+    return { ok: typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()) && ["OPEN", "CLOSED", "MERGED"].includes(j.state), head: String(j.headRefOid ?? ""), base: typeof j.baseRefOid === "string" ? j.baseRefOid : "", state: String(j.state ?? "") };
   } catch {
     return { ok: false, head: "", base: "", state: "" };
   }
+}
+
+function baseProblem(current: string, reviewed: string | undefined) {
+  if (!reviewed || !isSha40(reviewed)) return { kind: "change-record", detail: "missing reviewed base" };
+  if (typeof current !== "string" || !isSha40(current.toLowerCase())) return { kind: "execution-failure", detail: "execution-failure: PR base unreadable" };
+  if (current.toLowerCase() !== reviewed) return { kind: "base-moved", detail: "base moved since the record" };
+  return null;
 }
 
 /**
@@ -661,11 +668,12 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
   const pr = parsePr(prUrl);
   if (!pr) return { posted: false, detail: "pr url not understood", head: "" };
   const now = await readPins(prUrl);
-  if (!now.ok) return { posted: false, detail: "head unreadable", head: "" };
+  if (!now.ok) return { posted: false, detail: "execution-failure: PR head or state unreadable", head: "" };
   if (now.state !== "OPEN") return { posted: false, detail: `state=${now.state}`, head: now.head };
   if (expectHead && now.head.toLowerCase() !== expectHead.toLowerCase()) return { posted: false, detail: "head moved since the record", head: now.head };
-  if (state === "success" && (!expectBase || !isSha40(expectBase) || now.base.toLowerCase() !== expectBase.toLowerCase())) {
-    return { posted: false, detail: "base moved since the record or could not be read", head: now.head };
+  if (state === "success") {
+    const problem = baseProblem(now.base, expectBase);
+    if (problem) return { posted: false, detail: problem.detail, head: now.head };
   }
   const base = `repos/${pr.owner}/${pr.repo}`;
   const listed = await runCommand("gh", ["api", `${base}/commits/${now.head}/statuses?per_page=100`], { timeout: 30_000 });
@@ -766,13 +774,14 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
   let last: { kind: string; detail: string } = { kind: "failed", detail: "no attempt" };
   for (let i = 1; i <= attempts; i++) {
     const current = await readPins(prUrl);
-    if (!current.ok || current.head.toLowerCase() !== head.toLowerCase()) {
+    if (!current.ok) return { ok: false, kind: "execution-failure", detail: "PR head or state unreadable" };
+    if (current.head.toLowerCase() !== head.toLowerCase()) {
       return { ok: false, kind: "head-moved", detail: "head moved after the pass" };
     }
     if (current.state === "MERGED") return { ok: true, kind: "merged", detail: "already merged on this head" };
-    if (current.state !== "OPEN" || !isSha40(base) || current.base.toLowerCase() !== base.toLowerCase()) {
-      return { ok: false, kind: "base-moved", detail: "the PR is no longer open on the reviewed base" };
-    }
+    if (current.state !== "OPEN") return { ok: false, kind: "pr-closed", detail: "the PR closed before merge" };
+    const problem = baseProblem(current.base, base);
+    if (problem) return { ok: false, ...problem };
     const res = await runCommand("gh", ["api", "-X", "PUT", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${head}`], { timeout: 60_000 });
     const got = classifyMerge(res);
     if (got.kind === "merged") return { ok: true, kind: "merged", detail: i > 1 ? `merged on attempt ${i}` : "merged" };
@@ -999,23 +1008,25 @@ workflow(
           title: Schema.String,
           detail: Schema.String,
           head: Schema.String,
+          base: Schema.String,
           body: Schema.String,
         }),
       },
       Effect.gen(function* () {
         const prRead = yield* pullRequests.read(prRef);
         const title = String(prRead?.title ?? payload.prUrl);
-        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,body"], { timeout: 30_000 }));
+        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefOid,body"], { timeout: 30_000 }));
         try {
-          if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "", body: "" };
+          if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "", base: "", body: "" };
           const parsed = JSON.parse(res.stdout);
           const head = String(parsed.headRefOid ?? "");
+          const base = typeof parsed.baseRefOid === "string" ? parsed.baseRefOid : "";
           const body = String(parsed.body ?? "");
           if (parsed.state !== "OPEN") {
-            return { ok: false, title, detail: `state=${parsed.state}`, head, body };
+            return { ok: false, title, detail: `state=${parsed.state}`, head, base, body };
           }
           if (parsed.mergeable !== "MERGEABLE") {
-            return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head, body };
+            return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head, base, body };
           }
           // On the budget repo the same-run pair is read from this head's own check list (AGENT-323). An unreadable list refuses as ambiguous, never as green.
           let budget: BudgetVerdict | undefined;
@@ -1025,11 +1036,11 @@ workflow(
           }
           const chk = checksAreClean(parsed.statusCheckRollup, repoOf(payload.prUrl), budget);
           if (!chk.ok) {
-            return { ok: false, title, detail: chk.detail, head, body };
+            return { ok: false, title, detail: chk.detail, head, base, body };
           }
-          return { ok: true, title, detail: `mergeable; ${chk.detail}`, head, body };
+          return { ok: true, title, detail: `mergeable; ${chk.detail}`, head, base, body };
         } catch (err) {
-          return { ok: false, title, detail: String(err).slice(0, 200), head: "", body: "" };
+          return { ok: false, title, detail: String(err).slice(0, 200), head: "", base: "", body: "" };
         }
       }),
     );
@@ -1076,7 +1087,11 @@ workflow(
             outcome: reviewJobStatus(result), reason: result.reason.slice(0, 240),
           });
           if (!valid.ok) {
-            logReview(valid);
+            if (evidence && typeof evidence === "object" && "readFailure" in evidence && evidence.readFailure === valid.reason) {
+              logReview(valid);
+            } else {
+              appendWorkflowLog({ action: "change-record", prUrl: payload.prUrl, outcome: "refused", reason: valid.reason.slice(0, 240) });
+            }
             return fail(valid.reason);
           }
           if (!isSha40(record.baseSha)) {
@@ -1322,6 +1337,11 @@ workflow(
       }
     }
 
+    // Forks, private repositories and changes without an intent file can
+    // bypass the public patch check. Require the reviewed base on every path.
+    const stale = baseProblem(prInfo.base, record.baseSha);
+    if (stale) return yield* blockWith(stale.kind, stale.detail);
+
     // The dual-reviewer summary on the PR, before the owner is asked. A comment that cannot be posted blocks. It is acked at once, so the next run's comment-sync check does not count it as unread.
     const posted = yield* step(
       "post-review-comment",
@@ -1397,7 +1417,7 @@ workflow(
       }),
     );
     if (!passed.ok) {
-      return yield* blockWith("status-not-posted", passed.detail);
+      return yield* blockWith(passed.detail.startsWith("execution-failure:") ? "execution-failure" : "status-not-posted", passed.detail);
     }
 
     const merged = yield* step(
@@ -1417,7 +1437,7 @@ workflow(
       }),
     );
     if (!merged.ok) {
-      return yield* blockWith(merged.kind === "head-moved" || merged.kind === "base-moved" || merged.kind === "merge-race-exhausted" ? merged.kind : "merge-failed", merged.detail);
+      return yield* blockWith(["execution-failure", "pr-closed", "head-moved", "base-moved", "merge-race-exhausted"].includes(merged.kind) ? merged.kind : "merge-failed", merged.detail);
     }
 
     // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.

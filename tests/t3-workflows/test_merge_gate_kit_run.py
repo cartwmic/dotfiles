@@ -229,7 +229,7 @@ class TheRecordPathIsUnchanged(unittest.TestCase):
     def test_a_t3_change_record_still_passes_and_a_failed_reviewer_is_named_as_before(self):
         scenario("kit-old-record", r"""
 fs.writeFileSync(kitCalls, '');
-const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord({ head: PRHEAD, checkin: { state: 'passed', head: PRHEAD, reason: '' } }) })).result;
+const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord({ head: PRHEAD, baseSha: BASE, checkin: { state: 'passed', head: PRHEAD, reason: '' } }) })).result;
 same([out.merged, out.outcome], [true, 'merged'], 'a T3 change record on the PR head merges');
 same(fs.readFileSync(kitCalls, 'utf8'), '', 'and no kit command ran');
 const bad = mergeGateMod.validateChangeRecord({ outcome: 'completed', head: PRHEAD, reviews: [{ name: 'neon', verdict: 'fail' }], checkin: { state: 'not-applicable' } }, PRHEAD);

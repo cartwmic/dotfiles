@@ -1249,8 +1249,11 @@ workflow(
       Effect.gen(function* () {
         if (obligationOpen) {
           const closed = yield* journalObligation("obligation-terminal", { event: "terminal" });
-          if (!closed.ok) result = { ...result, outcome: "execution-failure",
-            summary: "Could not close the open work record (" + closed.reason + "). Original outcome: " + result.outcome };
+          // Success closes before the record is written. A failed run already
+          // has its end row. Keep that outcome and surface both failures.
+          if (!closed.ok) result = { ...result,
+            summary: "Could not close the open work record (" + closed.reason + "). " + result.summary };
+          else writeRunState(t3RunId, { claim: planeClaim }, payload.name);
           obligationOpen = false;
         }
         if (!usageTotalLogged) {
@@ -1527,7 +1530,8 @@ workflow(
           const review = acceptReviews(prior, evidence, bar);
           if (!review.ok) {
             const status = logReview(review);
-            return fail(status === "execution-failure" ? status : "adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
+            if (status === "execution-failure") return fail(status, review.reason);
+            return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
           }
           if (prior.triage?.dispositions?.length) logReview(review);
           let slotReal = "";
@@ -4240,7 +4244,7 @@ workflow(
           // The review evidence is checked by the same rule merge-gate applies before anything is written, for an adopt run too. A refusal writes nothing.
           const evidence = record.triage ? yield* Effect.promise(() => readTriageEvidence(record, "write", readReviewJobs, sha256Text)) : undefined;
           const review = acceptReviews(record, evidence, bar);
-          const accepted = review.ok && !record.triage
+          const accepted = review.ok && !record.triage?.dispositions?.length
             ? yield* Effect.promise(() => checkCleanJobs(record, "write", readReviewJobs, sha256Text)) : review;
           const status = reviewJobStatus(accepted);
           appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "write", workflow_id: t3RunId, reason: accepted.reason.slice(0, 240) });
