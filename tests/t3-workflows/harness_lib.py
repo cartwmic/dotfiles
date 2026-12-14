@@ -1397,7 +1397,7 @@ const done = async (payload) => { const r = await runAsync('change', payload); d
 const artifactOf = (name) => path.join(os.tmpdir(), `t3-change-${name}-intent.md`);
 """
 
-WATCHDOG = r"""
+WATCHDOG_SETUP = r"""
 runScenario(async () => {
 const WD = 'watchdog-hourly';
 // Every command timer of the watchdog is the test's from here on: a stand-in that starts slowly on a loaded machine cannot be killed by a clock.
@@ -1459,6 +1459,9 @@ function neverHealthy(what, r) {
   if (r.calls.length !== 0) fail(`${what}: the watchdog started an agent: ${JSON.stringify(r.calls.map((c) => c.name))}`);
 }
 
+"""
+
+WATCHDOG_CRASH_AND_TRIAGE = r"""
 // 1. A quiet hour: the scan is logged, no model is called, no question is asked, and the outcome is healthy.
 reset();
 writeJsonl(acLog, [1, 2, 3, 4].map(() => ({ utc: iso(60_000), action: 'stop', outcome: 'error-let-through' })));
@@ -1866,7 +1869,13 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
 }
 
 // 9. Plane sync (github, ticktick): the sync's own `consecutive_failures` counts, read straight from plane-sync.jsonl. Only a host that runs the plane-sync timer (omarchy) reads the log.
+"""
+
+WATCHDOG_PLANE_LOG = r"""
 const planeLog = path.join(opsDir, 'plane-sync.jsonl');
+"""
+
+WATCHDOG_PLANE_SYNC = r"""
 const part = (outcome, n, extra = {}) => ({ outcome, error_class: n ? 'http-500' : null, consecutive_failures: n, ...extra });
 const planeAll = (msAgo, github, ticktick, extra = {}) => ({ ts: iso(msAgo), command: 'all', dry_run: false, probe: false, parts: { github, ticktick }, ...extra });
 const wdAlerts = () => scans().filter((s) => s.outcome === 'candidates');
@@ -1940,6 +1949,11 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 writeJsonl(planeLog, [planeAll(3 * HOUR, part('failed', 9), part('failed', 9)), ...[...Array(8000)].map((_, n) => planeAll(2 * HOUR - n, part('ok', 0), part('ok', 0)))]);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'old failures far back in a big log do not count');
 fs.rmSync(planeLog, { force: true });
+"""
+
+WATCHDOG_REAL_PLANE_LOG = r"""
+// The copy below needs the folder. The focused body writes nothing before it, so the folder is made here.
+fs.mkdirSync(opsDir, { recursive: true });
 // contract: a log written by the real plane-sync CLI (REAL_PLANE_LOG, made by the test) is read the way the sync wrote it (`ts`, `command`, `parts.<source>`)
 if (process.env.REAL_PLANE_LOG) {
   reset();
@@ -1952,6 +1966,9 @@ if (process.env.REAL_PLANE_LOG) {
   fs.rmSync(planeLog, { force: true });
 }
 
+"""
+
+WATCHDOG_REST = r"""
 // 10. T3 links: any `t3 environment list` link within 5 days of expiry alerts, whatever any link config says (there is none here).
 const envList = (...rows) => fs.writeFileSync(t3EnvListFile, JSON.stringify(rows.map(([environmentId, msAhead, label]) => ({ environmentId, label: label ?? environmentId, expiresAt: new Date(Date.now() + msAhead).toISOString() }))));
 const DAY = 24 * HOUR;
@@ -3445,9 +3462,17 @@ fresh12();
   same(leadSendsAsk('ask-m').length, 1, 'answered: the other run is not told again');
 }
 
+"""
+
+WATCHDOG_END = r"""
 console.log(JSON.stringify({ ok: true }));
 });
 """
+
+# The watchdog scenarios are composed from the pieces above, in order: WATCHDOG is the whole scenario (the crash, triage and plane-sync checks), and
+# WATCHDOG_PLANE_LOG_ONLY is the setup, the plane-sync log and the real-CLI log check, and the ending, for the test that reads only that log. Each piece is written once.
+WATCHDOG = WATCHDOG_SETUP + WATCHDOG_CRASH_AND_TRIAGE + WATCHDOG_PLANE_LOG + WATCHDOG_PLANE_SYNC + WATCHDOG_REAL_PLANE_LOG + WATCHDOG_REST + WATCHDOG_END
+WATCHDOG_PLANE_LOG_ONLY = WATCHDOG_SETUP + WATCHDOG_PLANE_LOG + WATCHDOG_REAL_PLANE_LOG + WATCHDOG_END
 
 
 # Real seconds. A scenario takes about 3 s alone and was seen past 60 s in a whole-suite run on a 4-CPU pod (the suite ran 20 times slower there): the bound
