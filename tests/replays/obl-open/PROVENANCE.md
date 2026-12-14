@@ -14,7 +14,7 @@ The fixtures were made by a local script that is not committed. It kept only the
 - The T3 runtime is the pinned version in `.chezmoidata.toml` at the ref under test. The driver checks its SHA-256 before extraction and stops on a mismatch.
 - The scratch home has `workflowsEnabled` set, plus a scratch-only schedule approval for `watchdog-hourly`.
 - The driver starts a loopback server on a free port and waits for its readiness line before the first CLI call.
-- Workflow files are staged from the ref under test with `git archive`.
+- Workflow files are staged from the ref under test with `git archive`. Two manual runs in the previous replay each captured an extra scan. The driver now verifies the staged source byte for byte, removes only the ten-minute trigger from the disposable watchdog copy and checks the result. Manual runs use the original workflow body and approval, with exactly one scan per run. This replay does not exercise the scheduled trigger. No installed workflow or schedule changes.
 - Scratch threads: the driver creates a Coordinator and a Main thread through the scratch server's WebSocket, with an offline model, and checks both are empty. No model is called.
 - Stubs replace every outside tool the scan calls (triage, ledger, open-items, obl, agent-check). Each stub's output is set by the driver for one tick.
 

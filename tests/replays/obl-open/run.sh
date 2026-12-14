@@ -23,7 +23,15 @@ ref="${ref:-HEAD}" # no --ref means HEAD, the branch under test
 real_user=$(id -un 2>/dev/null || true)
 real_home_name=$(basename "$HOME")
 sha=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null) || { bad setup-ref "ref does not resolve"; exit 1; }
-work=$(mktemp -d /tmp/obl-open.XXXXXXXX)
+work=$(mktemp -d /tmp/obl-open.XXXXXXXX) || exit 1
+cleanup_scratch() {
+  if [[ $work == /tmp/obl-open.???????? ]]; then
+    rm -rf -- "$work" && [ ! -e "$work" ] || { echo "scratch cleanup failed" >&2; exit 1; }
+  else
+    exit 1
+  fi
+}
+trap cleanup_scratch EXIT
 mkdir "$work/src" "$work/dl" "$work/runtime"
 
 # ---- Setup 1: pinned runtime, checked before extraction.
@@ -50,6 +58,22 @@ git archive "$sha" dot_t3/workflows dot_local/share/agent-harness | tar -x -C "$
 mkdir -p "$HOME/.t3" "$HOME/.local/share"
 cp -r "$work/src/dot_t3/workflows" "$HOME/.t3/workflows"
 cp -r "$work/src/dot_local/share/agent-harness" "$HOME/.local/share/agent-harness"
+# A scheduled scan would share state with a manual scan. Remove only this timer
+# in the disposable copy and compare every other byte with the archived source.
+python3 -I - "$sha" "$HOME/.t3/workflows/stewards.ts" <<'PY' || { bad setup-stage "unexpected timer or source diff"; exit 1; }
+import pathlib, subprocess, sys
+src = subprocess.check_output(["git", "show", sys.argv[1] + ":dot_t3/workflows/stewards.ts"])
+copy = pathlib.Path(sys.argv[2])
+timer = b'    triggers: [every("10 minutes")],\n'
+if copy.read_bytes() != src or src.count(timer) != 1:
+    sys.exit(1)
+before, after = src.split(timer)
+if not before.rsplit(b"workflow(", 1)[-1].lstrip().startswith(b'"watchdog-hourly",'):
+    sys.exit(1)
+copy.write_bytes(before + after)
+if copy.read_bytes() != before + after:
+    sys.exit(1)
+PY
 ok setup-stage
 
 # ---- Stubs and seams. They are exported before the server starts, because the server keeps its environment for its whole life.
@@ -284,7 +308,7 @@ export PATH="$work/runtime:$PATH"
 (cd "$HOME" && exec setsid "$t3bin" serve --base-dir "$T3CODE_HOME" --no-browser --host 127.0.0.1 --port "$port") > "$work/server.log" 2>&1 &
 srv=$!
 # Every exit stops the scratch server first (the script is ending, so no later group runs). A run that a signal cut short is then dead before seq_exit looks for a live run and puts the set-aside state back.
-trap 'kill -TERM -- "-$srv" 2>/dev/null || kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null; if declare -F seq_exit >/dev/null; then seq_exit; fi' EXIT
+trap 'kill -TERM -- "-$srv" 2>/dev/null || kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null; if declare -F seq_exit >/dev/null; then seq_exit; fi; cleanup_scratch' EXIT
 trap 'exit 1' INT TERM HUP
 # Wait for the server's own readiness line before the first CLI call (an early CLI call raced server ownership).
 for _ in $(seq 1 40); do
@@ -648,7 +672,7 @@ for line in slice_lines:
             finish("row-not-json")
 scans = [r for r in rows if r.get("action") == "watchdog-scan"]
 if len(scans) != 1:
-    finish("scan-rows-%d-in-interval" % len(scans))
+    finish("scan-rows-%d-in-interval" % len(scans), 1, "scan times: " + ", ".join(str(r.get("utc")) for r in scans))
 scan = scans[0]
 if scan.get("workflow") != "watchdog-hourly":
     finish("scan-row-not-watchdog")
@@ -2191,7 +2215,8 @@ else
   mr_first=$(grep '^main-escalation ' "$work/be-expect.txt" 2>/dev/null | cut -d' ' -f2)
   mr_read="no Main escalation marker to read"
   if [ -n "$mr_marker" ] && [ -n "$mr_first" ]; then mr_read=$(python3 -I "$work/cli-read.py" "$t3bin" "$T3CODE_HOME" "$main_real" 50 --expect "$work/sends.log" "$mr_first" "$mr_marker" 2>&1); fi
-  # R6 gate hold and release (the R4 gate association, production). Constructed clocks after R6-E, so the state only moves forward. Seeds are real-time rows: they are in the window at X1 and X2, and have left the six-hour read by X4.
+  # R6 gate hold and release has its own saved state. Keep wall-clock scan rows inside the six-hour read
+  # through XON2. The seed is inside the window at X1 and X2 and outside it by X4.
   #   X1 (+1 min): item-r6f and item-r6g each fail twice; their usage rows give their T3 run ids. No gate yet: both flagged, one notice names both, the card is acked.
   #   X2 (+2 min): an open gate on each run. item-r6f's gate was first seen four hours before its alert: one gate-predates-alert false alert. item-r6g's gate was first seen 30 seconds after its alert: no false alert. Both held: no notice, no flag.
   #   X3 (+2 h 2 min): both are due (they stood two hours) and still held: no escalation names either.
@@ -2200,8 +2225,8 @@ else
   #   XOFF (+4 h 6 min) and XON (+4 h 7 min): item-r6off fails twice, with STEWARD_WATCHDOG_PLAN_REPEAT=0 for XOFF only. XOFF: no flag, no notice, no escalation. Gate C closes before XON, so item-r6f is released: one escalation names it and no notice does. XON: item-r6off flagged once and noticed once.
   #   XON2 (+6 h 8 min): item-r6off is two hours old and escalates once, so B1 (which starts after XON2) never sees it due.
   r6x_probs=""
-  rx1=$((r6_now_e + 60000)); rx2=$((r6_now_e + 120000)); rx3=$((r6_now_e + 2 * 3600000 + 120000)); rx4=$((r6_now_e + 4 * 3600000)); rx5=$((r6_now_e + 4 * 3600000 + 300000)); rx_off=$((rx5 + 60000)); rx_on=$((rx5 + 120000)); rx_on2=$((rx_on + 2 * 3600000 + 60000))
-  r6x_end="$rx_on2"
+  rx_base=$(python3 -I -c 'import time; print(int(time.time() * 1000) - 3600000)')
+  rx1=$((rx_base + 60000)); rx2=$((rx_base + 120000)); rx3=$((rx_base + 2 * 3600000 + 120000)); rx4=$((rx_base + 4 * 3600000)); rx5=$((rx_base + 4 * 3600000 + 300000)); rx_off=$((rx5 + 60000)); rx_on=$((rx5 + 120000)); rx_on2=$((rx_on + 2 * 3600000 + 60000))
   rx_settled() { case "$1" in completed|alert-pending) ;; *) r6_note "$2" "did not settle (status ${1:-none})" ;; esac; }
   rx_gate() {  # X1 clock: writes the two gates. gate-r6f was first seen four hours before X1; gate-r6g 30 seconds after X1.
     python3 -I -c '
@@ -2218,8 +2243,8 @@ json.dump(gate, open(out, "w", encoding="utf8"))
   rx_seed=$(python3 -I -c '
 import sys, json, datetime as dt
 log = sys.argv[1]
-now = dt.datetime.now(dt.timezone.utc)
-base = now - dt.timedelta(minutes=5)
+now = dt.datetime.fromtimestamp(int(sys.argv[2]) / 1000, dt.timezone.utc)
+base = now - dt.timedelta(hours=2, minutes=15)
 def iso(t): return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
 events = [("r6f-A", "item-r6f", 0), ("r6f-B", "item-r6f", 1), ("r6g-A", "item-r6g", 2), ("r6g-B", "item-r6g", 3)]
 usage = [("r6f-B", "item-r6f", "r6f-t3", 1), ("r6g-B", "item-r6g", "r6g-t3", 3)]
@@ -2229,7 +2254,7 @@ with open(log, "a", encoding="utf8") as f:
     for run, item, t3, minute in usage:
         f.write(json.dumps({"workflow": "change", "run": run, "item": item, "stage": "usage", "outcome": "usage", "t3_run": t3, "utc": iso(base + dt.timedelta(minutes=minute))}) + "\n")
 print(iso(now))
-' "$r1_log" 2>/dev/null) || rx_seed=""
+' "$r1_log" "$rx1" 2>/dev/null) || rx_seed=""
   if [ -z "$rx_seed" ]; then r6_note X "seed failed: could not write the constructed R6 gate rows"
   else
     rx_st=$(run_slice x1 "$rx1"); rx_settled "$rx_st" X1
@@ -2459,7 +2484,11 @@ def any_send(rows, kind):
 
 
 def details(res):
-    return [d for d in (res.get("details") or []) if isinstance(d, str)]
+    text = res.get("details")
+    if not isinstance(text, str):
+        probs.append("the scan returned no details string")
+        return []
+    return text.splitlines()
 
 
 def flagged(res):
@@ -2707,8 +2736,9 @@ coord_file="$XDG_STATE_HOME/agent-ops/coordinator-thread-id"
 alias_id="00000000-0000-4000-8000-00000000a11a"
 alias_env=""
 if [ -n "${AGENT_COORDINATOR_THREAD_ID:-}" ]; then alias_env="AGENT_COORDINATOR_THREAD_ID is set in the driver shell, so the alias control cannot be trusted"; fi
-# The block's clock starts after every constructed clock used earlier (the R6 gate and off-switch legs, which end at r6x_end, and L4), so saved times do not run backwards for this block's ticks.
-bf_t0=$(python3 -I -c 'import sys,time; print(max(int(time.time() * 1000), int(sys.argv[1]) + 60000, int(sys.argv[2]) + 60000))' "${r6x_end:-${r6_now_e:-0}}" "$((${w_base:-0} + 25 * 3600000))")
+# These isolated windows do not inherit earlier flags. Keep the real read-back log rows
+# within six hours of each plan seed, including the last retry at minute 643.
+bf_t0=$(python3 -I -c 'import time; print(int(time.time() * 1000) - 5 * 3600000)')
 b1_at() { echo $((bf_t0 + $1 * 60000)); }
 b1_obl_empty() {  # MS: the obl stub names no items and says it was read at MS, so a B1 tick never counts an obl source error
   python3 -I -c '
@@ -2789,7 +2819,15 @@ if ! seq_begin b1c; then bad B1-faults "$seq_failed"; exit 1; fi
 # Watchdog card receipt (B1-faults): the card's marker is dropped on its deadline tick, then one retry is confirmed.
 b1_ledger bf-card
 b1_tick bf-c1 194 "" >/dev/null
-b1_tick bf-c2 225 "drop-marker $coord_id wd-watchdog-alert-" >/dev/null
+# Only the new card is missing. Earlier cards may be the anchor of the liveness notice.
+card_marker=$(python3 -I -c '
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf8") if line.strip()]
+card, = [r["marker"] for r in rows if r.get("action") == "watchdog-delivery" and r.get("kind") == "watchdog-alert" and r.get("outcome") == "sent"]
+assert card.startswith("wd-watchdog-alert-")
+print(card)
+' "$work/bf-c1.rows") || card_marker="missing-card-marker"
+b1_tick bf-c2 225 "drop-marker $coord_id $card_marker" >/dev/null
 b1_tick bf-c3 226 "" >/dev/null
 seq_end
 if [ -n "$seq_failed" ]; then bad B1-faults "$seq_failed"; exit 1; fi
@@ -2858,6 +2896,8 @@ seq_end
 if [ -n "$seq_failed" ]; then bad B1-faults "$seq_failed"; exit 1; fi
 # Later groups use their own clocks after the B1 observations.
 post_b1=$((bf_t0 + 870 * 60000))
+# The restored state includes the earlier hold window.
+if (( post_b1 <= w_base + 25 * 3600000 )); then post_b1=$((w_base + 25 * 3600000 + 60000)); fi
 cat > "$work/b1-check.py" <<'PY'
 import sys, json, os, subprocess
 work, alerted_path, coord, main_pub, main_real, alias, t3bin, base, relay_path = sys.argv[1:10]
@@ -3220,7 +3260,8 @@ def bf():
 def wt():
     p = []
     for k in ("wt-w1", "wt-w2", "wt-w3"):
-        chk(p, rows(k) is not None and settled(k), "%s did not settle or was not captured" % k)
+        status = (text_of(os.path.join(work, k + ".status")) or "missing").strip()
+        chk(p, rows(k) is not None and settled(k), "%s did not settle or was not captured (%s)" % (k, status))
         chk(p, capped(k), "%s sent a notice over 8,000 characters" % k)
     s1 = srow("wt-w1")
     mw = s1.get("marker") if s1 else None

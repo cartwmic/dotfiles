@@ -2233,30 +2233,27 @@ function matchesOwnerWaitRef(threadId: string, openRefs: Set<string>): boolean {
   return false;
 }
 
-// Reads the ledger's open asks and workstreams. A missing binary changes nothing; a run that fails or prints anything but two JSON arrays is `failed` and skips nothing.
-async function ledgerOpenOwnerRefs(ledgerBin: string): Promise<{ refs: Set<string>; failed: boolean }> {
+// Both liveness and quiet-thread selection use one snapshot per scan.
+// A failed ledger read suppresses no quiet thread.
+type OwnerWaits = { refs: Set<string>; failed: boolean };
+async function ledgerOpenOwnerRefs(ledgerBin: string, source?: Awaited<ReturnType<typeof ledgerWorkstreamsSource>>): Promise<OwnerWaits> {
+  const workstreams = source ?? await ledgerWorkstreamsSource(ledgerBin);
   const bin = findOnPath(ledgerBin);
-  if (!bin) return { refs: new Set(), failed: false };
+  if (!bin || !workstreams.rows) return { refs: new Set(), failed: workstreams.status === "error" };
   const opts = { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } };
-  const [asksRun, workstreamsRun] = await Promise.all([
-    runCommandResult(bin, ["list", "asks", "--state", "open", "--json"], opts),
-    runCommandResult(bin, ["list", "workstreams", "--json"], opts),
-  ]);
-  if (asksRun.timedOut || asksRun.code !== 0 || workstreamsRun.timedOut || workstreamsRun.code !== 0) return { refs: new Set(), failed: true };
-  let parsed: [unknown, unknown];
-  try {
-    parsed = [JSON.parse(asksRun.stdout), JSON.parse(workstreamsRun.stdout)];
-  } catch {
-    return { refs: new Set(), failed: true };
+  const asks = await runCommandResult(bin, ["list", "asks", "--state", "open", "--json"], opts);
+  if (!asks.timedOut && asks.code === 0) {
+    try {
+      const rows = JSON.parse(asks.stdout);
+      if (Array.isArray(rows)) return { refs: openOwnerWaitRefs(rows, workstreams.rows), failed: false };
+    } catch { /* The caller reports a failed ledger read. */ }
   }
-  const [asks, workstreams] = parsed;
-  if (!Array.isArray(asks) || !Array.isArray(workstreams)) return { refs: new Set(), failed: true };
-  return { refs: openOwnerWaitRefs(asks, workstreams), failed: false };
+  return { refs: new Set(), failed: true };
 }
 
 // The collector. Read-only against the database; it changes only the in-memory `alerted` it is given (the caller saves it). Off, or a failed query, changes nothing.
 // Order, fixed: select, compute each thread's step, forget the entries whose thread left or has a new message, drop the threads waiting on the owner (open asks in the ledger), drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
-async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledgerBin: string, alerted: Alerted, found: Candidates): Promise<void> {
+async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledgerBin: string, alerted: Alerted, found: Candidates, ownerWaits?: OwnerWaits): Promise<void> {
   if (watchdogCheckOff("STEWARD_WATCHDOG_QUIET")) {
     found.quietInfo = "off";
     return;
@@ -2303,7 +2300,7 @@ async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledg
   let waitingOnOwner = 0;
   let ledgerFailed = false;
   if (selected.size > 0) {
-    const ledger = await ledgerOpenOwnerRefs(ledgerBin);
+    const ledger = ownerWaits ?? await ledgerOpenOwnerRefs(ledgerBin);
     ledgerFailed = ledger.failed;
     if (!ledger.failed && ledger.refs.size > 0) {
       for (const tid of [...selected.keys()]) {
@@ -2599,7 +2596,7 @@ async function dependencyTimes(items: OblItem[], p: ReturnType<typeof watchdogPa
   return times;
 }
 
-async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ status: "missing" | "ok" | "error"; detail: string; items: OblItem[] }> {
+async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unknown[]; status: "missing" | "ok" | "error"; detail: string; items: OblItem[] }> {
   const bin = findOnPath(ledgerBin);
   if (!bin) return { status: "missing", detail: "", items: [] };
   const run = await runCommandResult(bin, ["list", "workstreams", "--json"], { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } });
@@ -2611,7 +2608,7 @@ async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ status: "mi
     return { status: "error", detail: "ledger list workstreams output is not JSON", items: [] };
   }
   if (!Array.isArray(parsed)) return { status: "error", detail: "ledger list workstreams output is not a list", items: [] };
-  return { status: "ok", detail: "", items: ledgerItems(parsed) };
+  return { status: "ok", detail: "", items: ledgerItems(parsed), rows: parsed };
 }
 
 async function oblOpenSource(oblBin: string): Promise<{ status: "missing" | "ok" | "error"; items: OblItem[]; detail: string }> {
@@ -3304,12 +3301,14 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
     }
   }
 
+  let ownerWaits: OwnerWaits | undefined;
   let liveStanding: string[] = [];
   // 0a. obl open and ledger workstreams (Trust 2.2a, L1, #5864). An open item with no live probe of its own is flagged missing-handoff. Only a new or changed flag counts (see oblLiveness), so an unchanged flag raises no second notice.
   // A missing source is quiet; an installed source that fails is a named source error. The two sources share one liveness pass, so a flag of one source is never cleared by a scan of the other.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS")) {
     const obl = await oblOpenSource(p.oblBin);
     const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
+    ownerWaits = await ledgerOpenOwnerRefs(p.ledgerBin, ledgerSrc);
     if (obl.status === "ok") found.livenessSources += 1;
     if (ledgerSrc.status === "ok") found.livenessSources += 1;
     found.sourceStatus = `obl=${obl.status} ledger=${ledgerSrc.status}`;
@@ -3328,7 +3327,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
       try {
         const covers = (id: string): boolean => (id.startsWith("ledger:") ? ledgerSrc.status === "ok" : obl.status === "ok");
         // L6: the threads an open ask points at (a failed ask read adds nothing, so the scan still reads the rest). Dependency checks use the original wait references.
-        const asksRead = ledgerSrc.status === "ok" ? await ledgerOpenOwnerRefs(p.ledgerBin) : { refs: new Set<string>(), failed: false };
+        const asksRead = ownerWaits;
         if (asksRead.failed) {
           found.sourceErrors += 1;
           found.details.push("source-error ledger-asks: the open asks or workstreams could not be read; the wait check ran without them");
@@ -3631,7 +3630,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. quiet threads (model-free: the judge step asks the model about the new ones)
-  await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found).catch((err) => {
+  await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found, ownerWaits).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
 
