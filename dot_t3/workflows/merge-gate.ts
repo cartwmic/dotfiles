@@ -1,5 +1,5 @@
 // Native T3 workflow: PR merge gate (M3, hardened in Phase 3 slice 1a).
-// A PR merges only if it came through `change` (payload `changeRecord`, the record that run wrote) and passes here: the record's head is the PR's head, every reviewer passed, the dropped-asks check-in passed or was signed off
+// A PR can merge into main only if it came through `change` (payload `changeRecord`, the record that run wrote) and passes here: the record's head is the PR's head, every reviewer passed, the dropped-asks check-in passed or was signed off
 // for that head, the owner's intent file (when there is one) is still the vouched file, no owner comment is unread (`comment-sync check` on the PR, and on the closeout shartifact the record names as `closeoutShartifactId`), and `agent-check intent` did not refuse.
 // The gate posts one GitHub commit status, context `merge-gate/passed`, `success` or `failure`, so branch protection can require it, and one dual-reviewer summary comment on the PR.
 // There is no second context: GitHub keeps the latest state per context, so a pass after a failure on the same commit overwrites it. `checksAreClean` ignores every `merge-gate/*` context,
@@ -7,7 +7,7 @@
 // TRUST BOUNDARY: a commit status is accepted from any caller that holds the same `gh` token. An agent's own `gh api` call that writes one is refused by the Bash hook (`status_write_rule` in bash_rules.py, from the STATUS rows of gh_surface.py), on both desktop profiles,
 // so this lock stops the careless and the in-hook bypass, not a deliberate agent that runs `gh` outside the hook. The change record is an unsigned file and can be forged the same way. The measure: the gate logs the id of every status it posts (`status-posted`); any
 // `merge-gate/*` status on the head that is not in that log is logged as `foreign-status` in workflows.jsonl. Closing it fully needs a GitHub App or a token only the gate holds (a follow-up).
-// The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" (another PR landed first) is retried; the answer is classified by GitHub's own message text
+// The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" can retry only while main still matches the reviewed base; the answer is classified by GitHub's own message text
 // over stdout and stderr, and an HTTP 200 with `merged: true` is trusted. After a lost response or replay, read the PR and verify its merge commit against the reviewed history.
 // `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. A refusal stops the merge ("plan-blocked").
 // For a public PR from its own repository, that check also gets the whole verified patch as delimited, untrusted evidence (`publicPatchEvidence`). A public PR whose patch cannot be shown whole blocks as `plan-check-incomplete`, never as a pass. A fork or a source that is not public gets the file stats alone, as before.
@@ -23,6 +23,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
+import { performance } from "node:perf_hooks";
 import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand, WHOLE_PATCH_FALLBACK_MODEL } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import type { RateLimitDiagnostic } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
@@ -38,6 +39,15 @@ const { workflow, step, pullRequests } = T3;
 const { askOwner, notifyRunEnd, resolveThread } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: "merge-gate" });
 
 const STATUS_CONTEXT = "merge-gate/passed";
+// The change and adoption workflows review against main. A different
+// branch can have the same tip, so the commit alone cannot identify it.
+const TARGET_BRANCH = "main";
+
+function targetProblem(branch: unknown) {
+  if (typeof branch !== "string" || !branch.trim()) return { kind: "execution-failure", detail: "PR target unreadable" };
+  if (branch !== TARGET_BRANCH) return { kind: "wrong-target", detail: `The gate handles main only. This PR targets ${branch}.` };
+  return null;
+}
 
 function appendWorkflowLog(entry: Record<string, unknown>): void {
   appendWorkflowRow({ workflow: "merge-gate", ...entry });
@@ -655,9 +665,9 @@ async function readPins(prUrl: string) {
 }
 
 function baseProblem(current: string, reviewed: string | undefined) {
-  if (!reviewed || !isSha40(reviewed)) return { kind: "change-record", detail: "missing reviewed base" };
-  if (typeof current !== "string" || !isSha40(current.toLowerCase())) return { kind: "execution-failure", detail: "execution-failure: PR base unreadable" };
-  if (current.toLowerCase() !== reviewed) return { kind: "base-moved", detail: "base moved since the record" };
+  if (typeof reviewed !== "string" || !isSha40(reviewed.toLowerCase())) return { kind: "change-record", detail: "missing reviewed base" };
+  if (typeof current !== "string" || !isSha40(current.toLowerCase())) return { kind: "execution-failure", detail: "PR base unreadable" };
+  if (current.toLowerCase() !== reviewed.toLowerCase()) return { kind: "base-moved", detail: "base moved since the record" };
   return null;
 }
 
@@ -671,6 +681,8 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
   if (!pr) return { posted: false, detail: "pr url not understood", head: "" };
   const now = await readPins(prUrl);
   if (!now.ok) return { posted: false, kind: "execution-failure", detail: "PR head or state unreadable", head: "" };
+  const target = targetProblem(now.branch);
+  if (target) return { posted: false, ...target, head: now.head };
   if (now.state !== "OPEN") return { posted: false, kind: "pr-closed", detail: `state=${now.state}`, head: now.head };
   if (expectHead && now.head.toLowerCase() !== expectHead.toLowerCase()) return { posted: false, kind: "head-moved", detail: "head moved since the record", head: now.head };
   if (state === "success") {
@@ -716,7 +728,7 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
   let lastPending = "";
   let failures = 0;
   for (;;) {
-    const res = await runCommand("gh", ["pr", "view", prUrl, "--json", repo === BUDGET_REPO ? "state,statusCheckRollup,headRefOid" : "state,statusCheckRollup"], { timeout: 30_000 });
+    const res = await runCommand("gh", ["pr", "view", prUrl, "--json", repo === BUDGET_REPO ? "state,statusCheckRollup,baseRefName,headRefOid" : "state,statusCheckRollup,baseRefName"], { timeout: 30_000 });
     let parsed: Record<string, any> | null = null;
     try {
       parsed = res.code === 0 ? JSON.parse(res.stdout) : null;
@@ -733,6 +745,8 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
       } else {
         failures = 0;
         if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
+        const target = targetProblem(parsed.baseRefName);
+        if (target) return { state: "error", detail: target.detail };
         const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c) && !isAdvisoryCheck(c, repo));
         const settling = others.length === 0 && Date.now() - t0 < settle;
         if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
@@ -774,19 +788,34 @@ function graphSha(value: unknown): string {
 }
 
 async function verifyDestination(repo: string, branch: string, method: string, oid: string, base: string, head: string, tree: string) {
-  if (![oid, base, head, tree].every(isSha40)) return false;
-  const parts = branch.split("/");
-  if (parts.some((part) => !part || part === "." || part === "..")) return false;
-  const read = async (path: string) => {
-    const res = await runCommand("gh", ["api", `repos/${repo}/${path}`], { timeout: 30_000 });
-    if (res.code !== 0) throw new Error("destination read failed");
-    return JSON.parse(res.stdout);
+  if (!isSha40(oid)) throw new Error("unreadable merge commit");
+  if (![base, head, tree].every(isSha40)) return false;
+  if (branch !== TARGET_BRANCH) return false;
+  const deadline = performance.now() + 300_000;
+  const remainingTimeout = () => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error("destination verification timed out");
+    return Math.min(remaining, 30_000);
   };
-  const ref = await read("git/ref/heads/" + parts.map(encodeURIComponent).join("/"));
-  if (ref.ref !== "refs/heads/" + branch || ref.object?.type !== "commit") return false;
+  const refPath = "git/ref/heads/" + TARGET_BRANCH;
+  const read = async (path: string) => {
+    const res = await runCommand("gh", ["api", `repos/${repo}/${path}`], { timeout: remainingTimeout() });
+    // GitHub may conceal an inaccessible ref behind a 404. Either way
+    // the ref cannot establish that this commit landed on main.
+    if (res.code !== 0 && path === refPath && res.stderr.includes("(HTTP 404)")) return null;
+    if (res.code !== 0) throw new Error("destination read failed");
+    const value = JSON.parse(res.stdout);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("unreadable response");
+    return value;
+  };
+  const ref = await read(refPath);
+  if (!ref) return false;
+  if (typeof ref.ref !== "string" || typeof ref.object?.type !== "string") throw new Error("unreadable ref");
+  if (ref.ref !== "refs/heads/" + TARGET_BRANCH || ref.object.type !== "commit") return false;
   const tip = graphSha(ref.object.sha);
   if (tip !== oid) {
     const relation = await read(`compare/${oid}...${tip}`);
+    if (!["ahead", "behind", "identical", "diverged"].includes(relation.status)) throw new Error("unreadable comparison");
     if (relation.status !== "ahead" || graphSha(relation.base_commit?.sha) !== oid
         || graphSha(relation.merge_base_commit?.sha) !== oid) return false;
   }
@@ -802,13 +831,15 @@ async function verifyDestination(repo: string, branch: string, method: string, o
   const chain = async (tip: string) => {
     const comparison = await read(`compare/${base}...${tip}`);
     const commits = comparison.commits;
-    if (!Array.isArray(commits)) throw new Error("unreadable comparison");
+    if (!Array.isArray(commits) || !Number.isSafeInteger(comparison.total_commits) || comparison.total_commits < 0
+        || !Number.isSafeInteger(comparison.ahead_by) || comparison.ahead_by < 0) throw new Error("unreadable comparison");
     if (graphSha(comparison.merge_base_commit?.sha) !== base || !commits.length
         || commits.length !== comparison.total_commits || commits.length !== comparison.ahead_by) return null;
     let previous = base;
     const range = [];
     for (const commit of commits) {
-      if (!Array.isArray(commit.parents) || commit.parents.length !== 1 || graphSha(commit.parents[0]?.sha) !== previous) return null;
+      if (!Array.isArray(commit.parents)) throw new Error("unreadable parents");
+      if (commit.parents.length !== 1 || graphSha(commit.parents[0]?.sha) !== previous) return null;
       const sha = graphSha(commit.sha);
       range.push({ sha, tree: graphSha(commit.commit?.tree?.sha), parent: previous });
       previous = sha;
@@ -816,12 +847,16 @@ async function verifyDestination(repo: string, branch: string, method: string, o
     return previous === tip ? range : null;
   };
   const patchId = async (sha: string) => {
-    const diff = await runCommand("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${repo}/commits/${sha}`], { timeout: 30_000 });
+    const diff = await runCommand("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${repo}/commits/${sha}`], { timeout: remainingTimeout() });
     if (diff.code !== 0) throw new Error("commit diff unreadable");
     if (!diff.stdout.trim()) return null;
-    const id = await runCommand("git", ["patch-id", "--stable"], { timeout: 30_000, input: diff.stdout });
+    const id = await runCommand("git", ["patch-id", "--stable"], { timeout: remainingTimeout(), input: diff.stdout });
     if (id.code !== 0) throw new Error("patch id command failed");
-    return /^([0-9a-f]{40}) [0-9a-f]{40}$/.exec(id.stdout.trim())?.[1];
+    const output = id.stdout.trim();
+    if (!output) return null;
+    const match = /^([0-9a-f]{40}) [0-9a-f]{40}$/i.exec(output);
+    if (!match) throw new Error("unreadable patch id");
+    return match[1].toLowerCase();
   };
   const original = await chain(head);
   const landed = await chain(oid);
@@ -859,6 +894,8 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
   for (let i = 1; i <= attempts; i++) {
     const current = await readPins(prUrl);
     if (!current.ok) return { ok: false, kind: "execution-failure", detail: "PR head or state unreadable" };
+    const target = targetProblem(current.branch);
+    if (target) return { ok: false, ...target };
     if (current.head.toLowerCase() !== head.toLowerCase()) {
       return { ok: false, kind: "head-moved", detail: "head moved after the pass" };
     }
@@ -875,6 +912,8 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
     if (got.kind !== "head-moved") {
       const now = await readPins(prUrl);
       if (!now.ok) return { ok: false, kind: "execution-failure", detail: `${last.detail}. Could not reconcile the merge response` };
+      const movedTarget = targetProblem(now.branch);
+      if (movedTarget) return { ok: false, ...movedTarget };
       if (now.head.toLowerCase() !== head.toLowerCase()) return { ok: false, kind: "head-moved", detail: "head changed during merge" };
       if (now.state === "MERGED") return reconcile(now, i);
       if (now.state !== "OPEN") return { ok: false, kind: "pr-closed", detail: "the PR closed during merge" };
@@ -1060,7 +1099,7 @@ workflow(
             return { ok: true };
           }),
         );
-        return yield* finish({ merged: false, outcome: outcome ?? `blocked: ${key}`, prUrl: payload.prUrl });
+        return yield* finish({ merged: false, outcome: outcome ?? `blocked: ${key === "wrong-target" ? detail : key}`, prUrl: payload.prUrl });
       });
 
     // Waits for the PR's other checks itself: T3's pullRequests.wait is not told to ignore this gate's own status, which would make a failure block its own rerun.
@@ -1106,7 +1145,7 @@ workflow(
       Effect.gen(function* () {
         const prRead = yield* pullRequests.read(prRef);
         const title = String(prRead?.title ?? payload.prUrl);
-        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefOid,body"], { timeout: 30_000 }));
+        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefOid,baseRefName,body"], { timeout: 30_000 }));
         try {
           if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "", base: "", body: "" };
           const parsed = JSON.parse(res.stdout);
@@ -1116,6 +1155,8 @@ workflow(
           if (parsed.state !== "OPEN") {
             return { ok: false, title, detail: `state=${parsed.state}`, head, base, body };
           }
+          const target = targetProblem(parsed.baseRefName);
+          if (target) return { ok: false, title, detail: target.detail, head, base, body };
           if (parsed.mergeable !== "MERGEABLE") {
             return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head, base, body };
           }
@@ -1161,7 +1202,7 @@ workflow(
             kitRecord = read.record;
             const kitValid = validateChangeRecord(kitRecord, prInfo.head);
             if (!kitValid.ok) return fail(kitValid.reason);
-            if (!isSha40(kitRecord.baseSha)) return fail(`kit run ${kit.id} names no full base commit`);
+            if (typeof kitRecord.baseSha !== "string" || !isSha40(kitRecord.baseSha.toLowerCase())) return fail(`kit run ${kit.id} names no full base commit`);
             source = kit.adoptionRecord?.trim() ?? "";
             if (!source) return fail(`kit run ${kit.id} has no native adoption record (kitRun.adoptionRecord)`);
           }
@@ -1185,7 +1226,10 @@ workflow(
             }
             return fail(valid.reason);
           }
-          if (!isSha40(record.baseSha)) {
+          // Older records did not carry the name. They still require main
+          // at every remote read and the same journaled base commit.
+          if (record.baseBranch !== undefined && record.baseBranch !== TARGET_BRANCH) return fail("the gate handles main only");
+          if (typeof record.baseSha !== "string" || !isSha40(record.baseSha.toLowerCase())) {
             const reason = "the change record names no reviewed base and head";
             appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, outcome: "incomplete", patch: "refused: " + reason });
             return fail(reason);
@@ -1199,7 +1243,7 @@ workflow(
           if (kit && kitRecord) {
             if (record.reviewSource?.kind !== "adopt") return fail("native adoption is not an adopt record");
             if (record.checkin.state === "not-applicable") return fail("native adoption needs a passed or signed-off check-in");
-            if (record.baseSha !== kitRecord.baseSha) return fail("native adoption base differs from the kit run's base");
+            if (record.baseSha.toLowerCase() !== kitRecord.baseSha.toLowerCase()) return fail("native adoption base differs from the kit run's base");
             if (payload.intentFile?.trim() && payload.intentFile.trim() !== record.intentFile) return fail("the intent file differs from the adopted record's intent file");
             const intent = kitRecord.intentText;
             const digest = sha256Text(intent);
@@ -1432,17 +1476,20 @@ workflow(
     // bypass the public patch check. Require the reviewed base on every path.
     const stale = baseProblem(prInfo.base, record.baseSha);
     if (stale) return yield* blockWith(stale.kind, stale.detail);
-    const reviewTips = yield* step(
-      "check-review-tips",
+    const checkTips = (name: string) => step(
+      name,
       { returns: Schema.Struct({ kind: Schema.String, detail: Schema.String }) },
       Effect.gen(function* () {
         const current = yield* Effect.promise(() => readPins(payload.prUrl));
         if (!current.ok) return { kind: "execution-failure", detail: "PR head or state unreadable before review" };
+        const target = targetProblem(current.branch);
+        if (target) return target;
         if (current.state !== "OPEN") return { kind: "pr-closed", detail: "the PR is no longer open" };
         if (current.head.toLowerCase() !== record.head.toLowerCase()) return { kind: "head-moved", detail: "head changed before review" };
         return baseProblem(current.base, record.baseSha) ?? { kind: "", detail: "" };
       }),
     );
+    const reviewTips = yield* checkTips("check-review-tips");
     if (reviewTips.kind) return yield* blockWith(reviewTips.kind, reviewTips.detail);
 
     // The dual-reviewer summary on the PR, before the owner is asked. A comment that cannot be posted blocks. It is acked at once, so the next run's comment-sync check does not count it as unread.
@@ -1477,6 +1524,8 @@ workflow(
     }
 
     if (bar === "shared") {
+      const approvalTips = yield* checkTips("check-approval-tips");
+      if (approvalTips.kind) return yield* blockWith(approvalTips.kind, approvalTips.detail);
       const decisionOpt = yield* askOwner(
         "approve-merge",
         {
@@ -1540,7 +1589,7 @@ workflow(
       }),
     );
     if (!merged.ok) {
-      return yield* blockWith(["execution-failure", "merge-unverified", "pr-closed", "head-moved", "base-moved", "merge-race-exhausted"].includes(merged.kind) ? merged.kind : "merge-failed", merged.detail);
+      return yield* blockWith(["execution-failure", "merge-unverified", "wrong-target", "pr-closed", "head-moved", "base-moved", "merge-race-exhausted"].includes(merged.kind) ? merged.kind : "merge-failed", merged.detail);
     }
 
     // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.

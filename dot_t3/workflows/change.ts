@@ -4214,6 +4214,7 @@ workflow(
             workflowId: t3RunId,
             tree,
             reviewFixRounds: diffReviewFixRounds,
+            baseBranch: "main",
             baseSha,
             branch: wt.branch,
             worktreePath: workDir,
