@@ -23,7 +23,7 @@
   "DP-14": "Actual and should 4: a log-schema check could refuse a malformed record, but whether an action needs a record or a log replays the user's experience is judgment; no code, static or runtime check can judge that.",
   "DP-15": "Actual 4: a model reads for slow suites. Should 3: a timed run refuses a proof suite over its time budget, a verification check; no such run exists yet.",
   "DP-16": "Actual and should 4: whether a reviewer finds nothing to clean up later is judgment; no code, static or runtime check can see future cleanup.",
-  "DP-ENF": "Actual and should 4: this section lists the tiers and names no breach of its own; its items are read as the rules they name, so no code, static or runtime check applies to it."
+  "DP-ENF": "Actual and should 4. Reviewers judge whether a gate gives the exact command, helper or pattern and whether it saves work. No automated check makes that judgment."
  },
  "rules": [
   {
@@ -1610,7 +1610,7 @@
    "id": "DP-ENF",
    "file": "design-principles.md",
    "kind": "section",
-   "text_sha256": "d8003eeca15b2f7b552a7fb7af2fe1c208e4a1845b20f8e150aa4325349d909c",
+   "text_sha256": "5a6e03e94a51864f90371039433b8d46a91aeda4c79cb19b49c2c740bf57b21d",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,
