@@ -477,18 +477,18 @@ class VouchWorkflow(unittest.TestCase):
                 end = next(r for r in out["rows"] if r["stage"] == "end")
                 self.assertEqual((end["outcome"], end["passed"]), ("refused-no-seat-models", False), what)
 
-    def test_an_unknown_instance_is_refused_with_fast_off_and_with_fast_on(self):
-        """AGENT-41 run 3: builder_small on an instance no t3_adapters rule maps (mystery-1). AGENT-41 run 4 (amended.md:104, 110): such an invalid
-        table is refused with fast: false and with fast: true, before anything is recorded or any agent runs, and the reason names the instance."""
+    def test_an_unknown_harness_starts_at_its_own_effort_and_a_fast_reader_there_refuses(self):
+        """AGENT-41 run 3: loading never throws. builder_small on an instance no t3_adapters rule maps (mystery-1) starts with fast: false (no effort is logged,
+        nothing is refused), and with fast: true it refuses before anything is recorded or any agent runs."""
         with tempfile.TemporaryDirectory() as td:
             unknown = Path(td) / "models.json"
             unknown.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": "mystery-1"}}), encoding="utf-8")
             out = run_scenario(scenario("s16u", {"fast": False}, seat_models=str(unknown)))
-            self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
-            self.assertIn("which is not a known instance", json.dumps(out))
+            self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models")
+            self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
             out = run_scenario(scenario("s16f", {"fast": True}, seat_models=str(unknown)))
             self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
-            self.assertIn("which is not a known instance", json.dumps(out))
+            self.assertIn("no effort option", json.dumps(out))
 
     @pruned
     def test_parallel_false_runs_the_readers_one_after_another_with_the_same_result(self):
@@ -1996,15 +1996,10 @@ MATRIX = [
 ]
 
 
-# AGENT-41 run 4 (amended.md:104): the codex instance must carry a model its driver lists (seats.json t3_adapters.codex.hidden_models). A Claude model is refused.
-CODEX_MODEL = "gpt-6.1-sol"
-
-
 def _models_for(td, instance_id, option, value, label):
     options = [{"id": option, "value": value}] if option else []
-    model = CODEX_MODEL if instance_id == "codex" else SEATS["builder_small"]["model"]
     path = Path(td) / "models.json"
-    path.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": instance_id, "model": model, "options": options, "label": label}}), encoding="utf-8")
+    path.write_text(json.dumps({**SEATS, "builder_small": {**SEATS["builder_small"], "instanceId": instance_id, "options": options, "label": label}}), encoding="utf-8")
     return str(path)
 
 
@@ -2013,19 +2008,13 @@ def _policy_effort(harness):
 
 
 class VouchHarnessMatrixTest(unittest.TestCase):
-    def test_fast_off_starts_every_known_harness_at_its_own_effort_and_refuses_an_unknown_instance(self):
+    def test_fast_off_starts_on_every_harness_and_logs_the_seats_own_effort(self):
         for harness, instance_id, option, value, label in MATRIX:
             with tempfile.TemporaryDirectory() as td:
                 out = run_scenario(scenario("m-off-" + harness, {"fast": False}, seat_models=_models_for(td, instance_id, option, value, label)))
-            if option is None:
-                # AGENT-41 run 4 (amended.md:104, 110): an instance no rule maps is an invalid table, so cursor is refused even with fast: false,
-                # before anything is recorded or any agent runs.
-                self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []), harness)
-                self.assertIn("which is not a known instance", json.dumps(out), harness)
-                continue
             self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models", harness)
             start = next(r for r in out["rows"] if r["stage"] == "start")
-            self.assertEqual(start["reader_effort"], value, harness)
+            self.assertEqual(start["reader_effort"], value, harness)  # None for cursor: no effort option, and fast: false still starts
 
     def test_fast_on_starts_at_the_harness_fast_reader_effort_and_cursor_refuses(self):
         for harness, instance_id, option, value, label in MATRIX:
@@ -2033,7 +2022,7 @@ class VouchHarnessMatrixTest(unittest.TestCase):
                 out = run_scenario(scenario("m-on-" + harness, {"fast": True}, seat_models=_models_for(td, instance_id, option, value, label)))
             if option is None:
                 self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []), harness)
-                self.assertIn("which is not a known instance", json.dumps(out), harness)
+                self.assertIn("no effort option", json.dumps(out), harness)
             else:
                 self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models", harness)
                 start = next(r for r in out["rows"] if r["stage"] == "start")
@@ -2045,17 +2034,17 @@ class VouchHarnessMatrixTest(unittest.TestCase):
             out = run_scenario(scenario("m-pi-medium", {"fast": True, "readerEffort": "medium"}, seat_models=_models_for(td, "pi", "thinking", "low", "DeepSeek low (via Pi)")))
         self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
 
-    def test_a_missing_policy_file_refuses_the_table_with_fast_off_and_with_fast_on(self):
+    def test_a_missing_policy_file_starts_with_fast_off_and_refuses_with_fast_on(self):
         for fast in (False, True):
             sc = scenario("m-nopolicy-%s" % fast, {"fast": fast})
-            sc["seatsPolicy"] = "/nonexistent/seats.json"  # AGENT-41 run 4 (amended.md:104): with no policy no Claude seat name is known, so the table is refused
+            sc["seatsPolicy"] = "/nonexistent/seats.json"  # loading never throws; only the fast reader needs the policy
             out = run_scenario(sc)
             if fast:
                 self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
-                self.assertIn("which is not a known instance", json.dumps(out))
+                self.assertIn("no effort option", json.dumps(out))
             else:
-                self.assertEqual((out["result"]["outcome"], out["agentCalls"], out["records"]), ("refused-no-seat-models", [], []))
-                self.assertIn("which is not a known instance", json.dumps(out))
+                self.assertNotEqual(out["result"]["outcome"], "refused-no-seat-models")
+                self.assertTrue(all(r["reader_effort"] is None for r in out["rows"] if r["stage"] in ("start", "end")))
 
 
 if __name__ == "__main__":

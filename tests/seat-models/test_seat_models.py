@@ -6,10 +6,6 @@ the workflows import it, so the two are compared on the same bad files.
 
     python3 -m unittest discover -s tests/seat-models -v
 """
-import contextlib
-import importlib.machinery
-import importlib.util
-import io
 import json
 import os
 import shutil
@@ -18,15 +14,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 CLI = REPO / "dot_local/bin/executable_seat-models"
 LOADER = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
 FIXTURE = Path(__file__).resolve().parent / "fixtures/seat-models.json"
-# Test-edit (AGENT-41 run 4, Slice 3): the readers now take the Claude seat list from the seats policy. Every test points them at this repo copy,
-# never the deployed ~/.local/share copy, which a kgate pod (or a machine before apply) may not have.
-REPO_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
 SEATS = ("main", "coordinator", "lead", "planner", "builder", "builder_small", "scout", "computer", "swarm_workers", "swarm_synthesis")
 HAS_NODE = subprocess.run(["sh", "-c", "command -v node"], capture_output=True).returncode == 0
 
@@ -37,7 +29,6 @@ def run_cli(args, path=None, home=None, extra=None):
     extra sets more variables; a value of None removes the variable."""
     env = {k: v for k, v in os.environ.items() if k not in ("SEAT_MODELS_PATH", "SEAT_MODELS_LOG", "HOME", "XDG_STATE_HOME")}
     env["SEAT_MODELS_LOG"] = os.devnull
-    env["SEATS_POLICY_PATH"] = str(REPO_POLICY)  # Test-edit: hermetic, see REPO_POLICY
     if path is not None:
         env["SEAT_MODELS_PATH"] = str(path)
     if home is not None:
@@ -95,16 +86,16 @@ class CommandTest(ScratchFile):
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
 
-    def test_an_entry_without_its_harness_effort_option_is_refused_by_show_and_get(self):
-        # Test-edit (AGENT-41 run 4, Slice 3): the old dash fallback (AGENT-218) cannot be reached by a valid table. Every harness a seat can run
-        # on has an effort option, so a Claude builder whose options hold only "thinking" is refused, by both show and get.
+    def test_an_entry_with_neither_effort_nor_thought_level_shows_a_dash_in_the_effort_column(self):
+        # AGENT-218: effort_of falls back to "-" when the entry's options hold no effort option (a Pi entry's "thinking" is not read yet; CONTRACT.md records that gap).
         self.edited(lambda o: o["builder"].update(options=[{"id": "thinking", "value": "high"}]))
         r = run_cli(["show"], self.file)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("builder needs the effort option", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {line.split()[0]: line.split() for line in r.stdout.splitlines()[1:]}
+        self.assertEqual(rows["builder"][:3], ["builder", "claude-haiku-5-5", "-"])
         r = run_cli(["get", "builder"], self.file)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("builder needs the effort option", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("effort=-", r.stdout.splitlines())
 
     def test_get_prints_key_value_lines_and_json_prints_the_files_own_object(self):
         r = run_cli(["get", "coordinator"], self.file)
@@ -164,12 +155,11 @@ class CommandTest(ScratchFile):
         self.assertEqual(main["options"], [{"id": "thought_level", "value": "high"}])
         self.assertEqual(main["label"], "Neon high")
 
-    def test_set_refuses_an_effort_the_model_does_not_allow_and_writes_nothing(self):
-        # Test-edit (AGENT-41 run 4, Slice 3): the hardcoded level list is gone. The policy's per-model list decides, and model "m" allows none.
+    def test_set_refuses_an_effort_that_is_not_a_level_and_writes_nothing(self):
         before = self.file.read_bytes()
         r = run_cli(["set", "lead", "--model", "m", "--instance", "seat-lead", "--effort", "max", "--label", "Test label"], self.file)
         self.assertEqual(r.returncode, 1)
-        self.assertIn('effort "max" is not allowed on claude model m (allowed: none)', r.stderr)
+        self.assertIn("--effort must be one of low, medium, high, xhigh", r.stderr)
         self.assertEqual(self.file.read_bytes(), before)
         self.assertFalse(self.file.with_name("seat-models.json.bak").exists())
 
@@ -265,16 +255,13 @@ class LogTest(ScratchFile):
         self.assertTrue(rec["id"] and rec["utc"] and rec["duration_ms"] is not None)
 
     def test_a_refused_effort_adds_a_refused_record_with_the_reason(self):
-        # Test-edit (AGENT-41 run 4, Slice 3): max is allowed on opus 5.5 now, so the refused value is one opus does not allow.
-        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "ultra", "--label", "Test label"])
+        r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "max", "--label", "Test label"])
         self.assertEqual(r.returncode, 1)
         [rec] = self.records()
         self.assertEqual((rec["action"], rec["outcome"], rec["exit"]), ("set", "refused", 1))
-        self.assertIn('effort "ultra" is not allowed on claude model claude-opus-5-5', rec["reason"])
-        # Test-edit (AGENT-41 run 4, Slice 3): the policy refuses the effort after the table is read, so the record carries the seat's models
-        # before the change, as the other refusals do. It used to be none, because the old level check ran before the table was read.
-        self.assertEqual(rec["from"], {"model": "claude-sonnet-5-5", "effort": "high", "instance": "seat-lead"})
-        self.assertEqual(rec["to"]["effort"], "ultra")
+        self.assertIn("--effort must be one of", rec["reason"])
+        self.assertIsNone(rec["from"])
+        self.assertEqual(rec["to"]["effort"], "max")
 
     def test_a_change_the_file_would_fail_on_is_refused_with_the_seats_models_before_it(self):
         r = self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "", "--effort", "high", "--label", "Test label"])
@@ -369,7 +356,7 @@ class LoaderAgreementTest(ScratchFile):
 
     def loader_messages(self, paths):
         r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", self.LOAD], capture_output=True, text=True,
-                           env={**os.environ, "CASES": json.dumps([str(p) for p in paths]), "SEATS_POLICY_PATH": str(REPO_POLICY)})
+                           env={**os.environ, "CASES": json.dumps([str(p) for p in paths])})
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
@@ -425,7 +412,7 @@ class LoaderAgreementTest(ScratchFile):
                   "const m = loadSeatModels();\n"
                   "console.log(JSON.stringify({ coordinator: modelOf(m.coordinator), reviewers: m.reviewers.map(r => r.name) }));\n") % json.dumps(str(LOADER))
         r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], capture_output=True, text=True,
-                           env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(REPO_POLICY)})
+                           env={**os.environ, "SEAT_MODELS_PATH": str(self.file)})
         self.assertEqual(r.returncode, 0, r.stderr)
         got = json.loads(r.stdout)
         want = load_fixture()["coordinator"]
@@ -433,449 +420,6 @@ class LoaderAgreementTest(ScratchFile):
         self.assertEqual(got["reviewers"], ["opus", "neon"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(json.loads(r.stdout), want)
-
-
-def as_codex(obj, seat):
-    """Test-edit (AGENT-41 run 4, Slice 3): a dedicated Codex route needs a Codex model (gpt-6.3-astra) and reasoningEffort. The fixture's
-    Claude model and effort option are refused on a Codex route now, so the Codex positive cases set both."""
-    obj[seat].update(instanceId="seat-%s-codex" % seat, model="gpt-6.3-astra", options=[{"id": "reasoningEffort", "value": "high"}])
-
-
-@unittest.skipUnless(HAS_NODE, "node not installed")
-class DedicatedRouteAgreementTest(ScratchFile):
-    """AGENT-41 run 4, Slice 3: the command and the workflow loader refuse the same dedicated Codex routes, reason for reason. A dedicated
-    route may sit only on its own seat (lead or builder), and only while codex is on. Policies are scratch copies of the repo's seats.json."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.policies = tempfile.TemporaryDirectory(prefix="seat-dedicated-")
-        policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
-        cls.off = Path(cls.policies.name) / "seats-off.json"
-        cls.off.write_text(json.dumps(policy), encoding="utf-8")
-        policy["t3_adapters"]["codex"]["enabled"] = True
-        cls.on = Path(cls.policies.name) / "seats-on.json"
-        cls.on.write_text(json.dumps(policy), encoding="utf-8")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.policies.cleanup()
-
-    def loader_says(self, path, policy):
-        script = ("import { loadSeatModels } from %s;\n"
-                  "try { loadSeatModels(); console.log('ok'); } catch (e) { console.log(String(e.message)); }\n") % json.dumps(str(LOADER))
-        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], capture_output=True, text=True,
-                           env={**os.environ, "SEAT_MODELS_PATH": str(path), "SEATS_POLICY_PATH": str(policy)})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout.strip()
-
-    CASES = (
-        ("both routes on their own seats, codex on", "on",
-         lambda o: (as_codex(o, "lead"), as_codex(o, "builder")), None),
-        ("the lead route while codex is off", "off",
-         lambda o: o["lead"].update(instanceId="seat-lead-codex"),
-         "lead points to seat-lead-codex, which is not a route (retired, its harness is disabled, or its seat is not listed)"),
-        ("the builder route on builder_small", "on",
-         lambda o: o["builder_small"].update(instanceId="seat-builder-codex"),
-         "builder_small points to seat-builder-codex, the dedicated builder route; only builder may use it"),
-        ("the lead route on a reviewer", "on",
-         lambda o: o["reviewers"][0].update(instanceId="seat-lead-codex"),
-         "reviewers[0] points to seat-lead-codex, the dedicated lead route; only lead may use it"),
-        ("a retired codex-seat id on lead", "on",
-         lambda o: o["lead"].update(instanceId="codex-seat-lead"),
-         "lead points to codex-seat-lead, which is not a route (retired, its harness is disabled, or its seat is not listed)"),
-        ("a dedicated-shaped id on an unlisted seat", "on",
-         lambda o: o["scout"].update(instanceId="seat-scout-codex"),
-         "scout points to seat-scout-codex, which is not a route (retired, its harness is disabled, or its seat is not listed)"),
-    )
-
-    def test_the_command_and_the_loader_give_the_same_answer_for_each_dedicated_route_case(self):
-        for name, which, change, reason in self.CASES:
-            with self.subTest(name):
-                policy = self.on if which == "on" else self.off
-                obj = load_fixture()
-                change(obj)
-                p = self.dir / "case.json"
-                p.write_text(json.dumps(obj), encoding="utf-8")
-                cli = run_cli(["check"], p, extra={"SEATS_POLICY_PATH": str(policy)})
-                got = self.loader_says(p, policy)
-                if reason is None:
-                    self.assertEqual(got, "ok")
-                    self.assertEqual(cli.returncode, 0, cli.stderr)
-                    continue
-                prefix = "seat models file %s is missing or invalid: " % p
-                self.assertEqual(got, prefix + reason + ". Run: seat-models check")
-                self.assertEqual(cli.returncode, 1, cli.stderr)
-                self.assertEqual(cli.stderr.strip(), "seat-models: " + prefix + reason)
-
-    def test_get_reports_codex_for_a_dedicated_route_only_while_codex_is_on(self):
-        self.edited(lambda o: as_codex(o, "lead"))
-        on = run_cli(["get", "lead"], self.file, extra={"SEATS_POLICY_PATH": str(self.on)})
-        self.assertEqual(on.returncode, 0, on.stderr)
-        self.assertIn("harness=codex", on.stdout.splitlines())
-        off = run_cli(["get", "lead"], self.file, extra={"SEATS_POLICY_PATH": str(self.off)})
-        self.assertEqual(off.returncode, 1, off.stdout)
-        self.assertIn("is not a route", off.stderr)
-
-
-def loader_says(path, policy):
-    """The workflow loader's answer for a table file under a policy: 'ok' or the thrown message."""
-    script = ("import { loadSeatModels } from %s;\n"
-              "try { loadSeatModels(); console.log('ok'); } catch (e) { console.log(String(e.message)); }\n") % json.dumps(str(LOADER))
-    r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], capture_output=True, text=True,
-                       env={**os.environ, "SEAT_MODELS_PATH": str(path), "SEATS_POLICY_PATH": str(policy)})
-    if r.returncode != 0:
-        raise AssertionError(r.stderr)
-    return r.stdout.strip()
-
-
-def adapter_on(harness, drop=(), **changes):
-    """A policy change: the harness's adapter is enabled, takes `changes`, and loses the keys in `drop` (an absent key, not a null one)."""
-    def change(policy):
-        adapter = policy["t3_adapters"][harness]
-        adapter["enabled"] = True
-        adapter.update(changes)
-        for key in drop:
-            adapter.pop(key)
-    return change
-
-
-@unittest.skipUnless(HAS_NODE, "node not installed")
-class SharedCorpusTest(ScratchFile):
-    """AGENT-41 run 4, Slice 3 (amended.md lines 99-112). One corpus, run through the command (`check`) and the workflow loader: each table
-    must get the same validity and the same first reason from both. Policies are scratch copies of the repo's seats.json: codex off, codex
-    on, and codex on for a platform the route does not run on."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.policies = tempfile.TemporaryDirectory(prefix="seat-corpus-")
-        base = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
-        cls.paths = {}
-        for name, change in (
-            ("off", lambda p: None),
-            ("on", lambda p: p["t3_adapters"]["codex"].update(enabled=True)),
-            ("wrong-platform", lambda p: p["t3_adapters"]["codex"].update(enabled=True, os=["nowhere"])),
-            ("agy-on", lambda p: p["t3_adapters"]["antigravity"].update(enabled=True)),
-            ("pi-on", lambda p: p["t3_adapters"]["pi"].update(enabled=True)),
-            # Lead item (b.2): the template generates nothing for an empty os list, an absent driver or a missing seat_env.
-            ("agy-empty-os", adapter_on("antigravity", os=[])),
-            ("agy-no-driver", adapter_on("antigravity", drop=("driver",))),
-            ("agy-no-seat-env", adapter_on("antigravity", seat_env=None)),
-            ("pi-empty-os", adapter_on("pi", os=[])),
-            ("pi-no-driver", adapter_on("pi", drop=("driver",))),
-            ("codex-empty-os", adapter_on("codex", os=[])),
-            ("codex-no-driver", adapter_on("codex", drop=("driver",))),
-        ):
-            policy = json.loads(json.dumps(base))
-            change(policy)
-            path = Path(cls.policies.name) / ("seats-%s.json" % name)
-            path.write_text(json.dumps(policy), encoding="utf-8")
-            cls.paths[name] = path
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.policies.cleanup()
-
-    NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or its seat is not listed)"
-    EFFORTS_SONNET = 'effort "ultra" is not allowed on claude model claude-sonnet-5-5 (allowed: low, medium, high, xhigh, max, ultrathink)'
-
-    CASES = (
-        ("the default table, codex off", "off", lambda o: None, None),
-        ("both dedicated routes on their own seats, codex on", "on",
-         lambda o: (as_codex(o, "lead"), as_codex(o, "builder")), None),
-        ("an unrelated key is kept and the table stays valid", "off", lambda o: o.update(note="kept"), None),
-        ("no version", "off", lambda o: o.pop("version"), "version must be 1"),
-        ("version 2", "off", lambda o: o.update(version=2), "version must be 1"),
-        ("the singular reviewer key", "off", lambda o: o.update(reviewer=o.pop("reviewers")[0]),
-         "reviewer is not a key: list the reviewers in the reviewers array"),
-        ("a malformed seat", "off", lambda o: o["lead"].pop("model"), "lead needs label, instanceId and model"),
-        ("an unknown instance", "off", lambda o: o["lead"].update(instanceId="bogus-thing"),
-         "lead points to bogus-thing, which is not a known instance"),
-        ("a seat-* typo is not read as Claude", "off", lambda o: o["lead"].update(instanceId="seat-leed"),
-         "lead points to seat-leed, which is not a known instance"),
-        ("a retired codex-seat id", "on", lambda o: o["lead"].update(instanceId="codex-seat-lead"),
-         "lead points to codex-seat-lead, " + NOT_A_ROUTE),
-        ("a dedicated route while codex is off", "off", lambda o: o["lead"].update(instanceId="seat-lead-codex"),
-         "lead points to seat-lead-codex, " + NOT_A_ROUTE),
-        ("a dedicated route on a platform it does not run on", "wrong-platform", lambda o: o["lead"].update(instanceId="seat-lead-codex"),
-         "lead points to seat-lead-codex, which does not run on linux (its harness runs on nowhere)"),
-        ("a dedicated route on another seat", "on", lambda o: o["builder_small"].update(instanceId="seat-builder-codex"),
-         "builder_small points to seat-builder-codex, the dedicated builder route; only builder may use it"),
-        ("a reviewer on a dedicated route", "on", lambda o: o["reviewers"][0].update(instanceId="seat-lead-codex"),
-         "reviewers[0] points to seat-lead-codex, the dedicated lead route; only lead may use it"),
-        # Lead ruling (AGENT-41 run 4): own-seat-only applies to the two Codex routes, and to nothing else. Both directions are refused.
-        ("seat-lead-codex on the builder seat, codex on", "on",
-         lambda o: o["builder"].update(instanceId="seat-lead-codex", model="gpt-6.3-astra", options=[{"id": "reasoningEffort", "value": "high"}]),
-         "builder points to seat-lead-codex, the dedicated lead route; only lead may use it"),
-        ("seat-builder-codex on the lead seat, codex on", "on",
-         lambda o: o["lead"].update(instanceId="seat-builder-codex", model="gpt-6.3-astra", options=[{"id": "reasoningEffort", "value": "high"}]),
-         "lead points to seat-builder-codex, the dedicated builder route; only builder may use it"),
-        ("a wrong effort on a seat", "off", lambda o: o["lead"]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
-         "lead " + EFFORTS_SONNET),
-        ("a wrong effort on a reviewer", "off", lambda o: o["reviewers"][0]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
-         'reviewers[0] effort "ultra" is not allowed on claude model claude-opus-5-5 (allowed: low, medium, high, xhigh, max, ultrathink)'),
-        ("a model missing from the effort map", "off", lambda o: o["builder"].update(model="claude-unlisted-9"),
-         'builder effort "xhigh" is not allowed on claude model claude-unlisted-9 (allowed: none)'),
-        ("the effort option is missing", "off", lambda o: o["lead"].update(options=[]), "lead needs the effort option"),
-        # Generated prefix routes (antigravity agy-seat-, pi pi-seat-): admitted only while the adapter is on and the seat is generated.
-        ("an antigravity-shaped id while its adapter is off", "off", lambda o: o["lead"].update(instanceId="agy-seat-lead"),
-         "lead points to agy-seat-lead, " + NOT_A_ROUTE),
-        ("an antigravity-shaped id for a seat that does not exist", "agy-on", lambda o: o["lead"].update(instanceId="agy-seat-nobody"),
-         "lead points to agy-seat-nobody, " + NOT_A_ROUTE),
-        ("an antigravity-shaped id for a variant", "agy-on", lambda o: o["builder_small"].update(instanceId="agy-seat-builder_small"),
-         "builder_small points to agy-seat-builder_small, " + NOT_A_ROUTE),
-        ("a generated antigravity route with its own effort option", "agy-on",
-         lambda o: o["lead"].update(instanceId="agy-seat-lead", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]), None),
-        ("a pi-shaped id for a seat that does not exist, pi on", "pi-on", lambda o: o["lead"].update(instanceId="pi-seat-nobody"),
-         "lead points to pi-seat-nobody, " + NOT_A_ROUTE),
-        ("a pi-shaped id while its adapter is off", "off", lambda o: o["lead"].update(instanceId="pi-seat-lead"),
-         "lead points to pi-seat-lead, " + NOT_A_ROUTE),
-        # Codex model and option: a stale or non-Codex model is refused after the option and its value (plan order).
-        ("a stale codex model on a dedicated route", "on",
-         lambda o: o["lead"].update(instanceId="seat-lead-codex", model="gpt-5.5-astra", options=[{"id": "reasoningEffort", "value": "high"}]),
-         "lead model gpt-5.5-astra is not a current codex model"),
-        ("a claude model on a dedicated codex route", "on",
-         lambda o: o["lead"].update(instanceId="seat-lead-codex", model="claude-sonnet-5-5", options=[{"id": "reasoningEffort", "value": "high"}]),
-         "lead model claude-sonnet-5-5 is not a current codex model"),
-        ("a codex route with the claude effort option", "on",
-         lambda o: o["lead"].update(instanceId="seat-lead-codex", model="gpt-6.3-astra", options=[{"id": "effort", "value": "high"}]),
-         "lead needs the reasoningEffort option"),
-        ("a codex route with a value codex does not allow", "on",
-         lambda o: o["lead"].update(instanceId="seat-lead-codex", model="gpt-6.3-astra", options=[{"id": "reasoningEffort", "value": "ultra"}]),
-         'lead effort "ultra" is not allowed on codex (allowed: low, medium, high, xhigh, max)'),
-        ("a dedicated route named for a variant", "on",
-         lambda o: o["builder_small"].update(instanceId="seat-builder_small-codex", model="gpt-6.3-astra", options=[{"id": "reasoningEffort", "value": "high"}]),
-         "builder_small points to seat-builder_small-codex, " + NOT_A_ROUTE),
-        ("plain codex Main with a current model", "off",
-         lambda o: o["main"].update(instanceId="codex", model="gpt-6.3-astra", label="GPT 6.3 Astra high", options=[{"id": "reasoningEffort", "value": "high"}]),
-         None),
-        ("plain codex Main with a stale model", "off",
-         lambda o: o["main"].update(instanceId="codex", model="gpt-5.5-astra", options=[{"id": "reasoningEffort", "value": "high"}]),
-         "main model gpt-5.5-astra is not a current codex model"),
-        # Lead item (b.2): the template generates nothing for an empty os list, an absent driver, a missing seat_env, a variant or an unlisted
-        # role. Each is refused with the same first reason from both readers.
-        ("an antigravity-shaped id with an empty os list", "agy-empty-os",
-         lambda o: o["lead"].update(instanceId="agy-seat-lead", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]),
-         "lead points to agy-seat-lead, " + NOT_A_ROUTE),
-        ("a pi-shaped id with an empty os list", "pi-empty-os", lambda o: o["lead"].update(instanceId="pi-seat-lead"),
-         "lead points to pi-seat-lead, " + NOT_A_ROUTE),
-        ("a dedicated codex route with an empty os list", "codex-empty-os", lambda o: as_codex(o, "lead"),
-         "lead points to seat-lead-codex, " + NOT_A_ROUTE),
-        ("an antigravity-shaped id with no driver", "agy-no-driver",
-         lambda o: o["lead"].update(instanceId="agy-seat-lead", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]),
-         "lead points to agy-seat-lead, " + NOT_A_ROUTE),
-        ("a pi-shaped id with no driver", "pi-no-driver", lambda o: o["lead"].update(instanceId="pi-seat-lead"),
-         "lead points to pi-seat-lead, " + NOT_A_ROUTE),
-        ("a dedicated codex route with no driver", "codex-no-driver", lambda o: as_codex(o, "lead"),
-         "lead points to seat-lead-codex, " + NOT_A_ROUTE),
-        ("an antigravity-shaped id with no seat_env", "agy-no-seat-env",
-         lambda o: o["lead"].update(instanceId="agy-seat-lead", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]),
-         "lead points to agy-seat-lead, " + NOT_A_ROUTE),
-        ("an antigravity-shaped id for the unlisted chat role", "agy-on",
-         lambda o: o["lead"].update(instanceId="agy-seat-homelab-chat", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]),
-         "lead points to agy-seat-homelab-chat, " + NOT_A_ROUTE),
-        ("an antigravity-shaped id for the unlisted coordinator role", "agy-on",
-         lambda o: o["lead"].update(instanceId="agy-seat-coordinator", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]),
-         "lead points to agy-seat-coordinator, " + NOT_A_ROUTE),
-        ("a hand-made antigravity id stays valid with an empty os list", "agy-empty-os",
-         lambda o: o["lead"].update(instanceId="antigravity", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]), None),
-    )
-
-    def test_the_command_and_the_loader_agree_on_every_case(self):
-        for name, which, change, reason in self.CASES:
-            with self.subTest(name):
-                obj = load_fixture()
-                change(obj)
-                path = self.dir / "case.json"
-                path.write_text(json.dumps(obj), encoding="utf-8")
-                policy = self.paths[which]
-                cli = run_cli(["check"], path, extra={"SEATS_POLICY_PATH": str(policy)})
-                got = loader_says(path, policy)
-                if reason is None:
-                    self.assertEqual((got, cli.returncode), ("ok", 0), cli.stderr)
-                    continue
-                prefix = "seat models file %s is missing or invalid: " % path
-                self.assertEqual(got, prefix + reason + ". Run: seat-models check")
-                self.assertEqual(cli.returncode, 1, cli.stderr)
-                self.assertEqual(cli.stderr.strip(), "seat-models: " + prefix + reason)
-
-    def test_effort_of_reads_reasoningEffort_for_a_codex_route(self):
-        self.edited(lambda o: as_codex(o, "lead"))
-        r = run_cli(["get", "lead"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["on"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("effort=high", r.stdout.splitlines())
-        self.assertIn("harness=codex", r.stdout.splitlines())
-
-    def test_the_seed_main_reports_antigravity_and_its_thought_level(self):
-        # Seed regression: the table the chezmoi apply creates runs Main on Antigravity with thought_level.
-        r = run_cli(["get", "main"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("harness=antigravity", r.stdout.splitlines())
-        self.assertIn("effort=medium", r.stdout.splitlines())
-
-    def test_plain_codex_main_reports_codex_and_its_reasoningEffort_with_codex_off(self):
-        # The real plain Codex Main option (hand-made instance `codex`). It does not need the dedicated-route flag. The installed copy of
-        # seat-models (dated Dec 10) reports this same row as harness=claude-code and effort=-; this asserts the worktree reader.
-        self.edited(lambda o: o["main"].update(instanceId="codex", model="gpt-6.3-astra", label="GPT 6.3 Astra high",
-                                              options=[{"id": "reasoningEffort", "value": "high"}]))
-        r = run_cli(["get", "main"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("harness=codex", r.stdout.splitlines())
-        self.assertIn("effort=high", r.stdout.splitlines())
-
-    def test_set_writes_the_harness_option_id(self):
-        r = run_cli(["set", "lead", "--model", "claude-sonnet-5-5", "--instance", "seat-lead", "--effort", "xhigh",
-                     "--label", "Sonnet 5.5 xhigh (via Claude Code)"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8"))["lead"]["options"], [{"id": "effort", "value": "xhigh"}])
-        r = run_cli(["set", "main", "--model", "gemini-4-neon", "--instance", "antigravity", "--effort", "high",
-                     "--label", "Gemini 4 Neon high"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8"))["main"]["options"], [{"id": "thought_level", "value": "high"}])
-
-    def test_set_refuses_to_introduce_or_retarget_a_codex_route(self):
-        for seat, instance in (("lead", "seat-lead-codex"), ("builder", "seat-builder-codex"), ("lead", "seat-builder-codex"),
-                               ("builder", "seat-lead-codex"), ("builder_small", "seat-builder-codex")):
-            with self.subTest(seat=seat, instance=instance):
-                before = self.file.read_bytes()
-                r = run_cli(["set", seat, "--model", "gpt-6.3-astra", "--instance", instance, "--effort", "high", "--label", "GPT 6.3 Astra high"],
-                            self.file, extra={"SEATS_POLICY_PATH": str(self.paths["on"])})
-                self.assertEqual(r.returncode, 1, r.stdout)
-                self.assertIn("Codex route", r.stderr)
-                self.assertEqual(self.file.read_bytes(), before)
-
-    def test_set_moves_a_codex_seat_back_to_an_ordinary_provider(self):
-        self.edited(lambda o: o["lead"].update(instanceId="seat-lead-codex", model="gpt-6.3-astra", label="GPT 6.3 Astra high (via Codex)",
-                                              options=[{"id": "reasoningEffort", "value": "high"}]))
-        r = run_cli(["set", "lead", "--model", "claude-sonnet-5-5", "--instance", "seat-lead", "--effort", "high",
-                     "--label", "Sonnet 5.5 high (via Claude Code)"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["on"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8"))["lead"]["instanceId"], "seat-lead")
-
-
-NOT_A_ROUTE_REASON = "which is not a route (retired, its harness is disabled, or its seat is not listed)"
-
-
-@unittest.skipUnless(HAS_NODE, "node not installed")
-class OneRevisionPerLoadTest(ScratchFile):
-    """Lead item (b.1): the workflow loader reads seats.json once per load. Here the policy file changes after its first read (every later
-    read gets the later revision). A load must answer from the first revision alone, and read the file once."""
-
-    SWAP = ("import fs from 'node:fs';\n"
-            "import { syncBuiltinESMExports } from 'node:module';\n"
-            "import { loadSeatModels } from %s;\n"
-            "const policy = process.env.SEATS_POLICY_PATH;\n"
-            "const later = process.env.LATER_POLICY_PATH;\n"
-            "const real = fs.readFileSync;\n"
-            "let reads = 0;\n"
-            "fs.readFileSync = function (p, ...rest) {\n"
-            "  if (p !== policy) return real.call(fs, p, ...rest);\n"
-            "  reads += 1;\n"
-            "  return real.call(fs, reads === 1 ? policy : later, ...rest);\n"
-            "};\n"
-            "syncBuiltinESMExports();\n"
-            "let outcome;\n"
-            "try { loadSeatModels(); outcome = 'ok'; } catch (e) { outcome = String(e.message); }\n"
-            "console.log(JSON.stringify({ outcome, reads }));\n") % json.dumps(str(LOADER))
-
-    def setUp(self):
-        super().setUp()
-        base = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
-        on = json.loads(json.dumps(base))
-        on["t3_adapters"]["codex"]["enabled"] = True
-        stale = json.loads(json.dumps(on))
-        stale["t3_adapters"]["codex"]["hidden_models"] = ["gpt-5.5-astra"]
-        self.revisions = {}
-        for name, policy in (("off", base), ("on", on), ("stale", stale)):
-            path = self.dir / ("seats-%s.json" % name)
-            path.write_text(json.dumps(policy), encoding="utf-8")
-            self.revisions[name] = path
-
-    def load_across_revisions(self, first, later):
-        self.edited(lambda o: as_codex(o, "lead"))
-        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", self.SWAP], capture_output=True,
-                           text=True, env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(first),
-                                           "LATER_POLICY_PATH": str(later)})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return json.loads(r.stdout)
-
-    def test_a_load_answers_from_the_revision_it_read_first_when_the_file_changes_after_it(self):
-        # The first revision admits the dedicated lead route with a current model. The later one lists no current Codex model.
-        got = self.load_across_revisions(self.revisions["on"], self.revisions["stale"])
-        self.assertEqual(got, {"outcome": "ok", "reads": 1})
-
-    def test_a_load_refuses_on_the_first_revision_even_when_a_later_one_would_admit_the_route(self):
-        got = self.load_across_revisions(self.revisions["off"], self.revisions["on"])
-        self.assertEqual(got["reads"], 1)
-        self.assertIn("lead points to seat-lead-codex, " + NOT_A_ROUTE_REASON, got["outcome"])
-
-
-class OneReadPerCommandTest(ScratchFile):
-    """Lead item (b.1): the command reads seats.json once per command. Run in-process, so the reads can be counted: the second revision would
-    give a different answer, so a command that read twice could print a mixed one."""
-
-    def policies(self):
-        on = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
-        on["t3_adapters"]["codex"]["enabled"] = True
-        return on, json.loads(REPO_POLICY.read_text(encoding="utf-8"))
-
-    def run_counted(self, argv, revisions):
-        loader = importlib.machinery.SourceFileLoader("seat_models_cli", str(CLI))
-        spec = importlib.util.spec_from_loader("seat_models_cli", loader)
-        cli = importlib.util.module_from_spec(spec)
-        loader.exec_module(cli)
-        reads = []
-
-        def read_policy():  # the command's one read of the policy: its object and the digest of the same bytes
-            reads.append(1)
-            return revisions[min(len(reads), len(revisions)) - 1], "stub-digest-%d" % len(reads)
-
-        cli.read_policy = read_policy
-        out, err = io.StringIO(), io.StringIO()
-        env = {"SEAT_MODELS_PATH": str(self.file), "SEAT_MODELS_LOG": os.devnull}
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.dict(os.environ, env):
-            code = cli.main(argv)
-        return code, out.getvalue(), err.getvalue(), len(reads)
-
-    def test_get_reads_the_policy_once_and_answers_from_that_read(self):
-        on, off = self.policies()
-        self.edited(lambda o: as_codex(o, "lead"))
-        code, out, err, reads = self.run_counted(["get", "lead"], [on, off])
-        self.assertEqual((code, reads), (0, 1), err)
-        self.assertIn("harness=codex", out.splitlines())
-
-    def test_show_and_check_read_the_policy_once(self):
-        on, off = self.policies()
-        for argv in (["show"], ["check"]):
-            with self.subTest(argv=argv):
-                code, _, err, reads = self.run_counted(argv, [on, off])
-                self.assertEqual((code, reads), (0, 1), err)
-
-
-@unittest.skipUnless(HAS_NODE, "node not installed")
-class HandMadeAgreementTest(unittest.TestCase):
-    """Lead item (b.2) and the HAND_MADE comment: the command and the loader hold the same hand-made instance ids, each with its harness."""
-
-    def test_the_command_and_the_loader_hold_the_same_hand_made_ids(self):
-        spec = importlib.util.spec_from_file_location("seat_policy", REPO / "dot_local/share/agent-harness/seats/seat_policy.py")
-        seat_policy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(seat_policy)
-        script = ("import { HAND_MADE } from %s;\n"
-                  "console.log(JSON.stringify(Object.fromEntries(HAND_MADE)));\n") % json.dumps(str(LOADER))
-        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), seat_policy.HAND_MADE)
-
-
-class FixtureModelsTest(unittest.TestCase):
-    """The original fixture runs Haiku at xhigh on builder, builder_small, scout and swarm_workers, and the command accepts it."""
-
-    def test_the_fixture_runs_haiku_at_xhigh_on_builder_builder_small_scout_and_swarm_workers(self):
-        obj = load_fixture()
-        for seat in ("builder", "builder_small", "scout", "swarm_workers"):
-            self.assertEqual((obj[seat]["model"], obj[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
-        self.assertEqual(obj["swarm_workers"]["instanceId"], "seat-scout")
-        r = run_cli(["check"], FIXTURE)
-        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

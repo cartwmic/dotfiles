@@ -1,29 +1,16 @@
-{{- /* AGENT-41 run 3 and run 4: the personal T3 adapter seat instances. Read by modify_private_settings.json.tmpl (the instances, and the ids it owns) and by modify_client-settings.json.tmpl (picker hiding for the same ids), so the gate and the seat list live here once. Seats come from seats.json: every seat that is not a variant and has a lead, worker or read-only capability (coordinator and homelab-chat are out). A harness counts when it is not claude, has a driver and an instance name (prefix, or instance_pattern for codex) and lists the OS. computer needs macOS or Linux. Container mode owns and wants nothing.
-   Instance id: <prefix><seat>, or for a harness with instance_pattern the pattern with {seat} replaced (codex: seat-{seat}-codex).
-   Output is JSON: {"owned": [ids], "wanted": {id: {driver, displayName, seat, seat_env, hidden_models, ...}}}. "wanted" holds only ids whose flag is on and whose seat_env is T3_SEAT, a launch-argument flag (starts with --), or the list of identities that codex uses (T3_SEAT and COORDINATOR_SEAT). A harness with a "seats" list (codex: t3_adapters.codex.seats, lead and builder) wants only those seats, and owns the instance id only for those seats. "owned" names the legacy id of every known seat, so an upgrade removes it, and nothing else: an entry such as seat-reviewer-codex is not owned and is kept.
-   Codex (AGENT-41 run 4, Slice 2) also carries "binary" (the fixed per-seat launcher wrapper, ~/.local/bin/codex-seat-launch-<seat>) and "home" (the absolute CODEX_HOME, ~/.t3/codex-seats/<seat>). Its legacy codex-seat-<seat> ids (seats.json legacy_prefix) are owned for cleanup only and never wanted, whatever the flag.
-   Claude is not here: its seat-<id> instances are hand-made in modify_private_settings.json.tmpl. */ -}}
+{{- /* AGENT-41 run 3: the personal T3 adapter seat instances. Read by modify_private_settings.json.tmpl (the instances, and the ids it owns) and by modify_client-settings.json.tmpl (picker hiding for the same ids), so the gate and the seat list live here once. Seats come from seats.json: every seat that is not a variant and has a lead, worker or read-only capability (coordinator and homelab-chat are out). A harness counts when it is not claude, has a driver and a prefix, and lists the OS. computer needs macOS or Linux. Container mode owns and wants nothing. Output is JSON: {"owned": [ids], "wanted": {id: {driver, displayName, seat, seat_env, hidden_models}}}, where "wanted" holds only ids whose flag is on and whose seat_env is T3_SEAT or a launch-argument flag (starts with --). Claude is not here: its seat-<id> instances are hand-made in modify_private_settings.json.tmpl. */ -}}
 {{- $seatsFile := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
 {{- $owned := list }}
 {{- $wanted := dict }}
 {{- if not (includeTemplate "container" . | fromJson).enabled }}
 {{-   range $harness, $ad := $seatsFile.t3_adapters }}
-{{-     if and (ne $harness "claude") $ad.driver (or (hasKey $ad "prefix") (hasKey $ad "instance_pattern")) (has $.chezmoi.os $ad.os) }}
+{{-     if and (ne $harness "claude") $ad.driver $ad.prefix (has $.chezmoi.os $ad.os) }}
 {{-       range $seatName, $seat := $seatsFile.seats }}
 {{-         if and (not (hasKey $seat "variant_of")) (has $seat.capability (list "lead" "worker" "read-only")) }}
 {{-           if or (ne $seatName "computer") (or (eq $.chezmoi.os "darwin") (eq $.chezmoi.os "linux")) }}
-{{-             $id := "" }}
-{{-             if hasKey $ad "instance_pattern" }}{{ $id = replace "{seat}" $seatName $ad.instance_pattern }}{{ else }}{{ $id = printf "%s%s" $ad.prefix $seatName }}{{ end }}
-{{-             if or (not (hasKey $ad "seats")) (has $seatName (default (list) $ad.seats)) }}{{ $owned = append $owned $id }}{{ end }}
-{{-             if hasKey $ad "legacy_prefix" }}{{ $owned = append $owned (printf "%s%s" $ad.legacy_prefix $seatName) }}{{ end }}
-{{-             if and $ad.enabled (or (eq (toString $ad.seat_env) "T3_SEAT") (hasPrefix "--" (toString $ad.seat_env)) (and (kindIs "slice" $ad.seat_env) (has "COORDINATOR_SEAT" $ad.seat_env))) (or (not (hasKey $ad "seats")) (has $seatName (default (list) $ad.seats))) }}
-{{-               $entry := dict "driver" $ad.driver "displayName" (printf "%s (%s)" (title $harness) $seatName) "seat" $seatName "seat_env" $ad.seat_env "hidden_models" $ad.hidden_models }}
-{{-               if eq $harness "codex" }}
-{{-                 if not $.chezmoi.homeDir }}{{ fail "codex seat instances need an absolute home directory (chezmoi.homeDir); none to form the launcher path" }}{{ end }}
-{{-                 $entry = set $entry "binary" (printf "%s/.local/bin/codex-seat-launch-%s" $.chezmoi.homeDir $seatName) }}
-{{-                 $entry = set $entry "home" (printf "%s/.t3/codex-seats/%s" $.chezmoi.homeDir $seatName) }}
-{{-               end }}
-{{-               $wanted = set $wanted $id $entry }}
+{{-             $owned = append $owned (printf "%s%s" $ad.prefix $seatName) }}
+{{-             if and $ad.enabled (or (eq (toString $ad.seat_env) "T3_SEAT") (hasPrefix "--" (toString $ad.seat_env))) }}
+{{-               $wanted = set $wanted (printf "%s%s" $ad.prefix $seatName) (dict "driver" $ad.driver "displayName" (printf "%s (%s)" (title $harness) $seatName) "seat" $seatName "seat_env" $ad.seat_env "hidden_models" $ad.hidden_models) }}
 {{-             end }}
 {{-           end }}
 {{-         end }}

@@ -20,7 +20,6 @@ FIXTURES = REPO / "tests/t3-hub/fixtures/driver-models"
 HARNESSES = ("claude", "antigravity", "pi", "codex", "cursor")
 ENTRY_KEYS = {"enabled", "driver", "prefix", "os", "seat_env", "effort_values", "fast_reader_effort", "hidden_models"}
 OPTIONAL_KEYS = {"effort_values_by_model"}  # Claude only: its effort values depend on the model that runs
-CODEX_SEATS = ["lead", "builder"]  # the only dedicated Codex seats; codex alone carries the `seats` list (amended.md, Slice 2)
 # The hand-made instance id each non-Claude harness uses in the seed file.
 HAND_MADE = {"antigravity": "antigravity", "pi": "pi", "codex": "codex"}
 PAYLOAD_EFFORTS = {"low", "medium", "high", "xhigh"}  # vouch's readerEffort payload schema
@@ -78,14 +77,9 @@ def adapter_problems(seats):
     problems = []
     for h in HARNESSES:
         e = block[h]
-        # Test-edit (AGENT-41 run 4, Slice 2): codex has instance_pattern and legacy_prefix in place of prefix, and its seats list.
-        required = (ENTRY_KEYS - {"prefix"}) | {"instance_pattern", "legacy_prefix", "seats"} if h == "codex" else ENTRY_KEYS
-        allowed = required | OPTIONAL_KEYS
-        if not isinstance(e, dict) or not (required <= set(e) <= allowed):
-            problems.append("%s: entry keys must be exactly %s, plus any of %s" % (h, sorted(required), sorted(allowed - required)))
+        if not isinstance(e, dict) or not (ENTRY_KEYS <= set(e) <= ENTRY_KEYS | OPTIONAL_KEYS):
+            problems.append("%s: entry keys must be exactly %s, plus any of %s" % (h, sorted(ENTRY_KEYS), sorted(OPTIONAL_KEYS)))
             continue
-        if h == "codex" and e.get("seats") != CODEX_SEATS:
-            problems.append("codex: seats must be exactly %s" % CODEX_SEATS)
         if h == "claude" and "effort_values_by_model" not in e:
             problems.append("claude: effort_values_by_model is required (Claude's values depend on the model)")
         if "effort_values_by_model" in e:
@@ -93,7 +87,7 @@ def adapter_problems(seats):
         if e["enabled"] is not False:
             problems.append("%s: enabled must be false in this run (each adapter run flips its own flag)" % h)
         if e["driver"] is None:
-            if e.get("prefix") is not None or e["hidden_models"] or e["os"]:
+            if e["prefix"] is not None or e["hidden_models"] or e["os"]:
                 problems.append("%s: no driver means no prefix, no OS list and no hidden models" % h)
             # Claude (no driver) still carries the fast-reader value vouch reads; Cursor has no effort values and none.
             if e["effort_values"] and e["fast_reader_effort"] not in e["effort_values"]:
@@ -101,20 +95,12 @@ def adapter_problems(seats):
             if not e["effort_values"] and e["fast_reader_effort"] is not None:
                 problems.append("%s: no effort values means no fast_reader_effort" % h)
             continue
-        if h == "codex":
-            if e["instance_pattern"] != "seat-{seat}-codex":
-                problems.append("codex: instance_pattern must be seat-{seat}-codex")
-            if e["legacy_prefix"] != "codex-seat-":
-                problems.append("codex: legacy_prefix must be codex-seat- (cleanup only)")
-            if e["seat_env"] != ["T3_SEAT", "COORDINATOR_SEAT"]:
-                problems.append("codex: seat_env must be T3_SEAT and COORDINATOR_SEAT, so both identities are set")
-        else:
-            if not (isinstance(e["prefix"], str) and e["prefix"].endswith("-seat-")):
-                problems.append("%s: prefix must end in -seat-" % h)
+        if not (isinstance(e["prefix"], str) and e["prefix"].endswith("-seat-")):
+            problems.append("%s: prefix must end in -seat-" % h)
         if not e["os"] or not set(e["os"]) <= {"linux", "darwin"}:  # the names chezmoi gives .chezmoi.os, which the template compares against
             problems.append("%s: os must be a non-empty list of linux and darwin" % h)
         seat_env = e["seat_env"]
-        if h != "codex" and not (seat_env == "T3_SEAT" or (isinstance(seat_env, str) and seat_env.startswith("--") and " " not in seat_env)):
+        if not (seat_env == "T3_SEAT" or (isinstance(seat_env, str) and seat_env.startswith("--") and " " not in seat_env)):
             problems.append("%s: seat_env must be T3_SEAT or a launch-argument flag such as --name" % h)
         if not e["effort_values"] or e["fast_reader_effort"] not in e["effort_values"]:
             problems.append("%s: fast_reader_effort must be one of effort_values" % h)
@@ -170,39 +156,6 @@ class AdapterDataTest(unittest.TestCase):
     def test_an_os_name_chezmoi_never_sets_is_refused(self):
         # chezmoi reports macOS as "darwin"; "macos" would never match the template's gate
         self.assertTrue(broken(lambda s: s["t3_adapters"]["pi"].update(os=["macos"])))
-
-    def test_codex_seats_must_be_exactly_lead_and_builder(self):
-        for bad in (["lead"], ["lead", "builder", "scout"], ["Lead", "builder"], ["lead", "lead"], ["builder", "lead"], []):
-            with self.subTest(seats=bad):
-                self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].update(seats=bad)))
-
-    def test_codex_without_a_seats_list_is_refused(self):
-        self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].pop("seats")))
-
-    def test_a_seats_list_on_another_harness_is_refused(self):
-        self.assertTrue(broken(lambda s: s["t3_adapters"]["pi"].update(seats=["lead", "builder"])))
-
-    def test_the_shipped_codex_seats_list_is_lead_and_builder(self):
-        self.assertEqual(load_seats()["t3_adapters"]["codex"]["seats"], ["lead", "builder"])
-
-    def test_codex_names_its_instances_by_pattern_with_both_seat_names_and_a_cleanup_prefix(self):
-        """Test-edit (AGENT-41 run 4, Slice 2): codex replaces `prefix` with `instance_pattern` (seat-{seat}-codex), keeps the legacy
-        codex-seat- prefix for cleanup only, and names both identities in seat_env (amended.md lines 86-87)."""
-        codex = load_seats()["t3_adapters"]["codex"]
-        self.assertEqual(codex["instance_pattern"], "seat-{seat}-codex")
-        self.assertEqual(codex["legacy_prefix"], "codex-seat-")
-        self.assertEqual(codex["seat_env"], ["T3_SEAT", "COORDINATOR_SEAT"])
-        self.assertNotIn("prefix", codex)
-
-    def test_codex_seat_env_that_drops_the_coordinator_seat_is_refused(self):
-        def mutate(seats):
-            seats["t3_adapters"]["codex"]["seat_env"] = ["T3_SEAT"]
-        self.assertTrue(broken(mutate))
-
-    def test_codex_pattern_without_the_seat_placeholder_is_refused(self):
-        def mutate(seats):
-            seats["t3_adapters"]["codex"]["instance_pattern"] = "seat-lead-codex"
-        self.assertTrue(broken(mutate))
 
     def test_an_entry_missing_a_key_is_refused(self):
         self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].pop("hidden_models")))
