@@ -682,7 +682,9 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
   const now = await readPins(prUrl);
   if (!now.ok) return { posted: false, kind: "execution-failure", detail: "PR head or state unreadable", head: "" };
   const target = targetProblem(now.branch);
-  if (target) return { posted: false, ...target, head: now.head };
+  // A retargeted PR can still carry an earlier pass on this head.
+  // Revoke it on the open PR and name the branch from this fresh read.
+  if (target && (state === "success" || target.kind !== "wrong-target")) return { posted: false, ...target, head: now.head };
   if (now.state !== "OPEN") return { posted: false, kind: "pr-closed", detail: `state=${now.state}`, head: now.head };
   if (expectHead && now.head.toLowerCase() !== expectHead.toLowerCase()) return { posted: false, kind: "head-moved", detail: "head moved since the record", head: now.head };
   if (state === "success") {
@@ -703,7 +705,7 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
     appendWorkflowLog({ action: "status-list-failed", prUrl, sha: now.head });
   }
   // GitHub rejects a description over 140 characters or with a line break.
-  const flat = description.replace(/\s+/g, " ").trim().slice(0, 140);
+  const flat = (target?.detail ?? description).replace(/\s+/g, " ").trim().slice(0, 140);
   const posted = await runCommand(
     "gh",
     ["api", "-X", "POST", `${base}/statuses/${now.head}`, "-f", `state=${state}`, "-f", `context=${STATUS_CONTEXT}`, "-f", `description=${flat}`, "-f", `target_url=${prUrl}`],
@@ -719,7 +721,7 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
 }
 
 /** Waits for every check except the gate's own to finish. An empty list counts as pending for the settle window, because CI registers a moment after a push; still empty after it, the state is `no-checks`, which the caller blocks on. An unreadable list is a failed read. */
-async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error" | "no-checks"; detail: string }> {
+async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error" | "no-checks" | "wrong-target"; detail: string }> {
   const poll = envMs("MERGE_GATE_POLL_MS", 30_000);
   const settle = envMs("MERGE_GATE_SETTLE_MS", 60_000);
   const max = envMs("MERGE_GATE_WAIT_MS", 30 * 60_000);
@@ -746,7 +748,7 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
         failures = 0;
         if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
         const target = targetProblem(parsed.baseRefName);
-        if (target) return { state: "error", detail: target.detail };
+        if (target) return { state: target.kind === "wrong-target" ? "wrong-target" : "error", detail: target.detail };
         const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c) && !isAdvisoryCheck(c, repo));
         const settling = others.length === 0 && Date.now() - t0 < settle;
         if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
@@ -821,6 +823,7 @@ async function verifyDestination(repo: string, branch: string, method: string, o
   }
   const result = await read("commits/" + oid);
   if (graphSha(result.sha) !== oid || graphSha(result.commit?.tree?.sha) !== tree) return false;
+  if (!Array.isArray(result.parents)) throw new Error("unreadable parents");
   const parents = result.parents.map((p: any) => graphSha(p?.sha));
   if (method === "merge") return parents.length === 2 && parents[0] === base && parents[1] === head;
   if (method === "squash") return parents.length === 1 && parents[0] === base;
@@ -1110,6 +1113,7 @@ workflow(
         return yield* Effect.promise(() => waitForChecks(payload.prUrl));
       }),
     );
+    if (waited.state === "wrong-target") return yield* blockWith("wrong-target", waited.detail);
     if (waited.state === "no-checks") {
       return yield* blockWith("no-checks", "the PR reports no checks other than the gate's own, so there is nothing to wait for");
     }
@@ -1481,11 +1485,11 @@ workflow(
       { returns: Schema.Struct({ kind: Schema.String, detail: Schema.String }) },
       Effect.gen(function* () {
         const current = yield* Effect.promise(() => readPins(payload.prUrl));
-        if (!current.ok) return { kind: "execution-failure", detail: "PR head or state unreadable before review" };
+        if (!current.ok) return { kind: "execution-failure", detail: "PR head or state unreadable during the revision check" };
         const target = targetProblem(current.branch);
         if (target) return target;
         if (current.state !== "OPEN") return { kind: "pr-closed", detail: "the PR is no longer open" };
-        if (current.head.toLowerCase() !== record.head.toLowerCase()) return { kind: "head-moved", detail: "head changed before review" };
+        if (current.head.toLowerCase() !== record.head.toLowerCase()) return { kind: "head-moved", detail: "head changed since the record" };
         return baseProblem(current.base, record.baseSha) ?? { kind: "", detail: "" };
       }),
     );
