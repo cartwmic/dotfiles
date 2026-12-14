@@ -1529,7 +1529,7 @@ workflow(
           const evidence = prior.triage ? yield* Effect.promise(() => readTriageEvidence(prior, "completed", readReviewJobs, sha256Text)) : undefined;
           const review = acceptReviews(prior, evidence, bar);
           if (!review.ok) {
-            const status = logReview(review, review.jobFailure ? "review-jobs" : "change-record");
+            const status = logReview(review, review.jobEvidenceIssue ? "review-jobs" : "change-record");
             if (status === "execution-failure") return fail(status, review.reason);
             return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
           }
@@ -4192,6 +4192,17 @@ workflow(
           if (rev.code !== 0 || revHead !== head.toLowerCase() || !tree || !/^[0-9a-f]{40}$/.test(tree) || extra !== undefined) {
             return refusePins("missing-tree: the checkout no longer matches the reviewed commit or its tree is unreadable");
           }
+          // A replay can compare the landed tree with this one only when the
+          // final reviewed head still contains the reviewed base.
+          const ancestry = yield* Effect.promise(() => runCommand("git", [
+            "-C", checkout ? workDir : repoPath, "merge-base", "--is-ancestor", baseSha, head,
+          ], { timeout: 30_000 }));
+          if (ancestry.code === 1) return refusePins("the reviewed head does not descend from the reviewed base");
+          if (ancestry.code !== 0) {
+            const detail = "could not check ancestry of the reviewed head";
+            appendStageLog(payload.name, "change-record", "execution-failure", undefined, { reason: detail });
+            return { ok: false, path: "", detail, executionFailed: true };
+          }
           if (verifiedSuite && verifiedSuite.gitTree !== tree) return refusePins("suite-tree-mismatch: the workflow suite proof names another Git tree");
           const file = changeRecordPath(payload.name);
           const inlineIntentSha = ownerIntentText ? sha256Text(ownerIntentText) : "";
@@ -4247,7 +4258,7 @@ workflow(
           const accepted = review.ok && !record.triage?.dispositions?.length
             ? yield* Effect.promise(() => checkCleanJobs(record, "write", readReviewJobs, sha256Text)) : review;
           const status = reviewJobStatus(accepted);
-          if (review.ok || review.jobFailure) {
+          if (review.ok || review.jobEvidenceIssue) {
             appendStageLog(payload.name, "review-jobs", status, undefined, { phase: "write", workflow_id: t3RunId, reason: accepted.reason.slice(0, 240) });
           }
           if (!accepted.ok) {

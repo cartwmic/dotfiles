@@ -74,7 +74,7 @@ export function resolveDispositions(
  * blind-judge confirmation in `evidence`. The caller resolves `bar` separately. Neither comes from `rec`.
  * An all-pass record is accepted here on its structure alone, with no origins. A caller that grants authority must also require origins.
  */
-export function acceptReviews(rec: unknown, evidence?: unknown, bar?: unknown): { ok: boolean; reason: string; jobFailure?: true } {
+export function acceptReviews(rec: unknown, evidence?: unknown, bar?: unknown): { ok: boolean; reason: string; jobEvidenceIssue?: true } {
   const r = plain(rec);
   if (!r) return refuse("change record is not an object");
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return refuse("change record holds no reviews");
@@ -150,7 +150,7 @@ export function acceptReviews(rec: unknown, evidence?: unknown, bar?: unknown): 
   // resolveDispositions rules out fixed and unresolved answers here. A builder cannot turn
   // a decline into a follow-up to avoid an independent decision about scope.
   const problem = confirmationProblem(r, triage.dispositions, evidence, bar);
-  if (problem) return { ok: false, reason: problem, jobFailure: true };
+  if (problem) return { ok: false, reason: problem, jobEvidenceIssue: true };
   return accept(`${refs.length} finding(s) cleared: ${res.counts.declined} declined, ${res.counts.followUp} follow-up`);
 }
 
