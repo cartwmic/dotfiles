@@ -1,6 +1,7 @@
 {
-  "source": "jq '[.models[].slug]' ~/.t3/caches/codex.json (T3 0.1.16-nightly.20261210.6017, cache written 2026-12-10 09:52; probe output, source-read run 3)",
+  "source": "jq '[.models[].slug]' ~/.t3/caches/codex.json (cache checkedAt 2026-12-13T04:54:48.014Z, codex 0.177.4; refreshed AGENT-41 run 4 Slice 2)",
   "models": [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-terra",

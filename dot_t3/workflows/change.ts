@@ -6,17 +6,18 @@
 // Every ask goes through `askOwner` (workflow_clients/ask-owner.ts), which sends a notice to the Coordinator thread first, and so does the run's end. The thread is `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID,
 // else the file agent-ops/coordinator-thread-id; none ends the run `notify-thread-failed`. A failed notice never changes the run's outcome.
 // Reviewers of one stage run in parallel (payload `parallel: false` is the one-line way back to one after another). Every reviewer and scout is read-only (`interactionMode: "plan"`) and answers through a
-// structured `returns` schema (a verdict plus findings; a check-in is rows of `requirement`/`status`), so no prose is parsed for a verdict; a reply that misfits twice is a failed reviewer (stage `reviewer-failed`), never a pass.
+// structured `returns` schema (a verdict plus findings; a check-in is rows of `requirement`/`status`), so no prose is parsed for a verdict; a reply that misfits is a failed reviewer (stage `reviewer-failed`), never a pass, and it makes its round incomplete (see the incomplete-round stops below).
 // The Owner Intent is read once into one `const` and is never rewritten; every review prompt (plan, check-in, diff, closeout) opens with the bar, the design principles path and that intent, apart from the plan.
 // Worktrees are T3's: the builder's `agent()` carries `workspace: { type: "worktree", baseRef, branch }` and this file runs no `git worktree add|remove|prune`. When the run's own branch and worktree already exist (a resume after
 // a restart or a cut-off turn, or T3's own retry of a failed builder), the builder gets `{ type: "existing_worktree", worktreePath }` for the path `git worktree list` gives and its earlier commits stay (issue #1578). With `slices` of two or more, each slice builder gets its own T3 worktree
 // branched from the run branch, and a journaled step merges them back into it, failing closed on a conflict (outcome `slice-merge-conflict`); with none or one, a single builder works in the run's worktree.
 // The closeout is reviewed by every reviewer after it is vouched and before it is published; a fail asks the owner (continue with a reason, or abort `closeout-failed`).
+// An incomplete round is one where a reviewer of the run's one seat snapshot gave no usable reply (missing, duplicate, unexpected, or failed per `rosterRoundCheck`). It is never a verdict, a finding, a fix or an owner choice: the plan stops `plan-failed`, the check-in `checkin-failed`, a diff review `review-failed` and the closeout `closeout-failed`, each at once with no question, no record and no publication. A complete round keeps its ordinary decisions. There are no execution retries.
 // Fail closed: `ownerIntentFile` must pass `vouch verify` at sign-off (a lowered pass is not one) before anything runs, again after the owner approves, and again before the record is written (`vouch-failed`, `plan-mismatch`);
 // `commentSync` targets (pr, shartifact) and every shartifact this run publishes must have no unread owner comment at the start and before the record (`comments-unread`, `comment-sync-failed`);
 // a payload that still carries `commentSync.planePage` ends the run (`bad-payload`): Plane Pages are retired, shartifacts is the only artifact surface;
 // `planeItem` is required: a missing, Done or Cancelled item, one another run holds, or a Plane that cannot be read ends the run at the start (`plane-failed`, before any agent), and the item is claimed and moved to In Progress there
-// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan is a plan blocker like a failing reviewer (the owner overrides it with a written reason or stops the run); a reviewer that fails or gives no verdict on the plan gets revise rounds while the churn judge sees progress, then the owner is asked (`plan-failed`).
+// (workflow_clients/plane-lifecycle.ts; `planeReclaim: true` takes an item from a dead run); progress comments follow each stage, and a run that does not complete puts the item back to Todo with the reason; `agent-check intent` refusing the plan is a plan blocker like a failing reviewer (the owner overrides it with a written reason or stops the run); a plan reviewer that gives a verdict of fail gets revise rounds while the churn judge sees progress, then the owner is asked (`plan-failed`); a reviewer with no usable reply makes the plan round incomplete and ends `plan-failed` at once.
 // The dropped-asks check-in runs after the build and before verify: fresh reviewers audit the diff against every ask in the owner intent; a gap is fixed at once the first time, then `agent-check churn` judges each round
 // against the one before (plan, gaps and review each keep their own rounds): progress goes on, churn or "cannot tell" stops and asks the owner (continue, sign-off with a reason for gaps, or abort); a judge that cannot run is retried once, and if it still cannot, the question says it did not run and gives the cause; `checkin-failed` ends it.
 // There is no round cap: each loop has a wall-clock budget (CHANGE_REPAIR_BUDGET_MS, default 2 hours) so a judge that always says progress cannot run for ever. CHANGE_CHURN_BIN overrides the churn judge's binary.
@@ -47,7 +48,7 @@ import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
-import { acceptReviews, findingRef, resolveDispositions, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
@@ -978,13 +979,19 @@ function renderReview(v: ReviewValue & { notes?: string }): string {
   // Notes print as their own plain line, as a pass with notes always printed, so the summary and Plane text of an all-pass run stay byte-identical.
   return [`VERDICT: ${v.verdict.toUpperCase()}`, String(v.findings ?? "").trim(), notes, ...(v.deferrals ?? []).map((d) => `DEFER (${d.key}): ${d.text}`)].filter(Boolean).join("\n");
 }
-/** A reviewer that ran `agent.try`: its decoded reply, or (T3 gave up after two re-asks, or the turn failed) a fail whose reason is never empty, so no loop is handed an empty finding list. */
-function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): Reviewed {
+/** A reviewer that ran `agent.try`: its decoded reply, or (T3 gave up after two re-asks, or the turn failed) a fail whose reason is never empty, so no loop is handed an empty finding list.
+ * A reply counts only when its verdict agrees with its findings, as the declared contract says (`findings` is empty when you pass and names what is wrong when you fail): a pass that lists findings, or a fail that lists none, is failed, never a verdict.
+ * A deferral is not a finding and is not counted as one. The plan and closeout prompts say they defer nothing, so there (`mayDefer` false) a reply that lists a deferral is unusable. The adopt diff review permits deferrals (`mayDefer` true), and its deferral is checked by check-review-deferrals as before. */
+function reviewedFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined, mayDefer = false): Reviewed {
   const v = res?.outcome === "done" ? (res.value as ReviewValue | undefined) : undefined;
   if (!v || (v.verdict !== "pass" && v.verdict !== "fail")) {
     const why = cutText(String(res?.reason ?? "no structured reply").replace(/\s+/g, " ").trim(), 300).text;
     return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: ${why}` };
   }
+  const findings = String(v.findings ?? "").trim();
+  if (v.verdict === "pass" && findings !== "") return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: a pass lists findings` };
+  if (v.verdict === "fail" && findings === "") return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: a fail lists no finding` };
+  if (!mayDefer && Array.isArray(v.deferrals) && v.deferrals.length > 0) return { name, verdict: "fail", failed: true, text: `VERDICT: FAIL\nreviewer failed: this review defers nothing, but the reply lists a deferral` };
   return { name, verdict: v.verdict, failed: false, originalVerdict: v.verdict, text: renderReview(v) };
 }
 /** An ordinary diff reviewer's answer. A pass has no findings. A fail has at least one finding, and every finding is a nonblank string unique after trimming. Any other shape is a failed review with the reason, never a silent filter. The rendered text is the one `reviewedFrom` gives. */
@@ -1018,7 +1025,7 @@ interface CheckinReviewed {
   gaps: number;
   failed: boolean;
 }
-/** The check-in's pass is the workflow's own rule: the reviewer said pass, there is at least one row, and every row is done. A failed reviewer is a gap with a reason. */
+/** The check-in's pass is the workflow's own rule: the reviewer said pass, there is at least one row, and every row is done. An unusable reply (no structured reply, no rows, a pass that lists a gap, or a gaps verdict that lists no gap row) is a failed reviewer, so the round is incomplete; a usable gaps verdict is a repair. */
 function checkinFrom(name: string, res: { outcome?: string; value?: unknown; reason?: unknown } | null | undefined): CheckinReviewed {
   const v = res?.outcome === "done" ? (res.value as CheckinValue | undefined) : undefined;
   if (!v || (v.verdict !== "pass" && v.verdict !== "gaps") || !Array.isArray(v.rows)) {
@@ -1026,8 +1033,24 @@ function checkinFrom(name: string, res: { outcome?: string; value?: unknown; rea
     return { name, text: `VERDICT: GAPS\nreviewer failed: ${why}`, pass: false, rows: 0, gaps: 0, failed: true };
   }
   const gaps = v.rows.filter((r) => r.status !== "done").length;
+  // The declared contract: pass only with at least one row and every row done. So a check-in with no rows, a pass that lists a gap, or a gaps verdict that lists no gap row is an unusable reply, not a verdict to repair.
+  if (v.rows.length === 0 || (v.verdict === "pass" && gaps > 0) || (v.verdict === "gaps" && gaps === 0)) {
+    const why = v.rows.length === 0 ? "no ask rows" : v.verdict === "pass" ? "a pass that lists a gap row" : "a gaps verdict that lists no gap row";
+    return { name, text: `VERDICT: GAPS\nreviewer failed: ${why}`, pass: false, rows: v.rows.length, gaps, failed: true };
+  }
   const lines = v.rows.map((r) => `${r.requirement} | ${r.kind} | ${r.status} | ${r.evidence}`);
-  return { name, text: [`VERDICT: ${v.verdict.toUpperCase()}`, ...lines].join("\n"), pass: v.verdict === "pass" && v.rows.length > 0 && gaps === 0, rows: v.rows.length, gaps, failed: false };
+  return { name, text: [`VERDICT: ${v.verdict.toUpperCase()}`, ...lines].join("\n"), pass: v.verdict === "pass" && gaps === 0, rows: v.rows.length, gaps, failed: false };
+}
+
+/** The stop message for an incomplete round: which expected reviewers gave no usable reply, and why. The round records no verdict. */
+function rosterSummary(stage: string, check: ReturnType<typeof rosterRoundCheck>): string {
+  const parts = [
+    check.missing.length ? `no reply from ${check.missing.join(", ")}` : "",
+    check.duplicate.length ? `more than one reply from ${check.duplicate.join(", ")}` : "",
+    check.unexpected.length ? `unexpected reply from ${check.unexpected.join(", ")}` : "",
+    check.failed.length ? `no usable reply from ${check.failed.join(", ")}` : "",
+  ].filter(Boolean);
+  return `The ${stage} round is incomplete (${parts.join("; ")}). Nothing is recorded from it; no owner choice can clear it.`;
 }
 
 // The unique part of a slice's branch and worktree name: its position plus its slug, so two slices called alike never collide.
@@ -1618,12 +1641,13 @@ workflow(
     const reviewHeader = (kind: "Plan" | "Check-in" | "Diff" | "Closeout", lim: StageLimit) =>
       `${barLine}\n${lim.line}\n` +
       `You are reviewing the ${kind}. Review it against the design principles in ${PRINCIPLES_PATH}, the Owner Intent and the Bar. The Owner Intent takes precedence; this run never changes it.\n\n` +
+      `TEMP-UNIT-BAN (remove both copies when the ban ends). Michael wrote “no more unit test suites. only actual user journeys validating the behavior of the code in use. that is the sole testing bar we need to hit.” Check the plan before a diff exists. Then check the whole branch diff against main every round, even on a limited re-review. Block new unit suites and new cases in any suite. Require evidence that each edit to an existing unit case fixes a failure caused by this change. No agent can grant an exception or defer a violation. At check-in, return gaps with a deviated row and evidence. Otherwise fail with a blocking finding.\n\n` +
       (ownerIntentText ? `## Owner Intent (${intentLabel})\n${ownerIntentText}\n` : `## Owner Intent\n(no Owner Intent given)\n`);
     const STRUCTURED_REPLY = "Reply with the structured result only: `verdict` (pass or fail), `findings` (what is wrong and why; empty when you pass), and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     // Ordinary diff reviews decode DiffReviewReturns: `findings` is an array, one string per blocking finding, and `notes` is a separate string.
     const DIFF_REPLY = "Reply with the structured result only: `verdict` (pass or fail); `findings`, an array with one string per blocking finding (what is wrong and why), empty when you pass and at least one when you fail; `notes` (anything else the builder should know that is not a finding; empty string if none); and `deferrals` (a finding you defer instead of requiring a fix: `key` is an open Plane work item `PROJ-N`, `text` what is deferred; leave it empty unless you defer something).";
     /** One reviewer, read-only (`interactionMode: "plan"`), with a structured reply (`returns`). `failed` after T3's two re-asks is a fail with a reason and a `reviewer-failed` row, never a pass. */
-    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false, reassess = false) =>
+    const reviewOne = (agentName: string, r: SeatModels["reviewers"][number], title: string, prompt: string, lim: StageLimit, worktreePath = "", diff = false, reassess = false, mayDefer = false) =>
       Effect.gen(function* () {
         const res = yield* agent.try(agentName, {
           project: payload.project,
@@ -1638,7 +1662,7 @@ workflow(
           timeout: lim.timeout,
         });
         yield* agentUsage(agentName, res);
-        let out = diff ? diffReviewedFrom(r.name, res) : reviewedFrom(r.name, res);
+        let out = diff ? diffReviewedFrom(r.name, res) : reviewedFrom(r.name, res, mayDefer);
         if (reassess && res.outcome === "done" && out.verdict === "pass") {
           const reason = (res.value as { simplerAlternative: string }).simplerAlternative?.trim();
           if (reason) out.text += `\nSimplicity: ${reason}`;
@@ -2080,6 +2104,8 @@ workflow(
     // Fresh-context intent check by every configured reviewer, against Owner Intent verbatim.
     const intentCheckMark = yield* markStageStart("mark-plan-check-start");
     const firstReplies = yield* intentReviewers("", planText);
+    const firstRoster = rosterRoundCheck(firstReplies, seats.reviewers.map((r) => r.name));
+    if (!firstRoster.ok) return yield* endWith("plan-failed", rosterSummary("plan", firstRoster));
     intentRounds.push({ label: "round 0", agentCheck: agentCheckOutcome, replies: firstReplies });
     const priorPlan = lastStage;
     yield* step(
@@ -2200,6 +2226,8 @@ workflow(
           setRefusalNamed(checkRefused ? again : null);
         }
         const replies = yield* intentReviewers(`-r${n}`, planText);
+        const reviseRoster = rosterRoundCheck(replies, seats.reviewers.map((r) => r.name));
+        if (!reviseRoster.ok) return yield* endWith("plan-failed", rosterSummary("plan", reviseRoster));
         intentRounds.push({ label: `round ${n} (revised plan)`, agentCheck: check, replies });
         const priorReplies = lastStage;
         yield* step(
@@ -3127,6 +3155,8 @@ workflow(
             }),
           ),
         );
+        const checkinRoster = rosterRoundCheck(checkinReplies, seats.reviewers.map((r) => r.name));
+        if (!checkinRoster.ok) return yield* endWith("checkin-failed", rosterSummary("check-in", checkinRoster), workDir, wt.branch);
         const gapReplies = checkinReplies.filter((r) => !r.pass);
         const priorCheckin = lastStage;
         yield* step(
@@ -3379,8 +3409,10 @@ workflow(
 
       reviews = yield* runAll<Reviewed>(
         payload,
-        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt, reassess)),
+        seats.reviewers.map((r) => reviewOne(`diff-review-${r.name}${sfx}`, r, `Diff review (${r.name}): ${payload.name}`, reviewPrompt, diffLim, workDir, !isAdopt, reassess, isAdopt)),
       );
+      const diffRoster = rosterRoundCheck(reviews, seats.reviewers.map((r) => r.name));
+      if (!diffRoster.ok) return yield* endWith("review-failed", rosterSummary("diff review", diffRoster), workDir, wt.branch);
       reviewCount += 1;
       // A deferred finding must name an open Plane work item (`DEFER (PROJ-N): text`). A reviewer's pass with a bad deferral becomes a fail, with the reason in its text, so the builder, the churn judge and the
       // owner see why. A Plane that cannot be read is not a code problem: it ends the run `plane-failed` below instead of sending the builder to fix something.
@@ -3748,6 +3780,8 @@ workflow(
           payload,
           seats.reviewers.map((r) => reviewOne(`closeout-review-${r.name}`, r, `Closeout review (${r.name}): ${payload.name}`, closeoutPrompt, closeoutLim, workDir)),
         );
+        const closeoutRoster = rosterRoundCheck(closeoutReviews, seats.reviewers.map((r) => r.name));
+        if (!closeoutRoster.ok) return yield* endWith("closeout-failed", rosterSummary("closeout review", closeoutRoster), workDir, wt.branch);
         const closeoutBad = closeoutReviews.filter((r) => r.verdict !== "pass");
         const closeoutVerdicts = closeoutReviews.map((r) => ({ name: r.name, verdict: r.verdict }));
         const priorCloseout = lastStage;

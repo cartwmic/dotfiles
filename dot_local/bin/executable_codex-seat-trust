@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""codex-seat-trust: pin and trust the Codex seats (AGENT-41 run 4, Slice 1). The only writer of the runtime trust state.
+
+    codex-seat-trust --pin [--binary P] [--all]
+    codex-seat-trust --all
+
+The checks and the writes are codex_seat_trust.py in ../share/agent-harness/seats. See that file for the refusals.
+"""
+import os
+import sys
+
+SEATS_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "share", "agent-harness", "seats"))
+sys.path.insert(0, SEATS_DIR)
+
+import codex_seat_trust  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(codex_seat_trust.main(sys.argv[1:]))

@@ -416,13 +416,18 @@ fi
 {{- $adapterSeats := includeTemplate "t3_adapter_seats" . | fromJson }}
 {{- range $id := $adapterSeats.owned }}{{ $owned = append $owned $id }}{{ end }}
 {{- range $id, $w := $adapterSeats.wanted }}
-{{-   if eq (toString $w.seat_env) "T3_SEAT" }}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
+{{-   if hasKey $w "binary" }}
+{{- /* Codex (AGENT-41 run 4, Slice 2): the instance runs the fixed per-seat launcher, never plain codex. Both identities and the absolute CODEX_HOME are set in the instance environment; no argument override reaches the launcher. */}}
+{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false) (dict "name" "COORDINATOR_SEAT" "value" $w.seat "sensitive" false) (dict "name" "CODEX_HOME" "value" $w.home "sensitive" false)) "config" (dict "setupMode" "existing" "binaryPath" $w.binary)) }}
 {{-   else }}
+{{-     if eq (toString $w.seat_env) "T3_SEAT" }}
+{{-       $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
+{{-     else }}
 {{- /* A managed Pi seat launches as --name seat:<seat> with the explicit path of the deployed seat guard (seats/CONTRACT.md, "Seat guard"). Pi fails startup when that explicit path is missing, so the seat cannot run unguarded; T3 strips the path from its extension-free processes. Pi only; the owner instance pi is written below with no launch args. */}}
-{{-     $launch := printf "%s %s" $w.seat_env $w.seat }}
-{{-     if eq (toString $w.driver) "pi" }}{{ $launch = printf "--name seat:%s --extension %s/.pi/agent/extensions/seat-guard/index.ts" $w.seat $home }}{{ end }}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" $launch)) }}
+{{-       $launch := printf "%s %s" $w.seat_env $w.seat }}
+{{-       if eq (toString $w.driver) "pi" }}{{ $launch = printf "--name seat:%s --extension %s/.pi/agent/extensions/seat-guard/index.ts" $w.seat $home }}{{ end }}
+{{-       $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" $launch)) }}
+{{-     end }}
 {{-   end }}
 {{- end }}
 {{- if eq $hub "on" }}
