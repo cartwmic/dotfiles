@@ -6,8 +6,10 @@ with this command. chezmoi creates the file once, when it is missing, and never 
 
     seat-models show                              the table: seat, model, effort, instance, harness
     seat-models get SEAT [--json]                 one seat: key=value lines, or the file's own object with --json
-    seat-models set SEAT --model M --instance I --effort E --label L
+    seat-models set SEAT --model M --instance I [--effort E] --label L
                                                   change one seat; only that seat's bytes change. The old file is kept as seat-models.json.bak.
+                                                  --effort is left out only for an instance whose harness has no effort option (cursor): its row gets
+                                                  options [], and --effort is refused for it. Every other instance needs a valid --effort.
                                                   --label may be left out only when nothing changes; briefs print the label as the seat's model
     seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
     seat-models undo                              swap the file with its .bak (run it again to go forward again). While a Codex switch is
@@ -167,6 +169,10 @@ def check_effort(where, entry, policy):
     """The loader's checkEffort: the harness's effort option must be present, and its value allowed for the model that runs."""
     harness = seat_policy.instance_harness(policy, entry["instanceId"])
     option = seat_policy.effort_option(policy, harness) if harness else None
+    if harness == "cursor" and not no_effort(policy, entry["instanceId"]):
+        raise ValueError("%s needs the Cursor policy with no effort option" % where)
+    if harness == "cursor" and entry["options"]:
+        raise ValueError("%s needs empty options for Cursor" % where)
     if option is None:
         return
     given = next((o for o in entry["options"] if o["id"] == option), None)
@@ -267,6 +273,13 @@ def harness_of(entry, policy):
     """The harness an instance runs, by its public name: the loader's internal claude is shown as claude-code."""
     harness = seat_policy.instance_harness(policy, entry["instanceId"])
     return "claude-code" if harness == "claude" else harness
+
+
+def no_effort(policy, instance):
+    """Only an explicit null in the policy permits an instance without effort."""
+    harnesses = policy.get("harnesses")
+    definition = harnesses.get("cursor") if isinstance(harnesses, dict) else None
+    return instance == "cursor" and isinstance(definition, dict) and definition.get("effort_option", "") is None
 
 
 def described(entry):
@@ -1231,19 +1244,23 @@ def cmd_set(path, args, rec, policy):
     raw = read_valid(path, policy)
     entry = resolve(raw, args.seat)
     rec["from"] = described(entry)
+    bare = no_effort(policy, args.instance)
+    if bare and args.effort is not None:
+        raise ValueError("the change is refused: %s has no effort option, so leave out --effort (its row gets options [])" % args.instance)
     actual = {"model": entry["model"], "instance": entry["instanceId"], "effort": effort_of(entry), "label": entry["label"]}
     for name, want in (("model", args.expect_model), ("instance", args.expect_instance), ("effort", args.expect_effort), ("label", args.expect_label)):
         # compare-and-set, under the same lock as the write: the planner restore names the value it expects to replace
         if want is not None and actual[name] != want:
             raise ValueError("the change is refused: %s is not the expected value (%s is %r, expected %r); nothing was written"
                              % (args.seat, name, actual[name], want))
-    if args.label is None and described(entry) != {"model": args.model, "effort": args.effort, "instance": args.instance}:
+    effort = "-" if bare else args.effort  # effort_of reads "-" for a row with no effort option
+    if args.label is None and described(entry) != {"model": args.model, "effort": effort, "instance": args.instance}:
         # the label is what every workflow brief prints as the seat's model, and vouch checks it holds the effort word: a kept label would lie
         raise ValueError("the label %r would be stale: pass --label with the new model and effort, for example --label 'Opus 5.5 medium (via Claude Code)'" % entry["label"])
     entry["model"] = args.model
     entry["instanceId"] = args.instance
-    option = seat_policy.effort_option(policy, seat_policy.instance_harness(policy, args.instance)) or "effort"  # the harness's own option id
-    entry["options"] = [{"id": option, "value": args.effort}]
+    option = seat_policy.effort_option(policy, seat_policy.instance_harness(policy, args.instance)) or "effort"
+    entry["options"] = [] if bare else [{"id": option, "value": args.effort}]
     if args.label is not None:
         entry["label"] = args.label
     try:
@@ -1260,7 +1277,7 @@ def cmd_set(path, args, rec, policy):
     bak = path.with_name(path.name + ".bak")
     write_backup(bak, current, mode)  # the ordinary backup: the next write replaces it
     replace_table(path, new_text.encode("utf-8"), mode)
-    print("set %s: model=%s effort=%s instance=%s (previous file kept as %s.bak)" % (args.seat, args.model, args.effort, args.instance, path.name))
+    print("set %s: model=%s effort=%s instance=%s (previous file kept as %s.bak)" % (args.seat, args.model, effort, args.instance, path.name))
     return 0
 
 
@@ -1366,7 +1383,7 @@ def main(argv=None):
     s.add_argument("seat")
     s.add_argument("--model", required=True)
     s.add_argument("--instance", required=True)
-    s.add_argument("--effort", required=True, help="low, medium, high or xhigh")
+    s.add_argument("--effort", default=None, help="low, medium, high or xhigh; left out only for an instance whose harness has no effort option (cursor)")
     s.add_argument("--label", default=None, help="the label that briefs print for the seat; required when the model, effort or instance changes")
     for field in ("model", "instance", "effort", "label"):
         s.add_argument("--expect-" + field, default=None, help="refuse, writing nothing, unless the seat's current %s is this" % field)
@@ -1387,6 +1404,9 @@ def main(argv=None):
     sub.add_parser("switch-state", help="read-only: switched, original, none, or other")
     try:
         args = ap.parse_args(argv)
+        policy, args.policy_sha = read_policy()  # validate and write against one policy revision
+        if args.command == "set" and args.effort is None and not no_effort(policy, args.instance):
+            s.error("the following arguments are required: --effort (only an instance whose harness has no effort option, such as cursor, may leave it out)")
     except SystemExit as e:
         if e.code != 0:  # a bad command line is a refusal; --help is not an action
             rec.update(action="usage", outcome="refused", reason="bad command line", exit=2, duration_ms=round((time.monotonic() - started) * 1000))
@@ -1394,7 +1414,6 @@ def main(argv=None):
         raise
     rec["action"] = args.command
     path = seat_path()
-    policy, args.policy_sha = read_policy()  # read once per command: every check in the command uses this one revision and its digest
     handlers = {"show": cmd_show, "get": cmd_get, "set": cmd_set, "check": cmd_check, "undo": cmd_undo,
                 "prepare-table": cmd_prepare_table, "apply-table": cmd_apply_table, "switch-state": cmd_switch_state,
                 "check-main-proof": cmd_check_main_proof, "produce-main-proof": cmd_produce_main_proof}

@@ -376,7 +376,7 @@ def dedicated_of(policy, instance_id):
 # Hand-made instance ids and their harness (exact match). Mirrors HAND_MADE in seats/load-seat-models.ts; HandMadeAgreementTest (tests/seat-models) holds them equal.
 HAND_MADE = {
     "claudeAgent": "claude", "claude-hub": "claude", "coordinator": "claude", "codex": "codex", "codex-hub": "codex",
-    "pi": "pi", "antigravity": "antigravity",
+    "pi": "pi", "antigravity": "antigravity", "cursor": "cursor",
 }
 
 

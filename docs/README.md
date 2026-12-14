@@ -11,6 +11,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [agent-scratch.md](./agent-scratch.md) | Moving agent scratch (work dirs, review checkouts, build targets, dumps) from the internal disk to the Workshop SSD | current |
 | [antigravity-live-proof.sh](./antigravity-live-proof.sh) | Hand-run live proof of the Antigravity apply step and hook adapter in a scratch home | script |
 | [container-mode.md](./container-mode.md) | The setting that makes a personal Linux home fit the agent host pod: no desktop, no systemd, no launchd | current |
+| [cursor-builder-brief.md](./cursor-builder-brief.md) | Select the ordinary Cursor provider on a disposable builder table and restore it | orphan |
 | [cursor-seat-live-proof.sh](./cursor-seat-live-proof.sh) | Hand-run live proof of Cursor's MCP servers and Shell guard on the work Mac | script |
 | [gate-coverage.md](./gate-coverage.md) | Agent guard rails: which profile gets each one | current |
 | [gh-wrapper.md](./gh-wrapper.md) | The one `gh` wrapper, first on PATH, and the seam where layers that save GitHub API calls plug in | current |

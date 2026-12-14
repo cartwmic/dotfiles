@@ -164,6 +164,7 @@ const HAND_MADE: Map<string, string> = new Map([
   ["codex-hub", "codex"],
   ["pi", "pi"],
   ["antigravity", "antigravity"],
+  ["cursor", "cursor"],
 ]);
 
 export { HAND_MADE };
@@ -316,11 +317,14 @@ function allowedEffortsIn(policy: Policy | null, harness: string, model: string)
   return { allowed: Array.isArray(values) ? values : [], label: harness };
 }
 
-// The harness's effort option must be present, and its value allowed for the model that runs. A harness with no effort option has nothing to
-// check. Mirrors check_effort in the command.
+// Mirrors check_effort in the command. Ordinary Cursor carries no provider options.
 function checkEffort(policy: Policy | null, where: string, seat: any): void {
   const harness = harnessOfInstanceIn(policy, seat.instanceId);
   const option = harness ? effortOptionIn(policy, harness) : null;
+  if (harness === "cursor" && policy?.harnesses?.cursor?.effort_option !== null) {
+    throw new Error(`${where} needs the Cursor policy with no effort option`);
+  }
+  if (harness === "cursor" && seat.options.length !== 0) throw new Error(`${where} needs empty options for Cursor`);
   if (!harness || !option) return;
   const given = seat.options.find((o: any) => o.id === option);
   if (!given) throw new Error(`${where} needs the ${option} option`);
