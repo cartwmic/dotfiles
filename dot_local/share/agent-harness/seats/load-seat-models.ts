@@ -287,6 +287,7 @@ export function harnessOfInstance(instanceId: string): string | null {
 // Why an instance id may not sit on a seat, as the words after "<where> points to <id>, ", or null when it may. ownSeat is null for a
 // reviewer, which never owns a dedicated route. Mirrors instance_problem in seats/seat_policy.py; the two give the same text.
 function instanceProblemIn(policy: Policy | null, instanceId: string, ownSeat: string | null): string | null {
+  if (instanceId === "cursor" && ownSeat !== "builder") return "the ordinary Cursor instance, which only builder may use";
   const dedicated = dedicatedIn(policy, instanceId);
   if (dedicated) {
     if (!dedicated.route) return NOT_A_ROUTE;

@@ -31,4 +31,6 @@ Other providers still require an effort. Each successful write replaces the sing
 
 An ordinary builder keeps the existing permissions and approvals. Its worktree
 sets the starting directory and branch. It does not confine file access.
-Keep the fast reader on a provider that supports its required effort setting.
+Only the builder may select this ordinary instance. The other seats keep their
+existing routes. When checking the current value before changing a Cursor row,
+use `--expect-effort -` to match the absence of effort.

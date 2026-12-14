@@ -475,6 +475,8 @@ def instance_harness(policy, instance_id):
 def instance_problem(policy, instance_id, own_seat):
     """Why an instance id may not sit on a seat, as the words after "<where> points to <id>, ", or None when it may. own_seat is None for a
     reviewer. Mirrors instanceProblem in seats/load-seat-models.ts; the two must give the same text."""
+    if instance_id == "cursor" and own_seat != "builder":
+        return "the ordinary Cursor instance, which only builder may use"
     dedicated = dedicated_of(policy, instance_id)
     if dedicated is not None:
         if not dedicated["route"]:
