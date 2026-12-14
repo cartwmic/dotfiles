@@ -29,7 +29,8 @@ import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { acceptReviews } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
+import { acceptReviews, readTriageEvidence } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -235,14 +236,14 @@ export function checksAreClean(rollup: unknown, repo?: string, budget?: BudgetVe
 }
 
 /** What a change record must say for this PR head: pure, so a test can read each rule. Intent-file checks need the disk and `vouch`, and run in the workflow. */
-export function validateChangeRecord(rec: unknown, prHead: string): { ok: boolean; reason: string } {
+export function validateChangeRecord(rec: unknown, prHead: string, evidence?: unknown, bar?: string): { ok: boolean; reason: string } {
   const r = rec as Record<string, any> | null;
   if (!r || typeof r !== "object" || Array.isArray(r)) return { ok: false, reason: "change record is not an object" };
   if (r.outcome !== "completed") return { ok: false, reason: `change record outcome is ${JSON.stringify(r.outcome)}, not completed` };
   if (typeof r.head !== "string" || !/^[0-9a-f]{40}$/i.test(r.head)) return { ok: false, reason: "change record head is not a 40-hex commit" };
   if (r.head.toLowerCase() !== String(prHead).toLowerCase()) return { ok: false, reason: "change record head is not the PR head: the PR changed since the change run" };
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return { ok: false, reason: "change record holds no reviews" };
-  const reviews = acceptReviews(r); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
+  const reviews = acceptReviews(r, evidence, bar); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
   if (!reviews.ok) return { ok: false, reason: reviews.reason };
   const c = r.checkin;
   if (!c || typeof c !== "object") return { ok: false, reason: "change record has no check-in" };
@@ -1057,7 +1058,8 @@ workflow(
           } catch {
             return fail(kit ? "native adoption record unreadable" : "change record unreadable");
           }
-          const valid = validateChangeRecord(record, prInfo.head);
+          const evidence = record?.triage ? await readTriageEvidence(record, "completed", readReviewJobs, sha256Text) : undefined;
+          const valid = validateChangeRecord(record, prInfo.head, evidence, bar);
           if (!valid.ok) return fail(valid.reason);
           // Only a kit run checked here can add kit details to the public summary.
           delete record.kitRun;

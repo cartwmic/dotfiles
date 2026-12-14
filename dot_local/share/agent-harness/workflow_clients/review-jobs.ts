@@ -119,6 +119,8 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
     const requested = typeof step.name === "string" && wanted.has(step.name);
     if (requested && step.environmentId != null) return refuse("review step ran in another environment");
     const pinned = typeof step.name === "string" && /^(?:check-(?:worktree|adopt)-preconditions|commit-work(?:-f[1-9][0-9]*)?)$/.test(step.name);
+    const packet = typeof step.name === "string" && /^pin-triage-r[1-9][0-9]*$/.test(step.name);
+    if (packet && step.environmentId != null) return refuse("triage packet is not local");
     const pin = pinned && isRecord(step.result) ? step.result : null;
     steps.push({
       name: step.name,
@@ -128,7 +130,7 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
       threadId: step.threadId,
       startedAt: step.startedAt,
       endedAt: step.endedAt,
-      ...(requested ? { result: step.result } : pin ? {
+      ...(requested || packet ? { result: step.result } : pin ? {
         result: { ok: pin.ok, baseSha: pin.baseSha, pinnedHead: pin.pinnedHead, head: pin.head },
       } : {}),
     });
@@ -161,6 +163,12 @@ export function planReviewReads(raw: string | null, workflowId: string, stages: 
       if (!thread) return refuse("reviewer has no assigned thread");
       thread.instanceId = reviewer.instanceId;
     }
+  }
+
+  if (stages.some((s) => s.startsWith("confirm-r"))) {
+    const roster = rosterOf(rawSteps);
+    if (!roster) return refuse("missing confirmation roster");
+    reviewers = roster;
   }
 
   const runResult = isRecord(run.result) ? run.result : null;

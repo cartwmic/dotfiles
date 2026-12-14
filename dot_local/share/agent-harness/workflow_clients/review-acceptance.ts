@@ -201,6 +201,12 @@ export function validateOrigins(target: unknown, builder: unknown, judges: unkno
 export function resolveJobOrigin(input: unknown, sha256: (text: string) => string): {
   ok: boolean; reason: string; origin?: Record<string, unknown>;
 } {
+  return matchJobOrigin(input, sha256, false);
+}
+
+function matchJobOrigin(input: unknown, sha256: (text: string) => string, triage: boolean): {
+  ok: boolean; reason: string; origin?: Record<string, unknown>;
+} {
   const i = plain(input);
   const target = plain(i?.target);
   const a = plain(i?.assignment);
@@ -260,7 +266,11 @@ export function resolveJobOrigin(input: unknown, sha256: (text: string) => strin
   if (families.length !== 1 || !exactText(families[0].family)) return refuse("unknown or ambiguous executed model family");
 
   const result = step.result;
-  if (a.role === "judge") {
+  if (triage) {
+    // The proposal and fresh confirmation jobs follow the pinned commit.
+    // Their exact stage names and returned answers are checked by readTriageEvidence.
+    if (adopt || !(time(pin.endedAt) <= start) || !plain(result)) return refuse("stale or missing triage decision");
+  } else if (a.role === "judge") {
     if (!exactText(a.reviewer)) return refuse("missing reviewer assignment");
     const slot = "diff-review-" + a.reviewer;
     if (a.stage !== slot + suffix) return refuse("wrong reviewer stage");
@@ -381,6 +391,85 @@ export function resolveReviewVotes(
     origins.push(origin);
   }
   return { ok: true, reason: "recorded review votes match the workflow journal", origins };
+}
+
+// Only the current proposal goes to each new thread. A vote binds the exact
+// target and every proposed answer, including private reasons and scope.
+export function triagePacket(r: any): string {
+  return JSON.stringify({
+    run: r.name, workflow: r.workflowId, head: r.head, tree: r.tree, base: r.baseSha,
+    round: r.reviewRound, fixRounds: r.reviewFixRounds, proposal: r.triage.proposal,
+    dispositions: r.triage.dispositions.map((d: any) => ({
+      ref: d.ref, reviewer: d.reviewer, finding: d.finding, outcome: d.outcome,
+      test: d.test, section: d.section, scope: d.scope, reason: d.reason, check: d.check,
+    })),
+  });
+}
+
+// Neither a submitted record nor its author supplies the answers or the jobs.
+// Return no evidence on any incomplete read. acceptReviews then reports the
+// underlying malformed record or the unconfirmed proposal.
+export function readTriageEvidence(
+  r: any, phase: "write" | "completed", read: (workflow: string, stages: string[]) => Promise<any>,
+  sha256: (text: string) => string,
+): Promise<unknown> {
+  return (async () => {
+    if (!r?.triage || !exactText(r.workflowId) || !Array.isArray(r.triage.dispositions)
+        || !Array.isArray(r.expectedReviewers) || !r.expectedReviewers.every(exactText)) return;
+    const proposal = r.triage.proposal;
+    const assessment = "assess-review-r" + r.reviewRound;
+    if (proposal !== assessment && !(Number.isSafeInteger(r.fixRounds) && r.fixRounds > r.reviewFixRounds
+        && proposal === "fix-review-f" + r.fixRounds)) return;
+    const judges = r.expectedReviewers.slice(0, 2);
+    const stages = [proposal, ...judges.map((name: string) => "confirm-r" + r.reviewRound + "-" + name)];
+    const data = await read(r.workflowId, stages);
+    if (!data?.ok) return;
+    const { journal, reads } = data;
+    const { run, reviewers, steps } = journal;
+    if (run.runId !== r.workflowId || run.workflow !== "change" || reads.length !== stages.length
+        || !Array.isArray(reviewers) || JSON.stringify(reviewers.map((v: any) => v.name)) !== JSON.stringify(r.expectedReviewers)) return;
+    if (phase === "write" ? run.status !== "running" || run.result != null
+        : run.status !== "completed" || run.result?.outcome !== "completed" || run.result?.name !== r.name) return;
+    const target = { run: r.name, workflow: r.workflowId, head: r.head, tree: r.tree, base: r.baseSha, round: r.reviewRound };
+    const packet = triagePacket(r);
+    const pins = steps.filter((s: any) => s.name === "pin-triage-r" + r.reviewRound);
+    if (pins.length !== 1 || pins[0].kind !== "step" || pins[0].status !== "completed" || pins[0].result !== packet) return;
+    const digest = sha256(packet);
+    const origins = [];
+    const confirmations = [];
+    const answers = r.triage.dispositions;
+    for (const [i, stage] of stages.entries()) {
+      const step = steps.find((s: any) => s.name === stage);
+      const threadRead = reads.find((v: any) => v.stage === stage)?.threadRead;
+      if (!step?.result || !threadRead) return;
+      if (i ? !(Date.parse(pins[0].endedAt) <= Date.parse(step.startedAt))
+          : !(Date.parse(step.endedAt) <= Date.parse(pins[0].startedAt))) return;
+      const assignment = { ...target, stage, attempt: step.attempts, fixRounds: r.reviewFixRounds,
+        output_sha256: sha256(JSON.stringify(step.result)), role: i ? "judge" : "builder", blind: i > 0 };
+      const familyByModel = [...new Set<string>(threadRead.recentRuns.map((j: any) => j.executedModel))]
+        .map((executedModel) => ({ executedModel, family: /^(claude|gemini|gpt)-/.exec(executedModel)?.[1] }));
+      const match = matchJobOrigin({ target, assignment, journal, threadRead, familyByModel }, sha256, true);
+      if (!match.ok || !match.origin) return;
+      origins.push(match.origin);
+      const result = step.result;
+      if (i === 0) {
+        if (!Array.isArray(result.dispositions) || result.dispositions.length !== answers.length) return;
+        for (const d of answers) {
+          const original = result.dispositions.find((v: any) => v.ref === d.ref);
+          if (!original || ANSWER_KEYS.some((key) => original[key] !== d[key])) return;
+        }
+        continue;
+      }
+      if (match.origin.providerInstanceId !== reviewers[i - 1].instanceId || result.digest !== digest
+          || !Array.isArray(result.answers) || result.answers.length !== answers.length) return;
+      for (const d of answers) {
+        const response = result.answers.find((v: any) => v.ref === d.ref);
+        if (!response || !nonblank(response.reason)) return;
+        confirmations.push({ ...d, judge: match.origin.runId, confirms: response.verdict === "confirm" });
+      }
+    }
+    return { target, builder: origins[0], judges: origins.slice(1), confirmations };
+  })().catch(() => undefined);
 }
 
 function confirmationProblem(r: any, proposals: any[], evidence: unknown, bar: unknown): string | null {
