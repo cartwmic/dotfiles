@@ -5,7 +5,7 @@
 - `run.sh`: the replay driver. Use `bash tests/replays/obl-open/run.sh --ref HEAD` in an isolated Linux environment. Use `--ref main` with the verified baseline available locally for the comparison. On the earlier main without Main routing, the driver runs the recorded failure, missed handoff and six triage comparisons. It reports unsupported branch-only rows as failures. HEAD runs every journey. Parallelism defaults to half the CPU allocation in `CI_PAR_JOBS` or four elsewhere. When setup succeeds, every result prints `PASS` or `FAIL <row> <reason>`. Setup errors and failed journeys return a nonzero exit code.
 - `fixtures/r1-plan-failures.jsonl`: historical, sanitized. The 27 plan-failed stops in the hour from 2026-12-12 18:51:45 to 19:51:45 UTC, with the item each run belongs to (14 items), plus one pre-window pair at 18:44:17 UTC. Four recorded plan-gate passes from the same hour retain only the time, workflow, stage, outcome and an alias for each run. The gate rows had no item field. Run and item ids are placeholders (`run-NN`, `item-NN`). Free-text detail is dropped.
 - `fixtures/d1-recorded-scans.jsonl`: historical, sanitized. Three recorded watchdog scans (2026-12-13 17:50, 18:40 and 19:40 UTC) with their verdict rows, and the change failure rows in each scan's 12-minute window. Only the keys the scan reads are kept.
-- Constructed inputs: the L1, W1, L4 and L8 journeys construct their inputs in the replay helpers. They are labelled constructed, and there is no fixture file for them. The December 13 stop times are the real ones (Cursor 17:03:13 UTC, Pi 17:07:52 UTC). The items, owners and task links are constructed.
+- Constructed inputs: the L1, W1, L4 and L8 journeys construct their inputs in the replay helpers. They are labelled constructed, and there is no fixture file for them. The December 13 stop times are the real ones (Cursor 17:03:13 UTC, Pi 17:07:52 UTC). The follow-up starts at 20:38:32 UTC for Pi and 20:38:36 UTC for Cursor are recorded times. The activity rows, items, owners and task links are constructed. Both items stay open at the 20:40 scan.
 
 The fixtures were made by a local script that is not committed. It kept only the keys listed above, replaced ids with placeholders and dropped detail text. The PRIVACY row checks the driver, helpers, fixtures and this document against the driver commit, including during the comparison with main. It scans them for home directories and account paths, UUID shapes, MCP prefixes and line references, and for this run's private identifiers.
 
@@ -32,7 +32,7 @@ The fixtures were made by a local script that is not committed. It kept only the
 | B1-card | The watchdog card notice is sent on the scratch server | Real |
 | B1-main-receipt | The Main escalation is sent once and read back in the scratch Main thread by its anchor (scratch-remapped destination). An earlier scratch message anchors this read. B1-empty checks an empty thread separately | Real (scratch-remapped destination) |
 | ledger-obl-missing | Absent obl and ledger sources read as missing, with no alert | Real |
-| L1 | Pi and Cursor flagged at the December 13 stop times; the owner thread is not counted | Constructed |
+| L1 | Pi and Cursor flagged at 17:40 despite owner activity, no duplicate at 17:50, both flags cleared at 20:40 after work resumed | Recorded stop and start times, constructed activity and items |
 | W1 | A waiver attempt is refused on each scan; the second scan sends no watchdog-alert card | Constructed |
 | L5 | An item whose task logged activity 5 minutes ago is read and not flagged | Constructed |
 | L4 | A named hold is quiet until its deadline, then flagged; the 24-hour cap applies; an unnamed hold is flagged | Constructed |
@@ -41,7 +41,7 @@ The fixtures were made by a local script that is not committed. It kept only the
 | PRIVACY | Public replay files hold no private identifiers, paths, UUID shapes, MCP prefixes or line references | Real (checked files) |
 | D1 | Three recorded verdicts and their failures, each with and without one idle item. The scan fields stay out of triage input. The earlier two-item liveness check also runs. | Historical failures and verdicts, constructed idle items and summaries |
 | D1-routine | The routine half of each recorded window still ends `info-logged` | Historical failures and verdicts |
-| L1-ledger, L2-L3 | Both ledger flags, no second card or liveness notice, one escalation and both saved flags cleared | Constructed |
+| L1-ledger, L2-L3 | Both ledger flags retain their evidence hashes and destination. An unchanged scan stays quiet. One escalation covers both items. Changed evidence sends one notice. Activity and completion clear the flags with both rows retained | Constructed |
 | L6-L9, L7 | Active work, owner waits and a closed ask with and without later progress | Constructed |
 | L8-ledger | Missing, invalid and failed sources. With repeats off, a malformed gate map and an invalid ledger response must each produce a named error | Constructed |
 | R4-R5, R6-R9 | Gates, holds, escalation, source failures and the repeat switch | Constructed |

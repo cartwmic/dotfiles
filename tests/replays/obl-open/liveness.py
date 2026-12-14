@@ -6,6 +6,7 @@ AssertionError with every problem it found.
 """
 
 import datetime as dt
+import hashlib
 import json
 import re
 import shlex
@@ -122,20 +123,33 @@ def _seed_l1(s, shift):
         {"utc": at(17, 7, 52), "action": "l1-constructed", "rule": "constructed", "outcome": "pass", "session": "l1-pi-task"},
         {"utc": at(17, 30, 0), "action": "l1-constructed", "rule": "constructed", "outcome": "pass", "session": "l1-codex-owner"},
     ])
-    s.source("obl", {"ok": True, "read_at": at(17, 40, 0), "items": [
+    items = [
         {"id": "l1-pi-item", "title": "constructed item, Pi task", "owner_thread": "l1-codex-owner",
          "tasks": ["l1-pi-task"], "waiting_on": None, "next_check_by": None,
          "last_progress_utc": at(17, 7, 52), "state": None, "plane_item": None},
         {"id": "l1-cursor-item", "title": "constructed item, Cursor task", "owner_thread": "l1-codex-owner",
          "tasks": ["l1-cursor-task"], "waiting_on": None, "next_check_by": None,
          "last_progress_utc": at(17, 3, 13), "state": None, "plane_item": None},
-    ]})
+    ]
+    s.source("obl", {"ok": True, "read_at": at(17, 40, 0), "items": items})
+    return items
+
+
+def _flag(tasks, destination):
+    evidence = f"missing-handoff|{tasks}"
+    digest = hashlib.sha256(evidence.encode()).hexdigest()[:16]
+    return f"{evidence}|{digest}|{destination}"
+
+
+def _cleared(tick):
+    return sorted(r["item"] for r in tick.rows if r.get("action") == "watchdog-liveness"
+                  and r.get("outcome") == "cleared")
 
 
 def l1_missed_handoff(s):
     """L1 and D1 share the two real stops and the same recorded info verdict."""
     tick, shift = _l1_clock(s)
-    _seed_l1(s, shift)
+    items = _seed_l1(s, shift)
     first = s.tick("l1-1", ms=tick if s.seam else None)
     _main_note(s, f"L1 shift_ms={shift} flags={first.scan.get('livenessFlagged', 0)} notices={len(first.sent('liveness'))}")
     assert "livenessSources" in first.scan, "no liveness observation"
@@ -161,7 +175,10 @@ def l1_missed_handoff(s):
     assert _reason_items(lines[1:3]) == set(L1_ITEMS)
 
     second = s.tick("l1-2", ms=tick + 10 * MIN if s.seam else None)
-    assert not _deliveries(second.rows, "liveness"), "duplicate notice"
+    assert not second.texts and not _deliveries(second.rows, "liveness"), "duplicate notice"
+    flags = {item["id"]: _flag(item["tasks"][0], s.coord) for item in items}
+    for observed in (first, second):
+        assert observed.saved["liveness"] == flags and not _cleared(observed), "flag changed before follow-up"
     receipt, = [r for r in second.rows if r.get("action") == "watchdog-readback" and r.get("marker") == marker]
     assert (receipt["outcome"], receipt["kind"], receipt["destination"], receipt["attempt"]) == (
         "confirmed", "liveness", s.coord, 1)
@@ -169,70 +186,85 @@ def l1_missed_handoff(s):
     assert saved["outcome"] == "confirmed" and saved["dest"] == s.coord
     s.cli_read(s.coord, 50, marker)
 
+    # Replay the two recorded starts on the same open items. The existing active-task
+    # control shares the 20:40 scan so all three tasks must be read and stay quiet.
+    recovery = tick + 3 * HOUR
+    starts = [("l5-task", "20:35:00"), ("l1-pi-task", "20:38:32"), ("l1-cursor-task", "20:38:36")]
+    append_rows(s.ops / "agent-check.jsonl", [
+        {"utc": f"2026-12-13T{start}Z", "action": "liveness-constructed", "rule": "constructed",
+         "outcome": "pass", "session": task}
+        for task, start in starts
+    ])
+    s.source("obl", {"ok": True, "read_at": _at_ms(recovery),
+                     "items": [*items, _obl("l5-item", ["l5-task"])]})
+    resumed = s.tick("l5-1", ms=recovery)
+    assert (resumed.scan["livenessItems"], resumed.scan["livenessFlagged"], resumed.scan["sourceErrors"]) == (3, 0, 0)
+    assert not [r for r in resumed.rows if r.get("action") == "watchdog-liveness"
+                and r.get("outcome") in ("missing-handoff", "hold-expired")], "active item flagged"
+    assert _cleared(resumed) == sorted(L1_ITEMS) and resumed.saved["liveness"] == {}, "recovery did not clear both"
+    assert not resumed.texts, "unexpected send on recovery"
+
 
 def l1_ledger_and_repeat(s):
-    """L1-ledger and L2-L3: the idle and threadless rows are flagged once with one notice; no repeat at 17:50; one Main escalation; both flags clear."""
+    """Exercise new, unchanged, escalated, changed and recovered ledger flags in order."""
     base = int(now_ms())
     append_rows(s.ops / "agent-check.jsonl", [{
         "utc": _at_ms(base - 5 * MIN), "action": "l23-constructed", "rule": "constructed",
         "outcome": "pass", "session": "l23-active-owner"}])
     active = _ledger("l23-active", "active", "t3:l23-active-owner")
     active["state"] = "parked: decoy text, the status is active"
+    stalled = _ledger("l23-idle", "active", "t3:l23-idle-owner")
+    threadless = _ledger("l23-nothread", "active")
     everything = [
-        _ledger("l23-idle", "active", "t3:l23-idle-owner"),
-        active,
-        _ledger("l23-nothread", "active"),
+        stalled, active, threadless,
         _ledger("l23-done", "done", "t3:l23-done-owner", closed_at=_at_ms(base - HOUR)),
         _ledger("l23-parked", "parked", "t3:l23-parked-owner", parked_at=_at_ms(base - HOUR),
                 parked_why="constructed blocker"),
     ]
-    later = [row for row in everything if row["name"] != "l23-active"]
-    plan = [("l23-t1", 0, everything), ("l23-t2", 10 * MIN, everything), ("l23-t3", 121 * MIN, later),
-            ("l23-t4", 131 * MIN, later), ("l23-t5", 141 * MIN, [])]
-    ticks = {}
-    for key, offset, ledger in plan:
-        s.source("ledger", ledger)
-        ticks[key] = s.tick(key, ms=base + offset)
-    rows = {key: tick.rows for key, tick in ticks.items()}
-
-    def live(key, outcome, item):
-        return sum(1 for r in rows[key] if r.get("action") == "watchdog-liveness"
-                   and r.get("outcome") == outcome and r.get("item") == item)
-
-    def scan(key):
-        found = _scans(rows[key])
-        return found[-1] if found else None
-
     idle, nothread = "ledger:l23-idle", "ledger:l23-nothread"
+    initial = {idle: _flag("l23-idle-owner", s.coord), nothread: _flag("", s.coord)}
+    changed = {**initial, idle: _flag("l23-idle-owner,l23-follow-up", s.coord)}
     problems = []
-    first_scan, second_scan = scan("l23-t1"), scan("l23-t2")
-    if first_scan is None or first_scan.get("livenessFlagged") != 2:
-        problems.append(f"17:40 flagged {(first_scan or {}).get('livenessFlagged')}, want 2 (idle and threadless)")
-    if live("l23-t1", "missing-handoff", idle) != 1:
-        problems.append("17:40 has no missing-handoff row for the idle row")
-    if live("l23-t1", "missing-handoff", nothread) != 1:
-        problems.append("17:40 dropped the threadless row")
-    for name in ("ledger:l23-active", "ledger:l23-done", "ledger:l23-parked"):
-        if live("l23-t1", "missing-handoff", name) or live("l23-t1", "hold-expired", name):
-            problems.append(f"{name} was flagged at 17:40")
-    notices = len(_deliveries(rows["l23-t1"], "watchdog-alert"))
-    if notices != 1:
-        problems.append(f"17:40 sent {notices} watchdog notices, want 1")
-    if second_scan is None or second_scan.get("livenessFlagged") != 0:
-        problems.append(f"17:50 flagged {(second_scan or {}).get('livenessFlagged')} new, want 0")
-    notice, = ticks["l23-t1"].sent("liveness")
-    assert notice["destination"] == s.coord and sorted(notice["items"]) == [idle, nothread]
-    assert sorted(ticks["l23-t1"].saved["liveness"]) == [idle, nothread]
-    if ticks["l23-t2"].texts or any(_deliveries(rows["l23-t2"], kind) for kind in ("watchdog-alert", "liveness")):
-        problems.append("17:50 sent a duplicate notice")
-    escalations = len(_deliveries(rows["l23-t3"], "main-escalation"))
-    if escalations != 1:
-        problems.append(f"+2h1m made {escalations} Main escalations, want 1")
-    if _deliveries(rows["l23-t4"], "main-escalation"):
-        problems.append("+2h11m made a second Main escalation")
-    for item in (idle, nothread):
-        if live("l23-t5", "cleared", item) != 1 or item in ticks["l23-t5"].saved["liveness"]:
-            problems.append(f"{item} must clear once and leave the saved flags")
+    scans = [(0, initial, [idle, nothread]), (10, initial, []), (121, initial, []),
+             (131, changed, [idle]), (141, {}, [])]
+    for index, (minutes, expected, fresh) in enumerate(scans, 1):
+        now = base + minutes * MIN
+        if index == 3:
+            active.update(status="done", closed_at=_at_ms(now - MIN))
+        if index == 4:
+            # A newly assigned but idle thread changes only the first flag's evidence.
+            stalled["conversation"] = "t3:l23-follow-up"
+        if index == 5:
+            append_rows(s.ops / "agent-check.jsonl", [{
+                "utc": _at_ms(now - MIN), "action": "l23-constructed", "rule": "constructed",
+                "outcome": "pass", "session": "l23-idle-owner"}])
+            threadless.update(status="done", closed_at=_at_ms(now - MIN))
+        s.source("ledger", everything)
+        tick = s.tick(f"l23-t{index}", ms=now)
+        if index in (2, 5) and tick.texts:
+            problems.append(f"scan {index}: unexpected send")
+        if index == 5 and tick.scan["livenessItems"] != 2:
+            problems.append("the resumed owner and parked work must still be open")
+        flags = sorted((r["item"], r["outcome"]) for r in tick.rows if r.get("action") == "watchdog-liveness"
+                       and r.get("outcome") in ("missing-handoff", "hold-expired"))
+        if (tick.scan["sourceErrors"] or tick.scan["livenessFlagged"] != len(fresh)
+                or flags != [(item, "missing-handoff") for item in fresh]):
+            problems.append(f"scan {index}: unexpected flags or source error")
+        if tick.saved["liveness"] != expected:
+            problems.append(f"scan {index}: wrong saved evidence, destination or flags")
+        if _cleared(tick) != ([idle, nothread] if index == 5 else []):
+            problems.append(f"scan {index}: both flags must clear exactly once on recovery")
+        notices = _deliveries(tick.rows, "liveness")
+        if len(notices) != int(bool(fresh)) or any(
+                n["outcome"] != "sent" or n["destination"] != s.coord or sorted(n["items"]) != fresh
+                for n in notices):
+            problems.append(f"scan {index}: wrong liveness delivery")
+        if len(_deliveries(tick.rows, "watchdog-alert")) != int(bool(fresh)):
+            problems.append(f"scan {index}: wrong alert card count")
+        escalations = _deliveries(tick.rows, "main-escalation")
+        if len(escalations) != int(index == 3) or any(
+                n["outcome"] != "sent" or sorted(n["items"]) != [idle, nothread] for n in escalations):
+            problems.append(f"scan {index}: expected one escalation for both items at +2h1m only")
     assert not problems, "; ".join(problems)
 
 
@@ -286,22 +318,6 @@ def waiver_and_holds(s):
     for key, offset in [("w1-1", 0), ("w1-2", 10 * MIN), ("l4-3h", 3 * HOUR), ("l4-25h", 25 * HOUR)]:
         problems = _w1_problems(key, s.tick(key, ms=base + offset).rows)
         assert not problems, f"{key}: {problems}"
-
-
-def l5_active(s):
-    """L5: a task with activity in the last 30 minutes is read and not flagged."""
-    s.source("obl", {"ok": True, "items": [_obl("l5-item", ["l5-task"])]})
-    recent = _stamp(dt.datetime.now(UTC) - dt.timedelta(minutes=5))
-    append_rows(s.ops / "agent-check.jsonl", [{
-        "utc": recent, "action": "l5-constructed", "rule": "constructed", "outcome": "pass", "session": "l5-task"}])
-    t = s.tick("l5-1")
-    scans = _scans(t.rows)
-    assert len(scans) == 1, f"{len(scans)} scan rows in this run, want exactly one"
-    read = scans[0].get("livenessItems")
-    assert isinstance(read, int) and read >= 1, f"livenessItems={read}, want the constructed item read"
-    flagged = [r for r in t.rows if r.get("action") == "watchdog-liveness" and r.get("item") == "l5-item"
-               and r.get("outcome") in ("missing-handoff", "hold-expired")]
-    assert not flagged, "the active item was flagged"
 
 
 # ---- L6-L9: live controls, idle and broken items, and the park and hold controls
@@ -498,10 +514,9 @@ def l7_dependency(s):
 
 
 GROUPS = {
-    "liveness-l1": (("L1", "D1"), l1_missed_handoff),
+    "liveness-l1": (("L1", "D1", "L2-L3", "L5"), l1_missed_handoff),
     "liveness-l1-ledger-l2-l3": (("L1-ledger", "L2-L3"), l1_ledger_and_repeat),
     "liveness-waiver-holds": (("W1", "L4"), waiver_and_holds),
-    "liveness-l5-active": (("L5",), l5_active),
     "liveness-l6-l9-controls": (("L6-L9", "R4-R5"), l6_l9_controls),
     "liveness-l7-dependency": (("L7",), l7_dependency),
 }
