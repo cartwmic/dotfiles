@@ -1544,7 +1544,7 @@ workflow(
           if (pc.state === "signed-off" && !s(pc.reason).trim()) return fail("adopt-failed", "priorRecord's check-in was signed off with no reason");
           const storedIntent = intentFile ? "" : (s(prior.approvedIntentText) || s(prior.intentText)).trim();
           // The run's own history, from workflows.jsonl (rows of this run only).
-          let rows: Array<Record<string, any>> = [];
+          let rows: Array<Record<string, any>>;
           try {
             rows = fs.readFileSync(workflowLogPath(), "utf8").split("\n").flatMap((l) => {
               try {
@@ -1555,7 +1555,7 @@ workflow(
               }
             });
           } catch {
-            rows = [];
+            return fail("execution-failure", "could not read the prior run history from workflows.jsonl");
           }
           const samePath = (p: string) => {
             try {
@@ -1570,6 +1570,20 @@ workflow(
           if (bar === "shared" && resolved.bar !== "shared") return fail("adopt-failed", `run ${name} ran on the ${resolved.bar} bar: a shared-bar adopt run does not inherit it`);
           if (!wrote) return fail("adopt-failed", `workflows.jsonl has no change-record row for run ${name} at head ${head.slice(0, 12)} that names priorRecord`);
           if (!rows.some((r) => r.stage === "end" && r.outcome === "completed")) return fail("adopt-failed", `run ${name} has no end row with outcome completed`);
+          const approvedBefore = rows.some((r) => (r.stage === "plan-approval" || r.stage === "adopt-approval") && r.outcome === "approved") || wrote.intent_approved_by === "inherited-record";
+          if (bar === "shared" && !approvedBefore) return fail("adopt-failed", `workflows.jsonl has no owner approval for run ${name}`);
+          // Stored inline intent: the digest its run logged must be the digest of the text on the record, or the record was edited.
+          let approved = false;
+          if (intentFile) {
+            approved = true;
+          } else if (storedIntent) {
+            if (s(wrote.intent_sha) !== sha256Text(storedIntent)) return fail("adopt-failed", `the intent stored on priorRecord does not match the digest run ${name} logged (the record was edited)`);
+            approved = true;
+          }
+          const inlineIn = (payload.ownerIntent ?? "").trim();
+          const fileIn = (payload.ownerIntentFile ?? "").trim();
+          if (intentFile && fileIn && path.resolve(fileIn) !== path.resolve(intentFile)) return fail("plan-mismatch", "ownerIntentFile differs from the vouched file of priorRecord");
+          if (storedIntent && (fileIn || (inlineIn && inlineIn !== storedIntent))) return fail("plan-mismatch", "the intent given differs from the intent stored on priorRecord");
           // A record cannot select any review jobs until its own completed run
           // is tied to this repository, path and head in the workflow log.
           const logReview = (result: { ok: boolean; reason: string }, stage = "review-jobs") => {
@@ -1590,20 +1604,6 @@ workflow(
             const status = logReview(jobs);
             if (!jobs.ok) return fail(status === "execution-failure" ? status : "adopt-failed", "priorRecord review jobs: " + jobs.reason);
           }
-          const approvedBefore = rows.some((r) => (r.stage === "plan-approval" || r.stage === "adopt-approval") && r.outcome === "approved") || wrote.intent_approved_by === "inherited-record";
-          if (bar === "shared" && !approvedBefore) return fail("adopt-failed", `workflows.jsonl has no owner approval for run ${name}`);
-          // Stored inline intent: the digest its run logged must be the digest of the text on the record, or the record was edited.
-          let approved = false;
-          if (intentFile) {
-            approved = true;
-          } else if (storedIntent) {
-            if (s(wrote.intent_sha) !== sha256Text(storedIntent)) return fail("adopt-failed", `the intent stored on priorRecord does not match the digest run ${name} logged (the record was edited)`);
-            approved = true;
-          }
-          const inlineIn = (payload.ownerIntent ?? "").trim();
-          const fileIn = (payload.ownerIntentFile ?? "").trim();
-          if (intentFile && fileIn && path.resolve(fileIn) !== path.resolve(intentFile)) return fail("plan-mismatch", "ownerIntentFile differs from the vouched file of priorRecord");
-          if (storedIntent && (fileIn || (inlineIn && inlineIn !== storedIntent))) return fail("plan-mismatch", "the intent given differs from the intent stored on priorRecord");
           appendStageLog(payload.name, "load-prior-record", "trusted", Date.now() - t0, { prior_record: priorReal, prior_run: name, approved });
           return {
             ok: true,

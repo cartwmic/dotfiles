@@ -456,6 +456,9 @@ export function readTriageEvidence(
   sha256: (text: string) => string,
 ): Promise<unknown> {
   return (async () => {
+    // Without evidence, only a structurally valid triage reaches confirmation.
+    // Leave malformed records and clean votes to the caller's normal validation.
+    if (!acceptReviews(r).jobEvidenceIssue) return undefined;
     if (!r?.triage || !exactText(r.workflowId) || !Array.isArray(r.triage.dispositions)
         || !Array.isArray(r.expectedReviewers) || !r.expectedReviewers.every(exactText)) return { readFailure: "malformed triage assignment" };
     const proposal = r.triage.proposal;
