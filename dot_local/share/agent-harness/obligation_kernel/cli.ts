@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { amend, evaluate, freeze, ownerNone, render } from "./kernel.ts";
+import { amend, evaluate, freeze, ownerNone, render, sha256Hex } from "./kernel.ts";
 import type { Contract, Delta, Evidence, Target } from "./kernel.ts";
 
 // Command-line entry for the obligation kernel. Exit codes: 0 holds, 1 refused, 2 bad input.
@@ -12,10 +11,6 @@ class BadInput extends Error {}
 
 type Flags = Record<string, string>;
 type Outcome = { code: number; lines: string[]; verdict: string; contractSha: string; unmet: string[] };
-
-function sha256(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
 
 function flags(rest: string[]): Flags {
   const out: Flags = {};
@@ -98,7 +93,7 @@ function doEvaluate(f: Flags): Outcome {
     else if (r.status === "unproven") unmet.push(r.row + ":" + r.causes.join(";"));
   }
   const code = result.verdict === "holds" ? 0 : 1;
-  return { code, lines, verdict: result.verdict, contractSha: sha256(contract.text), unmet };
+  return { code, lines, verdict: result.verdict, contractSha: sha256Hex(contract.text), unmet };
 }
 
 function doFreeze(f: Flags): Outcome {
@@ -106,7 +101,7 @@ function doFreeze(f: Flags): Outcome {
   const sentences = load(need(f, "sentences"));
   if (!contractOk(contract.value)) throw new BadInput("bad-json");
   const result = freeze(contract.value as Contract, asArray(sentences.value) as string[]);
-  const sha = sha256(contract.text);
+  const sha = sha256Hex(contract.text);
   if (result.ok) return { code: 0, lines: ["FROZEN " + result.sha256], verdict: "frozen", contractSha: sha, unmet: [] };
   const lines = ["REFUSED freeze uncovered=" + result.uncovered.length];
   return { code: 1, lines, verdict: "refused", contractSha: sha, unmet: [] };
@@ -134,7 +129,7 @@ function doAmend(f: Flags): Outcome {
     }
   }
   const code = refused > 0 ? 1 : 0;
-  return { code, lines, verdict: refused > 0 ? "refused" : "accepted", contractSha: sha256(contract.text), unmet: [] };
+  return { code, lines, verdict: refused > 0 ? "refused" : "accepted", contractSha: sha256Hex(contract.text), unmet: [] };
 }
 
 function run(cmd: string, rest: string[]): Outcome {
@@ -152,10 +147,17 @@ function logPath(): string {
   return join(homedir(), ".local", "state", "agent-harness", "obl.jsonl");
 }
 
-function writeLog(record: Record<string, unknown>): void {
+function writeLog(record: Record<string, unknown>): boolean {
   const path = logPath();
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, JSON.stringify(record) + "\n");
+  const line = JSON.stringify(record) + "\n";
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, line);
+    return true;
+  } catch (e) {
+    if (e instanceof Error && "syscall" in e) return false;
+    throw e;
+  }
 }
 
 function main(): void {
@@ -170,7 +172,8 @@ function main(): void {
     out = { code: 2, lines: ["BAD-INPUT " + e.message], verdict: "bad-input", contractSha: "", unmet: [] };
   }
   const utc = new Date(started).toISOString();
-  writeLog({ utc, cmd, contract_sha256: out.contractSha, verdict: out.verdict, unmet: out.unmet, duration_ms: Date.now() - started });
+  const logged = writeLog({ utc, cmd, contract_sha256: out.contractSha, verdict: out.verdict, unmet: out.unmet, duration_ms: Date.now() - started });
+  if (!logged) out = { code: 2, lines: ["BAD-INPUT log-write"], verdict: "bad-input", contractSha: "", unmet: [] };
   for (const line of out.lines) console.log(line);
   process.exitCode = out.code;
 }

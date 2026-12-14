@@ -101,7 +101,7 @@ function unavailable(_ref: string): OwnerAnswer {
   return "unavailable";
 }
 
-function sha256Hex(text: string): string {
+export function sha256Hex(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
@@ -119,9 +119,10 @@ function allIn(need: string[], have: string[] | undefined): boolean {
 }
 
 function skipsAllowed(row: Row, ev: Evidence, skips: number): boolean {
-  const ids = Array.isArray(ev.skipped_ids) ? ev.skipped_ids : [];
-  const allowed = row.proof.allowed_skips ?? [];
-  return ids.length >= skips && ids.every((id) => allowed.indexOf(id) >= 0);
+  const ids: unknown = ev.skipped_ids === undefined ? [] : ev.skipped_ids;
+  if (!Array.isArray(ids)) return false;
+  const named = ids.every((id) => typeof id === "string" && id !== "");
+  return ids.length === skips && new Set(ids).size === ids.length && named && allIn(ids, row.proof.allowed_skips);
 }
 
 function citationOk(c: Citation, t: Target): boolean {
@@ -157,7 +158,7 @@ function checkItem(row: Row, ev: Evidence, t: Target, owner: OwnerSource): Failu
   }
   const skips = ev.skipped ?? 0;
   if (!Number.isInteger(skips) || skips < 0) return unproven("missing", "no-skip-count");
-  if (skips > 0 && !skipsAllowed(row, ev, skips)) return unproven("skipped");
+  if (!skipsAllowed(row, ev, skips)) return unproven("skipped");
   if (row.proof.covers !== undefined && !allIn(row.proof.covers, ev.covered)) {
     return unproven("missing", "not-covered");
   }
@@ -218,11 +219,7 @@ export function evaluate(c: Contract, ev: Evidence[], t: Target, owner: OwnerSou
     for (const e of ev) {
       if (e.row !== row.id) continue;
       const f = checkItem(row, e, t, owner);
-      if (f === undefined) {
-        items.push({ producer: e.producer, status: PASS });
-      } else {
-        items.push({ producer: e.producer, status: f.status, cause: f.cause, detail: f.detail });
-      }
+      items.push({ producer: e.producer, status: f?.status ?? PASS, cause: f?.cause, detail: f?.detail });
     }
     if (items.length === 0) {
       items.push({ producer: "-", status: "unproven", cause: "missing", detail: "no-evidence" });

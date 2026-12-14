@@ -6,12 +6,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Step-0 structural guard for the obligation kernel. Pure: takes the kernel text and the
-// seat rule ids, returns the name of the first rule broken, or undefined when all pass.
-// The replay runner calls it before any case runs.
-
 // Index of the bracket that closes the one opened at `open`, skipping strings,
-// templates and comments. Returns -1 when unmatched.
+// templates and comments. Returns -1 when unmatched or when a block comment never closes.
 function matchClose(text: string, open: number): number {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
@@ -29,7 +25,9 @@ function matchClose(text: string, open: number): number {
       continue;
     }
     if (ch === "/" && text[i + 1] === "*") {
-      i = text.indexOf("*/", i + 2) + 1;
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) return -1;
+      i = end + 1;
       continue;
     }
     if (ch === "{" || ch === "(" || ch === "[") depth++;
@@ -66,8 +64,9 @@ const BANNED: [RegExp, string][] = [
   [/\b\d{3,}\b/, "case-number"],
 ];
 
-// Each banned number (case folder digits, contract row digits, fixed extras) is a whole token
-// anywhere in the kernel text. The caller builds the list; this function reads no file.
+// Step-0 structural guard for the obligation kernel, run before any case. Pure: it takes the kernel
+// text, the seat rule ids and the banned numbers, and returns the name of the first rule broken, or
+// undefined when all pass. Each banned number is a whole token anywhere in the kernel text.
 function kernelGuard(src: string, ruleIds: string[], banned: string[] = []): string | undefined {
   // Only `holds` inside `export type` declarations, or as the one PASS constant in evaluate.
   const types: [number, number][] = [];
@@ -295,9 +294,9 @@ for (const c of CASES) {
     : /^(\w*Error\b|\s+at\s)/m.test(run.stderr ?? "") ? "stderr trace"
     : out.length === 0 ? "no output"
     : undefined;
-  if (crash !== undefined) failed("cli crash " + c + ": " + crash, passed + 1 + " of 9");
+  if (crash !== undefined) failed("cli crash " + c + ": " + crash, passed + 1 + " of " + CASES.length);
   const err = assertCase(c, dir, m, e, out, code);
-  if (err !== undefined) failed(err, passed + 1 + " of 9");
+  if (err !== undefined) failed(err, passed + 1 + " of " + CASES.length);
   passed++;
   let line = c + " as recorded | legacy: " + m.legacy;
   if (m.tuned) line += " | tuned";

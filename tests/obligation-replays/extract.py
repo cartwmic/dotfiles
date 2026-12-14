@@ -5,7 +5,7 @@ Subcommands:
                 on stdout and exits 0. Exits 2 with no receipt when it cannot vouch for the window.
   build         writes the case folders it can build from the host-only sources map (--sources).
   --check       byte-compares each regenerated fixture with the committed file (sources: --sources or $OBL_REPLAY_SOURCES).
-Cases without a generator yet are reported as not built; build and --check exit 2 for them.
+Every case needs a generator; a missing one, or an unknown --only name, stops the run with exit 2.
 """
 import argparse
 import calendar
@@ -312,10 +312,7 @@ def make_r3(srcs):
 
 def make_r6(srcs):
     pin = srcs[GUARD_SOURCE]["sha256"]
-    tree = subprocess.run(["git", "-C", REPO, "rev-parse", R6_TARGET + "^{tree}"],
-                          capture_output=True, text=True, check=False).stdout.strip()
-    if tree == "":
-        raise BuildError("target " + R6_TARGET + " is not in the checkout")
+    tree = resolve_tree(REPO, R6_TARGET)
     receipt = reader_receipt(srcs[GUARD_SOURCE]["path"], pin, tree)
     contract = {"schema": 1, "not_rows": [], "rows": [{
         "id": R6_ROW, "text_sha256": sha256_text(R6_SENTENCE), "source": "intent-r6",
@@ -386,24 +383,31 @@ def make_r5(srcs):
     return {"contract": {"schema": 1, "not_rows": [], "rows": rows}, "sentences": sentences}, [CHANGE_SOURCE, OPTION_SOURCE]
 
 
+def judge_row(record, head):
+    # The D3 judge row and its legacy evidence: the change record's two distinct PASS reviews.
+    passes = [rv for rv in record["reviews"] if rv.get("verdict") == "pass"]
+    if len(passes) != 2 or len({rv["name"] for rv in passes}) != 2:
+        raise BuildError("the change record does not hold two distinct PASS reviews")
+    row = {"id": "D3", "text_sha256": sha256_text("two reviews pass the change"),
+           "source": "change-review", "scope": "standing",
+           "proof": {"kind": "judge", "min_producers": 2, "legacy_review_ok": True}}
+    evidence = [{"row": "D3", "kind": "judge", "producer": rv["name"], "head": head,
+                 "verdict": "pass", "legacy": True} for rv in passes]
+    return row, evidence
+
+
 def make_r1(srcs):
     with open(srcs[LEDGER_SOURCE]["path"], encoding="utf-8") as f:
         ledger = json.load(f)
     with open(srcs[RECORD_SOURCE]["path"], encoding="utf-8") as f:
         record = json.load(f)
-    passes = [rv for rv in record["reviews"] if rv.get("verdict") == "pass"]
-    if len(passes) != 2 or len({rv["name"] for rv in passes}) != 2:
-        raise BuildError("the change record does not hold two distinct PASS reviews")
     head = record["head"]
+    d3_row, d3_evidence = judge_row(record, head)
     rows = [{"id": rid, "text_sha256": sha256_text(ledger[did]), "source": "ledger-decision",
              "scope": "standing", "proof": {"kind": "observe"}} for rid, did in R1_ROWS]
-    rows.append({"id": "D3", "text_sha256": sha256_text("two reviews pass the change"),
-                 "source": "change-review", "scope": "standing",
-                 "proof": {"kind": "judge", "min_producers": 2, "legacy_review_ok": True}})
-    evidence = [{"row": "D3", "kind": "judge", "producer": rv["name"], "head": head,
-                 "verdict": "pass", "legacy": True} for rv in passes]
+    rows.append(d3_row)
     target = {"author": TARGET_AUTHOR, "base": record["baseSha"], "head": head}
-    return {"contract": {"schema": 1, "not_rows": [], "rows": rows}, "evidence": evidence, "target": target}, [LEDGER_SOURCE, RECORD_SOURCE]
+    return {"contract": {"schema": 1, "not_rows": [], "rows": rows}, "evidence": d3_evidence, "target": target}, [LEDGER_SOURCE, RECORD_SOURCE]
 
 
 def make_r0(srcs, spec):
@@ -416,32 +420,26 @@ def make_r0(srcs, spec):
         raise BuildError("the change record head differs from the case head")
     if "kgate: exit 0" not in log or "OK (skipped=" in log or "FAILED" in log:
         raise BuildError("the kgate receipt is not a clean pass with zero skips")
-    head_tree = subprocess.run(["git", "-C", REPO, "rev-parse", spec["head"] + "^{tree}"],
-                               capture_output=True, text=True, check=False).stdout.strip()
-    if head_tree == "" or ("tree " + head_tree[:12]) not in log:
+    head_tree = resolve_tree(REPO, spec["head"])
+    if ("tree " + head_tree[:12]) not in log:
         raise BuildError("the kgate receipt tree is not the case head's tree")
     cmd = re.search(r"^kgate\[[^\]]*\]: running (\[.*\])$", log, re.M)
     if cmd is None:
         raise BuildError("the kgate receipt names no command")
     argv = json.loads(cmd.group(1))
-    passes = [rv for rv in record["reviews"] if rv.get("verdict") == "pass"]
-    if len(passes) != 2 or len({rv["name"] for rv in passes}) != 2:
-        raise BuildError("the change record does not hold two distinct PASS reviews")
+    d3_row, d3_evidence = judge_row(record, spec["head"])
     rows = [
         {"id": "D1", "text_sha256": sha256_text("the shim test file passes"),
          "source": "intent-r0", "scope": "standing",
          "proof": {"kind": "static", "covers": [spec["test"]]}},
-        {"id": "D3", "text_sha256": sha256_text("two reviews pass the change"),
-         "source": "change-review", "scope": "standing",
-         "proof": {"kind": "judge", "min_producers": 2, "legacy_review_ok": True}},
+        d3_row,
     ]
     evidence = [{
         "row": "D1", "kind": "static", "producer": "kgate", "head": spec["head"],
         "tree": head_tree, "command": sha256_text(" ".join(argv)), "exit": 0, "skipped": 0,
         "covered": [spec["test"]],
     }]
-    evidence += [{"row": "D3", "kind": "judge", "producer": rv["name"], "head": spec["head"],
-                  "verdict": "pass", "legacy": True} for rv in passes]
+    evidence += d3_evidence
     target = {"author": TARGET_AUTHOR, "base": spec["base"], "head": spec["head"], "tree": head_tree}
     return {"contract": {"schema": 1, "not_rows": [], "rows": rows}, "evidence": evidence,
             "target": target}, [spec["receipt"], spec["record"]]
@@ -472,8 +470,7 @@ def make_r0_actions(srcs, spec):
         record = json.load(f)
     if record["head"] != spec["head"] or record["baseSha"] != spec["base"]:
         raise BuildError("the change record head or base differs from the case")
-    head_tree = subprocess.run(["git", "-C", REPO, "rev-parse", spec["head"] + "^{tree}"],
-                               capture_output=True, text=True, check=False).stdout.strip()
+    head_tree = resolve_tree(REPO, spec["head"])
     if head_tree != spec["tree"]:
         raise BuildError("the head tree differs from the pinned tree")
     merge = re.search(r"HEAD is now at (\w+) Merge (\w+) into (\w+)", "\n".join(log_lines))
@@ -493,14 +490,9 @@ def make_r0_actions(srcs, spec):
             "tree": head_tree, "base": spec["base"], "command": sha256_text("python3 -u " + path),
             "exit": 0, "skipped": 0, "covered": [path],
         })
-    passes = [rv for rv in record["reviews"] if rv.get("verdict") == "pass"]
-    if len(passes) != 2 or len({rv["name"] for rv in passes}) != 2:
-        raise BuildError("the change record does not hold two distinct PASS reviews")
-    rows.append({"id": "D3", "text_sha256": sha256_text("two reviews pass the change"),
-                 "source": "change-review", "scope": "standing",
-                 "proof": {"kind": "judge", "min_producers": 2, "legacy_review_ok": True}})
-    evidence += [{"row": "D3", "kind": "judge", "producer": rv["name"], "head": spec["head"],
-                  "verdict": "pass", "legacy": True} for rv in passes]
+    d3_row, d3_evidence = judge_row(record, spec["head"])
+    rows.append(d3_row)
+    evidence += d3_evidence
     target = {"author": TARGET_AUTHOR, "base": spec["base"], "head": spec["head"], "tree": head_tree}
     return {"contract": {"schema": 1, "not_rows": [], "rows": rows}, "evidence": evidence,
             "target": target}, [spec["log"], spec["record"]]
@@ -594,7 +586,7 @@ def make_r4(srcs):
 GENERATORS = {"r1": make_r1, "r3": make_r3, "r4": make_r4, "r5": make_r5, "r6": make_r6, "r7": make_r7}
 
 
-def expect_for(case, srcs_pick):
+def expect_for(case):
     exp = EXPECTED[case]
     if case.startswith("r7"):
         # The 224 commandless ordinals; the other 141 are counted, not asserted.
@@ -680,11 +672,11 @@ def case_files(case, srcs):
     else:
         gen = GENERATORS.get(case.split("-")[0])
     if gen is None:
-        return None
+        raise BuildError("no generator for case " + case)
     parts, used = gen(srcs)
     check_schema(parts)
     exp = EXPECTED[case]
-    expect = expect_for(case, used)
+    expect = expect_for(case)
     if case.startswith("r7"):
         commandless = [e["row"] for e in parts["evidence"] if "command" not in e]
         if len(commandless) != R7_COMMANDLESS:
@@ -727,28 +719,29 @@ def case_dir(case):
     return os.path.join(CASES_DIR, case)
 
 
+def selected(only):
+    # The case folders to act on. An --only name that is not one of the nine stops the run.
+    if only is not None and only not in ALL_CASES:
+        raise BuildError("no case named " + only)
+    return [c for c in ALL_CASES if only in (None, c)]
+
+
 def build_all(srcs, only=None):
-    built, missing = [], []
-    for case in [c for c in ALL_CASES if only in (None, c)]:
+    built = []
+    for case in selected(only):
         files = case_files(case, srcs)
-        if files is None:
-            missing.append(case)
-            continue
         os.makedirs(case_dir(case), exist_ok=True)
         for name, text in files.items():
             with open(os.path.join(case_dir(case), name), "w", encoding="utf-8") as f:
                 f.write(text)
         built.append(case)
-    return built, missing
+    return built
 
 
 def check_all(srcs, only=None):
-    matched, total, bad, missing = 0, 0, [], []
-    for case in [c for c in ALL_CASES if only in (None, c)]:
+    matched, total, bad = 0, 0, []
+    for case in selected(only):
         files = case_files(case, srcs)
-        if files is None:
-            missing.append(case)
-            continue
         for name, text in files.items():
             total += 1
             path = os.path.join(case_dir(case), name)
@@ -757,11 +750,7 @@ def check_all(srcs, only=None):
                 matched += 1
             else:
                 bad.append(case + "/" + name)
-        if case.startswith("r7"):
-            ids = [r["id"] for r in json.loads(files["contract.json"])["rows"]]
-            if ids != ["V-%03d" % n for n in range(1, R7_TOTAL + 1)]:
-                bad.append(case + " ids")
-    return matched, total, bad, missing
+    return matched, total, bad
 
 
 def main(argv):
@@ -792,26 +781,21 @@ def main(argv):
             return 2
         if args.cmd == "build":
             try:
-                built, missing = build_all(srcs, args.only)
+                built = build_all(srcs, args.only)
             except (BuildError, OSError, subprocess.SubprocessError) as err:
                 print("extract: " + str(err), file=sys.stderr)
                 return 2
             print("built: " + ", ".join(built))
-            if missing:
-                print("not built (no generator yet): " + ", ".join(missing), file=sys.stderr)
-                return 2
             return 0
         try:
-            matched, total, bad, missing = check_all(srcs, args.only)
+            matched, total, bad = check_all(srcs, args.only)
         except (BuildError, OSError, subprocess.SubprocessError) as err:
             print("extract: " + str(err), file=sys.stderr)
             return 2
         for b in bad:
             print("mismatch: " + b, file=sys.stderr)
         print("fixtures match sources: %d/%d" % (matched, total))
-        if missing:
-            print("not built (no generator yet): " + ", ".join(missing), file=sys.stderr)
-        return 0 if not bad and not missing else 2
+        return 0 if not bad else 2
     parser.print_usage(sys.stderr)
     return 2
 

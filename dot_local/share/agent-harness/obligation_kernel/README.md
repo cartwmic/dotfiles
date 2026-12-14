@@ -5,7 +5,7 @@ A pure library (`kernel.ts`) and a command-line entry (`cli.ts`) that decide whe
 ## Verdicts
 
 - `holds`: every row has enough independent, ok evidence.
-- `unproven`: a row lacks valid evidence (missing, skipped, errored, stale, truncated, invalid or author-produced).
+- `unproven`: a row lacks valid evidence (missing, skipped, errored, stale-tree, moved-base, truncated, invalid-citation, author-produced or watched-path-changed).
 - `violated`: a judge recorded a `fail` verdict.
 
 `evaluate()` is the only place that builds `holds`. Every other path returns `unproven` or `violated`.
@@ -22,7 +22,7 @@ Each evidence item stops at the first failing check, in this order:
 6. `stale-tree`: a recorded tree or head differs from the target.
 7. `moved-base`: a recorded base differs from the target base.
 8. `missing/no-exit`, then `missing/no-skip-count`.
-9. `skipped`: a skip id is not in the row's `allowed_skips`.
+9. `skipped`: the skip ids must be one per skipped test, distinct, nonempty strings, and all in the row's `allowed_skips`. A zero count with ids, or ids that are not a list, is refused too. A missing list with a zero count is valid.
 10. `missing/not-covered`: a required path is not in `covered`.
 11. `missing/no-digest`, then `watched-path-changed` for an observe item.
 12. Judge items: `missing/no-verdict`, `violated` on `fail`, `missing/unknown-field` for any other verdict, then `invalid-citation`.
@@ -50,9 +50,9 @@ cli.ts amend    --contract C.json --deltas D.json
 - `REFUSED row=<id> causes=<cause>[/<detail>],...` and `VIOLATED row=<id>` for each unproven or violated row.
 - `VERDICT holds|unproven|violated` is the last line of `evaluate`.
 - `FROZEN <sha256>` or `REFUSED freeze uncovered=<n>` for freeze; `ACCEPTED delta=<i>` or `REFUSED delta=<i> reason=<reason>` for amend. Each delta names its `author`; an untyped rewrite is refused and its detail lists the dropped row ids. An edit that weakens a standing row's proof (kind, lower quorum, a dropped covers or watched entry, an added allowed skip, or `legacy_review_ok` turned on) is `proof-downgrade` unless the owner is verified.
-- `BAD-INPUT <detail>` for `bad-json`, `no-file`, `unknown-cmd` or `bad-args`. A wrong input shape also gives `bad-json`: a contract without `schema` 1, a `not_rows` list that is missing or holds an item that is not an object, a `rows` list that is empty or holds a row without a string `id` or an object `proof`, a target without string `head` or `author`, or with a `tree` or `base` that is present but not a string, or evidence that is not a list of objects. A bad field type inside a row or an evidence item is not bad input; `evaluate` refuses it with a named cause.
+- `BAD-INPUT <detail>` for `bad-json`, `no-file`, `unknown-cmd`, `bad-args` or `log-write`. A wrong input shape also gives `bad-json`: a contract without `schema` 1, a `not_rows` list that is missing or holds an item that is not an object, a `rows` list that is empty or holds a row without a string `id` or an object `proof`, a target without string `head` or `author`, or with a `tree` or `base` that is present but not a string, or evidence that is not a list of objects. A bad field type inside a row or an evidence item is not bad input; `evaluate` refuses it with a named cause.
 
-Exit codes: 0 holds or accepted, 1 refused, violated or unproven, 2 bad input. Each call appends one JSON line to `$OBL_LOG`, else `$XDG_STATE_HOME/agent-harness/obl.jsonl`, else `~/.local/state/agent-harness/obl.jsonl`.
+Exit codes: 0 holds or accepted, 1 refused, violated or unproven, 2 bad input. Each call appends one JSON line to `$OBL_LOG`, else `$XDG_STATE_HOME/agent-harness/obl.jsonl`, else `~/.local/state/agent-harness/obl.jsonl`. If that line cannot be written (a file-system error), the call prints only `BAD-INPUT log-write` and exits 2.
 
 ## Way back
 
