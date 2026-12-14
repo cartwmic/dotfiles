@@ -300,6 +300,7 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
         tree = tr.hash()
     except Exception as e:   # a tree that cannot be hashed cannot be bound: refuse
         return refused("an obligation proof run needs a hashable tree (%s)" % type(e).__name__, bkey)
+    base.update(tree=tree, rel_cwd=tr.rel_cwd, repo=tr.repo)
     head = git_head(tr.wt)
     if head != binding["head"] or git(tr.wt, "merge-base", "--is-ancestor", binding["base"], head)[0] != 0:
         return refused("HEAD is not the bound head, or the bound base is not its ancestor", bkey)
@@ -309,7 +310,6 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
     inputs = {"binding": bind_sha, "parser": parser, "cwd": tr.cwd, "argv": argv, "suite": base["suite"], "rel_cwd": tr.rel_cwd, "tree": tree, "head": head,
               "runner": runner_sha, "wrapper": wrapper_sha, "helper": helper_sha, "kgate": tr.kgate_sha, "profile": shared.profile_sha(argv[1:], tr.wt), "watch": watch_host}
     key = sha256_bytes(json.dumps(inputs, sort_keys=True).encode("utf-8"))
-    base.update(tree=tree, rel_cwd=tr.rel_cwd, repo=tr.repo, obligation=True)
     shared.prune()
 
     def done(code, outcome, reasons, **extra):
@@ -408,7 +408,7 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
     return done(0, "pass", [], lock_wait_expired=expired)
 
 
-def main(args, digest, refused):
+def main(args, digest, refused, base):
     """The checked launcher owns refusal reporting even when neither file can be loaded."""
     global shared, helper_sha
     helper_sha = digest
@@ -423,8 +423,7 @@ def main(args, digest, refused):
     suite, run, argv = shared.parse_run(args)
     if suite is None:
         return refused(run, outcome="bad-input")
-    run_name = run or os.environ.get("SUITE_RECEIPT_RUN") or None
-    base = {"suite": suite, "run": run_name}
+    base.update(suite=suite, run=run or os.environ.get("SUITE_RECEIPT_RUN") or None)
     if not shared.in_git_repo():
         return refused("not inside a git repo")
     try:

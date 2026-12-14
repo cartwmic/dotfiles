@@ -44,7 +44,11 @@ It checks the job log, worker hostname, exact output, zero skipped checks and cl
 
 The launcher can record a refusal even if the wrapper or shared helper changes before execution.
 A digest mismatch exits 64, invalid suite arguments exit 2 and an unreadable wrapper or helper exits 3.
-The caller checks the result against the matching action log before reporting a refusal.
+The launcher records the thread, job, run and elapsed time even on an early refusal.
+Once the tree is known it also records the repository, directory and tree.
+Unexpected launcher errors and failures to save evidence exit 3. If the log cannot be written,
+the launcher still tries to save the execution failure in the private receipt directory.
+The caller checks the result against the matching action log before reporting the reasons for a refusal or failed run.
 
 Read the final `OBL-RESULT` JSON line together with the process exit and the matching log entry. Failed attempts go to
 `suite-receipts/obl-failures/` and remain there for investigation. They are never reused. The three-day cache cleanup

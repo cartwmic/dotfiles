@@ -188,10 +188,21 @@ async function newRows(offset: number, actionId: string): Promise<Array<Record<s
 
 // Execute the checked bytes even if the installed file changes between preparation and launch.
 const PINNED_WRAPPER = `
-import hashlib, json, os, secrets, sys, time
+import argparse, hashlib, json, os, secrets, sys, tempfile, time
 from pathlib import Path
 
+started = time.monotonic()
 digest, path, helper_digest, *args = sys.argv[1:]
+# Recover labels even before the shared parser is available. Ignore command arguments.
+labels = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+labels.add_argument("--suite")
+labels.add_argument("--run")
+base = dict(suite=None, run=os.environ.get("SUITE_RECEIPT_RUN") or None, obligation=True)
+try:
+    opts, _ = labels.parse_known_args(args[:args.index("--")] if "--" in args else args)
+    base.update(suite=opts.suite, run=opts.run or base["run"])
+except argparse.ArgumentError:
+    pass  # The checked parser decides whether the invocation is valid.
 
 
 # Neither the wrapper nor the shared helper can be trusted to report its own replacement.
@@ -200,24 +211,46 @@ def refused(message, key=None, *, outcome="refused"):
     os.umask(0o077)
     failures = state / "suite-receipts" / "obl-failures"
     code = {"refused": 64, "bad-input": 2, "execution-failure": 3}[outcome]
-    suite = args[1] if len(args) >= 2 and args[0] == "--suite" else None
-    result = dict(ok=False, outcome=outcome, exit=code, reasons=[message], suite=suite)
-    row = dict(result, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), sub="run",
-               obligation=True, run=os.environ.get("SUITE_RECEIPT_RUN"), reason=message, key=key)
+    result = dict(ok=False, outcome=outcome, exit=code, reasons=[message], suite=base["suite"])
+    row = dict(base, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), sub="run",
+               thread=os.environ.get("T3CODE_THREAD_ID") or None, job=os.environ.get("RUN_AND_WAKE_JOB") or None,
+               seconds=round(time.monotonic() - started, 3), key=key)
+
+    def persistence_error():
+        result.update(exit=3, outcome="execution-failure", reasons=["cannot persist proof failure"])
+
+    def encoded():
+        return (json.dumps(dict(row, **result, reason=result["reasons"][0])) + chr(10)).encode()
+
+    def append_log():
+        try:
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (state / "suite-receipts.jsonl").open("ab", buffering=0) as f:
+                line = encoded()
+                if f.write(line) != len(line):
+                    raise OSError("short log write")
+            return True
+        except OSError:
+            persistence_error()
+            return False
+
+    attempted = False
     try:
         failures.mkdir(mode=0o700, parents=True, exist_ok=True)
         name = (key or outcome) + "-" + secrets.token_hex(16) + ".json"
-        with (failures / name).open("x") as f:
-            json.dump(row, f)
-        line = (json.dumps(row) + chr(10)).encode()
-        with (state / "suite-receipts.jsonl").open("ab", buffering=0) as f:
-            if f.write(line) != len(line):
-                raise OSError("short log write")
+        with tempfile.TemporaryDirectory(dir=failures) as tmp:
+            staged = Path(tmp) / "record"
+            staged.write_bytes(encoded())
+            attempted = True
+            if not append_log():
+                staged.write_bytes(encoded())
+            staged.replace(failures / name)
     except OSError:
-        code = 3
-        result.update(exit=code, outcome="execution-failure", reasons=["cannot persist proof failure"])
+        persistence_error()
+        if not attempted:
+            append_log()
     print("OBL-RESULT " + json.dumps(result), flush=True)
-    return code
+    return result["exit"]
 
 
 try:
@@ -227,8 +260,12 @@ except OSError:
 if hashlib.sha256(source).hexdigest() != digest:
     sys.exit(refused("receipt wrapper changed"))
 module = {"__name__": "proof_receipt", "__file__": path}
-exec(compile(source, path, "exec"), module)
-sys.exit(module["main"](args, helper_digest, refused))
+try:
+    exec(compile(source, path, "exec"), module)
+    code = module["main"](args, helper_digest, refused, base)
+except (Exception, SystemExit) as error:
+    code = refused("receipt execution failed (%s)" % type(error).__name__, outcome="execution-failure")
+sys.exit(code)
 `;
 
 /** The wrapper, launched once. Its stdin is closed at once; nothing else is passed in. */
@@ -374,7 +411,7 @@ async function proofRun(input: SuiteProofInput): Promise<Capture> {
   const fail = (reason: string, timedOut = false): Capture => {
     const elapsedMs = duration();
     timedOut ||= elapsedMs >= limit;
-    const detail = timedOut ? suiteOverrun(elapsedMs, limit) : "workflow suite refused: " + reason;
+    const detail = timedOut ? suiteOverrun(elapsedMs, limit) : "workflow suite: " + reason;
     return { code: -1, detail, tail: detail, timedOut, elapsedMs };
   };
   let phase = "cannot pin the checkout and installed tools";
@@ -399,16 +436,19 @@ async function proofRun(input: SuiteProofInput): Promise<Capture> {
     if (ran.code !== 0) {
       if (!parsed.ok) return fail("receipt execution failure, " + parsed.reason);
       const v = parsed.value;
+      const failedRun = v.outcome === "fail" || v.outcome === "interrupted";
       const expected = ran.code === 64 ? "refused" : ran.code === 2 ? "bad-input" : ran.code === 3 ? "execution-failure" : null;
-      if (expected && v.outcome === expected && v.ok === false && v.exit === ran.code && v.suite === SUITE &&
-          Array.isArray(v.reasons) && v.reasons.length === 1 && typeof v.reasons[0] === "string") {
-        const rows = await newRows(offset, actionId);
-        const row = rows[0];
-        if (rows.length !== 1 || row.obligation !== true || row.outcome !== expected || row.exit !== ran.code ||
-            row.suite !== SUITE || !same(row.reasons, v.reasons)) return fail("receipt execution failure, missing or inconsistent log");
-        return fail(expected + " (wrapper exit " + ran.code + "): " + v.reasons[0]);
-      }
-      return fail("wrapper exit " + ran.code);
+      if ((!failedRun && (!expected || v.outcome !== expected)) || v.ok !== false || v.exit !== ran.code ||
+          v.suite !== SUITE || !Array.isArray(v.reasons) || !v.reasons.length || (!failedRun && v.reasons.length !== 1) ||
+          !v.reasons.every((reason) => typeof reason === "string")) return fail("inconsistent receipt failure result");
+      phase = "receipt execution failure, cannot read failure log";
+      const rows = await newRows(offset, actionId);
+      const row = rows[0];
+      if (rows.length !== 1 || row.obligation !== true || row.outcome !== v.outcome || row.exit !== ran.code ||
+          row.suite !== SUITE || !same(row.reasons, v.reasons) ||
+          (failedRun && (v.tree !== want.tree || row.tree !== want.tree || typeof v.key !== "string" ||
+            !DIGEST.test(v.key) || row.key !== v.key))) return fail("receipt execution failure, missing or inconsistent log");
+      return fail(v.outcome + " (wrapper exit " + ran.code + "): " + v.reasons.join(", "));
     }
     if (!parsed.ok) return fail(parsed.reason);
     const result = parsed.value;
