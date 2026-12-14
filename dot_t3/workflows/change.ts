@@ -1827,13 +1827,13 @@ workflow(
       );
     // Match the gate by run and name. Stop and revise are answers. A timeout leaves the wait in place.
     const OWNER_WAIT_CHECK_MS = 24 * 60 * 60 * 1000;
-    const journalOwnerWait = (ask: string) =>
-      journalObligation(`obligation-wait-${ask}`, () => ({
+    const journalOwnerWait = (gateName: string) =>
+      journalObligation(`obligation-wait-${gateName}`, () => ({
         event: "waiting",
-        waiting_on: { what: ask, who: owner.threadId, ref: `gate:${t3RunId}:${ask}` },
+        waiting_on: { what: gateName, who: owner.threadId, ref: `gate:${t3RunId}:${gateName}` },
         next_check_by: new Date(Date.now() + OWNER_WAIT_CHECK_MS).toISOString(),
       }));
-    const journalOwnerAnswer = (ask: string) => journalObligation(`obligation-answer-${ask}`, { event: "progress" });
+    const journalOwnerAnswer = (gateName: string) => journalObligation(`obligation-answer-${gateName}`, { event: "progress" });
     const opened = yield* journalObligation("obligation-open", {
       event: "open", title: payload.name, owner_thread: owner.threadId, tasks: [],
       waiting_on: null, next_check_by: null, plane_item: planeItem.toUpperCase(),
@@ -4110,7 +4110,12 @@ workflow(
           }
           // Resolve the tree from the immutable reviewed commit even if HEAD moves during the read.
           if (!/^[0-9a-f]{40}$/i.test(head)) return refusePins("missing-tree: invalid reviewed commit");
-          const rev = yield* Effect.promise(() => runCommand("git", ["-C", workDir, "rev-parse", "HEAD", `${head}^{tree}`], { timeout: 30_000 }));
+          // A replay after cleanup can still verify the reviewed branch in the parent repository.
+          // A deleted or moved branch cannot reproduce the journaled head.
+          const checkout = fs.existsSync(workDir);
+          const rev = yield* Effect.promise(() => runCommand("git", [
+            "-C", checkout ? workDir : repoPath, "rev-parse", checkout ? "HEAD" : `refs/heads/${wt.branch}`, `${head}^{tree}`,
+          ], { timeout: 30_000 }));
           const [revHead, tree, extra] = rev.stdout.trim().split(/\s+/);
           if (rev.code !== 0 || revHead !== head.toLowerCase() || !tree || !/^[0-9a-f]{40}$/.test(tree) || extra !== undefined) {
             return refusePins("missing-tree: the checkout no longer matches the reviewed commit or its tree is unreadable");
