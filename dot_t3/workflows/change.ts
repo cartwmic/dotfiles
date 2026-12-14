@@ -1521,19 +1521,6 @@ workflow(
           const name = s(prior?.name);
           const head = s(prior?.head).toLowerCase();
           if (!prior || prior.outcome !== "completed" || !name || !/^[0-9a-f]{40}$/.test(head)) return fail("adopt-failed", "priorRecord is not a completed change record with a 40-hex head");
-          const logReview = (result: { ok: boolean; reason: string }, stage = "review-jobs") => {
-            const status = reviewJobStatus(result);
-            appendStageLog(payload.name, stage, status, undefined, { phase: "inherit", workflow_id: prior.workflowId, reason: result.reason.slice(0, 240) });
-            return status;
-          };
-          const evidence = prior.triage ? yield* Effect.promise(() => readTriageEvidence(prior, "completed", readReviewJobs, sha256Text)) : undefined;
-          const review = acceptReviews(prior, evidence, bar);
-          if (!review.ok) {
-            const status = logReview(review, review.jobEvidenceIssue ? "review-jobs" : "change-record");
-            if (status === "execution-failure") return fail(status, review.reason);
-            return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
-          }
-          if (prior.triage?.dispositions?.length) logReview(review);
           let slotReal = "";
           try {
             slotReal = fs.realpathSync(changeRecordPath(name));
@@ -1583,6 +1570,21 @@ workflow(
           if (bar === "shared" && resolved.bar !== "shared") return fail("adopt-failed", `run ${name} ran on the ${resolved.bar} bar: a shared-bar adopt run does not inherit it`);
           if (!wrote) return fail("adopt-failed", `workflows.jsonl has no change-record row for run ${name} at head ${head.slice(0, 12)} that names priorRecord`);
           if (!rows.some((r) => r.stage === "end" && r.outcome === "completed")) return fail("adopt-failed", `run ${name} has no end row with outcome completed`);
+          // A record cannot select any review jobs until its own completed run
+          // is tied to this repository, path and head in the workflow log.
+          const logReview = (result: { ok: boolean; reason: string }, stage = "review-jobs") => {
+            const status = reviewJobStatus(result);
+            appendStageLog(payload.name, stage, status, undefined, { phase: "inherit", workflow_id: prior.workflowId, reason: result.reason.slice(0, 240) });
+            return status;
+          };
+          const evidence = prior.triage ? yield* Effect.promise(() => readTriageEvidence(prior, "completed", readReviewJobs, sha256Text)) : undefined;
+          const review = acceptReviews(prior, evidence, bar);
+          if (!review.ok) {
+            const status = logReview(review, review.jobEvidenceIssue ? "review-jobs" : "change-record");
+            if (status === "execution-failure") return fail(status, review.reason);
+            return fail("adopt-failed", `priorRecord does not hold a pass from every reviewer: ${review.reason}`);
+          }
+          if (prior.triage?.dispositions?.length) logReview(review);
           if (!prior.triage?.dispositions?.length) {
             const jobs = yield* Effect.promise(() => checkCleanJobs(prior, "completed", readReviewJobs, sha256Text));
             const status = logReview(jobs);
