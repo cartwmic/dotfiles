@@ -204,6 +204,7 @@ node_tests() {
     dot_pi/private_agent/extensions/learnings-monitor/store.test.mjs \
     dot_pi/private_agent/extensions/standing-reminder/index.test.ts || node_rc=1
   wait "$iso_pid" || node_rc=1
+  node --experimental-strip-types tests/obligation-replays/run.ts || node_rc=1
   cat "$iso_log"
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]

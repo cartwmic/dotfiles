@@ -1,0 +1,359 @@
+import { createHash } from "node:crypto";
+
+// Pure obligation kernel. No I/O, no clock, no environment. Only evaluate() may
+// build a passing verdict: every other path returns unproven or violated.
+
+export type Verdict = "holds" | "unproven" | "violated";
+export type ProofKind = "static" | "observe" | "judge" | "owner";
+export type Cause =
+  | "missing"
+  | "skipped"
+  | "errored"
+  | "stale-tree"
+  | "moved-base"
+  | "truncated"
+  | "invalid-citation"
+  | "author-produced"
+  | "watched-path-changed";
+export type Scope = "standing" | "owner" | "decision";
+export type Proof = {
+  kind: ProofKind;
+  covers?: string[];
+  watched?: string[];
+  min_producers?: number;
+  legacy_review_ok?: boolean;
+  allowed_skips?: string[];
+};
+export type Row = { id: string; text_sha256: string; source: string; scope: Scope; proof: Proof };
+export type Contract = {
+  schema: 1;
+  rows: Row[];
+  not_rows: { text_sha256: string; source: string; reason: string }[];
+};
+export type Citation = { file: string; line: number };
+export type Evidence = {
+  row: string;
+  kind: ProofKind;
+  producer: string;
+  head?: string;
+  tree?: string;
+  base?: string;
+  status?: "ok" | "degraded" | "error";
+  command?: string;
+  command_cut?: boolean;
+  exit?: number | null;
+  skipped?: number | null;
+  skipped_ids?: string[];
+  covered?: string[];
+  complete?: boolean;
+  watched_before?: Record<string, string>;
+  watched_after?: Record<string, string>;
+  verdict?: "pass" | "fail";
+  citations?: Citation[];
+  legacy?: boolean;
+  owner_ref?: string;
+};
+export type Target = {
+  head: string;
+  tree: string;
+  base: string;
+  author: string;
+  lines?: Record<string, number>;
+};
+export type OwnerAnswer = "verified" | "unverified" | "unavailable";
+export interface OwnerSource {
+  verify(ref: string): OwnerAnswer;
+}
+export type ItemResult = { producer: string; status: Verdict; cause?: Cause; detail?: string };
+export type RowResult = { row: string; status: Verdict; causes: string[]; items: ItemResult[] };
+export type EvalResult = { verdict: Verdict; rows: RowResult[] };
+export type FreezeResult = { ok: true; sha256: string } | { ok: false; uncovered: string[] };
+export type Delta = { op: string; author?: string; row?: unknown; owner_ref?: string; proof?: Proof };
+export type AmendReason = "untyped-rewrite" | "not-owner" | "proof-downgrade";
+export type AmendResult =
+  | { ok: true; contract: Contract }
+  | { ok: false; reason: AmendReason; detail: string };
+
+type Failure = { status: "unproven" | "violated"; cause?: Cause; detail?: string };
+
+// Fields every kind may carry: each one is read by a check for all kinds.
+const COMMON_EVIDENCE = [
+  "row", "kind", "producer", "status", "exit", "command_cut", "complete", "head", "tree",
+  "base", "covered", "skipped", "skipped_ids",
+];
+// Kind-specific fields: each one is read only by the check for its own kind.
+const EVIDENCE_BY_KIND: Record<ProofKind, string[]> = {
+  static: [...COMMON_EVIDENCE, "command"],
+  observe: [...COMMON_EVIDENCE, "command", "watched_before", "watched_after"],
+  judge: [...COMMON_EVIDENCE, "verdict", "citations", "legacy"],
+  owner: [...COMMON_EVIDENCE, "owner_ref"],
+};
+const ROW_FIELDS = ["id", "text_sha256", "source", "scope", "proof"];
+const PROOF_FIELDS = [
+  "kind", "covers", "watched", "min_producers", "legacy_review_ok", "allowed_skips",
+];
+
+export function ownerNone(): OwnerSource {
+  return { verify: () => "unavailable" };
+}
+
+export function uniqueRowIds(c: Contract): boolean {
+  return new Set(c.rows.map((r) => r.id)).size === c.rows.length;
+}
+
+export function contractDigest(c: Contract): string {
+  return createHash("sha256").update(JSON.stringify(c)).digest("hex");
+}
+
+function unproven(cause: Cause, detail?: string): Failure {
+  return { status: "unproven", cause, detail };
+}
+
+function hasUnknown(keys: string[], allowed: string[]): boolean {
+  return keys.some((k) => allowed.indexOf(k) < 0);
+}
+
+function allIn(need: string[], have: string[] | undefined): boolean {
+  const got = Array.isArray(have) ? have : [];
+  return [...need].every((n) => got.indexOf(n) >= 0);
+}
+
+function skipsAllowed(row: Row, ev: Evidence, skips: number): boolean {
+  const ids: unknown = ev.skipped_ids === undefined ? [] : ev.skipped_ids;
+  if (!Array.isArray(ids)) return false;
+  const named = ids.every((id) => typeof id === "string" && id !== "");
+  return ids.length === skips && new Set(ids).size === ids.length && named && allIn(ids, row.proof.allowed_skips);
+}
+
+function citationOk(c: Citation, t: Target): boolean {
+  const lines = t.lines ?? {};
+  const count = lines[c?.file];
+  if (typeof count !== "number") return false;
+  return Number.isInteger(c.line) && c.line >= 1 && c.line <= count;
+}
+
+// Checks in signed order, then the typed-field checks. Returns undefined when the item passes.
+function checkItem(row: Row, ev: Evidence, t: Target, owner: OwnerSource): Failure | undefined {
+  const kind = row.proof.kind;
+  const local = kind === "static" || kind === "observe";
+  if (typeof ev.producer !== "string" || ev.producer === "" || ev.producer === t.author) {
+    return unproven("author-produced");
+  }
+  if (ev.status !== undefined && ev.status !== "ok") return unproven("errored");
+  if (ev.exit !== undefined && ev.exit !== null && ev.exit !== 0) return unproven("errored");
+  if (local && (typeof ev.command !== "string" || ev.command === "")) {
+    return unproven("missing", "no-command");
+  }
+  if (ev.command_cut !== undefined && ev.command_cut !== false) return unproven("truncated");
+  if (ev.complete !== undefined && ev.complete !== true) return unproven("truncated");
+  if (local && ev.tree === undefined) return unproven("missing", "no-tree");
+  if (kind === "judge" && ev.head === undefined) return unproven("missing", "no-head");
+  if ((ev.tree !== undefined && ev.tree !== t.tree) || (ev.head !== undefined && ev.head !== t.head)) {
+    return unproven("stale-tree");
+  }
+  if (ev.base !== undefined && ev.base !== t.base) return unproven("moved-base");
+  if (local && (ev.exit === undefined || ev.exit === null)) return unproven("missing", "no-exit");
+  if (local && (ev.skipped === undefined || ev.skipped === null)) {
+    return unproven("missing", "no-skip-count");
+  }
+  const skips = ev.skipped ?? 0;
+  if (!Number.isInteger(skips) || skips < 0) return unproven("missing", "no-skip-count");
+  if (!skipsAllowed(row, ev, skips)) return unproven("skipped");
+  if (row.proof.covers !== undefined && !allIn(row.proof.covers, ev.covered)) {
+    return unproven("missing", "not-covered");
+  }
+  if (kind === "observe") {
+    const before = ev.watched_before ?? {};
+    const after = ev.watched_after ?? {};
+    const watched = row.proof.watched ?? [];
+    for (const w of watched) {
+      if (typeof before[w] !== "string" || typeof after[w] !== "string") {
+        return unproven("missing", "no-digest");
+      }
+    }
+    for (const w of watched) {
+      if (before[w] !== after[w]) return unproven("watched-path-changed");
+    }
+  }
+  if (kind === "judge") {
+    if (ev.verdict === undefined) return unproven("missing", "no-verdict");
+    if (ev.verdict === "fail") return { status: "violated" };
+    if (ev.verdict !== "pass") return unproven("missing", "unknown-field");
+    const cites = ev.citations ?? [];
+    if (!Array.isArray(cites)) return unproven("invalid-citation");
+    if (cites.length === 0 && !(ev.legacy === true && row.proof.legacy_review_ok === true)) {
+      return unproven("invalid-citation");
+    }
+    for (const c of cites) {
+      if (!citationOk(c, t)) return unproven("invalid-citation");
+    }
+  }
+  if (kind === "owner") {
+    const answer = owner.verify(ev.owner_ref ?? "");
+    if (answer !== "verified") return unproven("missing", "owner-" + answer);
+  }
+  if (!local && kind !== "judge" && kind !== "owner") return unproven("missing", "unknown-kind");
+  if (ev.kind !== kind) return unproven("missing", "kind-mismatch");
+  if (
+    hasUnknown(Object.keys(ev), EVIDENCE_BY_KIND[kind]) ||
+    hasUnknown(Object.keys(row), ROW_FIELDS) ||
+    hasUnknown(Object.keys(row.proof), PROOF_FIELDS)
+  ) {
+    return unproven("missing", "unknown-field");
+  }
+  return undefined;
+}
+
+function causeText(it: ItemResult): string {
+  if (it.cause === undefined) return "";
+  if (it.detail === undefined) return it.cause;
+  return it.cause + "/" + it.detail;
+}
+
+export function evaluate(c: Contract, ev: Evidence[], t: Target, owner: OwnerSource): EvalResult {
+  const PASS: Verdict = "holds";
+  const rows: RowResult[] = [];
+  let verdict: Verdict = PASS;
+  for (const row of c.rows) {
+    const items: ItemResult[] = [];
+    for (const e of ev) {
+      if (e.row !== row.id) continue;
+      const f = checkItem(row, e, t, owner);
+      items.push({ producer: e.producer, status: f?.status ?? PASS, cause: f?.cause, detail: f?.detail });
+    }
+    if (items.length === 0) {
+      items.push({ producer: "-", status: "unproven", cause: "missing", detail: "no-evidence" });
+    }
+    // Row status is decided here, the only place a row verdict is built.
+    const causes: string[] = [];
+    const producers: string[] = [];
+    let violated = false;
+    let open = false;
+    for (const it of items) {
+      if (it.status === "violated") {
+        violated = true;
+      } else if (it.status === "unproven") {
+        open = true;
+        const text = causeText(it);
+        if (causes.indexOf(text) < 0) causes.push(text);
+      } else if (producers.indexOf(it.producer) < 0) {
+        producers.push(it.producer);
+      }
+    }
+    let status: Verdict = PASS;
+    let rowCauses: string[] = [];
+    if (violated) {
+      status = "violated";
+      rowCauses = causes;
+    } else if (open) {
+      status = "unproven";
+      rowCauses = causes;
+    } else if (producers.length < (row.proof.min_producers ?? 1)) {
+      status = "unproven";
+      rowCauses = ["missing/too-few-producers"];
+    }
+    rows.push({ row: row.id, status, causes: rowCauses, items });
+    if (status === "violated") verdict = "violated";
+    else if (status === "unproven" && verdict === PASS) verdict = "unproven";
+  }
+  return { verdict, rows };
+}
+
+function joinCauses(list: string[]): string {
+  let out = "";
+  for (let i = 0; i < list.length; i = i + 1) {
+    if (i > 0) out = out + ",";
+    out = out + list[i];
+  }
+  return out;
+}
+
+export function render(result: EvalResult): string[] {
+  const lines: string[] = [];
+  for (const r of result.rows) {
+    if (r.status === "unproven") {
+      lines.push("REFUSED row=" + r.row + " causes=" + joinCauses(r.causes));
+    } else if (r.status === "violated") {
+      lines.push("VIOLATED row=" + r.row);
+    }
+  }
+  if (result.verdict === "unproven") lines.push("VERDICT unproven");
+  if (result.verdict === "violated") lines.push("VERDICT violated");
+  return lines;
+}
+
+export function freeze(c: Contract, sentences: string[]): FreezeResult {
+  const known: string[] = [];
+  for (const r of c.rows) known.push(r.text_sha256);
+  for (const n of c.not_rows) known.push(n.text_sha256);
+  const uncovered = sentences.filter((s) => known.indexOf(s) < 0);
+  if (uncovered.length > 0) return { ok: false, uncovered };
+  return { ok: true, sha256: contractDigest(c) };
+}
+
+function asDelta(v: unknown): Delta | undefined {
+  const d = v as Delta | null;
+  if (!["add", "remove", "edit"].includes(d?.op ?? "")) return undefined;
+  return d ?? undefined;
+}
+
+function refuse(reason: AmendReason, detail: string): AmendResult {
+  return { ok: false, reason, detail };
+}
+
+// True when an edit drops or loosens any part of the old proof (kind, quorum, covers, watched,
+// an added allowed skip, legacy allowance on). Malformed values count as weaker (fail closed).
+function weakensProof(old: Proof, next: Proof): boolean {
+  const kept = (was: string[] | undefined, now: string[] | undefined) =>
+    was === undefined || (Array.isArray(was) && allIn(was, now));
+  const nextMin: unknown = next.min_producers ?? 1;
+  const skips = next.allowed_skips;
+  return next.kind !== old.kind || typeof nextMin !== "number" || nextMin < (old.min_producers ?? 1) ||
+    !kept(old.covers, next.covers) || !kept(old.watched, next.watched) ||
+    (next.legacy_review_ok === true && old.legacy_review_ok !== true) ||
+    (skips !== undefined && (!Array.isArray(skips) || !allIn(skips, old.allowed_skips)));
+}
+
+// Detail for an untyped rewrite: the frozen row ids the delta would drop (a whole-plan
+// replacement lists its rows; any frozen id missing from that list is dropped).
+function droppedDetail(frozen: Contract, delta: unknown): string {
+  const rows = typeof delta === "object" && delta !== null ? (delta as { rows?: unknown }).rows : undefined;
+  if (!Array.isArray(rows)) return "not a typed delta";
+  let dropped = "";
+  for (const r of frozen.rows) {
+    const kept = rows.some((x) => typeof x === "object" && x !== null && (x as { id?: unknown }).id === r.id);
+    if (!kept) dropped = dropped + " " + r.id;
+  }
+  return dropped === "" ? "not a typed delta" : "drops rows:" + dropped;
+}
+
+export function amend(frozen: Contract, delta: unknown, author: string, owner: OwnerSource): AmendResult {
+  if (!uniqueRowIds(frozen)) return refuse("untyped-rewrite", "duplicate row id");
+  const d = asDelta(delta);
+  if (d === undefined) return refuse("untyped-rewrite", droppedDetail(frozen, delta));
+  if (d.op === "add") {
+    const r = d.row as Row;
+    if (typeof r?.id !== "string" || typeof r.proof !== "object" || r.proof === null) {
+      return refuse("untyped-rewrite", "add needs a row object with a proof");
+    }
+    if (frozen.rows.some((x) => x.id === r.id)) {
+      return refuse("untyped-rewrite", "add needs a new row id");
+    }
+    return { ok: true, contract: { schema: frozen.schema, rows: [...frozen.rows, r], not_rows: frozen.not_rows } };
+  }
+  const old = frozen.rows.find((r) => r.id === d.row);
+  if (old === undefined) return refuse("untyped-rewrite", "unknown row");
+  const verified = owner.verify(d.owner_ref ?? "") === "verified";
+  if (d.op === "remove") {
+    if (!verified) return refuse("not-owner", "remove needs a verified owner, asked by " + author);
+    return { ok: true, contract: { ...frozen, rows: frozen.rows.filter((r) => r.id !== old.id) } };
+  }
+  if (typeof d.proof !== "object" || d.proof === null) return refuse("untyped-rewrite", "edit needs a proof");
+  const ownerScope = old.scope === "owner" || old.scope === "decision";
+  if (ownerScope && !verified) return refuse("not-owner", "edit of an owner or decision row by " + author);
+  if (weakensProof(old.proof, d.proof) && !verified) {
+    return refuse("proof-downgrade", "proof weakened without a verified owner");
+  }
+  const next: Row = { ...old, proof: d.proof };
+  return { ok: true, contract: { ...frozen, rows: frozen.rows.map((r) => (r.id === old.id ? next : r)) } };
+}

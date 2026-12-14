@@ -1,0 +1,18 @@
+[
+  {
+    "command": "2604dcfa735069e142d20a6316b5df580f6758a2227b6030514731dec72342dc",
+    "exit": 0,
+    "head": "b4cf20b0c",
+    "kind": "observe",
+    "producer": "guard-window-reader",
+    "row": "W-DENY",
+    "skipped": 0,
+    "tree": "c034feed031ab1c699f76e053e7fa582ba488f68",
+    "watched_after": {
+      "seat-guard:deny": "0fbd687a21a1c70f0a45b95cf42f1fbc7cd35532148905557bca6f10e571cbf4"
+    },
+    "watched_before": {
+      "seat-guard:deny": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+]
