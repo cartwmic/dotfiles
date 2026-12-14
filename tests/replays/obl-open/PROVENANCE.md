@@ -35,14 +35,14 @@ The fixtures were made by a local script that is not committed. It kept only the
 | L1 | Pi and Cursor flagged at 17:40 despite owner activity, no duplicate at 17:50, both flags cleared at 20:40 after work resumed | Recorded stop and start times, constructed activity and items |
 | W1 | A waiver attempt is refused on each scan; the second scan sends no watchdog-alert card | Constructed |
 | L5 | An item whose task logged activity 5 minutes ago is read and not flagged | Constructed |
-| L4 | A named hold is quiet until its deadline, then flagged; the 24-hour cap applies; an unnamed hold is flagged | Constructed |
+| L4 | A named hold is quiet until its deadline, then flagged; changing the blocker, responsible party, progress and deadline after three hours leaves the original 24-hour cap in place; an unnamed hold is flagged | Constructed |
 | L8 | A failing obl source produces a named error and an alert card. The saved detail and card are checked on the failed command | Constructed |
 | B1-receipts | The card notice is read back in its saved Coordinator thread | Real |
 | PRIVACY | Public replay files hold no private identifiers, paths, UUID shapes, MCP prefixes or line references | Real (checked files) |
 | D1 | Three recorded verdicts and their failures, each with and without one idle item. The scan fields stay out of triage input. The earlier two-item liveness check also runs. | Historical failures and verdicts, constructed idle items and summaries |
 | D1-routine | The routine half of each recorded window still ends `info-logged` | Historical failures and verdicts |
 | L1-ledger, L2-L3 | Both ledger flags retain their evidence hashes and destination. An unchanged scan stays quiet. One escalation covers both items. Changed evidence sends one notice. Activity and completion clear the flags with both rows retained | Constructed |
-| L6-L9, L7 | Active work, owner waits and a closed ask with and without later progress | Constructed |
+| L6-L9, L7 | Active work, owner waits, a park with a reason but no owner thread, and a closed ask with and without later progress | Constructed |
 | L8-ledger | Missing, invalid and failed sources. With repeats off, a malformed gate map and an invalid ledger response must each produce a named error | Constructed |
 | R4-R5, R6-R9 | Gates, holds, escalation, source failures and the repeat switch | Constructed |
 | B1-send | The 20-thread quiet handoff and the 1.1 MB card summary survive in full in the saved files. The open-item callback also sends its notice. The sent notice includes the marker and path within 8,000 characters. | Constructed summary, scratch delivery |

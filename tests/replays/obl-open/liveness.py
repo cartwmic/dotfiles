@@ -49,7 +49,7 @@ L69_EXPECT = {
     "ledger:l6-unnamed": "missing-handoff", "ledger:l6-nothread": "missing-handoff",
 }
 L69_HOLD = {"ledger:l6-park-named", "ledger:l6-park-expired", "ledger:l6-unparked", "ledger:l6-unnamed",
-            "l6-hold-item", "l6-holdexp-item", "l6-holdless-item"}
+            "ledger:l6-nothread", "l6-hold-item", "l6-holdexp-item", "l6-holdless-item"}
 L69_PROBES = {"l6-run", "l6-bg", "l6-blocked", "l6-request", "l9-wait", "l6-ask", "l6-gate",
               "l6-gone", "l6-error", "l6-owner-task", "l6-busy-pane", "l6-busy-conv", "l6-idle-pane"}
 
@@ -314,9 +314,16 @@ def _w1_problems(mode, rows):
 def waiver_and_holds(s):
     """One sequence checks the repeated waiver and both deadlines."""
     base = now_ms()
-    s.source("obl", _w1_obl(base))
+    source = _w1_obl(base)
+    capped = next(item for item in source["items"] if item["id"] == "l4-cap-item")
     for key, offset in [("w1-1", 0), ("w1-2", 10 * MIN), ("l4-3h", 3 * HOUR), ("l4-25h", 25 * HOUR)]:
-        problems = _w1_problems(key, s.tick(key, ms=base + offset).rows)
+        if key == "l4-3h":
+            capped.update(waiting_on={"what": "edited blocker", "who": "another party"},
+                          last_progress_utc=_at_ms(base + offset), next_check_by=_at_ms(base + 51 * HOUR))
+        s.source("obl", source)
+        tick = s.tick(key, ms=base + offset)
+        assert tick.saved["holdAnchor"][capped["id"]] == str(base), f"{key}: hold allowance restarted"
+        problems = _w1_problems(key, tick.rows)
         assert not problems, f"{key}: {problems}"
 
 
@@ -429,7 +436,7 @@ def l6_l9_controls(s):
         _ledger("l6-unnamed", "parked", "t3:l6-unnamed-owner", parked_at=ago(2), parked_why=""),
         _ledger("l6-busy-pane", "active", "t3:l6-busy-pane"),
         _ledger("l6-busy-conv", "active", "t3:l6-idle-pane", "t3:l6-busy-conv"),
-        _ledger("l6-nothread", "active"),
+        _ledger("l6-nothread", "parked", parked_at=ago(2), parked_why="constructed blocker"),
         _ledger("l6-done", "done", "t3:l6-park-owner", closed_at=ago(1)),
     ]
     asks = [{"worker": "l6-ask", "state": "open"}]

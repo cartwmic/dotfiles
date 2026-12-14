@@ -2489,8 +2489,8 @@ const HOLD_CAP_MS = 24 * 3_600_000;
 // L2-L3: a liveness flag still open this long gets its one Main escalation.
 const MAIN_ESCALATE_MS = 2 * 3_600_000;
 // owner: thread refs of a ledger workstream (ledger rows only). An obl item never has owner refs, so owner activity can never mark it live.
-type OblItem = { id: string; tasks: string[]; owner: string[]; holdUntil: number; holdNamed: boolean; holdKey: string; progress: number; waived: string; dependency: string };
-// One obl item in the plan's format (PLAN-2.2.md §3). holdUntil is next_check_by (NaN when missing or unparsable). holdNamed is true only when the blocker names what and who.
+type OblItem = { id: string; tasks: string[]; owner: string[]; holdUntil: number; parkedAt?: number; progress: number; waived: string; dependency: string };
+// One obl item in the plan's format (PLAN-2.2.md §3). Only a named blocker and responsible party can set a hold deadline.
 // state "waived" is an agent's waiver attempt (W1); waived is its refusal reason, empty otherwise.
 function oblItem(raw: unknown, index: number): OblItem {
   const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
@@ -2503,10 +2503,7 @@ function oblItem(raw: unknown, index: number): OblItem {
     id: named(o.id) ? String(o.id) : `item-${index + 1}`,
     tasks: Array.isArray(o.tasks) ? o.tasks.filter(named).map(String) : [],
     owner: [],
-    holdUntil: due,
-    holdNamed: named(w.what) && named(w.who),
-    // Changing only a deadline cannot renew a hold's 24-hour allowance.
-    holdKey: evidenceHash(JSON.stringify([w.what, w.who, w.ref, progress])),
+    holdUntil: named(w.what) && named(w.who) ? due : NaN,
     progress,
     waived: state === "waived" ? (named(o.waiver_reason) ? String(o.waiver_reason) : "state waived with no reason given") : "",
     dependency: named(w.ref) ? String(w.ref).trim() : "",
@@ -2518,7 +2515,7 @@ function ownerAuthored(_item: OblItem): boolean {
 }
 // The ledger source (Trust 2.2a, L1 input, #5864): `ledger list workstreams --json` through WATCHDOG_LEDGER_BIN. Absent is "missing", which raises no alert. Installed and failing, timed out, unparsable, or not a list is a source error.
 // Each ledger workstream row becomes one item `ledger:<name>`. The real rows carry `status` (active, parked or done), `closed_at`, `parked_at`, `parked_why`, `unparked_at`, `pane` and `conversation`. `state` is free text and is never read. A done row, or one with closed_at, is not open.
-// A parked row is a hold: it is quiet until 24 hours after parked_at (the hold cap), and only with a named blocker (parked_why). A row with no thread ref cannot be probed, so nothing can be working for it: it stays an item and is flagged, never dropped.
+// A parked row is a hold: it is quiet until 24 hours after parked_at (the hold cap), and only with a named blocker (parked_why) and owner thread. A row with no thread ref cannot be probed, so nothing can be working for it: it stays an item and is flagged, never dropped.
 function ledgerItems(rows: unknown[]): OblItem[] {
   const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
   const items: OblItem[] = [];
@@ -2533,9 +2530,8 @@ function ledgerItems(rows: unknown[]): OblItem[] {
       id: `ledger:${str(w.name) || `row-${index + 1}`}`,
       tasks: [],
       owner,
-      holdUntil: park ? parkedAt + HOLD_CAP_MS : NaN,
-      holdNamed: park && str(w.parked_why) !== "",
-      holdKey: "", // parked_at already anchors holdUntil
+      holdUntil: park && str(w.parked_why) !== "" && owner.length > 0 ? parkedAt + HOLD_CAP_MS : NaN,
+      parkedAt,
       progress: NaN,
       waived: "",
       dependency: "",
@@ -2705,19 +2701,17 @@ async function oblLiveness(items: OblItem[], p: ReturnType<typeof watchdogPaths>
     }
   };
   const deps = await dependencyTimes(items, p);
-  // Preserve the first sight of this hold only. A missing source cannot end a hold.
-  const holds = new Set(items.filter((i) => i.holdKey && i.holdNamed && Number.isFinite(i.holdUntil)).map((i) => i.id));
+  // Only an observed end releases the anchor. An edit or an unreadable source cannot renew a hold.
+  const holds = new Set(items.filter((i) => Number.isFinite(i.holdUntil)).map((i) => i.id));
   for (const id of Object.keys(alerted.holdAnchor)) if (covers(id) && !holds.has(id)) delete alerted.holdAnchor[id];
   for (const item of items) {
-    let holdEnd = NaN;
-    if (item.holdNamed && Number.isFinite(item.holdUntil)) {
-      holdEnd = item.holdUntil;
-      if (item.holdKey && !ownerAuthored(item)) {
-        const [key, start] = (alerted.holdAnchor[item.id] ?? "").split("|");
-        const anchor = key === item.holdKey && Number.isFinite(Number(start)) ? Number(start) : now;
-        alerted.holdAnchor[item.id] = `${item.holdKey}|${anchor}`;
-        holdEnd = Math.min(holdEnd, anchor + HOLD_CAP_MS);
-      }
+    let holdEnd = item.holdUntil;
+    if (Number.isFinite(holdEnd) && !ownerAuthored(item)) {
+      // Older records stored an evidence hash before the timestamp. Only the item identifies the hold.
+      const saved = Number(String(alerted.holdAnchor[item.id]).split("|").pop());
+      const anchor = Math.min(Number.isFinite(saved) ? saved : now, item.parkedAt ?? now, now);
+      alerted.holdAnchor[item.id] = String(anchor);
+      holdEnd = Math.min(holdEnd, anchor + HOLD_CAP_MS);
     }
     // W1: an agent's waiver attempt is refused. The item stays open on every scan, and no acknowledgement, missing blocker or owner, or deadline clears it.
     if (item.waived) {
