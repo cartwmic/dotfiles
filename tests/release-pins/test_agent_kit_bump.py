@@ -216,7 +216,9 @@ class AgentKitBumpTests(unittest.TestCase):
         self.npm_installs = ""
         self.npm_fails = ""
         self.git_env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t",
-                        "GIT_COMMITTER_EMAIL": "t@example.test", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+                        "GIT_COMMITTER_EMAIL": "t@example.test", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
+                        "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
         self.seed = {
             KIT_SRC + "/package.json": json.dumps({"name": "agent-kit-install", "version": "0.0.0", "private": True,
                                                     "dependencies": {PACKAGE: OLD}}, indent=2) + "\n",

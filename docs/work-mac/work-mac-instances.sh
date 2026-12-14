@@ -113,6 +113,24 @@ cdata() { # cdata KEY...: a local data value, "" when unset
   _t='{{ dig'; for _k in "$@"; do _t="$_t \"$_k\""; done; _t="$_t \"\" . }}"
   tmpl "$_t" || fail "cannot read local chezmoi data ($*)." "$(head -n 3 "$TMP/tmpl.err")"
 }
+cdata_expr() { # cdata_expr KEY...: the template expression that cdata renders
+  _t='{{ dig'; for _k in "$@"; do _t="$_t \"$_k\""; done; printf '%s' "$_t \"\" . }}"
+}
+# tmpl_many TEMPLATE...: the same values as one tmpl call each, from one chezmoi run (each chezmoi start costs a source read and the hooks).
+# Value i is left in TV_i. Like tmpl, hook output around the markers is ignored: the last N marker lines are the values.
+tmpl_many() {
+  _n=$#; _nl='
+'; _all=''
+  for _t in "$@"; do _all="$_all@@$_t@@$_nl"; done
+  chezmoi execute-template "$_all" >"$TMP/tmpl.out" 2>"$TMP/tmpl.err" || return 1
+  _c=0
+  while IFS= read -r _l; do
+    case $_l in *@@*@@*) _l=${_l#*@@}; _l=${_l%@@*}; _c=$((_c + 1)); eval "_v_$_c=\$_l";; esac
+  done <"$TMP/tmpl.out"
+  [ "$_c" -ge "$_n" ] || return 1
+  _i=1
+  while [ "$_i" -le "$_n" ]; do eval "TV_$_i=\$_v_$((_c - _n + _i))"; _i=$((_i + 1)); done
+}
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
 step "1. Preflight: tools, dotfiles source, coordinator checkout"
@@ -192,7 +210,9 @@ if [ ! -f "$TEMPLATE" ] || [ ! -f "$SRC/run_after_75_instances_reconcile.sh.tmpl
   else fail "the dotfiles source has no work coordinator instance (dotfiles PR #80, 85aab1c, or later)." "Is $UPSTREAM the cartwmic/dotfiles main branch?"; fi
 fi
 
-DESTDIR=$(tmpl '{{ .chezmoi.destDir }}') || fail "cannot read chezmoi's destination directory." "$(head -n 3 "$TMP/tmpl.err")"
+# One chezmoi run reads the four values that do not move while this script runs; the repo and the extra path are read on their own below.
+tmpl_many '{{ .chezmoi.destDir }}' '{{ .chezmoi.configFile }}' "$(cdata_expr profile)" "$(cdata_expr instances coordinator enabled)" || fail "cannot read chezmoi's destination directory." "$(head -n 3 "$TMP/tmpl.err")"
+DESTDIR=$TV_1; CONFIG=$TV_2; PROFILE=$TV_3; ENABLED=$TV_4
 [ "$(rp "$DESTDIR")" = "$(rp "$HOME")" ] || fail "chezmoi's destination directory is $DESTDIR, not $HOME; this script assumes the home directory."
 
 DATA_REPO=$(cdata instances coordinator repo)
@@ -220,7 +240,6 @@ ok "coordinator checkout: $COORD_REAL ($COORD_SRC)"
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
 step "2. Local chezmoi data"
-CONFIG=$(tmpl '{{ .chezmoi.configFile }}') || CONFIG=''
 [ -n "$CONFIG" ] || CONFIG=$HOME/.config/chezmoi/chezmoi.yaml
 [ -f "$CONFIG" ] || fail "your chezmoi config $CONFIG does not exist." "This script does not create it. Create it as the dotfiles README describes, then re-run."
 case $CONFIG in *.yaml|*.yml) ;; *) fail "your chezmoi config is $CONFIG, which is not YAML; this script edits YAML only." "Add by hand under data: profile, and instances.coordinator.repo (see the dotfiles README, section Instances).";; esac
@@ -236,7 +255,7 @@ if [ "$DRY" != 1 ]; then
   mkdir "$LOCKDIR" 2>/dev/null || fail "another run of this script holds $LOCKDIR, or an earlier run was killed." "If no other run is active, remove it: rmdir $LOCKDIR"
   HAVE_LOCK=1
 fi
-PROFILE=$(cdata profile); ENABLED=$(cdata instances coordinator enabled); EXTRA=$(cdata instances coordinator extraPath)
+EXTRA=$(cdata instances coordinator extraPath)
 ok "config file: $CONFIG"
 if [ "$ENABLED" = true ] && [ "$ENABLE" != 1 ]; then info "NOTE: instances.coordinator.enabled is ALREADY true in your config; the reconcile step runs on the next full chezmoi apply, or with --enable here."; fi
 info "profile=[$PROFILE] instances.coordinator.repo=[$DATA_REPO] enabled=[$ENABLED] extraPath=[$EXTRA]"

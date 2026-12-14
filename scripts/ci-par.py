@@ -21,6 +21,8 @@ SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one pe
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
 
+Environment CI_PAR_HOLD_UNTIL=SPEC=DONEFILE:LOGFILE holds the suite SPEC out of the suite pool until DONEFILE exists (scripts/ci-par-suites.py says how).
+
 Both pools run at once. Prints the wall time and, for each failure, its name and its full output.
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
 """
@@ -34,6 +36,11 @@ import subprocess
 import sys
 import threading
 import time
+
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _here)
+import ci_pyfork  # noqa: E402  (which folders run through pyfork)
+sys.path.remove(_here)   # the one just inserted: sys.path is left as it was
 
 TEST_PROCESSES = 16
 
@@ -109,17 +116,20 @@ def pipe_holders(inode):
     return sorted(set(found))
 
 
-def run(cmd, cwd):
-    """Run cmd and return (rc, output, secs). A job's output ends only when every process holding its pipe exits, so a test that
+def run(cmd, cwd, env=None):
+    """Run cmd and return (rc, output, secs, cpu). cpu is the job's user+system CPU seconds with the children it waited for, read from the
+    rusage of its own wait4 (not getrusage(RUSAGE_CHILDREN), which is process-wide and run() runs on many threads). A job's output ends only when every process holding its pipe exits, so a test that
     leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
     holders in HELD, so the stall is visible instead of silent."""
     start = time.monotonic()
-    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     inode = os.fstat(p.stdout.fileno()).st_ino
     chunks = []
     reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
     reader.start()
-    p.wait()
+    _, status, ru = os.wait4(p.pid, 0)
+    p.returncode = os.waitstatus_to_exitcode(status)   # Popen must not reap a second time
+    cpu = ru.ru_utime + ru.ru_stime
     exited = time.monotonic()
     reader.join(2)
     if reader.is_alive():
@@ -127,7 +137,45 @@ def run(cmd, cwd):
         reader.join()
         HELD.append((" ".join(cmd[1:3])[:120], time.monotonic() - exited, holders))
     p.stdout.close()
-    return p.returncode, b"".join(chunks).decode(errors="replace"), time.monotonic() - start
+    return p.returncode, b"".join(chunks).decode(errors="replace"), time.monotonic() - start, cpu
+
+
+def busy_cpu_seconds(cgroup="/sys/fs/cgroup", own="/proc/self/cgroup", stat="/proc/stat"):
+    """CPU seconds the machine has been busy so far: this cgroup's cpu.stat usage_usec when readable (as ci-par-suites.py's Admission reads
+    it), else the busy jiffies (every field of /proc/stat's cpu line except idle and iowait) at 100 per second. None when neither can be read."""
+    try:
+        with open(own) as f:
+            rel = next(line.strip().split(":", 2)[2] for line in f if line.startswith("0::"))
+        with open(os.path.join(cgroup, rel.lstrip("/"), "cpu.stat")) as f:
+            return int(next(line.split()[1] for line in f if line.startswith("usage_usec "))) / 1e6
+    except (OSError, StopIteration, ValueError, IndexError):
+        pass
+    try:
+        with open(stat) as f:
+            fields = [int(x) for x in f.readline().split()[1:]]
+        return (sum(fields[:8]) - fields[3] - fields[4]) / os.sysconf("SC_CLK_TCK")   # user nice system idle iowait irq softirq steal
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def unit_cpu_report(units, busy, cpus, wall):
+    """The `unit-cpu` section: the units (name, group, wall secs, cpu secs) by CPU, then the sum, the machine's busy CPU seconds, the share of
+    that busy time the units account for (below 90 percent, per-unit CPU is not a ranking: daemonised and re-parented processes are missed)
+    and the utilisation (busy / (cpus x wall)). Returns (text, record). No line starts with `FAIL ` or `Ran `: ci-main-status and counts() read those."""
+    total = sum(u[3] for u in units)
+    lines = ["unit-cpu (cpu s, wall s, cpu/wall, unit): by CPU, from each unit's own wait4"]
+    for name, _, secs, cpu in sorted(units, key=lambda u: u[3], reverse=True):
+        lines.append(f"  {cpu:7.1f} {secs:7.1f} {cpu / secs if secs else 0:5.2f}  {name}")
+    coverage = total / busy if busy else None
+    util = busy / (cpus * wall) if busy is not None and wall else None
+    lines.append(f"unit-cpu total: {total:.0f} cpu-s over {len(units)} units; machine busy "
+                 + ("unknown" if busy is None else f"{busy:.0f} cpu-s") + f"; coverage "
+                 + ("unknown" if coverage is None else f"{coverage:.0%}") + f"; utilisation "
+                 + ("unknown" if util is None else f"{util:.0%}") + f" of {cpus} cpus x {wall:.0f}s")
+    record = {"sigma_unit_cpu": round(total, 2), "busy_cpu": None if busy is None else round(busy, 2), "coverage": None if coverage is None else round(coverage, 3),
+              "utilisation": None if util is None else round(util, 3), "cpus": cpus, "wall": round(wall, 2),
+              "units": [{"name": n, "group": g, "wall": round(s, 2), "cpu": round(c, 2)} for n, g, s, c in units]}
+    return "\n".join(lines), record
 
 
 def counts(output):
@@ -162,23 +210,28 @@ def main():
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
 
+    # CI_PAR_HOLD_UNTIL=SPEC=DONEFILE:LOGFILE (see scripts/ci-par-suites.py) is for the suite pool only: it is taken out of this process's environment, so no other job
+    # (a forked part, a kgate shard) and no test it starts inherits it, and given to the pool's process alone.
+    hold_until = os.environ.pop("CI_PAR_HOLD_UNTIL", "")
+    suites_env = dict(os.environ, CI_PAR_HOLD_UNTIL=hold_until) if hold_until else None
     failures = []   # (name, secs, output) for work that never started
     test_count = 0
     start = time.monotonic()
-    results = []   # (name, rc, output, secs)
+    busy0 = busy_cpu_seconds()
+    results = []   # (name, rc, output, secs, group, cpu)
     with cf.ThreadPoolExecutor(TEST_PROCESSES) as tests_pool, cf.ThreadPoolExecutor(SUITE_PROCESSES) as suite_pool, cf.ThreadPoolExecutor(1) as suites_pool:
         pending = {}
 
-        def submit(name, cmd, cwd, kind, group):
+        def submit(name, cmd, cwd, kind, group, env=None):
             pool = tests_pool if kind == "fork" else suites_pool if kind == "suites" else suite_pool
-            fut = pool.submit(run, cmd, cwd or os.getcwd())
+            fut = pool.submit(run, cmd, cwd or os.getcwd(), env)
             pending[fut] = (name, group, kind)
             return fut
 
         if args.suites:   # one process forks each suite from an interpreter that has imported unittest (scripts/ci-par-suites.py), SUITE_PROCESSES at a time
             # started first: it needs no listing, so it runs while the directories below are listed
             submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *args.suites],
-                   None, "suites", None)
+                   None, "suites", None, env=suites_env)
         # Each directory's jobs are forked from one process that finds the ids itself (scripts/ci-par-fork.py), so a directory's test modules are imported
         # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
         fork_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-fork.py")
@@ -208,13 +261,14 @@ def main():
                 for k in range(n):
                     part = ids[k::n]
                     if part:   # no ids would make unittest discover everything in DIR
-                        submit(f"{d} [part {k + 1} of {n}]", [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
+                        exe, shard_env = ci_pyfork.child(d, os.environ)   # pyfork's shim unless scripts/ci-pyfork-real.txt lists d
+                        submit(f"{d} [part {k + 1} of {n}]", [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "unittest-ids.py"), "-v", *part], d, "suite", d, env=shard_env)
         for fut in cf.as_completed(pending):
-            rc, out, secs = fut.result()
+            rc, out, secs, pool_cpu = fut.result()
             name, group, kind = pending[fut]
             if kind == "suites":   # the suite runner's answer: one record per suite
                 try:
-                    results += [(r["suite"], r["rc"], r["out"], r["secs"], r["suite"]) for r in json.loads(out)]
+                    results += [(r["suite"], r["rc"], r["out"], r["secs"], r["suite"], r.get("cpu", 0.0)) for r in json.loads(out)]
                 except ValueError:
                     failures += [(spec, secs, f"the suite runner gave no result (exit {rc}):\n{out}") for spec in args.suites]   # a FAIL line per suite, as the gate reads them
             elif kind == "fork":   # the fork runner's answer: what it found and one record per id (or per part)
@@ -228,20 +282,21 @@ def main():
                     failures.append((d, 0.0, answer["error"]))
                     continue
                 test_count += answer["listed"]
-                results += [(r["name"], r["rc"], r["out"], r["secs"], group) for r in answer["results"]]
+                results += [(r["name"], r["rc"], r["out"], r["secs"], group, r.get("cpu", 0.0)) for r in answer["results"]]
             else:
-                results.append((name, rc, out, secs, group))
+                results.append((name, rc, out, secs, group, pool_cpu))
     wall = time.monotonic() - start
+    busy1 = busy_cpu_seconds()
 
     for name, secs, output in failures:
         print(f"FAIL {name} ({secs:.1f}s)\n{output}")
-    for name, rc, output, secs, _ in results:
+    for name, rc, output, secs, _, _ in results:
         if rc:
             print(f"FAIL {name} (exit {rc}, {secs:.1f}s)\n{output}")
     # Per-suite counts, so a run on another machine can be compared with this one: a pass that skips tests is not the same check.
     # Per-test ids are summed under their suite directory.
     totals = {}
-    for _, _, output, _, group in results:
+    for _, _, output, _, group, _ in results:
         r, k = counts(output)
         t = totals.setdefault(group, [0, 0])
         t[0] += r
@@ -249,14 +304,24 @@ def main():
     print("suite counts (ran, skipped):")
     for key in sorted(totals):
         print(f"  {key}: {totals[key][0]} ran, {totals[key][1]} skipped")
-    failed = len(failures) + sum(1 for _, rc, _, _, _ in results if rc)
+    failed = len(failures) + sum(1 for _, rc, _, _, _, _ in results if rc)
     serial = sum(r[3] for r in results)
     slowest = sorted(results, key=lambda r: r[3], reverse=True)[:3]
     print(f"ci-par: {len(args.suites)} suites ({SUITE_PROCESSES} at a time), {test_count} per-test ids ({TEST_PROCESSES} at a time), "
           f"wall {wall:.1f}s, serial sum {serial:.0f}s, {failed} failed")
     for job, secs, holders in HELD:
         print(f"HELD {job}: its output pipe stayed open {secs:.1f}s after it exited, held by: " + ("; ".join(holders) or "none found"))
-    print("slowest: " + ", ".join(f"{name} {secs:.0f}s" for name, _, _, secs, _ in slowest))
+    # CPU at the leaf level only: one entry per suite, per forked id or part, per kgate part. The pool wrappers' own rusage already holds
+    # every child they waited for, so it is left out of the sum (the wrapper entry would count each of those CPU-s twice).
+    units = [(name, group, secs, cpu) for name, _, _, secs, group, cpu in results]
+    busy = busy1 - busy0 if busy0 is not None and busy1 is not None else None
+    text, record = unit_cpu_report(units, busy, SUITE_PROCESSES, wall)
+    print(text)
+    out_json = os.environ.get("CI_PAR_UNIT_CPU_JSON")
+    if out_json:
+        with open(out_json, "w") as f:
+            json.dump(record, f)
+    print("slowest: " + ", ".join(f"{name} {secs:.0f}s" for name, _, _, secs, _, _ in slowest))
     sys.stdout.flush()
     return 1 if failed else 0
 

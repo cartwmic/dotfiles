@@ -103,21 +103,40 @@ class AdmissionTest(unittest.TestCase):
     def test_the_counter_is_the_pods_cgroup_cpu_stat_and_none_when_it_cannot_be_read(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
+            no_stat = str(root / "no-proc-stat")   # the cgroup is the only counter in these cases
             (root / "grp").mkdir()
             (root / "grp" / "cpu.stat").write_text("usage_usec 2500000\nuser_usec 1\n")
             (root / "cpu.stat").write_text("usage_usec 7000000\n")
             own = root / "own"
             own.write_text("0::/grp\n")
-            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own)), 2.5)
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat), 2.5)
             own.write_text("0::/\n")
-            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own)), 7.0, "a pod whose cgroup is the mount's root")
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat), 7.0, "a pod whose cgroup is the mount's root")
             own.write_text("0::/missing\n")
-            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own)))
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat))
             own.write_text("12:cpu:/grp\n")   # cgroup v1: no counter of this kind
-            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own)))
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat))
             (root / "cpu.stat").write_text("user_usec 1\n")
             own.write_text("0::/\n")
-            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own)))
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=no_stat))
+
+    def test_where_the_cgroup_counter_cannot_be_read_the_machines_busy_seconds_are_the_counter(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            own, stat = root / "own", root / "stat"
+            own.write_text("12:cpu:/grp\n")   # cgroup v1: no cgroup counter
+            # user nice system idle iowait irq softirq steal guest guest_nice: busy is all but idle and iowait; guest is already in user
+            stat.write_text("cpu  300 20 100 9000 50 30 40 10 5 0\ncpu0 1 2 3 4 5 6 7 8 0 0\nintr 123\n")
+            hz = os.sysconf("SC_CLK_TCK")
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), (300 + 20 + 100 + 30 + 40 + 10) / hz)
+            stat.write_text("intr 123\n")
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), "no cpu line")
+            stat.write_text("cpu  1 2\n")
+            self.assertIsNone(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), "too few fields")
+            stat.write_text("cpu  300 20 100 9000 50 30 40 10 5 0\n")
+            (root / "cpu.stat").write_text("usage_usec 4000000\n")
+            own.write_text("0::/\n")
+            self.assertEqual(self.mod.cpu_seconds(cgroup=str(root), own=str(own), stat=str(stat)), 4.0, "a readable cgroup counter is used first")
 
 
 class CiParSuitesTest(unittest.TestCase):
@@ -242,6 +261,40 @@ class CiParSuitesTest(unittest.TestCase):
         res = self.run_suites("broken")
         self.assertEqual(res["broken"]["rc"], 1)
         self.assertIn("no_such_module_here", res["broken"]["out"])
+
+    def held_run(self, code):
+        """`held` is listed first and held until DONE exists; `other` makes DONE with `code` in it, then ends. Returns ({suite: result}, ran marker path)."""
+        done, log, ran = self.root / "warm.rc", self.root / "warm.log", self.root / "held-ran"
+        log.write_text("warm-up log line\n")
+        self.suite("held", f"import os, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(os.path.exists({str(done)!r}), 'ran before its done-file existed')\n        self.assertNotIn('CI_PAR_HOLD_UNTIL', os.environ)\n        open({str(ran)!r}, 'w').close()\n")
+        self.suite("other", f"import os, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertNotIn('CI_PAR_HOLD_UNTIL', os.environ)\n        with open({str(done)!r}, 'w') as f:\n            f.write('{code}\\n')\n")
+        env = dict(os.environ, CI_PAR_HOLD_UNTIL=f"held={done}:{log}")
+        return self.run_suites("held", "other", jobs=1, env=env), ran
+
+    def test_a_held_suite_waits_for_its_done_file_while_the_others_start_at_once(self):
+        res, ran = self.held_run(0)
+        self.assertEqual(res["other"]["rc"], 0)
+        self.assertEqual(res["held"]["rc"], 0)
+        self.assertTrue(ran.exists(), "with code 0 the held suite runs, after the others made the done-file")
+
+    def test_a_held_suite_fails_with_the_log_when_the_step_it_waits_for_failed(self):
+        res, ran = self.held_run(3)
+        self.assertEqual(res["held"]["rc"], 1)
+        self.assertIn("warm-up log line", res["held"]["out"])
+        self.assertIn("code 3", res["held"]["out"])
+        self.assertFalse(ran.exists(), "the held suite must not run after a failed step")
+
+    def test_a_done_file_that_is_not_a_number_fails_the_held_suite(self):
+        res, ran = self.held_run("oops")
+        self.assertEqual(res["held"]["rc"], 1)
+        self.assertFalse(ran.exists())
+
+    def test_a_hold_that_names_no_suite_is_an_error_not_a_dropped_test(self):
+        self.suite("good", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n")
+        env = dict(os.environ, CI_PAR_HOLD_UNTIL="gone=/nope:/nope.log")
+        r = subprocess.run([sys.executable, str(SUITES), "1", "good"], cwd=self.root, capture_output=True, text=True, timeout=60, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not among the suites", r.stderr)
 
 
 if __name__ == "__main__":

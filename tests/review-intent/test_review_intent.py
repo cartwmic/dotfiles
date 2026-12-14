@@ -20,51 +20,93 @@ SCRIPT = ROOT / "dot_local/bin/executable_review-intent"
 os.environ.setdefault("AGENT_HARNESS_PROFILE", "axon-work-computer")  # the tests of the ledger path run as the work profile, not as this machine's rendered one
 KIT = Path.home() / ".local/share/agent-kit/node_modules/@cartwmic/agent-kit/dist/traces/domain/owner-intent.js"
 
-FAKE_LEDGER = """#!/usr/bin/env python3
-import json, os, sys
-db = json.load(open(os.path.join(os.environ["COORDINATOR_STATE_DIR"], "db.json")))
-if sys.argv[1] == "list":
-    print(json.dumps(list(db.get(sys.argv[2], {}).values())))  # `ledger list decisions --json`
-    sys.exit(0)
-_, kind, key, *flags = sys.argv[1:]
-row = db.get(kind + "s", {}).get(key)
-if row is None:
-    print('ledger: no %s "%s"' % (kind, key), file=sys.stderr)
-    sys.exit(1)
-if "--json" in flags:
-    print(json.dumps(row))  # like the real one, this leaves out the exchange
-else:
-    # the real `show ask N --history` prints these lines, with his follow-ups among them (and the coordinator's replies)
-    print("#%s [relayed] two-way from x: %s" % (key, row.get("summary")))
-    print("  question: %s" % row.get("question"))
-    print("  1) Yes: do it")
-    for r in row.get("exchange", []):
-        print("  %s %s by %s: %s" % (r["kind"], r["at"], r["who"], r["text"]))
-    print("  by coordinator at 2026-01-01T00:00:00.000Z: opened")
+# The stand-ins for `ledger` and `gh` are POSIX sh scripts that only print files the test wrote beforehand (write_ledger, write_gh), using shell builtins alone, so a
+# call costs one `sh` start (about 2 ms) and not one python3 start with its json import (about 16 ms): review-intent runs them ~380 times in this suite.
+EMIT = """emit() {   # print a file byte for byte, shell builtins only (a test may restrict PATH to python3 and gh)
+    while IFS= read -r l; do printf '%s\\n' "$l"; done < "$1"
+    [ -n "$l" ] && printf '%s' "$l"
+    return 0
+}
 """
 
-FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys
-d = json.load(open(os.path.join(os.environ["FAKE_GH_DIR"], "gh.json")))
-a = sys.argv[1:]
-if a[:2] == ["pr", "view"]:
-    print(d["body"] if "body" in a else d["head"])
-elif a[0] == "api" and "--paginate" in a:
-    for p in d["files"]:
-        print(p)
-elif a[0] == "api":
-    path = a[-1]
-    name, ref = path.split("/contents/", 1)[1].split("?ref=")
-    if name in d.get("fail", {}):
-        print(d["fail"][name], file=sys.stderr)
-        sys.exit(1)
-    if ref != d["head"] or name not in d["contents"]:
-        print("gh: Not Found (HTTP 404)", file=sys.stderr)
-        sys.exit(1)
-    sys.stdout.write(d["contents"][name])
-else:
-    sys.exit(2)
+FAKE_LEDGER = """#!/bin/sh
+""" + EMIT + """D=$COORDINATOR_STATE_DIR/ledger
+if [ "$1" = list ]; then   # `ledger list decisions --json`
+    if [ -e "$D/list-fails" ]; then echo boom >&2; exit 1; fi
+    if [ -f "$D/list-$2" ]; then emit "$D/list-$2"; else echo '[]'; fi
+    exit 0
+fi
+kind=$2 key=$3
+shift 3
+if [ ! -f "$D/show-$kind/$key.json" ]; then
+    printf 'ledger: no %s "%s"\\n' "$kind" "$key" >&2
+    exit 1
+fi
+for f in "$@"; do
+    if [ "$f" = --json ]; then emit "$D/show-$kind/$key.json"; exit 0; fi   # like the real one, this leaves out the exchange
+done
+emit "$D/show-$kind/$key.txt"
 """
+
+
+def write_ledger(d, db):
+    """Render what the fake ledger answers, from the same db the tests build: one file per list and per `show`."""
+    root = Path(d) / "ledger"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir()
+    for plural, rows in db.items():
+        (root / ("list-" + plural)).write_text(json.dumps(list(rows.values())) + "\n", encoding="utf-8")
+        kind = plural[:-1]
+        (root / ("show-" + kind)).mkdir()
+        for key, row in rows.items():
+            (root / ("show-" + kind) / (key + ".json")).write_text(json.dumps(row) + "\n", encoding="utf-8")
+            # the real `show ask N --history` prints these lines, with his follow-ups among them (and the coordinator's replies)
+            text = "#%s [relayed] two-way from x: %s\n  question: %s\n  1) Yes: do it\n" % (key, row.get("summary"), row.get("question"))
+            for r in row.get("exchange", []):
+                text += "  %s %s by %s: %s\n" % (r["kind"], r["at"], r["who"], r["text"])
+            text += "  by coordinator at 2026-01-01T00:00:00.000Z: opened\n"
+            (root / ("show-" + kind) / (key + ".txt")).write_text(text, encoding="utf-8")
+
+
+FAKE_GH = """#!/bin/sh
+""" + EMIT + """G=$FAKE_GH_DIR/gh
+paginate=0 body=0
+for x in "$@"; do
+    [ "$x" = --paginate ] && paginate=1
+    [ "$x" = body ] && body=1
+    last=$x
+done
+if [ "$1" = pr ] && [ "$2" = view ]; then
+    if [ $body = 1 ]; then emit "$G/pr_body"; else emit "$G/pr_head"; fi
+elif [ "$1" = api ] && [ $paginate = 1 ]; then
+    emit "$G/files"
+elif [ "$1" = api ]; then
+    rest=${last#*/contents/}
+    name=${rest%%\\?ref=*}
+    ref=${rest#*\\?ref=}
+    if [ -f "$G/fail/$name" ]; then emit "$G/fail/$name" >&2; exit 1; fi
+    read -r head < "$G/head"
+    if [ "$ref" != "$head" ] || [ ! -f "$G/contents/$name" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    emit "$G/contents/$name"
+else
+    exit 2
+fi
+"""
+
+
+def write_gh(d, *, body, files, contents, head, fail=None):
+    """Render what the fake gh answers: the PR body and head, the changed files, the file contents at the head, and the files whose read fails."""
+    root = Path(d) / "gh"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir()
+    (root / "pr_body").write_text(body + "\n", encoding="utf-8")
+    (root / "pr_head").write_text(head + "\n", encoding="utf-8")
+    (root / "head").write_text(head, encoding="utf-8")
+    (root / "files").write_text("".join(p + "\n" for p in files), encoding="utf-8")
+    for sub, items, tail in (("contents", contents, ""), ("fail", fail or {}, "\n")):
+        for name, text in items.items():
+            (root / sub / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / sub / name).write_text(text + tail, encoding="utf-8")
 
 
 # A stand-in for pr-body-check: prints FAKE_PBC_DIR/out and exits with the code in FAKE_PBC_DIR/code (0 when there is no file), and logs its arguments.
@@ -136,7 +178,7 @@ class ReviewIntent(unittest.TestCase):
             self.db["decisions"][str(d["id"])] = d
         for w in workstreams:
             self.db["workstreams"][w["name"]] = w
-        (self.dir / "db.json").write_text(json.dumps(self.db), encoding="utf-8")
+        write_ledger(self.dir, self.db)
 
     def run_script(self, text=None, *args):
         argv = ["python3", str(SCRIPT), "--state-dir", str(self.dir), *args]
@@ -152,7 +194,7 @@ class ReviewIntent(unittest.TestCase):
     path = None
 
     def put_pr(self, *, files, contents, body="", head="abc123", fail=None):
-        (self.dir / "gh.json").write_text(json.dumps({"body": body, "files": files, "contents": contents, "head": head, "fail": fail or {}}), encoding="utf-8")
+        write_gh(self.dir, body=body, files=files, contents=contents, head=head, fail=fail)
 
     @staticmethod
     def marker(out):
@@ -284,7 +326,7 @@ class ReviewIntent(unittest.TestCase):
         self.put(asks=[ask(7)])
         self.put_pr(files=[], contents={}, body="")
         self.put_record("coordinator#907", "ask #7")
-        (self.dir / "pane-bin/ledger").write_text(FAKE_LEDGER.replace('if sys.argv[1] == "list":', 'if sys.argv[1] == "list":\n    print("boom", file=sys.stderr); sys.exit(1)\nif False:'), encoding="utf-8")
+        (self.dir / "ledger/list-fails").write_text("", encoding="utf-8")   # the fake ledger answers every `list` with an error
         r = self.run_script(None, "--pr", "cartwmic/coordinator#907")
         self.assertEqual(r.returncode, 2)
         self.assertIn("could not list decisions", r.stderr)
@@ -956,7 +998,7 @@ class ReviewIntentPersonal(unittest.TestCase):
             (self.home / path).chmod(0o755)
         (self.home / "git/cartwmic-homelab-v2/scripts").mkdir(parents=True)
         (self.home / "git/cartwmic-homelab-v2/scripts/merge-pr.sh").write_text(FAKE_MERGE, encoding="utf-8")
-        (self.dir / "gh.json").write_text(json.dumps({"body": "", "files": [], "contents": {}, "head": self.HEAD.lower(), "fail": {}}), encoding="utf-8")
+        write_gh(self.dir, body="", files=[], contents={}, head=self.HEAD.lower())
         self.records = self.dir / "state/agent-ops/change-records"
         self.records.mkdir(parents=True)
         self.intent = self.dir / "intent.md"
@@ -1045,7 +1087,7 @@ class ReviewIntentPersonal(unittest.TestCase):
 
     def test_a_head_that_is_not_40_hex_is_refused_before_any_record_is_matched(self):
         self.record("short", head="abc123")
-        (self.dir / "gh.json").write_text(json.dumps({"body": "", "files": [], "contents": {}, "head": "abc123", "fail": {}}), encoding="utf-8")
+        write_gh(self.dir, body="", files=[], contents={}, head="abc123")
         r = self.run_script("--pr", "cartwmic/dotfiles#9")
         self.assertEqual((r.returncode, r.stdout), (2, ""))
         self.assertIn("40-hex", r.stderr)

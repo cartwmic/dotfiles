@@ -98,9 +98,11 @@ while :; do
     kill -0 "$pid" 2>/dev/null || break
 done
 # A process that outlived qmd-refresh's job could hold the pipe open: give the reader 5 s, then stop it. It is cat, which keeps
-# nothing buffered, so nothing is lost and the filter after it ends cleanly.
+# nothing buffered, so nothing is lost and the filter after it ends cleanly. The wait is polled every 0.1 s: a cat that has ended is a
+# zombie that kill -0 still finds until the shell reaps it (dash reaps only when it waits, so the first poll always saw it), and a 1 s
+# poll made every run end a second late.
 i=0
-while kill -0 "$tpid" 2>/dev/null && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+while kill -0 "$tpid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 kill "$tpid" 2>/dev/null || :
 while kill -0 "$fpid" 2>/dev/null; do wait "$fpid" || :; done
 secs=$(( $(date +%s) - t0 ))

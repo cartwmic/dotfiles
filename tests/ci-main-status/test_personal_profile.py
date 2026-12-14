@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import test_ci_main_status as base
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_ci-main-status"
 
@@ -24,6 +26,8 @@ exit 1
 
 
 class PersonalProfile(unittest.TestCase):
+    started = False   # has the script been started for real in this process?
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="ci-main-status-personal-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -49,7 +53,13 @@ class PersonalProfile(unittest.TestCase):
                    OWNER_APPROVED_LOG=str(self.owner_log), XDG_STATE_HOME=str(self.dir / "state"),
                    CI_MAIN_STATUS_JOURNAL=str(self.dir / "journal.jsonl"), CI_MAIN_STATUS_LOCK=str(self.dir / "lock.d"))
         env.update(extra)
-        return subprocess.run(["python3", str(SCRIPT), *args], capture_output=True, text=True, timeout=120, env=env)
+        # The first call of the file starts the script as a new Python (a real start, `python3 SCRIPT`). The others run the same compiled script in this process, as
+        # test_ci_main_status.py and test_unrelated_merge.py do: a start of this 3,000-line script is 0.3 s of CPU, and this file made a dozen. The ledger stand-in the
+        # script runs is a shell script and a real process either way.
+        if not PersonalProfile.started:
+            PersonalProfile.started = True
+            return subprocess.run(["python3", str(SCRIPT), *args], capture_output=True, text=True, timeout=120, env=env)
+        return base.run_gate(SCRIPT, list(args), env)
 
     def owner_rows(self):
         return [json.loads(line) for line in self.owner_log.read_text().splitlines()] if self.owner_log.exists() else []

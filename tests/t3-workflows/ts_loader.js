@@ -42,6 +42,6 @@ function loadTs(filePath, globals = {}) {
   return mod.exports;
 }
 
-const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false };
+const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false, kubectl: false, op: false, t3send: false };
 
 module.exports = { loadTs, SEATS_DIR, inprocState };

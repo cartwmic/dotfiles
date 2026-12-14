@@ -24,6 +24,7 @@ for _name in ADAPTER_MODULES:
     for _attr, _value in vars(_module).items():
         if isinstance(_value, type) and issubclass(_value, unittest.TestCase) and _value.__module__ == _name:
             globals()[_attr] = _value
+del _name, _module, _attr, _value   # the loop's last class would stay in this module under `_value` and run a second time (every id of it twice)
 
 
 class EveryAdapterIsLoaded(unittest.TestCase):

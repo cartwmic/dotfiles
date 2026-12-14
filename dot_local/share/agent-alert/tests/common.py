@@ -93,6 +93,8 @@ class Scratch:
             "AGENT_ALERT_LOG": str(self.log),
             "AGENT_ALERT_CONFIG": str(self.config),
         }
+        if os.environ.get("PYTHONPYCACHEPREFIX"):   # the suite's shared bytecode folder: a start without it compiles the standard library again
+            environment["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"]
         environment.update(extra)
         return environment
 

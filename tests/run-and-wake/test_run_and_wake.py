@@ -1476,13 +1476,16 @@ class RunAndWake(unittest.TestCase):
         job = self.job_id(self.launch("--", *cmd, env=self.t3_env()))
         self.crash(job)
         (self.fake / "t3_down").write_text("all\n")
-        self.sweep_by_launching()
+        # The job the sweep call starts has a watcher too, and its wake finds T3 down and retries. At the default 5 s interval its retry after T3 comes back
+        # was up to 5 s late and the test ended only with it. The window stays the default (600 s); only the interval is short.
+        retry = {"RUN_AND_WAKE_T3_RETRY": "0.05:600"}
+        self.sweep_by_launching(**retry)
         first = self.lost_records(job)
         self.assertEqual([e["event"] for e in first], ["end", "wake"])
         self.assertEqual(first[1]["result"], "failed")
         self.assertTrue((self.state / f"run-and-wake/jobs/{job}.lock").exists(), "still owed: kept for the next sweep")
         (self.fake / "t3_down").unlink()
-        self.sweep_by_launching()
+        self.sweep_by_launching(**retry)
         events = [(e["event"], e.get("result")) for e in self.lost_records(job)]
         self.assertEqual(events, [("end", None), ("wake", "failed"), ("wake", "sent")])
         self.assertFalse((self.state / f"run-and-wake/jobs/{job}.lock").exists())

@@ -50,8 +50,15 @@ def git(*args, check=True, cwd=None, index=None):
     return result.stdout.strip()
 
 
+_TOPLEVELS = {}   # working folder -> the top of its repository, asked of git once (a run asks 20 to 100 times, always from the same folder)
+
+
 def repo():
-    return Path(git("rev-parse", "--show-toplevel"))
+    here = os.getcwd()
+    top = _TOPLEVELS.get(here)
+    if top is None:   # a folder that is not in a repository raises, and is asked again next time
+        top = _TOPLEVELS[here] = Path(git("rev-parse", "--show-toplevel"))
+    return top
 
 
 def climbs_dir():

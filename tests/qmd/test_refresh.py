@@ -6,6 +6,7 @@ and runs the job in the FOREGROUND like the real one (so signal timing is realis
 delete the embedding model first (cache eviction while waiting). QMD_REFRESH_SCRIPT points the suite at a mutated copy.
 The real gate is exercised by hand (PR body), not here.
 """
+import concurrent.futures
 import fcntl
 import json
 import os
@@ -704,42 +705,51 @@ class SignalTest(Base):
                     (self.e.fake / n).unlink(missing_ok=True)
                 self.e.stamp.unlink(missing_ok=True)
 
-    def job_pids(self):
+    def job_pids(self, e=None):
         """Every process of the job a test started, whatever its parent or process group: the ones whose environment carries this test's FAKE folder.
         procscan reads /proc/PID/environ; on macOS, where there is no /proc, it reads the `ps eww` line the test read before."""
-        return procscan.with_environment("FAKE=%s" % self.e.fake)
+        return procscan.with_environment("FAKE=%s" % (e or self.e).fake)
 
-    def kill_leftover_job(self):
+    def kill_leftover_job(self, e=None):
         """Clears what a failed subtest left of the job: a TERM-deaf process holds the lock and the pipes for the rest of its 60 s, and every later
         subtest would then fail on it (a busy lock, exit 75, and a survivor) instead of on its own account. It kills every process of the job, the
         TERM-deaf sleep it started too, and returns when none is left. It runs after a subtest's assertions, so it cannot make one pass, and it
         asserts nothing: it runs in a `finally`, where a failed assertion would hide the one that is being raised. A job it could not clear fails
         the next run's lock check."""
         def clear():
-            for pid in self.job_pids():
+            for pid in self.job_pids(e):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            return not self.job_pids()
+            return not self.job_pids(e)
         until(clear, 5)
 
     def test_a_signal_at_any_moment_of_startup_leaves_nothing_running(self):
-        for delay in (0, 0.02, 0.05, 0.1, 0.2, 0.4):
+        # One Env (one fake folder, one lock) per delay, the six run side by side: each waits out a 1 s grace for a TERM-deaf job, and one after
+        # another those seconds were most of this suite's wall. The checks run here, one subtest each, after all six are done.
+        delays = (0, 0.02, 0.05, 0.1, 0.2, 0.4)
+        envs = [self.make() for _ in delays]
+
+        def stopped(e, delay):
+            try:
+                p = e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True)
+                time.sleep(delay)
+                p.send_signal(signal.SIGTERM)
+                p.wait(timeout=30)   # the wrapper's exit, not the end of its pipes: a survivor that holds them must fail the assertion below, not a timeout
+                gone = until(lambda: not self.job_pids(e), 8)
+                return p.returncode, gone, self.job_pids(e), e.run()
+            finally:
+                self.kill_leftover_job(e)   # a failed subtest leaves nothing running behind it
+
+        with concurrent.futures.ThreadPoolExecutor(len(delays)) as pool:
+            results = [pool.submit(stopped, e, d) for e, d in zip(envs, delays)]
+        for delay, e, result in zip(delays, envs, results):
             with self.subTest(delay=delay):
-                try:
-                    p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True)
-                    time.sleep(delay)
-                    p.send_signal(signal.SIGTERM)
-                    p.wait(timeout=30)   # the wrapper's exit, not the end of its pipes: a survivor that holds them must fail the assertion below, not a timeout
-                    self.assertIn(p.returncode, (143, -signal.SIGTERM))
-                    self.assertTrue(until(lambda: not self.job_pids(), 8), "a job process survived: %s" % self.job_pids())
-                    self.assertEqual(self.e.run(), 0, "the lock is free again")
-                    for n in ("calls", "qmd.pid"):
-                        (self.e.fake / n).unlink(missing_ok=True)
-                    self.e.stamp.unlink(missing_ok=True)
-                finally:
-                    self.kill_leftover_job()   # after the assertions: a failed subtest leaves nothing running for the next one
+                code, gone, left, rerun = result.result()
+                self.assertIn(code, (143, -signal.SIGTERM))
+                self.assertTrue(gone, "a job process survived: %s" % left)
+                self.assertEqual(rerun, 0, "the lock is free again")
 
     def test_a_ps_that_lists_nothing_does_not_end_the_stop_before_the_kill(self):
         """The stop asks ps whether the job still runs. A ps that failed (no fork to run it, a signal) lists nothing, which read as "nothing runs":

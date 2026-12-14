@@ -96,7 +96,10 @@ class World:
                "AGENT_HARNESS_GENERATED_ROOT": str(self.tmp / "generated"), "AGENT_HARNESS_ADAPTERS_ROOT": str(self.tmp / "adapters"),
                "AGENT_HARNESS_EXTERNAL_ROOT": str(self.tmp / "external"), "AGENT_HARNESS_APPLY_CLAUDE_MCP": "0",
                "PI_MCP_LAZY_LIST": str(self.list), "PI_MCP_LAZY_BIN": str(self.bin), "FAKE_LOG": str(self.log),
-               "FAKE_REFRESH_FAIL": fail}
+               "FAKE_REFRESH_FAIL": fail,
+               # Where this machine keeps compiled Python: without it each of the script's python3 starts compiles json, re and the rest again on a
+               # machine whose stdlib has no bytecode (kgate: about 0.28 s of CPU a start, against 0.06 s with it).
+               **{k: os.environ[k] for k in ("PYTHONPYCACHEPREFIX",) if k in os.environ}}
         env.update(extra or {})
         return subprocess.run(["sh", str(self.script), *harnesses], capture_output=True, text=True, env=env, timeout=120)
 

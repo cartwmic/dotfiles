@@ -153,7 +153,7 @@ class Fixture(unittest.TestCase):
     def run_tool(self, *argv, **env):
         merged = {**os.environ, "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "FAKE_GH_STATE": str(self.state_path),
                   "HOME": str(self.home), "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_CANONICAL_ROOT": str(self.dir / "deployed"), **env}
-        return inproc.run(self.script, *argv, env=merged)  # a real start the first time, in process after (tests/support/inproc.py)
+        return inproc.run(self.script, *argv, env=merged, command="import_release_skills_with_test_bundles")  # one real start for the command (each test writes its own copy of the same text), in process after (tests/support/inproc.py)
 
     def do_import(self, *flags, tag="v1.0.0"):
         return self.run_tool("import", tag, "--source", str(self.source), *flags)

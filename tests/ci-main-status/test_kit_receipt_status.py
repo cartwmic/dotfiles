@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 
 from test_ci_main_status import SCRIPT
-from test_kit_receipt import KIT, PR, SUITE, KitReceipt
+import test_kit_receipt as _kit  # the module, not the class: a class imported by name is also found in this module and its tests run twice
+from test_kit_receipt import KIT, PR, SUITE
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
@@ -18,7 +19,7 @@ from old_suite import pruned  # noqa: E402
 FLOOR = "sh -c 'npm ci && sh scripts/node-floor-suite.sh'"
 
 
-class KitReceiptStatuses(KitReceipt):
+class KitReceiptStatuses(_kit.KitReceipt):
     def posts(self):
         """The statuses the script asked gh to post: (context, state, description, api path) of each, read by the name of each -f field, not its place."""
         out = []

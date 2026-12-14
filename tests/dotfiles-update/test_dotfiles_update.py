@@ -643,19 +643,20 @@ class DotfilesUpdate(unittest.TestCase):
     # --- issue 1057: how many times dotfiles-update starts chezmoi must not grow with the size of the source ---
 
     def counted_update(self, *args):
-        """Run dotfiles-update with a `chezmoi` stub first on PATH that records each call's arguments (one JSON line) and runs the real one.
+        """Run dotfiles-update with a `chezmoi` stub first on PATH that records each call's arguments (one line) and runs the real one.
         Returns (the result, [argument list of each chezmoi start])."""
         stub_dir = self.tmp / "stub-bin"
         stub_dir.mkdir(exist_ok=True)
         log = self.tmp / "chezmoi-calls.jsonl"
         log.unlink(missing_ok=True)
         stub = stub_dir / "chezmoi"
-        stub.write_text('#!%s\nimport json, os, sys\nwith open(%r, "a") as f:\n    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-                        'os.execv(%r, [%r] + sys.argv[1:])\n' % (sys.executable, str(log), shutil.which("chezmoi"), shutil.which("chezmoi")))
+        # A shell stub, not a Python one: a Python start per chezmoi call cost more than the chezmoi it counted. Each call is one line, its arguments joined by the
+        # unit separator (\x1f), which no argument holds.
+        stub.write_text("#!/bin/sh\nprintf '%%s\\037' \"$@\" >> '%s'\nprintf '\\n' >> '%s'\nexec '%s' \"$@\"\n" % (log, log, shutil.which("chezmoi")))
         stub.chmod(0o755)
         env = dict(self.env, PATH="%s:%s" % (stub_dir, os.environ["PATH"]))
         r = subprocess.run([sys.executable, str(SCRIPT), "--no-pull", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=180)
-        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        calls = [line.split("\x1f")[:-1] for line in log.read_text().split("\n")[:-1]] if log.exists() else []
         return r, calls
 
     def add_archive_external(self, files):

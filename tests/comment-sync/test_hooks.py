@@ -35,17 +35,23 @@ class HookBase(Base):
         if old_suite.OLD:
             self.bin.write_text('#!/bin/sh\nexec %s -I %s "$@"\n' % (sys.executable, SCRIPT))
         else:
-            # Python wrapper so inproc._children runs check/ack in-process while check-all (which calls os._exit) stays a real subprocess.
+            # Python wrapper so inproc._children runs check, ack and check-all in-process. check-all ends with os._exit, which would end this process, so the
+            # wrapper makes it an exit that raises SystemExit and puts it back after. It reaches os._exit by getattr: inproc runs a child in-process only
+            # when its text names no process-only call, and this wrapper takes care of that one.
             self.bin.write_text(
                 "#!%s\n"
-                "import runpy, subprocess, sys\n"
+                "import os, runpy, sys\n"
                 "SCRIPT = %r\n"
-                "if len(sys.argv) > 1 and sys.argv[1] == 'check-all':\n"
-                "    r = subprocess.run([sys.executable, '-I', SCRIPT, *sys.argv[1:]], capture_output=True)\n"
-                "    sys.stdout.buffer.write(r.stdout)\n"
-                "    sys.stderr.buffer.write(r.stderr)\n"
-                "    raise SystemExit(r.returncode)\n"
                 "sys.argv = [SCRIPT, *sys.argv[1:]]\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'check-all':\n"
+                "    hard_exit = getattr(os, '_exit')\n"
+                "    def leave(code):\n"
+                "        raise SystemExit(code)\n"
+                "    setattr(os, '_exit', leave)\n"
+                "    try:\n"
+                "        runpy.run_path(SCRIPT, run_name='__main__')\n"
+                "    finally:\n"
+                "        setattr(os, '_exit', hard_exit)\n"
                 "runpy.run_path(SCRIPT, run_name='__main__')\n" % (sys.executable, str(SCRIPT))
             )
         self.bin.chmod(0o755)

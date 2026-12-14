@@ -17,7 +17,8 @@ from pathlib import Path
 
 import test_bash_rules as base
 import hooks_render
-from test_gh_surface import HOLES, ROWS, STAY_ALLOWED, Skills
+import test_gh_surface
+from test_gh_surface import HOLES, ROWS, STAY_ALLOWED
 
 HOOKS = hooks_render.hooks_dir("personal")  # the personal render: the profile this file tests
 COMMANDS = {row[0]: row[1] for row in ROWS}
@@ -151,8 +152,8 @@ class Hook(unittest.TestCase):
 
     def test_every_gh_command_in_the_two_review_skills_passes(self):
         seen = []
-        for name in Skills.SKILLS:
-            for text in Skills.commands((base.ROOT / name).read_text()):
+        for name in test_gh_surface.Skills.SKILLS:
+            for text in test_gh_surface.Skills.commands((base.ROOT / name).read_text()):
                 for cmd in base.bash_rules.Walk(text).cmds:
                     if base.bash_rules._base(cmd.words[0]) == "gh":
                         command = shlex.join(cmd.words)

@@ -322,8 +322,9 @@ FAKE_REFRESH = r"""#!/bin/sh
 printf '%s\n' "$@" > "$FAKE/args"
 echo $$ > "$FAKE/pid"
 if [ -n "${FAKE_TERM_WAIT:-}" ]; then
-  trap 'echo term >> "$FAKE/signals"; exit 143' TERM
-  sleep 30 & wait
+  trap 'echo term >> "$FAKE/signals"; kill "$nap" 2>/dev/null; exit 143' TERM   # its sleep ends with it: left behind it holds the output pipe, and the runner waits 5 s for the pipe
+  sleep 30 & nap=$!
+  wait
 fi
 [ -z "${FAKE_LEAVE_CHILD:-}" ] || { sleep 600 & echo $! > "$FAKE/leftover.pid"; }   # never ends by itself
 cat "$FAKE/out" 2>/dev/null

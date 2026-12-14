@@ -90,10 +90,13 @@ class SourceTreeTest(unittest.TestCase):
     def test_ci_macos_job_puts_the_offline_chezmoi_first_on_path_before_its_first_suite(self):
         """The macOS job (`mise-tests`) runs suites that run chezmoi too (agent-events, pnpm-store, agent-docker, ...): the guard must be on PATH there as well (dotfiles#827)."""
         text = (source_tree.REPO / ".github/workflows/ci.yml").read_text()
-        job = text[text.index("\n  mise-tests:\n"):]  # the last job in the file
+        start = text.index("\n  mise-tests:\n")
+        end = re.search(r"\n  [a-z0-9-]+:\n", text[start + 1:])   # the next job's key, so a job added after this one cannot leak into the slice
+        job = text[start:start + 1 + end.start()] if end else text[start:]
         self.assertIn('echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"', job)
         guard_at = job.index('echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"')
-        self.assertLess(guard_at, job.index("python3 -m unittest"), "the guard must be on PATH before the first suite starts")
+        first_suite = min(job.index(s) for s in ("python3 -m unittest", "scripts/unittest-ids.py") if s in job)  # a pool line is either form
+        self.assertLess(guard_at, first_suite, "the guard must be on PATH before the first suite starts")
         self.assertLess(job.index("scripts/ci-install-tool.sh chezmoi"), guard_at, "chezmoi is installed first, so the guard's PATH entry comes before it")
 
     def test_the_offline_chezmoi_linked_into_a_folder_of_its_own_still_finds_the_real_one_and_still_refuses(self):

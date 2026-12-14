@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402  (the cover and golden-effects scripts, after their first real start, run in this process: tests/support/inproc.py)
 PAR = REPO / "scripts/mise-tests-par.py"
 COVER = REPO / "scripts/mise-tests-cover.py"
 GOLDEN = REPO / "scripts/golden-effects.py"
@@ -20,6 +22,18 @@ GOLDEN = REPO / "scripts/golden-effects.py"
 # The fixture ci.yml's commands, built from parts: written out whole, they would read as documented single-file test runs to the
 # repo's scan of tracked files (tests/agent-kill-guard/test_bash_rules.py).
 DISCOVER = " ".join(["python3", "-m", "unittest", "discover"])
+
+
+_STARTED = set()
+
+
+def run_once_real(argv, cwd=None):
+    """The script as `run` starts it, but only its first call (per script name) is a started process; the later ones run in this process."""
+    name = Path(argv[0]).name
+    if name in _STARTED:
+        return inproc.run_script(argv[0], *argv[1:], cwd=cwd, isolated=False)
+    _STARTED.add(name)
+    return run(argv, cwd=cwd)
 
 
 def run(argv, stdin="", cwd=None):
@@ -101,7 +115,7 @@ class CoverTest(unittest.TestCase):
         (self.root / ".github/workflows/ci.yml").write_text(
             "jobs:\n  mise-tests:\n    steps:\n      - run: |\n          python3 scripts/mise-tests-par.py <<'EOF'\n"
             + "".join("          %s\n" % c for c in pool) + "          EOF\n")
-        return run([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
+        return run_once_real([self.root / "scripts/mise-tests-cover.py"], cwd=self.root)
 
     def test_a_pool_that_runs_every_test_once_passes(self):
         r = self.cover(self.POOL)
@@ -148,16 +162,16 @@ class GoldenEffectsTest(unittest.TestCase):
 
     def test_merge_then_check_of_the_same_capture_is_ok(self):
         self.capture(self.RECS)
-        r = run([GOLDEN, "merge", self.cap, self.gold])
+        r = run_once_real([GOLDEN, "merge", self.cap, self.gold])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(sorted(p.name for p in self.gold.glob("*.jsonl")), ["work-mac.jsonl", "work-mode.jsonl"])
-        r = run([GOLDEN, "check", self.cap, self.gold])
+        r = run_once_real([GOLDEN, "check", self.cap, self.gold])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("GOLDEN ok families=work-mac,work-mode records=3", r.stdout)
 
     def test_a_changed_field_a_changed_command_and_a_missing_record_each_fail(self):
         self.capture(self.RECS)
-        run([GOLDEN, "merge", self.cap, self.gold])
+        run_once_real([GOLDEN, "merge", self.cap, self.gold])
         extra = {"family": "work-mac", "test": "t.A.test_z", "n": 0, "rc": 0, "stdout": "", "git": []}
         new_family = dict(extra, family="work-new")
         for change, expect in (({"stdout": "ok \n"}, "field stdout"), ({"git": [["git", "status", "-s"]]}, "field git item 0"),
@@ -170,7 +184,7 @@ class GoldenEffectsTest(unittest.TestCase):
             else:
                 recs[0].update(change)
             self.capture(recs)
-            r = run([GOLDEN, "check", self.cap, self.gold])
+            r = run_once_real([GOLDEN, "check", self.cap, self.gold])
             self.assertEqual(r.returncode, 1, (change, r.stdout))
             self.assertIn(expect, r.stdout)
             self.assertIn("GOLDEN DIFF records=1 of 3 differ", r.stdout)

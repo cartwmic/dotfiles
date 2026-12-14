@@ -41,13 +41,17 @@ class UnrelatedMerge(base.Fixture):
     PR 7 is the waiting pull request: head on branch `other`, its own run 5 green, it changes only `docs/notes.md`."""
     WF = "cartwmic/dotfiles|ci.yml"
 
+    @classmethod
+    def starting_repo(cls, src):
+        git(src, "switch", "-q", "-c", "other", base.template_repo()[1]["c2"])
+        head = commit(src, "docs only")
+        git(src, "switch", "-q", "main")
+        return {"head": head}
+
     def setUp(self):
         super().setUp()
         self.env["CI_MAIN_STATUS_SINCE"] = self.c2
         self.red = self.c3
-        git(self.src, "switch", "-q", "-c", "other", self.c2)
-        self.head = commit(self.src, "docs only")
-        git(self.src, "switch", "-q", "main")
         self.logs = {"2": FAIL_PROFILES}
         self.commit_files = {self.red: ["scripts/the-thing.py", "tests/profiles/test_x.py"]}
         self.runs = {self.WF: [run(2, self.red, "failure", age=5), run(1, self.c2, "success", age=1),
