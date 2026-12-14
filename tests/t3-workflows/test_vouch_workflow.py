@@ -263,12 +263,13 @@ const cp = require('node:child_process');
 const realExecFileSync = cp.execFileSync;
 const realSpawnSync = cp.spawnSync;
 let reqFd = null, respFd = null;
-function callVouchHelper(args) {
+const scriptWarm = require(tsLoaderPath).inprocState.vouchScripts;   // per worker, not per scenario: node_worker keeps this module cached, so the first call of each script is the only real launch in the worker
+function callVouchHelper(args, extra) {
   if (reqFd === null) {
     reqFd = fs.openSync(sc.vouchReqFifo, fs.constants.O_RDWR);
     respFd = fs.openSync(sc.vouchRespFifo, fs.constants.O_RDWR);
   }
-  fs.writeSync(reqFd, JSON.stringify({ argv: args, env: { ...process.env } }) + '\n');
+  fs.writeSync(reqFd, JSON.stringify({ argv: args, env: { ...process.env }, ...(extra || {}) }) + '\n');
   const chunks = [];
   const buf = Buffer.alloc(65536);
   while (true) {
@@ -290,6 +291,24 @@ if (sc.vouchReqFifo && sc.vouchRespFifo) {
         throw err;
       }
       return ans.stdout;
+    }
+    // check_verdict.py and repair_scope.py (python3 -I <script> ...), synchronous, with a utf8 result and no input, cwd or env of its own: the first call per
+    // worker launches for real; later calls run in vouch_helper.py under the caller's env and cwd. Anything else stays a real launch.
+    const scriptName = cmd === 'python3' && Array.isArray(args) && args[0] === '-I' && typeof args[1] === 'string' ? require('node:path').basename(args[1]) : '';
+    if (['check_verdict.py', 'repair_scope.py'].includes(scriptName) && opts && opts.encoding === 'utf8' && opts.input === undefined && opts.cwd === undefined &&
+        opts.env === undefined && (opts.timeout === undefined || opts.timeout >= 1000)) {
+      if (scriptWarm.has(scriptName)) {
+        const ans = callVouchHelper(args.slice(2), { script: args[1], cwd: process.cwd() });
+        if (!ans.fallback) {
+          if (ans.status !== 0) {
+            const err = new Error(`Command failed: ${cmd} ${args.join(' ')}\n${ans.stderr}`);
+            err.status = ans.status; err.stdout = ans.stdout; err.stderr = ans.stderr;
+            throw err;
+          }
+          return ans.stdout;
+        }
+      }
+      scriptWarm.add(scriptName);
     }
     return realExecFileSync.apply(this, arguments);
   };
@@ -1155,8 +1174,12 @@ class VouchConverges(unittest.TestCase):
 
     def test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow(self):
         # Proof a on the real recorded reports (kept outside the repo, which is public): one report from each set goes through the real vouch entry point.
-        home = Path(os.path.expanduser("~" + (os.environ.get("USER") or "")))  # HOME is a scratch folder in the suites: ~user is the real home
-        work = home / ".local/share/coordinator-workspace"
+        # In public fixture mode (VOUCH_FIXTURE_PUBLIC=1) the same two relative paths come from the checked-in fixture root, and no home path is read.
+        if FIXTURE_PUBLIC:
+            work = public_recorded_root(self)
+        else:
+            home = Path(os.path.expanduser("~" + (os.environ.get("USER") or "")))  # HOME is a scratch folder in the suites: ~user is the real home
+            work = home / ".local/share/coordinator-workspace"
         picks = []
         for rel in ("ci-speed-investigation/vouch-out/r1/checks", "dotfiles-gardening/vouch-out-pr/r2/checks"):
             for report in sorted((work / rel).glob("*-r*.md")):
@@ -1165,6 +1188,8 @@ class VouchConverges(unittest.TestCase):
                     picks.append((report, items))
                     break
         if not picks:
+            if FIXTURE_PUBLIC:
+                self.fail(f"no usable public fixture report under {work}: the change path never skips these")
             self.skipTest("the recorded vouch reports are not on this machine")
         self.assertEqual(len(picks), 2, "both the recorded ci-speed and the PR-triage reports must be found, not one")
         for report, items in picks:
@@ -1427,7 +1452,7 @@ def evidence(out, proof, before):
     if not root:
         return
     import difflib
-    dest = Path(root) / proof
+    dest = Path(root) / (f"public-fixture-{proof}" if FIXTURE_PUBLIC else proof)  # public-mode evidence is labelled, never filed as historical
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "file.diff").write_text("".join(difflib.unified_diff(before.splitlines(True), out["finalText"].splitlines(True), "before", "after")))
     (dest / "repair-row.json").write_text(json.dumps([r for r in out["rows"] if r["stage"] == "repair"], indent=1))
@@ -1676,7 +1701,23 @@ class VouchScopedRepair(unittest.TestCase):
         self.assertIn("name: BETA", out["finalText"])  # scope never rewrote the file
 
 
-RECORDED_ROOT = Path(os.environ.get("VOUCH_RECORDED_ROOT") or os.path.expanduser("~" + (os.environ.get("USER") or "")) + "/.local/share/coordinator-workspace")
+# Public fixture mode (set by scripts/ci-par.py on the change path, decision #5996): the recorded inputs come only from the checked-in fixture root.
+FIXTURE_PUBLIC = os.environ.get("VOUCH_FIXTURE_PUBLIC") == "1"
+FIXTURE_ROOT = (Path(__file__).resolve().parent / "fixtures" / "vouch-public").resolve()
+
+
+def public_recorded_root(test):
+    """The checked-in fixture root, from VOUCH_RECORDED_ROOT, and nothing else. Missing, empty, not a folder or outside the fixture root fails the test (never skips, never a home fallback)."""
+    raw = os.environ.get("VOUCH_RECORDED_ROOT") or ""
+    if not raw:
+        test.fail("VOUCH_FIXTURE_PUBLIC=1 needs VOUCH_RECORDED_ROOT set to the public fixture root")
+    root = Path(raw).resolve()
+    if not root.is_dir() or (root != FIXTURE_ROOT and FIXTURE_ROOT not in root.parents):
+        test.fail(f"VOUCH_RECORDED_ROOT {root} is not an existing folder inside {FIXTURE_ROOT}")
+    return root
+
+
+RECORDED_ROOT = None if FIXTURE_PUBLIC else Path(os.environ.get("VOUCH_RECORDED_ROOT") or os.path.expanduser("~" + (os.environ.get("USER") or "")) + "/.local/share/coordinator-workspace")
 
 
 class VouchRecordedRepair(unittest.TestCase):
@@ -1688,8 +1729,10 @@ class VouchRecordedRepair(unittest.TestCase):
 
     def recorded(self, which, checks, payload=None, edits=None, name="rec"):
         rel, fname, rd = which
-        base = RECORDED_ROOT / rel
+        base = (public_recorded_root(self) if FIXTURE_PUBLIC else RECORDED_ROOT) / rel
         if not (base / fname).is_file():
+            if FIXTURE_PUBLIC:
+                self.fail(f"the public fixture round {base} is missing {fname}: the change path never skips these")
             if os.environ.get("VOUCH_RECORDED_REQUIRED") == "1":
                 self.fail(f"the recorded round {base} is required and is not here")
             self.skipTest("the recorded vouch round is not on this machine")

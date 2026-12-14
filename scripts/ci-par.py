@@ -124,6 +124,93 @@ MEASURED_SECONDS = {
 }
 
 
+# Per-class case seconds for the two CLASS_SPLIT files, from the four-CPU step-a receipt (721279c2d207, kgate job 20261214T195647Z-3a844a; the
+# sum of each class's case durations). These weights only set the order of the class jobs. A class it does not list counts as the mean of those it lists.
+MEASURED_CLASS_SECONDS = {
+    "test_t3_workflows.T3WorkflowsTests": 130.524,
+    "test_vouch_workflow.VouchSecondRead": 73.773,
+    "test_vouch_workflow.VouchFast": 52.285,
+    "test_vouch_workflow.VouchScopedRepair": 39.948,
+    "test_vouch_workflow.VouchConverges": 28.863,
+    "test_t3_workflows.ChangeAdoptTests": 23.805,
+    "test_vouch_workflow.VouchWorkflow": 14.515,
+    "test_t3_workflows.ChangeDispatchProofTest": 13.636,
+    "test_t3_workflows.ChangeOwnerGapsTests": 12.999,
+    "test_t3_workflows.SuiteReceiptTests": 9.679,
+    "test_t3_workflows.ChangeRepairNoteTests": 6.817,
+    "test_vouch_workflow.VouchHarnessMatrixTest": 2.096,
+    "test_vouch_workflow.VouchProjectCheck": 0.624,
+    "test_vouch_workflow.VouchRecordedRepair": 0.002,  # skipped in step-a (no recorded inputs there); the public fixtures now run it
+}
+
+
+# The change path (scripts/ci-suite tests/t3-workflows, decision #5996): the one live opt-in notice is left out, and the six recorded-input Vouch
+# tests run on the labelled public fixtures under FIXTURE_ROOT. Nothing else is selected differently.
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIXTURE_ROOT = os.path.join(REPO, "tests", "t3-workflows", "fixtures", "vouch-public")
+EXCLUDED_LIVE = "test_vouch_workflow.VouchConverges.test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread"
+PUBLIC_FIXTURE_IDS = (
+    "test_vouch_workflow.VouchConverges.test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow",
+    "test_vouch_workflow.VouchRecordedRepair.test_a_the_recorded_pr_triage_precision_and_facts_reports_apply_three_send_facts_two_and_skip_the_conflict_loser",
+    "test_vouch_workflow.VouchRecordedRepair.test_a_the_recorded_pr_triage_precision_report_is_applied_by_code_on_line_59_and_no_repairer_starts",
+    "test_vouch_workflow.VouchRecordedRepair.test_b_the_recorded_pr_triage_recall_report_reaches_the_repairer_with_its_words_and_code_applies_nothing",
+    "test_vouch_workflow.VouchRecordedRepair.test_c_the_recorded_requirements_round_puts_back_an_edit_on_an_uncited_line",
+    "test_vouch_workflow.VouchRecordedRepair.test_the_recorded_requirements_round_applies_nine_by_code_sends_seven_and_lists_five_recall_items_with_no_anchor",
+)
+
+
+CLASS_SPLIT = ("test_vouch_workflow.py", "test_t3_workflows.py")   # change path: each of these files is one job per class, so no one job runs longer than its class
+
+
+def change_path_jobs(d, files):
+    """The change path's jobs, heaviest first: one per file, or for a CLASS_SPLIT file one per class (the owner part of each id). A file job weighs
+    MEASURED_SECONDS, a class job MEASURED_CLASS_SECONDS (unlisted: the mean of its table). Returns {SUITE:FILE or SUITE:FILE#Class: [ids]}; every listed id is in exactly one job."""
+    seconds = MEASURED_SECONDS[d]
+    mean = sum(seconds.values()) / len(seconds)
+    class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
+    weighed = []   # (weight, name, ids)
+    for spec in module_specs(d):
+        f = spec.split(":", 1)[1]
+        ids = files.get(f, [])
+        if f not in CLASS_SPLIT:
+            weighed.append((seconds.get(f, mean), spec, ids))
+            continue
+        owners = {}
+        for t in ids:
+            owners.setdefault(t.rsplit(".", 1)[0], []).append(t)
+        for owner, owner_ids in owners.items():
+            weighed.append((MEASURED_CLASS_SECONDS.get(owner, class_mean), f"{spec}#{owner.split('.', 1)[-1]}", owner_ids))
+    return {name: ids for _, name, ids in sorted(weighed, key=lambda w: (-w[0], w[1]))}
+
+
+def change_path_listing(d):
+    """Before anything runs: clear the VOUCH_* environment, set the public-fixture environment, list every id in d, and leave out the one live
+    opt-in notice (it must be found exactly once). Returns ({FILE: ids}, {SUITE:FILE: idfile}) with one id file for each test*.py in d, empty or not."""
+    for k in [k for k in os.environ if k.startswith("VOUCH_")]:
+        del os.environ[k]
+    os.environ["VOUCH_FIXTURE_PUBLIC"] = "1"
+    os.environ["VOUCH_RECORDED_ROOT"] = FIXTURE_ROOT
+    files = module_ids(d)
+    if sum(ids.count(EXCLUDED_LIVE) for ids in files.values()) != 1:
+        raise RuntimeError(f"the excluded live notice must be found exactly once in {d}")
+    for ids in files.values():
+        if EXCLUDED_LIVE in ids:
+            ids.remove(EXCLUDED_LIVE)
+    missing = [t for t in PUBLIC_FIXTURE_IDS if not any(t in ids for ids in files.values())]
+    if missing:
+        raise RuntimeError(f"the public fixture ids are not in the listing: {missing}")
+    idir = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"ci-par-ids-{os.getpid()}")
+    os.makedirs(idir, exist_ok=True)
+    idfiles = {}
+    jobs = change_path_jobs(d, files)
+    for n, (spec, ids) in enumerate(jobs.items()):
+        path = os.path.join(idir, f"{n}.ids")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(t + "\n" for t in ids))
+        idfiles[spec] = path
+    return {d: files}, idfiles, idir, jobs
+
+
 def module_specs(d):
     """`d:FILE` for each test*.py in d, heaviest first by MEASURED_SECONDS, ties by name. A file it does not list counts as the mean of those it lists."""
     seconds = MEASURED_SECONDS[d]
@@ -199,8 +286,11 @@ def main():
     ap.add_argument("--shards", nargs=2, metavar=("N", "DIR"))
     ap.add_argument("--hold", action="append", default=[], metavar="ID")
     ap.add_argument("--hold-file", metavar="FILE")
+    ap.add_argument("--change-path", action="store_true", help="the change path: tests/t3-workflows alone, selected as decision #5996 sets it")
     ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
     args = ap.parse_args()
+    if args.change_path and (args.suites != ["tests/t3-workflows"] or args.per_test or args.split or args.shards or args.hold or args.hold_file):
+        ap.error("--change-path takes exactly one suite, tests/t3-workflows, and no other option")
     if args.hold_file:
         try:
             args.hold += [line.strip() for line in open(args.hold_file) if line.strip()]
@@ -214,11 +304,46 @@ def main():
         ap.error("--shards N must be a positive integer")
 
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
+    change = args.change_path
+    change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
+    if change:
+        try:
+            change_expect, change_idfiles, change_idir, change_spec_ids = change_path_listing(args.suites[0])
+        except RuntimeError as e:
+            print(f"FAILED (change path selection: {e})")
+            return 1
+        print(f"Excluded {EXCLUDED_LIVE}", flush=True)
+        for tid in PUBLIC_FIXTURE_IDS:
+            print(f"public-fixture {tid}", flush=True)
+    change_d = args.suites[0] if change else None
+    failures = []   # (name, secs, output) for work that never started
+    full_expect, full_idfiles, full_idir, listed_failed = {}, {}, None, set()   # full mode: a measured suite's {FILE: ids} from one listing, and id files for its whole-class jobs
     measured = {}   # a measured suite's directory -> its SUITE:FILE specs, heaviest first
     expanded = []
     for spec in args.suites:
         if spec in MEASURED_SECONDS:
-            measured[spec] = module_specs(spec)
+            if change:
+                measured[spec] = list(change_idfiles)
+            else:   # full mode: one listing, made before the jobs are cut (a whole-class job needs its ids); CLASS_SPLIT files run one job per class, the others stay one job per file
+                try:
+                    full_expect[spec] = module_ids(spec)
+                except RuntimeError as e:
+                    failures.append((spec, 0.0, str(e)))
+                    listed_failed.add(spec)
+                    measured[spec] = module_specs(spec)
+                else:
+                    jobs = change_path_jobs(spec, full_expect[spec])
+                    measured[spec] = list(jobs)
+                    for name, job_ids in jobs.items():
+                        if name.split(":", 1)[1].split("#")[0] in CLASS_SPLIT:
+                            if not full_idir:
+                                full_idir = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"ci-par-ids-{os.getpid()}")
+                                os.makedirs(full_idir, exist_ok=True)
+                            path = os.path.join(full_idir, f"{len(full_idfiles)}.ids")
+                            with open(path, "w", encoding="utf-8") as fh:
+                                fh.write("".join(t + "\n" for t in job_ids))
+                            full_idfiles[name] = path
+                            change_spec_ids[name] = job_ids
             expanded += measured[spec]
         else:
             expanded.append(spec)
@@ -226,10 +351,10 @@ def main():
     group_of = {m: d for d, specs in measured.items() for m in specs}   # each file's spec -> its suite directory
     expect = {}   # a measured suite's directory -> {FILE: tests its listing finds}
     spans = {}   # a measured suite's directory -> (first file's start, last file's end), time.monotonic()
-    failures = []   # (name, secs, output) for work that never started
     test_count = 0
     start = time.monotonic()
     results = []   # (name, rc, output, secs)
+    events_by_spec = {}   # a change-path spec -> [[id, outcome]] the child reported, one per id it ran
     with cf.ThreadPoolExecutor(TEST_PROCESSES) as tests_pool, cf.ThreadPoolExecutor(SUITE_PROCESSES) as suite_pool, cf.ThreadPoolExecutor(1) as suites_pool:
         pending = {}
 
@@ -242,7 +367,8 @@ def main():
         if args.suites:   # one process forks each suite from an interpreter that has imported unittest (scripts/ci-par-suites.py), SUITE_PROCESSES at a time
             # started first: it needs no listing, so it runs while the directories below are listed
             packed = [f"--packed={d}" for d in measured]
-            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *args.suites],
+            ids = [f"--ids={spec}={path}" for spec, path in {**change_idfiles, **full_idfiles}.items()]   # the change path runs each listed job's ids by name; full mode does so for its whole-class jobs
+            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *ids, *args.suites],
                    None, "suites", None)
         # Each directory's jobs are forked from one process that finds the ids itself (scripts/ci-par-fork.py), so a directory's test modules are imported
         # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
@@ -274,7 +400,11 @@ def main():
                     part = ids[k::n]
                     if part:   # no ids would make unittest discover everything in DIR
                         submit(f"{d} [part {k + 1} of {n}]", [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
-        for d in measured:   # the listing each file's count is checked against: made after every job has started, so it delays none of them
+        expect.update(change_expect)
+        expect.update(full_expect)   # full mode's listing, made before the jobs were cut
+        for d in measured:   # the listing each file's count is checked against (a directory whose listing failed was reported above)
+            if d in expect or d in listed_failed:
+                continue
             try:
                 expect[d] = module_ids(d)
             except RuntimeError as e:
@@ -291,6 +421,7 @@ def main():
                     failures += [(spec, secs, f"the suite runner gave no result (exit {rc}):\n{out}") for spec in args.suites]   # a FAIL line per suite, as the gate reads them
                 else:
                     results += [(r["suite"], r["rc"], r["out"], r["secs"], group_of.get(r["suite"], r["suite"])) for r in records]
+                    events_by_spec.update({r["suite"]: r["events"] for r in records if "events" in r})
                     for r in records:
                         d = group_of.get(r["suite"])
                         if d:
@@ -315,7 +446,7 @@ def main():
     # record runs the tests the listing finds in its file.
     for d, specs in measured.items():
         if d in expect:
-            run_files = {spec.split(":", 1)[1] for spec in specs}
+            run_files = {spec.split(":", 1)[1].split("#")[0] for spec in specs}
             for f in sorted(set(expect[d]) - run_files):
                 failures.append((f"{d}:{f}", 0.0, f"not run: the listing finds {len(expect[d][f])} tests in {f}, and no job runs that file"))
     seen = {}
@@ -327,16 +458,38 @@ def main():
     for name, _, output, secs, group in results:
         if name in group_of and group in expect:
             f = name.split(":", 1)[1]
-            ids = expect[group].get(f, [])
+            ids = change_spec_ids[name] if name in change_spec_ids else expect[group].get(f, [])   # a whole-class job (either mode) has its own ids
             want, ran = len(ids), counts(output)[0]
             if ran != want:
                 failures.append((name, secs, f"incomplete: ran {ran} tests, expected {want} in {f}"))
 
+    want = [t for ids in change_expect.get(change_d, {}).values() for t in ids] if change else []
+    reconcile = []   # change path: each listed id must have exactly one event, and it must be a pass
+    if change:
+        got = {}
+        for spec in change_idfiles:
+            for tid, outcome in events_by_spec.get(spec, []):
+                got.setdefault(tid, []).append(outcome)
+        for tid in want:
+            outs = got.pop(tid, [])
+            if not outs:
+                reconcile.append(f"missing {tid}")
+            elif len(outs) > 1:
+                reconcile.append(f"repeated {len(outs)} times {tid}")
+            elif outs[0] != "ok":
+                reconcile.append(f"not passed ({outs[0]}) {tid}")
+        reconcile += [f"unexpected {tid}" for tid in got]
+
+    def shown(text):   # change path: a child's own lines are indented, so only this runner's summary starts at column one
+        return "\n".join("  " + line for line in text.splitlines()) if change else text
+
     for name, secs, output in failures:
-        print(f"FAIL {name} ({secs:.1f}s)\n{output}")
+        print(f"FAIL {name} ({secs:.1f}s)\n{shown(output)}")
     for name, rc, output, secs, _ in results:
         if rc:
-            print(f"FAIL {name} (exit {rc}, {secs:.1f}s)\n{output}")
+            print(f"FAIL {name} (exit {rc}, {secs:.1f}s)\n{shown(output)}")
+    for line in reconcile:
+        print(line)
     # Per-suite counts, so a run on another machine can be compared with this one: a pass that skips tests is not the same check.
     # Per-test ids are summed under their suite directory.
     totals = {}
@@ -348,12 +501,18 @@ def main():
     print("suite counts (ran, skipped):")
     for key in sorted(totals):
         print(f"  {key}: {totals[key][0]} ran, {totals[key][1]} skipped")
+    if not change:   # full mode: the identity of each skip that a job's event record reports (a job with no record shows only its count above)
+        for spec in sorted(events_by_spec):
+            for tid, outcome in events_by_spec[spec]:
+                if outcome == "skip":
+                    print(f"skipped {tid}")
     for d in measured:   # the measured suite's own time, whatever its place in the pool: its first file's start to its last file's end
         if d in spans:
             ran, skipped = totals[d]
-            print(f"{d}: elapsed {spans[d][1] - spans[d][0]:.1f}s from its first file to its last ({len(measured[d])} files, heaviest first, in the suite pool); "
+            files_n = len({s.split("#", 1)[0] for s in measured[d]})   # files, and the jobs they were cut into (a CLASS_SPLIT file is one job per class)
+            print(f"{d}: elapsed {spans[d][1] - spans[d][0]:.1f}s from its first file to its last ({files_n} files, {len(measured[d])} jobs, heaviest first, in the suite pool); "
                   f"tests {ran}, skips {skipped}")
-    failed = len(failures) + sum(1 for _, rc, _, _, _ in results if rc)
+    failed = len(failures) + sum(1 for _, rc, _, _, _ in results if rc) + (1 if reconcile else 0)
     serial = sum(r[3] for r in results)
     slowest = sorted(results, key=lambda r: r[3], reverse=True)[:3]
     print(f"ci-par: {n_suites} suites ({SUITE_PROCESSES} at a time), {test_count} per-test ids ({TEST_PROCESSES} at a time), "
@@ -361,6 +520,19 @@ def main():
     for job, secs, holders in HELD:
         print(f"HELD {job}: its output pipe stayed open {secs:.1f}s after it exited, held by: " + ("; ".join(holders) or "none found"))
     print("slowest: " + ", ".join(f"{name} {secs:.0f}s" for name, _, _, secs, _ in slowest))
+    for path in full_idfiles.values():
+        os.unlink(path)
+    if full_idir:
+        os.rmdir(full_idir)
+    if change:
+        for spec in change_idfiles.values():
+            os.unlink(spec)
+        os.rmdir(change_idir)
+        if failed:
+            print(f"FAILED (change path: {len(reconcile)} id problem(s) and {failed - (1 if reconcile else 0)} other failure(s), listed above)")
+        else:
+            print(f"Ran {len(want)} tests in {wall:.3f}s")
+            print("OK (skipped=0)")
     sys.stdout.flush()
     return 1 if failed else 0
 

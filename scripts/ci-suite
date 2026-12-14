@@ -27,4 +27,9 @@ CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
 PATH="$(pwd)/scripts/ci-offline:$PATH"
 export CI_OFFLINE_REAL_CHEZMOI PATH
 
+# The change path (decision #5996): exactly the one suite argument tests/t3-workflows. The mode comes from these arguments alone, never the environment.
+if [ "$#" -eq 1 ] && [ "$1" = "tests/t3-workflows" ]; then
+  exec python3 scripts/ci-par.py --change-path tests/t3-workflows
+fi
+
 exec python3 scripts/ci-par.py "$@"
