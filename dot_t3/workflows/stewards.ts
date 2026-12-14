@@ -2828,25 +2828,37 @@ function readPlanRepeatWindow(file: string, since: number): { rows: Record<strin
 // The open gates in open-items.json. `runs`: each gate's runId -> when it was first seen (ms; Infinity if unknown). Only a `kind: "gate"` record holds a run (Trust 2.2a): a card or a paused run never does. `owners`: each open record's ownerThread, for every kind but a paused run (L6: an item waiting on its owner is not stalled).
 // A file that is missing means no gate is open. A file that is there but cannot be read is an `error`, never "no gate open".
 function readOpenGates(file: string): { runs: Map<string, number>; owners: Set<string>; error: string } {
-  const out = { runs: new Map<string, number>(), owners: new Set<string>(), error: "" };
-  if (!fs.existsSync(file)) return out;
+  const runs = new Map<string, number>();
+  const owners = new Set<string>();
+  const isMap = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+  let data: unknown;
   try {
-    const oi = JSON.parse(fs.readFileSync(file, "utf8")) as { items?: Record<string, { kind?: unknown; runId?: unknown; ownerThread?: unknown; firstSeen?: unknown }> };
-    for (const v of Object.values(oi.items ?? {})) {
-      if (!v || v.kind === "paused-run") continue;
-      const owner = stripT3Prefix(v.ownerThread);
-      if (owner !== "") out.owners.add(owner);
-      if (v.kind !== "gate") continue;
-      if (typeof v.runId === "string" && v.runId !== "") {
-        const first = typeof v.firstSeen === "string" ? Date.parse(v.firstSeen) : NaN;
-        const at = Number.isFinite(first) ? first : Infinity;
-        out.runs.set(v.runId, Math.min(out.runs.get(v.runId) ?? Infinity, at));
-      }
-    }
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (err) {
-    out.error = String((err as Error).message ?? err).split("\n")[0];
+    // A parse error can include part of the input. Keep it out of notices.
+    const missing = (err as { code?: unknown })?.code === "ENOENT";
+    return { runs, owners, error: missing ? "" : err instanceof SyntaxError ? "invalid JSON" : "cannot read open items" };
   }
-  return out;
+  if (!isMap(data) || !isMap(data.items)) return { runs, owners, error: "expected an items map" };
+  for (const v of Object.values(data.items)) {
+    if (!isMap(v) || typeof v.kind !== "string" || !v.kind.trim() ||
+        (v.ownerThread != null && typeof v.ownerThread !== "string") ||
+        (v.kind === "gate" && v.runId != null && typeof v.runId !== "string")) {
+      // Do not use a partial list of holds when a later entry is corrupt.
+      return { runs: new Map(), owners: new Set(), error: "invalid open item" };
+    }
+    if (v.kind === "paused-run") continue;
+    const owner = stripT3Prefix(v.ownerThread);
+    if (owner !== "") owners.add(owner);
+    if (v.kind !== "gate") continue;
+    if (typeof v.runId === "string" && v.runId !== "") {
+      const first = typeof v.firstSeen === "string" ? Date.parse(v.firstSeen) : NaN;
+      const at = Number.isFinite(first) ? first : Infinity;
+      runs.set(v.runId, Math.min(runs.get(v.runId) ?? Infinity, at));
+    }
+  }
+  return { runs, owners, error: "" };
 }
 
 // The earliest time an open gate was first seen on one of these T3 run ids (ms), or undefined when none of them has an open gate.
