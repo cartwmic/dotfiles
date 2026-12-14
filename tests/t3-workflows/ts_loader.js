@@ -18,6 +18,17 @@ function strip(text) {
   return stripped.get(text);
 }
 
+// The compiled vm.Script for a file is reused only when its path and its rewritten source are both the same as last time. Each load still runs that
+// script in a new context, so no scenario sees another's globals, exports or state.
+const compiled = new Map();
+function compile(filePath, js) {
+  const hit = compiled.get(filePath);
+  if (hit && hit.js === js) return hit.script;
+  const script = new vm.Script(js, { filename: filePath });
+  compiled.set(filePath, { js, script });
+  return script;
+}
+
 function rewriteBindings(names) {
   return names.replace(/\b(\w+)\s+as\s+(\w+)\b/g, '$1: $2');
 }
@@ -38,10 +49,10 @@ function loadTs(filePath, globals = {}) {
     __loadHarnessFile: (rel) => loadTs(path.join(HARNESS_DIR, rel), globals),
     ...globals,
   };
-  vm.runInNewContext(js, sandbox, { filename: filePath });
+  compile(filePath, js).runInContext(vm.createContext(sandbox));
   return mod.exports;
 }
 
-const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false };
+const inprocState = { gh: false, precheck: false, cs: false, vouch: false, intent: false, plane: false, kubectl: false, cost: false, t3: false, t3Written: false, churn: false, pubgh: false, vouchScripts: new Set() };
 
 module.exports = { loadTs, SEATS_DIR, inprocState };

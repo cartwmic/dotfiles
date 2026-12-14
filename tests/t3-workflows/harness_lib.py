@@ -163,9 +163,36 @@ CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY K
 const sqlq = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 const minsAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
 // rows: threads {id, title, ago, archived, deleted}, runs {id, thread, status, done}, requests {thread, status}, subagents {id, thread, child, origin, status, ago}, items {thread, type, status, ago}
+// The empty T3 database, built once per process under this scenario's tmpRoot by the real sqlite3 program. Only its pristine bytes are kept, in
+// _inprocState, keyed by the sqlite3 program and the schema text. Nothing is removed here: tmpRoot's cleanup owns the file.
+function emptyT3Bytes() {
+  const cache = (_inprocState.t3Empty ??= {});
+  const key = JSON.stringify(['sqlite3', T3_SCHEMA]);
+  if (!cache[key]) {
+    const made = path.join(tmpRoot, 'empty-t3-schema.sqlite');
+    fs.rmSync(made, { force: true });
+    execFileSync('sqlite3', ['-bail', made], { input: T3_SCHEMA });
+    cache[key] = fs.readFileSync(made);
+  }
+  return cache[key];
+}
+// Each call writes the empty bytes to file.tmp, runs this call's rows in a single BEGIN...COMMIT, and the tmp file is renamed
+// over the target, so a reader never sees a half-written database. Rows and timestamps are made fresh on every call.
+// The first write of each worker runs that script through the real sqlite3 program. Later writes run the same script in-process
+// through node:sqlite when this Node has it; without node:sqlite they launch sqlite3 again.
+function runT3Script(tmp, script) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { return false; }
+  const db = new DatabaseSync(tmp);
+  try { db.exec(script); } finally { db.close(); }
+  return true;
+}
 function makeT3Db(file, rows = {}) {
-  fs.rmSync(file, { force: true });
-  const sql = [T3_SCHEMA];
+  const tmp = `${file}.tmp`;
+  const bytes = emptyT3Bytes();
+  fs.rmSync(`${tmp}-journal`, { force: true });   // a stale journal would roll back onto the fresh bytes
+  fs.writeFileSync(tmp, bytes);
+  const sql = ['BEGIN;'];
   const threadIds = new Set((rows.threads || []).map((t) => t.id));
   for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, archived_at, deleted_at, payload_json, provider_instance_id) VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)}, ${sqlq(JSON.stringify(t.payload || {}))}, ${sqlq(t.seat ?? null)});`);
   for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL);`);
@@ -182,7 +209,13 @@ function makeT3Db(file, rows = {}) {
     }
   }
   for (const [i, it] of (rows.items || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti${i}', ${sqlq(it.thread)}, ${sqlq(it.type)}, ${sqlq(it.status)}, ${sqlq(minsAgo(it.ago ?? 1))});`);
-  execFileSync('sqlite3', [file], { input: sql.join('\n') });
+  sql.push('COMMIT;');
+  const script = sql.join('\n');
+  if (!(_inprocState.t3Written && runT3Script(tmp, script))) {
+    execFileSync('sqlite3', ['-bail', tmp], { input: script });
+    _inprocState.t3Written = true;
+  }
+  fs.renameSync(tmp, file);
 }
 // What a healthy host holds: a workflow thread open for days (never judged), a chat thread updated a minute ago, and an old idle subagent.
 const healthyDbRows = () => ({
@@ -218,14 +251,16 @@ const setK8s = (i, o = {}) => { const [ns, kind, name] = K8S_STEWARDS_UNDER_TEST
 const healthyK8s = () => { K8S_STEWARDS_UNDER_TEST.forEach((_, i) => setK8s(i)); fs.writeFileSync(opMode, 'ok'); };
 const failK8s = (i) => fs.writeFileSync(path.join(k8sDir, `${K8S_STEWARDS_UNDER_TEST[i][0]}.fail`), '1');
 healthyK8s();
-process.env.WATCHDOG_KUBECTL_BIN = fakeBin('kubectl', [
+const kubectlBody = [
   `ns=""; kc=""`,
   `while [ $# -gt 0 ]; do case "$1" in -n) ns="$2"; shift;; --kubeconfig) kc="$2"; shift;; esac; shift; done`,
   `mode=$(stat -c %a "$kc" 2>/dev/null || stat -f %Lp "$kc")`,
   `echo "$ns $mode $kc $(grep -c '${KUBECONFIG_SENTINEL}' "$kc")" >> '${k8sCalls}'`,
   `[ -e '${k8sDir}'/$ns.fail ] && { echo "connection refused" >&2; exit 1; }`,
   `cat '${k8sDir}'/$ns.json`,
-].join('\n'));
+].join('\n');
+const kubectlFake = fakeBin('kubectl', kubectlBody);   // the stand-in's exact file: _wrappedExecFile answers in-process only while it is unchanged
+process.env.WATCHDOG_KUBECTL_BIN = kubectlFake;
 process.env.WATCHDOG_OP_BIN = fakeBin('op', [
   `echo "$@" >> '${opCalls}'`,
   `case "$(cat '${opMode}')" in`,
@@ -358,7 +393,7 @@ const churnQueue = path.join(churnDir, 'churn-queue');
 const churnDefault = path.join(churnDir, 'churn-default');
 fs.writeFileSync(churnDefault, 'churn');
 fs.writeFileSync(churnQueue, '');
-fs.writeFileSync(path.join(churnDir, 'churn'), `#!${process.execPath}
+const churnText = `#!${process.execPath}
 const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
@@ -371,8 +406,10 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   if (word === 'garbage') { console.log('hello'); process.exit(0); }
   console.log(JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }));
 });
-`, { mode: 0o755 });
-process.env.CHANGE_CHURN_BIN = path.join(churnDir, 'churn');
+`;
+const churnPath = path.join(churnDir, 'churn');
+fs.writeFileSync(churnPath, churnText, { mode: 0o755 });
+process.env.CHANGE_CHURN_BIN = churnPath;
 const queueChurn = (...words) => fs.writeFileSync(churnQueue, words.map((w) => w + '\n').join(''));
 const setChurnDefault = (w) => fs.writeFileSync(churnDefault, w);
 const churnInputs = () => (fs.existsSync(churnCalls) ? fs.readFileSync(churnCalls, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).map((c) => ({ ...c, input: JSON.parse(c.input) })) : []);
@@ -570,7 +607,7 @@ fs.writeFileSync(usageMode, 'ok');
 const setUsage = (mode) => fs.writeFileSync(usageMode, mode);
 const usageCalls = () => (fs.existsSync(usageCallsFile) ? fs.readFileSync(usageCallsFile, 'utf8').trim().split('\n').filter(Boolean) : []);
 const USAGE_FIXED = { input_tokens: 10, output_tokens: 20, cache_read_tokens: 100, cache_write_5m_tokens: 5, cache_write_1h_tokens: 7, cost_usd: 0.5, advisor_cost_usd: 0.25, cost_total_usd: 0.75 };
-process.env.CHANGE_THREAD_USAGE_BIN = fakeBin('session-cost-thread', [
+const usageBody = [
   `echo "$*" >> '${usageCallsFile}'`, `mode=$(cat '${usageMode}')`,
   `[ "$1" = thread ] || exit 2`,
   `case "$mode" in`,
@@ -580,7 +617,9 @@ process.env.CHANGE_THREAD_USAGE_BIN = fakeBin('session-cost-thread', [
   `junk) echo "not json"; exit 0;;`,
   `hang) exec sleep 30;;`,
   `esac`,
-].join('\n'));
+].join('\n');
+const usageStandIn = fakeBin('session-cost-thread', usageBody);
+process.env.CHANGE_THREAD_USAGE_BIN = usageStandIn;
 process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '1500';
 
 // The bar table the workflows read: the repo's real seats/bars.json (BARS_PATH), as SEAT_MODELS_PATH points at the real seat file.
@@ -595,15 +634,17 @@ fs.writeFileSync(t3SendMode, 'ok');
 const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
 const t3Dir = path.join(tmpRoot, 't3-bin');
 fs.mkdirSync(t3Dir);
-fs.writeFileSync(path.join(t3Dir, 't3'), `#!${process.execPath}
+const t3Text = `#!${process.execPath}
 const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
   process.exit(fs.readFileSync(${JSON.stringify(t3SendMode)}, 'utf8') === 'ok' ? 0 : 1);
 });
-`, { mode: 0o755 });
-process.env.ASK_OWNER_T3_BIN = path.join(t3Dir, 't3');
+`;
+const t3Path = path.join(t3Dir, 't3');
+fs.writeFileSync(t3Path, t3Text, { mode: 0o755 });
+process.env.ASK_OWNER_T3_BIN = t3Path;
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const sends = () => (fs.existsSync(t3SendLog) ? fs.readFileSync(t3SendLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
@@ -1076,10 +1117,93 @@ function _asyncReply(cb, fn) {
   });
   return { stdin: { on() {}, end() {} }, kill() { return true; } };
 }
+// A standard call: only the options the workflows' own runners pass (timeout, encoding, maxBuffer, cwd, env), no input and no cwd, a timeout of at least a second or
+// none, a maxBuffer of at least 64 KiB or none, and an env that carries a PATH. Anything else is a real launch. The in-process answers are all under 64 KiB.
+const STANDARD_OPTS = ['timeout', 'encoding', 'maxBuffer', 'cwd', 'env'];
+const plainCall = (o) => {
+  if (!o) return true;
+  if (Object.keys(o).some((k) => !STANDARD_OPTS.includes(k))) return false;
+  if (o.encoding !== undefined && o.encoding !== 'utf8') return false;
+  if (o.cwd !== undefined) return false;
+  if (o.timeout !== undefined && !(o.timeout >= 1000)) return false;
+  if (o.maxBuffer !== undefined && !(o.maxBuffer >= 65536)) return false;
+  if (o.env !== undefined && (typeof o.env !== 'object' || typeof o.env.PATH !== 'string')) return false;
+  return true;
+};
+// The kubectl stand-in's answer for the one call the stewards make: --kubeconfig F --request-timeout=20s -n NS get KIND,pods -o json. It does the
+// stand-in's steps in order (permission, sentinel count and the command log line, then the fail file or the json). Any other call, or a namespace
+// with no json or fail file (the stand-in would fail on cat), returns null, and the call is a real launch.
+function kubectlPlan(args, opts) {
+  if (!Array.isArray(args) || args.length !== 9 || args[0] !== '--kubeconfig' || args[2] !== '--request-timeout=20s' || args[3] !== '-n' || args[5] !== 'get' ||
+      !/^[a-z]+,pods$/.test(args[6]) || args[7] !== '-o' || args[8] !== 'json') return null;
+  const kc = args[1], ns = args[4];
+  if (!/^[a-z0-9-]+$/.test(ns)) return null;
+  const jsonFile = path.join(k8sDir, `${ns}.json`), failFile = path.join(k8sDir, `${ns}.fail`);
+  if (!fs.existsSync(failFile) && !fs.existsSync(jsonFile)) return null;
+  // An answer over maxBuffer makes the real execFile fail, so such a call goes real and logs nothing here.
+  if (!fs.existsSync(failFile) && fs.statSync(jsonFile).size > (opts && opts.maxBuffer !== undefined ? opts.maxBuffer : 1048576)) return null;
+  return () => {
+    let mode = '';   // stat -c %a: the permission bits, as octal, or nothing when the file is missing
+    try { mode = (fs.statSync(kc).mode & 0o7777).toString(8); } catch { /* missing */ }
+    let count = '';   // grep -c: lines holding the sentinel, or nothing when the file cannot be read
+    try { count = String(fs.readFileSync(kc, 'utf8').split('\n').filter((l) => l.includes(KUBECONFIG_SENTINEL)).length); } catch { /* unreadable */ }
+    fs.appendFileSync(k8sCalls, `${ns} ${mode} ${kc} ${count}\n`);
+    if (fs.existsSync(failFile)) return { code: 1, stdout: '', stderr: 'connection refused\n' };
+    return { code: 0, stdout: fs.readFileSync(jsonFile, 'utf8'), stderr: '' };
+  };
+}
+// The session-cost stand-in (CHANGE_THREAD_USAGE_BIN) for `thread <id> --json`. Its modes hang and anything unknown stay real launches.
+function usagePlan(args) {
+  if (!Array.isArray(args) || args.length !== 3 || args[0] !== 'thread' || args[2] !== '--json') return null;
+  const mode = fs.readFileSync(usageMode, 'utf8').trim();
+  if (!['ok', 'gemini', 'fail', 'junk'].includes(mode)) return null;
+  const id = args[1];
+  return () => {
+    fs.appendFileSync(usageCallsFile, args.join(' ') + '\n');
+    if (mode === 'ok') return { code: 0, stdout: `{"schema":1,"thread":"${id}","requests":3,"models":["claude-sonnet-5-5"],"input_tokens":10,"output_tokens":20,"cache_read_tokens":100,"cache_write_5m_tokens":5,"cache_write_1h_tokens":7,"cost_usd":0.5,"advisor":{"requests":1,"input_tokens":1,"output_tokens":1,"cost_usd":0.25,"model":"m","priced":"analyze.advisor_cost"},"cost_total_usd":0.75,"by_rate":[{"rate_key":"claude-sonnet-5-5","requests":3,"input":10,"output":20,"cache_read":100,"cache_write_5m":5,"cache_write_1h":7,"cost_usd":0.5}],"child_threads":0,"subagent_files":0,"skipped":[],"incomplete":false,"last_write_age_s":9.5,"rates":"analyze.py RATES, list price"}\n`, stderr: '' };
+    if (mode === 'gemini') return { code: 0, stdout: `{"schema":1,"thread":"${id}","usage":null,"reason":"provider-not-claude","skipped":[{"thread":"${id}","reason":"provider-not-claude"}]}\n`, stderr: '' };
+    if (mode === 'fail') return { code: 1, stdout: '', stderr: 'boom\n' };
+    return { code: 0, stdout: 'not json\n', stderr: '' };
+  };
+}
+// The public stand-in gh (public_gh.js). The wrapper is checked by its exact text, so any other first PATH entry, or a changed wrapper, is not this stand-in.
+const pubGhPath = path.resolve(path.dirname(process.argv[3]), 'public_gh.js');
+const pubGh = require(pubGhPath);
+function isPublicGhWrapper() {
+  const first = (process.env.PATH || '').split(path.delimiter)[0];
+  try { return fs.readFileSync(path.join(first, 'gh'), 'utf8') === `#!/bin/sh\nexec '${process.execPath}' '${pubGhPath}' "$@"\n`; } catch (e) { return false; }
+}
+// What the churn judge script prints and exits with for one queued word. The same answers the script itself gives.
+function churnOut(word) {
+  if (word === 'error') return { code: 1, stdout: '', stderr: 'error: HTTP 429 stub rate limit\n' };
+  if (word === 'softerror') return { code: 0, stdout: JSON.stringify({ verdict: 'uncertain', summary: 'classifier-error: HTTP 429 stub', source: 'error' }) + '\n', stderr: '' };
+  if (word === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
+  return { code: 0, stdout: JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }) + '\n', stderr: '' };
+}
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
   if (useInproc && typeof cb === 'function') {
+    // The public stand-in gh (test_merge_gate_public_patch.py, PUB_GH_CFG set): its PATH wrapper is first on PATH, so the ghDir check below misses it. The first
+    // call per worker is real. A routed call (repository, compare, compare-diff) is answered by public_gh.js in-process, logged to PUB_GH_CALLS as its CLI logs it.
+    // Any other call, or a call with input or a short timeout, stays real.
+    if (bin === 'gh' && process.env.PUB_GH_CFG && plainCall(opts) && isPublicGhWrapper() && pubGh.routeOf(args)) {
+      if (!_inprocState.pubgh) { _inprocState.pubgh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      // A diff answer over maxBuffer makes the real execFile fail, so that call goes real before anything is logged or moved.
+      if (pubGh.routeOf(args) === 'compare-diff') {
+        let big = false;
+        try { const c = JSON.parse(fs.readFileSync(process.env.PUB_GH_CFG, 'utf8')); big = typeof c.patch === 'string' && Buffer.byteLength(c.patch) > ((opts && opts.maxBuffer) || 1048576); } catch (e) { big = true; }
+        if (big) return _realChildProcess.execFile(bin, args, opts, cb);
+      }
+      fs.appendFileSync(process.env.PUB_GH_CALLS, JSON.stringify(args) + '\n');
+      setImmediate(() => {
+        let ans;
+        try { ans = pubGh.answer(args, process.env); } catch (e) { ans = { code: 1, stdout: '', stderr: String(e && e.message) + '\n' }; }
+        if (ans.code === 0) return cb(null, ans.stdout, ans.stderr);
+        return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${ans.stderr}`), { code: ans.code, killed: false }), ans.stdout, ans.stderr);
+      });
+      return { stdin: { on() {}, write() { return true; }, end() {} }, kill() { return true; } };
+    }
     if (bin === 'gh' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
       if (!_inprocState.gh) { _inprocState.gh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => _runFakeGhInproc(args));
@@ -1214,6 +1338,56 @@ function _wrappedExecFile(bin, args, opts, cb) {
         return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
       }
       return _asyncReply(cb, () => runPlaneInproc(''));
+    }
+    if (bin === usageStandIn && plainCall(opts) && fs.readFileSync(usageStandIn, 'utf8') === '#!/bin/sh\n' + usageBody + '\n') {
+      if (!_inprocState.cost) { _inprocState.cost = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      const plan = usagePlan(args);
+      if (plan) return _asyncReply(cb, plan);
+    }
+    // The t3 recorder (ASK_OWNER_T3_BIN) for `thread send <id> -`: the message comes on stdin. The first call per worker is real; the rest log and exit as the script does.
+    if (bin === t3Path && plainCall(opts) && Array.isArray(args) && args.length === 4 && args[0] === 'thread' && args[1] === 'send' && args[3] === '-' &&
+        fs.readFileSync(t3Path, 'utf8') === t3Text) {
+      if (!_inprocState.t3) { _inprocState.t3 = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      let inp = '';
+      let ended = false;
+      const finish = (c) => {
+        if (ended) return;
+        ended = true;
+        if (c !== undefined) inp += String(c);
+        setImmediate(() => {
+          fs.appendFileSync(t3SendLog, JSON.stringify({ args, stdin: inp }) + '\n');
+          if (fs.readFileSync(t3SendMode, 'utf8') === 'ok') return cb(null, '', '');
+          return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n`), { code: 1, killed: false }), '', '');
+        });
+      };
+      return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { finish(c); } }, kill() { return true; } };
+    }
+    // The churn judge (CHANGE_CHURN_BIN) for `churn`: the round JSON comes on stdin, and the queue is used up in order, as the script does.
+    if (bin === churnPath && plainCall(opts) && Array.isArray(args) && args.length === 1 && args[0] === 'churn' &&
+        fs.readFileSync(churnPath, 'utf8') === churnText) {
+      if (!_inprocState.churn) { _inprocState.churn = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      let inp = '';
+      let ended = false;
+      const finish = (c) => {
+        if (ended) return;
+        ended = true;
+        if (c !== undefined) inp += String(c);
+        setImmediate(() => {
+          fs.appendFileSync(churnCalls, JSON.stringify({ args, input: inp }) + '\n');
+          const q = fs.readFileSync(churnQueue, 'utf8').split('\n').filter(Boolean);
+          const word = q.length ? q.shift() : fs.readFileSync(churnDefault, 'utf8').trim();
+          fs.writeFileSync(churnQueue, q.map((x) => x + '\n').join(''));
+          const out = churnOut(word);
+          if (out.code === 0) return cb(null, out.stdout, out.stderr);
+          return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${out.stderr}`), { code: out.code, killed: false }), out.stdout, out.stderr);
+        });
+      };
+      return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { finish(c); } }, kill() { return true; } };
+    }
+    if (bin === kubectlFake && plainCall(opts) && fs.readFileSync(kubectlFake, 'utf8') === '#!/bin/sh\n' + kubectlBody + '\n') {
+      if (!_inprocState.kubectl) { _inprocState.kubectl = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      const plan = kubectlPlan(args, opts);
+      if (plan) return _asyncReply(cb, plan);
     }
     if (bin === process.execPath && Array.isArray(args) && args[0] === '--experimental-strip-types') {
       const scriptIdx = args.findIndex((a) => typeof a === 'string' && path.dirname(a) === checksDir);
