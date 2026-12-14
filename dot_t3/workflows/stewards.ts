@@ -1552,7 +1552,7 @@ function runIdMap(v: unknown): Record<string, string[]> {
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {},planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {}, repeat: {}, repeatSince: {}, repeatMain: {}, repeatRuns: {}, deliveries: [], falseAlerts: {}, liveFalse: {}, cohort: {}, prepBuffer: {}, dayCounts: {}, incomplete: {}, reportedDay: "", repeatScanAt: "" };
+  const empty: Alerted = { liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {}, repeat: {}, repeatSince: {}, repeatMain: {}, repeatRuns: {}, deliveries: [], falseAlerts: {}, liveFalse: {}, cohort: {}, prepBuffer: {}, dayCounts: {}, incomplete: {}, reportedDay: "", repeatScanAt: "" };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -2492,7 +2492,7 @@ const HOLD_CAP_MS = 24 * 3_600_000;
 // L2-L3: a liveness flag still open this long gets its one Main escalation.
 const MAIN_ESCALATE_MS = 2 * 3_600_000;
 // owner: thread refs of a ledger workstream (ledger rows only). An obl item never has owner refs, so owner activity can never mark it live.
-type OblItem = { id: string; tasks: string[]; owner: string[]; holdUntil: number; holdNamed: boolean; created: number; waived: string; dependency: string };
+type OblItem = { id: string; tasks: string[]; owner: string[]; holdUntil: number; holdNamed: boolean; holdKey: string; progress: number; waived: string; dependency: string };
 // One obl item in the plan's format (PLAN-2.2.md §3). holdUntil is next_check_by (NaN when missing or unparsable). holdNamed is true only when the blocker names what and who.
 // state "waived" is an agent's waiver attempt (W1); waived is its refusal reason, empty otherwise.
 function oblItem(raw: unknown, index: number): OblItem {
@@ -2500,7 +2500,7 @@ function oblItem(raw: unknown, index: number): OblItem {
   const w = (o.waiting_on && typeof o.waiting_on === "object" ? o.waiting_on : {}) as Record<string, unknown>;
   const named = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
   const due = typeof o.next_check_by === "string" ? Date.parse(o.next_check_by) : NaN;
-  const created = typeof o.created_at === "string" ? Date.parse(o.created_at) : NaN;
+  const progress = Date.parse(String(o.last_progress_utc ?? ""));
   const state = typeof o.state === "string" ? o.state.trim().toLowerCase() : "";
   return {
     id: named(o.id) ? String(o.id) : `item-${index + 1}`,
@@ -2508,10 +2508,11 @@ function oblItem(raw: unknown, index: number): OblItem {
     owner: [],
     holdUntil: due,
     holdNamed: named(w.what) && named(w.who),
-    created,
+    // Changing only a deadline cannot renew a hold's 24-hour allowance.
+    holdKey: evidenceHash(JSON.stringify([w.what, w.who, w.ref, progress])),
+    progress,
     waived: state === "waived" ? (named(o.waiver_reason) ? String(o.waiver_reason) : "state waived with no reason given") : "",
-    // L7: the ledger workstream this item waits on (waiting_on.dependency). Empty when it waits on none.
-    dependency: named(w.dependency) ? String(w.dependency).trim() : "",
+    dependency: named(w.ref) ? String(w.ref).trim() : "",
   };
 }
 // Whether the owner authored a hold. This run cannot establish that: card answers are tamper-evident records, not authorship, and the shared GitHub account proves nothing. So it is false, and every agent hold ends within HOLD_CAP_MS.
@@ -2519,7 +2520,6 @@ function ownerAuthored(_item: OblItem): boolean {
   return false;
 }
 // The ledger source (Trust 2.2a, L1 input, #5864): `ledger list workstreams --json` through WATCHDOG_LEDGER_BIN. Absent is "missing", which raises no alert. Installed and failing, timed out, unparsable, or not a list is a source error.
-// This reads and counts the source. Flagging ledger rows is not wired yet, so a ledger read alone never flags an item.
 // Each ledger workstream row becomes one item `ledger:<name>`. The real rows carry `status` (active, parked or done), `closed_at`, `parked_at`, `parked_why`, `unparked_at`, `pane` and `conversation`. `state` is free text and is never read. A done row, or one with closed_at, is not open.
 // A parked row is a hold: it is quiet until 24 hours after parked_at (the hold cap), and only with a named blocker (parked_why). A row with no thread ref cannot be probed, so nothing can be working for it: it stays an item and is flagged, never dropped.
 function ledgerItems(rows: unknown[]): OblItem[] {
@@ -2538,45 +2538,80 @@ function ledgerItems(rows: unknown[]): OblItem[] {
       owner,
       holdUntil: park ? parkedAt + HOLD_CAP_MS : NaN,
       holdNamed: park && str(w.parked_why) !== "",
-      created: park ? parkedAt : NaN,
+      holdKey: "", // parked_at already anchors holdUntil
+      progress: NaN,
       waived: "",
       dependency: "",
     });
   });
   return items;
 }
-// L7 (Trust 2.2a): every ledger workstream name, with the time each closed (closed_at, ms). A dependency is resolved from these rows only, with no network.
-type LedgerDeps = { names: Set<string>; closed: Map<string, number> };
-function ledgerDeps(rows: unknown[]): LedgerDeps {
-  const names = new Set<string>();
-  const closed = new Map<string, number>();
-  for (const row of rows) {
-    if (typeof row !== "object" || row === null) continue;
-    const w = row as Record<string, unknown>;
-    const name = typeof w.name === "string" ? w.name.trim() : "";
-    if (!name) continue;
-    names.add(name);
-    const at = typeof w.closed_at === "string" ? Date.parse(w.closed_at) : NaN;
-    const done = typeof w.status === "string" && w.status.toLowerCase() === "done";
-    if (Number.isFinite(at)) closed.set(name, at);
-    else if (done) closed.set(name, NaN);
+// Resolve only references actually in use. An open dependency has a null close time.
+// A missing record, unknown state or failed read is never evidence of closure.
+async function dependencyTimes(items: OblItem[], p: ReturnType<typeof watchdogPaths>): Promise<Map<string, number | null>> {
+  const refs = new Set(items.filter((i) => !i.waived && i.dependency).map((i) => i.dependency));
+  const times = new Map<string, number | null>();
+  if (!refs.size) return times;
+  if ([...refs].some((ref) => ref.startsWith("ask:"))) {
+    const bin = findOnPath(p.ledgerBin);
+    if (bin) {
+      try {
+        const res = await runCommandResult(bin, ["list", "asks", "--json"], { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } });
+        const rows = res.code === 0 && !res.timedOut ? JSON.parse(res.stdout) : null;
+        if (Array.isArray(rows)) for (const row of rows) {
+          const ref = `ask:${row?.id}`;
+          if (!refs.has(ref)) continue;
+          const at = Date.parse(row.closed_at || row.answered_at);
+          if (row.state === "open") times.set(ref, null);
+          else if (Number.isFinite(at)) times.set(ref, at);
+        }
+      } catch { /* Each unresolved reference gets its own dependency-read error below. */ }
+    }
   }
-  return { names, closed };
+  for (const ref of refs) {
+    const [kind, id, gate] = ref.split(":");
+    try {
+      if (kind === "run" || kind === "gate") {
+        const journal = JSON.parse(await runText(p.t3Bin, ["workflow", "show", id, "--json"], { timeout: LEDGER_TIMEOUT_MS }));
+        if (journal?.run?.runId !== id) continue;
+        const records = kind === "run" ? [journal.run] : journal.steps.filter((step: any) => step.kind === "ask" && step.name === gate);
+        if (records.length !== 1) continue;
+        const { status, endedAt } = records[0];
+        if (["running", "waiting", "paused", "queued"].includes(status) && endedAt == null) times.set(ref, null);
+        else if (Number.isFinite(Date.parse(endedAt))) times.set(ref, Date.parse(endedAt));
+      } else if (kind === "pr") {
+        const [repo, number] = id.split("#");
+        const bin = findOnPath(p.sqliteBin);
+        if (!bin || !/^\d+$/.test(number)) continue;
+        // Use the same linked PR snapshots as quietSelect. The most recently updated copy wins.
+        const [row] = await sqliteRows(bin, p.t3Db, `SELECT json_extract(pr.value,'$.snapshot') AS snapshot
+          FROM orchestration_v2_projection_threads t, json_each(t.payload_json,'$.pullRequests') pr
+          WHERE json_extract(pr.value,'$.repository')=${sqlQuote(repo)} COLLATE NOCASE
+          AND json_extract(pr.value,'$.number')=${Number(number)}
+          ORDER BY json_extract(pr.value,'$.snapshot.updatedAt') DESC LIMIT 1;`);
+        const snapshot = JSON.parse(String(row?.snapshot));
+        const ended = Date.parse(snapshot.mergedAt ?? snapshot.closedAt);
+        if (snapshot.state === "open") times.set(ref, null);
+        else if (["merged", "closed"].includes(snapshot.state) && Number.isFinite(ended)) times.set(ref, ended);
+      }
+    } catch { /* Leave the reference unresolved for the item's dependency-read error. */ }
+  }
+  return times;
 }
-async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ status: "missing" | "ok" | "error"; detail: string; items: OblItem[]; deps: LedgerDeps }> {
-  const none: LedgerDeps = { names: new Set(), closed: new Map() };
+
+async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ status: "missing" | "ok" | "error"; detail: string; items: OblItem[] }> {
   const bin = findOnPath(ledgerBin);
-  if (!bin) return { status: "missing", detail: "", items: [], deps: none };
+  if (!bin) return { status: "missing", detail: "", items: [] };
   const run = await runCommandResult(bin, ["list", "workstreams", "--json"], { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } });
-  if (run.timedOut || run.code !== 0) return { status: "error", detail: "ledger list workstreams failed or timed out", items: [], deps: none };
+  if (run.timedOut || run.code !== 0) return { status: "error", detail: "ledger list workstreams failed or timed out", items: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(run.stdout);
   } catch {
-    return { status: "error", detail: "ledger list workstreams output is not JSON", items: [], deps: none };
+    return { status: "error", detail: "ledger list workstreams output is not JSON", items: [] };
   }
-  if (!Array.isArray(parsed)) return { status: "error", detail: "ledger list workstreams output is not a list", items: [], deps: none };
-  return { status: "ok", detail: "", items: ledgerItems(parsed), deps: ledgerDeps(parsed) };
+  if (!Array.isArray(parsed)) return { status: "error", detail: "ledger list workstreams output is not a list", items: [] };
+  return { status: "ok", detail: "", items: ledgerItems(parsed) };
 }
 
 async function oblOpenSource(oblBin: string): Promise<{ status: "missing" | "ok" | "error"; items: OblItem[]; detail: string }> {
@@ -2620,12 +2655,12 @@ async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idl
 // Returns the items still open, the ones new or changed since the last alert (alerted.liveness keeps item -> evidence, so an unchanged flag raises no second notice), and the items cleared since.
 // A failed thread read is a named error, and that item is neither flagged nor cleared on it.
 // `covers` says whether a flag belongs to a source this pass read. Only those flags can be cleared by it, so a pass over the ledger never clears an obl flag (and the other way round).
-// `deps` (L7) resolves a dependency from the ledger rows read this pass. `askRefs` (L6) are the threads an open ask points at: an item waiting on its owner is not stalled.
+// `askRefs` (L6) are the threads an open ask points at: an item waiting on its owner is not stalled.
 // The flags a late row can prove wrong (Trust 2.2a): an activity-based stall, not a waiver or a closed dependency.
 const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
 const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
 // `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
-async function oblLiveness(items: OblItem[], p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, covers: (id: string) => boolean = () => true, deps: LedgerDeps = { names: new Set(), closed: new Map() }, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; fresh: string[]; cleared: string[]; errors: string[]; waived: { id: string; reason: string }[]; early: string[] }> {
+async function oblLiveness(items: OblItem[], p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, covers: (id: string) => boolean = () => true, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; fresh: string[]; cleared: string[]; errors: string[]; waived: { id: string; reason: string }[]; early: string[] }> {
   const since = now - stallMinutes() * 60_000;
   const stallMs = stallMinutes() * 60_000;
   // An item's probes: its own tasks, and for a ledger row its owner threads. Owner refs are never set on an obl item.
@@ -2672,41 +2707,39 @@ async function oblLiveness(items: OblItem[], p: ReturnType<typeof watchdogPaths>
       alerted.liveness[id] = key;
     }
   };
-  // The anchor of each hold is stored once (the item's created_at when it has one), and pruned with its item.
-  for (const id of Object.keys(alerted.holdAnchor)) if (!items.some((i) => i.id === id)) delete alerted.holdAnchor[id];
+  const deps = await dependencyTimes(items, p);
+  // Preserve the first sight of this hold only. A missing source cannot end a hold.
+  const holds = new Set(items.filter((i) => i.holdKey && i.holdNamed && Number.isFinite(i.holdUntil)).map((i) => i.id));
+  for (const id of Object.keys(alerted.holdAnchor)) if (covers(id) && !holds.has(id)) delete alerted.holdAnchor[id];
   for (const item of items) {
+    let holdEnd = NaN;
+    if (item.holdNamed && Number.isFinite(item.holdUntil)) {
+      holdEnd = item.holdUntil;
+      if (item.holdKey && !ownerAuthored(item)) {
+        const [key, start] = (alerted.holdAnchor[item.id] ?? "").split("|");
+        const anchor = key === item.holdKey && Number.isFinite(Number(start)) ? Number(start) : now;
+        alerted.holdAnchor[item.id] = `${item.holdKey}|${anchor}`;
+        holdEnd = Math.min(holdEnd, anchor + HOLD_CAP_MS);
+      }
+    }
     // W1: an agent's waiver attempt is refused. The item stays open on every scan, and no acknowledgement, missing blocker or owner, or deadline clears it.
     if (item.waived) {
       waived.push({ id: item.id, reason: item.waived });
       flag(item.id, `waiver-refused|${probes(item).join(",")}`);
       continue;
     }
-    // L7: the item waits on a ledger workstream. A name the ledger does not hold is a named source error (the item is not flagged on it). A closed workstream with no later activity on the item's own tasks is a cleared dependency without follow-through.
+    // A closed wait overrides its deadline until the item or one of its own tasks makes progress.
     if (item.dependency) {
-      const depName = item.dependency.replace(/^ledger:/, "");
-      if (!deps.names.has(depName)) {
-        errors.push(`dependency-read ${item.id}: ${item.dependency} is not a ledger workstream`);
+      const closedAt = deps.get(item.dependency);
+      if (closedAt === undefined) {
+        errors.push(`dependency-read ${item.id}: cannot resolve ${item.dependency} locally`);
         unknown.add(item.id);
         continue;
       }
-      if (deps.closed.has(depName)) {
-        const closedAt = deps.closed.get(depName) ?? NaN;
-        const since7 = Number.isFinite(closedAt) ? closedAt : -Infinity;
-        const followed = probes(item).some((task) => (lastLog.get(task) ?? -Infinity) > since7);
-        // Not followed: flagged. Followed: the item goes on to the stall check below, like any other item.
-        if (!followed) {
-          flag(item.id, `cleared-dependency|${probes(item).join(",")}`);
-          continue;
-        }
+      if (closedAt !== null && !(item.progress > closedAt) && !probes(item).some((task) => (lastLog.get(task) ?? -Infinity) > closedAt)) {
+        flag(item.id, `cleared-dependency|${probes(item).join(",")}|${item.dependency}|${closedAt}`);
+        continue;
       }
-    }
-    // L4: a hold counts only with a named blocker and party and a valid next_check_by. Its end is the earlier of next_check_by and the anchor plus the cap (24 hours, unless the owner authored it).
-    let holdEnd = NaN;
-    if (item.holdNamed && Number.isFinite(item.holdUntil)) {
-      if (!Number.isFinite(item.created) && alerted.holdAnchor[item.id] === undefined) alerted.holdAnchor[item.id] = new Date(now).toISOString();
-      const anchor = Number.isFinite(item.created) ? item.created : Date.parse(alerted.holdAnchor[item.id]);
-      const cap = ownerAuthored(item) ? Infinity : HOLD_CAP_MS;
-      holdEnd = Math.min(item.holdUntil, anchor + cap);
     }
     if (Number.isFinite(holdEnd) && holdEnd > now) continue;
     const holdPassed = Number.isFinite(holdEnd); // the hold's end has passed: flagged as hold-expired
@@ -3020,16 +3053,16 @@ type ThreadMessage = { role?: unknown; runId?: unknown; text?: unknown };
 const messageSha = (m: ThreadMessage): string => createHash("sha256").update(String(m.text ?? "")).digest("hex");
 
 // The newest `n` messages of a thread, oldest first. Null when the read fails or the output is not the expected shape.
-async function threadMessages(t3Bin: string, dest: string, n: number): Promise<ThreadMessage[] | null> {
+async function threadMessages(t3Bin: string, dest: string, n: number): Promise<{ messages: ThreadMessage[]; activeRunId?: unknown } | null> {
   const run = await runCommandResult(t3Bin, ["thread", "show", "--messages", String(n), "--json", dest], { timeout: LEDGER_TIMEOUT_MS });
   if (run.timedOut || run.code !== 0) return null;
   try {
-    const parsed = JSON.parse(run.stdout) as { messages?: unknown; thread?: { messages?: unknown } } | null;
+    const parsed = JSON.parse(run.stdout) as { messages?: unknown; thread?: { messages?: unknown; activeRunId?: unknown } } | null;
     const msgs = Array.isArray(parsed?.messages) ? parsed?.messages : Array.isArray(parsed?.thread?.messages) ? parsed?.thread?.messages : null;
     if (!Array.isArray(msgs)) return null;
     // A message is an object with text (a string) and runId (a string, or null). Any other shape is a malformed read, never a boundary. An empty list is valid (the empty boundary).
     const wellFormed = (m: unknown): boolean => typeof m === "object" && m !== null && !Array.isArray(m) && typeof (m as ThreadMessage).text === "string" && ((m as ThreadMessage).runId === null || typeof (m as ThreadMessage).runId === "string");
-    return msgs.every(wellFormed) ? (msgs as ThreadMessage[]) : null;
+    return msgs.every(wellFormed) ? { messages: msgs as ThreadMessage[], activeRunId: parsed?.thread?.activeRunId } : null;
   } catch {
     return null;
   }
@@ -3037,10 +3070,23 @@ async function threadMessages(t3Bin: string, dest: string, n: number): Promise<T
 
 // The anchor taken just before a send: the newest message, or an explicit empty boundary, or unknown (the read failed).
 async function preSendAnchor(t3Bin: string, dest: string): Promise<{ anchor: DeliveryAnchor; runId: string; sha: string }> {
-  const msgs = await threadMessages(t3Bin, dest, 1);
-  if (msgs === null) return { anchor: "unknown", runId: "", sha: "" };
-  if (msgs.length === 0) return { anchor: "empty", runId: "", sha: "" };
-  const newest = msgs[msgs.length - 1];
+  const first = await threadMessages(t3Bin, dest, 1);
+  const unknown = { anchor: "unknown" as const, runId: "", sha: "" };
+  if (!first) return unknown;
+  const newest = first.messages.at(-1);
+  if (!newest) return { anchor: "empty", runId: "", sha: "" };
+  // The server may replace an assistant's in-progress text. Only then, look back
+  // for the most recent stable user message before sending to this destination.
+  if (newest.role === "assistant" && first.activeRunId && newest.runId === first.activeRunId) {
+    for (const n of READBACK_WINDOWS) {
+      const page = await threadMessages(t3Bin, dest, n);
+      if (!page) return unknown;
+      const user = page.messages.findLast((m) => m.role === "user");
+      if (user) return typeof user.runId === "string" && user.runId ? { anchor: "anchor", runId: user.runId, sha: messageSha(user) } : unknown;
+      if (page.messages.length < n) break;
+    }
+    return unknown;
+  }
   return { anchor: "anchor", runId: String(newest.runId ?? ""), sha: messageSha(newest) };
 }
 
@@ -3049,8 +3095,9 @@ async function preSendAnchor(t3Bin: string, dest: string): Promise<{ anchor: Del
 async function readbackOnce(t3Bin: string, d: DeliveryRecord): Promise<"confirmed" | "pending" | "incomplete"> {
   if (d.anchor === "unknown" || d.anchor === "off") return "incomplete";
   for (const n of READBACK_WINDOWS) {
-    const msgs = await threadMessages(t3Bin, d.dest, n);
-    if (msgs === null) return "incomplete";
+    const page = await threadMessages(t3Bin, d.dest, n);
+    if (!page) return "incomplete";
+    const msgs = page.messages;
     const anchorIdx = d.anchor === "anchor" ? msgs.findIndex((m) => String(m.runId ?? "") === d.anchorRunId && messageSha(m) === d.anchorSha) : -1;
     const complete = d.anchor === "anchor" ? anchorIdx >= 0 : msgs.length < n;
     if (complete) {
@@ -3257,6 +3304,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
     }
   }
 
+  let liveStanding: string[] = [];
   // 0a. obl open and ledger workstreams (Trust 2.2a, L1, #5864). An open item with no live probe of its own is flagged missing-handoff. Only a new or changed flag counts (see oblLiveness), so an unchanged flag raises no second notice.
   // A missing source is quiet; an installed source that fails is a named source error. The two sources share one liveness pass, so a flag of one source is never cleared by a scan of the other.
   if (!watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS")) {
@@ -3279,7 +3327,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
       found.livenessItems += items.length;
       try {
         const covers = (id: string): boolean => (id.startsWith("ledger:") ? ledgerSrc.status === "ok" : obl.status === "ok");
-        // L6: the threads an open ask points at (a failed ask read adds nothing, so the scan still reads the rest). L7: the ledger's names and closed rows.
+        // L6: the threads an open ask points at (a failed ask read adds nothing, so the scan still reads the rest). Dependency checks use the original wait references.
         const asksRead = ledgerSrc.status === "ok" ? await ledgerOpenOwnerRefs(p.ledgerBin) : { refs: new Set<string>(), failed: false };
         if (asksRead.failed) {
           found.sourceErrors += 1;
@@ -3289,7 +3337,8 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
         const askRefs = new Set<string>([...asksRead.refs, ...readOpenGates(p.openItemsPath).owners]);
         // The Coordinator thread the notice goes to: the configured id keys the saved flag, and the delivery record names where the text landed.
         const coordinatorNow = readThreadId().threadId;
-        const live = await oblLiveness(items, p, now, alerted, covers, ledgerSrc.deps, askRefs, coordinatorNow);
+        const live = await oblLiveness(items, p, now, alerted, covers, askRefs, coordinatorNow);
+        liveStanding = live.open; // Only escalate flags this scan could verify.
         found.livenessFlagged = live.fresh.length;
         found.waiverRefused = live.waived.length;
         found.waiverNew = live.fresh.filter((id) => (alerted.liveness[id] ?? "").split("|")[0] === "waiver-refused").length;
@@ -3297,7 +3346,7 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
         const freshWhy = new Map<string, string>();
         for (const id of live.fresh) {
           const kind = (alerted.liveness[id] ?? "").split("|")[0];
-          const why = kind === "waiver-refused" ? `a waiver attempt is refused: ${waivedWhy.get(id) ?? "no reason given"}` : kind === "hold-expired" ? "its hold deadline has passed" : kind === "cleared-dependency" ? "the ledger workstream it waits on is closed and nothing of its own has followed it" : `no task or owner thread of its own is working or has logged in the last ${stallMinutes()} minutes`;
+          const why = kind === "waiver-refused" ? `a waiver attempt is refused: ${waivedWhy.get(id) ?? "no reason given"}` : kind === "hold-expired" ? "its hold deadline has passed" : kind === "cleared-dependency" ? "the dependency closed without follow-through" : `no task or owner thread of its own is working or has logged in the last ${stallMinutes()} minutes`;
           freshWhy.set(id, why);
           if (kind === "waiver-refused") continue; // logged per scan below, with its reason
           found.details.push(`liveness ${kind} ${id}: ${why}`);
@@ -3449,7 +3498,6 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
   // R6-R9: one Main escalation for the standing flags, open liveness and repeated plan failures, in one message. A flag is due once it has stood for two hours.
   // Standing flags together, five or more, make every unescalated one due, once per episode. A held item does not stand. Each flag is marked when its send is attempted,
   // so a failed send is counted once (sweepDeliveries) and is not sent again on every tick. The switches are read here: a switched-off check contributes no flags.
-  const liveStanding = watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS") ? [] : Object.keys(alerted.liveSince);
   const repeatStanding = watchdogCheckOff("STEWARD_WATCHDOG_PLAN_REPEAT") ? [] : standingRepeat;
   if (!alerted.repeatMain) alerted.repeatMain = {};
   const mainRepeat = alerted.repeatMain;
@@ -3506,18 +3554,15 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
         LOG_PATH,
         cutoff,
         (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
-        (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
+        (row) => {
+          // Count a lost notice only when its workflow failure survives the same two-hour suppression.
+          if (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")) found.notifyFailures++;
+          return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
+        },
         { alerted, prefix: "failure", repeatKey: failureKey },
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
-      found.notifyFailures = scanJsonl(
-        LOG_PATH,
-        cutoff,
-        (row) => !own(row) && (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")),
-        () => "",
-        { alerted, prefix: "notify", repeatKey: failureKey },
-      ).count;
     }
     if (!churnOff) scanChurn(alerted, found, now); // after the block above, never inside it: a missing log is handled by scanChurn itself (no fault, keys cleared)
   } catch (err) {
@@ -3662,7 +3707,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const { notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, planRepeatFlagged: _planRepeatFlagged, planRepeatNew: _planRepeatNew,sourceErrors: _sourceErrors, livenessFlagged: _livenessFlagged, waiverRefused: _waiverRefused, waiverNew: _waiverNew, readbackFailures: _readbackFailures, cardReadbackFailures: _cardReadbackFailures, cardNoticeFailures: _cardNoticeFailures, livenessSources: _livenessSources, livenessItems: _livenessItems, sourceStatus: _sourceStatus, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
+    const { notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, planRepeatFlagged: _planRepeatFlagged, planRepeatNew: _planRepeatNew, sourceErrors: _sourceErrors, livenessFlagged: _livenessFlagged, waiverRefused: _waiverRefused, waiverNew: _waiverNew, readbackFailures: _readbackFailures, cardReadbackFailures: _cardReadbackFailures, cardNoticeFailures: _cardNoticeFailures, livenessSources: _livenessSources, livenessItems: _livenessItems, sourceStatus: _sourceStatus, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {

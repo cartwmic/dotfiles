@@ -80,9 +80,10 @@ Each result is for the code head named above. The driver commit that ran it is t
 Every input below is constructed and labelled as such. The historical fixtures (`r1-plan-failures.jsonl`, `d1-recorded-scans.jsonl`) are unchanged.
 
 - `L6-L9`: canned thread states for the scratch ids (a running turn, a pending background task, a blocked wait, a pending request, a long wait with no recent events, and an idle control), and an open ask read through the scratch ledger stub. The open-gate sub-check is not built, so the row fails.
-- `L7`: a closed ledger workstream (`done`, with `closed_at`), and obl items that wait on it: one with no follow-through (flagged), one with follow-through (live), one with an unknown name (a named source error), and one waived (refused, flag open).
+- `L7` uses the recorded wait format. Three items reference a constructed ask closed two hours earlier. One has no follow-through, one has later activity and one has a refused waiver. The fourth names an unknown ask and must raise a source error. All four have future deadlines. The earlier workstream fixture used an unsupported field.
 - `R4-R5`: constructed runs, and a constructed open-items gate on the latest run of one item. Unsupported holds and split items are not built, so the row fails.
 - `R6-R9`: constructed runs. The two-hour escalation runs on the scratch clock seam (`WATCHDOG_NOW`). The five-item escalation, the loud log-error checks and the off switch are not built, so the row fails.
+- The corrected-destination replay presents a constructed active assistant reply on the initial one-message read. The expanded user history, send and later receipt use the real scratch thread. This checks the boundary choice without a live model.
 - `B1-faults`: a refused send and a failed read, through the scratch fault file. Read-truncate, read-garbage, pre-send read, thread-state and thread-gone faults are not built, so the row fails.
 - `B1-wrong-thread`, `B1-retry`, `B1-empty`: real sends and read-backs on the scratch server. A marker posted into the other scratch thread must not confirm at the saved destination. The empty boundary switches the scratch Main remap to an empty thread, after a check that no Main delivery is pending. The second-failure case of `B1-retry` is not built, so that row fails.
 - `false-alert`: not built. Fails on the stated gap (no false-alert writes and no daily measure in `stewards.ts`).
@@ -91,7 +92,7 @@ Result lines for this head are added after its one journey run.
 
 ## Result of the one journey on the head above
 
-- Branch, `--ref HEAD` at `b37f69603`, UTC 2026-12-14 11:19 to 11:29: TOTALS pass=26 fail=9, exit 1. Newly passing: L7. Lost: B1-receipts (see below). Still passing: every other row listed for `35217afd1`, unchanged in behaviour.
+- Branch, `--ref HEAD` at `b37f69603`, UTC 2026-12-14 11:19 to 11:29: TOTALS pass=26 fail=9, exit 1. Newly passing: L7 (historical: this run used the invented `dependency` field, now replaced; see the L7 bullet above). Lost: B1-receipts (see below). Still passing: every other row listed for `35217afd1`, unchanged in behaviour.
 - Failing by design, because a sub-check is not built: L6-L9 (open gate), R4-R5 (unsupported holds, split items), R6-R9 (five-item escalation, log-error checks, off switch), B1-faults (five of seven faults), B1-retry (second-failure case), false-alert (no stewards writes or daily measure).
 - Failing on a driver defect, not yet fixed: B1-receipts counts every `readback-failed` row after its seed, and the new rows that run earlier add some (count 7); B1-wrong-thread (the card notice itself carries the marker, so the Coordinator read-back confirms the real send and the probe premise does not hold); B1-empty (three Main deliveries were still pending before the switch, and the escalation's anchor was not empty).
 - R6-R9 also failed one sub-check: a second Main escalation named the repeat item after the first.

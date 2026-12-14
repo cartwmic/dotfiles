@@ -234,6 +234,18 @@ if [ "$1" = thread ] && [ "$2" = show ]; then
       fi ;;
   esac
   ev read pass "$orig_id" "$mapped_id" "$msgs_n"
+  # On the corrected destination, present an active reply on the initial read.
+  # The expanded history, the send and the receipt all use the scratch server.
+  if [ "$fmode" = alias-suggest ] && [ "$orig_id" = "${farg#* }" ] && [ "$msgs_n" = 1 ]; then
+    out=$("$SCRATCH_REAL_T3" "$@") || exit $?
+    printf '%s' "$out" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+d["thread"]["activeRunId"] = "scratch-active-turn"
+d["messages"] = [{"role": "assistant", "runId": "scratch-active-turn", "text": "partial reply"}]
+print(json.dumps(d))'
+    exit $?
+  fi
   # Canned thread state for the scratch items (a running turn, a pending task, a blocked wait, a thread that is gone, a read that is refused). A thread not in the file is read by the real CLI.
   if [ -n "$SCRATCH_CANNED_FILE" ] && [ -f "$SCRATCH_CANNED_FILE" ]; then
     canned=$(python3 -I -c 'import sys,json
@@ -1839,7 +1851,7 @@ l69_hold=$(printf '%s\n' "$l69_v" | sed -n 's/^HOLD|//p')
 l69_all="$l69_probs"
 if [ -n "$l69_hold" ]; then l69_all="${l69_all:+$l69_all; }park and hold controls: $l69_hold"; fi
 if [ -z "$l69_all" ]; then ok L6-L9; else bad L6-L9 "$l69_all"; fi
-# L7: its own set-aside state (seq_begin l7). A closed dependency, a followed one, an unknown name and a waiver, with an empty asks read.
+# L7: its own set-aside state (seq_begin l7). Three items reference a closed ask and one names an unknown ask.
 if ! seq_begin l7; then l7_probs="$seq_failed"
 else
   if python3 -I - "$XDG_STATE_HOME/agent-ops" "$XDG_STATE_HOME/agent-ops/agent-check.jsonl" "$work" <<'PY'
@@ -1855,16 +1867,20 @@ def obl(i, tasks, **kw):
     row = {"id": i, "tasks": tasks, "state": None, "waiting_on": None, "next_check_by": None}
     row.update(kw)
     return row
-items7 = [obl("l7-cleared-item", ["l7-cleared-task"], waiting_on={"dependency": "ledger:l7-closed-a"}),
-          obl("l7-followed-item", ["l7-followed-task"], waiting_on={"dependency": "ledger:l7-closed-a"}),
-          obl("l7-unknown-item", ["l7-unknown-task"], waiting_on={"dependency": "ledger:l7-missing-ws"}),
-          obl("l7-waived-item", ["l7-waived-task"], state="waived", waiver_reason="constructed waiver", waiting_on={"dependency": "ledger:l7-closed-a"})]
+closed = iso(now - d.timedelta(hours=2))
+later = iso(now + d.timedelta(hours=2))
+before = iso(now - d.timedelta(hours=3))
+def waiting(ref): return {"what": "constructed wait", "who": "l7-owner", "ref": ref}
+items7 = [obl("l7-cleared-item", ["l7-cleared-task"], waiting_on=waiting("ask:7"), next_check_by=later, last_progress_utc=before),
+          obl("l7-followed-item", ["l7-followed-task"], waiting_on=waiting("ask:7"), next_check_by=later, last_progress_utc=before),
+          obl("l7-unknown-item", ["l7-unknown-task"], waiting_on=waiting("ask:99"), next_check_by=later, last_progress_utc=before),
+          obl("l7-waived-item", ["l7-waived-task"], state="waived", waiver_reason="constructed waiver", waiting_on=waiting("ask:7"), next_check_by=later, last_progress_utc=before)]
 json.dump({"ok": True, "items": items7}, open(files + "/l7-obl.json", "w", encoding="utf8"))
-json.dump([], open(files + "/l7-asks.json", "w", encoding="utf8"))
-json.dump([{"name": "l7-closed-a", "status": "done", "closed_at": iso(now - d.timedelta(hours=2))}], open(files + "/l7-workstreams.json", "w", encoding="utf8"))
+json.dump([{"id": 7, "state": "relayed", "closed_at": closed, "answered_at": closed}], open(files + "/l7-asks.json", "w", encoding="utf8"))
+json.dump([], open(files + "/l7-workstreams.json", "w", encoding="utf8"))
 PY
   then
-    printf '#!/bin/sh\ncase "$2" in asks) cat %s ;; *) cat %s ;; esac\n' "$work/l7-asks.json" "$work/l7-workstreams.json" > "$stubs/ledger" && chmod +x "$stubs/ledger"
+    printf '#!/bin/sh\ncase "$2" in asks) case " $* " in *" --state open "*|*" --state=open "*) echo "[]" ;; *) cat %s ;; esac ;; *) cat %s ;; esac\n' "$work/l7-asks.json" "$work/l7-workstreams.json" > "$stubs/ledger" && chmod +x "$stubs/ledger"
     printf '#!/bin/sh\ncat %s\n' "$work/l7-obl.json" > "$stubs/obl" && chmod +x "$stubs/obl"
     l7_st=$(run_slice l7-1)
     l7_probs=$(python3 -I "$work/l7-check.py" "$l7_st" "$work/l7-1.rows" "$work/l7-obl.json" 2>&1) || l7_probs="L7 checker failed"
@@ -3127,14 +3143,17 @@ def bf():
     chk(p, len(card_copies) == len(cards14) == 1 and cards14[0].get("attempt") == 1 and cards14[0].get("route") == "direct", "T14: %d card send(s) recorded, %d captured at the suggested thread" % (len(cards14), len(card_copies)))
     chk(p, len(to_coord) == 1 + len(cards14), "T14: %d sends reached the suggested thread, want the notice and its own card(s) only" % len(to_coord))
     # Every send to the suggested thread follows its own one-message read of that thread (the workflow's pre-send anchor read).
-    reads_owed = 0; unpaired = 0
+    reads_owed = 0; unpaired = 0; expanded = False
     for e in lines("bf-t14", "events"):
         if len(e) > 4 and e[0] == "read" and e[1] == "pass" and e[2] == coord and e[3] == coord and e[4] == "1":
             reads_owed += 1
+            expanded = False
+        elif reads_owed and len(e) > 4 and e[:4] == ["read", "pass", coord, coord] and int(e[4]) > 1:
+            expanded = True
         elif len(e) > 2 and e[0] == "send" and e[1] == "pass" and e[2] == coord:
-            if reads_owed == 0: unpaired += 1
+            if reads_owed == 0 or not expanded: unpaired += 1
             else: reads_owed -= 1
-    chk(p, unpaired == 0 and len(to_coord) >= 1, "T14: a send to the suggested thread had no one-message read of that thread before it")
+    chk(p, unpaired == 0 and len(to_coord) >= 1, "T14: a send to the suggested thread lacked the initial read or the expanded history for a streaming reply")
     chk(p, st_at("bf-t15", m14) == "confirmed", "T15: the alias notice was not confirmed on the suggested thread (%s)" % st_at("bf-t15", m14))
     chk(p, not sent("bf-t15"), "T15: a second delivery was made past 30 minutes")
     # The watchdog card itself: one card, read back in its own tick, its failure counted, one bounded retry, and the scan outcome.
