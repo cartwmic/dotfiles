@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Index of the bracket that closes the one opened at `open`, skipping strings,
 // templates and comments. Returns -1 when unmatched or when a block comment never closes.
@@ -146,7 +147,7 @@ function extractGuard(src: string, banned: string[] = []): string | undefined {
 }
 
 
-const here = new URL(".", import.meta.url).pathname;
+const here = fileURLToPath(new URL(".", import.meta.url));
 const repo = here + "../../";
 const KERNEL = repo + "dot_local/share/agent-harness/obligation_kernel/kernel.ts";
 const CLI = repo + "dot_local/share/agent-harness/obligation_kernel/cli.ts";

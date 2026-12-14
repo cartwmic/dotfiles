@@ -82,7 +82,9 @@ const scenario = process.argv[5];
 // Isolate XDG config & state so workflow executions never touch the real ~/.local/state and always see an enabled schedule-approvals.yaml.
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3-wf-contract-'));
 const tmpCfg = path.join(tmpRoot, 'cfg');
-const tmpState = path.join(tmpRoot, 'state');
+// The scratch HOME (#1581) is made before the state dir: XDG state and the staged obl install live under it, so the throwaway home is one tree under tmpRoot.
+const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
+const tmpState = path.join(scratchHome, '.local', 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
 const runtimeApprovalsPath = approvalsPath;
@@ -94,9 +96,25 @@ process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
 process.on('exit', () => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} });
 // Every scenario gets a scratch HOME (#1581): the planner's plan file is under os.homedir()/.claude/plans, so no run writes the real ~/.claude/plans.
-const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
 fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
 process.env.HOME = scratchHome;
+// The obligation CLI runs from this scratch HOME. The staged `obl` runs $HOME/.local/share/agent-harness/obligation_kernel/cli.ts, and its store and log are under XDG_STATE_HOME and OBL_LOG,
+// so no call reaches the installed CLI, the real store or the real log. wfDir is <repo>/dot_t3/workflows, so the repo is two levels up.
+{
+  const srcRoot = path.resolve(wfDir, '..', '..');
+  const kernelDst = path.join(scratchHome, '.local', 'share', 'agent-harness', 'obligation_kernel');
+  fs.mkdirSync(kernelDst, { recursive: true });
+  for (const file of ['cli', 'kernel', 'validate']) {
+    fs.copyFileSync(path.join(srcRoot, 'dot_local', 'share', 'agent-harness', 'obligation_kernel', file + '.ts'), path.join(kernelDst, file + '.ts'));
+  }
+  const oblDst = path.join(scratchHome, '.local', 'bin', 'obl');
+  fs.mkdirSync(path.dirname(oblDst), { recursive: true });
+  fs.copyFileSync(path.join(srcRoot, 'dot_local', 'bin', 'executable_obl'), oblDst);
+  fs.chmodSync(oblDst, 0o700);
+  process.env.OBL_LOG = path.join(tmpState, 'agent-harness', 'obl.jsonl');
+  // The one store init for this scratch home. execFileSync throws on a nonzero exit, so a failed init stops the file before any scenario runs.
+  execFileSync(oblDst, ['store', 'init'], { stdio: 'pipe' });
+}
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
@@ -604,7 +622,7 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), reviews: [{ name: 'opus', verdict: 'pass', text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', text: 'VERDICT: PASS ok' }],
+  const rec = { schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS ok' }],
     checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', ...over };
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;
@@ -1664,10 +1682,11 @@ function seatFile(edit) {
 // Every payload gets its own Plane item (the stand-in answers any key with an open Todo item), so a run that pauses at a failed agent and never ends cannot hold the next run's item.
 // A scenario that names `planeItem` (even `undefined` or blank) gets exactly that.
 let planeItemSeq = 100;
+// A payload carries a verifyCommand that passes on a clean tree; the one test of a missing command deletes it.
 const changePayload = (repo, extra = {}) => {
   const { bar, ...rest } = extra;
   setBar(repo, bar || 'personal');
-  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', planeItem: `WORK-${++planeItemSeq}`, ...rest };
+  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', planeItem: `WORK-${++planeItemSeq}`, verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD', ...rest };
 };
 """
 

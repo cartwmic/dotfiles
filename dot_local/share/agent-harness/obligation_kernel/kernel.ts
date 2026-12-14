@@ -125,9 +125,13 @@ function skipsAllowed(row: Row, ev: Evidence, skips: number): boolean {
   return ids.length === skips && new Set(ids).size === ids.length && named && allIn(ids, row.proof.allowed_skips);
 }
 
+// A citation must be an object naming an own file entry of the target line map, with an integer
+// line in range. Checked before any lookup, so a null citation never reaches a property read.
 function citationOk(c: Citation, t: Target): boolean {
-  const lines = t.lines ?? {};
-  const count = lines[c?.file];
+  if (typeof c !== "object" || c === null) return false;
+  if (typeof c.file !== "string" || typeof t.lines !== "object" || t.lines === null) return false;
+  if (!Object.hasOwn(t.lines, c.file)) return false;
+  const count = t.lines[c.file];
   if (typeof count !== "number") return false;
   return Number.isInteger(c.line) && c.line >= 1 && c.line <= count;
 }
@@ -356,4 +360,37 @@ export function amend(frozen: Contract, delta: unknown, author: string, owner: O
   }
   const next: Row = { ...old, proof: d.proof };
   return { ok: true, contract: { ...frozen, rows: frozen.rows.map((r) => (r.id === old.id ? next : r)) } };
+}
+
+export type AmendRecord = { prev_digest: string; digest: string; type: string; source: string; delta: unknown };
+export type ChainResult =
+  | { ok: true; contract: Contract; digest: string }
+  | { ok: false; index: number; reason: string };
+
+// Replays a typed amendment chain from the frozen contract. The frozen digest must match. Each
+// record must name the digest it amends, pass amend() with its delta and author, and name the
+// digest of the contract amend() returns. Any break stops the chain at that record. Pure.
+export function verifyAmendChain(
+  frozen: Contract,
+  frozenDigest: string,
+  records: unknown[],
+  owner: OwnerSource,
+): ChainResult {
+  if (contractDigest(frozen) !== frozenDigest) return { ok: false, index: -1, reason: "frozen-digest-mismatch" };
+  let current = frozen;
+  let running = frozenDigest;
+  for (let i = 0; i < records.length; i = i + 1) {
+    const rec = records[i] as AmendRecord | null;
+    if (typeof rec !== "object" || rec === null) return { ok: false, index: i, reason: "malformed-record" };
+    if (rec.prev_digest !== running) return { ok: false, index: i, reason: "prev-digest-mismatch" };
+    const d = rec.delta as Delta | null;
+    const author = typeof d?.author === "string" ? d.author : "";
+    const result = amend(current, rec.delta, author, owner);
+    if (!result.ok) return { ok: false, index: i, reason: result.reason };
+    const replayed = contractDigest(result.contract);
+    if (replayed !== rec.digest) return { ok: false, index: i, reason: "digest-mismatch" };
+    current = result.contract;
+    running = replayed;
+  }
+  return { ok: true, contract: current, digest: running };
 }

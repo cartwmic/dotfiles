@@ -94,7 +94,9 @@ def scenario(name, body):
 class KitRunAccepted(unittest.TestCase):
     def test_a_finished_run_verified_on_the_pr_head_passes_and_every_other_gate_check_still_runs(self):
         scenario("kit-accept", r"""
-const out = await kitGate(kitShow(), {});
+const KIT_INTENT = 'Goal: KIT-GOAL-SENTINEL\nConstraint: KIT-CONSTRAINT\nCriterion c1: KIT-CRITERION';
+const ADOPT = { kitRun: { id: 'run-1', adoptionRecord: writeRecord({ head: PRHEAD, baseSha: BASE, checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviewSource: { kind: 'adopt' }, intentText: KIT_INTENT, approvedIntentText: KIT_INTENT, approvedIntentSha: sha256(KIT_INTENT) }) } };
+const out = await kitGate(kitShow(), ADOPT);
 same([out.merged, out.outcome], [true, 'merged'], 'a finished kit run on the PR head merges');
 same(mergeList(), ['merge'], 'merged once');
 const ok = statuses().slice(-1)[0];
@@ -118,10 +120,10 @@ const red = await kitGate(kitShow());
 same([red.merged, red.outcome], [false, 'blocked: 1 failing/pending check(s)'], 'a red check blocks a kit run');
 setGh({ pr: { statusCheckRollup: [CLEAN_CI] } });
 // a question answered fail is fine once a blocking finding on it has a disposition, `rejected` included (the kit's own rule)
-const covered = await kitGate(kitShow({ answers: [{ question: 'docs', verdict: 'fail' }], findings: [finding()], dispositions: [{ disposition: 'rejected', reason: 'real: not a defect' }] }));
+const covered = await kitGate(kitShow({ answers: [{ question: 'docs', verdict: 'fail' }], findings: [finding()], dispositions: [{ disposition: 'rejected', reason: 'real: not a defect' }] }), ADOPT);
 same([covered.merged, covered.outcome], [true, 'merged'], 'a fail answer covered by a disposed blocking finding passes');
 // a note is not blocking: a finding without an obligation needs no disposition
-const note = await kitGate(kitShow({ findings: [finding({ obligation: '' })] }));
+const note = await kitGate(kitShow({ findings: [finding({ obligation: '' })] }), ADOPT);
 same(note.merged, true, 'a demoted finding needs no disposition');
 """)
 
@@ -217,7 +219,9 @@ const none = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR })).resu
 same([none.merged, none.outcome], [false, 'blocked: change-record'], 'neither');
 same(blockedDetail(), 'change-record: no change record: the PR did not come through the change workflow', 'the refusal text is the old one');
 // a good run still merges after the refusals (the gate keeps no state)
-same((await kitGate(kitShow())).merged, true, 'a good run merges afterwards');
+const KIT_INTENT = 'Goal: KIT-GOAL-SENTINEL\nConstraint: KIT-CONSTRAINT\nCriterion c1: KIT-CRITERION';
+const ADOPT = { kitRun: { id: 'run-1', adoptionRecord: writeRecord({ head: PRHEAD, baseSha: BASE, checkin: { state: 'passed', head: PRHEAD, reason: '' }, reviewSource: { kind: 'adopt' }, intentText: KIT_INTENT, approvedIntentText: KIT_INTENT, approvedIntentSha: sha256(KIT_INTENT) }) } };
+same((await kitGate(kitShow(), ADOPT)).merged, true, 'a good run merges afterwards');
 """)
 
 

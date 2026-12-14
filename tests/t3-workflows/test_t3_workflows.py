@@ -108,7 +108,7 @@ const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
 setBar(tmpRepo, 'shared'); // the bar comes from the repo's origin remote, not the payload
-const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent, planeItem: 'WORK-90' });
+const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent, planeItem: 'WORK-90', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
 if (!changeRes.worktreePath || path.resolve(changeRes.worktreePath) === path.resolve(tmpRepo) || !fs.existsSync(changeRes.worktreePath)) fail(`change workflow did not get an isolated worktree from T3: ${JSON.stringify(changeRes)}`);
@@ -154,7 +154,7 @@ else {
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
 const callsBefore = intentCalls().length;
-const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch, planeItem: 'WORK-91' });
+const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch, planeItem: 'WORK-91', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
 if (stepNames.filter((n) => n === 'check-plan').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
@@ -485,7 +485,8 @@ for (const d of dirs) if (!fs.existsSync(d)) fail(`slice worktree ${d} is T3's t
 // the run branch exists before any slice starts: a builder call that changes nothing makes it, and each slice branches from it in a worktree T3 makes
 same(names(ok.calls, 'prepare-run-branch'), ['prepare-run-branch'], 'one run-branch call');
 for (const c of ok.calls.filter((x) => x.name.startsWith('implement-slice-'))) {
-  for (const want of ['Slow suites.', `SUITE_RECEIPT_RUN=${ok.result.name} run-and-wake -- suite-receipt run --suite`, 'suite-receipt status', 'run-and-wake --wait <JOB_ID>']) if (!c.opts.brief.includes(want)) fail(`${c.name} brief lacks "${want}"`);
+  for (const want of ['The workflow runs the approved command', 'on the exact committed tree', 'and records the receipt.', `Report any blocker for ${ok.result.name} with the report line above`]) if (!c.opts.brief.includes(want)) fail(`${c.name} brief lacks "${want}"`);
+  if (!c.opts.brief.includes('Do not select or run tests or suites.') || /Pick the suites|test-changed|suite-receipt|run-and-wake/.test(c.opts.brief)) fail(`${c.name} brief selects or runs a suite: the host proves the tree`);
 }
 const prep = ok.calls.find((c) => c.name === 'prepare-run-branch');
 same([prep.opts.workspace.type, prep.opts.workspace.baseRef, prep.opts.workspace.branch, prep.opts.workspace.startFromOrigin], ['worktree', 'HEAD', ok.result.branch, undefined], 'the run branch worktree');
@@ -1852,14 +1853,14 @@ for (const c of r.calls.filter((x) => x.name.startsWith('fix-'))) {
 }
 if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes('dropped | a.ts:1')) fail('the fix brief lacks the gap rows');
 
-// AGENT-38: every builder brief (implement, slice, fix-gaps, fix-review) carries the slow-suites paragraph, built from the run's own name and pinned base
-const slowSuitesWants = (runName) => ['Slow suites.', 'Finish and commit all edits first', 'Run `date` at the start of your turn', 'scripts/test-changed --list', 'exits 2', 'first column, used verbatim',
-  'Never run a whole-repo script such as scripts/ci-linux.sh', 'Your turn is cut off at 30 minutes', 'suite-receipt status', `SUITE_RECEIPT_RUN=${runName} run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>`,
-  'at most 6 at a time', 'run-and-wake --wait <JOB_ID>', 't3_background_wait', 'A bare `run-and-wake --wait` exits 2', 'About 25 minutes', 'start no new suite',
-  'arrives after your step has ended, reply in one line and change nothing', '...HEAD'];
+// AGENT-38: every builder brief (implement, slice, fix-gaps, fix-review) carries the proof paragraph, built from the run's own name and pinned base
+const slowSuitesWants = (runName) => ['Proof belongs to the host.', 'Your turn is cut off at 30 minutes', 'Run `date` at the start of your turn', 'About 25 minutes',
+  'Edit and commit only inside your worktree', 'Do not select or run tests or suites.', 'Do not write a proof receipt.',
+  'The workflow runs the approved command on the exact committed tree and records the receipt.', `Report any blocker for ${runName} with the report line above`, 'Do not claim that verification succeeded', '...HEAD'];
 for (const n of ['implement', 'fix-gaps-f1', 'fix-review-f2']) {
   const b = r.calls.find((c) => c.name === n).opts.brief;
   for (const want of slowSuitesWants(p.name)) if (!b.includes(want)) fail(`the ${n} brief lacks "${want}"`);
+  if (/Pick the suites|test-changed|suite-receipt|run-and-wake/.test(b)) fail(`the ${n} brief selects or runs a suite: the host proves the tree`);
   if (b.includes('origin/main')) fail(`the ${n} brief names origin/main: the base is the run's pinned commit`);
   if (!new RegExp('git diff --name-only [0-9a-f]{40}\\.\\.\\.HEAD').test(b)) fail(`the ${n} brief does not diff against the pinned base commit`);
 }
@@ -2062,7 +2063,7 @@ for (const bad of [0, -5, 1.5]) {
   if (!endRows(p.name).includes('bad-payload')) fail(`verifyTimeoutMs ${bad}: no bad-payload end row`);
 }
 
-// field absent: the default 120000 shows in the row, nothing says clamped; no verifyCommand at all leaves the command out of the row
+// A supplied command gets the default timeout. A missing command must fail before diff review.
 reset();
 p = changePayload(repo, { verifyCommand: 'true' });
 r = await done(p);
@@ -2071,9 +2072,16 @@ vr = verifyRows(p.name);
 same([vr[0].outcome, vr[0].timeout_ms, 'clamped' in vr[0]], ['passed', 120000, false], 'absent: the row shows the default');
 reset();
 p = changePayload(repo, {});
+delete p.verifyCommand;
 r = await done(p);
 vr = verifyRows(p.name);
-same([vr[0].outcome, vr[0].timeout_ms, 'command' in vr[0]], ['passed', 120000, false], 'no verifyCommand: the passed row has no command');
+same(
+  [r.result.outcome, vr.map((x) => x.outcome), r.result.summary.includes('missing-verify-command'),
+   endRows(p.name).includes('verify-failed'), vr[0].timeout_ms, 'command' in vr[0],
+   r.calls.some((c) => c.name.startsWith('diff-review-'))],
+  ['verify-failed', ['failed'], true, true, 120000, false, false],
+  'missing command fails verification once, logs the default timeout and stops before diff review'
+);
 expectLimitsSeen(['fix', 'checkin', 'diffReview', 'implement'], 'change-loop');
 console.log(JSON.stringify({ ok: true }));
 });
@@ -3290,7 +3298,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 # The normal run checks pragmatism before the existing reviewers, with no extra agents.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "obligation-open", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 
@@ -3828,7 +3836,7 @@ runScenario(async () => {
 reset();
 const tmpRepo = newRepo();
 setBar(tmpRepo, 'shared');
-const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91' });
+const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 if (changeRun.result.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRun.result)}`);
 dropWorktree(tmpRepo, changeRun.result);
 console.log(JSON.stringify(changeRun.calls.map((c) => [c.name, c.opts.model ? c.opts.model.instanceId : null])));
@@ -3843,7 +3851,7 @@ runScenario(async () => {
 reset();
 const tmpRepo = newRepo();
 setBar(tmpRepo, 'shared');
-const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91' });
+const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 console.log(JSON.stringify({ outcome: changeRun.result.outcome, summary: changeRun.result.summary, calls: changeRun.calls.map((c) => c.name) }));
 });
 """

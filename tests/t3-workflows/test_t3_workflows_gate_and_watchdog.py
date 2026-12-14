@@ -37,7 +37,7 @@ GATE_RECORD = r"""
 runScenario(async () => {
 """ + GATE_COMMON + r"""
 // the pure rules, one at a time
-const v = (over, head = HEAD) => mergeGateMod.validateChangeRecord({ outcome: 'completed', head: HEAD, reviews: [{ name: 'opus', verdict: 'pass' }], checkin: { state: 'passed', head: HEAD }, ...over }, head);
+const v = (over, head = HEAD) => mergeGateMod.validateChangeRecord({ outcome: 'completed', head: HEAD, name: 'rec', triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0 }], checkin: { state: 'passed', head: HEAD }, ...over }, head);
 same(v({}).ok, true, 'a good record');
 same(v({ usage: { stages: 3, stages_null: 1, null_reasons: { 'provider-not-claude': 1 }, cost_total_usd: 1.5 } }).ok, true, 'a record that carries the run usage total');
 same(v({ outcome: 'review-failed' }).ok, false, 'outcome not completed');

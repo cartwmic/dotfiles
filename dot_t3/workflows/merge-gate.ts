@@ -9,10 +9,10 @@
 // `merge-gate/*` status on the head that is not in that log is logged as `foreign-status` in workflows.jsonl. Closing it fully needs a GitHub App or a token only the gate holds (a follow-up).
 // The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" (another PR landed first) is retried; the answer is classified by GitHub's own message text
 // over stdout and stderr, and an HTTP 200 with `merged: true` is trusted. A failure that leaves the PR merged anyway (a timeout) is found by re-reading the PR.
-// `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. Only its refusal stops the merge ("plan-blocked").
+// `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. A refusal stops the merge ("plan-blocked").
 // For a public PR from its own repository, that check also gets the whole verified patch as delimited, untrusted evidence (`publicPatchEvidence`). A public PR whose patch cannot be shown whole blocks as `plan-check-incomplete`, never as a pass. A fork or a source that is not public gets the file stats alone, as before.
-// A PR built with the agent kit's `change` run has no such record. Its payload names the run instead (`kitRun`, with the kit database and settings file when they are not the defaults). The gate reads the run with the kit's own `workflows show`, maps it to the same record shape
-// (`kitRunToRecord`) and checks that one shape with `validateChangeRecord`. The kit's own `change review-packet` proves the run's verified tree is the PR head's: it runs on a clean checkout of the head, and refuses when the tree differs. Every other check below runs for both kinds.
+// For a kit PR, read the kit run with `workflows show` and check its verified tree with `change review-packet` on a clean checkout of the PR head.
+// The kit review must pass. It does not count towards native review. `kitRun.adoptionRecord` must name a native adoption on the same head, base and intent.
 // MERGE_GATE_WORKFLOWS_BIN, MERGE_GATE_CHANGE_BIN and MERGE_GATE_KIT_REMOTE (the git remote the PR head is fetched from; default the PR's GitHub repo) override the kit's `workflows` and `change` commands and that remote.
 // MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
 // Plane (workflow_clients/plane-lifecycle.ts): the gate needs one Plane key. It comes from the payload `planeItem`, the change record's `planeItem`, or the PR body's `Plane: PROJ-N` line; they must be valid and agree, and a body that says another key or `none` blocks
@@ -273,10 +273,11 @@ function wellFormedReview(d: Record<string, any> | null, author: string): boolea
  * One review stands for the run: the first well-formed review of the latest intent, by someone other than the intent's author (the kit's own rule, `reviewForm` in its reviewed gate; `wellFormedReview` is the gate's subset of it). It passes when every effectively blocking finding has a disposition with a reason
  * (`fixed` or `rejected`, the kit's own rule) and every question it answered `fail` is covered by one of those findings. The kit has no single verdict, so this is the gate's reading of it.
  * The dropped-asks check-in has no kit counterpart (`not-applicable`): the kit's `owner-decision` on the intent, which its own gates need before `end`, is the owner's sign-off. `head` is the PR head: the caller proves the run's tree is on it.
+ * The record's `name` is the run's id and its `baseSha` is the kit's base. A passing review is in the evidence form `acceptReviews` reads (one reviewer on the run's roster, no findings). A failing one keeps the legacy form, so its refusal names the reviewer and the open finding.
  */
 export function kitRunToRecord(show: unknown, head: string): Record<string, any> {
   const res = ((show as Record<string, any> | null)?.result ?? null) as Record<string, any> | null;
-  const base = { head, checkin: { state: "not-applicable", head: "" }, reviews: [] as Array<Record<string, unknown>> };
+  const base = { head, name: typeof res?.run_id === "string" ? res.run_id : "", baseSha: typeof res?.initial_input?.base === "string" ? res.initial_input.base : "", checkin: { state: "not-applicable", head: "" }, reviews: [] as Array<Record<string, unknown>> };
   const refuse = (outcome: string) => ({ ...base, outcome });
   if (!res || typeof res !== "object" || !Array.isArray(res.context)) return refuse("the kit run could not be read (no run in the answer)");
   if (res.workflow_id !== "change") return refuse(`the kit run is a ${String(res.workflow_id)} run, not a change run`);
@@ -304,12 +305,9 @@ export function kitRunToRecord(show: unknown, head: string): Record<string, any>
   const reviewer = typeof d.reviewer === "string" ? d.reviewer : String(d.reviewer?.name ?? "?");
   const int = intent.data as Record<string, any>;
   const intentText = [`Goal: ${int.goal ?? ""}`, ...(Array.isArray(int.constraints) ? int.constraints.map((c: unknown) => `Constraint: ${c}`) : []), ...(Array.isArray(int.criteria) ? int.criteria.map((c: any) => `Criterion ${c?.id}: ${c?.statement}`) : [])].join("\n");
-  return {
-    ...base,
-    outcome: "completed",
-    intentText,
-    reviews: [{ name: reviewer, verdict: why ? "fail" : "pass", ...(why ? { why } : {}), text: answers.map((a) => `${a.question}: ${a.verdict}${a.note ? ` - ${a.note}` : ""}`).join("\n") }],
-  };
+  const text = answers.map((a) => `${a.question}: ${a.verdict}${a.note ? ` - ${a.note}` : ""}`).join("\n");
+  if (why) return { ...base, outcome: "completed", intentText, reviews: [{ name: reviewer, verdict: "fail", why, text }] };
+  return { ...base, outcome: "completed", intentText, triageSchema: 1, reviewRound: 1, expectedReviewers: [reviewer], reviews: [{ name: reviewer, verdict: "pass", failed: false, invalidDeferral: false, findings: [], findingCount: 0, text }] };
 }
 
 export { readKitRun };
@@ -517,6 +515,7 @@ async function publicPatchEvidence(prUrl: string, record: Record<string, any>, f
   if (!isSha40(reviewedBase) || !isSha40(reviewedHead)) return incomplete("the change record names no reviewed base and head");
   if (before.head !== reviewedHead) return incomplete("the PR head is not the reviewed head");
   if (!isSha40(before.base)) return incomplete("the PR's base tip is not known");
+  if (before.base !== reviewedBase) return incomplete("the PR's base tip is not the reviewed base (stale base)");
   if (!files || files.length === 0) return incomplete("the PR's file list is empty or unreadable");
   if (before.changedFiles !== files.length) return incomplete("the file stats are not the whole PR");
   const pinned = `repos/${repo}/compare/${before.base}...${reviewedHead}`;
@@ -825,6 +824,7 @@ function reviewComment(rec: Record<string, any>, prUrl: string): string {
             : [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", String(x.text ?? "").slice(0, 1500), ""],
         )
       : []),
+    ...(rec.kitRun ? [`Kit review (separate from native review) — ${rec.kitReviewer}: PASS`, ""] : []),
     `PR: ${prUrl}`,
   ];
   return lines.join("\n");
@@ -842,7 +842,7 @@ workflow(
       bar: Schema.optionalKey(Schema.String), // ignored: the bar comes from seats/bars.json. Kept in the schema only so an old caller's value is seen and logged (`bar-payload-differs`) instead of dropped by the decoder
       mergeMethod: Schema.optionalKey(Schema.Literals(["squash", "merge", "rebase"])),
       changeRecord: Schema.optionalKey(Schema.String),
-      kitRun: Schema.optionalKey(Schema.Struct({ id: Schema.String, database: Schema.optionalKey(Schema.String), config: Schema.optionalKey(Schema.String) })),
+      kitRun: Schema.optionalKey(Schema.Struct({ id: Schema.String, database: Schema.optionalKey(Schema.String), config: Schema.optionalKey(Schema.String), adoptionRecord: Schema.optionalKey(Schema.String) })),
       intentFile: Schema.optionalKey(Schema.String),
       planeItem: Schema.optionalKey(Schema.String),
     }),
@@ -859,7 +859,7 @@ workflow(
     notifyThreadId?: string;
     mergeMethod?: "squash" | "merge" | "rebase";
     changeRecord?: string;
-    kitRun?: { id: string; database?: string; config?: string };
+    kitRun?: { id: string; database?: string; config?: string; adoptionRecord?: string };
     intentFile?: string;
     planeItem?: string;
   }) {
@@ -1039,21 +1039,45 @@ workflow(
           const kit = payload.kitRun && !isBlank(payload.kitRun.id) ? { ...payload.kitRun, id: payload.kitRun.id.trim() } : undefined;
           if (recordFile && payload.kitRun) return fail("both a change record and a kit run are named: name one");
           if (!recordFile && !kit) return fail("no change record: the PR did not come through the change workflow");
-          let record: Record<string, any>;
+          let kitRecord: Record<string, any> | undefined;
+          let source = recordFile;
           if (kit) {
             const read = await readKitRun(kit, payload.prUrl, prInfo.head);
             if (!read.ok) return fail(read.reason);
-            record = { ...read.record, kitRun: kit.id };
-            // The record's own intent text feeds `agent-check intent` below; there is no intent file or digest for a kit run (the kit's owner-decision on the intent is its sign-off).
-          } else {
-            try {
-              record = JSON.parse(await fs.promises.readFile(recordFile, "utf8"));
-            } catch {
-              return fail("change record unreadable");
-            }
+            kitRecord = read.record;
+            const kitValid = validateChangeRecord(kitRecord, prInfo.head);
+            if (!kitValid.ok) return fail(kitValid.reason);
+            if (!isSha40(kitRecord.baseSha)) return fail(`kit run ${kit.id} names no full base commit`);
+            source = kit.adoptionRecord?.trim() ?? "";
+            if (!source) return fail(`kit run ${kit.id} has no native adoption record (kitRun.adoptionRecord)`);
+          }
+          let record: Record<string, any>;
+          try {
+            record = JSON.parse(await fs.promises.readFile(source, "utf8"));
+          } catch {
+            return fail(kit ? "native adoption record unreadable" : "change record unreadable");
           }
           const valid = validateChangeRecord(record, prInfo.head);
           if (!valid.ok) return fail(valid.reason);
+          // Only a kit run checked here can add kit details to the public summary.
+          delete record.kitRun;
+          delete record.kitReviewer;
+          if (kit && kitRecord) {
+            if (record.reviewSource?.kind !== "adopt") return fail("native adoption is not an adopt record");
+            if (record.checkin.state === "not-applicable") return fail("native adoption needs a passed or signed-off check-in");
+            if (record.baseSha !== kitRecord.baseSha) return fail("native adoption base differs from the kit run's base");
+            if (payload.intentFile?.trim() && payload.intentFile.trim() !== record.intentFile) return fail("the intent file differs from the adopted record's intent file");
+            const intent = kitRecord.intentText;
+            const digest = sha256Text(intent);
+            if (record.intentFile) {
+              // The common file check below verifies the bytes and the sign-off.
+              if (record.intentSha !== digest || record.approvedIntentSha !== digest || record.intentText || record.approvedIntentText) return fail("the adopted intent file differs from the kit run's intent");
+            } else if (record.intentText !== intent || record.approvedIntentText !== intent || record.approvedIntentSha !== digest) {
+              return fail("the adopted inline intent differs from the kit run's intent");
+            }
+            record.kitRun = kit.id;
+            record.kitReviewer = kitRecord.reviews[0].name;
+          }
           const file = payload.intentFile?.trim() || String(record.intentFile ?? "");
           if (payload.intentFile?.trim() && !record.intentSha) return fail("an intent file was named but the change record holds no intent digest");
           if (file || record.intentSha) {

@@ -7,18 +7,44 @@
 A `change.ts` builder turn is cut off at 30 minutes. When it was running slow suites one after another (21 suites and a 12-minute heavy-gate), the retry
 thread started with no memory of what had passed, ran suite 1 again and hit the cap again.
 
-## The fix
+## Ordinary suite runs
 
-The builder brief (`builderBrief` in `dot_t3/workflows/change.ts`, the "Slow suites" paragraph) tells the builder to launch each suite as its own parallel
-job, with the wrapper **inside** `run-and-wake`, so the job outlives a dead turn:
+For ordinary runs that must outlive a turn, put the wrapper inside the supervised job.
 
     SUITE_RECEIPT_RUN=<run name> run-and-wake -- suite-receipt run --suite <suite> -- kgate -- <suite-cmd>
 
-Then `run-and-wake --wait <JOB_ID>` for each job id. About 25 minutes in, the builder starts no new suite, commits and ends the turn. The jobs go on, write
-their receipts, and the retry re-issues the same commands: a passed suite prints `HIT` at once, a still-running one is joined through its lock. The brief
-is repo-agnostic (the base is the run's pinned `wt.baseSha`; the suite command is a placeholder, with `python3 -m unittest discover -s <suite>` as the dotfiles example).
+Use `run-and-wake --wait <JOB_ID>` to collect its result. A retry can join a running job or reuse a passing receipt.
 
-## Contract
+## Workflow verification
+
+The change workflow owns verification. Builders edit and commit in the assigned worktree.
+For the dotfiles workflow suite the host runs exactly this command at the checkout root.
+
+    scripts/ci-suite tests/t3-workflows
+
+The wrapper requests four CPUs. The worker supplies a fresh home and passes no extra command environment.
+The unittest parser requires one positive aggregate test count and an explicit zero skips.
+The host checks the recorded output again on reuse. A refusal ends verification without a local retry.
+
+The workflow log records `suite_elapsed_ms` from wrapper launch through the receipt and log checks, including lock wait.
+Both fresh runs and hits must finish in under 120 seconds or the shorter requested timeout.
+A separate check after the intent check-in reads the binding and receipt again without launching another job.
+The receipt identifies the tested tree. Independent reviews and full pre-merge CI remain required.
+
+## Obligation proofs
+
+With `SUITE_RECEIPT_OBLIGATION=1`, the host must supply the path to a private JSON binding in `SUITE_RECEIPT_OBL_INPUT`
+and a skip parser in `SUITE_RECEIPT_SKIP_PARSER`. The binding fixes the command, approved environment, covered and watched
+paths, author, producer, head and base. It pins the installed wrapper, runner and adjacent kgate client by SHA-256.
+The wrapper rejects `SUITE_RECEIPT_KGATE_MODULE`, disabled caching, unhashable trees and missing or changed inputs.
+It checks the job log, worker hostname, exact output, zero skipped checks and cleanup on every pass and cache hit.
+
+Read the final `OBL-RESULT` JSON line together with the process exit and the matching log entry. Failed attempts go to
+`suite-receipts/obl-failures/` and remain there for investigation. They are never reused. The three-day cache cleanup
+does not remove these files. Local records can share a writer. Before authorizing a change, the caller must independently
+verify execution identity and the reviewed head and base. A matching nonce or a cache hit cannot establish that authority.
+
+## Ordinary cache contract
 
 `suite-receipt run [--run NAME] --suite NAME -- kgate [kgate flags] -- CMD...`
 
@@ -47,12 +73,12 @@ run (SUITE_RECEIPT_RUN or --run)` and the flags `lock_wait_expired`, `tree_chang
 **Decision rule.** If that share is below 20% over the next 10 change runs, receipts are not the fix: split the slow suites with `kgate-split` instead. If any
 change run's builder still hits the 30-minute cap, change course.
 
-## Way back
+## Ordinary cache rollback
 
 `SUITE_RECEIPT_DISABLE=1` runs the job and reads and writes nothing (logged `disabled`). Reverting the AGENT-38 pull request removes the helper, and the brief
 paragraph with it.
 
-## Known limits
+## Ordinary cache limits
 
 - A `--profile` or a profile in the tree that names its image by a movable tag (`:latest`) keeps the same key after the image is rebuilt. Pin by digest (kgate asks for that).
 - Amending a commit message without changing files keeps the tree hash, so a retry after an amend hits an earlier receipt. That is right for a suite that reads files; set `SUITE_RECEIPT_DISABLE=1` for one that reads git metadata.

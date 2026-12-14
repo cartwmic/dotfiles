@@ -1,6 +1,13 @@
 # Obligation kernel
 
-A pure library (`kernel.ts`) and a command-line entry (`cli.ts`) that decide whether a contract's rows are proven by evidence. Nothing calls it yet. It is not deployed or wired into the change or merge gates.
+A pure library (`kernel.ts`) and a command-line entry (`cli.ts`) that decide whether a contract's rows are proven by evidence.
+
+## Callers
+
+- Callers: none yet. The native `change` and `merge-gate` workflows (`dot_t3/workflows/change.ts`, `merge-gate.ts`) do not call this library. They are not wired in this change, so no merge is decided by it.
+- The `obl` command (`dot_local/bin/executable_obl`) is the only caller. It runs the installed `cli.ts` with `node --experimental-strip-types`.
+- The shared container checks in `validate.ts` are run by the CLI before any evaluation. Nothing else imports them yet.
+- Install: personal profile only. The root `.chezmoiignore` block "The obligation kernel" and the `docs/profiles.md` row gate the folder and the command. `chezmoi managed` lists both on personal and neither on axon-work-computer.
 
 ## Verdicts
 
@@ -45,16 +52,40 @@ Guard-log rows hold no session id. The r6 replay shows that a denial happened in
 cli.ts evaluate --contract C.json --evidence E.json --target T.json
 cli.ts freeze   --contract C.json --sentences S.json
 cli.ts amend    --contract C.json --deltas D.json
+cli.ts chain    --contract C.json --digest <freeze sha256> --records R.json
+cli.ts store init                  # first install only: creates the open-item store
+cli.ts store append < event.json   # one workflow transition on stdin
+cli.ts open --json                 # lists open items from the store
 ```
+
+## Open items and first install
+
+- The store is `$XDG_STATE_HOME/agent-harness/obl-items.jsonl` (else `~/.local/state/agent-harness/obl-items.jsonl`). Each line is one JSON record with `id`, `event` (`open`, `progress`, `waiting`, `waiver-attempted` or `terminal`) and `utc`, plus any of `title`, `owner_thread`, `tasks`, `waiting_on`, `next_check_by`, `plane_item`. The CLI folds the records by `id`.
+- `store init` is the only action that creates the store. It writes a marker `obl-items.installed` first, then the empty store, both at mode 0600 and created exclusively. It refuses when either file exists (`REFUSED store-init reason=already-installed`, exit 1). Nothing overwrites or truncates the store.
+- `open --json` prints one line: `{"ok":true,"read_at":"<UTC>","items":[...]}`. Terminal items are left out. An item with an attempted waiver has `"state":"waived"` only while it is open. An empty store is a valid empty list.
+- A missing store is exit 3 `store-missing`, whether or not the marker exists. An unreadable file is exit 3 `store-unreadable`. A line that is not a JSON object with a nonempty string `id`, a string `utc` and a known `event` is exit 3 `store-corrupt line=<n>`. None of these prints an empty list.
+- Both workflows can use the same writer, `store append`. It locks the existing file using Python 3 and `flock`, checks the full history plus the proposed event, appends one line and syncs it before releasing the lock. Reads use a shared lock. A timeout gives `store-lock`. A failed append gives `store-write`. On an execution failure, inspect the history before retrying. A failed measure write can follow a successful append.
+- The first event must be `open` with all six fields listed above. Use UTC timestamps ending in Z. A wait requires a description, a person or thread, a reference or null and a future deadline. Progress can replace the task list and clears any wait and deadline. A waiver attempt remains visible until terminal. No event can follow terminal. An invalid new event fails with exit 2 before writing. An invalid stored event fails with exit 3 and its line number.
+
+- `chain` replays a typed amendment chain with `verifyAmendChain`. It prints `ACCEPTED chain records=<n> digest=<sha256>` or `REFUSED chain index=<i> reason=<reason>`, where the reason is `frozen-digest-mismatch`, `prev-digest-mismatch`, `digest-mismatch`, `malformed-record` or an amend refusal such as `proof-downgrade`. A record missing a string field or with a non-object `delta` is bad input.
+- `OBLIGATIONS_MODE` is `enforce` when unset and `report` when set to `report`. Any other value, even empty, prints `EXECUTION-FAILURE mode-unknown` and exits 3 before any input is read. The exit codes do not depend on the mode. The workflows decide what a refusal does; the CLI only records the mode.
 
 - `REFUSED row=<id> causes=<cause>[/<detail>],...` and `VIOLATED row=<id>` for each unproven or violated row.
 - `VERDICT holds|unproven|violated` is the last line of `evaluate`.
 - Freeze prints `FROZEN <sha256>` or `REFUSED freeze uncovered=<n>`. Amend prints `ACCEPTED delta=<i>` or `REFUSED delta=<i> reason=<reason>`. Each delta names its `author`. The library can return dropped row ids for an untyped rewrite. The CLI prints only the refusal reason. Weakening a standing proof by changing its kind, lowering quorum, dropping coverage or a watched entry, adding an allowed skip or enabling `legacy_review_ok` gives `proof-downgrade` unless the owner is verified.
-- Malformed requests print `BAD-INPUT <detail>` with `bad-json`, `no-file`, `unknown-cmd` or `bad-args`. For `bad-json`, check schema 1, a list of objects in `not_rows` and a nonempty list of rows with unique string ids and proof objects. When present, `covers`, `watched` and `allowed_skips` must be lists and `min_producers` must be an integer. A target needs string `head` and `author` and any supplied `tree` or `base` must be strings. Evidence must be a list of objects. Sentences and deltas must be lists.
+- Malformed requests print `BAD-INPUT <detail>` with `no-file`, `unknown-cmd` or `bad-args`, or `BAD-INPUT field=<name> reason=<why>` for a container that fails `validate.ts`. The checks: schema 1, a list of objects in `not_rows`, a nonempty list of rows with nonempty unique string ids and proof objects, and when present `covers`, `watched` and `allowed_skips` as lists and `min_producers` as an integer. A target needs string `head` and `author`; any supplied `tree` or `base` must be strings and `lines` must be an object of numbers. Evidence must be a list of objects. Deltas must be a list. Bad input is refused before any evaluation and changes nothing.
+- A citation that is not an object, has no string `file` naming an own entry of `lines`, or has a line that is not an integer in range refuses its row with `invalid-citation`. It does not stop the command.
 
-Exit 0 means the contract holds or the operation succeeded. Exit 1 means a row is unproven or violated, or a freeze or amendment was refused. Exit 2 means bad input or a log write failure. A write failure prints only `BAD-INPUT log-write`.
-Each call appends one JSON line to `$OBL_LOG`, falling back to `$XDG_STATE_HOME/agent-harness/obl.jsonl` and then `~/.local/state/agent-harness/obl.jsonl`. For valid requests, `contract_sha256` and the digest printed by `FROZEN` both hash the parsed input contract serialized with `JSON.stringify` using SHA-256. Bad input leaves the digest empty.
+Exit 0 means the contract holds or the operation succeeded. Exit 1 means a row is unproven or violated, or a freeze or amendment was refused. Exit 2 means bad input. Exit 3 means an execution failure, printed as `EXECUTION-FAILURE <name>`: `mode-unknown`, `log-write` (the log cannot be written), a store reason (`store-missing`, `store-unreadable`, `store-corrupt line=<n>`, `store-init-failed`), or `exception` for any other error. `store init` on an existing store is a refusal (exit 1), not a failure.
+Each log line carries `outcome`: `pass`, `refused`, `bad-input` or `execution-failure`, matching the exit code.
+Each call appends one JSON line to `$OBL_LOG`, falling back to `$XDG_STATE_HOME/agent-harness/obl.jsonl` and then `~/.local/state/agent-harness/obl.jsonl`. Each line has `utc`, `run_id`, `action_id` and `stage` (from `OBL_RUN_ID`, `OBL_ACTION_ID` and `OBL_STAGE`), `cmd`, `head`, `tree` and `base` (evaluate only), `contract_sha256`, `verdict`, `outcome`, `mode`, `rows_refused` (evaluate only), `unmet`, `reused`, `skips`, `crashed`, `round` (from `OBL_ROUND`), `duration_ms` and `first_useful_proof_ms`. Unavailable fields are `null`, including reuse, skips and time to first useful proof. Those require evidence from the runner or the workflow. Only an unexpected exception sets `crashed` to true. For valid requests, `contract_sha256` and the digest printed by `FROZEN` both hash the parsed input contract serialized with `JSON.stringify` using SHA-256. Bad input leaves the digest null.
+
+## Modes and rollback
+
+- `OBLIGATIONS_MODE=report` is the planned fallback for a workflow run: diagnosis only, no success posted on incomplete proof. No workflow reads it yet, so today it only changes the `mode` field in the log. Unset means `enforce`.
+- Not yet built: the rollback journeys and the activation measures. The change and merge workflows are not wired, so no run has tested report mode end to end.
+- Removing the install on personal: delete `~/.local/bin/obl` and `~/.local/share/agent-harness/obligation_kernel`, then revert the commit that added them. The store `~/.local/state/agent-harness/obl-items.jsonl` is not deleted by any step here; remove it by hand only if you mean to lose the open items.
 
 ## Way back
 
-Nothing is deployed or wired, so `git revert` of the merge commit removes every effect.
+Nothing calls the kernel yet, so reverting the install commit removes its only effect on the personal host. The kernel commits and the install commit are separate, so a revert can take either one.

@@ -2,7 +2,7 @@
 """merge-gate gives `agent-check intent` the exact patch of a public PR, as untrusted evidence beside the file stats, only when publicPatchEvidence passes every check.
 
 Positive: PR #1847 (public, from its own repository; head 311756c1..., reviewed base 75d3eda..., two files). Its pinned compare diff is fixtures/public-pr-1847.patch.json (sha256 9dd0cc... once joined), read from GitHub.
-A base branch that has moved on, with the same merge base, is sent too.
+A changed base tip blocks the PR before comparison, even when the merge base is unchanged.
 Negative: a fork, or a private or internal source repository, gets the file stats alone, byte for byte as before, and names its reason in the check-plan log row. A public PR whose patch cannot be shown whole is refused:
 the check does not run and the PR is blocked as plan-check-incomplete, with the reason in the log row. Refused: an unknown source, visibility or file list; a record with no reviewed base; a patch GitHub does not give;
 a head or base tip that moved while the patch was read; a different merge base; a patch that is not whole text (a binary file, a hunk one line short, a cut final newline, a stray line) or does not match the file stats.
@@ -116,11 +116,11 @@ same(ok.row && [ok.row.patch_bytes, ok.row.patch_sha256], [Buffer.byteLength(PAT
 same(fetchedPatch(), true, 'the patch was read from GitHub');
 same(ok.row && ok.row.patch, 'sent', 'the check-plan row says the patch was sent');
 
-// Main moved on after the change was reviewed. The reviewed base is still the merge base of the reviewed head, so the patch is sent, compared from the PR's current base tip.
+// A moved base needs fresh review even when the merge base has not changed.
 const moved = await runCase({ pr: { baseRefOid: BASE_MOVED } });
-same(moved.delivered !== null && moved.delivered.startsWith(STATS + '\n\n'), true, 'a base branch that moved on, with the same merge base: the patch is sent');
-same(moved.row && moved.row.patch, 'sent', 'a base branch that moved on, with the same merge base: the row says sent');
-same(compareCalls(moved.calls).some((a) => a.includes(`repos/cartwmic/dotfiles/compare/${BASE_MOVED}...${HEAD_1847}`)), true, 'the patch is compared from the PR\'s current base tip to the reviewed head');
+refused(moved, "the PR's base tip is not the reviewed base (stale base)", 'base moved with same merge base');
+same(moved.delivered, null, 'no patch was delivered for a stale base');
+same([compareCalls(moved.calls).length, fetchedPatch()], [0, false], 'a stale base stops before comparison or patch fetch');
 """
 
 VISIBILITY = r"""

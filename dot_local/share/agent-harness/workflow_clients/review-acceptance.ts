@@ -1,7 +1,7 @@
 // The one rule for whether a change record's review evidence is trusted. Pure: no imports and only `export function`, so the T3 loader and
 // tests/t3-workflows/ts_loader.js both load it as it is. merge-gate.ts calls acceptReviews before it accepts a record.
-// Only ordinary diff reviews write the new evidence (findings, findingCount, failed, invalidDeferral, triage). A record without it is judged by the
-// old pass-only rule, so older records keep their meaning.
+// Ordinary and adopted diff reviews write the new evidence (findings, findingCount, failed, invalidDeferral, triage). A record without it is the legacy
+// pass-only form and is refused. Both declines and follow-ups require host-resolved confirmation. The caller supplies its own repository bar.
 
 const OUTCOMES = ["fixed", "declined", "follow-up", "unresolved"];
 const DECLINE_TESTS = ["real", "useful", "maintainable"];
@@ -9,6 +9,9 @@ const ANSWER_KEYS = ["ref", "outcome", "test", "section", "scope", "reason", "ch
 const NEW_RECORD_KEYS = ["reviewRound", "triageSchema", "expectedReviewers", "triage", "triageHistory"];
 const NEW_REVIEW_KEYS = ["findings", "findingCount", "failed", "invalidDeferral"];
 const HEX40 = /^[0-9a-f]{40}$/i;
+const HEX64 = /^[a-f0-9]{64}$/;
+const ORIGIN_TEXT = ["run", "workflow", "runId", "stage", "threadId", "providerInstanceId", "executedModel", "family"];
+const ORIGIN_HEX = ["head", "tree", "base"];
 
 /** The slug a run's finding references start with. The same rule as change.ts slugify. */
 export function slugify(name: string): string {
@@ -23,6 +26,7 @@ export function findingRef(slug: string, head: string, round: number, reviewer: 
 /**
  * Decide each reference once. Every reference needs exactly one valid answer: none missing, none extra, none repeated, in any reply order.
  * `clear` only when every answer is declined or follow-up. `mode` "assess" refuses `fixed`, because a read-only assessment cannot fix.
+ * This checks proposals only. Every decision to leave a finding unfixed still needs independent confirmation.
  */
 export function resolveDispositions(
   expectedRefs: string[],
@@ -63,12 +67,14 @@ export function resolveDispositions(
 }
 
 /**
- * Accept or refuse a change record's review evidence. A record with none of the new fields is the old pass-only record: accepted only when every
- * reviewer passed. A new record must name its run, head, round and full roster; every vote must be explicit and unblocked with its original findings
- * and count; an all-pass record carries no current triage; a record with a failed vote needs a triage whose references match the independent findings
- * exactly and clear by declines or follow-ups.
+ * Accept or refuse a change record's review evidence. A record with none of the new fields is the legacy pass-only form: it is refused, and a legacy
+ * record with a failed vote names the reviewers that did not pass. A new record must name its run, head, round and full roster; every vote must be
+ * explicit and unblocked with its original findings and count; an all-pass record carries no current triage; a record with a failed vote needs a
+ * triage whose references match the independent findings exactly and clear by declines or follow-ups. Each proposal also needs a host-resolved
+ * blind-judge confirmation in `evidence`. The caller resolves `bar` separately. Neither comes from `rec`.
+ * An all-pass record is accepted here on its structure alone, with no origins. A caller that grants authority must also require origins.
  */
-export function acceptReviews(rec: unknown): { ok: boolean; reason: string } {
+export function acceptReviews(rec: unknown, evidence?: unknown, bar?: unknown): { ok: boolean; reason: string } {
   const r = plain(rec);
   if (!r) return refuse("change record is not an object");
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return refuse("change record holds no reviews");
@@ -78,7 +84,9 @@ export function acceptReviews(rec: unknown): { ok: boolean; reason: string } {
     const notPassed = reviews
       .filter((v) => plain(v) === null || v.verdict !== "pass")
       .map((v) => (plain(v) ? `${String(v.name ?? "?")}${v.why ? ` (${String(v.why).slice(0, 200)})` : ""}` : "?"));
-    return notPassed.length > 0 ? refuse(`reviewer(s) did not pass: ${notPassed.join(", ")}`) : accept("legacy pass-only record");
+    return notPassed.length > 0
+      ? refuse(`reviewer(s) did not pass: ${notPassed.join(", ")}`)
+      : refuse("legacy pass-only record is refused: it carries no review evidence (findings, triage or reviewRound)");
   }
   if (r.triageSchema !== 1) return refuse("triageSchema is not 1");
   if (!nonblank(r.name)) return refuse("the run has no name");
@@ -139,7 +147,273 @@ export function acceptReviews(rec: unknown): { ok: boolean; reason: string } {
     const problems = res.invalid.map((i) => `${i.ref}: ${i.problem}`).concat(res.unresolved.map((u) => `${u}: unresolved`), fixed);
     return refuse(`triage does not clear ${refs.length} finding(s): ${problems.join("; ")}`);
   }
+  // resolveDispositions rules out fixed and unresolved answers here. A builder cannot turn
+  // a decline into a follow-up to avoid an independent decision about scope.
+  const problem = confirmationProblem(r, triage.dispositions, evidence, bar);
+  if (problem) return refuse(problem);
   return accept(`${refs.length} finding(s) cleared: ${res.counts.declined} declined, ${res.counts.followUp} follow-up`);
+}
+
+// Structural checks on origins. Get each origin from resolveJobOrigin, or an equivalent host projection. The caller must also check the
+// result digest against the submitted output before calling.
+export function validateOrigins(target: unknown, builder: unknown, judges: unknown, bar: unknown): { ok: boolean; reason: string } {
+  const t = plain(target);
+  if (!t || !nonblank(t.run) || !nonblank(t.workflow)) return refuse("missing workflow identity");
+  if (!Number.isSafeInteger(t.round) || t.round < 1) return refuse("invalid review round");
+  for (const k of ORIGIN_HEX) if (typeof t[k] !== "string" || !HEX40.test(t[k])) return refuse(`invalid target ${k}`);
+  if (bar !== "shared" && bar !== "personal") return refuse("unknown review bar");
+  if (!Array.isArray(judges) || !judges.length) return refuse("no judge origin");
+  const seen = new Set<string>();
+  const families = new Set<string>();
+  const byModel = new Map<string, string>();
+  for (const [i, raw] of [builder, ...judges].entries()) {
+    const o = plain(raw);
+    const who = i === 0 ? "builder" : `judge ${i}`;
+    if (!o) return refuse(`${who} origin is not an object`);
+    for (const k of ORIGIN_TEXT) {
+      if (!nonblank(o[k]) || o[k] !== o[k].trim()) return refuse(`${who} origin has invalid ${k}`);
+    }
+    if (typeof o.output_sha256 !== "string" || !HEX64.test(o.output_sha256)) return refuse(`${who} has no output digest`);
+    if (o.run !== t.run || o.workflow !== t.workflow || o.round !== t.round) return refuse(`${who} origin is for another run or round`);
+    for (const k of ORIGIN_HEX) {
+      if (typeof o[k] !== "string" || o[k].toLowerCase() !== t[k].toLowerCase()) return refuse(`${who} origin is for another ${k}`);
+    }
+    // runId, threadId and stage must each be distinct. providerInstanceId is required but may repeat: one provider can serve many threads.
+    for (const k of ["runId", "threadId", "stage"]) {
+      const key = k + ":" + o[k];
+      if (seen.has(key)) return refuse(`${who} repeats a ${k}`);
+      seen.add(key);
+    }
+    if (o.blind !== (i !== 0)) return refuse(`${who} has the wrong blind review role`);
+    const model = o.executedModel.toLowerCase();
+    const family = o.family.toLowerCase();
+    if (byModel.has(model) && byModel.get(model) !== family) return refuse("conflicting model families");
+    byModel.set(model, family);
+    if (i !== 0) families.add(family);
+  }
+  if (bar === "shared" && families.size < 2) return refuse("shared review needs two model families");
+  return accept("independent review origins");
+}
+
+// Read the agent step from workflow show and the job from a separate t3_thread_read.
+// The host supplies the assignment, its Git target, model mapping and digest function.
+// A match proves where the result came from. validateOrigins still checks independence.
+export function resolveJobOrigin(input: unknown, sha256: (text: string) => string): {
+  ok: boolean; reason: string; origin?: Record<string, unknown>;
+} {
+  const i = plain(input);
+  const target = plain(i?.target);
+  const a = plain(i?.assignment);
+  const journal = plain(i?.journal);
+  const run = plain(journal?.run);
+  const thread = plain(i?.threadRead?.thread);
+  const jobs = i?.threadRead?.recentRuns;
+  if (!target || !a || !run || !thread || !Array.isArray(journal.steps) || !Array.isArray(jobs)) {
+    return refuse("missing assignment, workflow journal or thread read");
+  }
+  if (!exactText(target.run) || !exactText(target.workflow) || run.runId !== target.workflow || run.workflow !== "change"
+      || (run.result != null && run.result.name !== target.run)) return refuse("wrong workflow run");
+  if (!Number.isSafeInteger(target.round) || target.round < 1) return refuse("invalid review round");
+  for (const key of ["run", "workflow", "round", ...ORIGIN_HEX]) {
+    if (a[key] !== target[key]) return refuse("assignment is for another " + key);
+  }
+  for (const key of ORIGIN_HEX) {
+    if (typeof target[key] !== "string" || !HEX40.test(target[key])) return refuse("invalid target " + key);
+  }
+  // Git supplies the tree of the reviewed commit. The workflow journals the base
+  // and the head for each repair. Adoption pins both in its precondition step.
+  if (!Number.isSafeInteger(a.fixRounds) || a.fixRounds < 0) return refuse("missing repair round");
+  const suffix = a.fixRounds ? "-f" + a.fixRounds : "";
+  const pins = journal.steps.filter((s: any) => s?.name === "check-worktree-preconditions" || s?.name === "check-adopt-preconditions");
+  if (pins.length !== 1 || pins[0].status !== "completed" || pins[0].result?.ok !== true
+      || pins[0].result.baseSha !== target.base) return refuse("wrong or missing journal base");
+  const adopt = pins[0].name === "check-adopt-preconditions";
+  const commits = journal.steps.filter((s: any) => s?.name === "commit-work" + suffix);
+  const pin = adopt ? pins[0] : commits.length === 1 ? commits[0] : null;
+  if (pin?.status !== "completed" || pin.result?.ok !== true
+      || (adopt ? pin.result.pinnedHead : pin.result.head) !== target.head) return refuse("wrong or missing journal head");
+  if (!exactText(a.stage) || !["builder", "judge"].includes(a.role) || typeof a.blind !== "boolean") {
+    return refuse("missing stage or review role");
+  }
+  const steps = journal.steps.filter((s: any) => s?.name === a.stage);
+  if (steps.length !== 1) return refuse("missing or ambiguous workflow step");
+  const step = steps[0];
+  if (step.kind !== "agent" || step.status !== "completed" || !Number.isSafeInteger(step.attempts)
+      || step.attempts < 1 || step.attempts !== a.attempt) return refuse("incomplete or stale workflow attempt");
+  if (!exactText(step.threadId) || step.threadId !== thread.threadId) return refuse("wrong execution thread");
+
+  // Job ordinal counts runs in a thread. It is independent of the workflow retry count.
+  // A truncated history cannot establish a unique match.
+  if (thread.runCount !== jobs.length || jobs.some((j: any) => !plain(j))) return refuse("incomplete job history");
+  const time = (value: unknown) => typeof value === "string" ? Date.parse(value) : NaN;
+  const start = time(step.startedAt);
+  const end = time(step.endedAt);
+  const matches = jobs.filter((j: any) => j?.status === "completed" && start <= time(j.startedAt)
+    && time(j.startedAt) <= time(j.completedAt) && time(j.completedAt) <= end);
+  if (matches.length !== 1) return refuse("missing or ambiguous completed job within workflow step");
+  const job = matches[0];
+  if (!exactText(job.runId) || job.runId === run.runId || job.runId === target.run) return refuse("invalid job runId");
+  if (!exactText(job.providerInstanceId) || job.providerInstanceId !== thread.providerInstanceId) return refuse("wrong provider instance");
+  if (!exactText(job.executedModel)) return refuse("missing executedModel");
+  const families = Array.isArray(i.familyByModel)
+    ? i.familyByModel.filter((m: any) => m?.executedModel === job.executedModel) : [];
+  if (families.length !== 1 || !exactText(families[0].family)) return refuse("unknown or ambiguous executed model family");
+
+  const result = step.result;
+  if (a.role === "judge") {
+    if (!exactText(a.reviewer)) return refuse("missing reviewer assignment");
+    const slot = "diff-review-" + a.reviewer;
+    if (a.stage !== slot + suffix) return refuse("wrong reviewer stage");
+    const rounds = journal.steps.filter((s: any) => s?.kind === "agent" && time(s.startedAt) <= start
+      && typeof s.name === "string" && s.name.startsWith(slot) && /^(?:-f[1-9][0-9]*)?$/.test(s.name.slice(slot.length)));
+    if (rounds.length !== target.round || !(time(pin.endedAt) <= start)) return refuse("wrong review round or stale commit");
+    if (!plain(result) || result.verdict !== "pass" || result.failed || result.invalidDeferral
+        || (adopt ? result.findings !== "" : !Array.isArray(result.findings) || result.findings.length !== 0)
+        || !Array.isArray(result.deferrals) || result.deferrals.length !== 0) return refuse("no clean structured review vote");
+  } else {
+    const built = a.fixRounds === 0 ? /^implement(?:-slice-.+)?$/.test(a.stage)
+      : a.stage === "fix-gaps" + suffix || a.stage === "fix-review" + suffix;
+    const proposal = a.stage === "assess-review-r" + target.round || a.stage === "fix-review-f" + (a.fixRounds + 1);
+    if (adopt || a.blind || !(built && end <= time(pin.startedAt) || proposal && time(pin.endedAt) <= start)
+        || (!nonblank(result) && !Array.isArray(plain(result)?.dispositions))) return refuse("wrong builder stage or missing result");
+  }
+  if (typeof sha256 !== "function") return refuse("missing result digest function");
+  const digest = sha256(JSON.stringify(result));
+  if (typeof digest !== "string" || !HEX64.test(digest) || digest !== a.output_sha256) return refuse("workflow result changed");
+  return {
+    ok: true, reason: "matched completed T3 job to workflow step",
+    origin: {
+      run: target.run, workflow: target.workflow, round: target.round,
+      head: target.head, tree: target.tree, base: target.base,
+      stage: step.name, role: a.role, blind: a.blind, attempt: step.attempts,
+      runId: job.runId, threadId: thread.threadId, providerInstanceId: job.providerInstanceId,
+      executedModel: job.executedModel, family: families[0].family, output_sha256: digest,
+    },
+  };
+}
+
+// Match clean votes against the original T3 assignments, journal and jobs.
+// Both callers supply independent Git pins and a host model mapping. An ordinary
+// review has no blind assignment and cannot grant quorum on its own.
+export function resolveReviewVotes(
+  record: unknown,
+  target: unknown,
+  jobs: unknown,
+  familyByModel: unknown,
+  phase: unknown,
+  sha256: (text: string) => string,
+): { ok: boolean; reason: string; origins?: Array<Record<string, unknown>> } {
+  const r = plain(record);
+  const t = plain(target);
+  const j = plain(jobs);
+  const journal = plain(j?.journal);
+  const run = plain(journal?.run);
+  if (!r || !t || !exactText(t.run) || !exactText(t.workflow) || j?.ok !== true || !run || !Array.isArray(journal.steps)
+      || !Array.isArray(journal.reviewers) || !Array.isArray(j.reads)) {
+    return refuse("review votes are missing a record, target or review jobs");
+  }
+  const result = plain(run.result);
+  if (phase === "write") {
+    if (run.status !== "running" || run.result !== null) return refuse("the change run is not in progress");
+  } else if (phase === "completed") {
+    if (run.status !== "completed" || !exactText(result?.name) || result.name !== t.run || result.outcome !== "completed") {
+      return refuse("the change run is not completed with this result");
+    }
+  } else {
+    return refuse("unknown review phase");
+  }
+
+  // acceptReviews checks the record's structure and each verdict against its findings. With no evidence it accepts only an all-pass record.
+  if (r.outcome !== "completed" || !acceptReviews(r).ok) return refuse("the record is not a complete review record");
+  const reviews: any[] = r.reviews;
+  if (reviews.some((v) => plain(v)?.verdict !== "pass")) return refuse("a review did not pass");
+  if (r.triage !== undefined && r.triage !== null) return refuse("the record carries triage: not a clean review");
+  if (r.name !== t.run || r.workflowId !== t.workflow || r.head !== t.head || r.tree !== t.tree || r.baseSha !== t.base || r.reviewRound !== t.round) {
+    return refuse("the record is for another run, workflow, head, tree, base or round");
+  }
+  const fixRounds = r.reviewFixRounds;
+  const kind = plain(r.reviewSource)?.kind;
+  if (!Number.isSafeInteger(fixRounds) || fixRounds < 0 || fixRounds !== r.fixRounds || (kind !== "full" && kind !== "adopt")) {
+    return refuse("the record's repair round or review source is not valid");
+  }
+  const precondition = kind === "adopt" ? "check-adopt-preconditions" : "check-worktree-preconditions";
+  if (journal.steps.filter((s: any) => s?.name === precondition).length !== 1) {
+    return refuse("the journal precondition does not match the review source");
+  }
+
+  const roster: any[] = journal.reviewers;
+  if (JSON.stringify(roster.map((x: any) => x?.name).sort()) !== JSON.stringify([...r.expectedReviewers].sort())) {
+    return refuse("the record's reviewers do not match the journal roster");
+  }
+  if (j.reads.length !== roster.length) return refuse("the review reads do not match the roster");
+
+  const suffix = fixRounds > 0 ? `-f${fixRounds}` : "";
+  const origins: Array<Record<string, unknown>> = [];
+  const runIds = new Set<unknown>();
+  const threadIds = new Set<unknown>();
+  const stages = new Set<string>();
+  for (const reviewer of roster) {
+    const stage = `diff-review-${reviewer.name}${suffix}`;
+    const vote = reviews.find((v) => v.name === reviewer.name);
+    const pin = plain(vote?.voteSource);
+    const steps = journal.steps.filter((s: any) => s?.name === stage);
+    const reads = j.reads.filter((x: any) => x?.stage === stage);
+    if (!pin || pin.stage !== stage || steps.length !== 1 || reads.length !== 1 || pin.threadId !== steps[0].threadId) {
+      return refuse("a review vote is not pinned to its journal stage and thread");
+    }
+    const assignment = {
+      run: t.run, workflow: t.workflow, round: t.round, head: t.head, tree: t.tree, base: t.base,
+      fixRounds, stage, role: "judge", reviewer: reviewer.name, blind: false,
+      attempt: steps[0].attempts, output_sha256: pin.output_sha256,
+    };
+    const resolved = resolveJobOrigin({ target: t, assignment, journal, threadRead: reads[0].threadRead, familyByModel }, sha256);
+    if (!resolved.ok || !resolved.origin) return refuse(resolved.reason);
+    const origin = resolved.origin;
+    if (origin.providerInstanceId !== reviewer.instanceId) return refuse("a review ran on another provider instance than its reviewer's");
+    // Findings are empty on both sides: resolveJobOrigin requires an empty journal result, and acceptReviews an empty pass in the record.
+    const raw = steps[0].result;
+    const notes = kind === "adopt" ? "" : raw.notes;
+    if (typeof notes !== "string" || vote.notes !== notes.trim()) return refuse("a recorded review note does not match its original review");
+    if (runIds.has(origin.runId) || threadIds.has(origin.threadId) || stages.has(stage)) return refuse("two reviewers share a job, thread or stage");
+    runIds.add(origin.runId);
+    threadIds.add(origin.threadId);
+    stages.add(stage);
+    origins.push(origin);
+  }
+  return { ok: true, reason: "recorded review votes match the workflow journal", origins };
+}
+
+function confirmationProblem(r: any, proposals: any[], evidence: unknown, bar: unknown): string | null {
+  const ev = plain(evidence);
+  const issue = (reason: string, proposal = proposals[0]) => `unconfirmed ${proposal.outcome}: ${reason}`;
+  if (!ev) return issue("no host-resolved evidence");
+  const t = plain(ev.target);
+  if (!t || t.run !== r.name || typeof t.head !== "string" || t.head.toLowerCase() !== r.head.toLowerCase() || t.round !== r.reviewRound) {
+    return issue("the evidence is for another run, head or round");
+  }
+  const judges: any[] = Array.isArray(ev.judges) ? ev.judges.map(plain) : [];
+  const roster = validateOrigins(t, ev.builder, judges, bar);
+  if (!roster.ok) return issue(roster.reason);
+  const wanted = new Set(proposals.map((d) => d.ref));
+  const confirmations: any[] = Array.isArray(ev.confirmations) ? ev.confirmations.map(plain) : [];
+  if (confirmations.some((c) => !c || !wanted.has(c.ref))) return issue("unknown confirmation reference");
+  for (const d of proposals) {
+    const mine = confirmations.filter((c) => c.ref === d.ref);
+    if (!mine.length) return issue("missing blind-judge confirmation", d);
+    if (mine.some((c) => c.confirms !== true)) return issue("withdrawn or not confirmed", d);
+    // Confirm the classification and its rationale, not just the original finding.
+    if (mine.some((c) => c.finding !== d.finding || ANSWER_KEYS.some((k) => c[k] !== d[k]))) {
+      return issue("the finding or proposed answer changed", d);
+    }
+    // Each confirmation is keyed by its judge's actual runId. A run ID no judge carries is refused as "judge has no origin".
+    const runIds = new Set(mine.map((c) => c.judge));
+    if (runIds.size !== mine.length) return issue("duplicate confirmation", d);
+    const named = judges.filter((j) => runIds.has(j.runId));
+    if (named.length !== runIds.size) return issue("judge has no origin", d);
+    const quorum = validateOrigins(t, ev.builder, named, bar);
+    if (!quorum.ok) return issue(quorum.reason, d);
+  }
+  return null;
 }
 
 function accept(reason: string): { ok: boolean; reason: string } {
@@ -152,6 +426,11 @@ function refuse(reason: string): { ok: boolean; reason: string } {
 
 function nonblank(v: unknown): boolean {
   return typeof v === "string" && v.trim() !== "";
+}
+
+// Nonblank and already trimmed, so a value cannot pass here and fail validateOrigins for whitespace.
+function exactText(v: unknown): boolean {
+  return typeof v === "string" && v.trim() !== "" && v === v.trim();
 }
 
 function plain(v: unknown): any {

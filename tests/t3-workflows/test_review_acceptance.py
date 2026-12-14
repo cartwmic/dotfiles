@@ -82,10 +82,12 @@ class AcceptReviews(unittest.TestCase):
         self.assertIn(because, reason)
 
     def test_the_triaged_record_is_accepted(self):
-        self.assertIn("2 declined", self.assertAccepted(self.record))
+        """A triaged record needs independent confirmation before acceptance."""
+        self.assertRefused(self.record, "unconfirmed decline")
 
     def test_an_old_pass_only_record_is_accepted(self):
-        self.assertAccepted(fixture("finding-triage-legacy.json"))
+        """The old pass-only format cannot establish review coverage."""
+        self.assertRefused(fixture("finding-triage-legacy.json"), "legacy pass-only record")
 
     def test_an_old_record_with_a_failed_vote_is_refused(self):
         rec = fixture("finding-triage-legacy.json")
@@ -103,7 +105,28 @@ class AcceptReviews(unittest.TestCase):
         rec = copy.deepcopy(self.record)
         rec["head"] = rec["head"].upper()
         rec["triage"]["head"] = rec["triage"]["head"].upper()
-        self.assertAccepted(rec)
+        head, tree, base = self.record["head"], "1" * 40, "2" * 40
+        target = {"run": rec["name"], "workflow": "workflow-1", "head": head, "tree": tree, "base": base, "round": rec["reviewRound"]}
+        judges = [
+            {**target, "stage": "judge-" + name, "runId": "job-" + name, "threadId": "thread-" + name,
+             "providerInstanceId": "provider-" + name, "executedModel": "model-" + name, "family": "family-" + name,
+             "output_sha256": name * 64, "blind": True}
+            for name in ("b", "c")
+        ]
+        evidence = {
+            "target": target,
+            "builder": {**target, "stage": "builder", "runId": "job-a", "threadId": "thread-a", "providerInstanceId": "provider-a",
+                        "executedModel": "model-a", "family": "family-a", "output_sha256": "a" * 64, "blind": False},
+            "judges": judges,
+            "confirmations": [
+                {**d, "judge": j["runId"], "confirms": True}
+                for j in judges
+                for d in rec["triage"]["dispositions"]
+            ],
+        }
+        (v,) = run([["acceptReviews", [rec, evidence, "shared"]]])
+        self.assertTrue(v["ok"], v["reason"])
+        self.assertIn("2 declined", v["reason"])
 
     def test_a_missing_roster_with_a_failed_vote_removed_is_refused(self):
         rec = copy.deepcopy(self.record)
@@ -373,14 +396,17 @@ class LoaderAndPurity(unittest.TestCase):
         src = (
             'import { acceptReviews, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";\n'
             "export function probe(r: any) {\n"
-            "  return { ok: acceptReviews(r).ok, slug: slugify(r.name) };\n"
+            "  const res = acceptReviews(r);\n"
+            "  return { ok: res.ok, reason: res.reason, slug: slugify(r.name) };\n"
             "}\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
             wf = Path(tmp) / "change.ts"
             wf.write_text(src, encoding="utf-8")
             (v,) = run([["probe", [fixture("finding-triage-record.json")]]], workflow=str(wf))
-        self.assertEqual(v, {"ok": True, "slug": "agent-41-example"})
+        self.assertFalse(v["ok"])
+        self.assertIn("unconfirmed decline", v["reason"])
+        self.assertEqual(v["slug"], "agent-41-example")
 
     def test_the_helper_imports_nothing_and_exports_only_functions(self):
         # ts_loader.js and T3's loader rewrite only `export function`; an import or another export would not load there.
