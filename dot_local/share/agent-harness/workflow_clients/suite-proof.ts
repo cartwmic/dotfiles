@@ -201,7 +201,7 @@ base = dict(suite=None, run=os.environ.get("SUITE_RECEIPT_RUN") or None, obligat
 try:
     opts, _ = labels.parse_known_args(args[:args.index("--")] if "--" in args else args)
     base.update(suite=opts.suite, run=opts.run or base["run"])
-except argparse.ArgumentError:
+except (argparse.ArgumentError, SystemExit):
     pass  # The checked parser decides whether the invocation is valid.
 
 
@@ -217,38 +217,35 @@ def refused(message, key=None, *, outcome="refused"):
                seconds=round(time.monotonic() - started, 3), key=key)
 
     def persistence_error():
-        result.update(exit=3, outcome="execution-failure", reasons=["cannot persist proof failure"])
+        result.update(exit=3, outcome="execution-failure", reasons=["cannot persist proof failure"],
+                      original=dict(outcome=outcome, exit=code, reason=message))
 
     def encoded():
         return (json.dumps(dict(row, **result, reason=result["reasons"][0])) + chr(10)).encode()
 
-    def append_log():
+    target = failures / ((key or "launcher") + "-" + secrets.token_hex(16) + ".json")
+
+    def save():
         try:
-            state.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with (state / "suite-receipts.jsonl").open("ab", buffering=0) as f:
-                line = encoded()
-                if f.write(line) != len(line):
-                    raise OSError("short log write")
-            return True
+            failures.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=failures) as tmp:
+                staged = Path(tmp) / "record"
+                staged.write_bytes(encoded())
+                staged.replace(target)
         except OSError:
             persistence_error()
-            return False
 
-    attempted = False
+    # Publish first so even a failed rename is reported in the one append-only action row.
+    save()
     try:
-        failures.mkdir(mode=0o700, parents=True, exist_ok=True)
-        name = (key or outcome) + "-" + secrets.token_hex(16) + ".json"
-        with tempfile.TemporaryDirectory(dir=failures) as tmp:
-            staged = Path(tmp) / "record"
-            staged.write_bytes(encoded())
-            attempted = True
-            if not append_log():
-                staged.write_bytes(encoded())
-            staged.replace(failures / name)
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (state / "suite-receipts.jsonl").open("ab", buffering=0) as f:
+            line = encoded()
+            if f.write(line) != len(line):
+                raise OSError("short log write")
     except OSError:
         persistence_error()
-        if not attempted:
-            append_log()
+        save()  # Best effort if both destinations are unavailable.
     print("OBL-RESULT " + json.dumps(result), flush=True)
     return result["exit"]
 

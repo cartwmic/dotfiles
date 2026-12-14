@@ -47,7 +47,8 @@ A digest mismatch exits 64, invalid suite arguments exit 2 and an unreadable wra
 The launcher records the thread, job, run and elapsed time even on an early refusal.
 Once the tree is known it also records the repository, directory and tree.
 Unexpected launcher errors and failures to save evidence exit 3. If the log cannot be written,
-the launcher still tries to save the execution failure in the private receipt directory.
+the launcher tries to update the private receipt with the execution failure and the original reason.
+If the receipt cannot be saved, the launcher reports that failure in the action log when available.
 The caller checks the result against the matching action log before reporting the reasons for a refusal or failed run.
 
 Read the final `OBL-RESULT` JSON line together with the process exit and the matching log entry. Failed attempts go to

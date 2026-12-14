@@ -402,7 +402,7 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
         failure = {"ok": False, "key": key, "utc": shared.utc(), "suite": base["suite"], "tree": tree, "argv": argv, "reasons": reasons,
                    "kgate_exit": code, "inputs": inputs, "pod": job, "obl": verified}
         if not record_failure(key, failure):
-            print("proof_receipt: the failure receipt could not be written", file=sys.stderr)
+            return refused("cannot save failed run: " + ", ".join(reasons), key, outcome="execution-failure")
         print("proof_receipt: obligation run failed: " + ", ".join(reasons), file=sys.stderr)
         return done(exit_code, "interrupted" if stopped else "fail", reasons, lock_wait_expired=expired)
     return done(0, "pass", [], lock_wait_expired=expired)
