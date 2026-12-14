@@ -998,13 +998,13 @@ same(asks.map((a) => a.name), ['plan-blockers'], 'an older journal still reaches
   same(names(r.calls).filter((n) => n.startsWith('revise-plan')), ['revise-plan-r1'], 'no revise past the budget');
 }
 
-// a reply with no verdict at all is a blocker, and so is a verdict word that is not after the label
+// a reply with no verdict at all, and a verdict word that is not pass or fail, are unusable replies: the plan round is incomplete, so the run stops with no question
 reset();
 scripted({ 'plan-check-opus*': 'looks great to me, ship it', 'plan-check-neon*': 'The tests pass and checks pass. VERDICT: NEEDS REVISION' });
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'plan-failed', 'no verdict, and a buried verdict');
-if (!asks[0].opts.title.includes('opus: reviewer failed') || !asks[0].opts.title.includes('neon: did not pass')) fail(`blockers named wrongly: ${asks[0].opts.title}`);
+same(asks.map((a) => a.name), [], 'an incomplete plan round asks the owner nothing');
 
 // a run with no owner intent is still gated by its reviewers (no agent-check step, no check-in)
 reset();
@@ -1816,14 +1816,14 @@ same(rec.reviews.map((x) => [x.name, x.verdict]), [['opus', 'pass'], ['neon', 'p
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts the record');
 if (!logRows().some((x) => x.run === p.name && x.stage === 'checkin' && x.outcome === 'passed')) fail('the check-in is not logged');
 
-// a check-in that says PASS with no rows has checked nothing: it is a gap, the builder is sent to fix, and the next check-in (with rows) passes
+// a check-in that says PASS with no rows has checked nothing: an unusable reply, so the round is incomplete and the run ends checkin-failed with no fix and no question
 reset();
 scripted({ implement: writes('a.txt'), 'checkin-c1-opus': 'VERDICT: PASS', 'fix-gaps-f1': writes('z.txt') });
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
-same(r.result.outcome, 'completed', 'a rowless check-in pass is repaired, then passes');
-if (!names(r.calls).includes('fix-gaps-f1')) fail('a check-in PASS with no rows was taken as a pass');
-if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes(`agent-report '${p.name}' 'fix-gaps-f1' builder "one line"`)) fail('a fix round brief carries the report line with the run name and the fix stage');
+same(r.result.outcome, 'checkin-failed', 'a rowless check-in pass is an incomplete round');
+if (names(r.calls).includes('fix-gaps-f1')) fail('a check-in PASS with no rows was sent to a builder');
+same(asks.map((a) => a.name), [], 'an incomplete check-in asks the owner nothing');
 
 // gaps then a fix, then a failed review and a second fix: the P0 case. Names never collide (the journal rejects a repeat) and the check-in runs again on every new head.
 // The first round of a loop fixes without asking anyone and without the churn judge.
@@ -1835,6 +1835,7 @@ scripted({
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
 same(r.result.outcome, 'completed', 'a check-in fix, then a review fix');
+if (!r.calls.find((c) => c.name === 'fix-gaps-f1').opts.brief.includes(`agent-report '${p.name}' 'fix-gaps-f1' builder "one line"`)) fail('a fix round brief carries the report line with the run name and the fix stage');
 same(names(r.calls), [
   'explore-and-plan', 'plan-check-opus', 'plan-check-neon', 'implement',
   'checkin-c1-opus', 'checkin-c1-neon', 'fix-gaps-f1',
@@ -1885,7 +1886,7 @@ same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-round').map
 if (!logRows().some((x) => x.run === p.name && x.stage === 'repair-stop' && x.kind === 'review' && x.choice === 'abort')) fail('the stop and the owner\'s choice are not logged');
 // continue: one more fix round, then the judge looks again; no answer ends it
 reset();
-scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
 script.answer = (n) => (n === 'repair-stop-review-r2' ? 'continue' : n.startsWith('repair-stop') ? 'timeout' : 'approve');
 r = await done(changePayload(repo, {}));
 same(r.result.outcome, 'review-failed', 'continue, then churn again, then no answer');
@@ -1896,7 +1897,7 @@ if (!stepNames.includes('mark-repair-start-review-stop-r2')) fail('the repair cl
 // a judge that cannot run, or says it cannot tell, is a stop and never a silent continue. A judge that cannot run is called twice (the retry), so it is queued twice.
 for (const verdict of ['uncertain', 'error', 'garbage']) {
   reset();
-  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
   script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
   queueChurn(...(verdict === 'uncertain' ? [verdict] : [verdict, verdict]));
   r = await done(changePayload(repo, {}));
@@ -1914,7 +1915,7 @@ for (const verdict of ['uncertain', 'error', 'garbage']) {
 }
 // a review judge that errors once and then answers: the retry answers, the fix round runs, and no question is asked at that round
 reset();
-scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
 script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
 queueChurn('error', 'progress');
 r = await done(changePayload(repo, {}));
@@ -1925,7 +1926,7 @@ same(asks.map((a) => a.name), ['repair-stop-review-r3'], 'the only question is a
   const savedBudget = process.env.CHANGE_REPAIR_BUDGET_MS;
   process.env.CHANGE_REPAIR_BUDGET_MS = '1';
   reset();
-  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+  scripted({ implement: writes('a.txt'), 'diff-review-neon*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
   script.answer = (n) => (n.startsWith('repair-budget') ? 'abort' : 'approve');
   queueChurn('progress');
   r = await done(changePayload(repo, {}));
@@ -1936,7 +1937,7 @@ same(asks.map((a) => a.name), ['repair-stop-review-r3'], 'the only question is a
 }
 // a gaps loop and a review loop keep their own rounds: the review judge never sees gaps rounds, and the first failing review is round 1 even after a gaps fix
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-*': fixWrites, 'diff-review-neon*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+scripted({ implement: writes('a.txt'), 'checkin-c1-*': GAPS, 'fix-gaps-*': fixWrites, 'diff-review-neon*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
 script.answer = (n) => (n.startsWith('repair-stop') ? 'abort' : 'approve');
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
 same(r.result.outcome, 'review-failed', 'a check-in fix, then reviews that keep failing');
@@ -1974,7 +1975,7 @@ same(logRows().filter((x) => x.run === p.name && x.stage === 'repair-stop').map(
 
 // a sign-off holds for its head only: a later fix changes the head and the check-in runs again, with its own sign-off
 reset();
-scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-*': fixWrites, 'diff-review-neon-f1': 'VERDICT: FAIL' });
+scripted({ implement: writes('a.txt'), 'checkin-*': GAPS, 'fix-*': fixWrites, 'diff-review-neon-f1': 'VERDICT: FAIL\nneeds more' });
 script.answer = (n) => (n.startsWith('repair-stop-gaps') ? { choice: 'sign-off', reason: `owner read it (${n})` } : 'approve');
 p = changePayload(repo, { ownerIntent: INTENT_TEXT });
 r = await done(p);
@@ -1985,7 +1986,7 @@ same([rec.checkin.state, rec.checkin.reason, rec.checkin.head === rec.head, rec.
 same(mergeGateMod.validateChangeRecord(rec, rec.head).ok, true, 'merge-gate accepts a signed-off record');
 // an unchanged head is not checked twice
 reset();
-scripted({ implement: writes('a.txt'), 'diff-review-neon': 'VERDICT: FAIL', 'fix-review-f1': 'tried, changed nothing' });
+scripted({ implement: writes('a.txt'), 'diff-review-neon': 'VERDICT: FAIL\nneeds more', 'fix-review-f1': 'tried, changed nothing' });
 r = await done(changePayload(repo, { ownerIntent: INTENT_TEXT }));
 same(names(r.calls).filter((n) => n.startsWith('checkin-')), ['checkin-c1-opus', 'checkin-c1-neon'], 'a fix that changed nothing leaves the passed head alone');
 
@@ -2548,11 +2549,11 @@ same(table(p.name), [
   ['diff-review', 'neon', 'pass', 0, 'diff-review', 'fail', false],
 ], 'a closed deferral is logged as the fail it is');
 
-// 14. check-in blockers: each gap row of a reviewer is one blocker (two rows, two), and a gaps verdict with no rows is one blocker, never zero
+// 14. check-in blockers: each gap row of a reviewer is one blocker (two rows, two). A gaps verdict with no gap row is an unusable reply, not a blocker
 reset();
 scripted({
   'checkin-c1-opus': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/a.ts:1\nASK 2 | explicit | dropped | src/b.ts:2',
-  'checkin-c1-neon': 'VERDICT: GAPS',
+  'checkin-c1-neon': 'VERDICT: GAPS\nASK 1 | explicit | dropped | src/c.ts:1',
   'fix-gaps-f1': writes('gap.txt', 'gap fixed\n'),
 });
 p = changePayload(repo, { ownerIntent: INTENT });
@@ -2568,7 +2569,7 @@ same(table(p.name), [
   ['checkin', 'neon', 'pass', 0, 'checkin', 'gaps', false],
   ['diff-review', 'opus', 'pass', 0, 'checkin', 'pass', false],
   ['diff-review', 'neon', 'pass', 0, 'checkin', 'pass', false],
-], 'check-in blockers: the gap rows, or one for a gaps verdict with none');
+], 'check-in blockers: the gap rows of each reviewer');
 
 console.log(JSON.stringify({ ok: true }));
 });
@@ -3387,7 +3388,7 @@ dropWorktree(repo, r.result);
 
 REPAIR_NOTE_REVIEW_JS = repair_note_js(r"""
 const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
-scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL\nneeds more', 'fix-review-*': fixWrites });
 script.answer = (n) => (n === 'repair-stop-review-r2' ? { choice: 'continue', reason: 'NOTE-REVIEW-SENTINEL' } : 'abort');
 const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
 const r = await runAsync('change', p);
@@ -3520,7 +3521,7 @@ dropWorktree(repo, r.result);
 REPAIR_BUDGET_REVIEW_JS = repair_note_js(r"""
 process.env.CHANGE_REPAIR_BUDGET_MS = '1';
 const fixWrites = (name, opts, ctx) => writes(`${name}.txt`)(name, opts, ctx);
-scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL', 'fix-review-*': fixWrites });
+scripted({ implement: writes('a.txt'), 'diff-review-*': 'VERDICT: FAIL\nBUDGET-FINDING-SENTINEL the check repeats', 'fix-review-*': fixWrites });
 queueChurn('progress');
 script.answer = (n) => (n === 'repair-budget-review-f1' ? { choice: 'continue' } : 'abort');
 const p = changePayload(repo, { ownerIntent: 'NOTE-INTENT-SENTINEL' });
@@ -3529,7 +3530,7 @@ const fixes = r.calls.filter((c) => c.name.startsWith('fix-review-'));
 const brief = (n) => (fixes.find((c) => c.name === n) || { opts: { brief: '' } }).opts.brief;
 same(asks.map((a) => a.name).includes('repair-budget-review-f1'), true, 'the review budget card opened');
 same(fixes.map((c) => c.name).slice(0, 2), ['fix-review-f1', 'fix-review-f2'], 'two review fixes ran after the budget card');
-same([brief('fix-review-f2').includes("Owner's note"), brief('fix-review-f2').includes('VERDICT: FAIL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [false, true, true], 'Continue with no note: no note block, findings and Owner Intent kept');
+same([brief('fix-review-f2').includes("Owner's note"), brief('fix-review-f2').includes('BUDGET-FINDING-SENTINEL'), brief('fix-review-f2').includes('NOTE-INTENT-SENTINEL')], [false, true, true], 'Continue with no note: no note block, the review finding and Owner Intent kept');
 dropWorktree(repo, r.result);
 """)
 

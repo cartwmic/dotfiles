@@ -919,7 +919,7 @@ class FinalTreeCheckStopsARunThatMovedAfterTheReview(unittest.TestCase):
         self._assert_stopped(self._run("tree-moved-odd-names", ODD_NAMES_AFTER_REVIEW))
 
 
-# A reviewer's turn fails (no vote) beside a reviewer's finding: triage is not eligible, so the repair is the plain one and writes no triage rows.
+# A reviewer's turn fails (no vote) beside a reviewer's finding: the round is incomplete, so the review ends with no repair and writes no triage rows.
 PLAIN_PATH_FAILED_REVIEWER_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
 script.fails = (n) => (n === "diff-review-neon" ? "the reviewer turn failed" : null);
@@ -937,14 +937,15 @@ dropWorktree(repo, r.result);
 """
 
 
-class AFailedReviewerTurnTakesThePlainRepairPath(unittest.TestCase):
+class AFailedReviewerTurnEndsTheReviewWithNoRepair(unittest.TestCase):
+    # Changed with the incomplete-round rule: the failed reviewer makes the round incomplete, so the review ends review-failed before any repair. The genuine finding is not sent to a builder.
     def test_a_reviewer_turn_that_fails_beside_a_finding_writes_no_triage_rows_and_no_triage_brief(self):
         out = run_harness("plain-path-failed-reviewer", PLAIN_PATH_FAILED_REVIEWER_JS)
-        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["outcome"], "review-failed")
         self.assertEqual(out["triageBriefs"], [])
         self.assertEqual([s for s in out["stages"] if "triage" in s], [])
         self.assertIn("reviewer-failed", out["stages"])
-        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], ["fix-review-f1"])
+        self.assertEqual([c for c in out["calls"] if c.startswith("fix-")], [])
 
 
 # The owner card's private part starts at this marker (privateReasonsMarker in ask-owner.ts). Everything before it is the public part.
@@ -1155,7 +1156,7 @@ console.log(JSON.stringify({
 ADOPT_FINDING_JS = ADOPT_FIXTURE + r"""
 runScenario(async () => {
 scripted({
-  'diff-review-neon': { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] },
+  'diff-review-neon': { verdict: 'fail', findings: 'the duplicate check already runs in verify', notes: '', deferrals: [] },
   'fix-review-f1': () => { throw new Error('an adopt run never edits'); },
   'assess-review-r1': () => { throw new Error('an adopt run never assesses'); },
 });
