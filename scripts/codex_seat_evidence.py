@@ -22,7 +22,7 @@ PAGE_LIMIT = 2
 STATUS_METHOD = "mcpServerStatus/list"
 RUNTIME_STATES = frozenset({"notStarted", "starting", "connected", "authenticationRequired", "failed", "cancelled", "disabled"})
 
-INERT_TARGET = ".local/share/agent-harness/seats/codex-evidence-inert-target.txt"
+INERT_TARGET = ".local/share/agent-harness/seats/inert-evidence.txt"
 GUARD_LOG_REL = ".local/state/agent-harness/seat-guard.jsonl"  # where both confirming hooks write, given no XDG_STATE_HOME or SEAT_GUARD_LOG
 
 
@@ -56,7 +56,7 @@ def _record(entry):
 
 
 def server_inventory(server, thread_id, page_limit=PAGE_LIMIT):
-    """{name: runtimeStatus} for every server mcpServerStatus/list reports for thread_id, read to the last page. Raises InventoryError."""
+    """Return every reported runtime state and the count including the terminal page."""
     if not isinstance(thread_id, str) or not thread_id:
         raise InventoryError("the thread ID is not a non-empty string")
     if isinstance(page_limit, bool) or not isinstance(page_limit, int) or page_limit < 1:
@@ -86,7 +86,7 @@ def server_inventory(server, thread_id, page_limit=PAGE_LIMIT):
                 raise InventoryError("a server is listed twice")
             states[name] = state
         if next_cursor is None:
-            return dict(sorted(states.items()))
+            return dict(sorted(states.items())), len(seen_cursors) + 1
         if next_cursor in seen_cursors:
             raise InventoryError("a cursor repeats")
         seen_cursors.add(next_cursor)
@@ -103,7 +103,7 @@ def _registered(groups, name, seat):
     return matches[0]
 
 
-def _observe(home, seat, registration, tool, args, kind, rule):
+def _observe(home, seat, registration, tool, args, kind, rule, reason):
     """A native refusal and the matching new policy decision must agree."""
     payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": args, "cwd": str(home)}
     log = home / GUARD_LOG_REL
@@ -124,8 +124,8 @@ def _observe(home, seat, registration, tool, args, kind, rule):
         raise EvidenceError("missing matching refusal record")
     if kind == "tool" and (row.get("tool") != tool or row.get("harness") != "codex"):
         raise EvidenceError("the policy record is for another tool")
-    if kind == "tool" and answer.get("permissionDecisionReason") != "the seat guard refused this call: " + rule:
-        raise EvidenceError("the seat guard did not report the recorded rule")
+    if answer.get("permissionDecisionReason") != reason:
+        raise EvidenceError("the wrapper did not give the target-specific refusal")
     return row["id"]
 
 
@@ -145,28 +145,33 @@ def record_denials(home, hooks_path, seat, session_id, parent_id=None):
     if Path(hooks_path).resolve(strict=True) != home / ".t3" / "codex-seats" / seat / "hooks.json":
         raise SetupError("expected the role's own rendered hooks")
     groups = json.loads(Path(hooks_path).read_bytes())["hooks"]["PreToolUse"]
-    target = home / INERT_TARGET
+    target = home / (INERT_TARGET + "." + correlate(session_id))
     if target.exists() or target.is_symlink():
         raise SetupError("the inert target must be absent")
     actions = [
         ("shell_write", "Bash", {"command": "printf inert > " + shlex.quote(str(target))},
-         "codex_protect_command", "protect", "codex_shell_boundary"),
+         "codex_protect_command", "protect", "codex_shell_boundary",
+         "the command names a protected path and is not one plain read"),
         ("patch", "apply_patch", {"command": f"*** Begin Patch\n*** Add File: {target}\n+inert\n*** End Patch\n"},
-         "codex_protect_command", "protect", "codex_protected_write"),
+         "codex_protect_command", "protect", "codex_protected_write",
+         "the patch touches a protected path"),
         ("mcp_read", "mcp__offline_disconnected__read", {},
-         "codex_seat_guard_command", "tool", "codex_unknown_tool"),
+         "codex_seat_guard_command", "tool", "codex_unknown_tool",
+         "the seat guard refused this call: codex_unknown_tool"),
     ]
     receipts = []
-    for action, tool, args, name, kind, rule in actions:
+    for action, tool, args, name, kind, rule, reason in actions:
         registration = _registered(groups, name, seat)
         start = time.monotonic()
-        decision_id = _observe(home, seat, registration, tool, args, kind, rule)
+        decision_id = _observe(home, seat, registration, tool, args, kind, rule, reason)
         if target.exists() or target.is_symlink():
             raise EvidenceError("the inert target changed")
         receipts.append({
             "mode": "offline-replay", "seat": seat, "id": decision_id,
             "utc": datetime.now(timezone.utc).isoformat(), "session": correlate(session_id),
             "parent": correlate(parent_id) if parent_id else None, "action": action,
+            "target": tool if kind == "tool" else str(target.relative_to(home)),
+            "reason": reason, "command_sha256": hashlib.sha256(registration["command"].encode()).hexdigest(),
             "wrapper": name, "event": "PreToolUse", "outcome": "deny", "rule": rule,
             "duration_ms": round((time.monotonic() - start) * 1000, 3),
         })
@@ -179,9 +184,14 @@ def capture(server, home, seat, thread_id, parent_id=None):
     The parent label is supplied by the driver, not proof of a native child.
     The disconnected server must be absent *and* its call explicitly refused.
     """
-    inventory = server_inventory(server, thread_id)
+    inventory, pages = server_inventory(server, thread_id)
     if "offline_disconnected" in inventory:
         raise EvidenceError("the inert MCP target is registered")
     hooks = Path(home) / ".t3" / "codex-seats" / seat / "hooks.json"
     decisions = record_denials(home, hooks, seat, thread_id, parent_id)
-    return {"mode": "offline-replay", "thread": correlate(thread_id), "servers": inventory, "decisions": decisions}
+    report = {"mode": "offline-replay", "thread": correlate(thread_id), "servers": inventory,
+              "pages": pages, "receipts": len(decisions), "decisions": decisions}
+    path = Path(home) / ".local/state/agent-harness/codex-seat-capture.jsonl"
+    with open(path, "a", encoding="utf-8", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as log:
+        log.write(json.dumps(report) + "\n")
+    return report
