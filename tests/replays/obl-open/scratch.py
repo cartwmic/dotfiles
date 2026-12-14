@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+import handoffs
 from workflow_reads import workflow_reads
 
 HERE = Path(__file__).resolve().parent
@@ -128,6 +129,8 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                    WATCHDOG_T3_PAUSED_LIST_FILE=work / "paused.json",
                    WATCHDOG_T3_ENV_LIST_FILE=work / "links.json",
                    WATCHDOG_OBL_BIN=self.stubs / "obl", WATCHDOG_OPEN_ITEMS_BIN="/nonexistent/open-items")
+        if work.name == "obl-exit":
+            handoffs.install(self, env)
         os.environ.clear()
         os.environ.update({k: str(v) for k, v in env.items()})
         os.chdir(self.home)
@@ -194,8 +197,18 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                 time.sleep(0.25)
             else:
                 raise TimeoutError("scratch server failed to report readiness")
+            # safety-deadline: the listener can precede project and workflow registration.
+            while time.monotonic() < deadline:
+                try:
+                    self.cli("list")
+                    break
+                except (AssertionError, ValueError):
+                    assert srv.poll() is None, "server exited before registration"
+                    time.sleep(0.5)
+            else:
+                raise TimeoutError("workflow list unavailable")
             subprocess.run([sys.executable, "-I", HERE / "threads.py", self.binary, self.base,
-                            str(self.port), self.ops], check=True, timeout=140)
+                            str(self.port), self.ops], check=True, timeout=240)
             self.coord = (self.ops / "coordinator-thread-id").read_text().strip()
             self.main_real = (self.ops / "main-thread-id").read_text().strip()
             assert self.coord and self.main_real and self.coord != self.main_real
@@ -221,7 +234,12 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
         # manual scan at a time, so there is no concurrent writer.
         runs = self.read("list")["runs"]
         write_json(self.work / "workflows.json", [r for r in runs if r["status"] != "skipped" or r["parentRunId"]])
-        write_json(self.work / "paused.json", self.read("list", status="paused")["runs"])
+        paused = self.read("list", status="paused")["runs"]
+        if self.work.name == "obl-exit":
+            assert not paused
+            paused.append(dict(runId="scratch-paused", workflow="constructed", status="paused", pauses=1))
+            write_json(self.work / "questions.json", self.read("questions", kind="decision")["questions"])
+        write_json(self.work / "paused.json", paused)
         started = self.cli("start", "--key", "driver-" + key, "--input", "{}", "watchdog-hourly")
         write_json(self.work / (key + ".start.out"), started)
         rid = started["run"]["runId"]

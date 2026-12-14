@@ -138,6 +138,7 @@ def l1_missed_handoff(s):
     _seed_l1(s, shift)
     first = s.tick("l1-1", ms=tick if s.seam else None)
     _main_note(s, f"L1 shift_ms={shift} flags={first.scan.get('livenessFlagged', 0)} notices={len(first.sent('liveness'))}")
+    assert "livenessSources" in first.scan, "no liveness observation"
     assert (first.scan["livenessSources"], first.scan["livenessItems"], first.scan["livenessFlagged"],
             first.scan["sourceErrors"], first.scan["sourceStatus"]) == (1, 2, 2, 0, "obl=ok ledger=missing")
     actual = [r["item"] for r in first.rows if r.get("action") == "watchdog-liveness"

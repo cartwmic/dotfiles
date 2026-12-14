@@ -11,6 +11,10 @@ import tempfile
 env = os.environ
 cli = env["SCRATCH_REAL_T3"]
 args = sys.argv[1:]
+if args == ["workflow", "show", "scratch-paused", "--json"]:
+    print(json.dumps({"run": {"runId": "scratch-paused", "status": "paused"},
+                      "steps": [dict(name="constructed", status="paused", attempts=1, detail="paused")]}))
+    sys.exit(0)
 if args[:2] not in (["thread", "send"], ["thread", "show"]):
     os.execv(cli, [cli, *args])
 

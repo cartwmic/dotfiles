@@ -4,6 +4,8 @@ from functools import partial
 from pathlib import Path
 import re
 
+import handoffs
+
 from scratch import FIXTURES, append_rows, iso, now_ms, read_json, read_rows, write_json
 
 TRIAGE_FIELDS = set("""agentCheckErrors workflowFailures crashedRuns traceErrors planeSyncFailures
@@ -70,7 +72,8 @@ def source_error(s, source, fault):
     if large:
         summary = "constructed B1 detail." * 50000
         write_json(s.triage_file, dict(severity="info", summary=summary, recommended_action="ack"))
-    t = s.tick("source")
+        ids = handoffs.seed(s)
+    t = s.tick("source", now_ms() + 70 * 60_000 if large else None)
     assert t.scan["sourceErrors"] == 1 + gate and t.scan["outcome"] == "candidates"
     assert f"{source}=error" in t.scan["sourceStatus"]
     details = t.result["details"].splitlines()
@@ -80,6 +83,7 @@ def source_error(s, source, fault):
     t.acked()
     card, = t.sent("watchdog-alert")
     if large:
+        handoffs.check(s, t, ids)
         assert card["noticeCut"] == 1
         body, = [text for text in t.texts if f'[{card["marker"]}]' in text]
         assert len(body) <= 8000

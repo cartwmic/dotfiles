@@ -17,7 +17,7 @@ The fixtures were made by a local script that is not committed. It kept only the
 - Workflow files are staged from the ref under test with `git archive`. Two manual runs in the previous replay each captured an extra scan. The driver now verifies the staged source byte for byte, removes only the ten-minute trigger from the disposable watchdog copy and checks the result. Manual runs use the original workflow body and approval, with exactly one scan per run. This replay does not exercise the scheduled trigger. No installed workflow or schedule changes.
 - Scratch threads: the driver creates a Coordinator and a Main thread through the scratch server's WebSocket, with an offline model, and checks both are empty. No model is called.
 - Before each manual start the driver captures the workflow and paused-run lists from that scratch server through the same interface the CLI uses. It reads the empty environment link list once per home. The scan reads those snapshots through its file inputs. Thread delivery and read-back use the pinned CLI.
-- Triage, ledger, open-items, obl and agent-check use controlled inputs. The unrelated database, cluster, churn and quiet checks are off. The replay does not establish their behaviour.
+- Triage, ledger, open-items, obl and agent-check use controlled inputs. General thread, cluster and churn checks are off. The long-card scan turns on quiet handoffs. It uses 20 offline threads with real messages and 15 constructed open pull requests apiece in the disposable database. A controlled judge returns handoff for each thread. If the SQLite command is absent, Python runs the same queries read-only through SQLite. This scan adds one constructed paused run to the empty paused list and supplies its failed step. The quiet, paused-run and card notices all go to the scratch Coordinator.
 
 ## Rows
 
@@ -45,7 +45,7 @@ The fixtures were made by a local script that is not committed. It kept only the
 | L6-L9, L7 | Active work, owner waits and a closed ask with and without later progress | Constructed |
 | L8-ledger | Missing, invalid and failed sources. With repeats off, a malformed gate map and an invalid ledger response must each produce a named error | Constructed |
 | R4-R5, R6-R9 | Gates, holds, escalation, source failures and the repeat switch | Constructed |
-| B1-send | A 1.1 MB card summary survives in the saved file. The sent notice includes the marker and path within 8,000 characters. | Constructed summary, scratch delivery |
+| B1-send | The 20-thread quiet handoff and the 1.1 MB card summary survive in full in the saved files. The open-item callback also sends its notice. The sent notice includes the marker and path within 8,000 characters. | Constructed summary, scratch delivery |
 | B1-empty, B1-wrong-thread, B1-faults, B1-retry | Empty threads, wrong destinations, failed reads and sends, and a single retry at the saved destination | Scratch delivery with controlled faults |
 | false-alert | Daily measures and follow-through | Constructed |
 
@@ -87,3 +87,4 @@ These observations describe the named revisions. Later revisions added the missi
 
 - On 2026-12-14 the serial run at `ad98575cb` was cancelled after 20 groups passed. Cleanup was confirmed. There is no complete result for that revision.
 - On 2026-12-14 the first parallel attempt at `eb8fddc41` started 127 manual runs in 41 homes. After about 15 minutes the privacy check stopped on this document and no group verdicts were reported. The two initial comparisons stopped before any baseline behaviour was observed. The first expected a different checkout branch and the second expected a Main destination in the old watchdog.
+- On 2026-12-14 at `af7035d29` one project failed to register. Only five of the six triage comparisons ran. This incomplete baseline does not establish all three misses.

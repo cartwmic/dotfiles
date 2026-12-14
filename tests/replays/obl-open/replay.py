@@ -138,27 +138,31 @@ def privacy(ids):
 def worker(name, root, port, main, strict):
     started = time.monotonic()
     ids = []
+    started_runs = 0
     work = root / "homes" / name
     stage_name = "setup-server"
     try:
         s = Scratch(root, work, port, main, strict)
         with s.server():
             ids.extend([s.coord, s.main_real])
+            if name == "obl-exit":
+                ids.extend((s.ops / "handoffs").read_text().splitlines())
             stage_name = "journey"
             try:
                 GROUPS[name][1](s)
                 assert s.runs, "no workflow ran"
                 assert len(list(work.glob("*.status"))) == len(s.runs), "incomplete scan evidence"
             finally:
+                started_runs = len(s.runs)
                 ids.extend(s.runs)
-        return ids, None
+        return ids, started_runs, None
     except Exception as err:
         file, line, *_ = traceback.extract_tb(err.__traceback__)[-1]
         reason = type(err).__name__
         if isinstance(err, (AssertionError, TimeoutError, KeyError, ValueError, TypeError)):
             reason += " " + str(err)[:210]
         print("Stopped", name, Path(file).name, line, type(err).__name__, flush=True)
-        return ids, (stage_name, f"{name} {Path(file).name}:{line} {reason}")
+        return ids, started_runs, (stage_name, f"{name} {Path(file).name}:{line} {reason}")
     finally:
         os.chdir(root)
         if work.exists():
@@ -184,7 +188,7 @@ def replay(args, root):
     main, source, has_main = stage(root, sha)
     fixtures()
     ids = {main}
-    privacy(ids)  # Reject static matches before starting servers. Check generated ids after teardown.
+    privacy(ids.copy())  # Reject static matches before starting servers. Check generated ids after teardown.
     errors = {}
     if not has_main:
         errors["main-drift"] = ["no Main destination in the staged watchdog"]
@@ -194,7 +198,10 @@ def replay(args, root):
         errors["structural-delivery"] = ["check steward reply and watchdog card routing"]
     assert all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in GROUPS), "unsafe journey path"
     (root / "homes").mkdir()
-    names = list(GROUPS)
+    # Launch the longest chains first so short comparisons can fill the remaining slots.
+    names = sorted(GROUPS, key=lambda name: name not in {
+        "obl-exit", "dl-complete", "r3-progress", "r6-gate-transfer", "b1-coord-send-read",
+        "b1-main-escalation", "b1-coord-pre-send-alias", "b1-retry-second"})
     if args.ref == "main" and not has_main:
         # The historical comparison needs only R1, L1 and both halves of D1.
         # Unsupported rows remain explicit failures. HEAD always runs every group.
@@ -209,10 +216,9 @@ def replay(args, root):
                    for name, port in zip(names, ports(len(names)))}
         for future in as_completed(futures):
             name = futures[future]
-            observed, problem = future.result()
+            observed, count, problem = future.result()
             ids.update(observed)
-            if len(observed) > 2:
-                completed += len(observed) - 2
+            completed += count
             if problem:
                 stage_name, detail = problem
                 if stage_name != "journey":
