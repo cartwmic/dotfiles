@@ -94,11 +94,11 @@ const PROOF_FIELDS = [
 ];
 
 export function ownerNone(): OwnerSource {
-  return { verify: unavailable };
+  return { verify: () => "unavailable" };
 }
 
-function unavailable(_ref: string): OwnerAnswer {
-  return "unavailable";
+export function uniqueRowIds(c: Contract): boolean {
+  return new Set(c.rows.map((r) => r.id)).size === c.rows.length;
 }
 
 export function contractDigest(c: Contract): string {
@@ -328,6 +328,7 @@ function droppedDetail(frozen: Contract, delta: unknown): string {
 }
 
 export function amend(frozen: Contract, delta: unknown, author: string, owner: OwnerSource): AmendResult {
+  if (!uniqueRowIds(frozen)) return refuse("untyped-rewrite", "duplicate row id");
   const d = asDelta(delta);
   if (d === undefined) return refuse("untyped-rewrite", droppedDetail(frozen, delta));
   if (d.op === "add") {

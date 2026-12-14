@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { amend, contractDigest, evaluate, freeze, ownerNone, render } from "./kernel.ts";
+import { amend, contractDigest, evaluate, freeze, ownerNone, render, uniqueRowIds } from "./kernel.ts";
 import type { Contract, Delta, Evidence, Target } from "./kernel.ts";
 
 // Command-line entry for the obligation kernel. Exit 0: holds or accepted. Exit 1: evidence refused.
@@ -65,7 +65,7 @@ function contractOk(v: unknown): boolean {
   const c = v as Contract;
   if (!isObj(c) || c.schema !== 1 || !Array.isArray(c.not_rows)) return false;
   if (!c.not_rows.every(isObj)) return false;
-  return Array.isArray(c.rows) && c.rows.length > 0 && c.rows.every(rowOk);
+  return Array.isArray(c.rows) && c.rows.length > 0 && c.rows.every(rowOk) && uniqueRowIds(c);
 }
 
 function targetOk(v: unknown): boolean {
