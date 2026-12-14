@@ -2,21 +2,22 @@
 
 ## What this folder holds
 
-- `run.sh`: the replay driver. Use `bash tests/replays/obl-open/run.sh --ref HEAD` on an isolated Linux worker. Use `--ref main` with the verified baseline available locally for the comparison. The worker count defaults to the CPU allocation in `CI_PAR_JOBS` or four elsewhere. When setup succeeds, every result prints `PASS` or `FAIL <row> <reason>`. Setup errors and failed journeys return a nonzero exit code.
+- `run.sh`: the replay driver. Use `bash tests/replays/obl-open/run.sh --ref HEAD` in an isolated Linux environment. Use `--ref main` with the verified baseline available locally for the comparison. On the earlier main without Main routing, the driver runs the recorded failure, missed handoff and six triage comparisons. It reports unsupported branch-only rows as failures. HEAD runs every journey. Parallelism defaults to half the CPU allocation in `CI_PAR_JOBS` or four elsewhere. When setup succeeds, every result prints `PASS` or `FAIL <row> <reason>`. Setup errors and failed journeys return a nonzero exit code.
 - `fixtures/r1-plan-failures.jsonl`: historical, sanitized. The 27 plan-failed stops in the hour from 2026-12-12 18:51:45 to 19:51:45 UTC, with the item each run belongs to (14 items), plus one pre-window pair at 18:44:17 UTC. Four recorded plan-gate passes from the same hour retain only the time, workflow, stage, outcome and an alias for each run. The gate rows had no item field. Run and item ids are placeholders (`run-NN`, `item-NN`). Free-text detail is dropped.
 - `fixtures/d1-recorded-scans.jsonl`: historical, sanitized. Three recorded watchdog scans (2026-12-13 17:50, 18:40 and 19:40 UTC) with their verdict rows, and the change failure rows in each scan's 12-minute window. Only the keys the scan reads are kept.
 - Constructed inputs: the L1, W1, L4 and L8 journeys construct their inputs in the replay helpers. They are labelled constructed, and there is no fixture file for them. The December 13 stop times are the real ones (Cursor 17:03:13 UTC, Pi 17:07:52 UTC). The items, owners and task links are constructed.
 
-The fixtures were made by a local script that is not committed. It kept only the keys listed above, replaced ids with placeholders and dropped detail text. The PRIVACY row checks the public files for home and user paths, UUID shapes, MCP prefixes and line references, and for this run's private identifiers.
+The fixtures were made by a local script that is not committed. It kept only the keys listed above, replaced ids with placeholders and dropped detail text. The PRIVACY row checks the public files for home directories and account paths, UUID shapes, MCP prefixes and line references, and for this run's private identifiers.
 
 ## Runtime and setup
 
-- The T3 runtime is the pinned version in `.chezmoidata.toml` at the ref under test. Each worker node caches the release archive by SHA-256. The driver downloads it only on a cache miss and verifies the archive before every extraction. A mismatch stops the run.
+- The T3 runtime is the pinned version in `.chezmoidata.toml` at the ref under test. The replay caches the release archive by SHA-256. The driver downloads it only on a cache miss and verifies the archive before every extraction. A mismatch stops the run.
 - The scratch home has `workflowsEnabled` set, plus a scratch-only schedule approval for `watchdog-hourly`. The manual workflow checks this approval even with the timer removed.
-- Each independent journey runs in a fresh home with its own loopback server, port, recipients and state. Only dependent scans in a journey share state. The first manual scan proves registration. The worker waits for server readiness before the first CLI call and removes its home after stopping the server.
+- Each independent journey runs in a fresh home with its own loopback server, port, recipients and state. Only dependent scans in a journey share state. The first manual scan proves registration. The pinned CLI starts runs and answers their cards. Each journey uses a temporary read-only session on that same server for workflow status and question reads, then revokes it. The driver waits for server readiness before the first CLI call and removes its home after stopping the server.
 - Workflow files are staged from the ref under test with `git archive`. Two manual runs in the previous replay each captured an extra scan. The driver now verifies the staged source byte for byte, removes only the ten-minute trigger from the disposable watchdog copy and checks the result. Manual runs use the original workflow body and approval, with exactly one scan per run. This replay does not exercise the scheduled trigger. No installed workflow or schedule changes.
 - Scratch threads: the driver creates a Coordinator and a Main thread through the scratch server's WebSocket, with an offline model, and checks both are empty. No model is called.
-- Stubs replace every outside tool the scan calls (triage, ledger, open-items, obl, agent-check). Each stub's output is set by the driver for one tick.
+- Before each manual start the driver captures the workflow and paused-run lists from that scratch server through the same interface the CLI uses. It reads the empty environment link list once per home. The scan reads those snapshots through its file inputs. Thread delivery and read-back use the pinned CLI.
+- Triage, ledger, open-items, obl and agent-check use controlled inputs. The unrelated database, cluster, churn and quiet checks are off. The replay does not establish their behaviour.
 
 ## Rows
 
@@ -84,4 +85,5 @@ These observations describe the named revisions. Later revisions added the missi
 - At `3c274ed0d` on 2026-12-14 the replay passed 30 groups and failed five. The failures were R6-R9, B1-faults, B1-wrong-thread, B1-retry and false-alert. The closed-ask case and Main receipt passed. Two manual runs captured an extra scan.
 - At `92bc609a4` on 2026-12-14 the replay passed 34 groups. R6-R9 failed because the fifth item's second failure was five minutes old at the second scan. It still counted as a routine failure. The next revision delayed the scan. The parallel replay restores the ten-minute cadence and requires both the routine detail and the escalation.
 
-- On 2026-12-14 the serial run at `ad98575cb` was cancelled after 20 groups passed. The worker reported cleanup. There is no complete result for that revision.
+- On 2026-12-14 the serial run at `ad98575cb` was cancelled after 20 groups passed. Cleanup was confirmed. There is no complete result for that revision.
+- On 2026-12-14 the first parallel attempt at `eb8fddc41` started 127 manual runs in 41 homes. After about 15 minutes the privacy check stopped on this document and no group verdicts were reported. The two initial comparisons stopped before any baseline behaviour was observed. The first expected a different checkout branch and the second expected a Main destination in the old watchdog.

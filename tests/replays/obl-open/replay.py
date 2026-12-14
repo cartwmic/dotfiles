@@ -100,11 +100,11 @@ schedules:
     copy.write_bytes(before + after)
     assert copy.read_bytes() == before + after, "unexpected change in disposable workflow"
     print("Only the scratch timer was removed. The scheduled trigger was not exercised.")
-    def main_id(text):
-        return re.search(r'const MAIN_THREAD_ID *= *"([0-9a-f-]{36})"', text)[1]
-    main = main_id(src.decode())
-    assert main == main_id((base / "workflows/decision.ts").read_text()), "different Main destinations"
-    return main, src.decode()
+    pattern = r'const MAIN_THREAD_ID *= *"([0-9a-f-]{36})"'
+    main, = re.findall(pattern, (base / "workflows/decision.ts").read_text())
+    targets = re.findall(pattern, src.decode())
+    assert not targets or targets == [main], "different Main destinations"
+    return main, src.decode(), bool(targets)
 
 
 def fixtures():
@@ -118,6 +118,7 @@ def fixtures():
               r["stage"] == "plan-gate" and r["outcome"] == "passed-after-revise"]
     assert len(passes) == len(set(passes)) == 4 and not set(passes).intersection(r["run"] for r in ends)
     assert len(triage.windows()) == 3
+    assert sum(r["kind"] == "recorded-watchdog-row" for r in read_rows(FIXTURES / "d1-recorded-scans.jsonl")) == 6
 
 
 def privacy(ids):
@@ -125,11 +126,13 @@ def privacy(ids):
     ids.update(n for n in names if len(n) >= 3 and n not in {"home", "root", "tmp"})
     ids.add("coordinator-workspace")
     if os.getenv("OBL_OPEN_DENY_FILE"):
-        ids.update(Path(os.environ["OBL_OPEN_DENY_FILE"]).read_text().splitlines())
+        ids.update(line.strip() for line in Path(os.environ["OBL_OPEN_DENY_FILE"]).read_text().splitlines())
     private = re.compile(r"/home/|/Users/|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|mcp:|\.jsonl:[0-9]+", re.I)
     for path in [HERE / "PROVENANCE.md", *FIXTURES.glob("*.jsonl")]:
         text = path.read_text()
-        assert not private.search(text) and not any(v and v in text for v in ids), f"private reference in {path.name}"
+        for line, content in enumerate(text.splitlines(), 1):
+            assert not private.search(content) and not any(v and v in content for v in ids), (
+                f"private reference in {path.name} line {line}")
 
 
 def worker(name, root, port, main, strict):
@@ -154,6 +157,7 @@ def worker(name, root, port, main, strict):
         reason = type(err).__name__
         if isinstance(err, (AssertionError, TimeoutError, KeyError, ValueError, TypeError)):
             reason += " " + str(err)[:210]
+        print("Stopped", name, Path(file).name, line, type(err).__name__, flush=True)
         return ids, (stage_name, f"{name} {Path(file).name}:{line} {reason}")
     finally:
         os.chdir(root)
@@ -177,22 +181,32 @@ def replay(args, root):
     assert {row for rows, _ in GROUPS.values() for row in rows} == REQUIRED, "incomplete journey list"
     sha = git("rev-parse", "--verify", args.ref + "^{commit}").decode().strip()
     runtime(root, sha)
-    main, source = stage(root, sha)
+    main, source, has_main = stage(root, sha)
     fixtures()
     ids = {main}
+    privacy(ids)  # Reject static matches before starting servers. Check generated ids after teardown.
     errors = {}
+    if not has_main:
+        errors["main-drift"] = ["no Main destination in the staged watchdog"]
     alert = re.search(r'askOwner\(\s*"watchdog-alert"', source)
     if (source.count("sendToThread(") != 2 or 'deliverNotice("coordinator-reply"' not in source or
             not alert or "notify: false" not in source[alert.start():alert.start() + 900]):
         errors["structural-delivery"] = ["check steward reply and watchdog card routing"]
     assert all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in GROUPS), "unsafe journey path"
     (root / "homes").mkdir()
-    print(f"Running {len(GROUPS)} independent journeys on {args.jobs} workers", flush=True)
+    names = list(GROUPS)
+    if args.ref == "main" and not has_main:
+        # The historical comparison needs only R1, L1 and both halves of D1.
+        # Unsupported rows remain explicit failures. HEAD always runs every group.
+        names = ["historical-chain", "liveness-l1", *(n for n in GROUPS if n.startswith("window-"))]
+        for row in REQUIRED - {"R1-R2", "L1", "D1", "D1-routine"}:
+            errors[row] = ["no feature on main"]
+    print(f"Running {len(names)} independent journeys on {args.jobs} workers", flush=True)
     completed = 0
     # Each process owns its environment, port, recipients and disk state for exactly one journey.
     with ProcessPoolExecutor(max_workers=args.jobs, max_tasks_per_child=1) as pool:
         futures = {pool.submit(worker, name, root, port, main, args.ref == "HEAD"): name
-                   for name, port in zip(GROUPS, ports(len(GROUPS)))}
+                   for name, port in zip(names, ports(len(names)))}
         for future in as_completed(futures):
             name = futures[future]
             observed, problem = future.result()
@@ -221,7 +235,7 @@ if __name__ == "__main__":
         sys.exit("Assertions are required")
     parser = argparse.ArgumentParser()
     parser.add_argument("--ref", choices=["HEAD", "main"], default="HEAD")
-    parser.add_argument("--jobs", type=int, default=int(os.getenv("CI_PAR_JOBS", "4")))
+    parser.add_argument("--jobs", type=int, default=max(1, int(os.getenv("CI_PAR_JOBS", "8")) // 2))
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("positive worker count required")

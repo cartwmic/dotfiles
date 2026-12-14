@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 
+from workflow_reads import workflow_reads
+
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
 REQUIRED = set("""planRepeatFlagged planRepeatNew sourceErrors livenessSources livenessItems
@@ -103,7 +105,8 @@ class Scratch:
         (work / "sends").mkdir()
         for path in (self.log, self.events, self.send_log, self.read_log):
             path.touch()
-        self.switch("QUIET", 0)
+        for check in ("QUIET", "THREADS", "K8S", "CHURN"):
+            self.switch(check, 0)
         self.stub("triage", '''#!/bin/sh
 cat > "$SCRATCH_TRIAGE_INPUT" || exit 1
 if [ -f "$SCRATCH_TRIAGE_FILE" ]; then exec cat "$SCRATCH_TRIAGE_FILE"; fi
@@ -121,6 +124,9 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                    SCRATCH_TRIAGE_FILE=self.triage_file, WATCHDOG_T3_BIN=self.stubs / "t3-shim",
                    ASK_OWNER_T3_BIN=self.stubs / "t3-shim", WATCHDOG_TRIAGE_BIN=self.stubs / "triage",
                    WATCHDOG_AGENT_CHECK_BIN="/nonexistent/agent-check", WATCHDOG_LEDGER_BIN=self.stubs / "ledger",
+                   WATCHDOG_T3_LIST_FILE=work / "workflows.json",
+                   WATCHDOG_T3_PAUSED_LIST_FILE=work / "paused.json",
+                   WATCHDOG_T3_ENV_LIST_FILE=work / "links.json",
                    WATCHDOG_OBL_BIN=self.stubs / "obl", WATCHDOG_OPEN_ITEMS_BIN="/nonexistent/open-items")
         os.environ.clear()
         os.environ.update({k: str(v) for k, v in env.items()})
@@ -188,22 +194,17 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                 time.sleep(0.25)
             else:
                 raise TimeoutError("scratch server failed to report readiness")
-            # safety-deadline: the listener can precede workflow registration.
-            while time.monotonic() < deadline:
-                try:
-                    self.cli("list")
-                    break
-                except (AssertionError, ValueError):
-                    assert srv.poll() is None, "server exited before registration"
-                    time.sleep(0.5)
-            else:
-                raise TimeoutError("workflow list unavailable")
             subprocess.run([sys.executable, "-I", HERE / "threads.py", self.binary, self.base,
                             str(self.port), self.ops], check=True, timeout=140)
             self.coord = (self.ops / "coordinator-thread-id").read_text().strip()
             self.main_real = (self.ops / "main-thread-id").read_text().strip()
             assert self.coord and self.main_real and self.coord != self.main_real
-            yield
+            # No links can change in this disposable home. Read the actual list once.
+            links = subprocess.check_output([self.binary, "environment", "list", "--json"], timeout=60)
+            assert json.loads(links) == [], "unexpected environment link"
+            (self.work / "links.json").write_bytes(links)
+            with workflow_reads(self.binary, self.base, self.port) as self.read:
+                yield
             assert srv.poll() is None, "scratch server stopped early"
         finally:
             with contextlib.suppress(ProcessLookupError):
@@ -216,6 +217,11 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                 raise
 
     def complete(self, key):
+        # Capture the same workflow lists the CLI reads. Each home runs one
+        # manual scan at a time, so there is no concurrent writer.
+        runs = self.read("list")["runs"]
+        write_json(self.work / "workflows.json", [r for r in runs if r["status"] != "skipped" or r["parentRunId"]])
+        write_json(self.work / "paused.json", self.read("list", status="paused")["runs"])
         started = self.cli("start", "--key", "driver-" + key, "--input", "{}", "watchdog-hourly")
         write_json(self.work / (key + ".start.out"), started)
         rid = started["run"]["runId"]
@@ -225,7 +231,7 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
         deadline = time.monotonic() + 150
         # safety-deadline: only this run completing can satisfy the wait.
         while time.monotonic() < deadline:
-            shown = self.cli("show", rid)
+            shown = self.read("read", runId=rid)
             run = shown["run"]
             assert run["runId"] == rid, "different run returned"
             status = run["status"]
@@ -233,7 +239,7 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                 break
             assert status not in {"failed", "crashed", "cancelled", "stopped", "skipped"}, f"{key}: {status}"
             if not ack and status in {"waiting", "paused"}:
-                qs = [q for q in self.cli("questions") if q["runId"] == rid]
+                qs = [q for q in self.read("questions")["questions"] if q["runId"] == rid]
                 if qs:
                     question, = qs
                     assert question["name"] == "watchdog-alert", "unexpected question"

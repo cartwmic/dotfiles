@@ -1,8 +1,7 @@
-"""Trust 2.2a false-alert journeys (D1 measure), ported from original.sh lines 3427-3774.
+"""Daily measures and false alerts.
 
 Four independent callables, each claiming "false-alert". Each one gets its own scratch
-home and runs real watchdog scans on a past clock. Constructed rows (labelled constructed,
-#1570) are written just before the scan that may read them, so late evidence arrives late.
+home and runs real watchdog scans on a past clock. Constructed rows are written just before the scan that may read them, so late evidence arrives late.
 Scan keys keep the old prefixes: dlc-, dlg-, far-, fal-.
 """
 

@@ -89,6 +89,7 @@ def seed_r1(s):
         {k: v for k, v in r.items() if k not in ("label", "kind")} | {"utc": iso(ms + shift)}
         for r, ms in zip(stops, stamps)
     ])
+    return shift
 
 
 def seed_r3(s):
@@ -306,15 +307,18 @@ def run_chain(s, probs):
             probs["R1-R2"].append(p)
 
     r1_start = now_ms()
-    seed_r1(s)
+    shift = seed_r1(s)
     r1 = s.tick(R1_KEY)
     r1_end = now_ms()
     if not s.strict:
         print(
-            f"main observation R1-R2: planRepeatFlagged={r1.scan.get('planRepeatFlagged')}, "
+            f"main observation R1-R2: shift_ms={shift} planRepeatFlagged={r1.scan.get('planRepeatFlagged')}, "
             f"plan-repeat notices={len(r1.sent('plan-repeat'))}, main escalations={len(r1.sent('main-escalation'))}, "
             f"card sends={len(r1.sent('watchdog-alert'))}"
         )
+        if "planRepeatFlagged" not in r1.scan:
+            probs["R1-R2"].append("no feature on main")
+            return
     probs["R1-R2"] += r1_problems(s, r1, r1_start, r1_end)
     probs["B1-card"] += card_problems(r1)
 
