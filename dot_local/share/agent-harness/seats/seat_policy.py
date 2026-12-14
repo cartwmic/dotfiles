@@ -350,6 +350,178 @@ def resolve_seat(policy, seat):
     return seats[seat]["variant_of"] if "variant_of" in seats[seat] else seat
 
 
+def dedicated_of(policy, instance_id):
+    """What a dedicated-shaped instance id is: {harness, seat, route}, or None. Mirrors dedicatedOf in seats/load-seat-models.ts, the one rule
+    both readers use. A route is an enabled harness's seat that its `seats` list names. A legacy id (legacy_prefix) is matched too; it is never a route."""
+    adapters = policy.get("t3_adapters") if isinstance(policy, dict) else None
+    if not isinstance(instance_id, str) or not isinstance(adapters, dict):
+        return None
+    for harness, a in adapters.items():
+        if not isinstance(a, dict):
+            continue
+        legacy = a.get("legacy_prefix")
+        if isinstance(legacy, str) and instance_id.startswith(legacy) and len(instance_id) > len(legacy):
+            return {"harness": harness, "seat": instance_id[len(legacy):], "route": False}
+        pattern = a.get("instance_pattern")
+        parts = pattern.split("{seat}") if isinstance(pattern, str) else []
+        if len(parts) != 2:
+            continue
+        head, tail = parts
+        if instance_id.startswith(head) and instance_id.endswith(tail) and len(instance_id) > len(head) + len(tail):
+            seat = instance_id[len(head):len(instance_id) - len(tail)]
+            return {"harness": harness, "seat": seat, "route": generates(policy, harness, seat)}
+    return None
+
+
+# Hand-made instance ids and their harness (exact match). Mirrors HAND_MADE in seats/load-seat-models.ts; HandMadeAgreementTest (tests/seat-models) holds them equal.
+HAND_MADE = {
+    "claudeAgent": "claude", "claude-hub": "claude", "coordinator": "claude", "codex": "codex", "codex-hub": "codex",
+    "pi": "pi", "antigravity": "antigravity",
+}
+
+
+def adapters(policy):
+    """t3_adapters as a dict, or {} when the policy has none (a missing policy gives no adapters, as readPolicy in the loader)."""
+    found = policy.get("t3_adapters") if isinstance(policy, dict) else None
+    return found if isinstance(found, dict) else {}
+
+
+def claude_seat_names(policy):
+    """The seats that have a Claude Code seat file: the only names a seat-<name> instance may use. A missing policy gives none."""
+    seats = policy.get("seats") if isinstance(policy, dict) else None
+    if not isinstance(seats, dict):
+        return set()
+    return {name for name, d in seats.items() if isinstance(d, dict) and has_claude_seat_file(d)}
+
+
+def platform_ok(policy, harness):
+    """The harness's `os` list names this platform. An empty list names none, so nothing is generated for it (.chezmoitemplates/t3_adapter_seats).
+    The platform is sys.platform, the same string as process.platform in the loader (linux, darwin, win32)."""
+    a = adapters(policy).get(harness)
+    names = a.get("os") if isinstance(a, dict) else None
+    return isinstance(names, list) and sys.platform in names
+
+
+# The seat capabilities the T3 template generates a prefix instance for (.chezmoitemplates/t3_adapter_seats). A variant never gets one.
+GENERATED_CAPABILITIES = ("lead", "worker", "read-only")
+NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or its seat is not listed)"
+
+
+def generated_seat_names(policy):
+    """The seats a prefix instance (<prefix><seat>) is generated for: not a variant, a lead, worker or read-only capability, and computer only on
+    darwin or linux. Mirrors generatedSeatNames in seats/load-seat-models.ts."""
+    seats = policy.get("seats") if isinstance(policy, dict) else None
+    if not isinstance(seats, dict):
+        return set()
+    return {name for name, d in seats.items()
+            if isinstance(d, dict) and "variant_of" not in d and d.get("capability") in GENERATED_CAPABILITIES
+            and (name != "computer" or sys.platform in ("darwin", "linux"))}
+
+
+def seat_env_ok(seat_env):
+    """The template wants an instance only where seat_env is T3_SEAT, a launch flag (text that starts with --), or a list that names COORDINATOR_SEAT."""
+    if seat_env == "T3_SEAT" or (isinstance(seat_env, str) and seat_env.startswith("--")):
+        return True
+    return isinstance(seat_env, list) and "COORDINATOR_SEAT" in seat_env
+
+
+def generates(policy, harness, seat):
+    """True when the T3 template generates this harness's instance for this seat (.chezmoitemplates/t3_adapter_seats), before the platform check:
+    the harness is not claude, is enabled, has a driver and a prefix or instance_pattern, has a non-empty os list and a seat_env the template
+    wants, the seat is generated (generated_seat_names), and the seat is in the harness's seats list when it has one. Mirrors generates in
+    seats/load-seat-models.ts."""
+    a = adapters(policy).get(harness)
+    if harness == "claude" or not isinstance(a, dict) or a.get("enabled") is not True or not a.get("driver"):
+        return False
+    if not isinstance(a.get("prefix"), str) and not isinstance(a.get("instance_pattern"), str):
+        return False
+    if not isinstance(a.get("os"), list) or not a["os"] or not seat_env_ok(a.get("seat_env")):
+        return False
+    if seat not in generated_seat_names(policy):
+        return False
+    return "seats" not in a or (isinstance(a["seats"], list) and seat in a["seats"])
+
+
+def prefix_route(policy, instance_id):
+    """What a prefix-shaped id (antigravity agy-seat-, pi pi-seat-) is: {harness, seat, route}, or None when no adapter's prefix matches. It is a
+    route only when the template generates it (generates) and the harness runs on this platform. Mirrors prefixRoute in seats/load-seat-models.ts."""
+    if not isinstance(instance_id, str):
+        return None
+    for harness, a in adapters(policy).items():
+        prefix = a.get("prefix") if isinstance(a, dict) else None
+        if not isinstance(prefix, str) or not instance_id.startswith(prefix) or len(instance_id) <= len(prefix):
+            continue
+        seat = instance_id[len(prefix):]
+        return {"harness": harness, "seat": seat, "route": generates(policy, harness, seat) and platform_ok(policy, harness)}
+    return None
+
+
+def instance_harness(policy, instance_id):
+    """The harness an instance id runs, or None when no rule admits it. A dedicated-shaped id is checked first: only an exact, listed, enabled
+    route for this platform reads as its harness. Then seat-<name> (a Claude seat), hand-made ids, and the generated prefix routes. Mirrors harnessOfInstance."""
+    dedicated = dedicated_of(policy, instance_id)
+    if dedicated is not None:
+        return dedicated["harness"] if dedicated["route"] and platform_ok(policy, dedicated["harness"]) else None
+    if instance_id.startswith("seat-") and instance_id[len("seat-"):] in claude_seat_names(policy):
+        return "claude"
+    if instance_id in HAND_MADE:
+        return HAND_MADE[instance_id]
+    prefixed = prefix_route(policy, instance_id)
+    if prefixed is not None:
+        return prefixed["harness"] if prefixed["route"] else None
+    return None
+
+
+def instance_problem(policy, instance_id, own_seat):
+    """Why an instance id may not sit on a seat, as the words after "<where> points to <id>, ", or None when it may. own_seat is None for a
+    reviewer. Mirrors instanceProblem in seats/load-seat-models.ts; the two must give the same text."""
+    dedicated = dedicated_of(policy, instance_id)
+    if dedicated is not None:
+        if not dedicated["route"]:
+            return NOT_A_ROUTE
+        if own_seat is None or dedicated["seat"] != own_seat:
+            return "the dedicated %s route; only %s may use it" % (dedicated["seat"], dedicated["seat"])
+        if not platform_ok(policy, dedicated["harness"]):
+            return "which does not run on %s (its harness runs on %s)" % (sys.platform, ", ".join(adapters(policy)[dedicated["harness"]]["os"]))
+        return None
+    prefixed = prefix_route(policy, instance_id)
+    if prefixed is not None and not prefixed["route"]:
+        return NOT_A_ROUTE
+    if instance_harness(policy, instance_id) is None:
+        return "which is not a known instance"
+    return None
+
+
+def stale_model(policy, instance_id, model):
+    """True when the id is a Codex route and the model is not one the Codex driver lists. That list is the codex adapter's hidden_models, which
+    for codex is the driver's full model list (tests/t3-hub/fixtures/driver-models/codex.json). Mirrors staleModel in seats/load-seat-models.ts."""
+    if instance_harness(policy, instance_id) != "codex":
+        return False
+    codex = adapters(policy).get("codex")
+    listed = codex.get("hidden_models") if isinstance(codex, dict) else None
+    return not (isinstance(listed, list) and model in listed)
+
+
+def effort_option(policy, harness):
+    """The name of a harness's effort option (effort, thought_level, reasoningEffort, thinking), or None."""
+    h = policy.get("harnesses", {}).get(harness) if isinstance(policy, dict) else None
+    option = h.get("effort_option") if isinstance(h, dict) else None
+    return option if isinstance(option, str) and option.strip() else None
+
+
+def allowed_efforts(policy, harness, model):
+    """(allowed values, label) for a harness's model. A harness with effort_values_by_model allows only the model's entry (a model not in the
+    map allows nothing); otherwise its effort_values. The label names the model in a refusal. Mirrors allowedEfforts in the loader."""
+    adapter = adapters(policy).get(harness)
+    adapter = adapter if isinstance(adapter, dict) else {}
+    by_model = adapter.get("effort_values_by_model")
+    if isinstance(by_model, dict):
+        allowed = by_model.get(model) if model in by_model else []
+        return (allowed if isinstance(allowed, list) else []), "%s model %s" % (harness, model)
+    values = adapter.get("effort_values")
+    return (values if isinstance(values, list) else []), harness
+
+
 def tool_class(policy, tool):
     """The tool class a Claude Code tool name is in, or None. A bare server prefix (mcp__t3-code) covers only that server's tools (mcp__t3-code__*)."""
     for name, c in policy["tool_classes"].items():

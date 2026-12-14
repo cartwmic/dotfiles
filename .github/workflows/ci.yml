@@ -582,6 +582,7 @@ jobs:
           python3 -m unittest discover -s tests/spotlight-workshop -v
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
+          python3 -m unittest discover -s tests/t3-hub -p test_codex_seat_instances.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the golden-effects-capture artifact of the failed run and run `python3 scripts/golden-effects.py merge <its folder> tests/golden-effects`,
