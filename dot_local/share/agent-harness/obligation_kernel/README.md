@@ -4,7 +4,7 @@ A pure library (`kernel.ts`) and a command-line entry (`cli.ts`) that decide whe
 
 ## Callers
 
-- The native change workflow uses the installed `obl` command to record open work, waits, answers and terminal outcomes. The suite receipt wrapper runs `proof_run.py` on the isolated worker.
+- The native change workflow uses the installed `obl` command to record open work, waits, answers and terminal outcomes. On personal installs the workflow launches `proof_receipt.py`, which sends `proof_run.py` to the isolated worker. The shared `suite-receipt` command is unchanged.
 - The `obl` command runs the installed `cli.ts` with Node. The merge gate does not yet evaluate the full obligation set.
 - The shared container checks in `validate.ts` are run by the CLI before any evaluation. Nothing else imports them yet.
 - Install: personal profile only. The root `.chezmoiignore` block "The obligation kernel" and the `docs/profiles.md` row gate the folder and the command. `chezmoi managed` lists both on personal and neither on axon-work-computer.
@@ -82,10 +82,8 @@ Each call appends one JSON line to `$OBL_LOG`, falling back to `$XDG_STATE_HOME/
 
 ## Modes and rollback
 
-- `OBLIGATIONS_MODE=report` is the planned fallback for a workflow run: diagnosis only, no success posted on incomplete proof. No workflow reads it yet, so today it only changes the `mode` field in the log. Unset means `enforce`.
-- Not yet built: the rollback journeys and the activation measures. The change and merge workflows are not wired, so no run has tested report mode end to end.
-- Removing the install on personal: delete `~/.local/bin/obl` and `~/.local/share/agent-harness/obligation_kernel`, then revert the commit that added them. The store `~/.local/state/agent-harness/obl-items.jsonl` is not deleted by any step here; remove it by hand only if you mean to lose the open items.
+Before enabling the personal workflow for the first time, run `~/.local/bin/obl store init` once, then check `~/.local/bin/obl open --json`. If a store or installation marker already exists, inspect it before proceeding. Never initialize from a workflow or recreate a missing store to make a check pass.
 
-## Way back
+The change workflow checks the mode in each append measure. Both `enforce` and `report` require a working store and a matching measure. Report mode cannot yet restore a failed workflow or authorize a change with missing proof. The end-to-end fallback and activation checks remain open.
 
-Revert the workflow callers before removing the installed command. Keep existing evidence files intact.
+To roll back, revert the workflow callers before removing their installed tools. Preserve the store, its installation marker and the evidence logs.

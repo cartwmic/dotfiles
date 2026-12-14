@@ -1,5 +1,5 @@
 // The native host path for the workflow suite's proof: `scripts/ci-suite tests/t3-workflows` on cartwmic/dotfiles.
-// The host writes the binding outside the checkout, launches the installed suite-receipt once, and accepts the run only when
+// The host writes the binding outside the checkout, launches the personal receipt wrapper once, and accepts the run only when
 // the wrapper's exit, its final OBL-RESULT, its private receipt and its new log row all agree with what the host sent.
 // No shell, no fallback, no retry. This is transport provenance only: a pass is not independent review, quorum or approval.
 import { execFile } from "node:child_process";
@@ -73,6 +73,7 @@ interface Capture {
 
 interface Tools {
   wrapper: string;
+  helper: string;
   kgate: string;
   runner: string;
 }
@@ -84,6 +85,7 @@ interface Want {
   head: string;
   cwd: string;
   wrapperSha: string;
+  helperSha: string;
   runnerSha: string;
   kgateSha: string;
 }
@@ -121,14 +123,14 @@ function logFile(): string {
   return path.join(stateHome(), "agent-ops", "suite-receipts.jsonl");
 }
 
-/** The installed tools, found the way suite-receipt finds its own: kgate sits next to the wrapper, the runner is in the harness share folder. */
-async function installedTools(): Promise<Tools> {
-  const wrapper = await fs.promises.realpath(path.join(os.homedir(), ".local", "bin", "suite-receipt"));
-  const bin = path.dirname(wrapper);
+function installedTools(): Tools {
+  const root = path.join(os.homedir(), ".local");
+  const kernel = path.join(root, "share", "agent-harness", "obligation_kernel");
   return {
-    wrapper,
-    kgate: path.join(bin, "kgate"),
-    runner: path.normalize(path.join(bin, "..", "share", "agent-harness", "obligation_kernel", "proof_run.py")),
+    wrapper: path.join(kernel, "proof_receipt.py"),
+    helper: path.join(root, "bin", "suite-receipt"),
+    kgate: path.join(root, "bin", "kgate"),
+    runner: path.join(kernel, "proof_run.py"),
   };
 }
 
@@ -183,6 +185,18 @@ async function newRows(offset: number, actionId: string): Promise<Array<Record<s
     await file.close();
   }
 }
+
+// Execute the checked bytes even if the installed file changes between preparation and launch.
+const PINNED_WRAPPER = `
+import hashlib, sys
+from pathlib import Path
+digest, path = sys.argv[1:3]
+source = Path(path).read_bytes()
+if hashlib.sha256(source).hexdigest() != digest:
+    sys.exit("receipt wrapper changed")
+sys.argv = sys.argv[2:]
+exec(compile(source, path, "exec"), {"__name__": "__main__", "__file__": path})
+`;
 
 /** The wrapper, launched once. Its stdin is closed at once; nothing else is passed in. */
 function runWrapper(bin: string, argv: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<Ran> {
@@ -243,7 +257,7 @@ function receiptReasons(top: Record<string, unknown>, w: Want): string[] {
   need(top.ok === true && top.key === w.key && top.suite === SUITE && top.tree === w.tree && top.rel_cwd === "." && same(top.argv, ARGV), "receipt-identity");
   need(
     inputs.suite === SUITE && inputs.binding === w.bindingSha && inputs.head === w.head && inputs.tree === w.tree && inputs.parser === "unittest" && inputs.cwd === w.cwd &&
-      inputs.rel_cwd === "." && same(inputs.argv, ARGV) && inputs.runner === w.runnerSha && inputs.wrapper === w.wrapperSha && inputs.kgate === w.kgateSha,
+      inputs.rel_cwd === "." && same(inputs.argv, ARGV) && inputs.runner === w.runnerSha && inputs.wrapper === w.wrapperSha && inputs.helper === w.helperSha && inputs.kgate === w.kgateSha,
     "receipt-inputs",
   );
   need(same(Object.keys(watch).sort(), WATCHES) && Object.values(watch).every((v) => typeof v === "string" && DIGEST.test(v)) && same(run.watched_before, watch) && same(run.watched_after, watch), "receipt-watches");
@@ -277,8 +291,8 @@ async function prepare(input: SuiteProofInput) {
   // kgate includes non-ignored untracked files. They would change the shipped tree.
   if (top.code || (await realOrEmpty(top.out.trim())) !== work || rev.code || head !== input.head || !COMMIT.test(tree) ||
       status.code || status.out || base.code || who.code || !who.out.trim()) throw new Error("checkout is not the reviewed tree");
-  const tools = await installedTools();
-  const [wrapperSha, kgateSha, runnerSha] = await Promise.all([tools.wrapper, tools.kgate, tools.runner].map(async (file) => {
+  const tools = installedTools();
+  const [wrapperSha, kgateSha, runnerSha, helperSha] = await Promise.all([tools.wrapper, tools.kgate, tools.runner, tools.helper].map(async (file) => {
     const source = await fs.promises.realpath(file);
     if (inside(work, source)) throw new Error("tool in consumer checkout");
     return sha256(await fs.promises.readFile(source));
@@ -288,9 +302,9 @@ async function prepare(input: SuiteProofInput) {
     author: "git-author:sha256:" + sha256(head + "\n" + who.out.trim()),
     producer: "proof_run.py:sha256:" + runnerSha,
     coverage: [SUITE], watches: WATCHES, env: {},
-    runner_sha256: runnerSha, wrapper_sha256: wrapperSha, kgate_sha256: kgateSha,
+    runner_sha256: runnerSha, wrapper_sha256: wrapperSha, helper_sha256: helperSha, kgate_sha256: kgateSha,
   });
-  const want = { tree, bindingSha: sha256(text), head, cwd: work, wrapperSha, runnerSha, kgateSha };
+  const want = { tree, bindingSha: sha256(text), head, cwd: work, wrapperSha, helperSha, runnerSha, kgateSha };
   return { tools, text, want };
 }
 
@@ -338,13 +352,14 @@ async function proofRun(input: SuiteProofInput): Promise<Capture> {
     const actionId = crypto.randomUUID();
     const offset = await logSize();
     const env = {
-      ...process.env, SUITE_RECEIPT_OBLIGATION: "1", SUITE_RECEIPT_SKIP_PARSER: "unittest",
+      ...process.env, SUITE_RECEIPT_SKIP_PARSER: "unittest",
       SUITE_RECEIPT_OBL_INPUT: binding, SUITE_RECEIPT_RUN: actionId,
     };
     phase = "cannot launch the receipt wrapper";
     // Include lock contention, worker startup, cleanup, cache hits and final evidence checks.
     start = process.hrtime.bigint();
-    const ran = await runWrapper(tools.wrapper, ["run", "--suite", SUITE, "--", ...ARGV], want.cwd, env, limit);
+    const args = ["-I", "-c", PINNED_WRAPPER, want.wrapperSha, tools.wrapper, want.helperSha, "--suite", SUITE, "--", ...ARGV];
+    const ran = await runWrapper("python3", args, want.cwd, env, limit);
     if (ran.timedOut) return fail("timeout", true);
     if (ran.code !== 0) return fail(ran.code === null ? "wrapper did not complete" : "wrapper exit " + ran.code);
     const parsed = parseResult(ran.stdout);

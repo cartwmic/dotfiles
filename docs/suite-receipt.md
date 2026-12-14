@@ -33,9 +33,12 @@ The receipt identifies the tested tree. Independent reviews and full pre-merge C
 
 ## Obligation proofs
 
-With `SUITE_RECEIPT_OBLIGATION=1`, the host must supply the path to a private JSON binding in `SUITE_RECEIPT_OBL_INPUT`
+The personal workflow launches `~/.local/share/agent-harness/obligation_kernel/proof_receipt.py` with isolated Python.
+It supplies a private JSON binding in `SUITE_RECEIPT_OBL_INPUT`
 and a skip parser in `SUITE_RECEIPT_SKIP_PARSER`. The binding fixes the command, approved environment, covered and watched
-paths, author, producer, head and base. It pins the installed wrapper, runner and adjacent kgate client by SHA-256.
+paths, author, producer, head and base. It pins four installed files by SHA-256. The host checks the personal wrapper before executing it.
+The wrapper checks the shared `suite-receipt` helper, the `proof_run.py` worker and the `kgate` client.
+Each digest contributes to the cache key and is checked again on reuse. The ordinary command remains unchanged on both profiles.
 The wrapper rejects `SUITE_RECEIPT_KGATE_MODULE`, disabled caching, unhashable trees and missing or changed inputs.
 It checks the job log, worker hostname, exact output, zero skipped checks and cleanup on every pass and cache hit.
 

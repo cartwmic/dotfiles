@@ -200,7 +200,7 @@ def main():
             reasons.append("skips-" + str(skips))
 
     # Inline delivery (`python3 -c <bytes>`) has no __file__, so the self-hash is null there. The
-    # delivering wrapper (suite-receipt) binds the digest of the bytes it ships instead.
+    # delivering wrapper (proof_receipt.py) binds the digest of the bytes it ships instead.
     runner_sha256 = None
     if "__file__" in globals():
         with open(__file__, "rb") as f:
@@ -211,7 +211,7 @@ def main():
         reasons.append("cgroup-unreadable")
 
     # CMD's bytes go out first, unchanged, then one newline, so the receipt is always the last line of its own.
-    # The host drops that one newline again (suite-receipt split_receipt); the receipt's counts exclude it.
+    # The host drops that one newline again (proof_receipt.py split_receipt); the receipt's counts exclude it.
     sys.stdout.buffer.write(output + b"\n")
     sys.stdout.flush()
     receipt = {
