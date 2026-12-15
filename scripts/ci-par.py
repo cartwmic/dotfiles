@@ -38,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -304,6 +305,8 @@ def counts(output):
 
 
 def main():
+    # Taken before any child starts, so nested ci-par runs never inherit it. Only the outermost full run writes the workflow span.
+    span_out = os.environ.pop("CI_WORKFLOW_SPAN_FILE", "")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
     ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
@@ -539,6 +542,14 @@ def main():
             print(f"{d}: elapsed {spans[d][1] - spans[d][0]:.1f}s from its first file to its last ({files_n} files, {len(measured[d])} jobs, heaviest first, in the suite pool); "
                   f"tests {ran}, skips {skipped}")
     failed = len(failures) + sum(1 for _, rc, _, _, _ in results if rc) + (1 if reconcile else 0)
+    if span_out and not change and "tests/t3-workflows" in spans:
+        # The unrounded span for the CI budget job (ci.yml suite-time-budget). Written beside the destination, then renamed onto it: same filesystem, never TMPDIR.
+        span = {"suite": "tests/t3-workflows", "seconds": spans["tests/t3-workflows"][1] - spans["tests/t3-workflows"][0],
+                "ran": totals["tests/t3-workflows"][0], "skipped": totals["tests/t3-workflows"][1], "failed": bool(failed)}
+        with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(os.path.abspath(span_out)), delete=False, suffix=".tmp") as handle:
+            json.dump(span, handle)
+            tmp_path = handle.name
+        os.replace(tmp_path, span_out)
     serial = sum(r[3] for r in results)
     slowest = sorted(results, key=lambda r: r[3], reverse=True)[:3]
     print(f"ci-par: {n_suites} suites ({SUITE_PROCESSES} at a time), {test_count} per-test ids ({TEST_PROCESSES} at a time), "

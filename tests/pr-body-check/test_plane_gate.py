@@ -74,7 +74,9 @@ def pr(title="feat: x", branch="feature/x", files=("a.py",), body="", changed=No
 
 
 def green():
-    return [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "CI/fast", "status": "COMPLETED", "conclusion": "SKIPPED"}]
+    run = "https://github.com/cartwmic/dotfiles/actions/runs/1/job/"
+    return [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "2"}, {"name": "CI/fast", "status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "3"}]
 
 
 class Gate(unittest.TestCase):
@@ -386,24 +388,27 @@ class CoordinatorAbsent(Gate):
     def test_the_head_runs_must_be_complete_and_green_or_the_merge_form_refuses(self):
         for label, rollup in (("red", [{"name": "tests", "status": "COMPLETED", "conclusion": "FAILURE"}]), ("pending", [{"name": "tests", "status": "IN_PROGRESS", "conclusion": ""}]),
                               ("none", []), ("one red among green", green() + [{"name": "x", "status": "COMPLETED", "conclusion": "CANCELLED"}]),
-                              ("bad status", [{"context": "ci", "state": "PENDING"}])):
+                              ("bad status", [{"context": "ci", "state": "PENDING"}] + green())):
             with self.subTest(label=label):
                 result = self.merge(rollup)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("head", result.stderr)
-        self.assertEqual(self.merge([{"context": "ci", "state": "SUCCESS"}]).returncode, 0)
+        self.assertEqual(self.merge([{"context": "ci", "state": "SUCCESS"}] + green()).returncode, 0)
 
     def test_skipped_and_neutral_check_runs_and_a_mix_with_commit_statuses_are_green(self):
+        run = "https://github.com/cartwmic/dotfiles/actions/runs/1/job/"
         mixed = [{"name": "path-filtered", "status": "COMPLETED", "conclusion": "SKIPPED"}, {"name": "bot review", "status": "COMPLETED", "conclusion": "NEUTRAL"},
-                 {"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"context": "merge-gate/passed", "state": "SUCCESS"}]
+                 {"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "2"},
+                 {"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "3"}, {"context": "merge-gate/passed", "state": "SUCCESS"}]
         self.assertEqual(self.merge(mixed).returncode, 0)
         for label, state in (("failed status", "FAILURE"), ("errored status", "ERROR"), ("pending status", "PENDING")):
             with self.subTest(label=label):
-                self.assertEqual(self.merge(mixed[:3] + [{"context": "merge-gate/failed", "state": state}]).returncode, 1)
-        # Advisory checks (ci-time-budget) never block a merge, but alone they do not satisfy head-runs.
-        self.assertEqual(self.merge(green() + [{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "FAILURE"}]).returncode, 0)
-        self.assertEqual(self.merge(green() + [{"name": "ci-time-budget", "status": "IN_PROGRESS", "conclusion": ""}]).returncode, 0)
-        self.assertEqual(self.merge([{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS"}]).returncode, 1)
+                self.assertEqual(self.merge(mixed[:4] + [{"context": "merge-gate/failed", "state": state}]).returncode, 1)
+        # ci-time-budget is required on dotfiles; the pair alone does not satisfy head-runs.
+        self.assertEqual(self.merge(green()[:2] + [{"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": run + "4"}]).returncode, 1)
+        self.assertEqual(self.merge(green()[:2] + [{"name": "ci-time-budget", "status": "IN_PROGRESS", "conclusion": ""}]).returncode, 1)
+        self.assertEqual(self.merge([{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "2"},
+                                     {"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "3"}]).returncode, 1)
         # reached-lines (the PR-only note job beside `fast`) is advisory too.
         self.assertEqual(self.merge(green() + [{"name": "reached-lines", "status": "COMPLETED", "conclusion": "FAILURE"}]).returncode, 0)
         self.assertEqual(self.merge(green() + [{"name": "reached-lines", "status": "IN_PROGRESS", "conclusion": ""}]).returncode, 0)
