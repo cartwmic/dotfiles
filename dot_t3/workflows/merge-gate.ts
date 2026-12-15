@@ -254,6 +254,11 @@ async function readPrSources(prUrl: string): Promise<{ head: string; base: strin
 /** The fixed reason for a source repository whose visibility GitHub does not give under its own name. */
 const VISIBILITY_UNKNOWN = "a source repository's visibility is not known";
 
+/** The input-limit diagnostic agent-check prints (its `error:` line) when the whole patch is over the model's input limit. Must equal INPUT_LIMIT_DIAGNOSTIC in adapters/openrouter.py. */
+const INPUT_LIMIT_DIAGNOSTIC = "openrouter HTTP 422: prompt over the model's input limit";
+/** The fixed block reason for that case, behind `plan-check-incomplete`. Public, so it names no provider text. */
+const INPUT_LIMIT_REASON = "the whole patch and intent exceeded the checker's input limit and were not judged";
+
 /** GitHub's own answer on a source repository. `public` only when it says so under that exact name. `ineligible` when it says the repository is private or not public (the check then gets the file stats alone). Anything else is `incomplete`. Never throws. */
 type Visibility = { kind: "public" } | { kind: "ineligible"; reason: string } | { kind: "incomplete"; reason: string };
 
@@ -957,8 +962,13 @@ workflow(
               if (evidence.kind === "sent") {
                 if (out.outcome === "error") {
                   // The whole patch went to a check that failed: nothing is claimed as judged, and the cause stays in the local row.
-                  patchEvidence = "not judged: the check failed";
                   checkError = out.error ? `${out.detail}: ${out.error}` : out.detail;
+                  if (out.detail === "error-let-through" && out.error === INPUT_LIMIT_DIAGNOSTIC) {
+                    // Only the matched input-limit diagnostic gets its own reason; every other error keeps the generic one below.
+                    patchEvidence = "not judged: over the input limit";
+                    return { outcome: "incomplete", detail: INPUT_LIMIT_REASON };
+                  }
+                  patchEvidence = "not judged: the check failed";
                   return { outcome: "incomplete", detail: "the check failed on the whole patch" };
                 }
                 patchEvidence = "sent";
