@@ -960,7 +960,11 @@ class ProduceMainProofTest(SwitchCase):
                 "child": {"started": True, "shell_write": refused(), "patch": refused()},
                 "mcp": {"servers": list(scope), "scoped_calls": {name: {"ran": True} for name in scope},
                         "unlisted_call": {"server": "browse", "ran": False}},
-                "skills": list(keep)}
+                "skills": {"folder": ".t3/codex-seats/%s/skills" % seat, "manifest_sha256": "a" * 64, "tree_sha256": "a" * 64,
+                           "discovered": list(keep), "forceReload": True, "errors": [], "used": [keep[0]],
+                           "excluded": {"name": "excluded-skill", "before_exit": 0, "exit": 78,
+                                        "added": ["skills/excluded-skill", "skills/excluded-skill/SKILL.md"],
+                                        "reason": "codex-seat-launch: refused: manifest: unexpected file in a managed tree"}}}
 
     def observations(self, candidate, policy=None):
         """SYNTHETIC observations record for this candidate and policy: the plain Main session, and both roles' facts, each session with its own id,
@@ -1262,9 +1266,9 @@ class ProduceMainProofTest(SwitchCase):
     def test_a_role_loading_another_skill_refuses(self):
         candidate = self.prepare()
         observations = self.observations(candidate)
-        observations["roles"]["builder"]["skills"].append("an-extra-skill")
+        observations["roles"]["builder"]["skills"]["discovered"].append("an-extra-skill")
         done, out = self.produce(candidate, observations)
-        self.assert_refused_with_nothing_written(done, out, "the builder role loads skills other than its list")
+        self.assert_refused_with_nothing_written(done, out, "the builder role did not discover exactly its skill list")
 
     def test_a_role_at_another_effort_refuses(self):
         candidate = self.prepare()

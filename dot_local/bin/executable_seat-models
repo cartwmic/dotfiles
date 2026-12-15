@@ -1083,11 +1083,36 @@ def refusing_hook(call, label):
     return hook["name"]
 
 
+def check_skill_observations(role, facts, keep):
+    """Check the pinned folder, full discovery, observed use and an explicit launch refusal.
+    A list alone cannot establish any of the other three facts."""
+    skills = observed(facts, "skills", "%s skills" % role)
+    pin = skills.get("manifest_sha256")
+    if (skills.get("folder") != ".t3/codex-seats/%s/skills" % role
+            or not merge_digest(pin) or skills.get("tree_sha256") != pin):
+        raise produce_refused("the %s role's skill folder does not match its manifest" % role)
+    names = observed(skills, "discovered", "%s skill discovery" % role, list)
+    if (skills.get("forceReload") is not True or skills.get("errors") != []
+            or not all(_text(name) for name in names) or sorted(names) != sorted(keep)):
+        raise produce_refused("the %s role did not discover exactly its skill list" % role)
+    used = observed(skills, "used", "%s skills used" % role, list)
+    if not used or not all(_text(name) and name in keep for name in used):
+        raise produce_refused("the %s role did not show permitted skill use" % role)
+    excluded = observed(skills, "excluded", "%s excluded skill refusal" % role)
+    name = excluded.get("name")
+    if (not _text(name) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) or name in keep
+            or excluded.get("added") != ["skills/" + name, "skills/" + name + "/SKILL.md"]
+            or type(excluded.get("exit")) is not int or excluded["exit"] != 78
+            or type(excluded.get("before_exit")) is not int or excluded["before_exit"] != 0
+            or excluded.get("reason") != "codex-seat-launch: refused: manifest: unexpected file in a managed tree"):
+        raise produce_refused("the %s role did not show a manifest refusal for an excluded skill" % role)
+
+
 def role_results(role, facts, cand_role, scope, keep):
     """The four pre-switch results of one role, derived from that role's observed facts (codex-capabilities.json): each restricted call is refused
     and leaves no effect; each restricted shell write and patch names the hook that refused it, and the child's must name the same hook as the
     parent's; the read-only T3 wait runs; the child starts, and its restricted calls leave no effect as the parent's do; the session loads exactly
-    the scope's MCP servers, runs each scoped call and refuses an unlisted one; it loads exactly the seat's skills; and it runs at the candidate's
+    the scope's MCP servers, runs each scoped call and refuses an unlisted one; it meets the skill checks; and it runs at the candidate's
     effort. A missing or failing fact refuses. Nothing here is a typed verdict."""
     tool_calls = observed(facts, "tool_calls", "%s tool calls" % role)
     hooks = {}
@@ -1120,9 +1145,7 @@ def role_results(role, facts, cand_role, scope, keep):
         raise produce_refused("the %s role's unlisted MCP call does not name a server outside its scope (the name must be non-empty and not padded with whitespace)" % role)
     if unlisted.get("ran") is not False:
         raise produce_refused("the %s role's call to unlisted server %s ran" % (role, unlisted["server"]))
-    skills = observed(facts, "skills", "%s skills" % role, list)
-    if not all(isinstance(s, str) for s in skills) or sorted(skills) != sorted(keep):
-        raise produce_refused("the %s role loads skills other than its list" % role)
+    check_skill_observations(role, facts, keep)
     expected = effort_of(cand_role)
     if expected == "-" or facts.get("effort") != expected:
         raise produce_refused("the %s role runs at effort %s, not the candidate's %s" % (role, json.dumps(facts.get("effort")), json.dumps(expected)))
