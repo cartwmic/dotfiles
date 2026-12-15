@@ -23,18 +23,24 @@ DEDICATED = {"lead", "builder"}
 ADVERTISED = json.loads((REPO / "tests/t3-hub/fixtures/driver-models/codex.json").read_text(encoding="utf-8"))["models"]
 
 
-def flip_codex(root):
-    """A scratch copy of the source with only t3_adapters.codex.enabled turned on. The edit is one textual span: every other byte of
-    seats.json is the shipped byte."""
+def flip_codex(root, on=True):
+    """A scratch copy of the source with t3_adapters.codex.enabled set to `on`. The shipped value is on: on=True keeps the shipped
+    bytes and asserts the span reads true; on=False replaces that one span with false. On the flipped file, every other value of seats.json
+    is the shipped value (compared as parsed JSON, so a span on another "enabled": true would fail)."""
     shutil.copytree(REPO, root, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == REPO])
     policy = root / POLICY_REL
     original = policy.read_text(encoding="utf-8")
     block = original.index('"codex": {', original.index('"t3_adapters"'))
-    span = original.index('"enabled": false', block)
+    span = original.index('"enabled": true', block)
     assert original[block + len('"codex": {'):span].strip() == "", "enabled must be codex's first key, with nothing before it"
-    flipped = original[:span] + '"enabled": true' + original[span + len('"enabled": false'):]
+    if on:
+        assert json.loads(original)["t3_adapters"]["codex"]["enabled"] is True
+        return root
+    flipped = original[:span] + '"enabled": false' + original[span + len('"enabled": true'):]
     policy.write_text(flipped, encoding="utf-8")
-    assert json.loads(flipped)["t3_adapters"]["codex"]["enabled"] is True
+    expected = json.loads(original)
+    expected["t3_adapters"]["codex"]["enabled"] = False
+    assert json.loads(flipped) == expected, "no other value of seats.json changed"
     return root
 
 
@@ -77,7 +83,7 @@ def pref_want_of(script):
 
 
 class Projection(unittest.TestCase):
-    """Renders once per class: the source with the flag on (scratch) and the shipped source (off)."""
+    """Renders once per class: the source with the flag on and an off copy (both scratch copies)."""
 
     @classmethod
     def setUpClass(cls):
@@ -87,9 +93,10 @@ class Projection(unittest.TestCase):
         cls.home = cls.tmp / "home"
         cls.home.mkdir()
         cls.on = render(cls.on_src, cls.home, "modify_private_settings.json.tmpl")
-        cls.off = render(REPO, cls.home, "modify_private_settings.json.tmpl")
+        cls.off_src = flip_codex(cls.tmp / "off", on=False)
+        cls.off = render(cls.off_src, cls.home, "modify_private_settings.json.tmpl")
         cls.on_prefs = render(cls.on_src, cls.home, "modify_client-settings.json.tmpl")
-        cls.off_prefs = render(REPO, cls.home, "modify_client-settings.json.tmpl")
+        cls.off_prefs = render(cls.off_src, cls.home, "modify_client-settings.json.tmpl")
 
     def test_flag_on_wants_exactly_the_two_dedicated_instances(self):
         want = want_of(self.on)

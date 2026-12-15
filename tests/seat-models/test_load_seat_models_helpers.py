@@ -16,6 +16,25 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "tests/seat-models/fixtures/seat-models.json"
 TS = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
 POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
+# The shipped policy has codex on. DISABLED_POLICY is the same policy with only t3_adapters.codex.enabled set to false. setUpModule
+# writes it into a temp directory outside the repo, and tearDownModule removes that directory. Nothing is created at import time, so a
+# run that imports other test modules first cannot delete the file before these tests use it.
+DISABLED_POLICY = None
+_DISABLED_DIR = None
+
+
+def setUpModule():
+    global DISABLED_POLICY, _DISABLED_DIR
+    _DISABLED_DIR = tempfile.TemporaryDirectory(prefix="seat-codex-disabled-")
+    DISABLED_POLICY = Path(_DISABLED_DIR.name) / "seats.json"
+    disabled = json.loads(POLICY.read_text(encoding="utf-8"))
+    disabled["t3_adapters"]["codex"]["enabled"] = False
+    DISABLED_POLICY.write_text(json.dumps(disabled), encoding="utf-8")
+
+
+def tearDownModule():
+    _DISABLED_DIR.cleanup()
+
 
 DRIVER = """
 import { pathToFileURL } from "node:url";
@@ -66,9 +85,9 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         self.assertEqual([r["ok"] for r in got], ["claude", "claude", None, None, None])
 
     def test_a_dedicated_codex_route_is_unrouteable_while_codex_is_disabled(self):
-        """AGENT-41 run 4 (Slice 3, plan line 50): the live policy has codex disabled, so no seat-<seat>-codex id is a route. Neither the
+        """AGENT-41 run 4 (Slice 3, plan line 50): a disabled copy of the policy (codex off) routes no seat-<seat>-codex id. Neither the
         Claude seat-* rule nor anything else may pick one up."""
-        got = self.call(("harnessOfInstance", "seat-lead-codex"), ("harnessOfInstance", "seat-builder-codex"))
+        got = run_calls([{"fn": "harnessOfInstance", "args": [i]} for i in ("seat-lead-codex", "seat-builder-codex")], DISABLED_POLICY)
         self.assertEqual([r["ok"] for r in got], [None, None])
 
     def test_an_unknown_or_bare_id_maps_to_null_and_never_throws(self):
@@ -165,24 +184,15 @@ def load_with(models, policy_path):
 
 class DedicatedCodexRoutesTest(unittest.TestCase):
     """AGENT-41 run 4, Slice 3 (amended.md: only lead and builder get a dedicated Codex route; both readers reject disabled, retired,
-    unlisted and wrong-role routes). These run against a scratch copy of the policy with codex enabled, and the live policy (codex off)."""
+    unlisted and wrong-role routes). These run against the shipped policy (codex on, `enabled`) and against DISABLED_POLICY (codex off)."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory(prefix="seat-codex-enabled-")
-        policy = json.loads(POLICY.read_text(encoding="utf-8"))
-        policy["t3_adapters"]["codex"]["enabled"] = True
-        cls.enabled = Path(cls.tmp.name) / "seats.json"
-        cls.enabled.write_text(json.dumps(policy), encoding="utf-8")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
+    enabled = POLICY
 
     def harness_under(self, policy_path, *ids):
         return [r["ok"] for r in run_calls([{"fn": "harnessOfInstance", "args": [i]} for i in ids], policy_path)]
 
     def test_the_two_listed_seats_read_as_codex_when_codex_is_enabled(self):
+        self.assertIs(json.loads(self.enabled.read_text(encoding="utf-8"))["t3_adapters"]["codex"]["enabled"], True)
         self.assertEqual(self.harness_under(self.enabled, "seat-lead-codex", "seat-builder-codex"), ["codex", "codex"])
 
     def test_every_other_seat_or_role_on_a_codex_shaped_id_is_unrouteable_even_when_enabled(self):
@@ -193,11 +203,12 @@ class DedicatedCodexRoutesTest(unittest.TestCase):
     def test_a_retired_codex_seat_id_is_unrouteable(self):
         ids = ["codex-seat-lead", "codex-seat-builder", "codex-seat-scout"]
         self.assertEqual(self.harness_under(self.enabled, *ids), [None] * len(ids))
-        self.assertEqual(self.harness_under(POLICY, *ids), [None] * len(ids))
+        self.assertEqual(self.harness_under(DISABLED_POLICY, *ids), [None] * len(ids))
 
-    def test_the_live_policy_with_codex_disabled_routes_no_codex_seat_id(self):
+    def test_a_disabled_copy_routes_no_codex_seat_id(self):
+        """Codex off (DISABLED_POLICY): neither dedicated route is a route."""
         ids = ["seat-lead-codex", "seat-builder-codex"]
-        self.assertEqual(self.harness_under(POLICY, *ids), [None, None])
+        self.assertEqual(self.harness_under(DISABLED_POLICY, *ids), [None, None])
 
     def test_a_dedicated_route_reads_codex_effort_from_codex_when_enabled(self):
         got = run_calls([{"fn": "withEffort", "args": [seat("seat-builder-codex"), "xhigh"]}], self.enabled)[0]
@@ -222,11 +233,11 @@ class DedicatedCodexRoutesTest(unittest.TestCase):
         self.assertIn("throws", load_with(models, self.enabled))
 
     def test_loading_refuses_a_dedicated_route_while_codex_is_disabled(self):
-        self.assertIn("throws", load_with(models_with(lead="seat-lead-codex"), POLICY))
+        self.assertIn("throws", load_with(models_with(lead="seat-lead-codex"), DISABLED_POLICY))
 
     def test_loading_refuses_a_retired_codex_seat_id_on_any_seat(self):
         self.assertIn("throws", load_with(models_with(lead="codex-seat-lead"), self.enabled))
-        self.assertIn("throws", load_with(models_with(lead="codex-seat-lead"), POLICY))
+        self.assertIn("throws", load_with(models_with(lead="codex-seat-lead"), DISABLED_POLICY))
 
 
 class HelpersWithoutAPolicyFileTest(unittest.TestCase):
