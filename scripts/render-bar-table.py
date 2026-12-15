@@ -32,10 +32,9 @@ def normalize_remote(remote):
     else:
         r = re.sub(r"^([^/:]+):([^/].*)$", r"\1/\2", r)
     r = re.sub(r"/+$", "", r)
-    r = re.sub(r"\.git$", "", r)
+    r = re.sub(r"(?i)\.git$", "", r)
     r = re.sub(r"/+$", "", r)
-    host, slash, rest = r.partition("/")
-    return host.lower() + slash + rest
+    return r.lower()
 
 
 def _glob(pattern):
