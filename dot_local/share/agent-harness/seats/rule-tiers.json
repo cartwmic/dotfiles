@@ -454,6 +454,7 @@
    "actual": 3,
    "should_be": 3,
    "enforcer": "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl:1411",
+   "paved_road": "run-and-wake -- kgate -- CMD",
    "audit_id": null
   },
   {

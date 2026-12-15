@@ -25,7 +25,7 @@ Where the label lives: only in the sidecar `seats/rule-tiers.json`. Each rule is
 carries a tag; a `[tier:` anywhere in one fails the check. Editing a rule's text changes its hash, so the entry is orphaned and the unit unlabelled: the check fails
 until the label is moved with `rekey` (which shows the proposed pair and writes only when confirmed) or by hand.
 
-The check fails on: an unlabelled unit; an orphan sidecar entry; a `[tier:` tag in a rule file; a sidecar key not in the whitelist (or a missing one, or a wrong type);
+The check fails on: an unlabelled unit; an orphan sidecar entry; a `[tier:` tag in a rule file; a sidecar key not in the whitelist (or a missing one, or a wrong type); a `paved_road` that is not a nonblank string (it is documentation only, never run);
 a duplicate or malformed id; a tier outside 1-5; `should_be` worse than `actual`; a tier 1-3 with no enforcer, or an enforcer whose path or line is not there; a note
 for an id nobody has; a required audit id (R16, L22, L23) missing from the unit that holds its phrase; and a lag above `max_lag`.
 
@@ -75,6 +75,7 @@ TOP_KEYS = {"version", "definition", "max_lag", "max_principle_lag", "notes", "r
 SECTION = re.compile(r"## (?:([0-9]+)\. )?(.+)")
 REVIEW_ROW = "review:change-record principles row %d (merge-gate.ts)"
 ENTRY_KEYS = {"id", "file", "kind", "text_sha256", "actual", "should_be", "enforcer", "audit_id"}
+OPTIONAL_ENTRY_KEYS = {"paved_road"}  # the supported command for a rule's route: a nonblank string when present, documentation only, never run
 ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
 SHA = re.compile(r"[0-9a-f]{64}")
 ITEM = re.compile(r"^(?:- |\d+\. )")
@@ -179,8 +180,8 @@ def schema_problems(sidecar):
         problems.append("%s: max_principle_lag must be a whole number 0 or more (got %r)" % (SIDECAR, cap))
     for entry in sidecar.get("rules", []):
         name = entry.get("id", "?")
-        if set(entry) - ENTRY_KEYS:
-            problems.append("sidecar rule %s: unknown key(s) %s" % (name, ", ".join(sorted(set(entry) - ENTRY_KEYS))))
+        if set(entry) - ENTRY_KEYS - OPTIONAL_ENTRY_KEYS:
+            problems.append("sidecar rule %s: unknown key(s) %s" % (name, ", ".join(sorted(set(entry) - ENTRY_KEYS - OPTIONAL_ENTRY_KEYS))))
         if ENTRY_KEYS - set(entry):
             problems.append("sidecar rule %s: missing key(s) %s" % (name, ", ".join(sorted(ENTRY_KEYS - set(entry)))))
         for key in ("actual", "should_be"):
@@ -194,6 +195,8 @@ def schema_problems(sidecar):
         for key in ("enforcer", "audit_id"):
             if entry.get(key) is not None and not isinstance(entry.get(key), str):
                 problems.append("sidecar rule %s: %s must be null or a string" % (name, key))
+        if "paved_road" in entry and (not isinstance(entry["paved_road"], str) or not entry["paved_road"].strip()):
+            problems.append("sidecar rule %s: paved_road must be a nonblank string (got %r)" % (name, entry["paved_road"]))
     return problems
 
 
