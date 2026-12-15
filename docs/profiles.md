@@ -185,7 +185,7 @@ Profiles: the instance exists on personal macOS and personal Linux, outside cont
 
 ## Codex seats (AGENT-41 run 4)
 
-The dedicated Codex seats, `lead` and `builder`, run Codex in place of Claude Code. Their files land on the personal Linux desktop only, outside container mode. The gate is the `.chezmoiignore` block that starts "The Codex seat launcher": it ignores every path below unless the profile is `personal`, the OS is Linux, and `container.enabled` is off. The two run scripts also render nothing off that host. The flag is true in `dot_local/share/agent-harness/seats/seats.json`, so on personal Linux outside container mode the two seats appear in T3; the `.chezmoiignore` gate and the run scripts keep every other profile, macOS and container mode off. `tests/profiles/test_codex_seat_gate.py` turns the flag on in a scratch copy and checks the managed list for personal Linux, container mode, personal macOS and the work profile.
+The dedicated Codex seats, `lead` and `builder`, run Codex in place of Claude Code. Their files land on the personal Linux desktop only, outside container mode. The gate is the `.chezmoiignore` block that starts "The Codex seat launcher": it ignores every path below unless the profile is `personal`, the OS is Linux, and `container.enabled` is off. The two run scripts also render nothing off that host. Codex is still off everywhere (`t3_adapters.codex.enabled` is false in `dot_local/share/agent-harness/seats/seats.json`), so nothing here runs yet. `tests/profiles/test_codex_seat_gate.py` turns the flag on in a scratch copy and checks the managed list for personal Linux, container mode, personal macOS and the work profile.
 
 | Path | Profile | Reason |
 |---|---|---|

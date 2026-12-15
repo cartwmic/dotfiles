@@ -585,10 +585,10 @@ class ApplyPathTest(unittest.TestCase):
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
-        # the six seat-* instances are there too (tests/t3-hub covers them), and on Linux so are the two codex seats; everything else is byte for byte what the hub-off script leaves
+        # the six seat-* instances are there too (tests/t3-hub covers them); everything else is byte for byte what the hub-off script leaves
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
-        for sid in ("seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "seat-homelab-chat", "claude-judge", "seat-lead-codex", "seat-builder-codex") if sys.platform == "linux" else ()):
-            self.assertIn(sid, no_seats["providerInstances"])  # pi, seat-homelab-chat, claude-judge and the two codex seats are the Linux-only instances
+        for sid in ("seat-lead", "seat-builder", "seat-planner", "seat-reviewer", "seat-scout", "seat-computer") + (("pi", "seat-homelab-chat", "claude-judge") if sys.platform == "linux" else ()):
+            self.assertIn(sid, no_seats["providerInstances"])  # pi, seat-homelab-chat and claude-judge are the Linux-only instances
             del no_seats["providerInstances"][sid]
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))
         self.assertEqual(baseline[".codex/config.toml"], self.CODEX_BASE)

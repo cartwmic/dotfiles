@@ -388,12 +388,12 @@ class LoadTests(Scratch):
 
 
 class ShippedTests(unittest.TestCase):
-    def test_the_shipped_policy_enables_only_lead_and_builder(self):
+    def test_the_shipped_policy_enables_no_codex_seat(self):
         with open(SEATS_DIR / "seats.json", encoding="utf-8") as fh:
             policy = json.load(fh)
-        self.assertIs(policy["t3_adapters"]["codex"]["enabled"], True)
+        self.assertIs(policy["t3_adapters"]["codex"]["enabled"], False)
         self.assertEqual(policy["t3_adapters"]["codex"]["seats"], ["lead", "builder"])
-        self.assertEqual(sio.generated_seats(str(SEATS_DIR / "seats.json")), frozenset({"lead", "builder"}))
+        self.assertEqual(sio.generated_seats(str(SEATS_DIR / "seats.json")), frozenset())
 
     def test_the_shipped_capability_file_proves_only_the_six_evidenced_checks_for_the_pinned_digest(self):
         # Test-edit (AGENT-41 run 4, #5801): the six binary checks are now proven from the sanitized evidence fixture, and only those.
