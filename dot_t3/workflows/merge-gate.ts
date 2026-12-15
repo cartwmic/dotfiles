@@ -24,6 +24,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
 import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand, WHOLE_PATCH_FALLBACK_MODEL } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import type { RateLimitDiagnostic } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -930,6 +931,7 @@ workflow(
           let checkError = undefined as string | undefined; // local log only: checker diagnostics never reach blockWith or GitHub
           let evidence = undefined as PatchEvidence | undefined;
           let fallback = undefined as Record<string, unknown> | undefined; // the size-only fallback's record, when it ran
+          let rateLimit0 = undefined as RateLimitDiagnostic | undefined; // the first call's HTTP 429 diagnostic, when it had one (local log only)
           const res = yield* Effect.promise(async (): Promise<{ outcome: string; detail: string; error?: string }> => {
             try {
               // What the PR delivered: its changed files with their line counts. A read that fails or does not parse gives no list, and publicPatchEvidence decides what that means.
@@ -961,6 +963,7 @@ workflow(
                 turnKey: `merge-gate:${payload.prUrl}:${Date.now()}`,
               };
               let out = await runAgentCheckIntent(request);
+              if (out.rateLimit) rateLimit0 = out.rateLimit;
               if (evidence.kind === "sent" && out.outcome === "error" && out.detail === "error-let-through" && out.error === INPUT_LIMIT_DIAGNOSTIC) {
                 // Size only: the whole patch is over the default model's input limit, so the identical request goes once more to the larger model.
                 // Only a real pass or a real refusal counts below; every other answer blocks. No other retry.
@@ -977,6 +980,7 @@ workflow(
                   detail: out.detail,
                   judged,
                   ...(out.error ? { error: out.error } : {}),
+                  ...(out.rateLimit ? { rate_limit: out.rateLimit } : {}),
                 };
                 if (!judged) {
                   patchEvidence = "not judged: fallback gave no full verdict";
@@ -1008,6 +1012,7 @@ workflow(
             duration_ms: Date.now() - t0,
             patch: patchEvidence,
             ...(checkError ? { error: checkError } : {}),
+            ...(rateLimit0 ? { rate_limit: rateLimit0 } : {}),
             ...(fallback ? { fallback } : {}),
             ...((patchEvidence === "sent" || fallback) && evidence?.kind === "sent" ? { patch_bytes: evidence.bytes, patch_sha256: evidence.sha256 } : {}),
           });

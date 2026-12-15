@@ -13,6 +13,24 @@ import * as path from "node:path";
 
 export type IntentOutcome = "passed" | "warn" | "blocked" | "error";
 
+/** The HTTP 429 diagnostic `agent-check intent` prints on stderr as `rate-limit: {...}`. Python decides which names and codes may appear (adapters/openrouter.py);
+ * this client checks only the shape, so nothing here can drift from that list. Every key is optional except `status`. */
+export interface RateLimitDiagnostic {
+  status: 429;
+  provider_name?: string;
+  provider_code?: number;
+  error_type?: string;
+  limit_source?: string;
+  ratelimit_limit?: number;
+  ratelimit_remaining?: number;
+  ratelimit_reset?: number;
+  retry_after_s?: number;
+  /** Retry-After as an HTTP date, re-formatted by agent-check as ISO-8601 UTC. */
+  retry_after_utc?: string;
+  /** The names of the fields that were present but left out (field names only, never their values). */
+  omitted?: string[];
+}
+
 export interface IntentResult {
   outcome: IntentOutcome;
   /** One short machine-readable reason: the check's own outcome word, or why it could not run. Never the owner's text. A plan refusal that named a requirement reads `requirement 7 of 18 (0.97)`. */
@@ -21,6 +39,8 @@ export interface IntentResult {
   quote?: string;
   /** Only with outcome `error`: the cause, cut to 300 characters (the CLI's `error:` line on stderr, else its stderr, else the exit reason). Never the owner's text. Absent on every other outcome. */
   error?: string;
+  /** Only with outcome `error` from an HTTP 429: the checked diagnostic. Logged by the caller, never put in a message. Absent otherwise. */
+  rateLimit?: RateLimitDiagnostic;
 }
 
 const ERROR_TEXT_LIMIT = 300;
@@ -42,6 +62,40 @@ export interface CommandResult {
   stderr: string;
   /** True when the command was killed for running past its timeout (even if it trapped the signal and exited with a number). Absent on a result a test builds by hand. */
   timedOut?: boolean;
+}
+
+const RATE_LIMIT_LINE = /^rate-limit: (\{.*\})$/m;
+// The field names that `omitted` may list: the diagnostic's own keys for present values that did not pass (names only, never values).
+const OMITTABLE_FIELDS: readonly string[] = ["provider_name", "provider_code", "error_type", "limit_source"];
+const isSafeInt = (v: unknown, lo: number, hi: number): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= lo && v <= hi;
+const isShortText = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 64;
+
+/** The 429 diagnostic from the CLI's `rate-limit:` stderr line, or undefined. Only shape is checked: a value of the wrong type or range is dropped,
+ * unknown keys are dropped, and a line that is not a 429 diagnostic gives nothing. */
+export function rateLimitOf(res: CommandResult): RateLimitDiagnostic | undefined {
+  const line = RATE_LIMIT_LINE.exec(res.stderr)?.[1];
+  if (!line) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const d = raw as Record<string, unknown>;
+  if (d.status !== 429) return undefined;
+  const out: RateLimitDiagnostic = { status: 429 };
+  if (isShortText(d.provider_name)) out.provider_name = d.provider_name;
+  if (isSafeInt(d.provider_code, 100, 599)) out.provider_code = d.provider_code;
+  if (isShortText(d.error_type)) out.error_type = d.error_type;
+  if (isShortText(d.limit_source)) out.limit_source = d.limit_source;
+  if (isSafeInt(d.ratelimit_limit, 0, Number.MAX_SAFE_INTEGER)) out.ratelimit_limit = d.ratelimit_limit;
+  if (isSafeInt(d.ratelimit_remaining, 0, Number.MAX_SAFE_INTEGER)) out.ratelimit_remaining = d.ratelimit_remaining;
+  if (isSafeInt(d.ratelimit_reset, 0, Number.MAX_SAFE_INTEGER)) out.ratelimit_reset = d.ratelimit_reset;
+  if (isSafeInt(d.retry_after_s, 0, 86400)) out.retry_after_s = d.retry_after_s;
+  if (typeof d.retry_after_utc === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(d.retry_after_utc)) out.retry_after_utc = d.retry_after_utc;
+  if (Array.isArray(d.omitted) && d.omitted.every((k) => typeof k === "string" && OMITTABLE_FIELDS.includes(k))) out.omitted = d.omitted as string[];
+  return out;
 }
 
 /** Runs a command without blocking the event loop. Never rejects: a failure to start, a timeout and a non-zero exit all come back as a result. `cwd` runs it in that folder; `input` is written to its stdin (none by default). */
@@ -84,8 +138,10 @@ export function classifyIntentResult(res: CommandResult): IntentResult {
     case "counted":
     case "let-through":
       return { outcome: "warn", detail: word };
-    case "error-let-through":
-      return { outcome: "error", detail: word, error: errorTextOf(res, "no reason printed") };
+    case "error-let-through": {
+      const rateLimit = rateLimitOf(res);
+      return { outcome: "error", detail: word, error: errorTextOf(res, "no reason printed"), ...(rateLimit ? { rateLimit } : {}) };
+    }
     default:
       return { outcome: "error", detail: "unreadable answer", error: errorTextOf(res, "no reason printed") };
   }
