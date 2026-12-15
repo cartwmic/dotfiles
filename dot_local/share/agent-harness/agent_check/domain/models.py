@@ -13,6 +13,7 @@ APPROVED_MODELS: Tuple[str, ...] = (
     "liquid/d1.3-ultra",
     "nace-ai/drex-max",
     "baseten/elephant-1",
+    "nace-ai/drex-max-v2",
 )
 
 MIN_GOLD_POSITIVES = 40

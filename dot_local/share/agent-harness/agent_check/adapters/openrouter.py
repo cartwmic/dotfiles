@@ -32,6 +32,7 @@ DEFAULT_OP_REF = "op://developer/OpenRouter key - eval-system-one/credential"
 INPUT_USD_PER_M = {
     "liquid/d1.3-ultra": 0.042,
     "nace-ai/drex-max": 0.05,
+    "nace-ai/drex-max-v2": 0.06,
     "baseten/elephant-1": 0.05,
 }
 
