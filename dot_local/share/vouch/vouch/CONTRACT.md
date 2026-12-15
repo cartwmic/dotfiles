@@ -19,7 +19,7 @@ vouch lower FILE LEVEL --by WHO --reason TEXT [--dir DIR]
 - `run` runs the command (stdin closed, stdout and stderr merged, last 16384 bytes kept) and records its exit code as the check: 0 is a pass. It exits 0 whether the
   check passed or failed (`verify` decides). It refuses when the bytes are not recorded, and when the file changed while the command ran.
   It also refuses when `--by` (the name that ran the check; `command` when omitted) is a writer of these bytes (see Independent reviewer): nothing runs and nothing is appended.
-- `verify` exits 0 only when every check the recorded level needs has a latest record for these bytes that passed, counting only checks made by someone who is not a writer of these bytes.
+- `verify` exits 0 only when every check the recorded level needs has a latest record for these bytes that passed, counting only checks made by someone who is not a writer of these bytes, or when the owner's waiver counts (see Owner waiver).
 - `lower` records that a file goes out at a lighter level, with a reason. It is refused when any check ran and failed for these bytes. It records a lowering, not a review, so the writer rule does not apply to it.
 - A reader's judgment is recorded by running a command that turns it into an exit code, for example the auditing skill's `check_verdict.py`.
   `vouch` never calls a model and never reads a verdict's text.
@@ -43,6 +43,39 @@ another name, or a repair that adds them again, adds a writer), compared after t
 | `sign-off` | `recall`, `precision`, `facts` | yes |
 | `answer` | `precision` | yes |
 | `read-only` | none | no: only by `lower`, and then a pass only because it was lowered |
+
+## Owner waiver
+
+`waive` lets the owner accept the failed checks of one file at level `sign-off`, without changing any record that failed.
+
+`vouch waive FILE --by owner --decision ASK_ID --reason "..."` appends one `waive` record: `{"t":"waive","fp","decision","reason","answer_sha","by":"owner","at"}`.
+It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing written) when:
+- `--by` is not `owner`, or names a writer of the bytes;
+- the file has no `sign-off` content record for its current bytes, or any of its checks has not run on those bytes;
+- the ask does not hold Michael's own answer (`ownerAnswerFault` in the coordinator's `04-owner-answer.ts`, with an absent or null `answered_by` refused too): its state is not `answered`, `relayed` or `decided`, it has no answer time or words, `answered_by` is not exactly `michael`, or `closed_by` starts with `t3:`;
+- the ask's question, answer, summary, evidence, cites, recommendation, why or options does not contain the file's full SHA-256;
+- the ledger cannot be read.
+
+`answer_sha` is the SHA-256 of the answer words (the picked option, the Other text, the answer), each written as its UTF-8 byte length, a colon, the bytes and a newline.
+
+`verify` counts a `waive` record only when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every check the level needs has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, names the SHA-256 and gives the same `answer_sha`.
+Otherwise the file is not signed off. A waived file lists its failed checks as before. Changing one byte makes the file `bytes-changed`.
+
+### Ledger port
+
+The ask is read by the `Ledger` port (`vouch_actions.py`). The adapter (`vouch_ledger.py`) opens `$XDG_DATA_HOME/coordinator/ledger.sqlite`, or `~/.local/share/coordinator/ledger.sqlite` when XDG_DATA_HOME is unset, with `mode=ro`, reads one `asks` row, and parses its `options`. There is no override variable.
+The path follows HOME, as the vouch records do, so a chosen HOME adds no new way around the gate; `change` and `merge-gate` run with the host's HOME.
+The ledger is never written. An unreadable ledger is a failure to read, and the file is not signed off.
+
+### States and `verify --json`
+
+`verify --json FILE` prints one JSON object on stdout for every state and exit code; hints go to stderr:
+`{"file","sha256","level","state","failed","lacking","waive","sign_off"}`.
+- `state`: `passed`, `waived`, `lowered`, `failed`, `not-recorded` or `bytes-changed`.
+- `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list.
+- `waive`: the waive record, or null.
+- `sign_off`: true only for `passed` or `waived` at level `sign-off`. This is the one sign-off rule; every caller reads it and nothing else.
+- Exit 0 for `passed`, `waived` and `lowered`; 1 for the rest.
 
 ## Exit codes
 
@@ -70,7 +103,7 @@ It never holds a file's text, a command or its output. A log that cannot be writ
 
 ## Layering (principles 2, 3, 7)
 
-`vouch_rules.py` and `vouch_actions.py` do no I/O (no `os`, `sys`, `subprocess`, `pathlib`, `urllib`, `json`) and import only each other; `vouch_disk.py` is the adapter (log file, disk, clock, process);
+`vouch_rules.py` and `vouch_actions.py` do no I/O (no `os`, `sys`, `subprocess`, `pathlib`, `urllib`, `json`) and import only each other; `vouch_disk.py` and `vouch_ledger.py` are the adapters (log file, disk, clock, process, the owner's ledger);
 `vouch_cli.py` reads arguments and prints. The package imports nothing from `agent_check` or the kit.
 
 ## Undo

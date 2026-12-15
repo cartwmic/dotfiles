@@ -1,4 +1,4 @@
-"""The adapters: the record log as a JSON-lines file, the file's bytes from disk, the system clock, and a command runner.
+"""The adapters: the record log as a JSON-lines file, the file's bytes from disk, the system clock, a command runner, and the owner's ledger (vouch_ledger).
 
 The log is `<dir>/.vouch/records.jsonl`, one record per line, appended. A torn tail (a crash mid-append leaves a last line with no newline
 that is not JSON) is skipped when reading, with one warning, and removed by the next append. Any other line that is not JSON fails.
@@ -13,6 +13,7 @@ from typing import Callable, List, Optional, Sequence
 
 from vouch.vouch_rules import OUTPUT_LIMIT, Record, VouchError
 from vouch.vouch_actions import Ports, RunResult
+from vouch.vouch_ledger import SqliteLedger
 
 
 def records_path(directory: str) -> str:
@@ -130,4 +131,4 @@ class SubprocessRunner:
 def ports_for(path: str, directory: Optional[str] = None, warn: Optional[Callable[[str], None]] = None) -> Ports:
     """The real ports for one file: the log in the folder the caller names (default: the file's own folder)."""
     folder = directory if directory is not None else (os.path.dirname(path) or ".")
-    return Ports(store=FileStore(folder, warn), files=DiskFiles(), clock=SystemClock(), runner=SubprocessRunner())
+    return Ports(store=FileStore(folder, warn), files=DiskFiles(), clock=SystemClock(), runner=SubprocessRunner(), ledger=SqliteLedger())

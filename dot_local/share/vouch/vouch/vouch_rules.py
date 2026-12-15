@@ -23,6 +23,16 @@ PASSED = "passed"
 NOT_PASSED = "Not passed"
 NOT_RECORDED = "not recorded"
 BYTES_CHANGED = "not recorded (its bytes changed)"
+WAIVED = "waived"
+
+# The states `verify --json` reports. Only passed and waived at level sign-off mean sign-off; that is `sign_off` below.
+STATES = ("passed", "waived", "lowered", "failed", "not-recorded", "bytes-changed")
+SIGN_OFF_LEVEL = "sign-off"
+
+
+def sign_off(state: Optional[str], level: Optional[str]) -> bool:
+    """The one sign-off rule: a file is signed off only when it passed, or was waived, at level sign-off. Every caller reads this."""
+    return state in ("passed", "waived") and level == SIGN_OFF_LEVEL
 
 
 class VouchError(Exception):
@@ -31,6 +41,18 @@ class VouchError(Exception):
 
 class Usage(VouchError):
     """The command was typed wrong (exit 2)."""
+
+
+class LedgerError(VouchError):
+    """The owner's ledger cannot be read, or an ask in it is not readable. Fails closed: the file is not signed off."""
+
+
+class WaiveRefused(VouchError):
+    """A `waive` the rules refuse: nothing is written. `why` is the short reason the log keeps."""
+
+    def __init__(self, message: str, why: str) -> None:
+        super().__init__(message)
+        self.why = why
 
 
 class LowerRefused(VouchError):
