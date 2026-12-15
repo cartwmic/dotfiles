@@ -218,13 +218,12 @@ node_tests() {
   [ "$node_rc" -eq 0 ]
 }
 # AGENT-323: a sharded leg runs its half of tests/t3-workflows first, here, alone on the runner. Leg 2 (shard 2/2) stops after it. Leg 1 (1/2) goes on to
-# the rest of the work and passes its shard's result to the pool call below through the evidence file. Only these two ci-par calls see the shard names.
+# the rest of the work and passes its shard's result to the pool call below through the evidence file. The shard names are set for that one command only,
+# and it runs the executable ci-par, so the suite readers see the pool call below as the first ci-par call.
 if [ -n "$ci_shard" ]; then
-  export CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file"
-  status=0
-  python3 scripts/ci-par.py || status=1
-  unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_LEG_START_FILE
-  if [ "$ci_shard" != 1/2 ]; then exit "$status"; fi
+  shard_rc=0
+  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" ./scripts/ci-par.py || shard_rc=1
+  if [ "$ci_shard" != 1/2 ]; then exit "$shard_rc"; fi
   scripts/warm-chromium.sh &
   warm_pid=$!
 fi

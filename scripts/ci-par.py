@@ -38,6 +38,7 @@ import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -326,18 +327,24 @@ class ShardFail(Exception):
 
 def server_sample():
     """One HEAD request to api.github.com with no token: the monotonic clock before and after it, and the server's Date header as whole epoch
-    seconds. GitHub's servers set Date; the runner's clock does not. An HTTP error still carries Date. None when there is no usable Date or the request fails."""
+    seconds. GitHub's servers set Date; the runner's clock does not. An HTTP error still carries Date. The URL is unique to this request and the
+    request asks for no cache, so the Date is the server's clock now: a response with an Age above 0 came from a cache and is None. None too when
+    there is no usable Date or the request fails."""
     try:
+        request = urllib.request.Request(f"https://api.github.com/?clock={secrets.token_hex(8)}", method="HEAD",
+                                         headers={"Cache-Control": "no-cache, no-store, max-age=0", "Pragma": "no-cache"})
         t_send = time.monotonic()
         try:
-            with urllib.request.urlopen(urllib.request.Request("https://api.github.com/", method="HEAD"), timeout=10) as r:
-                date = r.headers.get("Date")
+            with urllib.request.urlopen(request, timeout=10) as r:
+                headers = r.headers
         except urllib.error.HTTPError as e:
-            date = e.headers.get("Date")
+            headers = e.headers
         t_recv = time.monotonic()
         if t_recv - t_send > 2:   # a slow sample says nothing useful: null, and the budget fails
             return None
-        return {"t_send": t_send, "t_recv": t_recv, "date": int(email.utils.parsedate_to_datetime(date).timestamp())}
+        if int(headers.get("Age") or 0) > 0:   # a cached answer: null, and the budget fails (a malformed Age raises and is None too)
+            return None
+        return {"t_send": t_send, "t_recv": t_recv, "date": int(email.utils.parsedate_to_datetime(headers.get("Date")).timestamp())}
     except Exception:
         return None
 
@@ -559,9 +566,72 @@ def _describe(evs):
     return lines
 
 
-def _reconcile(env, report, evs):
+def _clock(n, ev):
+    """Shard n's clock check, shared by the budget and its report. Its two server samples, A before the shard and B after it, must be usable and must
+    bracket its own measured run. Returns (lo, hi, text): the offset interval [lo, hi) that both samples allow, widened by the slew allowance, and the
+    clock fields for the report. Raises ShardFail with the reason. It does not require lo < hi; the caller does."""
+    samples = _need(ev, "samples", (list,))
+    if len(samples) != 2:
+        raise ShardFail(f"shard {n} does not have its two server clock samples")
+    a, b = samples
+    for s in (a, b):
+        if type(s) is not dict or any(type(s.get(k)) not in (float, int) or not math.isfinite(s[k]) for k in ("t_send", "t_recv")) or type(s.get("date")) is not int:
+            raise ShardFail(f"shard {n} has a missing (null) or malformed server clock sample")
+        if s["t_send"] > s["t_recv"] or s["t_recv"] - s["t_send"] > 2:
+            raise ShardFail(f"shard {n} has a server clock sample that ran backwards or took over 2 s")
+    first, last = _need(ev, "first_mono", (float,)), _need(ev, "last_mono", (float,))
+    if not all(math.isfinite(x) for x in (first, last)) or last < first:
+        raise ShardFail(f"shard {n} has missing, non-finite or reversed times")
+    if a["t_recv"] > first or b["t_send"] < last:
+        raise ShardFail(f"shard {n}: a server clock sample overlaps its measured run")
+    # Each sample says the server's time at some moment in [t_send, t_recv] was in [D, D + 1). So the offset k (server = monotonic + k) is in
+    # [D - t_recv, D + 1 - t_send): a half-open interval. Both samples' intervals, widened by the slew allowance, must overlap.
+    r = 0.001 * (b["t_recv"] - a["t_send"])   # clock slew allowance
+    lo = max(a["date"] - a["t_recv"], b["date"] - b["t_recv"]) - r
+    hi = min(a["date"] + 1 - a["t_send"], b["date"] + 1 - b["t_send"]) + r
+    text = (f"server dates {a['date']} and {b['date']}, round trips {a['t_recv'] - a['t_send']!r} s and {b['t_recv'] - b['t_send']!r} s, "
+            f"clock offset [{lo!r}, {hi!r}) width {hi - lo!r} s")
+    return lo, hi, text
+
+
+def _span(evs, bounds):
+    """The budget's span across both shards, from each shard's first and last monotonic times and its clock interval, in seconds: (span, span_hi, skew).
+    It reads only what _clock has checked for each shard in bounds."""
+    start_mid = {n: evs[n]["first_mono"] + (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
+    end_mid = {n: evs[n]["last_mono"] + (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
+    span = max(end_mid.values()) - min(start_mid.values())
+    span_hi = max(evs[n]["last_mono"] + bounds[n][1] for n in bounds) - min(evs[n]["first_mono"] + bounds[n][0] for n in bounds)
+    return span, span_hi, abs(start_mid[1] - start_mid[2])
+
+
+def _clock_report(evs):
+    """The clock lines for a failed budget's report, from the same _clock and _span the budget uses: each shard's clock, a disagreement, and the span when both
+    shards' clocks agree. Never raises: a shard whose clock cannot be read is named as not checked."""
+    lines, bounds = [], {}
+    for n in sorted(evs):
+        try:
+            lo, hi, text = _clock(n, evs[n])
+        except Exception as e:
+            lines.append(f"shard {n} clock: not checked ({e})")
+            continue
+        lines.append(f"shard {n} clock: {text}")
+        if lo < hi:
+            bounds[n] = (lo, hi)
+        else:
+            lines.append(f"shard {n}: clock disagreement: no offset fits both samples")
+    if sorted(bounds) == [1, 2]:
+        try:
+            span, span_hi, skew = _span(evs, bounds)
+            lines.insert(0, f"raw span {span!r} s, worst case {span_hi!r} s, setup skew {skew!r} s")
+        except Exception as e:
+            lines.append(f"raw span not computed ({e})")
+    return lines
+
+
+def _reconcile(env, report, evs, reached):
     """The budget's checks. evs is filled with each shard's evidence as far as it can be read, so reconcile_shards can show it when a check fails.
-    Raises ShardFail with the reason on the first failed check; appends the measurements to report on the way."""
+    reached is set once the checks reach the clock, so reconcile_shards does not print the clock lines twice. Raises ShardFail with the reason on the
+    first failed check; appends the measurements to report on the way."""
     loaded, problems = _load_evidence(env)
     evs.update(loaded)
     if env["TESTS_RESULT"] != "success":   # a red tests job stays a failure; reconcile_shards shows the evidence with it
@@ -608,20 +678,12 @@ def _reconcile(env, report, evs):
         raise ShardFail(f"skipped tests are {sorted(skips)}, expected the seven known skips")
     if oks != len(discovered) - len(EXPECTED_SKIPS):
         raise ShardFail(f"{oks} passed, expected {len(discovered) - len(EXPECTED_SKIPS)}")
-    # Each shard's clock offset k (server = monotonic + k) from its two server samples, A before the shard and B after it.
-    # Each sample says the server's time at some moment in [t_send, t_recv] was in [D, D + 1). So the offset k (server = monotonic + k) is in
-    # [D - t_recv, D + 1 - t_send): a half-open interval. Both samples' intervals, widened by the slew allowance, must overlap.
+    # Each shard's clock is checked by _clock: its two server samples bracket its own run, and the offset intervals they allow must overlap.
     bounds, first, last, cpu = {}, {}, {}, {}
+    reached["clock"] = True
     for n, ev in evs.items():
-        samples = _need(ev, "samples", (list,))
-        if len(samples) != 2:
-            raise ShardFail(f"shard {n} does not have its two server clock samples")
-        a, b = samples
-        for s in (a, b):
-            if type(s) is not dict or any(type(s.get(k)) not in (float, int) or not math.isfinite(s[k]) for k in ("t_send", "t_recv")) or type(s.get("date")) is not int:
-                raise ShardFail(f"shard {n} has a missing (null) or malformed server clock sample")
-            if s["t_send"] > s["t_recv"] or s["t_recv"] - s["t_send"] > 2:
-                raise ShardFail(f"shard {n} has a server clock sample that ran backwards or took over 2 s")
+        lo, hi, clock_text = _clock(n, ev)
+        bounds[n] = (lo, hi)
         first[n], last[n] = _need(ev, "first_mono", (float,)), _need(ev, "last_mono", (float,))
         mono = _need(ev, "mono_seconds", (float,))
         leg = _need(ev, "leg_seconds", (float,))
@@ -641,23 +703,13 @@ def _reconcile(env, report, evs):
         if len(longest) != min(5, len(jobs)) or not set(longest) <= set(job_names):
             raise ShardFail(f"shard {n}: its longest-jobs list does not match its job rows")
         cpu[n] = sum(j["cpu"] for j in jobs)
-        if a["t_recv"] > first[n] or b["t_send"] < last[n]:
-            raise ShardFail(f"shard {n}: a server clock sample overlaps its measured run")
-        r = 0.001 * (b["t_recv"] - a["t_send"])   # clock slew allowance
-        lo = max(a["date"] - a["t_recv"], b["date"] - b["t_recv"]) - r
-        hi = min(a["date"] + 1 - a["t_send"], b["date"] + 1 - b["t_send"]) + r
-        bounds[n] = (lo, hi)
-        report.append(f"shard {n}: slots {ev['slots']}, server dates {a['date']} and {b['date']}, round trips {a['t_recv'] - a['t_send']!r} s and "
-                      f"{b['t_recv'] - b['t_send']!r} s, clock offset [{lo!r}, {hi!r}) width {hi - lo!r} s, shard seconds {mono!r}, "
+        report.append(f"shard {n}: slots {ev['slots']}, {clock_text}, shard seconds {mono!r}, "
                       f"leg seconds {leg!r}, cpu {cpu[n]!r} s, launch order starts {evs[n]['launch_order'][0]}, "
                       f"longest {', '.join(longest)}")
         if not lo < hi:
             raise ShardFail(f"shard {n}: the two server clock samples disagree (no offset fits both)")
-    start_mid = {n: first[n] + (bounds[n][0] + bounds[n][1]) / 2 for n in evs}
-    end_mid = {n: last[n] + (bounds[n][0] + bounds[n][1]) / 2 for n in evs}
-    span = max(end_mid.values()) - min(start_mid.values())
-    span_hi = max(last[n] + bounds[n][1] for n in evs) - min(first[n] + bounds[n][0] for n in evs)
-    report.insert(0, f"raw span {span!r} s, worst case {span_hi!r} s, setup skew {abs(start_mid[1] - start_mid[2])!r} s")   # on a failure too
+    span, span_hi, skew = _span(evs, bounds)
+    report.insert(0, f"raw span {span!r} s, worst case {span_hi!r} s, setup skew {skew!r} s")   # on a failure too
     if not (0 < span < 120):
         raise ShardFail(f"span {span!r} s is not under 120 s")
     if span_hi >= 120:
@@ -671,14 +723,16 @@ def _reconcile(env, report, evs):
 def reconcile_shards(env):
     """ci.yml's budget job (CI_RECONCILE_SHARDS=1): the two shards' evidence reconciled against the full listing and timed across both machines.
     Prints one `ci-time-budget:` verdict and the measurements; returns 0 only on OK. Any missing, malformed or unreliable input is a FAIL."""
-    report, evs = [], {}
+    report, evs, reached = [], {}, {}
     try:
-        verdict = "OK - " + _reconcile(env, report, evs)
+        verdict = "OK - " + _reconcile(env, report, evs, reached)
         status = 0
     except Exception as e:   # fail closed: anything unexpected in the evidence is a FAIL, never a pass
         named = _failed_names(evs)
         verdict = f"FAIL - {e}" + (f" (failed jobs: {'; '.join(named)})" if named else "")
-        report[0:0] = _describe(evs)   # what the evidence shows, ahead of whatever the checks reached; a red tests job is shown the same way
+        # What the evidence shows, ahead of whatever the checks reached; a red tests job is shown the same way. The clock lines are added here only when
+        # the checks did not reach the clock, since a later failure has already printed them.
+        report[0:0] = _describe(evs) + ([] if reached else _clock_report(evs))
         status = 1
     line = "ci-time-budget: " + verdict
     print(line)
