@@ -64,6 +64,8 @@ def _preimport_stdlib():
 
 START_ENV = dict(os.environ)
 START_CWD = os.getcwd()
+IDFILES = {}   # a SUITE:FILE spec -> the file of test ids it runs, one id a line (set by --ids=SPEC=FILE): run by name, with an event per id
+EVENTS_SUFFIX = ".events"   # the child's record of each id's outcome, written beside its output, read back by the parent
 TICK = 0.25   # seconds: how often the pool looks at the CPU use, and the shortest window one reading covers
 IDLE_TO_ADMIT = 0.5   # CPUs below JOBS that the pod must have been using for one more suite to start (1.0 left 9 of 10 busy)
 
@@ -128,6 +130,49 @@ def child_argv(spec):
     return [sys.executable + " -m unittest", "discover", "-s", suite, "-v"] + (["-p", pattern] if pattern else [])
 
 
+def run_listed(spec, out_path):
+    """In the child: run the ids in IDFILES[spec] by name, from the suite directory as discover would put it on sys.path. Each id's outcome is
+    written to out_path + EVENTS_SUFFIX as it happens, so a test the child never reached has no event. Returns 0 only when every run id passed."""
+    suite_dir = spec.partition(":")[0]
+    with open(IDFILES[spec], encoding="utf-8") as f:
+        names = [line.strip() for line in f if line.strip()]
+    sys.path.insert(0, os.path.join(START_CWD, suite_dir))
+    events = open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8")
+
+    class EventResult(unittest.TextTestResult):
+        def _record(self, test, outcome):
+            events.write(json.dumps([test.id(), outcome]) + "\n")
+            events.flush()
+
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            self._record(test, "ok")
+
+        def addFailure(self, test, err):
+            super().addFailure(test, err)
+            self._record(test, "failure")
+
+        def addError(self, test, err):
+            super().addError(test, err)
+            self._record(test, "error")
+
+        def addSkip(self, test, reason):
+            super().addSkip(test, reason)
+            self._record(test, "skip")
+
+        def addExpectedFailure(self, test, err):
+            super().addExpectedFailure(test, err)
+            self._record(test, "expected-failure")
+
+        def addUnexpectedSuccess(self, test):
+            super().addUnexpectedSuccess(test)
+            self._record(test, "unexpected-success")
+
+    result = unittest.TextTestRunner(verbosity=2, resultclass=EventResult).run(unittest.TestLoader().loadTestsFromNames(names))
+    events.close()
+    return 0 if result.wasSuccessful() else 1
+
+
 def run_suite(spec, out_path, resultclass=None):
     """In the child: send stdout and stderr to out_path, run the suite as `python3 -m unittest discover` would, and exit with its status.
     resultclass, if given, is the TextTestResult subclass the runner uses (the climb check records each test id's outcome with it)."""
@@ -144,10 +189,13 @@ def run_suite(spec, out_path, resultclass=None):
             sys.stderr.write("a forked suite must start as a new `python3 -m unittest` would:\n  " + "\n  ".join(found) + "\n")
         else:
             sys.path[0:1] = [START_CWD]   # `-m` puts the working directory first, where this script's folder was
-            sys.argv = child_argv(spec)
-            runner = type("Runner", (unittest.TextTestRunner,), {"resultclass": resultclass}) if resultclass else None   # a class: unittest.main passes it -v
-            prog = unittest.main(module=None, argv=sys.argv, testRunner=runner, exit=False)
-            rc = 0 if prog.result.wasSuccessful() else 1
+            if spec in IDFILES:
+                rc = run_listed(spec, out_path)
+            else:
+                sys.argv = child_argv(spec)
+                runner = type("Runner", (unittest.TextTestRunner,), {"resultclass": resultclass}) if resultclass else None   # a class: unittest.main passes it -v
+                prog = unittest.main(module=None, argv=sys.argv, testRunner=runner, exit=False)
+                rc = 0 if prog.result.wasSuccessful() else 1
     except SystemExit as e:   # unittest's own exit (an argument error): its code, as the new process would exit
         rc = e.code if isinstance(e.code, int) else 1
     except BaseException as e:   # anything else is a failure, as a crash of `python3 -m unittest` would be
@@ -161,8 +209,13 @@ def run_suite(spec, out_path, resultclass=None):
 def main():
     jobs, specs = int(sys.argv[1]), sys.argv[2:]
     packed = set()
-    while specs and specs[0].startswith("--packed="):
-        packed.add(specs.pop(0).split("=", 1)[1])
+    while specs and specs[0].startswith(("--packed=", "--ids=")):
+        arg = specs.pop(0)
+        if arg.startswith("--packed="):
+            packed.add(arg.split("=", 1)[1])
+        else:   # --ids=SUITE:FILE=IDFILE: this spec runs the ids in IDFILES, one per line, and records each outcome
+            spec, _, idfile = arg[len("--ids="):].partition("=")
+            IDFILES[spec] = idfile
     groups = [spec.partition(":")[0] for spec in specs]
     sys.stdout.flush()
     sys.stderr.flush()
@@ -223,6 +276,18 @@ def main():
                 ended = time.monotonic()
                 done[i] = {"suite": specs[i], "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": ended - started,
                            "cpu": ru.ru_utime + ru.ru_stime, "start": started, "end": ended}
+                if specs[i] in IDFILES:   # one [id, outcome] line per id the child ran; a missing or partial file is a missing id to the parent
+                    events_path = os.path.join(outdir, str(i) + EVENTS_SUFFIX)
+                    events = []
+                    if os.path.exists(events_path):
+                        with open(events_path, encoding="utf-8", errors="replace") as f:
+                            for line in f:
+                                try:
+                                    events.append(json.loads(line))
+                                except ValueError:
+                                    pass
+                        os.unlink(events_path)
+                    done[i]["events"] = events
     os.rmdir(outdir)
     json.dump([done[i] for i in range(len(specs))], sys.stdout)
     return 0

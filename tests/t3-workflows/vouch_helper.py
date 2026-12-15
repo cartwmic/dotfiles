@@ -1,5 +1,6 @@
 """Persistent in-process helper for test_vouch_workflow.py: runs `vouch` (and its `check_verdict.py` child)
 without paying Python startup on every call. Speaks JSON lines over two FIFOs passed on argv."""
+import hashlib
 import importlib.util
 import io
 import json
@@ -18,6 +19,23 @@ _spec = importlib.util.spec_from_file_location("_check_verdict_inproc", VERDICT_
 _verdict_mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_verdict_mod)
 _REAL_RUN = vouch_disk.SubprocessRunner.run
+
+# The two auditing scripts the workflow runs synchronously (`python3 -I check_verdict.py` / `repair_scope.py`): run in this process through the same
+# logged() entry their own __main__ calls. Each file's bytes are hashed at load, so a changed file is never answered from this copy.
+REPAIR_SCOPE_PATH = str((REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/repair_scope.py").resolve())
+SCRIPTS = {   # file name -> (canonical path, logged() script name, logged() action)
+    "check_verdict.py": (VERDICT_PATH, "check_verdict.py", "check-verdict"),
+    "repair_scope.py": (REPAIR_SCOPE_PATH, "repair_scope.py", "repair-scope"),
+}
+LOADED_SHA = {name: hashlib.sha256(Path(spec[0]).read_bytes()).hexdigest() for name, spec in SCRIPTS.items()}
+
+
+def _load_fresh(path, name):
+    """A new module object for each call, so nothing a script sets at module level carries from one call to the next."""
+    spec = importlib.util.spec_from_file_location(f"_{name[:-3]}_inproc", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _patched_run(self, argv):
@@ -42,7 +60,38 @@ def _patched_run(self, argv):
     return _REAL_RUN(self, argv)
 
 
+def _run_script(req):
+    """One call of a recognised script, in this process, with the caller's cwd, env and (empty) stdin. Anything this copy cannot stand in for
+    (another file name or path, a changed file) answers {"fallback": true}: the caller then runs the real script."""
+    script = os.path.realpath(os.path.join(req["cwd"], req["script"]))
+    name = os.path.basename(script)
+    if name not in SCRIPTS or script != SCRIPTS[name][0] or hashlib.sha256(Path(script).read_bytes()).hexdigest() != LOADED_SHA[name]:
+        return {"fallback": True}
+    _path, script_name, action = SCRIPTS[name]
+    old_env, old_cwd = dict(os.environ), os.getcwd()
+    old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        os.environ.clear()
+        os.environ.update(req.get("env") or {})
+        os.chdir(req["cwd"])
+        sys.stdin, sys.stdout, sys.stderr = io.StringIO(""), out_buf, err_buf
+        mod = _load_fresh(_path, name)   # loaded under the caller's env and cwd, as a real child would be
+        try:
+            rc = mod.logged(script_name, action, mod.cli, list(req["argv"]))
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) or exc.code is None else 1
+        return {"status": int(rc or 0), "stdout": out_buf.getvalue(), "stderr": err_buf.getvalue()}
+    finally:
+        sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+        os.chdir(old_cwd)
+        os.environ.clear()
+        os.environ.update(old_env)
+
+
 def _handle(req):
+    if "script" in req:
+        return _run_script(req)
     argv = list(req["argv"])
     env = req.get("env") or {}
     old_env = dict(os.environ)
