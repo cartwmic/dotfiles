@@ -702,9 +702,8 @@ function crossCheck(a: LegEvidence, b: LegEvidence): string[] {
   need(same([...ra.publicIds, ...rb.publicIds].sort(), [...PUBLIC_FIXTURE_IDS].sort()), "public-fixtures-not-six-once");
   need(a.key !== b.key && a.pod !== b.pod, "keys-or-pods-not-distinct");
   need(a.watch === b.watch, "watched-digests-differ");
-  const cold = a.outcome === "pass" && b.outcome === "pass";
-  const hits = [a, b].every((leg) => leg.outcome === "hit" || leg.outcome === "hit-after-wait");
-  need(cold || hits, "mixed-outcomes");
+  // Each shard is cached independently. Both must prove this revision, even when only one was reused.
+  need(PASSING.includes(a.outcome) && PASSING.includes(b.outcome), "shard-outcome");
   return bad;
 }
 
@@ -716,12 +715,12 @@ const toPairLeg = (e: LegEvidence): PairLeg => ({
 
 /** The one reference the journal keeps. Its `key` names the pair record. Its pod and node are leg 1/2's, and the record holds both legs. */
 function reference(pairKey: string, tree: string, actionId: string, input: SuiteProofInput, legs: PairLeg[]): SuiteReference {
-  const outcome = legs.every((leg) => leg.outcome === "pass") ? "pass" : "hit";
+  const reused = legs.every((leg) => leg.reused);
   return {
     key: pairKey,
     bindingSha256: sha256(JSON.stringify(legs.map((leg) => leg.bindingSha256))),
     receiptSha256: sha256(JSON.stringify(legs.map((leg) => leg.receiptSha256))),
-    gitTree: tree, outcome, reused: outcome !== "pass", skipped: 0,
+    gitTree: tree, outcome: reused ? "hit" : "pass", reused, skipped: 0,
     pod: legs[0].pod, node: legs[0].node, actionId, runId: input.runId, stage: input.stage,
   };
 }
