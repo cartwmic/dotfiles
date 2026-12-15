@@ -8,8 +8,8 @@
   cursor_seat.py guard   preToolUse, every tool. No binding, or a broken one: deny. Owner: the shell returns exit 1, no output (Cursor's own approval).
                          A seat: seat_guard.py runs with COORDINATOR_SEAT and --seat both set from the binding, never from the payload.
 
-Installed at ~/.cursor/hooks/cursor_seat.py by the personal hook template (dot_cursor/modify_hooks.json.tmpl), only when the personal
-chezmoi data key cursorSeatHooks is true. seat_guard.py is imported from ~/.local/share/agent-harness/seats.
+On personal desktops, chezmoi installs this file at ~/.cursor/hooks/cursor_seat.py. The hook template registers both
+commands only when cursorSeatHooks is true. The guard loads seat_guard.py from ~/.local/share/agent-harness/seats.
 Bindings: <XDG_STATE_HOME>/agent-harness/cursor-seats/<sha256 of conversation_id>.json, published write-once with os.link.
 Log: seat_guard's log. kind "bind" per prompt, kind "gate" for owner handoffs and local denials; seat_guard writes its own "tool" lines.
 Exit 1 means "no opinion" to Cursor, so a fault answers deny. The template's guard command wraps this file so a
