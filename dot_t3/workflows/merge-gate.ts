@@ -57,7 +57,7 @@ const BUDGET_REPO = "cartwmic/dotfiles";
 const RUN_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/\d+/i;
 const BUDGET_REMEDY = "gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.";
 /** The refusal and wait texts for the budget repo. `<run-id>` is replaced only with a run id the reader parsed from a detailsUrl. Byte-identical to pr_plane_key.py. */
-export const BUDGET_TEXT = {
+const BUDGET_TEXT = {
   missing: `No full CI. ${BUDGET_REMEDY}`,
   ambiguous: `Ambiguous. ${BUDGET_REMEDY}`,
   "budget-absent": `No budget. ${BUDGET_REMEDY}`,
@@ -94,7 +94,7 @@ function textFor(key: keyof typeof BUDGET_TEXT, runId?: string): string {
   return BUDGET_TEXT[key].split("<run-id>").join(runId ?? "");
 }
 
-export type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
+type BudgetVerdict ={ state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
 
 /** The budget repo's same-run pair (AGENT-323): exactly one successful `tests` and one successful `ci-time-budget` CheckRun, from the same Actions run. The first matching cause wins. Pure; the readers only read the rollup. */
 export function requiredBudget(rollup: unknown): BudgetVerdict {
