@@ -23,7 +23,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
-import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand, WHOLE_PATCH_FALLBACK_MODEL } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -256,8 +256,8 @@ const VISIBILITY_UNKNOWN = "a source repository's visibility is not known";
 
 /** The input-limit diagnostic agent-check prints (its `error:` line) when the whole patch is over the model's input limit. Must equal INPUT_LIMIT_DIAGNOSTIC in adapters/openrouter.py. */
 const INPUT_LIMIT_DIAGNOSTIC = "openrouter HTTP 422: prompt over the model's input limit";
-/** The fixed block reason for that case, behind `plan-check-incomplete`. Public, so it names no provider text. */
-const INPUT_LIMIT_REASON = "the whole patch and intent exceeded the checker's input limit and were not judged";
+/** The fixed block reason when the size-only fallback gave no full verdict. Public: it names no model, provider text or owner text. */
+const FALLBACK_INCOMPLETE_REASON = "the whole patch was over the default checker's input limit and the larger checker gave no full verdict";
 
 /** GitHub's own answer on a source repository. `public` only when it says so under that exact name. `ineligible` when it says the repository is private or not public (the check then gets the file stats alone). Anything else is `incomplete`. Never throws. */
 type Visibility = { kind: "public" } | { kind: "ineligible"; reason: string } | { kind: "incomplete"; reason: string };
@@ -929,6 +929,7 @@ workflow(
           let patchEvidence = "not read";
           let checkError = undefined as string | undefined; // local log only: checker diagnostics never reach blockWith or GitHub
           let evidence = undefined as PatchEvidence | undefined;
+          let fallback = undefined as Record<string, unknown> | undefined; // the size-only fallback's record, when it ran
           const res = yield* Effect.promise(async (): Promise<{ outcome: string; detail: string; error?: string }> => {
             try {
               // What the PR delivered: its changed files with their line counts. A read that fails or does not parse gives no list, and publicPatchEvidence decides what that means.
@@ -953,21 +954,39 @@ workflow(
               }
               // The owner's intent is read before anything is handed to the check.
               const ownerIntent = intentFile ? await fs.promises.readFile(intentFile, "utf8") : kitIntentText;
-              const out = await runAgentCheckIntent({
+              const request = {
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
                 ownerIntent,
                 delivered: evidence.kind === "sent" ? evidence.delivered : stats,
                 turnKey: `merge-gate:${payload.prUrl}:${Date.now()}`,
-              });
+              };
+              let out = await runAgentCheckIntent(request);
+              if (evidence.kind === "sent" && out.outcome === "error" && out.detail === "error-let-through" && out.error === INPUT_LIMIT_DIAGNOSTIC) {
+                // Size only: the whole patch is over the default model's input limit, so the identical request goes once more to the larger model.
+                // Only a real pass or a real refusal counts below; every other answer blocks. No other retry.
+                checkError = `${out.detail}: ${out.error}`;
+                const fbStart = Date.now();
+                out = await runAgentCheckIntent({ ...request, wholePatchOverLimit: true });
+                const judged = out.outcome === "blocked" || (out.outcome === "passed" && out.detail === "pass");
+                fallback = {
+                  reason: "input-limit",
+                  requested_model: WHOLE_PATCH_FALLBACK_MODEL,
+                  started_utc: new Date(fbStart).toISOString(),
+                  duration_ms: Date.now() - fbStart,
+                  outcome: out.outcome,
+                  detail: out.detail,
+                  judged,
+                  ...(out.error ? { error: out.error } : {}),
+                };
+                if (!judged) {
+                  patchEvidence = "not judged: fallback gave no full verdict";
+                  return { outcome: "incomplete", detail: FALLBACK_INCOMPLETE_REASON };
+                }
+              }
               if (evidence.kind === "sent") {
                 if (out.outcome === "error") {
                   // The whole patch went to a check that failed: nothing is claimed as judged, and the cause stays in the local row.
                   checkError = out.error ? `${out.detail}: ${out.error}` : out.detail;
-                  if (out.detail === "error-let-through" && out.error === INPUT_LIMIT_DIAGNOSTIC) {
-                    // Only the matched input-limit diagnostic gets its own reason; every other error keeps the generic one below.
-                    patchEvidence = "not judged: over the input limit";
-                    return { outcome: "incomplete", detail: INPUT_LIMIT_REASON };
-                  }
                   patchEvidence = "not judged: the check failed";
                   return { outcome: "incomplete", detail: "the check failed on the whole patch" };
                 }
@@ -989,7 +1008,8 @@ workflow(
             duration_ms: Date.now() - t0,
             patch: patchEvidence,
             ...(checkError ? { error: checkError } : {}),
-            ...(patchEvidence === "sent" && evidence?.kind === "sent" ? { patch_bytes: evidence.bytes, patch_sha256: evidence.sha256 } : {}),
+            ...(fallback ? { fallback } : {}),
+            ...((patchEvidence === "sent" || fallback) && evidence?.kind === "sent" ? { patch_bytes: evidence.bytes, patch_sha256: evidence.sha256 } : {}),
           });
           return { outcome: res.outcome, detail: res.detail };
         }),
