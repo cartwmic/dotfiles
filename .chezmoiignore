@@ -75,6 +75,10 @@ scripts/
 !.codex/config.toml
 !.codex/rules
 !.codex/hooks.json
+# The isolated claude-judge settings: personal Linux only, not container mode, like the pi instance. No consumer; activation is a separate decision.
+{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
+.claude/fleet/judge.json
+{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.

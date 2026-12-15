@@ -191,6 +191,18 @@ The dedicated Codex seats, `lead` and `builder`, run Codex in place of Claude Co
 | `.t3/codex-seats` | personal (Linux) | The Codex seat homes, `lead` and `builder` (`~/.t3/codex-seats/<seat>`): config, hooks, AGENTS.md, seat lock, rules, and the skills copied in by `92_codex_seat_skills.sh`. |
 | `92_codex_seat_skills.sh`, `93_codex_seat_trust.sh` | personal (Linux) | The two run scripts after a full apply: 92 copies each seat's keep-list skills into its home, and 93 records the seat hook trust, only when `t3_adapters.codex.enabled` is true. |
 
+### Judge provider (claude-judge)
+
+`claude-judge` is an isolated Claude instance for a blind reviewer. It is not a seat: no workflow, brief or seat list selects it, and it has no consumer. It is written on personal Linux, outside container mode, on the same gate as the `pi` instance. The Mac, the work profile and container mode write no judge, and the `.chezmoiignore` block that starts "The isolated claude-judge settings" ignores its file there.
+
+Its launch arguments leave the reviewer only the text it is given. `--bare` skips instruction, memory, plugin and hook discovery, and `--settings` points at `.claude/fleet/judge.json`, which turns hooks off and denies the `mcp__t3-code` server. `--tools NoTools` removes the built-in tools; `--tools ""` is not used, because it leaves built-ins on the list. `--strict-mcp-config` with the empty `mcp-scout.json` loads no external server, and `--disable-slash-commands` turns skills off. These flags are a candidate, not a guarantee: the isolation proof of the configured path decides whether they hold.
+
+To remove it, move its line out of WANT in the template and keep its id in OWNED, as `pi-lead` was retired, so the next apply deletes the instance. Apply does not delete `.claude/fleet/judge.json`; remove that file by hand. Turning it on for any consumer is a separate decision.
+
+| Path | Profile | Reason |
+|---|---|---|
+| `.claude/fleet/judge.json` | personal (Linux) | Settings for the isolated claude-judge T3 instance: hooks off, `mcp__t3-code` denied, no credentials or env. It has no consumer. The work profile and container mode render no judge. |
+
 ## Local data keys
 
 Machine-specific values (hosts, addresses, vault items, work names) are not in this public repo. They live in the `data:` block of `~/.config/chezmoi/chezmoi.yaml` on each machine, next to `profile`. A key a profile needs fails the render with a message naming the key (`.chezmoitemplates/require_data`, and `require_work_data` for the work keys), so a machine never renders with a feature silently missing. Add the keys before you apply a change that needs them. `example.chezmoi.yaml` shows the shape with placeholder values.
