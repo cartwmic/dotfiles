@@ -261,14 +261,17 @@ const kubectlBody = [
 ].join('\n');
 const kubectlFake = fakeBin('kubectl', kubectlBody);   // the stand-in's exact file: _wrappedExecFile answers in-process only while it is unchanged
 process.env.WATCHDOG_KUBECTL_BIN = kubectlFake;
-process.env.WATCHDOG_OP_BIN = fakeBin('op', [
+const opBody = [
   `echo "$@" >> '${opCalls}'`,
   `case "$(cat '${opMode}')" in`,
   `  ok) echo '${KUBECONFIG_SENTINEL}';;`,
   `  fail) echo '${KUBECONFIG_SENTINEL} could not sign in' >&2; exit 1;;`,
   `  shim) echo "op is not installed" >&2; exit 127;;`,
   `esac`,
-].join('\n'));
+].join('\n');
+const opFake = fakeBin('op', opBody);   // the stand-in's exact file: _wrappedExecFile answers ordinary reads in-process only while it is unchanged
+process.env.WATCHDOG_OP_BIN = opFake;
+const opFakeIntact = () => { try { return fs.readFileSync(opFake, 'utf8') === '#!/bin/sh\n' + opBody + '\n'; } catch (e) { return false; } };
 
 // The stewards' model-free prechecks. Nothing here reaches the real steward-checks folder, the limits hub or the mistakes report: STEWARD_CHECKS_DIR holds a stand-in script
 // (run by the real node with --experimental-strip-types, as in production) that log their arguments and stdin and print what the mode file says; `exit:N` makes one fail.
@@ -1173,6 +1176,18 @@ function kubectlPlan(args, opts) {
     return { code: 0, stdout: fs.readFileSync(jsonFile, 'utf8'), stderr: '' };
   };
 }
+// The op stand-in's answer for an ordinary read: `read REF` with a plain REF, and the mode file exactly `ok` once trailing newlines are dropped, as the shell's $(cat) does.
+// Fail, shim, a missing mode file or any other call returns null, and the call is a real launch.
+function opPlan(args) {
+  if (!Array.isArray(args) || args.length !== 2 || args[0] !== 'read' || typeof args[1] !== 'string' || !/^[A-Za-z0-9:\/._-]+$/.test(args[1])) return null;
+  let mode = null;
+  try { mode = fs.readFileSync(opMode, 'utf8').replace(/\n+$/, ''); } catch (e) { return null; }
+  if (mode !== 'ok') return null;
+  return () => {
+    fs.appendFileSync(opCalls, args.join(' ') + '\n');
+    return { code: 0, stdout: KUBECONFIG_SENTINEL + '\n', stderr: '' };
+  };
+}
 // The session-cost stand-in (CHANGE_THREAD_USAGE_BIN) for `thread <id> --json`. Its modes hang and anything unknown stay real launches.
 function usagePlan(args) {
   if (!Array.isArray(args) || args.length !== 3 || args[0] !== 'thread' || args[2] !== '--json') return null;
@@ -1201,6 +1216,71 @@ function churnOut(word) {
   if (word === 'garbage') return { code: 0, stdout: 'hello\n', stderr: '' };
   return { code: 0, stdout: JSON.stringify({ verdict: word, summary: 'stub ' + word, source: 'stub' }) + '\n', stderr: '' };
 }
+// The shared stand-in gh's text as PRELUDE wrote it, before any scenario runs. The public wrapper's fallback answers in-process only while the file still matches it.
+const ghSharedPath = path.join(ghDir, 'gh');
+let ghSharedText = null;
+try { ghSharedText = fs.readFileSync(ghSharedPath, 'utf8'); } catch (e) { ghSharedText = null; }
+// The fallback guard for the public wrapper: the exact shared stand-in, the env it reads, a call shape with no stdin, and a PUB_GH_CFG the CLI would parse
+// (answer() reads it before it falls back). Any doubt returns false, and the call is a real launch.
+function pubGhFallbackOk(args, opts) {
+  try {
+    const env = (opts && opts.env) || process.env;
+    if (!Array.isArray(args) || !args.every((x) => typeof x === 'string') || args.some((x) => x === '-' || /=@-$/.test(x))) return false;
+    if (ghSharedText === null || env.PUB_GH_NEXT !== ghSharedPath || fs.readFileSync(ghSharedPath, 'utf8') !== ghSharedText) return false;
+    if (env.GH_FAKE_STATE !== ghStatePath || env.GH_FAKE_CALLS !== ghCallsPath || env.PLANE_CALLS_FILE !== planeCallsFile) return false;
+    if (typeof env.PUB_GH_CALLS !== 'string' || env.PUB_GH_CALLS === '' || env.PUB_GH_CALLS !== process.env.PUB_GH_CALLS) return false;
+    if (typeof env.PUB_GH_CFG !== 'string' || env.PUB_GH_CFG !== process.env.PUB_GH_CFG) return false;
+    JSON.parse(fs.readFileSync(env.PUB_GH_CFG, 'utf8'));
+    return (env.PATH || '') === (process.env.PATH || '');
+  } catch (e) { return false; }
+}
+// The quiet judge: the answers the quiet script gives for one input, with its two logs passed in. The script itself is this function plus a stdin wrapper (WATCHDOG_REST).
+function quietJudge(cfg, inp, logCall, logRow) {
+  const input = JSON.parse(inp);
+  logCall({ ids: input.threads.map((t) => t.threadId), blob: inp });
+  const row = (outcome, session) => logRow({ utc: new Date(cfg.now).toISOString(), action: 'quiet', rule: 'quiet-judge', outcome, session });
+  if (cfg.crash) return { code: 1, stdout: '' };
+  if (cfg.garbage) return { code: 0, stdout: 'not json' };
+  const out = { verdicts: [], errors: [] };
+  if (cfg.noKey) { row('error', null); return { code: 0, stdout: JSON.stringify(out) + '\n' }; }
+  let inRow = 0;
+  for (const t of input.threads) {
+    if (cfg.failAll || (cfg.fail || []).includes(t.threadId)) { row('error', t.threadId); out.errors.push({ threadId: t.threadId, messageId: t.messageId, step: t.step }); if (++inRow >= 2) break; continue; }
+    inRow = 0;
+    const v = (cfg.verdicts || {})[t.threadId] || cfg.default || 'done';
+    row(v, t.threadId); out.verdicts.push({ threadId: t.threadId, messageId: t.messageId, step: t.step, verdict: v });
+  }
+  return { code: 0, stdout: JSON.stringify(out) + '\n' };
+}
+// The quiet stand-in's paths and the exact texts it wrote (set in WATCHDOG_REST). Null until then, so no quiet call is answered in-process before that.
+let _quietInproc = null;
+const quietIntact = () => { try { return fs.readFileSync(_quietInproc.bin, 'utf8') === _quietInproc.wrapperText && fs.readFileSync(_quietInproc.scriptPath, 'utf8') === _quietInproc.scriptText; } catch (e) { return false; } };
+// An in-process `quiet` call: stdin is buffered. On end the judge answers, unless the input is not a threads list or the clock is not usable; then the real script runs with that same input.
+function quietInproc(bin, args, opts, cb, cfg) {
+  let inp = '';
+  let ended = false;
+  let child = null;
+  const finish = (c) => {
+    if (ended) return;
+    ended = true;
+    if (c !== undefined) inp += String(c);
+    setImmediate(() => {
+      let input = null;
+      try { input = JSON.parse(inp); } catch (e) { input = null; }
+      const shaped = input !== null && typeof input === 'object' && Array.isArray(input.threads) && input.threads.every((t) => t !== null && typeof t === 'object');
+      if (!shaped || !Number.isFinite(new Date(cfg.now).getTime())) {
+        child = _realChildProcess.execFile(bin, args, opts, cb);
+        child.stdin.on('error', () => {});
+        child.stdin.end(inp);
+        return;
+      }
+      const r = quietJudge(cfg, inp, (o) => fs.appendFileSync(_quietInproc.callsPath, JSON.stringify(o) + '\n'), (o) => fs.appendFileSync(_quietInproc.acLogPath, JSON.stringify(o) + '\n'));
+      if (r.code === 0) return cb(null, r.stdout, '');
+      return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n`), { code: r.code, killed: false }), r.stdout, '');
+    });
+  };
+  return { stdin: { on() {}, write(c) { inp += String(c); return true; }, end(c) { finish(c); } }, on() {}, kill() { return child ? child.kill() : true; } };
+}
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
@@ -1222,6 +1302,20 @@ function _wrappedExecFile(bin, args, opts, cb) {
         try { ans = pubGh.answer(args, process.env); } catch (e) { ans = { code: 1, stdout: '', stderr: String(e && e.message) + '\n' }; }
         if (ans.code === 0) return cb(null, ans.stdout, ans.stderr);
         return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${ans.stderr}`), { code: ans.code, killed: false }), ans.stdout, ans.stderr);
+      });
+      return { stdin: { on() {}, write() { return true; }, end() {} }, kill() { return true; } };
+    }
+    // The public wrapper's fallback: a call public_gh.js does not route goes on to the shared stand-in gh. The first call per worker is real. After that, the same logs
+    // and state changes happen in-process, in the CLI's order: PUB_GH_CALLS first, then the stand-in's own log and state (_runFakeGhInproc). Anything not exactly known is real.
+    if (bin === 'gh' && process.env.PUB_GH_CFG && plainCall(opts) && isPublicGhWrapper() && pubGh.routeOf(args) === null && pubGhFallbackOk(args, opts)) {
+      if (!_inprocState.pubghNext) { _inprocState.pubghNext = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      fs.appendFileSync(process.env.PUB_GH_CALLS, JSON.stringify(args) + '\n');
+      setImmediate(() => {
+        let r;
+        try { r = _runFakeGhInproc(args); } catch (e) { r = { code: 1, stdout: '', stderr: String(e && e.message) + '\n' }; }
+        const code = r.code === null || r.code === undefined ? 1 : r.code;
+        if (code === 0) return cb(null, r.stdout, r.stderr);
+        return cb(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${r.stderr}`), { code, killed: false }), r.stdout, r.stderr);
       });
       return { stdin: { on() {}, write() { return true; }, end() {} }, kill() { return true; } };
     }
@@ -1404,6 +1498,19 @@ function _wrappedExecFile(bin, args, opts, cb) {
         });
       };
       return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { finish(c); } }, kill() { return true; } };
+    }
+    // The op stand-in (WATCHDOG_OP_BIN) for an ordinary `read`: the first call per worker is real, and so is every call opPlan does not know (fail, shim, a missing mode).
+    if (bin === opFake && plainCall(opts) && opFakeIntact()) {
+      if (!_inprocState.op) { _inprocState.op = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      const plan = opPlan(args);
+      if (plan) return _asyncReply(cb, plan);
+    }
+    // The quiet judge (WATCHDOG_QUIET_BIN, `quiet` with the threads on stdin): the first call per worker is real, and so is any crash or garbage run.
+    if (_quietInproc && bin === _quietInproc.bin && plainCall(opts) && Array.isArray(args) && args.length === 1 && args[0] === 'quiet' && quietIntact()) {
+      if (!_inprocState.quiet) { _inprocState.quiet = true; return _realChildProcess.execFile(bin, args, opts, cb); }
+      let cfg = null;
+      try { cfg = JSON.parse(fs.readFileSync(_quietInproc.statePath, 'utf8')); } catch (e) { cfg = null; }
+      if (cfg && !cfg.crash && !cfg.garbage) return quietInproc(bin, args, opts, cb, cfg);
     }
     if (bin === kubectlFake && plainCall(opts) && fs.readFileSync(kubectlFake, 'utf8') === '#!/bin/sh\n' + kubectlBody + '\n') {
       if (!_inprocState.kubectl) { _inprocState.kubectl = true; return _realChildProcess.execFile(bin, args, opts, cb); }
@@ -1816,7 +1923,8 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   reset();
   const sig = await standInSignal();
   process.env.WATCHDOG_T3_LIST_FILE = '';
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `${sig.call}\nexec sleep 30`);
+  // Only the tested call hangs. Any other read (a thread show, for one) fails at once instead of waiting out a real 15 s kill.
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$#:$1:$2:$3" in "3:workflow:list:--json") ${sig.call}; exec sleep 30;; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
   same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
@@ -2974,29 +3082,22 @@ const MIN = 60_000;
 const qState = path.join(tmpRoot, 'quiet-state.json');
 const qCalls = path.join(tmpRoot, 'quiet-calls.jsonl');
 const qScript = path.join(tmpRoot, 'quiet-standin.js');
-fs.writeFileSync(qScript, [
+// The script is quietJudge (PRELUDE) plus a stdin wrapper, so the real script and the in-process answer run the same judge.
+const qScriptText = [
+  quietJudge.toString(),
   "const fs = require('fs');",
   `const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(qState)}, 'utf8'));`,
   "let inp = '';",
   "process.stdin.on('data', (d) => { inp += d; }).on('end', () => {",
-  "  const input = JSON.parse(inp);",
-  `  fs.appendFileSync(${JSON.stringify(qCalls)}, JSON.stringify({ ids: input.threads.map((t) => t.threadId), blob: inp }) + '\\n');`,
-  `  const row = (outcome, session) => fs.appendFileSync(${JSON.stringify(acLog)}, JSON.stringify({ utc: new Date(cfg.now).toISOString(), action: 'quiet', rule: 'quiet-judge', outcome, session }) + '\\n');`,
-  "  if (cfg.crash) process.exit(1);",
-  "  if (cfg.garbage) { process.stdout.write('not json'); return; }",
-  "  const out = { verdicts: [], errors: [] };",
-  "  if (cfg.noKey) { row('error', null); console.log(JSON.stringify(out)); return; }",
-  "  let inRow = 0;",
-  "  for (const t of input.threads) {",
-  "    if (cfg.failAll || (cfg.fail || []).includes(t.threadId)) { row('error', t.threadId); out.errors.push({ threadId: t.threadId, messageId: t.messageId, step: t.step }); if (++inRow >= 2) break; continue; }",
-  "    inRow = 0;",
-  "    const v = (cfg.verdicts || {})[t.threadId] || cfg.default || 'done';",
-  "    row(v, t.threadId); out.verdicts.push({ threadId: t.threadId, messageId: t.messageId, step: t.step, verdict: v });",
-  "  }",
-  "  console.log(JSON.stringify(out));",
+  `  const r = quietJudge(cfg, inp, (o) => fs.appendFileSync(${JSON.stringify(qCalls)}, JSON.stringify(o) + '\\n'), (o) => fs.appendFileSync(${JSON.stringify(acLog)}, JSON.stringify(o) + '\\n'));`,
+  "  if (r.stdout) process.stdout.write(r.stdout);",
+  "  process.exitCode = r.code;",
   "});",
-].join('\n'));
+].join('\n');
+fs.writeFileSync(qScript, qScriptText);
 const quietBin = fakeBin('quiet', `exec '${process.execPath}' '${qScript}' "$@"`);
+// Registered only now, after both files are written: the in-process quiet answer is allowed only for these exact texts.
+_quietInproc = { bin: quietBin, wrapperText: fs.readFileSync(quietBin, 'utf8'), scriptPath: qScript, scriptText: qScriptText, statePath: qState, callsPath: qCalls, acLogPath: acLog };
 let qCfg = {};
 const qWrite = () => fs.writeFileSync(qState, JSON.stringify(qCfg));
 let qSeq = 0;
