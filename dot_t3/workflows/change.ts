@@ -54,7 +54,7 @@ import { readReviewJobs } from "../../.local/share/agent-harness/workflow_client
 import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { vouchSignOff, WAIVE_HINT } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
+import { vouchSignOff, waiveHint } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -1639,7 +1639,7 @@ workflow(
             } catch {
               return no("vouch-failed", `owner intent file unreadable: ${vouchFile}`);
             }
-            if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off. ${WAIVE_HINT}`);
+            if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off. ${waiveHint()}`);
             if (inlineIntent && inlineIntent !== text.trim()) return no("plan-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
             appendStageLog(payload.name, "vouch-lock", "passed", Date.now() - t0);
             return { ok: true, outcome: "passed", detail: "vouched", text, sha: sha256Text(text) };

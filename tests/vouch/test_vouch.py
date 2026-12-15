@@ -290,7 +290,7 @@ class Cli(Base):
         self.assertNotIn("vouch add", r.stdout)
         r = self.vouch("frob")
         self.assertEqual(r.returncode, 2)
-        self.assertIn('unknown command "frob" (commands: add, lower, run, verify)', r.stderr)
+        self.assertIn('unknown command "frob" (commands: add, lower, run, verify, waive)', r.stderr)  # Test-edit: waive is a command now, and the list names it
         self.assertEqual(self.vouch().returncode, 2)
         r = self.vouch("verify", "--nope", "x")
         self.assertEqual(r.returncode, 2)

@@ -3,9 +3,10 @@
 // Only `export`s, and only node: and sibling imports, so the workflow loader and the tests can both load it.
 import { runCommand } from "../agent_check/intent-check.ts";
 
-/** What the owner's waiver looks like in a refusal: the command, and the rule that the same intent file stays. */
-export const WAIVE_HINT =
-  'If the owner waived the findings, run vouch waive FILE --by owner --decision <ask-id> --reason "..." and keep the same ownerIntentFile; do not switch to inline ownerIntent.';
+/** What the owner's waiver looks like in a refusal: the command, and the rule that the same intent file stays. Only `export function`s, as the workflow loader reads them. */
+export function waiveHint(): string {
+  return 'If the owner waived the findings, run vouch waive FILE --by owner --decision <ask-id> --reason "..." and keep the same ownerIntentFile; do not switch to inline ownerIntent.';
+}
 
 export interface VouchVerify {
   /** The exit code of `vouch verify --json`, or null when it did not run to an exit. */
