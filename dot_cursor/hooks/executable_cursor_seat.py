@@ -3,8 +3,8 @@
 
   cursor_seat.py bind    beforeSubmitPrompt. Line one of the prompt binds the conversation, once. "Seat: <role>" (also the
                          "Seat: Lead. Model: ..." and "Seat: Reviewer — <model>" forms) binds that seat. No Seat line binds the owner
-                         (a person's own session). A line that starts "Seat:" but does not parse binds "broken", so a later prompt cannot
-                         make it an owner.
+                         (a person's own session). Malformed headers (including markup or a missing colon) bind "broken".
+                         A later prompt cannot turn that binding into an owner.
   cursor_seat.py guard   preToolUse, every tool. No binding, or a broken one: deny. Owner: the shell returns exit 1, no output (Cursor's own approval).
                          A seat: seat_guard.py runs with COORDINATOR_SEAT and --seat both set from the binding, never from the payload.
 
@@ -35,7 +35,8 @@ if SEATS not in sys.path:  # python3 -I drops the script folder from sys.path; s
 CONTINUE = '{"continue": true}\n'  # the bind answer: the prompt always goes on (as comment_sync_adapter.py's inject answer)
 
 DECLARATION = re.compile(r"Seat:\s*([A-Za-z][A-Za-z0-9_-]*)(?:[\s,:—–.-].*)?", re.IGNORECASE)
-SEAT_ATTEMPT = re.compile(r"[^A-Za-z]*seat\s*:", re.IGNORECASE)  # a line that tries to be a Seat line, however it is spaced or marked up
+SEAT_ATTEMPT = re.compile(r"[^A-Za-z]*seat(?=$|[^A-Za-z0-9])", re.IGNORECASE)
+SEAT_SENTENCE = re.compile(r"(?i:seat)\s+([a-z]+)\s+[A-Za-z][^:=：]*")
 
 
 def store_dir():
@@ -86,17 +87,26 @@ def read_binding(conversation):
 
 
 def parse_prompt(prompt):
-    """(kind, role) from line one of the prompt. A line with no Seat: is the owner. A line that tries to be a Seat line but does not
-    parse is broken: it must never fall through to owner."""
+    """Only an exact header grants a role. A malformed header must never select the owner."""
     if not isinstance(prompt, str):
         return "broken", None
-    line = prompt.split("\n", 1)[0].strip(" \t\r﻿")
-    if SEAT_ATTEMPT.match(line) is None:
-        return "owner", None
+    line = prompt.split("\n", 1)[0].strip(" \t\r\ufeff")
     found = DECLARATION.fullmatch(line)
-    if found is None:
-        return "broken", None
-    return "role", found.group(1).lower()
+    if found:
+        return "role", found.group(1).lower()
+    if not SEAT_ATTEMPT.match(line):
+        return "owner", None
+    # Distinguish "Seat the guests ..." from "Seat Scout ..." without copying the role list.
+    sentence = SEAT_SENTENCE.fullmatch(line)
+    if sentence:
+        try:
+            import seat_policy
+            roles = seat_policy.load()["seats"]
+        except (ImportError, OSError, ValueError, KeyError, TypeError):
+            return "broken", None
+        if isinstance(roles, dict) and roles and sentence.group(1) not in roles:
+            return "owner", None
+    return "broken", None
 
 
 def log(kind, started, **fields):
