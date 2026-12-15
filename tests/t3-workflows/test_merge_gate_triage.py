@@ -42,13 +42,16 @@ LONG["triage"]["dispositions"][0]["reason"] = "x" * 1600 + " " + LONG_TAIL
 PRELUDE_JS = r"""
 const SHARED_PR = 'https://github.com/cartwmic/dotfiles/pull/7';
 const marker = '--- private reasons (not for notices) ---';
-const gate = async (rec, answer, prUrl = SHARED_PR) => {
+const gate = async (rec, answer, prUrl = SHARED_PR, existingFile = undefined) => {
   setGh({ pr: { headRefOid: rec.head, body: 'Plane: PROJ-41\n' } });
   clearMerges();
   asks.length = 0;
   script.answer = () => answer;
-  const recFile = path.join(tmpRoot, `rec-${Math.random().toString(36).slice(2)}.json`);
-  fs.writeFileSync(recFile, JSON.stringify(rec));
+  let recFile = existingFile;
+  if (recFile === undefined) {
+    recFile = path.join(tmpRoot, `rec-${Math.random().toString(36).slice(2)}.json`);
+    fs.writeFileSync(recFile, JSON.stringify(rec));
+  }
   return (await runAsync('merge-gate', { project: '/tmp', prUrl, changeRecord: recFile })).result;
 };
 const lastStatus = () => ghPosts('status').slice(-1)[0];

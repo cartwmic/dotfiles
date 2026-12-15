@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_lib import CHANGE_COMMON, MODELS  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
 from test_t3_workflows import ADOPT_FIXTURE  # noqa: E402
-from test_merge_gate_triage import PRELUDE_JS, scenario  # noqa: E402
+from test_merge_gate_triage import PRELUDE_JS  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
@@ -346,22 +346,12 @@ console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord: recordOf(r.r
 """
 
 
-class WriterRecordThroughMergeGate(unittest.TestCase):
-    """Check 4: the record the writer wrote goes into merge-gate. The owner card carries both reasons, Hold stops the merge,
-    and a record with one reason deleted is refused before any card. The adopt priorRecord reader is not run here."""
-
-    def test_the_writer_record_shows_both_reasons_on_the_card_holds_and_refuses_when_one_reason_is_deleted(self):
-        out = run_harness("finding-triage-e2e-writer", TRIAGE_FULL_JS)
-        self.assertEqual(out["outcome"], "completed")
-        rec = out["fullRecord"]
-        self.assertEqual(rec["triage"]["round"], 1)
-        # merge-gate reads the check-in result the way the fixture does (a passed check-in on the reviewed head)
-        rec["checkin"] = {"state": "passed", "head": rec["head"]}
-        rec["planeItem"] = "PROJ-41"
-        missing = copy.deepcopy(rec)
-        missing["triage"]["dispositions"][1]["reason"] = ""
-        scenario("finding-triage-e2e-gate", r"""
-const held = await gate(REC, { choice: 'hold', reason: 'not yet' });
+# The tail of the writer-to-gate case: the record the writer wrote goes to merge-gate at its own path, and a copy with one reason deleted is refused.
+WRITER_GATE_TAIL_JS = r"""
+const REC = recordOf(r.result);
+const MISSING = JSON.parse(JSON.stringify(REC));
+MISSING.triage.dispositions[1].reason = '';
+const held = await gate(REC, { choice: 'hold', reason: 'not yet' }, SHARED_PR, recordFileFor(p.name));
 same([held.merged, held.outcome], [false, 'held:hold'], 'the writer record: Hold stops the merge');
 same(mergeList(), [], 'nothing merged on Hold');
 const cards = approve();
@@ -374,7 +364,22 @@ const refused = await gate(MISSING, { choice: 'merge' });
 same(refused.merged, false, 'a record with one reason deleted is refused');
 if (!String(refused.outcome).startsWith('blocked: change-record')) fail(`the refusal is not a change-record block: ${refused.outcome}`);
 same(approve().length, 0, 'the refused record never reaches an owner card');
-""", rec, "const MISSING = " + json.dumps(missing) + ";\n")
+console.log(JSON.stringify({ outcome: r.result.outcome, round: REC.triage.round }));
+});
+"""
+
+
+class WriterRecordThroughMergeGate(unittest.TestCase):
+    """Check 4: the record the writer wrote goes into merge-gate. The owner card carries both reasons, Hold stops the merge,
+    and a record with one reason deleted is refused before any card. The adopt priorRecord reader is not run here."""
+
+    def test_the_writer_record_shows_both_reasons_on_the_card_holds_and_refuses_when_one_reason_is_deleted(self):
+        # The writer and the gate run in one harness, so the gate reads the record the writer wrote at its own path and journal rows.
+        body = TRIAGE_FULL_JS.split("console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord:")[0].replace(
+            "ownerIntent: 'TRIAGE-INTENT'", "ownerIntent: 'TRIAGE-INTENT', bar: 'shared', planeItem: 'PROJ-41'")
+        out = run_harness("finding-triage-e2e-writer-gate", body + PRELUDE_JS + WRITER_GATE_TAIL_JS)
+        self.assertEqual(out["outcome"], "completed")
+        self.assertEqual(out["round"], 1)
 
 
 class FindingTriageTests(unittest.TestCase):
@@ -565,9 +570,7 @@ BOTH_READERS_TAIL_JS = r"""
 const rec=recordOf(r.result);
 same(rec.reviews.length,3,'three votes');
 if(!rec.checkin||rec.checkin.state!=='passed'||String(rec.checkin.head).toLowerCase()!==rec.head.toLowerCase()) fail('the writer record holds no passed check-in at its head before the overwrite');
-rec.checkin={state:'passed',head:rec.head};
-rec.planeItem='PROJ-41';
-const good=await gate(rec,{choice:'hold',reason:'test'});
+const good=await gate(rec,{choice:'hold',reason:'test'},SHARED_PR,recordFileFor(p.name));
 const title=approve()[0].opts.title;
 const reasons=rec.triage.dispositions.map(d=>d.reason);
 same(reasons.length,2,'two reasons');
