@@ -221,7 +221,7 @@
       ]
     },
     "codex": {
-      "enabled": true,
+      "enabled": false,
       "driver": "codex",
       "instance_pattern": "seat-{seat}-codex",
       "legacy_prefix": "codex-seat-",

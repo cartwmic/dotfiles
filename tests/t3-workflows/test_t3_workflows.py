@@ -3933,12 +3933,10 @@ class ChangeDispatchProofTest(unittest.TestCase):
         """AGENT-41 run 4, Slice 3 (amended.md: only lead and builder get a dedicated Codex route; a wrong role or a disabled route is refused
         in the readers and in dispatch). With codex enabled, implement (builder) runs on seat-builder-codex and the other roles keep their
         seeded routes (each reviewer on its own: opus on seat-reviewer, neon on antigravity). A planner, builder_small or reviewer pointed at either route refuses the table, and so does the builder route
-        while codex is disabled (a copy of the policy with codex off)."""
+        while codex is disabled (the shipped policy)."""
         policy = json.loads(self.POLICY.read_text(encoding="utf-8"))
         base = json.loads(self.SEED.read_text(encoding="utf-8"))
         policy["t3_adapters"]["codex"]["enabled"] = True
-        off_policy = json.loads(json.dumps(policy))
-        off_policy["t3_adapters"]["codex"]["enabled"] = False
         base_models = json.loads(json.dumps(base))
         base_models["builder"] = full_seat(base_models["builder"], "seat-builder-codex", "codex")
         base_models["planner"]["instanceId"] = "seat-planner"
@@ -3948,8 +3946,6 @@ class ChangeDispatchProofTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             on = Path(td) / "seats-codex-on.json"
             on.write_text(json.dumps(policy), encoding="utf-8")
-            off_file = Path(td) / "seats-codex-off.json"
-            off_file.write_text(json.dumps(off_policy), encoding="utf-8")
             path = Path(td) / "seat-models.json"
             path.write_text(json.dumps(base_models), encoding="utf-8")
             calls = run_harness("change-dispatch", CHANGE_DISPATCH, models=path, policy=on)
@@ -4002,7 +3998,7 @@ class ChangeDispatchProofTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td3:
                 off = Path(td3) / "seat-models.json"
                 off.write_text(json.dumps(base_models), encoding="utf-8")
-                refused_off = change_refusal(off, off_file)
+                refused_off = change_refusal(off, None)
                 self.assertEqual(refused_off["outcome"], "config-failed")
                 self.assertEqual(refused_off["calls"], [])
                 self.assertRegex(refused_off["summary"], "which is not a route")

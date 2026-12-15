@@ -1069,23 +1069,19 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_a_steward_refuses_a_dedicated_codex_route_on_the_scout_seat(self):
         """AGENT-41 run 4, Slice 3: the dedicated Codex routes belong to lead and builder. A scout entry pointed at seat-builder-codex makes the
         steward's loadSeatModels() refuse the table: config-failed, and no agent call. Checked with codex enabled (a copy of the policy with codex
-        on) and with it disabled (a copy of the policy with codex off), where the route is unrouteable."""
+        on) and with it disabled (the shipped policy), where the route is unrouteable."""
         repo = Path(__file__).resolve().parents[2]
         policy = json.loads((repo / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         policy["t3_adapters"]["codex"]["enabled"] = True
-        off_policy = json.loads(json.dumps(policy))
-        off_policy["t3_adapters"]["codex"]["enabled"] = False
         base = json.loads(MODELS.read_text(encoding="utf-8"))
         models = json.loads(json.dumps(base))
         models["scout"]["instanceId"] = "seat-builder-codex"
         with tempfile.TemporaryDirectory() as td:
             on = Path(td) / "seats-codex-on.json"
             on.write_text(json.dumps(policy), encoding="utf-8")
-            off = Path(td) / "seats-codex-off.json"
-            off.write_text(json.dumps(off_policy), encoding="utf-8")
             path = Path(td) / "seat-models.json"
             path.write_text(json.dumps(models), encoding="utf-8")
-            for label, policy_path in (("enabled", on), ("disabled", off)):
+            for label, policy_path in (("enabled", on), ("disabled", None)):
                 with self.subTest(codex=label):
                     run_harness("steward-codex-refusal", STEWARD_CODEX_REFUSAL, models=path, policy=policy_path)
 

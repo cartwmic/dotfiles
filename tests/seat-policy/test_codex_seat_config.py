@@ -210,20 +210,9 @@ class TrustScriptTest(unittest.TestCase):
     def test_while_the_flag_is_off_the_rendered_trust_script_does_nothing(self):
         scratch = tempfile.mkdtemp(prefix="codex-trust-script-")
         self.addCleanup(shutil.rmtree, scratch, True)
-        src = os.path.join(scratch, "src")
-        shutil.copytree(ROOT, src, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == ROOT])
-        policy = Path(src, "dot_local/share/agent-harness/seats/seats.json")
-        original = policy.read_text(encoding="utf-8")
-        block = original.index('"codex": {', original.index('"t3_adapters"'))
-        span = original.index('"enabled": true', block)
-        flipped = original[:span] + '"enabled": false' + original[span + len('"enabled": true'):]
-        expected = json.loads(original)
-        expected["t3_adapters"]["codex"]["enabled"] = False
-        self.assertEqual(json.loads(flipped), expected, "no other value changed")
-        policy.write_text(flipped, encoding="utf-8")
         script = os.path.join(scratch, "trust.sh")
         with open(script, "w", encoding="utf-8") as fh:
-            fh.write(home_tests.render_bytes(TRUST_SCRIPT.read_text(), str(dep.RENDER_HOME), source=src).decode("utf-8"))
+            fh.write(home_tests.render_bytes(TRUST_SCRIPT.read_text(), str(dep.RENDER_HOME)).decode("utf-8"))
         home = os.path.join(scratch, "account")
         os.makedirs(home)
         env = {"PATH": "/usr/bin:/bin", "HOME": home}

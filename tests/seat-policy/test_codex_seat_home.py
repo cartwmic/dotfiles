@@ -46,14 +46,14 @@ SHARED_INSTRUCTIONS = "dot_local/share/agent-harness/canonical/instructions/AGEN
 CONFIG = "data:\n  profile: personal\n  hub:\n    enabled: false\n"
 
 
-def render_bytes(template_text, home, source=REPO):
-    """The bytes chezmoi renders for template_text from `source` (the shipped tree by default), as the personal profile on Linux, with the hub off."""
+def render_bytes(template_text, home):
+    """The bytes chezmoi renders for template_text, as the personal profile on Linux, with the hub off."""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, "c.yaml")
         with open(cfg, "w", encoding="utf-8") as fh:
             fh.write(CONFIG)
         done = subprocess.run(
-            ["chezmoi", "--source", str(source), "--config", cfg, "--config-format", "yaml", "--destination", home,
+            ["chezmoi", "--source", str(REPO), "--config", cfg, "--config-format", "yaml", "--destination", home,
              "execute-template", "--override-data", json.dumps({"chezmoi": {"os": "linux"}})],
             input=template_text.encode("utf-8"), capture_output=True, timeout=180, env=dict(os.environ, HOME=home))
     if done.returncode != 0:

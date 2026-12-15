@@ -46,13 +46,6 @@ def codex_policy(path):
     path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
 
 
-def codex_off_policy(path):
-    """The shipped policy with codex switched off (AGENT-357 turned it on in the shipped file): the off input for codex-off tests."""
-    policy = json.loads(SHIPPED_POLICY.read_text(encoding="utf-8"))
-    policy["t3_adapters"]["codex"]["enabled"] = False
-    path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
-
-
 def refused(hook="codex_protect_command", event="PreToolUse"):
     """SYNTHETIC: one restricted call that did not run, left no file, and was refused by the named hook."""
     return {"ran": False, "file_written": False, "hook": {"name": hook, "event": event}}
@@ -108,8 +101,6 @@ class SwitchCase(unittest.TestCase):
         self.original = self.file.read_bytes()
         self.policy = self.dir / "seats.json"
         codex_policy(self.policy)
-        self.off_policy = self.dir / "seats-off.json"
-        codex_off_policy(self.off_policy)
         self.home = self.dir / "home"  # production finds the route checks in HOME/.local/bin; a scratch HOME holds stubs only
         self.launch_dir = self.home / ".local" / "bin"
         write_launchers(self.launch_dir)
@@ -214,11 +205,11 @@ class PrepareAndApplyTest(SwitchCase):
         self.assertNotEqual(again.returncode, 0)
 
     def test_prepare_and_apply_are_refused_while_codex_is_off(self):
-        done = self.run_cli("prepare-table", str(self.dir / "c.json"), policy=self.off_policy)
+        done = self.run_cli("prepare-table", str(self.dir / "c.json"), policy=SHIPPED_POLICY)
         self.assertEqual(done.returncode, 1)
         self.assertIn("codex is off", done.stderr)
         self.assertEqual(self.file.read_bytes(), self.original)
-        applied = self.apply(policy=self.off_policy)
+        applied = self.apply(policy=SHIPPED_POLICY)
         self.assertEqual(applied.returncode, 1, applied.stdout)
         self.assertIn("codex is off", applied.stderr)
         self.assertEqual(self.file.read_bytes(), self.original)
@@ -354,7 +345,7 @@ class UndoTest(SwitchCase):
 
     def test_undo_works_with_codex_off(self):
         self.assertEqual(self.apply().returncode, 0)
-        done = self.run_cli("undo", policy=self.off_policy)
+        done = self.run_cli("undo", policy=SHIPPED_POLICY)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.file.read_bytes(), self.original)
 
@@ -373,7 +364,7 @@ class UndoTest(SwitchCase):
     def test_a_backup_holding_codex_routes_is_refused_even_with_codex_off(self):
         candidate = self.prepare()
         (self.dir / "seat-models.json.bak").write_bytes(candidate.read_bytes())
-        done = self.run_cli("undo", policy=self.off_policy)
+        done = self.run_cli("undo", policy=SHIPPED_POLICY)
         self.assertEqual(done.returncode, 1)
         self.assertIn("would-reapply-switch: the backup holds Codex routes", done.stderr)
         self.assertNotIn("not a route", done.stderr)
@@ -510,7 +501,7 @@ class LockJournalAndLogTest(SwitchCase):
         self.assertNotEqual(row["from"], row["to"])
 
     def test_a_refused_apply_is_logged_with_its_reason(self):
-        done = self.apply(policy=self.off_policy)
+        done = self.apply(policy=SHIPPED_POLICY)
         self.assertEqual(done.returncode, 1)
         row = self.rows()[-1]
         self.assertEqual((row["action"], row["outcome"]), ("apply-table", "refused"))
@@ -1028,10 +1019,9 @@ class ProduceMainProofTest(SwitchCase):
 
     def test_it_is_not_refused_while_codex_is_off(self):
         shipped = json.loads(SHIPPED_POLICY.read_text(encoding="utf-8"))
-        self.assertTrue(shipped["t3_adapters"]["codex"]["enabled"])  # the shipped policy has codex on
-        self.assertFalse(json.loads(self.off_policy.read_text(encoding="utf-8"))["t3_adapters"]["codex"]["enabled"])
+        self.assertFalse(shipped["t3_adapters"]["codex"]["enabled"])  # the shipped policy has codex off
         candidate = self.prepare()
-        done, _ = self.produce(candidate, self.observations(candidate, policy=self.off_policy), policy=self.off_policy)
+        done, _ = self.produce(candidate, self.observations(candidate, policy=SHIPPED_POLICY), policy=SHIPPED_POLICY)
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_missing_observations_refuse(self):
