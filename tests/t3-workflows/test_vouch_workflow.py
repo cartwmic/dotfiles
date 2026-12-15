@@ -37,6 +37,14 @@ TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
 GOLDEN = json.loads((Path(__file__).resolve().parent / "vouch_main_briefs.json").read_text(encoding="utf-8"))  # the briefs main wrote before `fast` existed
+# Test-edit: vouch.ts now judges churn from round 2 through its own VOUCH_CHURN_BIN (change reads CHANGE_CHURN_BIN). These tests predate the judge and
+# expect the rounds they always had, so the fake judge answers "progress", which never stops a run. Without it the real judge errors and ends runs early.
+_CHURN_DIR = tempfile.mkdtemp(prefix="vouch-churn-")
+atexit.register(shutil.rmtree, _CHURN_DIR, True)
+_CHURN_BIN = Path(_CHURN_DIR) / "agent-check"
+_CHURN_BIN.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"verdict":"progress","summary":"fake judge: progress","source":"model"}\'\n', encoding="utf-8")
+_CHURN_BIN.chmod(0o755)
+os.environ["VOUCH_CHURN_BIN"] = str(_CHURN_BIN)
 
 _HELPER_STATE = {"proc": None, "dir": None, "req": None, "resp": None, "contract_ran": False}
 
@@ -1581,7 +1589,8 @@ class VouchScopedRepair(unittest.TestCase):
                 continue
             was = run_scenario(scenario(f"sd-{tag}", {"maxRounds": 2, **payload}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": report}, fileText=DOC), wf=old)
             self.assertEqual(normalise(brief_of(was, "repair-r1")), normalise(brief), tag)
-            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms"})) for r in was["rows"]], tag)
+            # Test-edit: round rows now carry `dropped` (the phantom items check_verdict dropped); the key comparison leaves that one field out.
+            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms", "dropped"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms", "dropped"})) for r in was["rows"]], tag)
             self.assertEqual(out["finalText"], was["finalText"])
 
     # ---- rules
