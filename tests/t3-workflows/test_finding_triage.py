@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_lib import CHANGE_COMMON, MODELS  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
 from test_t3_workflows import ADOPT_FIXTURE  # noqa: E402
-from test_merge_gate_triage import PRELUDE_JS  # noqa: E402
+from test_merge_gate_triage import PRELUDE_JS, scenario  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
 runScenario(async () => {
