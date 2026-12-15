@@ -204,6 +204,10 @@ bin/**
 .local/share/agent-harness/workflow_clients/**
 .local/bin/agent-check
 .local/bin/agent-report
+# The obligation kernel (library and CLI) and its obl command: personal only (docs/profiles.md). This root block is the gate; the nested obligation_kernel/.chezmoiignore was removed.
+.local/share/agent-harness/obligation_kernel
+.local/share/agent-harness/obligation_kernel/**
+.local/bin/obl
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch

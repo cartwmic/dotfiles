@@ -21,6 +21,8 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "finding-triage-record.
 TRIAGED = json.loads(FIXTURE.read_text(encoding="utf-8"))
 TRIAGED["checkin"] = {"state": "passed", "head": TRIAGED["head"]}
 TRIAGED["planeItem"] = "PROJ-41"
+TRIAGED.update(workflowId="recorded-triage", tree="c" * 40, baseSha="b" * 40, reviewFixRounds=0, fixRounds=1)
+TRIAGED["triage"]["proposal"] = "fix-review-f1"
 ALL_PASS = copy.deepcopy(TRIAGED)
 ALL_PASS.pop("triage")
 for v in ALL_PASS["reviews"]:
@@ -43,7 +45,26 @@ PRELUDE_JS = r"""
 const SHARED_PR = 'https://github.com/cartwmic/dotfiles/pull/7';
 const marker = '--- private reasons (not for notices) ---';
 const gate = async (rec, answer, prUrl = SHARED_PR, existingFile = undefined) => {
-  setGh({ pr: { headRefOid: rec.head, body: 'Plane: PROJ-41\n' } });
+  if (rec.workflowId === 'recorded-triage' && !rec.triage) rec = cleanGateInput(rec, {});
+  // Only the existing gamma fixture needs a stand-in journal. Writer scenarios
+  // read the original writer record and journal in the same harness.
+  if (rec.workflowId === 'recorded-triage' && rec.triage && !recordedRuns.has(rec.workflowId)) {
+    const { triagePacket } = globals.__loadHarnessFile('workflow_clients/review-acceptance.ts');
+    const packet = JSON.parse(triagePacket(rec));
+    const reviewers = rec.expectedReviewers.map((name, i) => ({ name, instanceId: seatModels.reviewers[i % seatModels.reviewers.length].instanceId }));
+    const journal = {
+      'load-seat-models': { ok: true, json: JSON.stringify({ builder: seatModels.builder, reviewers }) },
+      'check-worktree-preconditions': { ok: true, baseSha: rec.baseSha },
+      'commit-work': { ok: true, head: rec.head },
+      'pin-triage-r1': JSON.stringify(packet),
+    };
+    const outcomes = { 'fix-review-f1': { thread: { threadId: 'fixture-proposer' }, value: { dispositions: packet.dispositions } } };
+    for (const [i, reviewer] of reviewers.slice(0, 2).entries()) {
+      outcomes['confirm-r1-' + reviewer.name] = { thread: { threadId: 'fixture-reader-' + i }, value: recordedDecision(packet, i) };
+    }
+    saveTriageRun(rec.workflowId, journal, outcomes);
+  }
+  setGh({ pr: { headRefOid: rec.head, baseRefOid: rec.baseSha, body: 'Plane: PROJ-41\n' } });
   clearMerges();
   asks.length = 0;
   script.answer = () => answer;
