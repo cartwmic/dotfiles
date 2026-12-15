@@ -414,8 +414,13 @@ def collect(a):
     rec_dirs = [d for d in os.environ.get("MAIN_AUDIT_RECORDS_DIR", "").split(os.pathsep) if d]
     if not rec_dirs:
         fail("records", "dirs", "MAIN_AUDIT_RECORDS_DIR not set")
-    for d in rec_dirs:
-        for name in (sorted(os.listdir(d)) if os.path.isdir(d) else []):
+    for index, d in enumerate(rec_dirs):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            fail("records", str(index), "record directory unreadable")
+            continue
+        for name in names:
             if name.endswith(".json"):
                 data = rb(os.path.join(d, name))
                 try:
@@ -423,7 +428,9 @@ def collect(a):
                 except ValueError:
                     obj = None
                 if isinstance(obj, dict) and obj.get("head") in heads:
-                    write_bytes(os.path.join(snap, "records", name), data)
+                    # Do not overwrite a same-named record from another source.
+                    dest = f"{index}-{name}" if len(rec_dirs) > 1 else name
+                    write_bytes(os.path.join(snap, "records", dest), data)
     keys = set()
     for n in sorted(linked):
         keys.update((jload(os.path.join(snap, "github", "pulls", f"{n}.json")) or {}).get("body_keys") or [])
@@ -594,7 +601,7 @@ def discover(snap, n, prurl):
     matches = []
     for rid in ids:
         show = run_show(snap, rid)
-        if show is None:
+        if show is None or show["run"].get("runId") != rid:
             complete = False
             reason = reason or f"run {rid} unparsed"
             continue
@@ -715,7 +722,10 @@ def journal_state(snap, man):
         return state
     if fj.get("size_before") != fj.get("size_after") or fj.get("size_before") != len(data):
         return state
-    if any(str(s).startswith("workflows.jsonl.") for s in fj.get("siblings", [])):
+    path, siblings = fj.get("path"), fj.get("siblings")
+    if not isinstance(path, str) or not os.path.basename(path) or not isinstance(siblings, list):
+        return state
+    if any(str(s).startswith(os.path.basename(path) + ".") for s in siblings):
         return state
     if any(f.get("source") == "journal" for f in man.get("failed_reads", [])):
         return state
@@ -847,7 +857,7 @@ def judge_update(x, sl, m, p):
     statuses(x, E, n, head, prurl, merged_at, single and complete)
     if single:
         contract(x, E, n)
-    closure(x, E, m, n, prurl, merged_at, R, matches, pr)
+    closure(x, E, m, n, prurl, merged_at, R, matches, pr, complete)
 
 
 def content(x, E, n, bs, rh, p, m):
@@ -950,11 +960,8 @@ def contract(x, E, n):
     if jr is None or sb is None or pc is None:
         E("contract", "contract-unverified", pr=n, observed="contract sources absent")
         return
-    if not isinstance(jr, dict) or not isinstance(pc, dict):
-        E("contract", "contract-mismatch", pr=n, observed="contract journal row or Plane comments malformed")
-        return
-    pages = pc.get("pages") or []
-    if not pages or not isinstance(pages[-1], dict) or pages[-1].get("next_page_results") is not False:
+    pages = pc.get("pages")
+    if not plane_pages_ok(pages) or pages[-1].get("next_page_results") is not False:
         E("contract", "incomplete", pr=n, observed="plane comments incomplete")
         return
     cur = jr.get("contractDigest")
@@ -998,24 +1005,18 @@ def safe_ts(s):
     return t if t.tzinfo is not None else None
 
 
-def plane_shape_ok(plane):
-    """Plane states and pages as collect writes them: lists of objects, every activity result an object."""
-    if not isinstance(plane, dict):
-        return False
-    states, pages = plane.get("states"), plane.get("pages")
-    if not isinstance(states, list) or not isinstance(pages, list):
-        return False
-    if not all(isinstance(s, dict) for s in states):
-        return False
-    return all(isinstance(pg, dict) and isinstance(pg.get("results"), list)
-               and all(isinstance(a, dict) for a in pg["results"]) for pg in pages)
+def plane_pages_ok(pages):
+    """Plane activity and comment pages both contain lists of result objects."""
+    return isinstance(pages, list) and bool(pages) and all(
+        isinstance(pg, dict) and isinstance(pg.get("results"), list)
+        and all(isinstance(item, dict) for item in pg["results"]) for pg in pages)
 
 
-def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
+def closure(x, E, m, n, prurl, merged_at, R, matches, pr, complete):
     # Without a gate run, the PR body's keys are the only source: no gate rows are invented.
     keys = {norm_key(k) for k in (pr.get("body_keys") or [])}
-    moved = [r for r in x.jrows if r.get("action") == "plane-done" and r.get("prUrl") == prurl
-             and r.get("outcome") == "moved"]
+    moved = [r for r in x.jrows if r.get("workflow") == "merge-gate" and r.get("action") == "plane-done"
+             and r.get("prUrl") == prurl and r.get("outcome") == "moved"]
     if matches:
         if R is not None and R.get("planeItem"):
             keys.add(norm_key(R["planeItem"]))
@@ -1046,44 +1047,55 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
         return
     key = next(iter(keys))
     plane = jload(os.path.join(x.snap, "plane", f"{key}.json"))
-    if plane is None or not plane_shape_ok(plane):
+    states = plane.get("states") if plane else None
+    if not isinstance(states, list) or not all(isinstance(s, dict) for s in states):
         E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} not collected or malformed")
         return
-    pages = plane.get("pages") or []
-    if not pages or pages[-1].get("next_page_results") is not False:
+    pages = plane.get("pages")
+    if not plane_pages_ok(pages) or pages[-1].get("next_page_results") is not False:
         E("closure", "incomplete", pr=n, observed=f"Plane activity for {key} incomplete")
         E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} incomplete")
         return
-    groups = {str(s.get("id")): s.get("group") for s in plane.get("states", [])}
-    # The Done move is the one successful moved row for this key; the closure is the one completed-group
-    # transition after merge and no later than that row. Zero or several candidates stay unverified.
+    groups = {str(s.get("id")): s.get("group") for s in states}
+    # Plane can record its activity after the local move acknowledgement. Bound both by
+    # the successful run for this PR, without guessing a clock tolerance.
     mine = [r for r in moved if norm_key(key_of_row(r)) == key]
-    lo, hi = safe_ts(merged_at), (safe_ts(mine[0].get("utc")) if len(mine) == 1 else None)
-    if len(mine) != 1 or lo is None or hi is None:
-        E("closure", "closure-unverified", pr=n,
-          observed=f"{len(mine)} successful moved rows for {key}; need exactly one with a readable time")
+    gate = matches[0]["run"] if complete and len(matches) == 1 else None
+    lo = safe_ts(merged_at)
+    hi = safe_ts(gate.get("endedAt")) if gate else None
+    moved_at = safe_ts(mine[0].get("utc")) if len(mine) == 1 else None
+    if lo is None or hi is None or moved_at is None or not lo < moved_at <= hi:
+        E("closure", "closure-unverified", pr=n, expected="one gate run and one successful move between merge and run end",
+          observed=f"{len(matches)} matching runs, {len(mine)} moves for {key}, interval unverified")
         return
+    refs = [f"plane/{key}.json", "journal/workflows.jsonl", f"gate/runs/{gate['runId']}.stdout"]
     acts = []
     for a in (a for pg in pages for a in pg.get("results", [])):
+        if a.get("field") != "state":
+            continue
         at = safe_ts(a.get("created_at"))
-        if a.get("field") == "state" and groups.get(str(a.get("new_identifier"))) == "completed" \
-                and at is not None and lo < at <= hi:
-            acts.append(a)
+        group = groups.get(str(a.get("new_identifier")))
+        if at is None or (lo < at <= hi and not group):
+            E("closure", "closure-unverified", pr=n, observed=f"unresolved state change for {key}", ev=refs)
+            return
+        if lo < at <= hi and group == "completed":
+            acts.append(at)
     if len(acts) != 1:
-        E("closure", "closure-unverified", pr=n,
-          observed=f"{len(acts)} completed-state changes between merge and the moved row for {key}; need one")
+        E("closure", "closure-unverified", pr=n, expected="one completed transition after merge through gate end",
+          observed=f"{len(acts)} matching transitions for {key}", ev=refs)
         return
-    closed_at = acts[0]["created_at"]
-    # Only a successful readback taken no later than the closure shows the live check before Done.
-    if state == "failure":
-        E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep['read_at']} failure")
-    elif state == "success" and safe_ts(dep["read_at"]) > safe_ts(closed_at):
-        E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep['read_at']}")
-    elif state == "success":
-        E("closure", "ok", pr=n, observed=f"closed {closed_at}, moved row matched, readback {dep['read_at']} not after closure")
+    closed_at = acts[0]
+    summary = f"closed {closed_at.isoformat()}, moved row matched"
+    if state in ("absent", "invalid"):
+        E("closure", "closure-unverified", pr=n, expected="successful readback by closure",
+          observed=f"{summary}, readback {state}", ev=refs)
+        return
+    refs.append(f"deploy/{m}.json")
+    summary += f", readback {state} at {dep['read_at']}"
+    if state == "failure" or safe_ts(dep["read_at"]) > closed_at:
+        E("closure", "premature-closure", pr=n, expected="successful readback by closure", observed=summary, ev=refs)
     else:
-        E("closure", "closure-unverified", pr=n,
-          observed=f"closed {closed_at}; no usable deploy readback ({state}), so the live check before Done is not shown")
+        E("closure", "ok", pr=n, observed=summary, ev=refs)
 
 
 def key_of_row(r):
@@ -1101,16 +1113,36 @@ def deploy_state(dep, m):
     return dep["result"]
 
 
+def manifest_ok(man):
+    if not man or man.get("schema") != 1 or not isinstance(man.get("files"), dict):
+        return False
+    for path, digest in man["files"].items():
+        if not path or os.path.isabs(path) or ".." in path.split("/") or "\x00" in path:
+            return False
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+    if not isinstance(man.get("repo"), str) or not REPO.fullmatch(man["repo"]):
+        return False
+    for key in ("base", "tip", "tip_seen_before", "tip_seen_after"):
+        value = man.get(key)
+        if value is None and key.startswith("tip_seen_"):
+            continue  # A failed remote read is logged separately.
+        if not isinstance(value, str) or not SHA.fullmatch(value):
+            return False
+    failed = man.get("failed_reads")
+    return isinstance(failed, list) and all(isinstance(f, dict) for f in failed)
+
+
 def check(a):
     snap = os.path.abspath(a.snapshot)
     man = jload(os.path.join(snap, "manifest.json"))
     log_root = os.path.expanduser(a.log_root or "~/.local/state/main-audit")
     os.makedirs(log_root, mode=0o700, exist_ok=True)
     run = Run(log_root)
-    if man is None:
-        run.emit("manifest", "", "", None, "manifest", "incomplete", "manifest.json", "absent", [])
-        return finish(run, None, None, None, None, 0, None, None, "", "absent")
     run.manifest_sha = sha_bytes(rb(os.path.join(snap, "manifest.json")) or b"")
+    if not manifest_ok(man):
+        run.emit("manifest", "", "", None, "manifest", "incomplete", "schema 1 manifest", "absent or malformed", [])
+        return finish(run, None, None, None, a, 0, None, None, "", "invalid")
     # A listed file must match its hash, and any other file in the snapshot is unlisted. Each bad path is logged.
     listed = man.get("files") or {}
     bad = []

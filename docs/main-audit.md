@@ -7,8 +7,8 @@ not scheduled and nothing runs it automatically.
 ## Commands
 
 ```
-main-audit.py collect --repo OWNER/NAME --base <sha> --tip <sha> --out <snapdir>
-main-audit.py check   --snapshot <snapdir> --producer-id <github-user-id> [--log-root <dir>]
+python3 scripts/main-audit.py collect --repo OWNER/NAME --base <sha> --tip <sha> --out <snapdir>
+python3 scripts/main-audit.py check --snapshot <snapdir> --producer-id <github-user-id> [--log-root <dir>]
 ```
 
 - `collect` is the only part that reads the network. It takes a bare clone, GitHub GETs,
@@ -18,14 +18,15 @@ main-audit.py check   --snapshot <snapdir> --producer-id <github-user-id> [--log
 - `--producer-id` is the GitHub user ID the gate must post statuses as. It is an identity to
   compare, not an approval. The audit never learns the expected ID from statuses or journal rows.
   A status whose creator is not this ID is a foreign status even when `github/producer.json` does
-  not match it. That mismatch is one run-level `producer-unverified`, which keeps the exit at 2 or above.
+  not match it. A mismatch in that file adds `producer-unverified`. The command exits 2
+  unless it also finds a discrepancy, which takes precedence and gives exit 1.
 
 Environment for `collect`:
 
 | Variable | Use |
 |---|---|
 | `MAIN_AUDIT_JOURNAL` | Gate journal path. Default `$XDG_STATE_HOME/agent-ops/workflows.jsonl`. |
-| `MAIN_AUDIT_RECORDS_DIR` | Colon-separated directories of local change records (`*.json`). |
+| `MAIN_AUDIT_RECORDS_DIR` | Colon-separated directories of local change records (`*.json`). When several directories are supplied, snapshot filenames include the directory index. |
 | `MAIN_AUDIT_WAIVER_SOURCE` | Waiver merge-audit file. Unset means the source is absent. |
 
 ## Exit codes
@@ -74,12 +75,13 @@ Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding
   completed `resolve-plane-key` results, its `payload.planeItem` (when the show output has one),
   the change record's `planeItem` and the journal's `moved` rows. Keys that disagree are a
   conflict. Without a gate run, only the PR body's keys are used.
-- **Closure:** the item is closed when exactly one completed-group state change falls after the
-  merge and no later than the key's one successful `moved` row. Zero or several candidates, or
-  zero or several `moved` rows, stay `closure-unverified`. No time tolerance is applied.
-  The closure is `ok` only with a successful deploy readback no later than the closure. A failed
-  readback, or a readback after the closure, is `premature-closure`. An absent or unusable
-  readback is `closure-unverified`, never `ok`.
+- **Closure:** require one successful gate run for the PR. Between the merge (exclusive)
+  and that run’s end (inclusive), require one successful journal move and one Plane change
+  to a completed state for the same item. Plane can record the change after the journal
+  entry. Compare deployment readback with the actual Plane timestamp. An ambiguous match
+  or a missing or invalid readback stays `closure-unverified`. A failed readback or one
+  after closure gives `premature-closure`. Only a successful readback by closure passes.
+  No grace period is applied.
 - **Contract, deploy:** each is checked only where its source exists. Missing sources stay
   unverified.
 
@@ -91,8 +93,8 @@ Incomplete reads, truncated output and unreadable sources are never a clean resu
   paginated activities). If the client, its key or a page is unavailable, that key is a failed
   read and its closure check stays unverified.
 - Not collected yet: the contract journal, the versioned contract copy, the deploy readback and
-  the waiver source path. Their checks stay unverified until those sources are wired into
-  `collect`.
+  the authenticated Plane witness. Their checks stay unverified. The collector can read a
+  waiver file when configured. It cannot establish waiver authority from that file alone.
 - Plane activity pages are complete only when the page says `next_page_results` is `false`.
   A missing or non-boolean value is incomplete. A project's states and issues are read once per
   `collect` run, not once per key.
