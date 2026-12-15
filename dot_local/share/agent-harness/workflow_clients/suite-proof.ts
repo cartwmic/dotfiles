@@ -246,23 +246,33 @@ def refused(message, key=None, *, outcome="refused"):
     except OSError:
         persistence_error()
         save()  # Best effort if both destinations are unavailable.
-    print("OBL-RESULT " + json.dumps(result), flush=True)
-    return result["exit"]
+    return result
+
+
+def report(result):
+    # The outcome is already recorded. A disconnected caller must never create a second failure.
+    line = ("OBL-RESULT " + json.dumps(result, sort_keys=True) + chr(10)).encode()
+    try:
+        if os.write(sys.stdout.fileno(), line) == len(line):
+            return result["exit"]
+    except BrokenPipeError:
+        pass
+    return result["exit"] or 3
 
 
 try:
     source = Path(path).read_bytes()
 except OSError:
-    sys.exit(refused("receipt wrapper unreadable", outcome="execution-failure"))
+    sys.exit(report(refused("receipt wrapper unreadable", outcome="execution-failure")))
 if hashlib.sha256(source).hexdigest() != digest:
-    sys.exit(refused("receipt wrapper changed"))
+    sys.exit(report(refused("receipt wrapper changed")))
 module = {"__name__": "proof_receipt", "__file__": path}
 try:
     exec(compile(source, path, "exec"), module)
-    code = module["main"](args, helper_digest, refused, base)
+    result = module["main"](args, helper_digest, refused, base)
 except (Exception, SystemExit) as error:
-    code = refused("receipt execution failed (%s)" % type(error).__name__, outcome="execution-failure")
-sys.exit(code)
+    result = refused("receipt execution failed (%s)" % type(error).__name__, outcome="execution-failure")
+sys.exit(report(result))
 `;
 
 /** The wrapper, launched once. Its stdin is closed at once; nothing else is passed in. */

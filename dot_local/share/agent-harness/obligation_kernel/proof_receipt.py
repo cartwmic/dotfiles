@@ -257,12 +257,6 @@ def record_failure(name, rec):
         return False
 
 
-def obl_result(code, outcome, reasons, **ids):
-    """The machine-readable result for the caller: the last stdout line of an obligation run."""
-    print("OBL-RESULT " + json.dumps(dict(ids, ok=code == 0, outcome=outcome, exit=code, reasons=reasons), sort_keys=True), flush=True)
-    return code
-
-
 def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
     """A proof run. The host binding fixes every input; kgate runs the installed runner with CMD inside it. A pass is remembered only when
     every host check holds on return. Any other result leaves a failure receipt that is never reused, and exits nonzero."""
@@ -314,7 +308,7 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
 
     def done(code, outcome, reasons, **extra):
         finish(code, outcome, key=key, reasons=reasons, **extra)
-        return obl_result(code, outcome, reasons, suite=base["suite"], tree=tree, key=key)
+        return dict(ok=code == 0, outcome=outcome, exit=code, reasons=reasons, suite=base["suite"], tree=tree, key=key)
 
     def evidence(job, nonce):
         if not isinstance(nonce, str) or not re.fullmatch(key + "-[0-9a-f]{32}", nonce):
@@ -403,7 +397,6 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
                    "kgate_exit": code, "inputs": inputs, "pod": job, "obl": verified}
         if not record_failure(key, failure):
             return refused("cannot save failed run: " + ", ".join(reasons), key, outcome="execution-failure")
-        print("proof_receipt: obligation run failed: " + ", ".join(reasons), file=sys.stderr)
         return done(exit_code, "interrupted" if stopped else "fail", reasons, lock_wait_expired=expired)
     return done(0, "pass", [], lock_wait_expired=expired)
 
