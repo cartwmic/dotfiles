@@ -11,6 +11,11 @@
 #
 # Usage: scripts/ci-linux.sh   (from any directory; it cd's to the repo root). Exit 1 if any step fails.
 set -eu
+# The shard names (set only by ci.yml's matrix) stay in this shell, unexported: only the two ci-par calls below see them, each for that one call.
+ci_shard=${CI_WORKFLOW_SHARD:-}
+ci_shard_file=${CI_WORKFLOW_SHARD_FILE:-}
+ci_leg_start_file=${CI_LEG_START_FILE:-}
+unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_LEG_START_FILE
 
 cd "$(dirname "$0")/.."
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
@@ -102,8 +107,11 @@ node_compile_cache=
 [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 
 # A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-scripts/warm-chromium.sh &
-warm_pid=$!
+# In a sharded leg this starts after the shard run below, and only on leg 1.
+if [ -z "${ci_shard:-}" ]; then
+  scripts/warm-chromium.sh &
+  warm_pid=$!
+fi
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
 # about one of the runner's cores busy for half a minute, so the pool no longer waits for them. Their output goes to a log printed once they
@@ -209,6 +217,16 @@ node_tests() {
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]
 }
+# AGENT-323: a sharded leg runs its half of tests/t3-workflows first, here, alone on the runner. Leg 2 (shard 2/2) stops after it. Leg 1 (1/2) goes on to
+# the rest of the work and passes its shard's result to the pool call below through the evidence file. The shard names are set for that one command only,
+# and it runs the executable ci-par, so the suite readers see the pool call below as the first ci-par call.
+if [ -n "$ci_shard" ]; then
+  shard_rc=0
+  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" ./scripts/ci-par.py || shard_rc=1
+  if [ "$ci_shard" != 1/2 ]; then exit "$shard_rc"; fi
+  scripts/warm-chromium.sh &
+  warm_pid=$!
+fi
 node_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node.XXXXXX")
 node_started=$(date +%s)
 node_tests >"$node_log" 2>&1 &
@@ -254,6 +272,7 @@ lint_pid=$!
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
+if [ -n "${ci_shard:-}" ]; then export CI_WORKFLOW_SHARD="${ci_shard:-}" CI_WORKFLOW_SHARD_FILE="${ci_shard_file:-}"; fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -405,6 +424,7 @@ python3 scripts/ci-par.py \
   tests/omarchy-remote-unlock \
   tests/reading-review \
   tests/reviewing-prs || status=1
+unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
 # which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their

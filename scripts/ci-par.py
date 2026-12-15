@@ -32,14 +32,20 @@ Exits 1 if anything fails, including a per-test directory whose tests cannot be 
 """
 import argparse
 import concurrent.futures as cf
+import email.utils
 import glob
 import json
+import math
 import os
 import re
+import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 TEST_PROCESSES = 16
 
@@ -303,7 +309,462 @@ def counts(output):
     return int(ran[-1]), int(skipped.group(1)) if skipped else 0
 
 
+# AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (ci.yml job tests, matrix shard 1/2 and 2/2). Leg 1 runs shard 1 first,
+# then the rest of the Linux pool; leg 2 runs shard 2 and stops. Each shard runs its own jobs through scripts/ci-par-suites.py's one packed pool.
+SHARD_DIR = "tests/t3-workflows"
+SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
+CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
+CRASH_SECONDS = 71.405
+SHARD_GROUPS = 4
+EXPECTED_SKIPS = frozenset((EXCLUDED_LIVE, *PUBLIC_FIXTURE_IDS))
+# The names only the two ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
+SHARD_ENV = ("CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_LEG_START_FILE", "CI_RECONCILE_SHARDS", "CI_SHARD_EVIDENCE_1", "CI_SHARD_EVIDENCE_2", "TESTS_RESULT")
+
+
+class ShardFail(Exception):
+    """A reason the shard run or the budget fails. Its text is the FAIL line."""
+
+
+def server_sample():
+    """One HEAD request to api.github.com with no token: the monotonic clock before and after it, and the server's Date header as whole epoch
+    seconds. GitHub's servers set Date; the runner's clock does not. An HTTP error still carries Date. The URL is unique to this request and the
+    request asks for no cache, so the Date is the server's clock now: a response with an Age above 0 came from a cache and is None. None too when
+    there is no usable Date or the request fails."""
+    try:
+        request = urllib.request.Request(f"https://api.github.com/?clock={secrets.token_hex(8)}", method="HEAD",
+                                         headers={"Cache-Control": "no-cache, no-store, max-age=0", "Pragma": "no-cache"})
+        t_send = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=10) as r:
+                headers = r.headers
+        except urllib.error.HTTPError as e:
+            headers = e.headers
+        t_recv = time.monotonic()
+        if t_recv - t_send > 2:   # a slow sample says nothing useful: null, and the budget fails
+            return None
+        if int(headers.get("Age") or 0) > 0:   # a cached answer: null, and the budget fails (a malformed Age raises and is None too)
+            return None
+        return {"t_send": t_send, "t_recv": t_recv, "date": int(email.utils.parsedate_to_datetime(headers.get("Date")).timestamp())}
+    except Exception:
+        return None
+
+
+def shard_jobs(files):
+    """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
+    the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job, and every other file one job."""
+    seconds = MEASURED_SECONDS[SHARD_DIR]
+    mean = sum(seconds.values()) / len(seconds)
+    class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
+    jobs = {SHARD_CRASH_JOB: (CRASH_SECONDS, [CRASH_ID])}
+    for f in sorted(files):
+        ids = [t for t in files[f] if t != CRASH_ID]
+        classes = {}
+        for t in ids:
+            classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
+        split_file = f == "test_t3_workflows_gate_and_watchdog.py"
+        if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
+            jobs[f"{SHARD_DIR}:{f}"] = (seconds.get(f, mean), ids)
+            continue
+        per_method = (seconds[f] - CRASH_SECONDS) / len(ids) if split_file else None   # the file's weight less the crash case, spread evenly
+        for cls, members in classes.items():
+            short = cls.split(".", 1)[1]
+            if split_file or cls == "test_t3_workflows.T3WorkflowsTests":
+                w = per_method if split_file else MEASURED_CLASS_SECONDS[cls] / len(members)
+                for k in range(SHARD_GROUPS):
+                    part = members[k::SHARD_GROUPS]
+                    if part:
+                        jobs[f"{SHARD_DIR}:{f}#{short}/{k + 1}"] = (w * len(part), part)
+            else:
+                jobs[f"{SHARD_DIR}:{f}#{short}"] = (MEASURED_CLASS_SECONDS.get(cls, class_mean), members)
+    return jobs
+
+
+def shard_assign(jobs):
+    """({job name: shard 1 or 2}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
+    dealt longest first into the lighter shard, a tie going to shard 1. Each shard then launches its jobs by descending weight, ties by name."""
+    where = {SHARD_CRASH_JOB: 2}
+    load = {1: 0.0, 2: jobs[SHARD_CRASH_JOB][0]}
+    for name in sorted(jobs, key=lambda n: (-jobs[n][0], n)):
+        if name in where:
+            continue
+        where[name] = 2 if load[2] < load[1] else 1
+        load[where[name]] += jobs[name][0]
+    order = {}
+    for s in (1, 2):
+        names = sorted((n for n in jobs if where[n] == s and n != SHARD_CRASH_JOB), key=lambda n: (-jobs[n][0], n))
+        order[s] = [SHARD_CRASH_JOB] + names if s == 2 else names
+    return where, order
+
+
+def write_json(path, data):
+    """Write data as JSON to path atomically: a temporary file beside it, then renamed onto it."""
+    with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(os.path.abspath(path)), delete=False, suffix=".tmp", encoding="utf-8") as handle:
+        json.dump(data, handle)
+        tmp_path = handle.name
+    os.replace(tmp_path, path)
+
+
+def run_shard(shard, env):
+    """The shard run (ci.yml, shard 1/2 or 2/2, no suite named): this shard's jobs of tests/t3-workflows through the packed pool, then the evidence
+    file (CI_WORKFLOW_SHARD_FILE). It always writes the file, with failed true when anything is missing or wrong. Returns 0 only when the shard passed."""
+    if shard not in ("1/2", "2/2") or not env["CI_WORKFLOW_SHARD_FILE"]:
+        print(f"FAILED (shard {shard!r}: needs 1/2 or 2/2 and CI_WORKFLOW_SHARD_FILE)")
+        return 1
+    n = int(shard[0])
+    ev = {"shard": n, "of": 2, "run_id": os.environ.get("GITHUB_RUN_ID", ""), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+          "sha": os.environ.get("GITHUB_SHA", ""), "slots": 0, "discovered": [], "assigned": [], "launch_order": [], "executed": [],
+          "leg_start_mono": None, "first_mono": None, "last_mono": None, "mono_seconds": None, "leg_seconds": None,
+          "samples": [None, None], "jobs": [], "longest": [], "failed_jobs": [], "failed": True}
+    ok = False
+    try:
+        ok = _shard_body(n, env, ev)
+    except Exception as e:   # recorded in the evidence (failed stays true); the run exits 1
+        print(f"ci-par shard {shard}: {type(e).__name__}: {e}")
+    finally:
+        ev["failed"] = not ok
+        write_json(env["CI_WORKFLOW_SHARD_FILE"], ev)
+    print(f"ci-par shard {shard}: {len(ev['executed'])} ids executed, {len(ev['assigned'])} assigned, "
+          f"first to last {ev['mono_seconds']!r} s, leg {ev['leg_seconds']!r} s, {'ok' if ok else 'FAILED'}")
+    return 0 if ok else 1
+
+
+def _shard_body(n, env, ev):
+    """Fills ev and returns True when this shard's run passed on every check it makes itself (the budget reconciles the two shards)."""
+    files = module_ids(SHARD_DIR)
+    ev["discovered"] = sorted(t for ids in files.values() for t in ids)
+    if sum(ids.count(CRASH_ID) for ids in files.values()) != 1:
+        raise ShardFail("the crash case is not listed exactly once")
+    jobs = shard_jobs(files)
+    where, order = shard_assign(jobs)
+    names = order[n]
+    ev["assigned"] = sorted(t for name in jobs if where[name] == n for t in jobs[name][1])
+    ev["launch_order"] = names
+    ev["slots"] = min(4, available_cpus())
+    idir = tempfile.mkdtemp(prefix="ci-par-shard-", dir=os.environ.get("TMPDIR") or None)
+    try:
+        idfiles = {}
+        for k, name in enumerate(names):   # one id file per job: the job's ids run by name, one event each
+            idfiles[name] = os.path.join(idir, f"{k}.ids")
+            with open(idfiles[name], "w", encoding="utf-8") as fh:
+                fh.write("".join(t + "\n" for t in jobs[name][1]))
+        cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(ev["slots"]),
+               f"--packed={SHARD_DIR}", *[f"--ids={name}={idfiles[name]}" for name in names], *names]
+        ev["samples"][0] = server_sample()
+        rc, text, _ = run(cmd, os.getcwd())
+        ev["samples"][1] = server_sample()
+    finally:
+        for path in (os.path.join(idir, f"{k}.ids") for k in range(len(names))):
+            if os.path.exists(path):
+                os.unlink(path)
+        os.rmdir(idir)
+    ok = rc == 0
+    try:
+        records = json.loads(text)
+        by_name = {r["suite"]: r for r in records}
+    except (ValueError, TypeError, KeyError):
+        print(text)   # the pool's own output: the failure is in it
+        return False   # no record list: nothing is invented, the evidence keeps only what is known
+    for name in names:
+        r = by_name.get(name)
+        if r is None:
+            ok = False
+            ev["failed_jobs"].append(name)
+            print(f"FAIL {name}: the pool gave no record for it")
+            continue
+        events = r.get("events", [])
+        ev["executed"] += events
+        ev["jobs"].append({"name": name, "weight": jobs[name][0], "seconds": r["secs"], "cpu": r["cpu"]})
+        if r["rc"] or sorted(e[0] for e in events) != sorted(jobs[name][1]):
+            ok = False
+            ev["failed_jobs"].append(name)
+            print(f"FAIL {name} (exit {r['rc']}, {r['secs']:.1f}s, {len(events)} of {len(jobs[name][1])} ids reported)\n{r['out']}")
+    ev["longest"] = [j["name"] for j in sorted(ev["jobs"], key=lambda j: -j["seconds"])[:5]]
+    starts = [r["start"] for r in records if r["suite"] in names]
+    ends = [r["end"] for r in records if r["suite"] in names]
+    if starts and ends:
+        ev["first_mono"], ev["last_mono"] = min(starts), max(ends)
+        ev["mono_seconds"] = ev["last_mono"] - ev["first_mono"]
+    try:   # the first setup step's time, written by ci.yml on the same machine's monotonic clock
+        with open(env["CI_LEG_START_FILE"], encoding="utf-8") as fh:
+            leg = float(fh.read().strip())
+    except (OSError, ValueError, KeyError, TypeError):
+        leg = None
+    if leg is not None and math.isfinite(leg) and ev["first_mono"] is not None and leg <= ev["first_mono"]:
+        ev["leg_start_mono"] = leg
+        ev["leg_seconds"] = ev["last_mono"] - leg
+    else:
+        ok = False   # no usable leg start: the leg's time is unknown, so the shard fails
+    return ok and ev["leg_seconds"] is not None
+
+
+def _need(ev, key, kinds):
+    v = ev.get(key)
+    if type(v) not in kinds:
+        raise ShardFail(f"evidence key {key} is missing or malformed")
+    return v
+
+
+def _strs(ev, key):
+    """A non-empty list of distinct, non-empty strings under key (test ids or job names); ShardFail otherwise."""
+    v = _need(ev, key, (list,))
+    if not v or len(set(v)) != len(v) or any(type(t) is not str or not t for t in v):
+        raise ShardFail(f"evidence list {key} is empty, duplicated or malformed")
+    return v
+
+
+def _load_evidence(env):
+    """Both shards' evidence files as far as they can be read: ({shard: dict}, [problems]). Never raises. A file that is missing, not JSON, not an object or
+    written for the other shard is a problem, and that shard is left out."""
+    evs, problems = {}, []
+    for n, key in ((1, "CI_SHARD_EVIDENCE_1"), (2, "CI_SHARD_EVIDENCE_2")):
+        try:
+            with open(env[key], encoding="utf-8") as fh:
+                ev = json.load(fh)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            problems.append(f"shard {n} evidence missing or malformed ({e})")
+            continue
+        if not isinstance(ev, dict) or ev.get("shard") != n or type(ev.get("shard")) is not int:
+            problems.append(f"shard {n} evidence is for another shard")
+            continue
+        evs[n] = ev
+    return evs, problems
+
+
+def _shown(v):
+    """A number as the report shows it, or 'not recorded' when it is missing or not a finite number."""
+    return repr(v) if type(v) in (int, float) and math.isfinite(v) else "not recorded"
+
+
+def _failed_names(evs):
+    """The jobs each shard's own evidence names as failed, as 'shard N: job' (only non-empty strings are shown)."""
+    names = []
+    for n in sorted(evs):
+        failed = evs[n].get("failed_jobs")
+        for name in failed if type(failed) is list else []:
+            if type(name) is str and name:
+                names.append(f"shard {n}: {name}")
+    return names
+
+
+def _describe(evs):
+    """What each shard's evidence shows, whatever else failed: its status, slots, tests run and outcomes, its seconds, and the jobs it names as failed.
+    A missing or malformed value shows as 'not recorded'; nothing is filled in. Never raises."""
+    lines = []
+    for n in sorted(evs):
+        ev = evs[n]
+        failed = ev.get("failed")
+        status = "failed" if failed is True else "passed" if failed is False else "status not recorded"
+        executed = ev.get("executed")
+        if type(executed) is list and all(type(p) is list and len(p) == 2 for p in executed):
+            counts = f"{len(executed)} tests run (ok {sum(p[1] == 'ok' for p in executed)}, skipped {sum(p[1] == 'skip' for p in executed)})"
+        else:
+            counts = "tests run not recorded"
+        lines.append(f"shard {n}: {status}, slots {_shown(ev.get('slots'))}, {counts}, "
+                     f"shard seconds {_shown(ev.get('mono_seconds'))}, leg seconds {_shown(ev.get('leg_seconds'))}")
+    named = _failed_names(evs)
+    lines.append("failed jobs: " + ("; ".join(named) if named else "none named in the evidence"))
+    return lines
+
+
+def _clock(n, ev):
+    """Shard n's clock check, shared by the budget and its report. Its two server samples, A before the shard and B after it, must be usable and must
+    bracket its own measured run. Returns (lo, hi, text): the offset interval [lo, hi) that both samples allow, widened by the slew allowance, and the
+    clock fields for the report. Raises ShardFail with the reason. It does not require lo < hi; the caller does."""
+    samples = _need(ev, "samples", (list,))
+    if len(samples) != 2:
+        raise ShardFail(f"shard {n} does not have its two server clock samples")
+    a, b = samples
+    for s in (a, b):
+        if type(s) is not dict or any(type(s.get(k)) not in (float, int) or not math.isfinite(s[k]) for k in ("t_send", "t_recv")) or type(s.get("date")) is not int:
+            raise ShardFail(f"shard {n} has a missing (null) or malformed server clock sample")
+        if s["t_send"] > s["t_recv"] or s["t_recv"] - s["t_send"] > 2:
+            raise ShardFail(f"shard {n} has a server clock sample that ran backwards or took over 2 s")
+    first, last = _need(ev, "first_mono", (float,)), _need(ev, "last_mono", (float,))
+    if not all(math.isfinite(x) for x in (first, last)) or last < first:
+        raise ShardFail(f"shard {n} has missing, non-finite or reversed times")
+    if a["t_recv"] > first or b["t_send"] < last:
+        raise ShardFail(f"shard {n}: a server clock sample overlaps its measured run")
+    # Each sample says the server's time at some moment in [t_send, t_recv] was in [D, D + 1). So the offset k (server = monotonic + k) is in
+    # [D - t_recv, D + 1 - t_send): a half-open interval. Both samples' intervals, widened by the slew allowance, must overlap.
+    r = 0.001 * (b["t_recv"] - a["t_send"])   # clock slew allowance
+    lo = max(a["date"] - a["t_recv"], b["date"] - b["t_recv"]) - r
+    hi = min(a["date"] + 1 - a["t_send"], b["date"] + 1 - b["t_send"]) + r
+    text = (f"server dates {a['date']} and {b['date']}, round trips {a['t_recv'] - a['t_send']!r} s and {b['t_recv'] - b['t_send']!r} s, "
+            f"clock offset [{lo!r}, {hi!r}) width {hi - lo!r} s")
+    return lo, hi, text
+
+
+def _span(evs, bounds):
+    """The budget's span across both shards, from each shard's first and last monotonic times and its clock interval, in seconds: (span, span_hi, skew).
+    It reads only what _clock has checked for each shard in bounds."""
+    start_mid = {n: evs[n]["first_mono"] + (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
+    end_mid = {n: evs[n]["last_mono"] + (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
+    span = max(end_mid.values()) - min(start_mid.values())
+    span_hi = max(evs[n]["last_mono"] + bounds[n][1] for n in bounds) - min(evs[n]["first_mono"] + bounds[n][0] for n in bounds)
+    return span, span_hi, abs(start_mid[1] - start_mid[2])
+
+
+def _clock_report(evs):
+    """The clock lines for a failed budget's report, from the same _clock and _span the budget uses: each shard's clock, a disagreement, and the span when both
+    shards' clocks agree. Never raises: a shard whose clock cannot be read is named as not checked."""
+    lines, bounds = [], {}
+    for n in sorted(evs):
+        try:
+            lo, hi, text = _clock(n, evs[n])
+        except Exception as e:
+            lines.append(f"shard {n} clock: not checked ({e})")
+            continue
+        lines.append(f"shard {n} clock: {text}")
+        if lo < hi:
+            bounds[n] = (lo, hi)
+        else:
+            lines.append(f"shard {n}: clock disagreement: no offset fits both samples")
+    if sorted(bounds) == [1, 2]:
+        try:
+            span, span_hi, skew = _span(evs, bounds)
+            lines.insert(0, f"raw span {span!r} s, worst case {span_hi!r} s, setup skew {skew!r} s")
+        except Exception as e:
+            lines.append(f"raw span not computed ({e})")
+    return lines
+
+
+def _reconcile(env, report, evs, reached):
+    """The budget's checks. evs is filled with each shard's evidence as far as it can be read, so reconcile_shards can show it when a check fails.
+    reached is set once the checks reach the clock, so reconcile_shards does not print the clock lines twice. Raises ShardFail with the reason on the
+    first failed check; appends the measurements to report on the way."""
+    loaded, problems = _load_evidence(env)
+    evs.update(loaded)
+    if env["TESTS_RESULT"] != "success":   # a red tests job stays a failure; reconcile_shards shows the evidence with it
+        raise ShardFail(f"tests {env['TESTS_RESULT'] or 'missing'}")
+    if problems:
+        raise ShardFail("; ".join(problems))
+    run_id, attempt, sha = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", ""), os.environ.get("GITHUB_SHA", "")
+    if not (run_id and attempt and sha):
+        raise ShardFail("no run id, run attempt or sha")
+    for n, ev in evs.items():
+        if type(ev.get("of")) is not int or ev["of"] != 2 or ev.get("run_id") != run_id or ev.get("run_attempt") != attempt or ev.get("sha") != sha:
+            raise ShardFail(f"shard {n} evidence is from another run, attempt or commit")
+        if ev.get("failed") is not False:
+            raise ShardFail(f"shard {n} did not pass")
+    discovered = _strs(evs[1], "discovered")
+    if _strs(evs[2], "discovered") != discovered:
+        raise ShardFail("the two shards discovered different tests")
+    assigned = {}
+    for n, ev in evs.items():
+        assigned[n] = set(_strs(ev, "assigned"))
+        slots = _need(ev, "slots", (int,))
+        if not 1 <= slots <= 4:
+            raise ShardFail(f"shard {n} slot count {slots} is not in 1..4")
+        _strs(ev, "launch_order")
+    if assigned[1] & assigned[2] or assigned[1] | assigned[2] != set(discovered):
+        raise ShardFail("the shards' assigned tests overlap or do not add up to the full listing")
+    if CRASH_ID not in assigned[2] or CRASH_ID in assigned[1]:
+        raise ShardFail("the crash case is not on shard 2 alone")
+    if evs[2]["launch_order"][0] != SHARD_CRASH_JOB:
+        raise ShardFail("shard 2 does not launch the crash case first")
+    outcomes = []
+    for n, ev in evs.items():
+        executed = _need(ev, "executed", (list,))
+        for pair in executed:
+            if not (isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is str and pair[0] and pair[1] in ("ok", "skip")):
+                raise ShardFail(f"shard {n} has a malformed or unknown outcome: {pair!r}")
+        if sorted(p[0] for p in executed) != sorted(assigned[n]):
+            raise ShardFail(f"shard {n} did not run exactly its assigned tests, each once")
+        outcomes += executed
+    skips = {tid for tid, o in outcomes if o == "skip"}
+    oks = sum(1 for _, o in outcomes if o == "ok")
+    report.insert(0, f"discovered {len(discovered)}, ok {oks}, skipped {len(skips)}: {', '.join(sorted(skips))}")   # counts stay in the report on a failure
+    if skips != set(EXPECTED_SKIPS):
+        raise ShardFail(f"skipped tests are {sorted(skips)}, expected the seven known skips")
+    if oks != len(discovered) - len(EXPECTED_SKIPS):
+        raise ShardFail(f"{oks} passed, expected {len(discovered) - len(EXPECTED_SKIPS)}")
+    # Each shard's clock is checked by _clock: its two server samples bracket its own run, and the offset intervals they allow must overlap.
+    bounds, first, last, cpu = {}, {}, {}, {}
+    reached["clock"] = True
+    for n, ev in evs.items():
+        lo, hi, clock_text = _clock(n, ev)
+        bounds[n] = (lo, hi)
+        first[n], last[n] = _need(ev, "first_mono", (float,)), _need(ev, "last_mono", (float,))
+        mono = _need(ev, "mono_seconds", (float,))
+        leg = _need(ev, "leg_seconds", (float,))
+        leg_start = _need(ev, "leg_start_mono", (float,))
+        if not all(math.isfinite(x) for x in (first[n], last[n], mono, leg, leg_start)) or last[n] < first[n] or mono <= 0 or leg <= 0:
+            raise ShardFail(f"shard {n} has missing, non-finite or reversed times")
+        if abs(mono - (last[n] - first[n])) > 1e-3 or leg_start > first[n] or abs(leg - (last[n] - leg_start)) > 1e-3 or leg < mono - 1e-3:
+            raise ShardFail(f"shard {n}: its start, finish and leg durations are inconsistent")
+        jobs = _need(ev, "jobs", (list,))
+        for j in jobs:
+            if type(j) is not dict or type(j.get("name")) is not str or not j["name"] or any(type(j.get(k)) not in (float, int) or not math.isfinite(j[k]) for k in ("weight", "seconds", "cpu")):
+                raise ShardFail(f"shard {n} has a malformed job row")
+        job_names = [j["name"] for j in jobs]
+        if len(set(job_names)) != len(job_names) or sorted(job_names) != sorted(_strs(ev, "launch_order")):
+            raise ShardFail(f"shard {n}: its job rows are not its launch order, each job once")
+        longest = _strs(ev, "longest")
+        if len(longest) != min(5, len(jobs)) or not set(longest) <= set(job_names):
+            raise ShardFail(f"shard {n}: its longest-jobs list does not match its job rows")
+        cpu[n] = sum(j["cpu"] for j in jobs)
+        report.append(f"shard {n}: slots {ev['slots']}, {clock_text}, shard seconds {mono!r}, "
+                      f"leg seconds {leg!r}, cpu {cpu[n]!r} s, launch order starts {evs[n]['launch_order'][0]}, "
+                      f"longest {', '.join(longest)}")
+        if not lo < hi:
+            raise ShardFail(f"shard {n}: the two server clock samples disagree (no offset fits both)")
+    span, span_hi, skew = _span(evs, bounds)
+    report.insert(0, f"raw span {span!r} s, worst case {span_hi!r} s, setup skew {skew!r} s")   # on a failure too
+    if not (0 < span < 120):
+        raise ShardFail(f"span {span!r} s is not under 120 s")
+    if span_hi >= 120:
+        raise ShardFail(f"time not reliable enough to prove under 120 s (worst case {span_hi!r} s)")
+    for n, ev in evs.items():
+        if span < ev["mono_seconds"] - 1e-3:
+            raise ShardFail(f"span {span!r} s is less than shard {n}'s own {ev['mono_seconds']!r} s")
+    return f"span {span!r} s, worst case {span_hi!r} s (budget 120 s)"
+
+
+def reconcile_shards(env):
+    """ci.yml's budget job (CI_RECONCILE_SHARDS=1): the two shards' evidence reconciled against the full listing and timed across both machines.
+    Prints one `ci-time-budget:` verdict and the measurements; returns 0 only on OK. Any missing, malformed or unreliable input is a FAIL."""
+    report, evs, reached = [], {}, {}
+    try:
+        verdict = "OK - " + _reconcile(env, report, evs, reached)
+        status = 0
+    except Exception as e:   # fail closed: anything unexpected in the evidence is a FAIL, never a pass
+        named = _failed_names(evs)
+        verdict = f"FAIL - {e}" + (f" (failed jobs: {'; '.join(named)})" if named else "")
+        # What the evidence shows, ahead of whatever the checks reached; a red tests job is shown the same way. The clock lines are added here only when
+        # the checks did not reach the clock, since a later failure has already printed them.
+        report[0:0] = _describe(evs) + ([] if reached else _clock_report(evs))
+        status = 1
+    line = "ci-time-budget: " + verdict
+    print(line)
+    for r in report:
+        print(r)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(line + "\n" + "".join(r + "\n" for r in report))
+    return status
+
+
+def shard_leg_problem(path):
+    """Leg 1's check of its own shard run (the pool never runs the shard's suite again): None when shard 1 wrote a passing evidence file, else why not."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            ev = json.load(fh)
+    except (OSError, ValueError) as e:
+        return f"the shard-1 evidence is unreadable ({e})"
+    if not isinstance(ev, dict) or ev.get("shard") != 1 or ev.get("failed") is not False:
+        failed = ev.get("failed_jobs", []) if isinstance(ev, dict) else []
+        return "shard 1 did not pass: " + (", ".join(str(n) for n in failed) or "its evidence file says failed or is malformed")
+    return None
+
+
 def main():
+    # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
+    shard_env = {k: os.environ.pop(k, "") for k in SHARD_ENV}
+    if shard_env["CI_RECONCILE_SHARDS"] == "1":
+        return reconcile_shards(shard_env)
+    shard = shard_env["CI_WORKFLOW_SHARD"]
+    if shard and len(sys.argv) == 1:   # ci.yml's shard run: no suite named
+        return run_shard(shard, shard_env)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--per-test", action="append", default=[], metavar="DIR")
     ap.add_argument("--split", nargs=2, action="append", default=[], metavar=("N", "DIR"))
@@ -329,6 +790,14 @@ def main():
         ap.error("--split N must be a positive integer")
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
+    shard_problem = None
+    if shard:   # leg 1's pool call (ci-linux.sh): tests/t3-workflows is not run here again, shard 1's evidence is checked instead
+        if shard != "1/2" or change or not shard_env["CI_WORKFLOW_SHARD_FILE"] or SHARD_DIR not in args.suites:
+            print(f"FAILED (shard {shard!r}: only leg 1 (1/2) runs the pool, and its suites must include {SHARD_DIR})")
+            return 1
+        args.suites = [s for s in args.suites if s != SHARD_DIR]
+        shard_problem = shard_leg_problem(shard_env["CI_WORKFLOW_SHARD_FILE"])
+        print(f"{SHARD_DIR}: shard 1 of 2 ran first in its own step; the pool runs the rest", flush=True)
 
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
@@ -343,6 +812,8 @@ def main():
             print(f"public-fixture {tid}", flush=True)
     change_d = args.suites[0] if change else None
     failures = []   # (name, secs, output) for work that never started
+    if shard_problem:   # leg 1: shard 1 did not pass, so the workflow suite is a failure here too
+        failures.append((SHARD_DIR, 0.0, shard_problem))
     full_expect, full_idfiles, full_idir, listed_failed = {}, {}, None, set()   # full mode: a measured suite's {FILE: ids} from one listing, and id files for its whole-class jobs
     measured = {}   # a measured suite's directory -> its SUITE:FILE specs, heaviest first
     expanded = []
