@@ -132,6 +132,23 @@ def gh_json(args, fields):
     return data
 
 
+def gh_check_pages(args, sha):
+    """Every page of the head's check runs, all attempts (filter=all), as `gh api --paginate --slurp` answers them. Same binary and timeout as gh_json. A list that cannot be read refuses as ambiguous: the check does not pass on a list nobody read."""
+    gh = os.environ.get("PR_BODY_CHECK_GH") or "gh"
+    cmd = [gh, "api", "--paginate", "--slurp", "repos/%s/commits/%s/check-runs?filter=all&per_page=100" % (BUDGET_REPO, sha)]
+    prefix = "PR #%s head: %s (the head's check list was not read: " % (args["pr"], text_for("ambiguous"))
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refuse("head-runs", prefix + "%s)" % type(exc).__name__)
+    if done.returncode != 0:
+        raise Refuse("head-runs", prefix + "gh api exit %d)" % done.returncode)
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise Refuse("head-runs", prefix + "not JSON)")
+
+
 def read_body(args, pr_facts):
     if args["body_file"]:
         if args["body_file"] == "-":
@@ -373,14 +390,63 @@ def required_budget(rollup):
     return ("ok", "ok", budget_run, "full CI passed in run %s" % budget_run)
 
 
+HEX_HEAD = re.compile(r"[0-9a-f]+")
+
+
+def ambiguous_budget():
+    return ("refuse", "ambiguous", None, text_for("ambiguous"))
+
+
+def budget_from_checks(rollup, pages, head):
+    """The same-run pair from the PR head's own check list (AGENT-323, dotfiles only), the same rule as merge-gate.ts budgetFromChecks. `pages` is every page of
+    `gh api --paginate --slurp .../commits/<head>/check-runs?filter=all&per_page=100`. The summary keeps its reserved StatusContexts only, so no result counts twice.
+    A bad head, page, run or field refuses as ambiguous. Then required_budget reads the rows unchanged."""
+    if not isinstance(head, str) or not HEX_HEAD.fullmatch(head):
+        return ambiguous_budget()
+    if not isinstance(pages, list) or not pages:
+        return ambiguous_budget()
+    runs, total = [], None
+    for page in pages:
+        if not isinstance(page, dict):
+            return ambiguous_budget()
+        count = page.get("total_count")
+        if type(count) is not int or count < 0:
+            return ambiguous_budget()
+        if total is None:
+            total = count
+        elif count != total:
+            return ambiguous_budget()
+        listed = page.get("check_runs")
+        if not isinstance(listed, list):
+            return ambiguous_budget()
+        runs.extend(listed)
+    if len(runs) != total:
+        return ambiguous_budget()
+    mapped = []
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("name"), str) or run.get("head_sha") != head:
+            return ambiguous_budget()
+        if run["name"] not in RESERVED_CHECKS:
+            continue
+        status, concl, url = run.get("status"), run.get("conclusion"), run.get("details_url")
+        if not isinstance(status, str) or (concl is not None and not isinstance(concl, str)) or (url is not None and not isinstance(url, str)):
+            return ambiguous_budget()
+        mapped.append({"name": run["name"], "status": status.upper(), "conclusion": (concl or "").upper(), "detailsUrl": url or ""})
+    summary = [e for e in (rollup if isinstance(rollup, list) else []) if isinstance(e, dict) and check_name(e) in RESERVED_CHECKS and is_status(e)]
+    return required_budget(mapped + summary)
+
+
 def head_runs(args):
     """The PR head's own check runs must exist and be done and green: nothing else looks at them without the coordinator."""
-    rollup = gh_json(args, "statusCheckRollup,headRefOid").get("statusCheckRollup")
+    data = gh_json(args, "statusCheckRollup,headRefOid")
+    rollup = data.get("statusCheckRollup")
     if not isinstance(rollup, list) or not rollup:
         raise Refuse("head-runs", "PR #%s has no check runs on its head: a merge needs the head's own CI, and the coordinator's head-runs rule is not here to say otherwise" % args["pr"])
     on_budget_repo = str(args.get("repo") or "").lower() == BUDGET_REPO
     if on_budget_repo:
-        state, _kind, _run, detail = required_budget(rollup)
+        head = data.get("headRefOid")
+        pages = gh_check_pages(args, head) if isinstance(head, str) and HEX_HEAD.fullmatch(head) else None
+        state, _kind, _run, detail = budget_from_checks(rollup, pages, head)
         if state != "ok":
             raise Refuse("head-runs", "PR #%s head: %s" % (args["pr"], detail))
     advisory = BUDGET_REPO_ADVISORY_CHECKS if on_budget_repo else ADVISORY_CHECKS

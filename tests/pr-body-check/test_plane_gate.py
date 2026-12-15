@@ -29,7 +29,25 @@ WORK_SHA256 = "4c4101d8138e9dd4291cbe4c3bfa410de3f63cea938ef7c6315133a5bffd7efc"
 
 FAKE_GH = r'''#!/bin/sh
 # gh pr view N --repo R --json FIELDS: answers the file FAKE_PR_JSON (a whole PR object); any other call exits 1. Records the call.
+# gh api .../commits/SHA/check-runs?...: the same object's CheckRuns in the REST list shape, on one page (the exact-head read of AGENT-323).
 echo "$*" >> "$FAKE_GH_LOG"
+if [ "$1" = api ]; then
+  [ -n "${FAKE_GH_EXIT-}" ] && exit "$FAKE_GH_EXIT"
+  case "$*" in *"/check-runs"*) ;; *) exit 1 ;; esac
+  exec python3 -I -c '
+import json, re, sys
+pr = json.load(open(sys.argv[1]))
+found = re.search(r"/commits/([0-9a-f]+)/check-runs", " ".join(sys.argv[2:]))
+rollup = pr.get("statusCheckRollup")
+rows = []
+for c in (rollup if isinstance(rollup, list) else []):
+    if not isinstance(c, dict) or "state" in c or "context" in c:
+        continue
+    rows.append({"name": str(c.get("name") or ""), "head_sha": found.group(1), "status": str(c.get("status") or "").lower(),
+                 "conclusion": str(c["conclusion"]).lower() if c.get("conclusion") else None, "details_url": c.get("detailsUrl") or None})
+print(json.dumps([{"total_count": len(rows), "check_runs": rows}]))
+' "$FAKE_PR_JSON" "$@"
+fi
 [ "$1 $2" = "pr view" ] || exit 1
 [ -n "${FAKE_GH_EXIT-}" ] && exit "$FAKE_GH_EXIT"
 cat "$FAKE_PR_JSON"
