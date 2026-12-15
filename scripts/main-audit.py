@@ -73,13 +73,16 @@ def rb(path):
 
 
 def jload(path):
+    """A parsed JSON object, or None when the file is absent, unparsable or not an object. Every reader here
+    expects an object, so a list or scalar is read exactly like an unreadable file, never a crash."""
     raw = rb(path)
     if raw is None:
         return None
     try:
-        return json.loads(raw)
+        obj = json.loads(raw)
     except ValueError:
         return None
+    return obj if isinstance(obj, dict) else None
 
 
 def write_bytes(path, data):
@@ -143,11 +146,23 @@ def gh_pages(path):
 def pages_complete(obj):
     if not isinstance(obj, dict) or obj.get("api_version") != API:
         return False
-    pages = obj.get("pages") or []
-    if not pages:
+    pages = obj.get("pages")
+    if not isinstance(pages, list) or not pages:
+        return False
+    if not all(isinstance(pg, dict) and isinstance(pg.get("items"), list)
+               and all(isinstance(i, dict) for i in pg["items"]) for pg in pages):
         return False
     last = pages[-1].get("link")
     return not (last and 'rel="next"' in last)
+
+
+def page_items(obj):
+    """Every object item on the pages of a GitHub read. A malformed page adds nothing; its read is already incomplete."""
+    pages = obj.get("pages") if isinstance(obj, dict) else None
+    if not isinstance(pages, list):
+        return []
+    return [i for pg in pages if isinstance(pg, dict) and isinstance(pg.get("items"), list)
+            for i in pg["items"] if isinstance(i, dict)]
 
 
 def ls_main(url):
@@ -858,7 +873,7 @@ def content(x, E, n, bs, rh, p, m):
 def statuses(x, E, n, head, prurl, merged_at, require_success):
     st = jload(os.path.join(x.snap, "github", "statuses", f"{head}.json"))
     complete_pages = pages_complete(st)
-    gh_items = [i for pg in (st or {}).get("pages", []) for i in pg.get("items", [])]
+    gh_items = page_items(st)
     gate_items = [s for s in gh_items if str(s.get("context") or "").startswith("merge-gate/")]
     jr = x.jrows
     sev = [f"github/statuses/{head}.json"]
@@ -983,6 +998,19 @@ def safe_ts(s):
     return t if t.tzinfo is not None else None
 
 
+def plane_shape_ok(plane):
+    """Plane states and pages as collect writes them: lists of objects, every activity result an object."""
+    if not isinstance(plane, dict):
+        return False
+    states, pages = plane.get("states"), plane.get("pages")
+    if not isinstance(states, list) or not isinstance(pages, list):
+        return False
+    if not all(isinstance(s, dict) for s in states):
+        return False
+    return all(isinstance(pg, dict) and isinstance(pg.get("results"), list)
+               and all(isinstance(a, dict) for a in pg["results"]) for pg in pages)
+
+
 def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
     # Without a gate run, the PR body's keys are the only source: no gate rows are invented.
     keys = {norm_key(k) for k in (pr.get("body_keys") or [])}
@@ -1018,8 +1046,8 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
         return
     key = next(iter(keys))
     plane = jload(os.path.join(x.snap, "plane", f"{key}.json"))
-    if plane is None:
-        E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} not collected")
+    if plane is None or not plane_shape_ok(plane):
+        E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} not collected or malformed")
         return
     pages = plane.get("pages") or []
     if not pages or pages[-1].get("next_page_results") is not False:
@@ -1046,12 +1074,16 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
           observed=f"{len(acts)} completed-state changes between merge and the moved row for {key}; need one")
         return
     closed_at = acts[0]["created_at"]
-    read_t, closed_t = safe_ts((dep or {}).get("read_at")), safe_ts(closed_at)
-    read_after = read_t is not None and closed_t is not None and read_t > closed_t
-    if state == "failure" or (state == "success" and read_after):
-        E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep.get('read_at')}")
+    # Only a successful readback taken no later than the closure shows the live check before Done.
+    if state == "failure":
+        E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep['read_at']} failure")
+    elif state == "success" and safe_ts(dep["read_at"]) > safe_ts(closed_at):
+        E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep['read_at']}")
+    elif state == "success":
+        E("closure", "ok", pr=n, observed=f"closed {closed_at}, moved row matched, readback {dep['read_at']} not after closure")
     else:
-        E("closure", "ok", pr=n, observed=f"closed {closed_at}, moved row matched")
+        E("closure", "closure-unverified", pr=n,
+          observed=f"closed {closed_at}; no usable deploy readback ({state}), so the live check before Done is not shown")
 
 
 def key_of_row(r):

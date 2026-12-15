@@ -77,6 +77,9 @@ Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding
 - **Closure:** the item is closed when exactly one completed-group state change falls after the
   merge and no later than the key's one successful `moved` row. Zero or several candidates, or
   zero or several `moved` rows, stay `closure-unverified`. No time tolerance is applied.
+  The closure is `ok` only with a successful deploy readback no later than the closure. A failed
+  readback, or a readback after the closure, is `premature-closure`. An absent or unusable
+  readback is `closure-unverified`, never `ok`.
 - **Contract, deploy:** each is checked only where its source exists. Missing sources stay
   unverified.
 
