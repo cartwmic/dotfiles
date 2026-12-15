@@ -3,6 +3,7 @@
 
 usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold ID]... [--hold-file FILE]] [SUITE[:PATTERN]]...
        ci-par.py --change-path tests/t3-workflows
+       ci-par.py --change-shard 1/2|2/2 tests/t3-workflows
 
 --per-test DIR   every test id that `unittest discover -s DIR` finds runs in its own process,
                  16 at a time, with DIR as the working directory. The processes are forked from one that has imported the test
@@ -19,6 +20,7 @@ usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold 
                  it, and an id that DIR does not hold is an error, so a stale name cannot drop a test unseen.
 --hold-file FILE one test id a line, each held as --hold ID holds it (blank lines are skipped).
 --change-path DIR  run the workflow suite alone with public fixtures and exclude the live notice.
+--change-shard 1/2|2/2 tests/t3-workflows  one half of the workflow suite for a two-pod change check; one half alone never passes the suite.
 SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one per CPU at a time, run from the current directory (the repo
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
@@ -210,13 +212,19 @@ def change_path_jobs(d, files):
     return {name: ids for _, name, ids in sorted(weighed, key=lambda w: (-w[0], w[1]))}
 
 
-def change_path_listing(d):
-    """Before anything runs: clear the VOUCH_* environment, set the public-fixture environment, list every id in d, and leave out the one live
-    opt-in notice (it must be found exactly once). Returns ({FILE: ids}, {SUITE:FILE: idfile}) with one id file for each test*.py in d, empty or not."""
+def _public_fixture_env():
+    """The public-fixture environment: clear the VOUCH_* environment, then point the Vouch tests at the labelled public fixtures under FIXTURE_ROOT.
+    Children inherit it, so it must be set before discovery and before any job runs."""
     for k in [k for k in os.environ if k.startswith("VOUCH_")]:
         del os.environ[k]
     os.environ["VOUCH_FIXTURE_PUBLIC"] = "1"
     os.environ["VOUCH_RECORDED_ROOT"] = FIXTURE_ROOT
+
+
+def change_path_listing(d):
+    """Before anything runs: clear the VOUCH_* environment, set the public-fixture environment, list every id in d, and leave out the one live
+    opt-in notice (it must be found exactly once). Returns ({FILE: ids}, {SUITE:FILE: idfile}) with one id file for each test*.py in d, empty or not."""
+    _public_fixture_env()
     files = module_ids(d)
     if sum(ids.count(EXCLUDED_LIVE) for ids in files.values()) != 1:
         raise RuntimeError(f"the excluded live notice must be found exactly once in {d}")
@@ -440,6 +448,27 @@ def run_shard(shard, env):
     return 0 if ok else 1
 
 
+def _run_packed(names, ids_by_name, slots):
+    """Run the jobs `names` through scripts/ci-par-suites.py's one packed pool, each job's ids from its own id file (so each id gets one event), with
+    `slots` processes at a time. Returns (exit code, the pool's output). The id files are always removed. The GitHub shards and the change shards share it."""
+    idir = tempfile.mkdtemp(prefix="ci-par-shard-", dir=os.environ.get("TMPDIR") or None)
+    try:
+        idfiles = {}
+        for k, name in enumerate(names):   # one id file per job: the job's ids run by name, one event each
+            idfiles[name] = os.path.join(idir, f"{k}.ids")
+            with open(idfiles[name], "w", encoding="utf-8") as fh:
+                fh.write("".join(t + "\n" for t in ids_by_name[name]))
+        cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(slots),
+               f"--packed={SHARD_DIR}", *[f"--ids={name}={idfiles[name]}" for name in names], *names]
+        rc, text, _ = run(cmd, os.getcwd())
+    finally:
+        for path in (os.path.join(idir, f"{k}.ids") for k in range(len(names))):
+            if os.path.exists(path):
+                os.unlink(path)
+        os.rmdir(idir)
+    return rc, text
+
+
 def _shard_body(n, env, ev):
     """Fills ev and returns True when this shard's run passed on every check it makes itself (the budget reconciles the two shards)."""
     ev["marker"] = _read_marker(env)   # recorded as read; the budget judges it, and a bad marker never fails this shard
@@ -453,21 +482,7 @@ def _shard_body(n, env, ev):
     ev["assigned"] = sorted(t for name in jobs if where[name] == n for t in jobs[name][1])
     ev["launch_order"] = names
     ev["slots"] = min(4, available_cpus())
-    idir = tempfile.mkdtemp(prefix="ci-par-shard-", dir=os.environ.get("TMPDIR") or None)
-    try:
-        idfiles = {}
-        for k, name in enumerate(names):   # one id file per job: the job's ids run by name, one event each
-            idfiles[name] = os.path.join(idir, f"{k}.ids")
-            with open(idfiles[name], "w", encoding="utf-8") as fh:
-                fh.write("".join(t + "\n" for t in jobs[name][1]))
-        cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(ev["slots"]),
-               f"--packed={SHARD_DIR}", *[f"--ids={name}={idfiles[name]}" for name in names], *names]
-        rc, text, _ = run(cmd, os.getcwd())
-    finally:
-        for path in (os.path.join(idir, f"{k}.ids") for k in range(len(names))):
-            if os.path.exists(path):
-                os.unlink(path)
-        os.rmdir(idir)
+    rc, text = _run_packed(names, {name: jobs[name][1] for name in names}, ev["slots"])
     ok = rc == 0
     try:
         records = json.loads(text)
@@ -797,9 +812,107 @@ def shard_leg_problem(path):
     return None
 
 
+def _change_record_problem(r, ids):
+    """Why one job's record fails the change shard's checks, or None when it passes: exit 0; events as [id, outcome] pairs with each of the job's ids
+    once and every outcome ok; and the job's own Ran line counts its ids with none skipped."""
+    if type(r.get("rc")) is not int or r["rc"] != 0:
+        return f"exit {r.get('rc')!r}"
+    events = r.get("events")
+    if not isinstance(events, list) or not all(isinstance(e, list) and len(e) == 2 and all(type(x) is str for x in e) for e in events):
+        return "its events are not [id, outcome] pairs"
+    if sorted(e[0] for e in events) != sorted(ids):
+        return f"its events are not each of its {len(ids)} ids, once"
+    if any(e[1] != "ok" for e in events):
+        return "an outcome is not ok"
+    if type(r.get("out")) is not str or counts(r["out"]) != (len(ids), 0):
+        return f"its Ran line does not show {len(ids)} tests with none skipped"
+    return None
+
+
+def run_change_shard(n):
+    """One half of tests/t3-workflows for the two-pod change check (AGENT-323, decision #6158): leg n of 2, with the public fixtures and without the live
+    notice. Its jobs are shard_jobs and shard_assign's leg n, run through the same packed pool as the GitHub shards, and every job's events are checked.
+    On success it prints one CI-SHARD line, `Ran N tests in S s` and `OK (skipped=0)`, and nothing else at column one. One half alone never passes the suite."""
+    start = time.monotonic()
+    shard = f"{n}/2"
+    detail = ""   # child output, shown indented under a failure
+    try:
+        _public_fixture_env()
+        files = module_ids(SHARD_DIR)
+        discovered = sorted(t for ids in files.values() for t in ids)
+        if len(set(discovered)) != len(discovered):
+            raise ShardFail("a test id is listed more than once")
+        for tid in (CRASH_ID, EXCLUDED_LIVE):
+            if discovered.count(tid) != 1:
+                raise ShardFail(f"{tid} is not listed exactly once")
+        absent = [t for t in PUBLIC_FIXTURE_IDS if t not in discovered]
+        if absent:
+            raise ShardFail(f"public fixture ids are not listed: {absent}")
+        jobs = shard_jobs(files)
+        _, order = shard_assign(jobs)   # assigned on the full listing, before the live notice is taken out
+        if jobs[SHARD_CRASH_JOB][1] != [CRASH_ID] or order[2][0] != SHARD_CRASH_JOB:
+            raise ShardFail("the crash case is not a job of its own, first on shard 2")
+        names = order[n]
+        assigned = sorted(t for name in names for t in jobs[name][1])
+        ids_by_name = {}   # this leg's jobs without the live notice; a job the notice empties is not launched
+        for name in names:
+            kept = [t for t in jobs[name][1] if t != EXCLUDED_LIVE]
+            if kept:
+                ids_by_name[name] = kept
+        run_names = [name for name in names if name in ids_by_name]
+        if not run_names:
+            raise ShardFail("this leg has no tests to run")
+        rc, text = _run_packed(run_names, ids_by_name, min(4, available_cpus()))
+        if rc:
+            detail = text
+            raise ShardFail(f"the packed pool exited {rc}")
+        try:
+            records = json.loads(text)
+        except ValueError:
+            detail = text
+            raise ShardFail("the packed pool's output is not JSON")
+        if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+            detail = text
+            raise ShardFail("the packed pool's output is not a list of records")
+        if not all(type(r.get("suite")) is str for r in records) or sorted(r["suite"] for r in records) != sorted(run_names):
+            raise ShardFail("the packed pool did not give exactly one record for each job it launched")
+        for r in records:
+            problem = _change_record_problem(r, ids_by_name[r["suite"]])
+            if problem:
+                detail = r.get("out") if type(r.get("out")) is str else ""
+                raise ShardFail(f"job {r['suite']}: {problem}")
+        executed = sorted([e[0], e[1]] for r in records for e in r["events"])
+        ran_ids = [e[0] for e in executed]
+        if ran_ids != sorted(t for t in assigned if t != EXCLUDED_LIVE):
+            raise ShardFail("the tests run are not this leg's assigned tests less the live notice, each once")
+        excluded = [EXCLUDED_LIVE] if EXCLUDED_LIVE in assigned else []
+        public = [t for t in ran_ids if t in PUBLIC_FIXTURE_IDS]
+        wall = time.monotonic() - start
+    except Exception as e:   # every failure is reported the same way; _run_packed has already removed its id files
+        reason = str(e) if isinstance(e, ShardFail) else type(e).__name__
+        if not isinstance(e, ShardFail):
+            detail = str(e)
+        if detail:
+            print("\n".join("  " + line for line in detail.splitlines()))
+        print(f"FAILED (change shard {shard}: {reason})")
+        return 1
+    line = {"shard": shard, "discovered": discovered, "assigned": assigned, "executed": executed, "excluded": excluded, "public": public}
+    print("CI-SHARD " + json.dumps(line, separators=(",", ":")))
+    print(f"Ran {len(executed)} tests in {wall:.3f}s")
+    print("OK (skipped=0)")
+    sys.stdout.flush()
+    return 0
+
+
 def main():
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     shard_env = {k: os.environ.pop(k, "") for k in SHARD_ENV}
+    if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment
+        argv = sys.argv[1:]
+        if argv not in (["--change-shard", "1/2", SHARD_DIR], ["--change-shard", "2/2", SHARD_DIR]) or any(shard_env.values()):
+            print("FAILED (--change-shard takes exactly 1/2 or 2/2 and tests/t3-workflows, nothing else)")
+            return 2
+        return run_change_shard(int(argv[1][0]))
     if shard_env["CI_RECONCILE_SHARDS"] == "1":
         return reconcile_shards(shard_env)
     shard = shard_env["CI_WORKFLOW_SHARD"]
