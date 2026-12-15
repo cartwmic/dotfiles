@@ -16,14 +16,25 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "tests/seat-models/fixtures/seat-models.json"
 TS = REPO / "dot_local/share/agent-harness/seats/load-seat-models.ts"
 POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
-# The shipped policy has codex on. DISABLED_POLICY is the same policy with only t3_adapters.codex.enabled set to false, written once into a
-# temp directory outside the repo and removed when the module's tests finish.
-_DISABLED_DIR = tempfile.TemporaryDirectory(prefix="seat-codex-disabled-")
-unittest.addModuleCleanup(_DISABLED_DIR.cleanup)
-DISABLED_POLICY = Path(_DISABLED_DIR.name) / "seats.json"
-_disabled = json.loads(POLICY.read_text(encoding="utf-8"))
-_disabled["t3_adapters"]["codex"]["enabled"] = False
-DISABLED_POLICY.write_text(json.dumps(_disabled), encoding="utf-8")
+# The shipped policy has codex on. DISABLED_POLICY is the same policy with only t3_adapters.codex.enabled set to false. setUpModule
+# writes it into a temp directory outside the repo, and tearDownModule removes that directory. Nothing is created at import time, so a
+# run that imports other test modules first cannot delete the file before these tests use it.
+DISABLED_POLICY = None
+_DISABLED_DIR = None
+
+
+def setUpModule():
+    global DISABLED_POLICY, _DISABLED_DIR
+    _DISABLED_DIR = tempfile.TemporaryDirectory(prefix="seat-codex-disabled-")
+    DISABLED_POLICY = Path(_DISABLED_DIR.name) / "seats.json"
+    disabled = json.loads(POLICY.read_text(encoding="utf-8"))
+    disabled["t3_adapters"]["codex"]["enabled"] = False
+    DISABLED_POLICY.write_text(json.dumps(disabled), encoding="utf-8")
+
+
+def tearDownModule():
+    _DISABLED_DIR.cleanup()
+
 
 DRIVER = """
 import { pathToFileURL } from "node:url";
