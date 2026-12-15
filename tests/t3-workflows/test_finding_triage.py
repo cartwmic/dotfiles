@@ -346,8 +346,16 @@ console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord: recordOf(r.r
 """
 
 
-# The tail of the writer-to-gate case: the record the writer wrote goes to merge-gate at its own path, and a copy with one reason deleted is refused.
-WRITER_GATE_TAIL_JS = r"""
+class WriterRecordThroughMergeGate(unittest.TestCase):
+    """Check 4: the record the writer wrote goes into merge-gate. The owner card carries both reasons, Hold stops the merge,
+    and a record with one reason deleted is refused before any card. The adopt priorRecord reader is not run here."""
+
+    def test_the_writer_record_shows_both_reasons_on_the_card_holds_and_refuses_when_one_reason_is_deleted(self):
+        # The writer and the gate run in one harness, so the gate reads the record the writer wrote at its own path and journal rows.
+        body = TRIAGE_FULL_JS.split("console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord:")[0].replace(
+            "ownerIntent: 'TRIAGE-INTENT'", "ownerIntent: 'TRIAGE-INTENT', bar: 'shared', planeItem: 'PROJ-41'")
+        # The tail of the writer-to-gate case: the record the writer wrote goes to merge-gate at its own path, and a copy with one reason deleted is refused.
+        tail = r"""
 const REC = recordOf(r.result);
 const MISSING = JSON.parse(JSON.stringify(REC));
 MISSING.triage.dispositions[1].reason = '';
@@ -367,17 +375,7 @@ same(approve().length, 0, 'the refused record never reaches an owner card');
 console.log(JSON.stringify({ outcome: r.result.outcome, round: REC.triage.round }));
 });
 """
-
-
-class WriterRecordThroughMergeGate(unittest.TestCase):
-    """Check 4: the record the writer wrote goes into merge-gate. The owner card carries both reasons, Hold stops the merge,
-    and a record with one reason deleted is refused before any card. The adopt priorRecord reader is not run here."""
-
-    def test_the_writer_record_shows_both_reasons_on_the_card_holds_and_refuses_when_one_reason_is_deleted(self):
-        # The writer and the gate run in one harness, so the gate reads the record the writer wrote at its own path and journal rows.
-        body = TRIAGE_FULL_JS.split("console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord:")[0].replace(
-            "ownerIntent: 'TRIAGE-INTENT'", "ownerIntent: 'TRIAGE-INTENT', bar: 'shared', planeItem: 'PROJ-41'")
-        out = run_harness("finding-triage-e2e-writer-gate", body + PRELUDE_JS + WRITER_GATE_TAIL_JS)
+        out = run_harness("finding-triage-e2e-writer-gate", body + PRELUDE_JS + tail)
         self.assertEqual(out["outcome"], "completed")
         self.assertEqual(out["round"], 1)
 
