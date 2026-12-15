@@ -866,7 +866,7 @@ async function endCancelled(payload: { name: string; planeItem?: string; notifyT
 
 /** Signed off at sign-off: `vouch verify --json` exits 0 and its `sign_off` is true (a passed file, or one the owner waived). A lowered file is not signed off. */
 async function verifyVouchSignOff(file: string): Promise<boolean> {
-  return vouchSignOff(vouchBin(), file);
+  return vouchSignOff(runCommand, vouchBin(), file);
 }
 
 /** How bad one target's code is when targets are combined: a local failure (2, 3 or any unknown code) beats unread (1), which beats an outage (4), which beats clean (0). A local failure is never hidden behind an outage. */

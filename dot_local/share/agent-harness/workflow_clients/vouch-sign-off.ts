@@ -1,9 +1,12 @@
-// The one reader of vouch's sign-off answer for the workflows (imported by dot_t3/workflows/change.ts and merge-gate.ts).
+// The one reader of vouch's sign-off answer for the workflows (imported by dot_t3/workflows/change.ts, merge-gate.ts and vouch.ts).
 // It asks `vouch verify --json FILE` and reads `sign_off`, and nothing else: no text of vouch's output is compared.
-// Only `export`s, and only node: and sibling imports, so the workflow loader and the tests can both load it.
-import { runCommand } from "../agent_check/intent-check.ts";
+// No imports: the caller passes its runCommand in, as makeAskOwner does, because the workflow loader cannot resolve a helper importing a sibling by path.
+// Only `export function`s (never `export async function`), as the loader reads them: each returns a Promise built with .then.
 
-/** What the owner's waiver looks like in a refusal: the command, and the rule that the same intent file stays. Only `export function`s, as the workflow loader reads them. */
+/** The shape of runCommand's result that this reader uses. */
+type RunCommand = (bin: string, args: string[], opts: { timeout: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+
+/** What the owner's waiver looks like in a refusal: the command, and the rule that the same intent file stays. */
 export function waiveHint(): string {
   return 'If the owner waived the findings, run vouch waive FILE --by owner --decision <ask-id> --reason "..." and keep the same ownerIntentFile; do not switch to inline ownerIntent.';
 }
@@ -18,21 +21,21 @@ export interface VouchVerify {
 }
 
 /** Run `vouch verify --json FILE` and read its answer. Stdout and stderr stay apart: stdout is parsed, stderr carries hints. */
-export async function vouchVerify(bin: string, file: string): Promise<VouchVerify> {
-  const v = await runCommand(bin, ["verify", "--json", file], { timeout: 60_000 });
-  let json: Record<string, unknown> | null = null;
-  try {
-    const parsed: unknown = JSON.parse(v.stdout);
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) json = parsed as Record<string, unknown>;
-  } catch {
-    json = null;
-  }
-  const detail = (json === null ? `${v.stderr}${v.stdout}` : v.stderr).trim().slice(0, 300);
-  return { code: v.code, json, detail };
+export function vouchVerify(run: RunCommand, bin: string, file: string): Promise<VouchVerify> {
+  return run(bin, ["verify", "--json", file], { timeout: 60_000 }).then((v) => {
+    let json: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = JSON.parse(v.stdout);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) json = parsed as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    const detail = (json === null ? `${v.stderr}${v.stdout}` : v.stderr).trim().slice(0, 300);
+    return { code: v.code, json, detail };
+  });
 }
 
 /** True only when vouch exits 0, prints one JSON object for this file, and that object says `sign_off` is true. */
-export async function vouchSignOff(bin: string, file: string): Promise<boolean> {
-  const v = await vouchVerify(bin, file);
-  return v.code === 0 && v.json !== null && v.json.sign_off === true && v.json.file === file;
+export function vouchSignOff(run: RunCommand, bin: string, file: string): Promise<boolean> {
+  return vouchVerify(run, bin, file).then((v) => v.code === 0 && v.json !== null && v.json.sign_off === true && v.json.file === file);
 }

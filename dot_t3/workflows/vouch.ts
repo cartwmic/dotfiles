@@ -938,7 +938,7 @@ workflow(
             }
           }
           // One `vouch verify --json` answer: the same records the pass is decided on. Its `sign_off` is the sign-off rule; a lowered file is exit 0 and not a sign-off.
-          const vv = yield* Effect.promise(() => vouchVerify(vouchBin(), file));
+          const vv = yield* Effect.promise(() => vouchVerify(runCommand, vouchBin(), file));
           const json = vv.json;
           const failedSeen = Array.isArray(json?.failed) ? (json?.failed as string[]) : [];
           const lackingSeen = Array.isArray(json?.lacking) ? (json?.lacking as string[]) : [];

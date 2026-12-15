@@ -1314,7 +1314,7 @@ workflow(
               return fail(`intent file missing: ${file}`);
             }
             if (!record.intentSha || sha256Text(text) !== record.intentSha) return fail("intent file changed since the change run (digest differs from the record)");
-            if (!(await vouchSignOff(vouchBin(), file))) return fail(`intent file is not vouched at sign-off. ${waiveHint()}`);
+            if (!(await vouchSignOff(runCommand, vouchBin(), file))) return fail(`intent file is not vouched at sign-off. ${waiveHint()}`);
           }
           // An ordinary record's inline intent is bound to its journal row here. Kit runs, signed files and real adoptions return no text and keep their own paths.
           if (!kit && !file && !record.intentSha) {
