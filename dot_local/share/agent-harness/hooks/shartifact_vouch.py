@@ -9,7 +9,7 @@ The rule
     Over-matching is accepted: a false block costs one `[DRAFT]` tag, and every denial is logged for the false-block review.
   - An artifact is a draft when its title carries `[DRAFT]` or starts with `Draft:`. Draft is the only bypass.
   - A sign-off-class, non-draft artifact must have, as its content, a first line `<!-- vouched-file: /abs/path -->` and then exactly the bytes of that file;
-    and `vouch verify <path>` must print exactly `<path>: passed at level sign-off` (exit 0). "Let out at a lowered level" is not a pass. The path is expanded (`~/`) before the
+    and `vouch verify --json <path>` must exit 0 and report `sign_off` true (the one sign-off rule vouch states). A file let out at a lowered level, or with a failed check, is not signed off. The path is expanded (`~/`) before the
     call and before the comparison, because `vouch verify` echoes its argument verbatim.
   - A vouch record belongs to the file's bytes (vouch_disk.py hashes them), so the equality of content and file bytes is what binds the published text to the vouched one.
 
@@ -37,7 +37,7 @@ DEFAULT_API = "https://shartifacts.internal.cartwmic.com/api/artifacts"
 SIGN_OFF_CLASS = re.compile(r"\b(closeouts?|sign-?offs?|audits?|reports?|plans?|intents?|design docs?|design documents?|vouched)\b", re.IGNORECASE)
 DRAFT = re.compile(r"\[draft\]|^\s*draft\s*:", re.IGNORECASE)
 MARKER = re.compile(r"^<!-- vouched-file: (\S.*?) -->$")
-PASS_WORDS = "%s: passed at level sign-off"
+# The sign-off answer is read from `vouch verify --json` (`sign_off`), never from its text.
 KILL_SWITCH = ".config/agent-harness/disable-shartifact-vouch"
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # A shartifacts link in a reply: /view/<id>, /a/<id> and /preview/<id> are all the same artifact.
@@ -112,17 +112,23 @@ def with_marker(path, file_bytes):
 
 
 def vouch_verify(path, budget=None):
-    """True only for exit 0 and exactly `<path>: passed at level sign-off`. Unreadable (never a pass) on a missing binary, a timeout or a crash."""
+    """True only for exit 0 and `sign_off` true in `vouch verify --json` for this path. Unreadable (never a pass) on a missing binary, a timeout or a crash."""
     binary = vouch_bin()
     if not os.access(binary, os.X_OK):
         raise Unreadable("vouch is not installed at %s, so the document cannot be checked" % binary)
     try:
-        done = subprocess.run([binary, "verify", path], capture_output=True, text=True, timeout=budget or timeout_s(), stdin=subprocess.DEVNULL)
+        done = subprocess.run([binary, "verify", "--json", path], capture_output=True, text=True, timeout=budget or timeout_s(), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise Unreadable("`vouch verify` did not answer in time")
     except OSError as exc:
         raise Unreadable("`vouch verify` could not be run (%s)" % type(exc).__name__)
-    return done.returncode == 0 and done.stdout.strip() == PASS_WORDS % path
+    if done.returncode != 0:
+        return False
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError:
+        return False
+    return isinstance(answer, dict) and answer.get("sign_off") is True and answer.get("file") == path
 
 
 def check_file(path, budget=None, raise_unreadable=False):
@@ -138,7 +144,7 @@ def check_file(path, budget=None, raise_unreadable=False):
             raise
         return False, str(exc)
     if not passed:
-        return False, "`vouch verify %s` did not print `passed at level sign-off`: run `vouch add %s --level sign-off` and the three checks first" % (path, path)
+        return False, "`vouch verify --json %s` does not report sign_off: run `vouch add %s --level sign-off` and the three checks first, or ask the owner to waive the findings (`vouch waive`)" % (path, path)
     return True, "vouched"
 
 

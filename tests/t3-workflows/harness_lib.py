@@ -622,7 +622,9 @@ fs.writeFileSync(vouchMode, 'ok');
 const setVouch = (mode) => fs.writeFileSync(vouchMode, mode);
 const vouchCalls = () => (fs.existsSync(vouchCallsFile) ? fs.readFileSync(vouchCallsFile, 'utf8').trim().split('\n') : []);
 const vouchBinFake = fakeBin('vouch', [
-  `echo "$*" >> '${vouchCallsFile}'`, `mode=$(cat '${vouchMode}')`, `[ "$1" = verify ] || exit 2`,
+  `echo "$*" | sed 's/ --json//' >> '${vouchCallsFile}'`, `mode=$(cat '${vouchMode}')`, `[ "$1" = verify ] || exit 2`,
+  `file=""; json=""; for a in "$@"; do file="$a"; [ "$a" = --json ] && json=1; done`,
+  `if [ -n "$json" ]; then case "$mode" in ok) printf '{"file":"%s","state":"passed","level":"sign-off","failed":[],"lacking":[],"sign_off":true}\\n' "$file"; exit 0;; lowered) printf '{"file":"%s","state":"lowered","level":"read-only","failed":[],"lacking":[],"sign_off":false}\\n' "$file"; exit 0;; answer) printf '{"file":"%s","state":"passed","level":"answer","failed":[],"lacking":[],"sign_off":false}\\n' "$file"; exit 0;; esac; printf '{"file":"%s","state":"failed","level":"sign-off","failed":[],"lacking":[],"sign_off":false}\\n' "$file"; exit 1; fi`,
   `case "$mode" in ok) echo "$2: passed at level sign-off"; exit 0;; lowered) echo "$2: let out at a lowered level read-only (from sign-off) by x: y"; exit 0;; answer) echo "$2: passed at level answer"; exit 0;; esac`,
   `echo "vouch: not passed" >&2; exit 1`,
 ].join('\n'));
@@ -1373,9 +1375,17 @@ function _wrappedExecFile(bin, args, opts, cb) {
     if (bin === vouchBinFake) {
       if (!_inprocState.vouch) { _inprocState.vouch = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => {
-        fs.appendFileSync(vouchCallsFile, args.join(' ') + '\n');
+        fs.appendFileSync(vouchCallsFile, args.filter((a) => a !== '--json').join(' ') + '\n');
         const mode = fs.readFileSync(vouchMode, 'utf8').trim();
         if (args[0] !== 'verify') return { code: 2, stdout: '', stderr: '' };
+        if (args.includes('--json')) {
+          const file = args[args.length - 1];
+          const answer = (state, level, signOff, code) => ({ code, stdout: JSON.stringify({ file, state, level, failed: [], lacking: [], sign_off: signOff }) + '\n', stderr: '' });
+          if (mode === 'ok') return answer('passed', 'sign-off', true, 0);
+          if (mode === 'lowered') return answer('lowered', 'read-only', false, 0);
+          if (mode === 'answer') return answer('passed', 'answer', false, 0);
+          return { ...answer('failed', 'sign-off', false, 1), stderr: 'vouch: not passed\n' };
+        }
         if (mode === 'ok') return { code: 0, stdout: `${args[1]}: passed at level sign-off\n`, stderr: '' };
         if (mode === 'lowered') return { code: 0, stdout: `${args[1]}: let out at a lowered level read-only (from sign-off) by x: y\n`, stderr: '' };
         if (mode === 'answer') return { code: 0, stdout: `${args[1]}: passed at level answer\n`, stderr: '' };
