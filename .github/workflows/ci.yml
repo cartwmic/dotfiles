@@ -497,8 +497,8 @@ jobs:
   suite-time-budget:
     name: ${{ github.event_name == 'pull_request' && 'suite-time-budget (main and manual runs)' || 'ci-time-budget' }}
     runs-on: ubuntu-latest
-    needs: [plan, tests]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
+    needs: tests
+    if: ${{ !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'failure') }}
     timeout-minutes: 5
     steps:
       - name: "ci-time-budget: tests/t3-workflows under 120 s (blocking on cartwmic/dotfiles)"
