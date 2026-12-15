@@ -11,6 +11,9 @@ name: CI
 # A push to main and a manual run both run `tests`, `release-pins` and `mise-tests`. Job `plan` (reuse of a pull_request run on a push to main) asks on a push and nothing on a manual run.
 # The macOS job has no path filter: a path list goes stale.
 # `~/.local/bin/ci-main-status` (source: dot_local/bin/executable_ci-main-status) reads the main runs.
+# THE BUDGET (AGENT-323): job `suite-time-budget` (named `ci-time-budget`) is the one required timer. On a push to main and on a manual run it fails unless job `tests`
+# succeeded with no failure and the workflow suite (tests/t3-workflows, the unrounded span from scripts/ci-par.py) took under 120 s. On a pull request the timer is
+# job `ci-time-budget` (named `fast-time-budget`), advisory, and no job uses either reserved name there. Branch protection requires only `fast` and `merge-gate/passed`.
 
 # FAST ON EVERY PULL REQUEST, FULL SUITE ON EVERY PUSH TO MAIN AND BY HAND. A pull request runs job `fast`, job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes) and job `reached-lines` (a note that never blocks a merge; see its comment), in parallel. `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
 # agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites). The whole suite runs on every push to main, and it stays off pull requests: it is slow, so it
@@ -177,7 +180,7 @@ jobs:
   # is skipped on every pull request, so this is the part of it a pull request gets: one run of the tests that name each changed script, on a copy that records which
   # lines ran, and a note (a warning on the changed line, and the run's summary) for each added statement none of them ran. It does not fail the job: on 16 past
   # pull requests a failing version stopped about half of those it could judge. A builder or a reviewer of a fix round runs it with --strict, which fails.
-  # It has its own job, beside `fast`, because one run took 129 s and made `fast` 204 s, over the 120 s budget `ci-time-budget` checks (dotfiles#1561). It is not a required check
+  # It has its own job, beside `fast`, because one run took 129 s and made `fast` 204 s, over the 120 s budget `fast-time-budget` checks (dotfiles#1561). It is not a required check
   # (required checks remain `fast` and `merge-gate/passed`): `continue-on-error` keeps the run green, and the name is in ADVISORY_CHECKS in dot_t3/workflows/merge-gate.ts and
   # dot_local/share/agent-harness/hooks/pr_plane_key.py, so a failed or slow `reached-lines` check never blocks a merge. The way back: delete this job.
   reached-lines:
@@ -226,15 +229,17 @@ jobs:
           path: ${{ runner.temp }}/state/check-untested-hunks/log.jsonl
           if-no-files-found: warn
 
-  # Non-blocking 2-minute CI time budget check for pull requests: fails (goes red) when `fast` exceeds 120 s so regressions are visible
-  # without blocking merges (not a required branch-protection check; required checks remain `fast` and `merge-gate/passed`).
+  # The advisory fast timer on pull requests. Its key stays `ci-time-budget`, its name is `fast-time-budget`. It goes red when `fast` exceeds 120 s, so a regression
+  # is visible, and it never blocks a merge (not a required branch-protection check; required checks remain `fast` and `merge-gate/passed`). It is not the required
+  # budget: that is job `suite-time-budget`, on a push to main and a manual run.
   ci-time-budget:
+    name: fast-time-budget
     if: ${{ github.event_name == 'pull_request' }}
     needs: fast
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: "CI time budget: fail when fast build-and-test exceeds 120s (non-blocking)"
+      - name: "fast-time-budget: advisory fast timer, fails when fast build-and-test exceeds 120s"
         env:
           ELAPSED_S: ${{ needs.fast.outputs.elapsed_s }}
           BUDGET_S: "120"
@@ -242,19 +247,19 @@ jobs:
           set -euo pipefail
           case "$ELAPSED_S" in
             ""|*[!0-9]*)
-              echo "ci-time-budget: ERROR — invalid elapsed_s='$ELAPSED_S'" >&2
+              echo "fast-time-budget: ERROR — invalid elapsed_s='$ELAPSED_S'" >&2
               exit 1
               ;;
           esac
           if [ "$ELAPSED_S" -gt "$BUDGET_S" ]; then
             over=$((ELAPSED_S - BUDGET_S))
-            msg="ci-time-budget: FAIL — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, over by ${over}s)"
+            msg="fast-time-budget: FAIL — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, over by ${over}s)"
             echo "$msg" >&2
             echo "$msg" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           headroom=$((BUDGET_S - ELAPSED_S))
-          msg="ci-time-budget: OK — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, ${headroom}s headroom)"
+          msg="fast-time-budget: OK — fast build-and-test took ${ELAPSED_S}s (budget ${BUDGET_S}s, ${headroom}s headroom)"
           echo "$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
@@ -332,10 +337,16 @@ jobs:
 
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
+  # On a pull request this job is skipped and shown as `tests (main and manual runs)`, so no pull request run carries the name `tests`. Its span is read by job `suite-time-budget`.
   tests:
+    name: ${{ github.event_name == 'pull_request' && 'tests (main and manual runs)' || 'tests' }}
     runs-on: ubuntu-latest
     needs: plan
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
+    outputs:
+      span_seconds: ${{ steps.workflow_span.outputs.seconds }}
+      span_ran: ${{ steps.workflow_span.outputs.ran }}
+      span_failed: ${{ steps.workflow_span.outputs.failed }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -383,6 +394,8 @@ jobs:
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
+        env:
+          CI_WORKFLOW_SPAN_FILE: ${{ runner.temp }}/workflow-span.json # scripts/ci-par.py writes the tests/t3-workflows span here (full mode only)
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
       # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
       - name: Stop the full-suite timer
@@ -397,6 +410,31 @@ jobs:
             *) echo "seconds=$(( $(date +%s) - STARTED ))" >> "$GITHUB_OUTPUT" ;;
           esac
           if [ "${JOB_STATUS:-}" = failure ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
+      # The unrounded span of tests/t3-workflows, from CI_WORKFLOW_SPAN_FILE. It becomes the job outputs that job `suite-time-budget` reads. A missing or invalid file
+      # writes no output and exits 0, so the budget then fails as "no valid measurement" and this step never turns the suite red by itself.
+      - name: "Read the workflow-span measurement (for job suite-time-budget)"
+        id: workflow_span
+        if: ${{ !cancelled() }}
+        env:
+          SPAN_FILE: ${{ runner.temp }}/workflow-span.json
+        run: |
+          python3 - <<'PY'
+          import json, math, os
+          try:
+              with open(os.environ["SPAN_FILE"], encoding="utf-8") as f:
+                  span = json.load(f)
+              seconds, ran, failed = span["seconds"], span["ran"], span["failed"]
+              if type(seconds) is not float or not math.isfinite(seconds):
+                  raise ValueError("seconds")
+              if type(ran) is not int or type(failed) is not bool:
+                  raise ValueError("ran or failed")
+          except (OSError, ValueError, KeyError, TypeError):
+              raise SystemExit(0)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"seconds={seconds!r}\n")
+              out.write(f"ran={ran}\n")
+              out.write("failed=" + ("true" if failed else "false") + "\n")
+          PY
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
@@ -451,11 +489,55 @@ jobs:
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
+  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless job `tests` succeeded, with no failure, and the workflow suite
+  # (tests/t3-workflows, the unrounded span from scripts/ci-par.py) took more than 0 s and under 120 s. On a pull request it is skipped and named
+  # `suite-time-budget (main and manual runs)`. Branch protection requires only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires this
+  # check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts and dot_local/share/agent-harness/hooks/pr_plane_key.py).
+  # The way back: delete this job, drop both names from those two readers, or `git revert` the merge commit.
+  suite-time-budget:
+    name: ${{ github.event_name == 'pull_request' && 'suite-time-budget (main and manual runs)' || 'ci-time-budget' }}
+    runs-on: ubuntu-latest
+    needs: tests
+    if: ${{ !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'failure') }}
+    timeout-minutes: 5
+    steps:
+      - name: "ci-time-budget: tests/t3-workflows under 120 s (blocking on cartwmic/dotfiles)"
+        env:
+          TESTS_RESULT: ${{ needs.tests.result }}
+          SPAN_S: ${{ needs.tests.outputs.span_seconds }}
+          SPAN_RAN: ${{ needs.tests.outputs.span_ran }}
+          SPAN_FAILED: ${{ needs.tests.outputs.span_failed }}
+        run: |
+          python3 - <<'PY'
+          import math, os, sys
+          result = os.environ.get("TESTS_RESULT", "")
+          raw = os.environ.get("SPAN_S", "")
+          ran = os.environ.get("SPAN_RAN", "")
+          failed = os.environ.get("SPAN_FAILED", "")
+          try:
+              seconds = float(raw)
+          except ValueError:
+              seconds = float("nan")
+          if result != "success":
+              verdict = "FAIL - tests " + (result or "missing")
+          elif failed != "false" or not ran.isdigit() or int(ran) <= 0 or not math.isfinite(seconds) or seconds <= 0:
+              verdict = "FAIL - no valid measurement"
+          elif seconds >= 120:
+              verdict = f"FAIL - overrun {raw} s >= 120 s"
+          else:
+              verdict = f"OK - tests/t3-workflows took {raw} s (budget 120 s)"
+          line = "ci-time-budget: " + verdict
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(line + "\n")
+          sys.exit(0 if verdict.startswith("OK") else 1)
+          PY
+
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.
   # On a pull request it judges only the pins the PR changes (against the merge base) and fails one set to anything but the latest release.
   # On main a lagging pin opens or updates one `pin-lag` issue and closes it when the pins match, and the run stays green; a manual run
-  # on another branch changes nothing. Branch protection requires `tests` and `mise-tests`, not this job.
+  # on another branch changes nothing. Branch protection requires `fast` and `merge-gate/passed`, not this job.
   release-pins:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest

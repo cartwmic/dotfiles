@@ -132,6 +132,23 @@ def gh_json(args, fields):
     return data
 
 
+def gh_check_pages(args, sha):
+    """Every page of the head's check runs, all attempts (filter=all), as `gh api --paginate --slurp` answers them. Same binary and timeout as gh_json. A list that cannot be read refuses as ambiguous: the check does not pass on a list nobody read."""
+    gh = os.environ.get("PR_BODY_CHECK_GH") or "gh"
+    cmd = [gh, "api", "--paginate", "--slurp", "repos/%s/commits/%s/check-runs?filter=all&per_page=100" % (BUDGET_REPO, sha)]
+    prefix = "PR #%s head: %s (the head's check list was not read: " % (args["pr"], text_for("ambiguous"))
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refuse("head-runs", prefix + "%s)" % type(exc).__name__)
+    if done.returncode != 0:
+        raise Refuse("head-runs", prefix + "gh api exit %d)" % done.returncode)
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise Refuse("head-runs", prefix + "not JSON)")
+
+
 def read_body(args, pr_facts):
     if args["body_file"]:
         if args["body_file"] == "-":
@@ -290,14 +307,152 @@ def degraded(args):
 
 
 ADVISORY_CHECKS = frozenset({"ci-time-budget", "reached-lines"})
+# The budget repo (AGENT-323): its PR timer is advisory under the new name, and its own names are read by required_budget only.
+BUDGET_REPO = "cartwmic/dotfiles"
+BUDGET_REPO_ADVISORY_CHECKS = frozenset({"fast-time-budget", "reached-lines"})
+RESERVED_CHECKS = frozenset({"ci-time-budget", "tests"})
+RUN_URL = re.compile(r"^https://github\.com/cartwmic/dotfiles/actions/runs/(\d+)/job/\d+", re.IGNORECASE)
+REMEDY = ("gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. "
+          "Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.")
+# Byte-identical to dot_t3/workflows/merge-gate.ts BUDGET_TEXT; `<run-id>` is filled only with a run id parsed from a detailsUrl.
+BUDGET_TEXT = {
+    "missing": "No full CI. " + REMEDY,
+    "ambiguous": "Ambiguous. " + REMEDY,
+    "budget-absent": "No budget. " + REMEDY,
+    "running": "full CI is still running (run <run-id>). Do not dispatch again. gh run watch <run-id> --exit-status --interval 60, then retry the merge.",
+    "queued": "full CI is queued. Do not dispatch again. gh run list -w ci.yml -e workflow_dispatch -c <sha>, then gh run watch <id> --exit-status --interval 60, then retry the merge.",
+    "failed": "full CI failed in run <run-id>; never dispatch on this head again. Why: gh run view <run-id> --log-failed. Fix (overrun = speed defect), commit, git fetch origin && git merge origin/main && git push, then gh workflow run ci.yml --ref <branch> once.",
+    "failed-no-run": "full CI failed; never dispatch on this head again. Find the run: gh run list -w ci.yml -e workflow_dispatch -c <sha>. Why: gh run view <id> --log-failed. Fix, commit, git fetch origin && git merge origin/main && git push, then gh workflow run ci.yml --ref <branch> once.",
+}
+
+
+def check_name(entry):
+    context = entry.get("context")
+    return str(context if context is not None else entry.get("name", ""))
+
+
+def is_status(entry):
+    return "state" in entry or "context" in entry or entry.get("__typename") == "StatusContext"
+
+
+def run_id(entry):
+    match = RUN_URL.match(str(entry.get("detailsUrl") or ""))
+    return match.group(1) if match else None
+
+
+def conclusion(entry):
+    return str(entry.get("conclusion") or "").upper()
+
+
+def text_for(key, run=""):
+    return BUDGET_TEXT[key].replace("<run-id>", run)
+
+
+def required_budget(rollup):
+    """The budget repo's same-run pair (AGENT-323), the same causes and texts as merge-gate.ts requiredBudget. Returns (state, kind, run id, detail); one read, so no waiting."""
+    reserved = [e for e in rollup if isinstance(e, dict) and check_name(e) in RESERVED_CHECKS]
+    if any(is_status(e) for e in reserved):
+        return ("refuse", "ambiguous", None, text_for("ambiguous"))
+    open_runs = [e for e in reserved if str(e.get("status") or "").upper() != "COMPLETED"]
+    if open_runs:
+        rid = run_id(open_runs[0])
+        return ("pending", "running", rid, text_for("running", rid)) if rid else ("pending", "queued", None, text_for("queued"))
+    budgets = [e for e in reserved if check_name(e) == "ci-time-budget"]
+    tests = [e for e in reserved if check_name(e) == "tests"]
+    if len(budgets) > 1 or len(tests) > 1:
+        return ("refuse", "ambiguous", None, text_for("ambiguous"))
+    if not budgets:
+        if not tests:
+            return ("refuse", "missing", None, text_for("missing"))
+        only = tests[0]
+        if conclusion(only) == "SUCCESS":
+            return ("pending", "budget-absent", run_id(only), text_for("budget-absent"))
+        if conclusion(only) == "SKIPPED":
+            return ("refuse", "missing", None, text_for("missing"))
+        rid = run_id(only)
+        return ("refuse", "failed", rid, text_for("failed", rid)) if rid else ("refuse", "failed-no-run", None, text_for("failed-no-run"))
+    budget_run = run_id(budgets[0])
+    if not budget_run:
+        return ("refuse", "ambiguous", None, text_for("ambiguous"))
+    if not tests:
+        return ("refuse", "missing", None, text_for("missing"))
+    tests_run = run_id(tests[0])
+    if not tests_run or tests_run != budget_run:
+        return ("refuse", "ambiguous", None, text_for("ambiguous"))
+    if conclusion(tests[0]) == "SKIPPED":
+        return ("refuse", "missing", None, text_for("missing"))
+    if conclusion(tests[0]) != "SUCCESS":
+        return ("refuse", "failed", budget_run, text_for("failed", budget_run))
+    if conclusion(budgets[0]) == "SKIPPED":
+        return ("refuse", "missing", None, text_for("missing"))
+    if conclusion(budgets[0]) != "SUCCESS":
+        return ("refuse", "failed", budget_run, text_for("failed", budget_run))
+    return ("ok", "ok", budget_run, "full CI passed in run %s" % budget_run)
+
+
+HEX_HEAD = re.compile(r"[0-9a-f]+")
+
+
+def ambiguous_budget():
+    return ("refuse", "ambiguous", None, text_for("ambiguous"))
+
+
+def budget_from_checks(rollup, pages, head):
+    """The same-run pair from the PR head's own check list (AGENT-323, dotfiles only), the same rule as merge-gate.ts budgetFromChecks. `pages` is every page of
+    `gh api --paginate --slurp .../commits/<head>/check-runs?filter=all&per_page=100`. The summary keeps its reserved StatusContexts only, so no result counts twice.
+    A bad head, page, run or field refuses as ambiguous. Then required_budget reads the rows unchanged."""
+    if not isinstance(head, str) or not HEX_HEAD.fullmatch(head):
+        return ambiguous_budget()
+    if not isinstance(pages, list) or not pages:
+        return ambiguous_budget()
+    runs, total = [], None
+    for page in pages:
+        if not isinstance(page, dict):
+            return ambiguous_budget()
+        count = page.get("total_count")
+        if type(count) is not int or count < 0:
+            return ambiguous_budget()
+        if total is None:
+            total = count
+        elif count != total:
+            return ambiguous_budget()
+        listed = page.get("check_runs")
+        if not isinstance(listed, list):
+            return ambiguous_budget()
+        runs.extend(listed)
+    if len(runs) != total:
+        return ambiguous_budget()
+    mapped = []
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("name"), str) or run.get("head_sha") != head:
+            return ambiguous_budget()
+        if run["name"] not in RESERVED_CHECKS:
+            continue
+        status, concl, url = run.get("status"), run.get("conclusion"), run.get("details_url")
+        if not isinstance(status, str) or (concl is not None and not isinstance(concl, str)) or (url is not None and not isinstance(url, str)):
+            return ambiguous_budget()
+        mapped.append({"name": run["name"], "status": status.upper(), "conclusion": (concl or "").upper(), "detailsUrl": url or ""})
+    summary = [e for e in (rollup if isinstance(rollup, list) else []) if isinstance(e, dict) and check_name(e) in RESERVED_CHECKS and is_status(e)]
+    return required_budget(mapped + summary)
 
 
 def head_runs(args):
     """The PR head's own check runs must exist and be done and green: nothing else looks at them without the coordinator."""
-    rollup = gh_json(args, "statusCheckRollup,headRefOid").get("statusCheckRollup")
+    data = gh_json(args, "statusCheckRollup,headRefOid")
+    rollup = data.get("statusCheckRollup")
     if not isinstance(rollup, list) or not rollup:
         raise Refuse("head-runs", "PR #%s has no check runs on its head: a merge needs the head's own CI, and the coordinator's head-runs rule is not here to say otherwise" % args["pr"])
-    non_advisory = [e for e in rollup if not (isinstance(e, dict) and (e.get("name") in ADVISORY_CHECKS or e.get("context") in ADVISORY_CHECKS))]
+    on_budget_repo = str(args.get("repo") or "").lower() == BUDGET_REPO
+    if on_budget_repo:
+        head = data.get("headRefOid")
+        pages = gh_check_pages(args, head) if isinstance(head, str) and HEX_HEAD.fullmatch(head) else None
+        state, _kind, _run, detail = budget_from_checks(rollup, pages, head)
+        if state != "ok":
+            raise Refuse("head-runs", "PR #%s head: %s" % (args["pr"], detail))
+    advisory = BUDGET_REPO_ADVISORY_CHECKS if on_budget_repo else ADVISORY_CHECKS
+    non_advisory = [e for e in rollup if not (isinstance(e, dict) and (e.get("name") in advisory or e.get("context") in advisory))]
+    if on_budget_repo:
+        non_advisory = [e for e in non_advisory if not (isinstance(e, dict) and check_name(e) in RESERVED_CHECKS)]
     if not non_advisory:
         raise Refuse("head-runs", "PR #%s has no non-advisory check runs on its head: a merge needs the head's own CI" % args["pr"])
     bad = []
