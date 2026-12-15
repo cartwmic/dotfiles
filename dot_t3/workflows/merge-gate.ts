@@ -406,6 +406,75 @@ const envMs = (name: string, fallback: number): number => {
   return process.env[name] !== undefined && Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+
+// Ordinary inline intent. The writer keeps `approvedIntentText` and `approvedIntentSha` on the record and logs `intent_sha` on its change-record written row. The refusals below are fixed text: no intent, digest, path or patch is ever in them.
+const INLINE_FIELDS_MISSING = "inline intent fields missing";
+const INLINE_NO_JOURNAL = "no written journal row matches this record's run, path, head and intent digest";
+const INLINE_DIGEST = "inline intent digest differs from the record";
+const INLINE_CONFLICT = "intentText conflicts with the approved inline intent";
+
+/** A value counts as present unless it is missing, null or a blank string. Any other type counts too, so a wrong-typed value cannot hide a promise. */
+const isPresent = (v: unknown) => v !== undefined && v !== null && !(typeof v === "string" && /^\s*$/.test(v));
+
+/** The change-record written rows of the workflow log, in file order. Undefined when the log cannot be read. */
+function changeRecordWrittenRows(logPath: string): Array<Record<string, any>> | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(logPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const rows: Array<Record<string, any>> = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const row = JSON.parse(line) as Record<string, any>;
+      if (row.workflow === "change" && row.stage === "change-record" && row.outcome === "written") rows.push(row);
+    } catch {
+      // a half-written line
+    }
+  }
+  return rows;
+}
+
+/** The real path of a file, or undefined when it cannot be resolved. One unresolvable row never makes the whole log unreadable. */
+function realPathOf(p: unknown): string | undefined {
+  if (typeof p !== "string" || !p) return undefined;
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Checks the inline intent of an ordinary change record against its journal and returns the verified text. Read-only; the only read is the workflow log.
+ * `{ ok: true, text: "" }` means not applicable: a signed file, a record with no promised inline intent, or a real adoption that has its own adopt row. Those keep their existing paths.
+ * A promised inline intent must bind to the latest written row at the record's real path and head: same run name, the same intent digest, and no conflicting intentText. Otherwise it is refused with one of the fixed reasons above.
+ */
+export function verifyOrdinaryInlineIntent(record: Record<string, any>, recordFile: string, logPath: string = workflowLogPath()): { ok: true; text: string } | { ok: false; reason: string } {
+  // A signed file keeps its own proof: the intent file and its digest.
+  if (!isBlank(record.intentFile) || !isBlank(record.intentSha)) return { ok: true, text: "" };
+  const head = String(record.head ?? "").toLowerCase();
+  const rows = changeRecordWrittenRows(logPath);
+  const atHead = head && rows ? rows.filter((row) => String(row.head ?? "").toLowerCase() === head) : [];
+  const wanted = realPathOf(recordFile);
+  const own = wanted === undefined ? undefined : atHead.filter((row) => realPathOf(row.path) === wanted).pop();
+  const ordinary = (row: Record<string, any>) => !isBlank(row.intent_sha) && !("intent_approved_by" in row);
+  const promised = isPresent(record.approvedIntentText) || isPresent(record.approvedIntentSha) || (own ? ordinary(own) : atHead.some(ordinary));
+  if (!promised) return { ok: true, text: "" };
+  // A real adoption: its own adopt row at this path and head, and an inherited intent. Its existing check-plan path stays as it is.
+  if (record.reviewSource?.kind === "adopt" && !isBlank(record.intentText) && own && "intent_approved_by" in own) return { ok: true, text: "" };
+  const text = record.approvedIntentText;
+  const sha = record.approvedIntentSha;
+  if (isBlank(text) || isBlank(sha)) return { ok: false, reason: INLINE_FIELDS_MISSING };
+  if (!own || !ordinary(own)) return { ok: false, reason: INLINE_NO_JOURNAL };
+  if (isBlank(record.name) || typeof own.run !== "string" || record.name !== own.run) return { ok: false, reason: INLINE_NO_JOURNAL };
+  if (sha !== own.intent_sha) return { ok: false, reason: INLINE_NO_JOURNAL };
+  if (sha256Text(text) !== sha) return { ok: false, reason: INLINE_DIGEST };
+  if (isPresent(record.intentText) && record.intentText !== text) return { ok: false, reason: INLINE_CONFLICT };
+  return { ok: true, text };
+}
 const vouchBin = () => process.env.MERGE_GATE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
 const commentSyncBin = () => process.env.MERGE_GATE_COMMENT_SYNC_BIN || path.join(os.homedir(), ".local/bin/comment-sync");
 
@@ -798,6 +867,7 @@ workflow(
 
     // The record `change` wrote: the proof that this PR's head went through intent, dual review and the dropped-asks check-in. No record, or a record for another head, blocks (both bars).
     // The intent file is read here and checked against the sha the record holds and against `vouch verify` at sign-off, so an edit after the run is caught.
+    // An ordinary record's inline intent is bound to its written journal row at the record's real path and head, and that text is what the intent check reads.
     const recordFile = payload.changeRecord?.trim() ?? "";
     const rec = yield* step(
       "check-record",
@@ -836,6 +906,12 @@ workflow(
             if (!record.intentSha || sha256Text(text) !== record.intentSha) return fail("intent file changed since the change run (digest differs from the record)");
             const v = await runCommand(vouchBin(), ["verify", file], { timeout: 60_000 });
             if (v.code !== 0 || v.stdout.trim() !== `${file}: passed at level sign-off`) return fail("intent file is not vouched at sign-off");
+          }
+          // An ordinary record's inline intent is bound to its journal row here. Kit runs, signed files and real adoptions return no text and keep their own paths.
+          if (!kit && !file && !record.intentSha) {
+            const inline = verifyOrdinaryInlineIntent(record, recordFile);
+            if (!inline.ok) return fail(inline.reason);
+            if (inline.text) record.intentText = inline.text;
           }
           return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file };
         });
@@ -915,10 +991,11 @@ workflow(
     }
 
     // The owner's intent, when there is a file: ask `agent-check intent` before the owner is asked to approve, so a PR that dropped intent is not offered for merge.
+    // The intent text is the file, or the text on the record: an adopt record's `intentText`, or an ordinary record's inline intent, which check-record has verified against its journal row.
     // A named file that does not exist blocks (it used to be skipped). The file's existence is read inside the step, so a durable replay reads the recorded result, not the disk.
     const gateIntentFile = payload.intentFile?.trim() || rec.intentFile;
-    const kitIntentText = typeof record.intentText === "string" ? record.intentText : "";
-    if (gateIntentFile || kitIntentText) {
+    const inlineIntentText = typeof record.intentText === "string" ? record.intentText : "";
+    if (gateIntentFile || inlineIntentText) {
       const intentFile = gateIntentFile;
       const intent = yield* step(
         "check-plan",
@@ -955,7 +1032,7 @@ workflow(
                 if (!stats) return { outcome: "error", detail: "diff stat unavailable" };
               }
               // The owner's intent is read before anything is handed to the check.
-              const ownerIntent = intentFile ? await fs.promises.readFile(intentFile, "utf8") : kitIntentText;
+              const ownerIntent = intentFile ? await fs.promises.readFile(intentFile, "utf8") : inlineIntentText;
               const request = {
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
                 ownerIntent,
