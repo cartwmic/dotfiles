@@ -454,7 +454,7 @@ function realPathOf(p: unknown): string | undefined {
  */
 export function verifyOrdinaryInlineIntent(record: Record<string, any>, recordFile: string, logPath: string = workflowLogPath()): { ok: true; text: string } | { ok: false; reason: string } {
   // A signed file keeps its own proof: the intent file and its digest.
-  if (isPresent(record.intentFile) || isPresent(record.intentSha)) return { ok: true, text: "" };
+  if (!isBlank(record.intentFile) || !isBlank(record.intentSha)) return { ok: true, text: "" };
   const head = String(record.head ?? "").toLowerCase();
   const rows = changeRecordWrittenRows(logPath);
   const atHead = head && rows ? rows.filter((row) => String(row.head ?? "").toLowerCase() === head) : [];

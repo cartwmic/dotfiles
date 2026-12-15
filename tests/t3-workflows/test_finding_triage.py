@@ -372,12 +372,13 @@ const refused = await gate(MISSING, { choice: 'merge' });
 same(refused.merged, false, 'a record with one reason deleted is refused');
 if (!String(refused.outcome).startsWith('blocked: change-record')) fail(`the refusal is not a change-record block: ${refused.outcome}`);
 same(approve().length, 0, 'the refused record never reaches an owner card');
-console.log(JSON.stringify({ outcome: r.result.outcome, round: REC.triage.round }));
+console.log(JSON.stringify({ outcome: r.result.outcome, fullRecord: REC }));
 });
 """
         out = run_harness("finding-triage-e2e-writer-gate", body + PRELUDE_JS + tail)
         self.assertEqual(out["outcome"], "completed")
-        self.assertEqual(out["round"], 1)
+        rec = out["fullRecord"]
+        self.assertEqual(rec["triage"]["round"], 1)
 
 
 class FindingTriageTests(unittest.TestCase):
