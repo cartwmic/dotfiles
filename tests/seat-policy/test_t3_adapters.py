@@ -90,8 +90,8 @@ def adapter_problems(seats):
             problems.append("claude: effort_values_by_model is required (Claude's values depend on the model)")
         if "effort_values_by_model" in e:
             problems.extend(by_model_problems(h, e))
-        if e["enabled"] is not False:
-            problems.append("%s: enabled must be false in this run (each adapter run flips its own flag)" % h)
+        if e["enabled"] is not (h == "codex"):
+            problems.append("%s: enabled must be the approved value (codex on, the rest off)" % h)
         if e["driver"] is None:
             if e.get("prefix") is not None or e["hidden_models"] or e["os"]:
                 problems.append("%s: no driver means no prefix, no OS list and no hidden models" % h)
@@ -142,9 +142,9 @@ class AdapterDataTest(unittest.TestCase):
         self.assertEqual(adapter_problems(load_seats()), [])
         self.assertEqual(seat_policy.validate(seat_policy.load()), [])
 
-    def test_every_flag_is_off_in_this_run(self):
+    def test_every_flag_has_its_approved_value(self):
         block = load_seats()["t3_adapters"]
-        self.assertEqual({h: block[h]["enabled"] for h in HARNESSES}, {h: False for h in HARNESSES})
+        self.assertEqual({h: block[h]["enabled"] for h in HARNESSES}, {h: h == "codex" for h in HARNESSES})
 
     def test_claude_has_no_driver_or_prefix_so_its_hand_made_seats_stay_as_they_are(self):
         claude = load_seats()["t3_adapters"]["claude"]
@@ -207,8 +207,9 @@ class AdapterDataTest(unittest.TestCase):
     def test_an_entry_missing_a_key_is_refused(self):
         self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].pop("hidden_models")))
 
-    def test_a_flag_turned_on_is_refused_in_this_run(self):
-        self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].update(enabled=True)))
+    def test_a_flag_off_its_approved_value_is_refused(self):
+        self.assertTrue(broken(lambda s: s["t3_adapters"]["pi"].update(enabled=True)))
+        self.assertTrue(broken(lambda s: s["t3_adapters"]["codex"].update(enabled=False)))
 
     def test_a_driver_with_an_empty_hidden_list_is_refused(self):
         self.assertTrue(broken(lambda s: s["t3_adapters"]["pi"].update(hidden_models=[])))

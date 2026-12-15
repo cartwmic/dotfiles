@@ -450,6 +450,7 @@ class DedicatedRouteAgreementTest(ScratchFile):
     def setUpClass(cls):
         cls.policies = tempfile.TemporaryDirectory(prefix="seat-dedicated-")
         policy = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
+        policy["t3_adapters"]["codex"]["enabled"] = False
         cls.off = Path(cls.policies.name) / "seats-off.json"
         cls.off.write_text(json.dumps(policy), encoding="utf-8")
         policy["t3_adapters"]["codex"]["enabled"] = True
@@ -551,7 +552,7 @@ class SharedCorpusTest(ScratchFile):
         base = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))
         cls.paths = {}
         for name, change in (
-            ("off", lambda p: None),
+            ("off", lambda p: p["t3_adapters"]["codex"].update(enabled=False)),
             ("on", lambda p: p["t3_adapters"]["codex"].update(enabled=True)),
             ("wrong-platform", lambda p: p["t3_adapters"]["codex"].update(enabled=True, os=["nowhere"])),
             ("agy-on", lambda p: p["t3_adapters"]["antigravity"].update(enabled=True)),
@@ -780,6 +781,7 @@ class OneRevisionPerLoadTest(ScratchFile):
     def setUp(self):
         super().setUp()
         base = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
+        base["t3_adapters"]["codex"]["enabled"] = False
         on = json.loads(json.dumps(base))
         on["t3_adapters"]["codex"]["enabled"] = True
         stale = json.loads(json.dumps(on))
@@ -816,7 +818,9 @@ class OneReadPerCommandTest(ScratchFile):
     def policies(self):
         on = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
         on["t3_adapters"]["codex"]["enabled"] = True
-        return on, json.loads(REPO_POLICY.read_text(encoding="utf-8"))
+        off = json.loads(REPO_POLICY.read_text(encoding="utf-8"))
+        off["t3_adapters"]["codex"]["enabled"] = False
+        return on, off
 
     def run_counted(self, argv, revisions):
         loader = importlib.machinery.SourceFileLoader("seat_models_cli", str(CLI))
