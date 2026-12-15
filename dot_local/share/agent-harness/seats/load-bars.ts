@@ -46,7 +46,7 @@ export function loadBars(): Bars {
 
 // One spelling for every way git writes a remote, so a pattern matches however the clone was made. The same steps, in the same order, as scripts/render-bar-table.py.
 //   1. strip https://, http:// or ssh://; 2. strip a leading `user@`; 3. with a scheme, strip `:port` after the host, else turn SCP form `host:path` into `host/path`;
-//   4. strip a trailing `/`, then `.git`, then `/` again; 5. lowercase the host.
+//   4. strip a trailing `/`, then `.git` in any case, then `/` again; 5. lowercase it all (host, owner and repo), so a difference in spelling cannot change the bar.
 export function normalizeRemote(remote: string): string {
   let r = String(remote ?? "").trim();
   const scheme = /^(https?|ssh):\/\//i.test(r);
@@ -55,10 +55,9 @@ export function normalizeRemote(remote: string): string {
   if (scheme) r = r.replace(/^([^/:]+):\d+(?=\/|$)/, "$1");
   else r = r.replace(/^([^/:]+):([^/].*)$/, "$1/$2");
   r = r.replace(/\/+$/, "");
-  r = r.replace(/\.git$/, "");
+  r = r.replace(/\.git$/i, "");
   r = r.replace(/\/+$/, "");
-  const slash = r.indexOf("/");
-  return slash < 0 ? r.toLowerCase() : r.slice(0, slash).toLowerCase() + r.slice(slash);
+  return r.toLowerCase();
 }
 
 function globToRegExp(pattern: string): RegExp {
