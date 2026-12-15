@@ -50,10 +50,145 @@ export function isGateCheck(c: unknown): boolean {
 
 /** Advisory checks reported for visibility that must never block merges (neither in branch protection nor in the merge gate). */
 const ADVISORY_CHECKS = new Set(["ci-time-budget", "reached-lines"]);
+/** On the budget repo (AGENT-323) the PR timer is `fast-time-budget`, advisory; `ci-time-budget` there is the required full-suite check. */
+const BUDGET_REPO_ADVISORY_CHECKS = new Set(["fast-time-budget", "reached-lines"]);
+/** The budget repo's own names: the full suite's `tests` and `ci-time-budget`. They never count as ordinary checks there; requiredBudget reads them. */
+const RESERVED_CHECKS = new Set(["ci-time-budget", "tests"]);
+const BUDGET_REPO = "cartwmic/dotfiles";
+const RUN_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/\d+/i;
+const BUDGET_REMEDY = "gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.";
+/** The refusal and wait texts for the budget repo. `<run-id>` is replaced only with a run id the reader parsed from a detailsUrl. Byte-identical to pr_plane_key.py. */
+const BUDGET_TEXT = {
+  missing: `No full CI. ${BUDGET_REMEDY}`,
+  ambiguous: `Ambiguous. ${BUDGET_REMEDY}`,
+  "budget-absent": `No budget. ${BUDGET_REMEDY}`,
+  running: "full CI is still running (run <run-id>). Do not dispatch again. gh run watch <run-id> --exit-status --interval 60, then retry the merge.",
+  queued: "full CI is queued. Do not dispatch again. gh run list -w ci.yml -e workflow_dispatch -c <sha>, then gh run watch <id> --exit-status --interval 60, then retry the merge.",
+  failed: "full CI failed in run <run-id>; never dispatch on this head again. Why: gh run view <run-id> --log-failed. Fix (overrun = speed defect), commit, git fetch origin && git merge origin/main && git push, then gh workflow run ci.yml --ref <branch> once.",
+  "failed-no-run": "full CI failed; never dispatch on this head again. Find the run: gh run list -w ci.yml -e workflow_dispatch -c <sha>. Why: gh run view <id> --log-failed. Fix, commit, git fetch origin && git merge origin/main && git push, then gh workflow run ci.yml --ref <branch> once.",
+};
 
-export function isAdvisoryCheck(c: unknown): boolean {
+export function isAdvisoryCheck(c: unknown, repo?: string): boolean {
   const x = (c ?? {}) as Record<string, unknown>;
-  return ADVISORY_CHECKS.has(String(x.context ?? x.name ?? ""));
+  const names = (repo ?? "").toLowerCase() === BUDGET_REPO ? BUDGET_REPO_ADVISORY_CHECKS : ADVISORY_CHECKS;
+  return names.has(String(x.context ?? x.name ?? ""));
+}
+
+function checkName(c: Record<string, unknown>): string {
+  return String(c.context ?? c.name ?? "");
+}
+
+function isStatusContext(c: Record<string, unknown>): boolean {
+  return "state" in c || "context" in c || c.__typename === "StatusContext";
+}
+
+function isReservedEntry(c: unknown): c is Record<string, unknown> {
+  return !!c && typeof c === "object" && RESERVED_CHECKS.has(checkName(c as Record<string, unknown>));
+}
+
+function runIdOf(c: Record<string, unknown>): string | null {
+  const m = RUN_URL.exec(String(c.detailsUrl ?? ""));
+  return m ? m[1] : null;
+}
+
+function textFor(key: keyof typeof BUDGET_TEXT, runId?: string): string {
+  return BUDGET_TEXT[key].split("<run-id>").join(runId ?? "");
+}
+
+type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
+
+/** The budget repo's same-run pair (AGENT-323): exactly one successful `tests` and one successful `ci-time-budget` CheckRun, from the same Actions run. The first matching cause wins. Pure; the readers only read the rollup. */
+export function requiredBudget(rollup: unknown): BudgetVerdict {
+  const list = Array.isArray(rollup) ? rollup : [];
+  const reserved = list.filter(isReservedEntry);
+  const verdict = (state: BudgetVerdict["state"], kind: string, runId: string | null, detail: string): BudgetVerdict => ({ state, kind, runId, detail });
+  const ambiguous = () => verdict("refuse", "ambiguous", null, textFor("ambiguous"));
+  const missing = () => verdict("refuse", "missing", null, textFor("missing"));
+  const failed = (run: string) => verdict("refuse", "failed", run, textFor("failed", run));
+  const concl = (c: Record<string, unknown>) => String(c.conclusion ?? "").toUpperCase();
+  if (reserved.some(isStatusContext)) return ambiguous();
+  const open = reserved.find((c) => String(c.status ?? "").toUpperCase() !== "COMPLETED");
+  if (open) {
+    const run = runIdOf(open);
+    return run ? verdict("pending", "running", run, textFor("running", run)) : verdict("pending", "queued", null, textFor("queued"));
+  }
+  const budgets = reserved.filter((c) => checkName(c) === "ci-time-budget");
+  const tests = reserved.filter((c) => checkName(c) === "tests");
+  if (budgets.length > 1 || tests.length > 1) return ambiguous();
+  if (budgets.length === 0) {
+    if (tests.length === 0) return missing();
+    const only = tests[0];
+    if (concl(only) === "SUCCESS") return verdict("pending", "budget-absent", runIdOf(only), textFor("budget-absent"));
+    if (concl(only) === "SKIPPED") return missing();
+    const run = runIdOf(only);
+    return run ? failed(run) : verdict("refuse", "failed-no-run", null, textFor("failed-no-run"));
+  }
+  const budget = budgets[0];
+  const budgetRun = runIdOf(budget);
+  if (!budgetRun) return ambiguous();
+  if (tests.length === 0) return missing();
+  const testsRun = runIdOf(tests[0]);
+  if (!testsRun || testsRun !== budgetRun) return ambiguous();
+  if (concl(tests[0]) === "SKIPPED") return missing();
+  if (concl(tests[0]) !== "SUCCESS") return failed(budgetRun);
+  if (concl(budget) === "SKIPPED") return missing();
+  if (concl(budget) !== "SUCCESS") return failed(budgetRun);
+  return verdict("ok", "ok", budgetRun, `full CI passed in run ${budgetRun}`);
+}
+
+const HEX_HEAD = /^[0-9a-f]+$/;
+const ambiguousBudget = (): BudgetVerdict => ({ state: "refuse", kind: "ambiguous", runId: null, detail: textFor("ambiguous") });
+
+/** AGENT-323, dotfiles only: the same-run pair from the PR head's own full check list (every page of `gh api --paginate --slurp .../commits/<head>/check-runs?filter=all&per_page=100`). The summary keeps its reserved StatusContexts only, so no result counts twice. A bad head, page, run or field refuses as ambiguous. Pure; the rows then go through requiredBudget unchanged. */
+export function budgetFromChecks(rollup: unknown, pages: unknown, head: string): BudgetVerdict {
+  if (!HEX_HEAD.test(head)) return ambiguousBudget();
+  if (!Array.isArray(pages) || pages.length === 0) return ambiguousBudget();
+  const runs: unknown[] = [];
+  let total: number | null = null;
+  for (const page of pages) {
+    if (!page || typeof page !== "object" || Array.isArray(page)) return ambiguousBudget();
+    const p = page as Record<string, unknown>;
+    const count = p.total_count;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return ambiguousBudget();
+    if (total === null) total = count;
+    else if (count !== total) return ambiguousBudget();
+    if (!Array.isArray(p.check_runs)) return ambiguousBudget();
+    for (const run of p.check_runs) runs.push(run);
+  }
+  if (runs.length !== total) return ambiguousBudget();
+  const mapped: Record<string, unknown>[] = [];
+  for (const run of runs) {
+    if (!run || typeof run !== "object" || Array.isArray(run)) return ambiguousBudget();
+    const r = run as Record<string, unknown>;
+    if (typeof r.name !== "string" || r.head_sha !== head) return ambiguousBudget();
+    if (!RESERVED_CHECKS.has(r.name)) continue;
+    const status = r.status;
+    const conclusion = r.conclusion;
+    const url = r.details_url;
+    if (typeof status !== "string" || (conclusion != null && typeof conclusion !== "string") || (url != null && typeof url !== "string")) return ambiguousBudget();
+    mapped.push({ name: r.name, status: status.toUpperCase(), conclusion: String(conclusion ?? "").toUpperCase(), detailsUrl: String(url ?? "") });
+  }
+  const summary = Array.isArray(rollup) ? rollup.filter((c) => isReservedEntry(c) && isStatusContext(c)) : [];
+  return requiredBudget([...mapped, ...summary]);
+}
+
+/** AGENT-323: reads the head's check list (every page) and returns its same-run pair. "unreadable" when gh fails or answers no JSON. A head that is not hex never reaches gh, and nothing falls back to the summary or another head. */
+async function headBudget(head: string, rollup: unknown): Promise<BudgetVerdict | "unreadable"> {
+  if (!HEX_HEAD.test(head)) return ambiguousBudget();
+  const res = await runCommand("gh", ["api", "--paginate", "--slurp", `repos/${BUDGET_REPO}/commits/${head}/check-runs?filter=all&per_page=100`], { timeout: 30_000 });
+  if (res.code !== 0) return "unreadable";
+  let pages: unknown;
+  try {
+    pages = JSON.parse(res.stdout);
+  } catch {
+    return "unreadable";
+  }
+  return budgetFromChecks(rollup, pages, head);
+}
+
+function repoOf(prUrl: string): string {
+  const pr = parsePr(prUrl);
+  return pr ? `${pr.owner}/${pr.repo}`.toLowerCase() : "";
 }
 
 function isPending(c: Record<string, unknown>): boolean {
@@ -61,16 +196,25 @@ function isPending(c: Record<string, unknown>): boolean {
   return String(c.status ?? "").toUpperCase() !== "COMPLETED";
 }
 
-/** True when any non-advisory check other than the gate's own is still running. */
-export function checksPending(rollup: unknown): boolean {
+/** True when any non-advisory check other than the gate's own is still running; on the budget repo, also while its same-run pair is pending. */
+export function checksPending(rollup: unknown, repo?: string, budget?: BudgetVerdict): boolean {
   if (!Array.isArray(rollup)) return false;
-  return rollup.filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c)).some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
+  const budgetRepo = (repo ?? "").toLowerCase() === BUDGET_REPO;
+  const ordinaryPending = rollup
+    .filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c, repo) && !(budgetRepo && isReservedEntry(c)))
+    .some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
+  return ordinaryPending || (budgetRepo && (budget ?? requiredBudget(rollup)).state === "pending");
 }
 
-/** Fails closed: an unreadable rollup, or one with no check but the gate's own or advisory checks, is not clean. A repo with no CI cannot pass the gate by having nothing to run. */
-export function checksAreClean(rollup: unknown): { ok: boolean; detail: string } {
+/** Fails closed: an unreadable rollup, or one with no check but the gate's own or advisory checks, is not clean. A repo with no CI cannot pass the gate by having nothing to run. On the budget repo the same-run pair is checked first, then the ordinary checks. */
+export function checksAreClean(rollup: unknown, repo?: string, budget?: BudgetVerdict): { ok: boolean; detail: string } {
   if (!Array.isArray(rollup)) return { ok: false, detail: "check list unreadable" };
-  const others = rollup.filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c));
+  if (rollup.length === 0) return { ok: false, detail: "no-checks" };
+  if ((repo ?? "").toLowerCase() === BUDGET_REPO) {
+    const pair = budget ?? requiredBudget(rollup);
+    if (pair.state !== "ok") return { ok: false, detail: pair.detail };
+  }
+  const others = rollup.filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c, repo) && !((repo ?? "").toLowerCase() === BUDGET_REPO && isReservedEntry(c)));
   if (others.length === 0) return { ok: false, detail: "no-checks" };
   const bad = others.filter((c: Record<string, unknown>) => {
     if (!c || typeof c !== "object") return true;
@@ -406,6 +550,75 @@ const envMs = (name: string, fallback: number): number => {
   return process.env[name] !== undefined && Number.isFinite(n) && n >= 0 ? n : fallback;
 };
 const sha256Text = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+
+// Ordinary inline intent. The writer keeps `approvedIntentText` and `approvedIntentSha` on the record and logs `intent_sha` on its change-record written row. The refusals below are fixed text: no intent, digest, path or patch is ever in them.
+const INLINE_FIELDS_MISSING = "inline intent fields missing";
+const INLINE_NO_JOURNAL = "no written journal row matches this record's run, path, head and intent digest";
+const INLINE_DIGEST = "inline intent digest differs from the record";
+const INLINE_CONFLICT = "intentText conflicts with the approved inline intent";
+
+/** A value counts as present unless it is missing, null or a blank string. Any other type counts too, so a wrong-typed value cannot hide a promise. */
+const isPresent = (v: unknown) => v !== undefined && v !== null && !(typeof v === "string" && /^\s*$/.test(v));
+
+/** The change-record written rows of the workflow log, in file order. Undefined when the log cannot be read. */
+function changeRecordWrittenRows(logPath: string): Array<Record<string, any>> | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(logPath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const rows: Array<Record<string, any>> = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const row = JSON.parse(line) as Record<string, any>;
+      if (row.workflow === "change" && row.stage === "change-record" && row.outcome === "written") rows.push(row);
+    } catch {
+      // a half-written line
+    }
+  }
+  return rows;
+}
+
+/** The real path of a file, or undefined when it cannot be resolved. One unresolvable row never makes the whole log unreadable. */
+function realPathOf(p: unknown): string | undefined {
+  if (typeof p !== "string" || !p) return undefined;
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Checks the inline intent of an ordinary change record against its journal and returns the verified text. Read-only; the only read is the workflow log.
+ * `{ ok: true, text: "" }` means not applicable: a signed file, a record with no promised inline intent, or a real adoption that has its own adopt row. Those keep their existing paths.
+ * A promised inline intent must bind to the latest written row at the record's real path and head: same run name, the same intent digest, and no conflicting intentText. Otherwise it is refused with one of the fixed reasons above.
+ */
+export function verifyOrdinaryInlineIntent(record: Record<string, any>, recordFile: string, logPath: string = workflowLogPath()): { ok: true; text: string } | { ok: false; reason: string } {
+  // A signed file keeps its own proof: the intent file and its digest.
+  if (!isBlank(record.intentFile) || !isBlank(record.intentSha)) return { ok: true, text: "" };
+  const head = String(record.head ?? "").toLowerCase();
+  const rows = changeRecordWrittenRows(logPath);
+  const atHead = head && rows ? rows.filter((row) => String(row.head ?? "").toLowerCase() === head) : [];
+  const wanted = realPathOf(recordFile);
+  const own = wanted === undefined ? undefined : atHead.filter((row) => realPathOf(row.path) === wanted).pop();
+  const ordinary = (row: Record<string, any>) => !isBlank(row.intent_sha) && !("intent_approved_by" in row);
+  const promised = isPresent(record.approvedIntentText) || isPresent(record.approvedIntentSha) || (own ? ordinary(own) : atHead.some(ordinary));
+  if (!promised) return { ok: true, text: "" };
+  // A real adoption: its own adopt row at this path and head, and an inherited intent. Its existing check-plan path stays as it is.
+  if (record.reviewSource?.kind === "adopt" && !isBlank(record.intentText) && own && "intent_approved_by" in own) return { ok: true, text: "" };
+  const text = record.approvedIntentText;
+  const sha = record.approvedIntentSha;
+  if (isBlank(text) || isBlank(sha)) return { ok: false, reason: INLINE_FIELDS_MISSING };
+  if (!own || !ordinary(own)) return { ok: false, reason: INLINE_NO_JOURNAL };
+  if (isBlank(record.name) || typeof own.run !== "string" || record.name !== own.run) return { ok: false, reason: INLINE_NO_JOURNAL };
+  if (sha !== own.intent_sha) return { ok: false, reason: INLINE_NO_JOURNAL };
+  if (sha256Text(text) !== sha) return { ok: false, reason: INLINE_DIGEST };
+  if (isPresent(record.intentText) && record.intentText !== text) return { ok: false, reason: INLINE_CONFLICT };
+  return { ok: true, text };
+}
 const vouchBin = () => process.env.MERGE_GATE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
 const commentSyncBin = () => process.env.MERGE_GATE_COMMENT_SYNC_BIN || path.join(os.homedir(), ".local/bin/comment-sync");
 
@@ -487,9 +700,11 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
   const settle = envMs("MERGE_GATE_SETTLE_MS", 60_000);
   const max = envMs("MERGE_GATE_WAIT_MS", 30 * 60_000);
   const t0 = Date.now();
+  const repo = repoOf(prUrl);
+  let lastPending = "";
   let failures = 0;
   for (;;) {
-    const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "state,statusCheckRollup"], { timeout: 30_000 });
+    const res = await runCommand("gh", ["pr", "view", prUrl, "--json", repo === BUDGET_REPO ? "state,statusCheckRollup,headRefOid" : "state,statusCheckRollup"], { timeout: 30_000 });
     let parsed: Record<string, any> | null = null;
     try {
       parsed = res.code === 0 ? JSON.parse(res.stdout) : null;
@@ -499,14 +714,22 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
     if (!parsed || (parsed.state === "OPEN" && !Array.isArray(parsed.statusCheckRollup))) {
       if (++failures >= 3) return { state: "error", detail: parsed ? "check list unreadable 3 times" : "gh pr view failed 3 times" };
     } else {
-      failures = 0;
-      if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
-      const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c) && !isAdvisoryCheck(c));
-      const settling = others.length === 0 && Date.now() - t0 < settle;
-      if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
-      if (!checksPending(parsed.statusCheckRollup) && !settling) return { state: "ready", detail: `${others.length} check(s)` };
+      // On the budget repo the same-run pair is read from the head's own check list (AGENT-323). A list that cannot be read is an unread poll, like a PR read that failed: the counter resets only when both reads succeed.
+      const budget = parsed.state === "OPEN" && repo === BUDGET_REPO ? await headBudget(String(parsed.headRefOid ?? ""), parsed.statusCheckRollup) : null;
+      if (budget === "unreadable") {
+        if (++failures >= 3) return { state: "error", detail: "check list unreadable 3 times" };
+      } else {
+        failures = 0;
+        if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
+        const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c) && !isAdvisoryCheck(c, repo));
+        const settling = others.length === 0 && Date.now() - t0 < settle;
+        if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
+        if (!checksPending(parsed.statusCheckRollup, repo, budget ?? undefined) && !settling) return { state: "ready", detail: `${others.length} check(s)` };
+        // On the budget repo a timeout keeps the same-run pair's own reason (budget absent, running or queued), so the person is not told a finished run is still running. The reason is the exact-head verdict, never the summary's.
+        lastPending = budget && budget.state === "pending" ? budget.detail : "";
+      }
     }
-    if (Date.now() - t0 >= max) return { state: "timeout", detail: "checks did not finish" };
+    if (Date.now() - t0 >= max) return { state: "timeout", detail: lastPending || "checks did not finish" };
     await sleep(poll);
   }
 }
@@ -643,6 +866,7 @@ workflow(
     const prRef = { project: payload.project, url: payload.prUrl };
     const method = payload.mergeMethod ?? "squash";
     const pr = parsePr(payload.prUrl);
+    const runStart = Date.now();
 
     // The Coordinator thread comes first: every ask and the run's end are told to it. No thread id ends the run before anything is posted to GitHub (`notify-thread-failed`, which the watchdog counts as a failure).
     const owner: OwnerCtx = { run: payload.prUrl, threadId: "", threadSource: "none" };
@@ -714,7 +938,7 @@ workflow(
           `block-${key}`,
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: `${key}: ${detail}`.slice(0, 300) });
+            appendWorkflowLog({ action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: `${key}: ${detail}`.slice(0, 300), duration_ms: Date.now() - runStart });
             const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "failure", `${key}: ${detail}`));
             appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "failure", posted: res.posted, detail: res.detail });
             if (knownPlaneKey) {
@@ -746,8 +970,8 @@ workflow(
         Effect.gen(function* () {
           appendWorkflowLog(
             timedOut
-              ? { action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "checks-timeout" }
-              : { action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: waited.detail },
+              ? { action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "checks-timeout", detail: waited.detail, duration_ms: Date.now() - runStart }
+              : { action: "merge-gate", prUrl: payload.prUrl, bar, outcome: "blocked", detail: waited.detail, duration_ms: Date.now() - runStart },
           );
           return { ok: true };
         }),
@@ -781,7 +1005,13 @@ workflow(
           if (parsed.mergeable !== "MERGEABLE") {
             return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head, body };
           }
-          const chk = checksAreClean(parsed.statusCheckRollup);
+          // On the budget repo the same-run pair is read from this head's own check list (AGENT-323). An unreadable list refuses as ambiguous, never as green.
+          let budget: BudgetVerdict | undefined;
+          if (repoOf(payload.prUrl) === BUDGET_REPO) {
+            const got = yield* Effect.promise(() => headBudget(head, parsed.statusCheckRollup));
+            budget = got === "unreadable" ? ambiguousBudget() : got;
+          }
+          const chk = checksAreClean(parsed.statusCheckRollup, repoOf(payload.prUrl), budget);
           if (!chk.ok) {
             return { ok: false, title, detail: chk.detail, head, body };
           }
@@ -798,6 +1028,7 @@ workflow(
 
     // The record `change` wrote: the proof that this PR's head went through intent, dual review and the dropped-asks check-in. No record, or a record for another head, blocks (both bars).
     // The intent file is read here and checked against the sha the record holds and against `vouch verify` at sign-off, so an edit after the run is caught.
+    // An ordinary record's inline intent is bound to its written journal row at the record's real path and head, and that text is what the intent check reads.
     const recordFile = payload.changeRecord?.trim() ?? "";
     const rec = yield* step(
       "check-record",
@@ -836,6 +1067,12 @@ workflow(
             if (!record.intentSha || sha256Text(text) !== record.intentSha) return fail("intent file changed since the change run (digest differs from the record)");
             const v = await runCommand(vouchBin(), ["verify", file], { timeout: 60_000 });
             if (v.code !== 0 || v.stdout.trim() !== `${file}: passed at level sign-off`) return fail("intent file is not vouched at sign-off");
+          }
+          // An ordinary record's inline intent is bound to its journal row here. Kit runs, signed files and real adoptions return no text and keep their own paths.
+          if (!kit && !file && !record.intentSha) {
+            const inline = verifyOrdinaryInlineIntent(record, recordFile);
+            if (!inline.ok) return fail(inline.reason);
+            if (inline.text) record.intentText = inline.text;
           }
           return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file };
         });
@@ -915,10 +1152,11 @@ workflow(
     }
 
     // The owner's intent, when there is a file: ask `agent-check intent` before the owner is asked to approve, so a PR that dropped intent is not offered for merge.
+    // The intent text is the file, or the text on the record: an adopt record's `intentText`, or an ordinary record's inline intent, which check-record has verified against its journal row.
     // A named file that does not exist blocks (it used to be skipped). The file's existence is read inside the step, so a durable replay reads the recorded result, not the disk.
     const gateIntentFile = payload.intentFile?.trim() || rec.intentFile;
-    const kitIntentText = typeof record.intentText === "string" ? record.intentText : "";
-    if (gateIntentFile || kitIntentText) {
+    const inlineIntentText = typeof record.intentText === "string" ? record.intentText : "";
+    if (gateIntentFile || inlineIntentText) {
       const intentFile = gateIntentFile;
       const intent = yield* step(
         "check-plan",
@@ -955,7 +1193,7 @@ workflow(
                 if (!stats) return { outcome: "error", detail: "diff stat unavailable" };
               }
               // The owner's intent is read before anything is handed to the check.
-              const ownerIntent = intentFile ? await fs.promises.readFile(intentFile, "utf8") : kitIntentText;
+              const ownerIntent = intentFile ? await fs.promises.readFile(intentFile, "utf8") : inlineIntentText;
               const request = {
                 bin: agentCheckBin(process.env.MERGE_GATE_AGENT_CHECK_BIN),
                 ownerIntent,

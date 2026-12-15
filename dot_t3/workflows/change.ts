@@ -3955,7 +3955,7 @@ workflow(
             fixRounds,
             intentFile: vouchFile,
             intentSha,
-            // An inline intent is stored on the record, so a later adopt run can inherit it (`approvedIntentText`). merge-gate reads only `intentText`, and only on an adopt record.
+            // An inline intent is stored on the record, so a later adopt run can inherit it (`approvedIntentText`). merge-gate reads `intentText` on an adopt record. On an ordinary record it checks `approvedIntentText` against `approvedIntentSha` and this run's written row at the record's real path and head, then uses that text as the intent.
             approvedIntentText: !vouchFile && ownerIntentText ? ownerIntentText : "",
             approvedIntentSha: inlineIntentSha,
             ...(isAdopt && !vouchFile && ownerIntentText ? { intentText: ownerIntentText } : {}),
