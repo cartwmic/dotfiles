@@ -705,7 +705,6 @@ workflow(
     let roundNotRun = false;
     // The churn judge's input: one entry per round so far, oldest first. Built in the loop from each round's step returns, so a replay keeps earlier rounds.
     let churnRounds: ChurnRoundInput[] = [];
-    let prevCopy = ""; // the file as the round before read it: the base of the diff the judge is given
     const churnStep = (stepName: string, rounds: ChurnRoundInput[], isRetry: boolean) =>
       step(
         stepName,
@@ -1051,11 +1050,14 @@ workflow(
         outcome = "passed";
         break;
       }
-      // The churn judge, from round 2 on: a reversal of an earlier repair stops the run on the first reversal. progress goes on; churn and uncertain stop.
+      // The churn judge: every round goes into its input, oldest first, with its findings and its diff from the round before (empty on round 1).
+      // From round 2 on it judges: a reversal of an earlier repair stops the run on the first reversal. progress goes on; churn and uncertain stop.
+      // The copies are the ones prepare-r${rd} archived in OUT/rN/, so the diff is between two real files.
+      const prevCopy = rd > 1 ? path.join(outDir, `r${rd - 1}`, base) : "";
+      const diffText = prevCopy ? sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out : "";
+      const findings = JSON.parse(logged.findingsJson) as string[];
+      churnRounds = [...churnRounds, { round: rd, findings, diff: diffText, diffStat: `${changedLines(diffText)} lines changed` }];
       if (rd >= 2) {
-        const diffText = sh("diff", ["-u", prevCopy, prep.path]).out;
-        const findings = JSON.parse(logged.findingsJson) as string[];
-        churnRounds = [...churnRounds, { round: rd, findings, diff: diffText, diffStat: `${changedLines(diffText)} lines changed` }];
         const judged = yield* judgeChurn(rd, churnRounds);
         if (judged.verdict !== "progress") {
           outcome = judged.source === "error" ? "churn-error" : "churn";
@@ -1063,7 +1065,6 @@ workflow(
           break;
         }
       }
-      prevCopy = prep.path;
       if (lineageRounds >= lineageLimit && logged.open > 0) {
         outcome = "non-converging";
         lastNote = nonConvergingText(lineageRounds, logged.launches, JSON.parse(logged.repeatedJson));
