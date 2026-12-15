@@ -200,12 +200,24 @@ def snapshot_files(snap):
     return out
 
 
-def stat_dir(path):
-    try:
-        names = sorted(os.listdir(path))
-    except OSError:
-        names = []
-    return names
+def copy_log(snap, source, name, path, fail):
+    """Keep a rotating or unreadable source incomplete without losing the other checks."""
+    meta = {"path": path or None, "exists": False, "size_before": None, "size_after": None, "siblings": []}
+    if path:
+        try:
+            with open(path, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                data = stream.read()
+            after = os.stat(path)
+            meta.update(exists=True, size_before=before.st_size, size_after=after.st_size,
+                        siblings=sorted(os.listdir(os.path.dirname(path) or ".")))
+            if not os.path.samestat(before, after):
+                fail(source, "file", "source replaced during read")
+        except OSError as exc:
+            fail(source, "file", type(exc).__name__)
+        else:
+            write_bytes(os.path.join(snap, source, name), data)
+    write_json(os.path.join(snap, source, "file.json"), meta)
 
 
 def slim_activity(a):
@@ -353,6 +365,9 @@ def collect(a):
         body_keys = sorted({k for ln in body_text.splitlines() if ln.lstrip().startswith("Plane:")
                             for k in PLANE_KEY.findall(ln)})
         head_sha = (d.get("head") or {}).get("sha")
+        if not isinstance(head_sha, str) or not SHA.fullmatch(head_sha):
+            fail("github", f"pulls/{n}", "invalid PR head")
+            head_sha = None
         if head_sha:
             heads.add(head_sha)
         write_json(os.path.join(snap, "github", "pulls", f"{n}.json"), {
@@ -442,16 +457,7 @@ def collect(a):
     collect_plane(snap, {k for k in keys if PLANE_KEY.fullmatch(k)}, fail)
     fail("contract", "*", "contract and deploy sources are not collected in this build")
 
-    wsrc = os.environ.get("MAIN_AUDIT_WAIVER_SOURCE", "")
-    wdir = os.path.dirname(wsrc) if wsrc else os.path.join(snap, "waivers")
-    wsize_before = os.path.getsize(wsrc) if wsrc and os.path.exists(wsrc) else None
-    wdata = rb(wsrc) if wsrc and os.path.exists(wsrc) else None
-    wsize_after = os.path.getsize(wsrc) if wsrc and os.path.exists(wsrc) else None
-    if wdata is not None:
-        write_bytes(os.path.join(snap, "waivers", "source.jsonl"), wdata)
-    write_json(os.path.join(snap, "waivers", "file.json"), {
-        "path": wsrc or None, "exists": wdata is not None, "size_before": wsize_before,
-        "size_after": wsize_after, "siblings": stat_dir(wdir) if wsrc else []})
+    copy_log(snap, "waivers", "source.jsonl", os.environ.get("MAIN_AUDIT_WAIVER_SOURCE"), fail)
 
     end = ls_main(url)
     if end is None:
@@ -464,22 +470,13 @@ def collect(a):
     jpath = os.environ.get("MAIN_AUDIT_JOURNAL") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
         "agent-ops", "workflows.jsonl")
-    jdir = os.path.dirname(jpath)
-    jsize_before = os.path.getsize(jpath) if os.path.exists(jpath) else 0
-    jdata = rb(jpath) or b""
-    if not os.path.exists(jpath):
-        fail("journal", "file", "absent")
-    jsize_after = os.path.getsize(jpath) if os.path.exists(jpath) else 0
-    write_bytes(os.path.join(snap, "journal", "workflows.jsonl"), jdata)
+    copy_log(snap, "journal", "workflows.jsonl", jpath, fail)
     journal_read_at = stamp()
-    write_json(os.path.join(snap, "journal", "file.json"), {
-        "path": jpath, "size_before": jsize_before, "size_after": jsize_after,
-        "siblings": stat_dir(jdir)})
 
     files = {rel: sha_bytes(rb(os.path.join(snap, rel)) or b"") for rel in snapshot_files(snap)}
     manifest = {"schema": 1, "repo": a.repo, "base": a.base, "tip": a.tip,
                 "tip_seen_before": before, "tip_seen_after": after, "captured_at": started,
-                "journal_read_at": journal_read_at, "failed_reads": failed, "files": files}
+                "record_dirs": rec_dirs, "journal_read_at": journal_read_at, "failed_reads": failed, "files": files}
     write_json(os.path.join(snap, "manifest.json"), manifest)
     print(f"collect: wrote {snap} ({len(files)} files, {len(failed)} failed reads)")
     return EXIT_OK
@@ -770,8 +767,11 @@ def judge_update(x, sl, m, p):
     if pr is None or pr.get("api_version") != API:
         E("link", "incomplete", pr=n, observed="PR detail missing", ev=[f"github/pulls/{n}.json"])
         return
-    if pr.get("merged") is not True or pr.get("merge_commit_sha") != m or pr.get("merged_at") != valid[0]["merged_at"]:
-        E("link", "link-mismatch", pr=n, expected=m, observed=str(pr.get("merge_commit_sha")), ev=[f"github/pulls/{n}.json"])
+    expected = {"merged": True, "merge_commit_sha": m, "merged_at": valid[0]["merged_at"]}
+    differences = {k: v for k, v in expected.items() if type(pr.get(k)) is not type(v) or pr.get(k) != v}
+    if differences:
+        E("link", "link-mismatch", pr=n, expected=differences, observed={k: pr.get(k) for k in differences},
+          ev=[f"github/commit-pulls/{m}.json", f"github/pulls/{n}.json"])
         return
     E("link", "ok", pr=n, expected=m, observed=m, ev=[f"github/pulls/{n}.json"])
     if p is None:
@@ -779,7 +779,10 @@ def judge_update(x, sl, m, p):
         return
 
     prurl = pr.get("html_url")
-    head = (pr.get("head") or {}).get("sha") or ""
+    head = pr["head"].get("sha") if isinstance(pr.get("head"), dict) else None
+    if not isinstance(head, str) or not SHA.fullmatch(head):
+        E("head", "incomplete", pr=n, observed="invalid PR head", ev=[f"github/pulls/{n}.json"])
+        head = None
     merged_at = pr.get("merged_at")
     complete, reason, matches = discover(x.snap, n, prurl)
     single = len(matches) == 1
@@ -819,7 +822,7 @@ def judge_update(x, sl, m, p):
                     E("record", "ambiguous", pr=n, observed=f"{len(equal)} equal records")
                 else:
                     E("record", "record-mismatch", pr=n, observed=f"{len(recs)} records on head, none equal")
-            if str(R.get("head") or "").lower() != head.lower():
+            if head and str(R.get("head") or "").lower() != head.lower():
                 E("head", "stale-approval", pr=n, expected=head, observed=str(R.get("head")))
             bs = R.get("baseSha")
             if not bs:
@@ -831,7 +834,7 @@ def judge_update(x, sl, m, p):
             if bs and R.get("head"):
                 content(x, E, n, str(bs).lower(), str(R.get("head")).lower(), p, m)
 
-    if complete and not matches:
+    if head and complete and not matches:
         wstate = waiver_state(x.snap, x.man)
         if wstate["status"] == "absent":
             E("waiver", "waiver-unverified", pr=n, observed="no waiver source")
@@ -854,7 +857,8 @@ def judge_update(x, sl, m, p):
             else:
                 E("waiver", "waiver-authority-unverified", pr=n, observed="row present; authority not yet shipped")
 
-    statuses(x, E, n, head, prurl, merged_at, single and complete)
+    if head:
+        statuses(x, E, n, head, prurl, merged_at, single and complete)
     if single:
         contract(x, E, n)
     closure(x, E, m, n, prurl, merged_at, R, matches, pr, complete)
@@ -862,6 +866,10 @@ def judge_update(x, sl, m, p):
 
 def content(x, E, n, bs, rh, p, m):
     g = ["git", f"--git-dir={os.path.join(x.snap, 'git.git')}"]
+
+    if not SHA.fullmatch(bs) or not SHA.fullmatch(rh):
+        E("content", "content-unverified", pr=n, observed="recorded base or head is not a full commit ID")
+        return
 
     def have(sha):
         return sh(g + ["cat-file", "-e", f"{sha}^{{commit}}"])[0] == 0
@@ -1046,6 +1054,9 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr, complete):
         E("closure", "closure-unverified", pr=n, observed=f"{len(keys)} Plane keys")
         return
     key = next(iter(keys))
+    if not PLANE_KEY.fullmatch(key):
+        E("closure", "closure-unverified", pr=n, observed="invalid Plane key")
+        return
     plane = jload(os.path.join(x.snap, "plane", f"{key}.json"))
     states = plane.get("states") if plane else None
     if not isinstance(states, list) or not all(isinstance(s, dict) for s in states):
@@ -1233,7 +1244,7 @@ def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, abse
         "duration_ms": int((time.time() - run.t0) * 1000),
         "revision": subprocess_rev(), "base": (man or {}).get("base"), "tip": (man or {}).get("tip"),
         "observed_tip": observed, "manifest_sha256": getattr(run, "manifest_sha", None),
-        "producer_pin": a.producer_id if a else None,
+        "producer_pin": a.producer_id if a else None, "record_dirs": (man or {}).get("record_dirs", []),
         "journal": {k: journal[k] for k in ["path", "size", "line_count", "content_sha256", "window"]} if journal else None,
         "waivers": ({k: waivers.get(k) for k in ["status", "path", "present", "size", "line_count", "content_sha256"]}
                     | {"rows": len(waivers.get("rows") or [])}) if waivers else None,

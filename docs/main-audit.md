@@ -44,15 +44,16 @@ nothing.
 ## Logs
 
 Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding) and `run.json`
-(revisions, counts, journal digest and window, exit). The default log root is
-`~/.local/state/main-audit`, mode 0700. Logs hold IDs, SHAs, digests, keys and states only.
+(revisions, counts, record directories, journal digest and window, exit). The default log root is
+`~/.local/state/main-audit`, mode 0700. Logs include private source paths. They omit raw messages and credentials.
 
 ## What each check does
 
 - **Range:** the tip must not move during collect. Updates are the first-parent commits from
   base to the tip, then any post-tip updates. Git gives the list. No counts are hard-coded.
 - **Link:** a commit must map to exactly one merged PR with the same merge SHA. Commits with no
-  PR are `uncovered-update`.
+  PR are `uncovered-update`. A disagreement between the commit lookup and PR detail logs
+  the differing fields and references both sources.
 - **Gate run:** the merge-gate run for the PR must be found. Missing gate evidence is reported
   as `no-gate-run` (unverified), not as proof of an admin merge. If discovery is incomplete
   and more than one run parsed, the gate step also reports `ambiguous`.
@@ -88,6 +89,12 @@ Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding
 Incomplete reads, truncated output and unreadable sources are never a clean result.
 
 ## Limits
+
+- Run on the host that posts the gate statuses. Another host's journal may be missing
+  legitimate posts. Let the merge run finish before interpreting a missing gate record.
+  Only completed runs appear in the lookup.
+- The manifest can reveal accidental changes to captured files. It excludes the bare Git
+  clone and has no independent signature. Store the snapshot in a trusted directory.
 
 - Plane is read through the existing plane-sync client (read-only GETs: project states and
   paginated activities). If the client, its key or a page is unavailable, that key is a failed
