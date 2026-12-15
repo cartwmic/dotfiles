@@ -481,8 +481,11 @@ const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
 const HEAD = 'a'.repeat(40);
 // the gate fails closed on a PR with no check at all, so a PR that should merge has one clean check
 const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
+// the same-run pair the budget repo requires (AGENT-323): one successful full-suite `tests` and `ci-time-budget` from run 1
+const FULL_TESTS = { name: 'tests', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/2' };
+const FULL_BUDGET = { name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/3' };
 const defaultGh = () => ({
-  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [CLEAN_CI], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
+  pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, statusCheckRollup: [CLEAN_CI, FULL_TESTS, FULL_BUDGET], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
   statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false, mergeReplies: [], mergeAttempts: [],
 });
 const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
@@ -505,12 +508,21 @@ if (a[0] === 'pr' && a[1] === 'view') {
   for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
   // a test can queue the check lists successive reads return (rollupQueue), instead of waiting on a timer to change them
   if ('statusCheckRollup' in out && (st.rollupQueue || []).length) { out.statusCheckRollup = st.rollupQueue.shift(); save(); }
+  // the head's check-runs route answers from the summary this read served (lastRollup), so the two views agree
+  if ('statusCheckRollup' in out) { st.lastRollup = out.statusCheckRollup; save(); }
   console.log(JSON.stringify(out)); process.exit(0);
 }
 if (a[0] === 'api') {
   const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
   const route = a.find((x) => x.startsWith('repos/')) || '';
   if (!post && /\\/commits\\/[0-9a-f]+\\/statuses/.test(route)) { console.log(JSON.stringify(st.statuses)); process.exit(0); }
+  // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
+  if (!post && /\\/commits\\/[0-9a-f]+\\/check-runs(\\?|$)/.test(route)) {
+    const sha = route.match(/\\/commits\\/([0-9a-f]+)\\//)[1];
+    const src = st.lastRollup ?? st.pr.statusCheckRollup;
+    const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({ name: String(c.name ?? ''), head_sha: sha, status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null }));
+    console.log(JSON.stringify([{ total_count: runs.length, check_runs: runs }])); process.exit(0);
+  }
   const fields = {};
   a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
   if (post && /\\/statuses\\/[0-9a-f]+$/.test(route)) {
@@ -1067,12 +1079,21 @@ function _runFakeGhInproc(a) {
     for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
     // same queue as the spawned stand-in above: keep the two in step
     if ('statusCheckRollup' in out && (st.rollupQueue || []).length) { out.statusCheckRollup = st.rollupQueue.shift(); save(); }
+    // the head's check-runs route answers from the summary this read served (lastRollup), so the two views agree
+    if ('statusCheckRollup' in out) { st.lastRollup = out.statusCheckRollup; save(); }
     return { code: 0, stdout: JSON.stringify(out) + '\n', stderr: '' };
   }
   if (a[0] === 'api') {
     const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
     const route = a.find((x) => x.startsWith('repos/')) || '';
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
+    // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
+    if (!post && /\/commits\/[0-9a-f]+\/check-runs(\?|$)/.test(route)) {
+      const sha = route.match(/\/commits\/([0-9a-f]+)\//)[1];
+      const src = st.lastRollup ?? st.pr.statusCheckRollup;
+      const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({ name: String(c.name ?? ''), head_sha: sha, status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null }));
+      return { code: 0, stdout: JSON.stringify([{ total_count: runs.length, check_runs: runs }]) + '\n', stderr: '' };
+    }
     const fields = {};
     a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
     if (post && /\/statuses\/[0-9a-f]+$/.test(route)) {
