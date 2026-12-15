@@ -118,7 +118,7 @@ class CreateGate(Base):
         self.lowered.write_text(sha(other.read_bytes()) + "\n")
         r = self.gate(CREATE, {"title": "Closeout", "kind": "markdown", "content": self.marked(other)})
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("passed at level sign-off", r.stderr)
+        self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
 
     def test_a_draft_title_passes_untouched(self):
         for title in ("[DRAFT] Phase 4 Closeout", "Phase 4 Closeout [draft]", "Draft: plan", "draft : audit"):
@@ -336,7 +336,7 @@ class Publisher(Base):
         r = self.run_publish("--title", "Phase 4 Closeout", "--sign-off", str(other))
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.server.posts, [])
-        self.assertIn("passed at level sign-off", r.stderr)
+        self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
 
     def test_a_lowered_pass_publishes_nothing(self):
         other = self.dir / "lowered.md"
