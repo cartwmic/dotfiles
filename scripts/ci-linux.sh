@@ -269,6 +269,7 @@ lint_log=$logs/lint-timing-waits.log
 lint_started=$(date +%s)
 python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline >"$lint_log" 2>&1 &
 lint_pid=$!
+sh scripts/check-vouch-pass-string.sh   # no code outside vouch compares the pass text: the sign-off answer is verify --json's sign_off
 # ci-par starts the suites in list order: the slow ones go first, so a long one near the end cannot lengthen the job.
 # tests/pi-mcp-lazy and tests/kgate are in this pool and go first: their tests mostly wait (about 1 to 3 busy CPUs between them), so they overlap the CPU-bound
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
