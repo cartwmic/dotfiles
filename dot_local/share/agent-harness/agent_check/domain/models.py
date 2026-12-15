@@ -452,6 +452,8 @@ class DecisionVerdict:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    # Log only, never a verdict input. None = the response named no model, "" = it named one the safety check withheld, else the checked name.
+    returned_model: Optional[str] = None
 
 
 @dataclass(frozen=True)
