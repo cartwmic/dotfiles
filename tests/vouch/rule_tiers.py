@@ -25,7 +25,7 @@ Where the label lives: only in the sidecar `seats/rule-tiers.json`. Each rule is
 carries a tag; a `[tier:` anywhere in one fails the check. Editing a rule's text changes its hash, so the entry is orphaned and the unit unlabelled: the check fails
 until the label is moved with `rekey` (which shows the proposed pair and writes only when confirmed) or by hand.
 
-The check fails on: an unlabelled unit; an orphan sidecar entry; a `[tier:` tag in a rule file; a sidecar key not in the whitelist (or a missing one, or a wrong type); a `paved_road` that is not a nonblank string (it is documentation only, never run);
+The check fails on: an unlabelled unit; an orphan sidecar entry; a `[tier:` tag in a rule file; a sidecar key not in the whitelist (or a missing one, or a wrong type); a `paved_road` that is not a nonblank string (it is documentation only, never run); a `judge` that is not an object of exactly nonblank question and evidence strings (documentation only, never run);
 a duplicate or malformed id; a tier outside 1-5; `should_be` worse than `actual`; a tier 1-3 with no enforcer, or an enforcer whose path or line is not there; a note
 for an id nobody has; a required audit id (R16, L22, L23) missing from the unit that holds its phrase; and a lag above `max_lag`.
 
@@ -75,7 +75,8 @@ TOP_KEYS = {"version", "definition", "max_lag", "max_principle_lag", "notes", "r
 SECTION = re.compile(r"## (?:([0-9]+)\. )?(.+)")
 REVIEW_ROW = "review:change-record principles row %d (merge-gate.ts)"
 ENTRY_KEYS = {"id", "file", "kind", "text_sha256", "actual", "should_be", "enforcer", "audit_id"}
-OPTIONAL_ENTRY_KEYS = {"paved_road"}  # the supported command for a rule's route: a nonblank string when present, documentation only, never run
+OPTIONAL_ENTRY_KEYS = {"paved_road", "judge"}  # documentation only, never run: paved_road is a rule's supported command (a nonblank string); judge is its outside-proof question and evidence
+JUDGE_KEYS = ("question", "evidence")  # an inert judge description, plain text, never run
 ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
 SHA = re.compile(r"[0-9a-f]{64}")
 ITEM = re.compile(r"^(?:- |\d+\. )")
@@ -197,6 +198,18 @@ def schema_problems(sidecar):
                 problems.append("sidecar rule %s: %s must be null or a string" % (name, key))
         if "paved_road" in entry and (not isinstance(entry["paved_road"], str) or not entry["paved_road"].strip()):
             problems.append("sidecar rule %s: paved_road must be a nonblank string (got %r)" % (name, entry["paved_road"]))
+        if "judge" in entry:
+            judge = entry["judge"]
+            if not isinstance(judge, dict):
+                problems.append("sidecar rule %s: judge must be an object with keys %s (got %r)" % (name, ", ".join(sorted(JUDGE_KEYS)), judge))
+            else:
+                if set(JUDGE_KEYS) - set(judge):
+                    problems.append("sidecar rule %s: judge missing key(s) %s" % (name, ", ".join(sorted(set(JUDGE_KEYS) - set(judge)))))
+                if set(judge) - set(JUDGE_KEYS):
+                    problems.append("sidecar rule %s: judge has unknown key(s) %s" % (name, ", ".join(sorted(set(judge) - set(JUDGE_KEYS)))))
+                for key in JUDGE_KEYS:
+                    if key in judge and (not isinstance(judge[key], str) or not judge[key].strip()):
+                        problems.append("sidecar rule %s: judge.%s must be a nonblank string (got %r)" % (name, key, judge[key]))
     return problems
 
 
