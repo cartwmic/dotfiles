@@ -505,11 +505,33 @@ const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 // the same-run pair the budget repo requires (AGENT-323): one successful full-suite `tests` and `ci-time-budget` from run 1
 const FULL_TESTS = { name: 'tests', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/2' };
 const FULL_BUDGET = { name: 'ci-time-budget', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/cartwmic/dotfiles/actions/runs/1/job/3' };
+function squashCommit(base, tree = 'c'.repeat(40)) {
+  return { sha: 'e'.repeat(40), parents: [{ sha: base }], commit: { tree: { sha: tree } } };
+}
+// Both gh stand-ins serve raw Git objects. The rebase fixture has one
+// change on each side so the gate compares the diffs with git patch-id.
+function graphReply(st, a, route) {
+  if (a.includes('-X')) return;
+  if (route.endsWith('/git/ref/heads/main')) return JSON.stringify(st.destinationRef);
+  const commit = st.mergeCommit;
+  if (!commit) return;
+  if (st.mergeAttempts.at(-1)?.merge_method === 'rebase') {
+    const base = st.pr.baseRefOid;
+    for (const tip of [st.pr.headRefOid, commit.sha]) {
+      if (route.endsWith('/compare/' + base + '...' + tip)) {
+        return JSON.stringify({ merge_base_commit: { sha: base }, total_commits: 1, ahead_by: 1, commits: [{ ...commit, sha: tip }] });
+      }
+      if (route.endsWith('/commits/' + tip) && a.includes('Accept: application/vnd.github.diff')) {
+        return 'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-before\n+after\n';
+      }
+    }
+  }
+  if (route.endsWith('/commits/' + commit.sha)) return JSON.stringify(commit);
+}
 const defaultGh = () => ({
   pr: { title: 'Test PR', body: 'Plane: WORK-12\n', isCrossRepository: true, state: 'OPEN', mergeable: 'MERGEABLE', headRefOid: HEAD, baseRefOid: 'b'.repeat(40), baseRefName: 'main', mergeCommit: { oid: 'e'.repeat(40) }, statusCheckRollup: [CLEAN_CI, FULL_TESTS, FULL_BUDGET], files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }, { path: 'README.md', additions: 2, deletions: 0 }] },
   destinationRef: { ref: 'refs/heads/main', object: { type: 'commit', sha: 'e'.repeat(40) } },
-  // Raw squash commit for the ordinary replay and lost-response inputs.
-  mergeCommit: { sha: 'e'.repeat(40), parents: [{ sha: 'b'.repeat(40) }], commit: { tree: { sha: 'c'.repeat(40) } } },
+  mergeCommit: squashCommit('b'.repeat(40)),
   statuses: [], posts: [], nextId: 100, failPost: false, failComment: false, failView: false, mergeReplies: [], mergeAttempts: [],
 });
 const ghState = () => JSON.parse(fs.readFileSync(ghStatePath, 'utf8'));
@@ -522,6 +544,7 @@ const mergeList = () => ghPosts('merge').map(() => 'merge');
 const clearMerges = () => { const st = ghState(); st.posts = st.posts.filter((x) => x.kind !== 'merge'); st.mergeAttempts = []; fs.writeFileSync(ghStatePath, JSON.stringify(st)); };
 fs.writeFileSync(path.join(ghDir, 'gh'), `#!${process.execPath}
 const fs = require('fs');
+${graphReply.toString()}
 const a = process.argv.slice(2);
 fs.appendFileSync(process.env.GH_FAKE_CALLS, JSON.stringify(a) + '\\n');
 const st = JSON.parse(fs.readFileSync(process.env.GH_FAKE_STATE, 'utf8'));
@@ -539,8 +562,8 @@ if (a[0] === 'pr' && a[1] === 'view') {
 if (a[0] === 'api') {
   const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
   const route = a.find((x) => x.startsWith('repos/')) || '';
-  if (!a.includes('-X') && route.endsWith('/git/ref/heads/main')) { console.log(JSON.stringify(st.destinationRef)); process.exit(0); }
-  if (!a.includes('-X') && st.mergeCommit && route.endsWith('/commits/' + st.mergeCommit.sha)) { console.log(JSON.stringify(st.mergeCommit)); process.exit(0); }
+  const graph = graphReply(st, a, route);
+  if (graph !== undefined) { console.log(graph); process.exit(0); }
   if (!post && /\\/commits\\/[0-9a-f]+\\/statuses/.test(route)) { console.log(JSON.stringify(st.statuses)); process.exit(0); }
   // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
   if (!post && /\\/commits\\/[0-9a-f]+\\/check-runs(\\?|$)/.test(route)) {
@@ -569,7 +592,7 @@ if (a[0] === 'api') {
     if (reply === 'ok') {
       const planeFile = process.env.PLANE_CALLS_FILE;
       st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: planeFile && fs.existsSync(planeFile) ? fs.readFileSync(planeFile, 'utf8').trim().split('\\n').filter(Boolean).length : 0 });
-      save(); console.log(JSON.stringify({ sha: 'm'.repeat(40), merged: true, message: 'Pull Request successfully merged' })); process.exit(0);
+      save(); console.log(JSON.stringify({ sha: st.mergeCommit.sha, merged: true, message: 'Pull Request successfully merged' })); process.exit(0);
     }
     save();
     if (reply === 'false200') { console.log(JSON.stringify({ merged: false, message: 'not merged' })); process.exit(0); }
@@ -1115,8 +1138,8 @@ function _runFakeGhInproc(a) {
   if (a[0] === 'api') {
     const post = a.includes('-X') && a[a.indexOf('-X') + 1] === 'POST';
     const route = a.find((x) => x.startsWith('repos/')) || '';
-    if (!a.includes('-X') && route.endsWith('/git/ref/heads/main')) return { code: 0, stdout: JSON.stringify(st.destinationRef) + '\n', stderr: '' };
-    if (!a.includes('-X') && st.mergeCommit && route.endsWith('/commits/' + st.mergeCommit.sha)) return { code: 0, stdout: JSON.stringify(st.mergeCommit) + '\n', stderr: '' };
+    const graph = graphReply(st, a, route);
+    if (graph !== undefined) return { code: 0, stdout: graph + '\n', stderr: '' };
     if (!post && /\/commits\/[0-9a-f]+\/statuses/.test(route)) return { code: 0, stdout: JSON.stringify(st.statuses) + '\n', stderr: '' };
     // the head's check runs (filter=all, one page): the summary's CheckRuns in the REST shape, read from lastRollup. It never touches rollupQueue and never saves.
     if (!post && /\/commits\/[0-9a-f]+\/check-runs(\?|$)/.test(route)) {
@@ -1145,7 +1168,7 @@ function _runFakeGhInproc(a) {
       if (reply === 'ok') {
         st.posts.push({ kind: 'merge', route, sha: fields.sha, merge_method: fields.merge_method, planeCalls: fs.existsSync(planeCallsFile) ? fs.readFileSync(planeCallsFile, 'utf8').trim().split('\n').filter(Boolean).length : 0 });
         save();
-        return { code: 0, stdout: JSON.stringify({ sha: 'm'.repeat(40), merged: true, message: 'Pull Request successfully merged' }) + '\n', stderr: '' };
+        return { code: 0, stdout: JSON.stringify({ sha: st.mergeCommit.sha, merged: true, message: 'Pull Request successfully merged' }) + '\n', stderr: '' };
       }
       save();
       if (reply === 'false200') return { code: 0, stdout: JSON.stringify({ merged: false, message: 'not merged' }) + '\n', stderr: '' };
@@ -1750,7 +1773,7 @@ function cleanGateInput(defaults, over) {
   const adopted = reviewSource?.kind === 'adopt';
   const reviewers = defaults.expectedReviewers.map((name, i) => ({ name, instanceId: seatModels.reviewers[i % seatModels.reviewers.length].instanceId }));
   const journal = { 'load-seat-models': { ok: true, json: JSON.stringify({ reviewers }) },
-    'write-change-record': { ok: true, tree } };
+    'write-change-record': { ok: true, head, baseSha, tree, liveRequirements: [] } };
   if (adopted) journal['check-adopt-preconditions'] = { ok: true, baseSha, pinnedHead: head };
   else {
     journal['check-worktree-preconditions'] = { ok: true, baseSha };

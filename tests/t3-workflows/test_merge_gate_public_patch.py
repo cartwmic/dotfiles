@@ -69,7 +69,7 @@ const compareCalls = (calls) => calls.filter((a) => a.some((x) => String(x).incl
 const runCase = async ({ cfg = {}, pr = {}, record = {} } = {}) => {
   cfgWith(cfg);
   fs.rmSync(pubCallsFile, { force: true });
-  setGh({ pr: { headRefOid: HEAD_1847, baseRefOid: BASE_1847, isCrossRepository: false, headRepository: { name: 'dotfiles', nameWithOwner: 'cartwmic/dotfiles' }, headRepositoryOwner: { login: 'cartwmic' }, changedFiles: 2, files: FILES, state: 'OPEN', body: 'Plane: WORK-12\n', ...pr } });
+  setGh({ mergeCommit: squashCommit(BASE_1847), pr: { headRefOid: HEAD_1847, baseRefOid: BASE_1847, isCrossRepository: false, headRepository: { name: 'dotfiles', nameWithOwner: 'cartwmic/dotfiles' }, headRepositoryOwner: { login: 'cartwmic' }, changedFiles: 2, files: FILES, state: 'OPEN', body: 'Plane: WORK-12\n', ...pr } });
   setIntentMode('pass');
   clearMerges();
   asks.length = 0;

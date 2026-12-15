@@ -3084,7 +3084,7 @@ if (!String(rec.reviewSource.inheritedRecord).endsWith(`${full.name}.json`)) fai
 const row = logRows().find((x) => x.run === p.name && x.stage === 'adopt');
 same([row.outcome, row.inherited_record, row.owner_wait_ms, row.head, row.reviews.length], ['completed', true, 0, head, 2], 'the adopt stage row');
 // the unmodified merge-gate accepts the adopt record for its head, and checks the inherited intent
-const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ pr: { headRefOid: headSha, baseRefOid: fullRec.baseSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
+const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ mergeCommit: squashCommit(fullRec.baseSha, gitIn(fwt, 'rev-parse', headSha + '^{tree}').trim()), pr: { headRefOid: headSha, baseRefOid: fullRec.baseSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
 const mg = await mergeOn(recordFileFor(p.name), head);
 same([mg.merged, mg.outcome], [true, 'merged'], 'the unmodified merge-gate merges the adopt record');
 same(intentCaptured('messages'), 'INHERIT-INTENT-SENTINEL', 'merge-gate checked the inherited intent');
@@ -3171,7 +3171,7 @@ same(x.r.result.outcome, 'completed', 'the owner approves: the adopt run complet
 const approvedRec = recordOf(x.r.result);
 same([approvedRec.reviewSource.intentApprovedBy, approvedRec.intentText], ['owner-gate', 'GATE-INTENT-SENTINEL'], 'the record carries the approved intent and who approved it');
 setIntentMode('pass');
-setGh({ pr: { headRefOid: approvedRec.head, baseRefOid: approvedRec.baseSha, body: `Plane: ${x.p.planeItem}\n` } }); clearMerges();
+setGh({ mergeCommit: squashCommit(approvedRec.baseSha, gitIn(repo, 'rev-parse', approvedRec.head + '^{tree}').trim()), pr: { headRefOid: approvedRec.head, baseRefOid: approvedRec.baseSha, body: `Plane: ${x.p.planeItem}\n` } }); clearMerges();
 const gmg = (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recordFileFor(x.p.name) })).result;
 same([gmg.merged, gmg.outcome, intentCaptured('messages')], [true, 'merged', 'GATE-INTENT-SENTINEL'], 'the unmodified merge-gate merges the owner-gated adopt record and checks its intent');
 // an intent longer than a question shows: the question names the file, and the file holds all of it

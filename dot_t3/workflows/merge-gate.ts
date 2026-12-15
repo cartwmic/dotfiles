@@ -8,7 +8,7 @@
 // so this lock stops the careless and the in-hook bypass, not a deliberate agent that runs `gh` outside the hook. The change record is an unsigned file and can be forged the same way. The measure: the gate logs the id of every status it posts (`status-posted`); any
 // `merge-gate/*` status on the head that is not in that log is logged as `foreign-status` in workflows.jsonl. Closing it fully needs a GitHub App or a token only the gate holds (a follow-up).
 // The merge is one `gh api PUT repos/O/R/pulls/N/merge` pinned to the head the record covers (`sha=`), so a push since the pass is refused by GitHub itself. "Base branch was modified" can retry only while main still matches the reviewed base; the answer is classified by GitHub's own message text
-// over stdout and stderr, and an HTTP 200 with `merged: true` is trusted. After a lost response or replay, read the PR and verify its merge commit against the reviewed history.
+// over stdout and stderr. Verify the landed commit against the reviewed history on success, a lost response or replay.
 // `agent-check intent` (MERGE_GATE_AGENT_CHECK_BIN overrides the binary) compares the PR's changed files with the owner's intent before the owner is asked. A refusal stops the merge ("plan-blocked").
 // For a public PR from its own repository, that check also gets the whole verified patch as delimited, untrusted evidence (`publicPatchEvidence`). A public PR whose patch cannot be shown whole blocks as `plan-check-incomplete`, never as a pass. A fork or a source that is not public gets the file stats alone, as before.
 // For a kit PR, read the kit run with `workflows show` and check its verified tree with `change review-packet` on a clean checkout of the PR head.
@@ -16,7 +16,7 @@
 // MERGE_GATE_WORKFLOWS_BIN, MERGE_GATE_CHANGE_BIN and MERGE_GATE_KIT_REMOTE (the git remote the PR head is fetched from; default the PR's GitHub repo) override the kit's `workflows` and `change` commands and that remote.
 // MERGE_GATE_VOUCH_BIN and MERGE_GATE_COMMENT_SYNC_BIN override `vouch` and `comment-sync`. MERGE_GATE_POLL_MS, MERGE_GATE_SETTLE_MS and MERGE_GATE_WAIT_MS set the poll interval, how long an empty check list counts as pending, and the longest wait.
 // Plane (workflow_clients/plane-lifecycle.ts): the gate needs one Plane key. It comes from the payload `planeItem`, the change record's `planeItem`, or the PR body's `Plane: PROJ-N` line; they must be valid and agree, and a body that says another key or `none` blocks
-// (`plane-key-mismatch`, `plane-key-malformed`, `plane-key-missing`) before anything merges. A refusal is also commented on the item (warn-and-continue). After a successful merge the item moves to Done (`plane-item transition`, MERGE_GATE_PLANE_ITEM_BIN overrides the binary);
+// (`plane-key-mismatch`, `plane-key-malformed`, `plane-key-missing`) before anything merges. A refusal is also commented on the item (warn-and-continue). After a verified merge with no outstanding live proof the item moves to Done (`plane-item transition`, MERGE_GATE_PLANE_ITEM_BIN overrides the binary);
 // it retries once, and a second failure returns `merged-plane-failed`, never silence. A comment with the PR link follows (warn-and-continue).
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -30,6 +30,7 @@ import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/
 import { extractPlaneKeys, markDone, planeKeyOk, progress } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { ReviewJournal } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
@@ -771,6 +772,22 @@ async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed"
   }
 }
 
+// The completed change journal is the authority, never a PR field or a gate option.
+// Until a verified deployment reader exists, only an explicit empty declaration
+// on the writer's exact revision can release the Plane transition.
+function noLiveWork(journal: ReviewJournal, record: Record<string, any>): boolean {
+  const { run, steps } = journal;
+  if (run.workflow !== "change" || run.runId !== record.workflowId || run.status !== "completed"
+      || run.result?.name !== record.name || run.result?.outcome !== "completed") return false;
+  const writes = steps.filter(s => s.name === "write-change-record");
+  if (writes.length !== 1 || writes[0].kind !== "step" || writes[0].status !== "completed") return false;
+  const write = writes[0].result as Record<string, unknown> | undefined;
+  const empty = (rows: unknown) => Array.isArray(rows) && rows.length === 0;
+  return write?.ok === true && write.head === record.head && write.tree === record.tree
+    && write.baseSha === record.baseSha && empty(write.liveRequirements)
+    && (!("liveRequirements" in record) || empty(record.liveRequirements));
+}
+
 function logPlaneDone(payload: { prUrl: string }, bar: string, item: string, res: { ok: boolean; detail: string }, outcome: string, t0: number): void {
   appendWorkflowLog({ action: "plane-done", prUrl: payload.prUrl, bar, outcome, detail: res.ok ? item : `${item}: ${res.detail}`, duration_ms: Date.now() - t0 });
 }
@@ -791,7 +808,7 @@ export function classifyMerge(res: { code: number | null; stdout: string; stderr
   return { kind: "failed", detail: res.code === 0 ? `merge not confirmed: ${said}` : `merge refused: ${said || `exit ${res.code}`}` };
 }
 
-// A replay or lost response needs both the reviewed graph and a branch that
+// Every merge needs both the reviewed graph and a branch that
 // contains it. An unreadable response is distinct from a graph that disagrees.
 function graphSha(value: unknown): string {
   if (typeof value !== "string" || !isSha40(value.toLowerCase())) throw new Error("unreadable graph id");
@@ -887,7 +904,7 @@ async function verifyDestination(repo: string, branch: string, method: string, o
 async function mergePr(prUrl: string, method: string, head: string, base: string, tree: string): Promise<{ ok: boolean; kind: string; detail: string }> {
   const pr = parsePr(prUrl);
   if (!pr) return { ok: false, kind: "failed", detail: "pr url not understood" };
-  const reconcile = async ({ merge, branch }: Awaited<ReturnType<typeof readPins>>, requests: number) => {
+  const reconcile = async ({ merge, branch }: { merge: string; branch: string }, requests: number) => {
     const log = { action: "merge-readback", prUrl, requests, method, head, base, branch, destination: merge };
     let ok: boolean;
     try {
@@ -918,7 +935,12 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
     appendWorkflowLog({ action: "merge-request", prUrl, method, head, base, attempt: i });
     const res = await runCommand("gh", ["api", "-X", "PUT", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${head}`], { timeout: 60_000 });
     const got = classifyMerge(res);
-    if (got.kind === "merged") return { ok: true, kind: "merged", detail: i > 1 ? `merged on attempt ${i}` : "merged" };
+    if (got.kind === "merged") {
+      // The PUT pins only the head. Check the returned commit independently
+      // even on a 200. A stale parent cannot be repaired with another PUT.
+      const sha = JSON.parse(res.stdout).sha;
+      return reconcile({ branch: current.branch, merge: typeof sha === "string" ? sha.toLowerCase() : "" }, i);
+    }
     last = got;
     // An error or a timeout may still have merged: the PR is read again, and counts as merged only on the head the record covers.
     if (got.kind !== "head-moved") {
@@ -1032,9 +1054,9 @@ workflow(
 
     // The Coordinator thread comes first: every ask and the run's end are told to it. No thread id ends the run before anything is posted to GitHub (`notify-thread-failed`, which the watchdog counts as a failure).
     const owner: OwnerCtx = { run: payload.prUrl, threadId: "", threadSource: "none" };
-    const finish = (result: { merged: boolean; outcome: string; prUrl: string }) =>
+    const finish = (result: { merged: boolean; outcome: string; prUrl: string }, summary?: string) =>
       Effect.gen(function* () {
-        yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${result.merged ? "merged" : "not merged"}: ${result.prUrl}` });
+        yield* notifyRunEnd(owner, { outcome: result.outcome, summary: summary ?? `${result.merged ? "merged" : "not merged"}: ${result.prUrl}` });
         return result;
       });
     const thread = yield* resolveThread(payload.notifyThreadId);
@@ -1200,7 +1222,7 @@ workflow(
     const recordFile = payload.changeRecord?.trim() ?? "";
     const rec = yield* step(
       "check-record",
-      { returns: Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, json: Schema.String, intentFile: Schema.String }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, json: Schema.String, intentFile: Schema.String, noLiveWork: Schema.optionalKey(Schema.Boolean) }) },
       Effect.gen(function* () {
         return yield* Effect.promise(async () => {
           const fail = (reason: string) => ({ ok: false, reason, json: "", intentFile: "" });
@@ -1225,9 +1247,17 @@ workflow(
           } catch {
             return fail(kit ? "native adoption record unreadable" : "change record unreadable");
           }
+          // Reuse the exact server journal read for the review, including
+          // triaged changes. Older check-record results have no clearance.
+          let cleared = false;
+          const readJobs: typeof readReviewJobs = async (workflow, stages) => {
+            const data = await readReviewJobs(workflow, stages);
+            cleared = data.ok && noLiveWork(data.journal, record);
+            return data;
+          };
           // A stale or unfinished record cannot name review jobs for this PR.
           const evidence = record?.triage && !recordHeadProblem(record, prInfo.head)
-            ? await readTriageEvidence(record, "completed", readReviewJobs, sha256Text)
+            ? await readTriageEvidence(record, "completed", readJobs, sha256Text)
             : undefined;
           const valid = validateChangeRecord(record, prInfo.head, evidence, bar);
           const logReview = (result: { ok: boolean; reason: string }) => appendWorkflowLog({
@@ -1250,7 +1280,7 @@ workflow(
             appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, outcome: "incomplete", patch: "refused: " + reason });
             return fail(reason);
           }
-          const jobs = record.triage?.dispositions?.length ? valid : await checkCleanJobs(record, "completed", readReviewJobs, sha256Text);
+          const jobs = record.triage?.dispositions?.length ? valid : await checkCleanJobs(record, "completed", readJobs, sha256Text);
           logReview(jobs);
           if (!jobs.ok) return fail(jobs.reason);
           // Only a kit run checked here can add kit details to the public summary.
@@ -1292,7 +1322,7 @@ workflow(
             if (!inline.ok) return fail(inline.reason);
             if (inline.text) record.intentText = inline.text;
           }
-          return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file };
+          return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file, noLiveWork: cleared };
         });
       }),
     );
@@ -1606,6 +1636,23 @@ workflow(
     );
     if (!merged.ok) {
       return yield* blockWith(["execution-failure", "merge-unverified", "wrong-target", "pr-closed", "head-moved", "base-moved", "merge-race-exhausted"].includes(merged.kind) ? merged.kind : "merge-failed", merged.detail);
+    }
+
+    // Gate both attempts, including a resume from an older journal. Keep
+    // the merge result separate from completion so nobody retries the merge.
+    if (rec.noLiveWork !== true) {
+      const detail = `${planeItem} stays open pending verified live evidence`;
+      yield* step(
+        "plane-live-pending",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog({ action: "plane-done", prUrl: payload.prUrl, bar, item: planeItem, outcome: "live-pending", detail });
+          const said = yield* Effect.promise(() => progress(planeClient(), { key: planeItem, runId: "merge-gate", text: detail, links: [{ label: "Pull Request", url: payload.prUrl }] }));
+          if (!said.ok) appendWorkflowLog({ action: "plane-degraded", prUrl: payload.prUrl, item: planeItem, detail: "the live evidence hold comment was not posted" });
+          return { ok: said.ok };
+        }),
+      );
+      return yield* finish({ merged: true, outcome: "merged", prUrl: payload.prUrl }, `Merged ${payload.prUrl}. ${detail}.`);
     }
 
     // After the merge, in steps of their own so a replay never merges twice and never moves the item twice. Moving the item to Done is retried once; a second failure is returned, never silent.
