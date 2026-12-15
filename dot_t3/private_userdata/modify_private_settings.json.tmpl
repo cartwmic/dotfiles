@@ -438,6 +438,10 @@ fi
 {{- $want = set $want "pi" (dict "driver" "pi" "enabled" true) }}
 {{- /* pi-lead was retired 2026-12-08: it stays in OWNED, missing from WANT, so the next apply deletes the deployed entry from settings.json. Remove it from OWNED once every personal machine has applied. */}}
 {{- $owned = append (append $owned "pi") "pi-lead" }}
+{{- /* claude-judge: the isolated judge instance, on the same gate as pi (personal Linux, not container mode). It is not a seat: no workflow, brief or seat list selects it, and it has no consumer; activation is a separate decision. Its settings file holds hooks off and the t3-code denial, and its MCP file is the empty strict one. The flags deny the built-in tools, the t3-code server and slash commands. Owned for removal, so an apply after removal deletes it. */}}
+{{- $judge := dict "driver" "claudeAgent" "displayName" "Claude (judge)" "enabled" true "config" (dict "launchArgs" (printf "--bare --settings %s/judge.json --tools NoTools --disallowedTools mcp__t3-code --strict-mcp-config --mcp-config %s/mcp-scout.json --disable-slash-commands" $fleet $fleet)) }}
+{{- $want = set $want "claude-judge" $judge }}
+{{- $owned = append $owned "claude-judge" }}
 {{- end }}
 {{- if eq .chezmoi.os "linux" }}
 {{- /* seat-homelab-chat: the durable lead that answers #homelab, with a fixed tool list held by a PreToolUse hook in its settings file (docs/profiles.md, "Agent seat instances"). Rendered on personal Linux, where the coordinator runs, and in container mode (the agent host pod, which is Linux: the pod's T3 hosts the #homelab lead, and its settings file, MCP file and hook script are laid down by the same apply); the personal Mac gets no instance and the work profile's restricted work mode writes none. Same window and environment as seat-lead (no advisor); its MCP file holds hindsight only. */}}

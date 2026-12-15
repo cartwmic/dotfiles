@@ -381,6 +381,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             # The cause of a failed check (error-let-through) goes to stderr; the stdout word stays the same, so the TS client reads the same outcome.
             if outcome.message:
                 print(f"error: {outcome.message}", file=sys.stderr)
+            # The checked 429 diagnostic (fixed-list names and codes, numbers, Retry-After): one stderr line for the workflow client. Stdout is unchanged.
+            if outcome.rate_limit:
+                print("rate-limit: " + json.dumps(outcome.rate_limit, sort_keys=True, separators=(",", ":")), file=sys.stderr)
             print(f"intent-preservation: {outcome.outcome}")
             return 0
 

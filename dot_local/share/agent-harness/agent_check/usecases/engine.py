@@ -24,6 +24,7 @@ from agent_check.domain.models import (
     TOGGLEABLE_JUDGES,
     UNVOUCHED_ARTIFACT_RULE,
     ArtifactRef,
+    encode_delivered,
     evaluate_bench,
     extract_artifact_refs,
     plan_state_text,
@@ -122,6 +123,9 @@ class LogPort(Protocol):
         requirement_index: Optional[int] = None,
         requirement_score: Optional[float] = None,
         kind: Optional[str] = None,
+        returned_model: Optional[str] = None,
+        returned_model_omitted: Optional[bool] = None,
+        patch_encoding: Optional[dict] = None,
     ) -> None:
         ...
 
@@ -144,6 +148,8 @@ class CheckOutcome:
     playbook_id: str
     outcome: str
     message: str
+    # Only for a delivered intent that failed on an HTTP 429: the checked diagnostic (adapters/openrouter.py). Logged on stderr only, never in the row.
+    rate_limit: Optional[Dict[str, object]] = None
 
 
 @dataclass(frozen=True)
@@ -259,10 +265,14 @@ def _evaluate_rule(
     block_above: Optional[float] = None,
     namer: Optional[Callable[[], NamingResult]] = None,
     kind: Optional[str] = None,
+    patch_encoding: Optional[dict] = None,
 ) -> CheckOutcome:
     """`question`, `block_above`, `namer` and `kind` are for `intent --kind plan` only; left None, the rule runs as before (its own question, the
-    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key)."""
+    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key). `patch_encoding` is the metrics of a golden edit encoding
+    (delivered intent only); it is logged as one key, and only when set."""
     tag = {} if kind is None else {"kind": kind}
+    if patch_encoding is not None:
+        tag["patch_encoding"] = patch_encoding
 
     def record(**row) -> None:
         log.record_action(**row, **tag)
@@ -311,6 +321,8 @@ def _evaluate_rule(
         # The matched input-limit 422 keeps its complete body in this local delivered intent row only; the outcome message (the CLI's `error:` line) stays the short diagnostic.
         local_body = getattr(exc, "local_body", None)
         row_err = local_body if action_name == "intent" and kind is None and isinstance(local_body, str) else err
+        # The checked 429 diagnostic goes back to the CLI for stderr, on the same delivered intent path only. The row and the message do not change.
+        rate_limit = getattr(exc, "rate_limit", None) if action_name == "intent" and kind is None else None
         record(
             action_id=action_id,
             utc=utc,
@@ -325,7 +337,7 @@ def _evaluate_rule(
             session=session,
             error=row_err,
         )
-        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
+        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err, rate_limit=rate_limit if isinstance(rate_limit, dict) else None)
 
     dur = now_ms() - t0
     usage_kw = {
@@ -333,6 +345,15 @@ def _evaluate_rule(
         "output_tokens": verdict.output_tokens,
         "cost_usd": verdict.cost_usd,
     }
+    # The name the response gave for the model: logged on the delivered intent row only. `returned_model` is written when it passes the check
+    # again here; a name given but withheld (or refused here) is only `returned_model_omitted: true`. Nothing is written when none was given.
+    if action_name == "intent" and kind is None:
+        returned = getattr(verdict, "returned_model", None)
+        if returned is not None:
+            if isinstance(returned, str) and returned and scrub_secrets(returned) == returned:
+                usage_kw["returned_model"] = returned
+            else:
+                usage_kw["returned_model_omitted"] = True
     flagged = verdict.positive if block_above is None else verdict.confidence > block_above
     if not flagged:
         record(
@@ -564,6 +585,8 @@ def run_intent_check(
             namer=lambda: name_refused_requirement(classifier=classifier, model=model, owner=owner_messages, asks=asks_text, text=plan_text),
             kind="plan",
         )
+    # The gate's oversized golden JSONL hunk, re-expressed as exact edits. Only the delivered text is encoded; the owner and asks text is not.
+    diff_stat, patch_encoding = encode_delivered(diff_stat)
     combined = (
         f"OWNER MESSAGES:\n{owner_messages}\n\n"
         f"ASKS / INTENT CHECKLIST:\n{asks_text}\n\n"
@@ -582,6 +605,7 @@ def run_intent_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="intent",
+        patch_encoding=patch_encoding,
     )
 
 

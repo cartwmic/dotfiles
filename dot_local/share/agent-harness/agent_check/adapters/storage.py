@@ -153,6 +153,9 @@ class JsonlLogAdapter:
         requirement_index: Optional[int] = None,
         requirement_score: Optional[float] = None,
         kind: Optional[str] = None,
+        returned_model: Optional[str] = None,
+        returned_model_omitted: Optional[bool] = None,
+        patch_encoding: Optional[dict] = None,
     ) -> None:
         row = {
             "action_id": action_id,
@@ -172,9 +175,15 @@ class JsonlLogAdapter:
             "error": error,
         }
         # Only when set, so every other row stays byte for byte as it was. Never the requirement's text: only its number and score.
-        for key, val in (("requirement_index", requirement_index), ("requirement_score", requirement_score), ("kind", kind)):
+        for key, val in (("requirement_index", requirement_index), ("requirement_score", requirement_score), ("kind", kind), ("returned_model", returned_model)):
             if val is not None:
                 row[key] = val
+        # The flag is written only as true: its absence means the response named no model (or the row predates this field).
+        if returned_model_omitted:
+            row["returned_model_omitted"] = True
+        # Safe metrics of a golden edit encoding only (encoding, sizes, edit count and hash): never anything from the records. Only when set.
+        if patch_encoding is not None:
+            row["patch_encoding"] = patch_encoding
         self._append(self.action_log, row)
 
     def record_refusal(
