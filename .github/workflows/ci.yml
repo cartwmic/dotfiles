@@ -337,17 +337,23 @@ jobs:
 
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
-  # On a pull request this job is skipped and shown as `tests (main and manual runs)`, so no pull request run carries the name `tests`. Its span is read by job `suite-time-budget`.
+  # On a pull request this job is skipped and shown as `tests (main and manual runs)`, so no pull request run carries the name `tests`. Its evidence is read by job `suite-time-budget`.
+  # AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (matrix shard 1 and 2). Leg 1 keeps the name `tests` and the full-suite
+  # clock; leg 2 is `tests-workflows-shard-2`. Both run the same pinned setup, then scripts/ci-linux.sh, which runs each leg's shard first.
+  # Exception to "within existing resources" (AGENT-323, #6109): one extra standard GitHub-hosted Linux runner, full runs only (this job).
   tests:
-    name: ${{ github.event_name == 'pull_request' && 'tests (main and manual runs)' || 'tests' }}
+    name: ${{ github.event_name == 'pull_request' && (matrix.shard == 2 && 'tests-workflows-shard-2 (main and manual runs)' || 'tests (main and manual runs)') || (matrix.shard == 2 && 'tests-workflows-shard-2' || 'tests') }}
     runs-on: ubuntu-latest
     needs: plan
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.run == '' }}
-    outputs:
-      span_seconds: ${{ steps.workflow_span.outputs.seconds }}
-      span_ran: ${{ steps.workflow_span.outputs.ran }}
-      span_failed: ${{ steps.workflow_span.outputs.failed }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
+      # The first step of both legs, so its time marks the start of the leg's setup (the monotonic clock of this runner; scripts/ci-par.py reads it).
+      - name: Record the leg start (monotonic seconds)
+        run: python3 -c 'import time; print(repr(time.monotonic()))' > "$RUNNER_TEMP/leg-start-mono"
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -386,21 +392,26 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
-      # Wall time of scripts/ci-linux.sh: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
-      # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched).
+      # Wall time of scripts/ci-linux.sh on leg 1: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
+      # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched). On leg 1 this is the primary
+      # leg's Linux run: its shard (shard 1 of tests/t3-workflows), then the remaining Linux work. The cross-shard budget is job `suite-time-budget`, a separate measure.
       - name: Start the full-suite timer
         id: suite_start
+        if: ${{ matrix.shard == 1 }}
         run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
+        # The shard names reach only the two ci-par calls in scripts/ci-linux.sh (never another process it starts). Each leg has its own evidence file.
         env:
-          CI_WORKFLOW_SPAN_FILE: ${{ runner.temp }}/workflow-span.json # scripts/ci-par.py writes the tests/t3-workflows span here (full mode only)
+          CI_WORKFLOW_SHARD: ${{ matrix.shard }}/2
+          CI_WORKFLOW_SHARD_FILE: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
+          CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
       # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
       - name: Stop the full-suite timer
         id: suite_stop
-        if: ${{ !cancelled() && steps.suite_start.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.suite_start.outcome == 'success' }}
         env:
           STARTED: ${{ steps.suite_start.outputs.started }}
           JOB_STATUS: ${{ job.status }}
@@ -410,37 +421,12 @@ jobs:
             *) echo "seconds=$(( $(date +%s) - STARTED ))" >> "$GITHUB_OUTPUT" ;;
           esac
           if [ "${JOB_STATUS:-}" = failure ]; then echo "failed=true" >> "$GITHUB_OUTPUT"; fi
-      # The unrounded span of tests/t3-workflows, from CI_WORKFLOW_SPAN_FILE. It becomes the job outputs that job `suite-time-budget` reads. A missing or invalid file
-      # writes no output and exits 0, so the budget then fails as "no valid measurement" and this step never turns the suite red by itself.
-      - name: "Read the workflow-span measurement (for job suite-time-budget)"
-        id: workflow_span
-        if: ${{ !cancelled() }}
-        env:
-          SPAN_FILE: ${{ runner.temp }}/workflow-span.json
-        run: |
-          python3 - <<'PY'
-          import json, math, os
-          try:
-              with open(os.environ["SPAN_FILE"], encoding="utf-8") as f:
-                  span = json.load(f)
-              seconds, ran, failed = span["seconds"], span["ran"], span["failed"]
-              if type(seconds) is not float or not math.isfinite(seconds):
-                  raise ValueError("seconds")
-              if type(ran) is not int or type(failed) is not bool:
-                  raise ValueError("ran or failed")
-          except (OSError, ValueError, KeyError, TypeError):
-              raise SystemExit(0)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"seconds={seconds!r}\n")
-              out.write(f"ran={ran}\n")
-              out.write("failed=" + ("true" if failed else "false") + "\n")
-          PY
       # A pull request that changes what a Python script does needs a test that notices each changed hunk (dotfiles#641: two fix
       # commits added tests, none for the loop rule they rewrote, and review round 2 found the regression there). It undoes each hunk
       # in a copy of HEAD and runs the tests that name the script. Its own unit suite is tests/untested-hunks-check. After the suites,
       # whatever they did, so a red here never hides a red suite (and the reverse). PRs only, like the step above.
       - name: "Untested hunks: fail when the pull request changes a script and no test depends on a changed hunk (scripts/check-untested-hunks.py)"
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && matrix.shard == 1 && github.event_name == 'pull_request' }}
         timeout-minutes: 30 # the checker stops its own run at 1500 s (UNTESTED_HUNKS_BUDGET) and prints NOT CHECKED for the rest; a test file stops at 600 s (UNTESTED_HUNKS_TIMEOUT)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -450,7 +436,7 @@ jobs:
       # The runner is thrown away when the job ends, so the check's record (one JSON line per run: outcome, counts, and the paths that
       # failed, were not checked or were declared) is kept as a workflow artifact. The check also writes it to the run's summary page.
       - name: "Untested hunks: keep the check's record (log.jsonl) as a workflow artifact"
-        if: ${{ always() && github.event_name == 'pull_request' }}
+        if: ${{ always() && matrix.shard == 1 && github.event_name == 'pull_request' }}
         uses: actions/upload-artifact@v7
         with:
           name: check-untested-hunks-log
@@ -460,13 +446,13 @@ jobs:
       # It comes last and only after every step passed, on a pull request, so a failed or partial run leaves none. `mise-tests` is checked by `plan` itself.
       - name: "Record the tree this run passed in full"
         id: tested_tree
-        if: ${{ success() && github.event_name == 'pull_request' }}
+        if: ${{ success() && matrix.shard == 1 && github.event_name == 'pull_request' }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           echo "$tree" > "$RUNNER_TEMP/tested-tree"
       - name: "Keep the record (artifact tested-tree-<tree>)"
-        if: ${{ success() && github.event_name == 'pull_request' }}
+        if: ${{ success() && matrix.shard == 1 && github.event_name == 'pull_request' }}
         uses: actions/upload-artifact@v7
         with:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}
@@ -474,7 +460,7 @@ jobs:
           retention-days: 30
       # Last step, so its line is the one thing to grep. A red suite is marked, so the median skips it.
       - name: Log the full-suite wall time
-        if: ${{ !cancelled() && steps.suite_stop.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.suite_stop.outcome == 'success' }}
         env:
           SECONDS_TAKEN: ${{ steps.suite_stop.outputs.seconds }}
           FAILED: ${{ steps.suite_stop.outputs.failed }}
@@ -488,11 +474,22 @@ jobs:
           esac
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
+      # Both legs: the shard's evidence (JSON: the tests it ran, outcomes, its monotonic times and the server clock samples). Job `suite-time-budget` reads
+      # it by the name below, which is unique per shard and per run attempt. A missing file fails the upload, and the budget then fails closed.
+      - name: "Keep the shard evidence (artifact workflow-shard-<shard>-attempt-<attempt>)"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: workflow-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
 
-  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless job `tests` succeeded, with no failure, and the workflow suite
-  # (tests/t3-workflows, the unrounded span from scripts/ci-par.py) took more than 0 s and under 120 s. On a pull request it is skipped and named
-  # `suite-time-budget (main and manual runs)`. Branch protection requires only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires this
-  # check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts and dot_local/share/agent-harness/hooks/pr_plane_key.py).
+  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless both legs of job `tests` succeeded, and the two shards of
+  # tests/t3-workflows ran every test once, with the seven known skips, and their span across both runners (each runner's monotonic clock tied to the
+  # server's Date header, before and after its shard) took more than 0 s and under 120 s. The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the
+  # same pinned Python 3.14 as the tests. On a pull request it is skipped and named `suite-time-budget (main and manual runs)`. Branch protection requires
+  # only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires this check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts
+  # and dot_local/share/agent-harness/hooks/pr_plane_key.py).
   # The way back: delete this job, drop both names from those two readers, or `git revert` the merge commit.
   suite-time-budget:
     name: ${{ github.event_name == 'pull_request' && 'suite-time-budget (main and manual runs)' || 'ci-time-budget' }}
@@ -500,38 +497,31 @@ jobs:
     needs: tests
     if: ${{ !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'failure') }}
     timeout-minutes: 5
+    permissions:
+      actions: read # to download the two shards' evidence artifacts
+      contents: read
     steps:
-      - name: "ci-time-budget: tests/t3-workflows under 120 s (blocking on cartwmic/dotfiles)"
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: "Download the two shards' evidence (this run and attempt; a missing file fails the budget)"
         env:
-          TESTS_RESULT: ${{ needs.tests.result }}
-          SPAN_S: ${{ needs.tests.outputs.span_seconds }}
-          SPAN_RAN: ${{ needs.tests.outputs.span_ran }}
-          SPAN_FAILED: ${{ needs.tests.outputs.span_failed }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import math, os, sys
-          result = os.environ.get("TESTS_RESULT", "")
-          raw = os.environ.get("SPAN_S", "")
-          ran = os.environ.get("SPAN_RAN", "")
-          failed = os.environ.get("SPAN_FAILED", "")
-          try:
-              seconds = float(raw)
-          except ValueError:
-              seconds = float("nan")
-          if result != "success":
-              verdict = "FAIL - tests " + (result or "missing")
-          elif failed != "false" or not ran.isdigit() or int(ran) <= 0 or not math.isfinite(seconds) or seconds <= 0:
-              verdict = "FAIL - no valid measurement"
-          elif seconds >= 120:
-              verdict = f"FAIL - overrun {raw} s >= 120 s"
-          else:
-              verdict = f"OK - tests/t3-workflows took {raw} s (budget 120 s)"
-          line = "ci-time-budget: " + verdict
-          print(line)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write(line + "\n")
-          sys.exit(0 if verdict.startswith("OK") else 1)
-          PY
+          mkdir -p "$RUNNER_TEMP/ev/1" "$RUNNER_TEMP/ev/2"
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
+      - name: "ci-time-budget: tests/t3-workflows under 120 s across both shards (blocking on cartwmic/dotfiles)"
+        env:
+          CI_RECONCILE_SHARDS: "1"
+          TESTS_RESULT: ${{ needs.tests.result }}
+          CI_SHARD_EVIDENCE_1: ${{ runner.temp }}/ev/1/workflow-shard-1.json
+          CI_SHARD_EVIDENCE_2: ${{ runner.temp }}/ev/2/workflow-shard-2.json
+        run: python3 scripts/ci-par.py
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
   # Not in scripts/ci-linux.sh: it reads GitHub through gh, and kgate pods run ci-linux.sh with no gh login.
