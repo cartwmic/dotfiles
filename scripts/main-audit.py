@@ -669,8 +669,7 @@ def judge_update(x, sl, m, p):
             else:
                 E("waiver", "waiver-authority-unverified", pr=n, observed="row present; authority not yet shipped")
 
-    if single or (complete and not matches) or not complete:
-        statuses(x, E, n, head, prurl, merged_at, single and complete)
+    statuses(x, E, n, head, prurl, merged_at, single and complete)
     if single:
         contract(x, E, n)
     closure(x, E, m, n, prurl, merged_at, R, matches, pr)
