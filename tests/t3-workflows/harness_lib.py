@@ -1924,7 +1924,7 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   const sig = await standInSignal();
   process.env.WATCHDOG_T3_LIST_FILE = '';
   // Only the tested call hangs. Any other read (a thread show, for one) fails at once instead of waiting out a real 15 s kill.
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$#:$1:$2:$3" in "3:workflow:list:--json") ${sig.call}; exec sleep 30;; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$#:$1:$2:$3" in "3:workflow:list:--json") ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
   same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
