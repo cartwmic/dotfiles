@@ -32,12 +32,13 @@ scan() {
   done
 }
 
+list="${TMPDIR:-/tmp}/check-vouch-pass-string.$$"
+trap 'rm -f "$list"' EXIT
 {
   find dot_t3/workflows dot_local/share/agent-harness/hooks dot_local/share/agent-harness/workflow_clients -type f \( -name '*.ts' -o -name '*.py' -o -name '*.mjs' \) 2>/dev/null
   find dot_local/bin -type f 2>/dev/null
-} | sort -u > "${TMPDIR:-/tmp}/check-vouch-pass-string.$$" || true
-scan < "${TMPDIR:-/tmp}/check-vouch-pass-string.$$"
-rm -f "${TMPDIR:-/tmp}/check-vouch-pass-string.$$"
+} | sort -u > "$list" || true
+scan < "$list"
 
 if [ "$status" -eq 0 ]; then
   echo "check-vouch-pass-string: no code outside vouch names the pass text"
