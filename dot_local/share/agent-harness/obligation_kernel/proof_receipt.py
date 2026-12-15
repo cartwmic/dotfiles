@@ -72,6 +72,11 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 JOB_ID = re.compile(r"kgate-[0-9]+-[0-9]+")
 RECEIPT_TAG = b"OBL-RECEIPT "
+# The only workflow-suite commands: one change shard each, four CPUs, 1Gi request and limit. Any other spelling is refused.
+WORKFLOW_ARGVS = [
+    ["kgate", "--cpu", "4", "--mem", "1Gi", "--mem-limit", "1Gi", "--", "scripts/ci-suite", "--change-shard", "1/2", "tests/t3-workflows"],
+    ["kgate", "--cpu", "4", "--mem", "1Gi", "--mem-limit", "1Gi", "--", "scripts/ci-suite", "--change-shard", "2/2", "tests/t3-workflows"],
+]
 
 
 def valid_watch(p):
@@ -282,10 +287,10 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
         return refused("the suite or kgate command does not match the host binding", bkey)
     cmd = argv[argv.index("--") + 1:]
     workflow_suite = "tests/t3-workflows"
-    if binding["suite"] == workflow_suite or (cmd[:1] == ["scripts/ci-suite"] and workflow_suite in cmd):
-        if (parser != "unittest" or binding["suite"] != workflow_suite or binding["env"]
-                or argv != ["kgate", "--cpu", "4", "--", "scripts/ci-suite", workflow_suite]):
-            return refused("the workflow suite needs four CPUs, its exact command, no extra environment and the unittest parser", bkey)
+    if binding["suite"] == workflow_suite or (cmd[:1] == ["scripts/ci-suite"] and any(workflow_suite in a or a.startswith("--change-shard") for a in cmd)):
+        if parser != "unittest" or binding["suite"] != workflow_suite or binding["env"] or argv not in WORKFLOW_ARGVS:
+            return refused("the workflow suite runs only as one of these exact commands, with the unittest parser and no extra environment: "
+                           + " | ".join(" ".join(a) for a in WORKFLOW_ARGVS), bkey)
     try:
         tr = pinned_tree(binding["kgate_sha256"])
     except Exception:
