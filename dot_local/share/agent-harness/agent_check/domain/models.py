@@ -617,7 +617,12 @@ GOLDEN_ENCODING = "golden-edits-v1"
 GOLDEN_MIN_PATCH_BYTES = 250_000
 GOLDEN_PATH = "tests/golden-effects/work-mac.jsonl"
 GOLDEN_SECTION_LINE = f"diff --git a/{GOLDEN_PATH} b/{GOLDEN_PATH}"
-GOLDEN_EDIT_PATHS = ("home/.local/share/chezmoi/.chezmoiignore", "other/.chezmoiignore")
+GOLDEN_EDIT_PATHS = (
+    "home/.local/share/chezmoi/.chezmoiignore",
+    "other/.chezmoiignore",
+    "home/.local/share/chezmoi/dot_local/share/agent-harness/seats/seats.json",
+    "other/dot_local/share/agent-harness/seats/seats.json",
+)
 _SHA_TOKEN = r"<sha256 [0-9a-f]{64}>"
 _DELIVERED_HEADER = re.compile(
     r"UNTRUSTED PUBLIC PR PATCH \((\d+) bytes, sha256 ([0-9a-f]{64})\): the PR's own text from GitHub\. "
@@ -627,9 +632,10 @@ _BEGIN_MARK = re.compile(r"BEGIN UNTRUSTED PATCH ([0-9a-f]{24})")
 _END_MARK = re.compile(r"END UNTRUSTED PATCH ([0-9a-f]{24})\Z")
 _GOLDEN_INDEX = re.compile(r"index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40}) (100644|100755)")
 _GOLDEN_HUNK = re.compile(r"@@ -1,(\d+) \+1,(\d+) @@(.*)")
+_EDIT_PATH_ALTERNATIVES = "|".join(re.escape(path) for path in GOLDEN_EDIT_PATHS)
 _EDIT_LINE = re.compile(
     r'EDIT row=(\d+) test=("(?:[^"\\]|\\.)*") n=(-?\d+) pointer=/files/(\d+)/2 '
-    r"file=(home/\.local/share/chezmoi/\.chezmoiignore|other/\.chezmoiignore) mode=(0o[0-7]{3,4})"
+    r"file=(" + _EDIT_PATH_ALTERNATIVES + r") mode=(0o[0-7]{3,4})"
     rf"(?: old=({_SHA_TOKEN}) new=({_SHA_TOKEN}))?"
 )
 _SHARED_LINE = re.compile(rf"Every edit replaces OLD ({_SHA_TOKEN}) with NEW ({_SHA_TOKEN})\.")
@@ -639,8 +645,9 @@ _SHA_VALUE = re.compile(_SHA_TOKEN)
 
 def encode_delivered(diff_stat: str) -> Tuple[str, Optional[dict]]:
     """Return `(encoded, metrics)` when the delivered text is a gate-framed patch over 250,000 bytes whose one literal golden JSONL section
-    differs from its base only in `.chezmoiignore` digests, and the encoding rebuilds the original patch byte for byte and is shorter. Otherwise
-    `(diff_stat, None)`, unchanged. Any exception also gives the original."""
+    differs from its base only in digests of the allowed files (`GOLDEN_EDIT_PATHS`: two `.chezmoiignore` and two `seats.json` paths),
+    and the encoding rebuilds the original patch byte for byte and is shorter. Otherwise `(diff_stat, None)`, unchanged. Any exception
+    also gives the original."""
     try:
         encoded = _encode_golden(diff_stat)
     except Exception:
@@ -791,7 +798,7 @@ def _encode_golden(diff_stat: str) -> Optional[Tuple[str, dict]]:
     if not _git_blob_sha1(old_blob).startswith(a) or not _git_blob_sha1(new_blob).startswith(b):
         return None
 
-    # Each row: strict and canonical. The only differing value is files[j][2], a .chezmoiignore digest.
+    # Each row: strict and canonical. The only differing value is files[j][2], a digest of one of the `GOLDEN_EDIT_PATHS` files.
     old_rows = [_golden_row(line) for line in old_lines]
     new_rows = [_golden_row(line) for line in new_lines]
     edits: List[tuple] = []
