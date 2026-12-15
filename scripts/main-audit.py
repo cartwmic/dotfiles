@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Read-only, model-free audit of first-parent updates on main.
+
+`collect` takes a raw snapshot: GitHub GETs, git reads, gate reads and byte copies of the
+journal and waiver source. `check` judges that snapshot offline. It contacts nothing and makes
+no model calls. Design: docs/main-audit.md.
+
+Exit: 0 clean and complete; 1 any discrepancy; 2 incomplete or unverified; 3 usage error or
+manifest hash mismatch.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+API = "2022-11-28"
+SHA = re.compile(r"^[0-9a-f]{40}$")
+REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+NOTICE = re.compile(r"^More runs follow: pass --before (\S+) for the next page\.$")
+PLANE_KEY = re.compile(r"[A-Z][A-Z0-9]*-\d+")
+EXIT_OK, EXIT_DISC, EXIT_INC, EXIT_USAGE = 0, 1, 2, 3
+
+DISCREPANCY = {
+    "uncovered-update", "link-mismatch", "stale-approval", "record-mismatch", "content-mismatch",
+    "foreign-status", "forged-record", "missing-required-status", "missing-waiver", "invalid-waiver",
+    "waiver-reuse", "contract-mismatch", "plane-key-conflict", "deployment-regression", "premature-closure",
+}
+INCOMPLETE = {"incomplete", "tip-moved", "range-unbound", "producer-unverified", "ambiguous"}
+ESCALATE = {"foreign-status", "forged-record"}
+COUNT_OF = {
+    "uncovered-update": "uncovered", "stale-approval": "stale", "waiver-reuse": "waiver_reuse",
+    "foreign-status": "foreign", "forged-record": "forged", "live-unverified": "outstanding_live",
+    "deployment-regression": "deployment_regression", "premature-closure": "premature_closure",
+}
+COUNT_KEYS = ["discrepancies", "uncovered", "stale", "unverified", "waiver_reuse", "foreign", "forged",
+              "outstanding_live", "deployment_regression", "premature_closure", "incomplete"]
+RECORD_KEYS = ["head", "baseSha", "intentSha", "approvedIntentSha", "reviews", "outcome", "planeItem"]
+
+
+class Usage(Exception):
+    pass
+
+
+def stamp(dt=None):
+    dt = dt or datetime.datetime.now(datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_ts(s):
+    return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+
+
+def sha_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def rb(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def jload(path):
+    raw = rb(path)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def write_bytes(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def write_json(path, obj):
+    write_bytes(path, (json.dumps(obj, indent=1, sort_keys=True) + "\n").encode())
+
+
+def sh(cmd, timeout=900):
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, b"", str(e).encode()
+
+
+def gh_get(path):
+    """GET one REST page with headers (-i). Returns (status, headers, body)."""
+    code, out, _ = sh(["gh", "api", "-i", "-H", f"X-GitHub-Api-Version: {API}", path])
+    cut, skip = out.find(b"\r\n\r\n"), 4
+    if cut < 0:
+        cut, skip = out.find(b"\n\n"), 2
+    if cut < 0:
+        return None, {}, b""
+    lines = out[:cut].decode("latin-1").splitlines()
+    status = None
+    if lines and lines[0].startswith("HTTP/"):
+        parts = lines[0].split()
+        if len(parts) > 1 and parts[1].isdigit():
+            status = int(parts[1])
+    headers = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, out[cut + skip:]
+
+
+def gh_pages(path):
+    """Follow Link rel=next. Returns (pages, error). Each page: {link, items}."""
+    pages = []
+    for page in range(1, 51):
+        status, headers, body = gh_get(f"{path}?per_page=100&page={page}")
+        if status != 200:
+            return pages, f"http {status}"
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return pages, "unparsable page"
+        link = headers.get("link")
+        pages.append({"link": link, "items": data if isinstance(data, list) else []})
+        if not link or 'rel="next"' not in link:
+            return pages, None
+    return pages, "page cap reached"
+
+
+def pages_complete(obj):
+    if not isinstance(obj, dict) or obj.get("api_version") != API:
+        return False
+    pages = obj.get("pages") or []
+    if not pages:
+        return False
+    last = pages[-1].get("link")
+    return not (last and 'rel="next"' in last)
+
+
+def ls_main(url):
+    code, out, _ = sh(["git", "ls-remote", url, "refs/heads/main"])
+    if code:
+        return None
+    parts = out.decode(errors="replace").split()
+    return parts[0] if parts and SHA.match(parts[0]) else None
+
+
+# ---------------------------------------------------------------- collect
+
+def slim_pull(i):
+    base = i.get("base") or {}
+    return {"number": i.get("number"), "merged_at": i.get("merged_at"),
+            "merge_commit_sha": i.get("merge_commit_sha"),
+            "base": {"ref": base.get("ref"), "repo": {"full_name": ((base.get("repo") or {}).get("full_name"))}}}
+
+
+def slim_status(i):
+    c = i.get("creator") or {}
+    return {"id": i.get("id"), "state": i.get("state"), "context": i.get("context"),
+            "created_at": i.get("created_at"), "creator": {"id": c.get("id"), "login": c.get("login")}}
+
+
+def stat_dir(path):
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        names = []
+    return names
+
+
+def collect(a):
+    if not REPO.match(a.repo):
+        raise Usage("--repo must be owner/name")
+    if not SHA.match(a.base) or not SHA.match(a.tip):
+        raise Usage("--base and --tip must be full 40-character lowercase SHAs")
+    snap = os.path.abspath(a.out)
+    if os.path.exists(snap) and os.listdir(snap):
+        raise Usage("--out must be a new or empty directory")
+    os.makedirs(snap, mode=0o700, exist_ok=True)
+    os.chmod(snap, 0o700)
+    started = stamp()
+    failed = []
+
+    def fail(source, key, reason):
+        failed.append({"source": source, "key": key, "reason": reason})
+
+    url = f"https://github.com/{a.repo}.git"
+    gitdir = os.path.join(snap, "git.git")
+    before = ls_main(url)
+    code, _, _ = sh(["git", "clone", "--bare", "--quiet", url, gitdir])
+    if code:
+        print("collect: git clone failed; no manifest written (check will report incomplete)", file=sys.stderr)
+        return EXIT_INC
+    after = ls_main(url)
+    if after is None:
+        fail("git", "ls-remote", "observed tip unreadable")
+    g = ["git", f"--git-dir={gitdir}"]
+    if after:
+        code, _, _ = sh(g + ["fetch", "--quiet", "--no-tags", url, "+refs/heads/main:refs/audit/observed-main"])
+        if code:
+            fail("git", "fetch-observed", "fetch failed")
+    code, out, _ = sh(g + ["rev-list", "--first-parent", "--parents", f"{a.base}..{after or a.tip}"])
+    if code:
+        fail("git", "rev-list", "range unreadable")
+    updates = [ln.split() for ln in out.decode(errors="replace").splitlines() if ln.strip()]
+
+    status, _, body = gh_get("/user")
+    if status == 200:
+        try:
+            u = json.loads(body)
+            write_json(os.path.join(snap, "github", "producer.json"),
+                       {"id": u.get("id"), "login": u.get("login"), "api_version": API})
+        except ValueError:
+            fail("github", "user", "unparsable")
+    else:
+        fail("github", "user", f"http {status}")
+
+    linked = {}
+    for mm in updates:
+        m = mm[0]
+        pages, err = gh_pages(f"/repos/{a.repo}/commits/{m}/pulls")
+        if err:
+            fail("github", f"commit-pulls/{m}", err)
+        write_json(os.path.join(snap, "github", "commit-pulls", f"{m}.json"),
+                   {"api_version": API, "pages": [{"link": p["link"], "items": [slim_pull(i) for i in p["items"]]}
+                                                  for p in pages]})
+        for it in [slim_pull(i) for pg in pages for i in pg["items"]]:
+            if it.get("merge_commit_sha") == m and it.get("number") is not None:
+                linked.setdefault(it["number"], None)
+
+    for n in sorted(linked):
+        status, _, body = gh_get(f"/repos/{a.repo}/pulls/{n}")
+        if status != 200:
+            fail("github", f"pulls/{n}", f"http {status}")
+            continue
+        try:
+            d = json.loads(body)
+        except ValueError:
+            fail("github", f"pulls/{n}", "unparsable")
+            continue
+        body_text = d.get("body") or ""
+        body_keys = sorted({k for ln in body_text.splitlines() if ln.lstrip().startswith("Plane:")
+                            for k in PLANE_KEY.findall(ln)})
+        head_sha = (d.get("head") or {}).get("sha")
+        write_json(os.path.join(snap, "github", "pulls", f"{n}.json"), {
+            "api_version": API, "number": n, "merged": d.get("merged"), "merged_at": d.get("merged_at"),
+            "merge_commit_sha": d.get("merge_commit_sha"), "head": {"sha": head_sha},
+            "base": {"ref": (d.get("base") or {}).get("ref"), "sha": (d.get("base") or {}).get("sha")},
+            "html_url": d.get("html_url"), "body_keys": body_keys})
+        linked[n] = d.get("html_url")
+        code, _, _ = sh(g + ["fetch", "--quiet", "--no-tags", url, f"+refs/pull/{n}/head:refs/audit/pr/{n}"])
+        if code:
+            fail("git", f"pr-head/{n}", "fetch failed")
+        if head_sha:
+            pages, err = gh_pages(f"/repos/{a.repo}/commits/{head_sha}/statuses")
+            if err:
+                fail("github", f"statuses/{head_sha}", err)
+            write_json(os.path.join(snap, "github", "statuses", f"{head_sha}.json"), {
+                "api_version": API,
+                "pages": [{"link": p["link"], "items": [slim_status(i) for i in p["items"]]} for p in pages]})
+
+    for n, prurl in sorted(linked.items()):
+        if not prurl:
+            fail("gate", f"list/{n}", "no PR detail")
+            continue
+        before_id = None
+        for k in range(20):
+            cmd = ["t3", "workflow", "list", "--subject", prurl, "--status", "completed", "--limit", "50", "--json"]
+            if before_id:
+                cmd += ["--before", before_id]
+            code, out, err = sh(cmd)
+            base = os.path.join(snap, "gate", "list", str(n), str(k))
+            write_bytes(base + ".stdout", out)
+            write_bytes(base + ".stderr", err)
+            write_bytes(base + ".exit", f"{code}\n".encode())
+            lines = err.decode(errors="replace").splitlines()
+            m_notice = NOTICE.match(lines[0]) if len(lines) == 1 else None
+            if not m_notice:
+                break
+            before_id = m_notice.group(1)
+        ids = set()
+        try:
+            for item in json.loads(out or b"[]"):
+                if isinstance(item, dict) and isinstance(item.get("runId"), str) and SAFE_ID.match(item["runId"]):
+                    ids.add(item["runId"])
+        except ValueError:
+            pass
+        for rid in sorted(ids):
+            code, out, err = sh(["t3", "workflow", "show", rid, "--json"])
+            base = os.path.join(snap, "gate", "runs", rid)
+            write_bytes(base + ".stdout", out)
+            write_bytes(base + ".stderr", err)
+            write_bytes(base + ".exit", f"{code}\n".encode())
+
+    rec_dirs = [d for d in os.environ.get("MAIN_AUDIT_RECORDS_DIR", "").split(os.pathsep) if d]
+    if not rec_dirs:
+        fail("records", "dirs", "MAIN_AUDIT_RECORDS_DIR not set")
+    for d in rec_dirs:
+        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            if name.endswith(".json"):
+                data = rb(os.path.join(d, name))
+                if data is not None:
+                    write_bytes(os.path.join(snap, "records", name), data)
+
+    fail("plane", "*", "Plane reads are not collected in this build; closure stays unverified")
+    fail("contract", "*", "contract, witness and deploy sources are not collected in this build")
+
+    wsrc = os.environ.get("MAIN_AUDIT_WAIVER_SOURCE", "")
+    wdir = os.path.dirname(wsrc) if wsrc else os.path.join(snap, "waivers")
+    wsize_before = os.path.getsize(wsrc) if wsrc and os.path.exists(wsrc) else None
+    wdata = rb(wsrc) if wsrc and os.path.exists(wsrc) else None
+    wsize_after = os.path.getsize(wsrc) if wsrc and os.path.exists(wsrc) else None
+    if wdata is not None:
+        write_bytes(os.path.join(snap, "waivers", "source.jsonl"), wdata)
+    write_json(os.path.join(snap, "waivers", "file.json"), {
+        "path": wsrc or None, "exists": wdata is not None, "size_before": wsize_before,
+        "size_after": wsize_after, "siblings": stat_dir(wdir) if wsrc else []})
+    if not wsrc:
+        fail("waivers", "source", "MAIN_AUDIT_WAIVER_SOURCE not set; source unknown")
+
+    jpath = os.environ.get("MAIN_AUDIT_JOURNAL") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
+        "agent-ops", "workflows.jsonl")
+    jdir = os.path.dirname(jpath)
+    jsize_before = os.path.getsize(jpath) if os.path.exists(jpath) else 0
+    jdata = rb(jpath) or b""
+    if not os.path.exists(jpath):
+        fail("journal", "file", "absent")
+    jsize_after = os.path.getsize(jpath) if os.path.exists(jpath) else 0
+    write_bytes(os.path.join(snap, "journal", "workflows.jsonl"), jdata)
+    journal_read_at = stamp()
+    write_json(os.path.join(snap, "journal", "file.json"), {
+        "path": jpath, "size_before": jsize_before, "size_after": jsize_after,
+        "siblings": stat_dir(jdir)})
+
+    files = {}
+    for root, dirs, names in os.walk(snap):
+        dirs[:] = [d for d in dirs if d != "git.git"]
+        for name in names:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, snap)
+            if rel != "manifest.json":
+                files[rel] = sha_bytes(rb(full) or b"")
+    manifest = {"schema": 1, "repo": a.repo, "base": a.base, "tip": a.tip,
+                "tip_seen_before": before, "tip_seen_after": after, "captured_at": started,
+                "journal_read_at": journal_read_at, "failed_reads": failed, "files": files}
+    write_json(os.path.join(snap, "manifest.json"), manifest)
+    print(f"collect: wrote {snap} ({len(files)} files, {len(failed)} failed reads)")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- check
+
+class Run:
+    def __init__(self, root):
+        self.id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
+        self.dir = os.path.join(root, self.id)
+        os.makedirs(self.dir, mode=0o700)
+        self.t0 = time.time()
+        self.started = stamp()
+        self.events = []
+        self.counts = dict.fromkeys(COUNT_KEYS, 0)
+
+    def emit(self, sl, m, p, pr, check, kind, expected, observed, evidence):
+        if kind == "ok":
+            outcome = "ok"
+        elif kind in DISCREPANCY:
+            outcome = "discrepancy"
+        elif kind in INCOMPLETE:
+            outcome = "incomplete"
+        else:
+            outcome = "unverified"
+        self.events.append({"run_id": self.id, "utc": stamp(), "slice": sl, "update": m, "parent": p,
+                            "pr": pr, "check": check, "kind": kind, "outcome": outcome,
+                            "expected": expected, "observed": observed, "evidence": list(evidence)})
+        if outcome == "discrepancy":
+            self.counts["discrepancies"] += 1
+        elif outcome == "incomplete":
+            self.counts["incomplete"] += 1
+        elif outcome == "unverified":
+            self.counts["unverified"] += 1
+        if kind in COUNT_OF:
+            self.counts[COUNT_OF[kind]] += 1
+
+
+class Ctx:
+    def __init__(self, snap, man, run, pin, producer_id, journal, waivers):
+        self.snap = snap
+        self.man = man
+        self.files = man.get("files", {})
+        self.run = run
+        self.pin = pin
+        self.producer_id = producer_id
+        self.journal = journal
+        self.jrows = journal["rows"] if journal["ok"] else []
+        self.waivers = waivers
+        self.repo = man.get("repo")
+
+
+def gate_list_ids(snap, n):
+    """Returns (ids, reason). reason is empty only when the list is complete."""
+    ids = []
+    base = os.path.join(snap, "gate", "list", str(n))
+    k = 0
+    while True:
+        pre = os.path.join(base, str(k))
+        code = rb(pre + ".exit")
+        if code is None:
+            if k == 0:
+                return ids, "no gate list captured"
+            return ids, f"page {k} missing after notice"
+        if code.strip() != b"0":
+            return ids, f"page {k} exit {code.strip().decode(errors='replace')}"
+        try:
+            items = json.loads(rb(pre + ".stdout") or b"")
+        except ValueError:
+            return ids, f"page {k} unparsed"
+        if not isinstance(items, list) or not all(
+                isinstance(x, dict) and isinstance(x.get("runId"), str) and isinstance(x.get("startedAt"), str)
+                for x in items):
+            return ids, f"page {k} shape"
+        ids += [x["runId"] for x in items]
+        try:
+            err_lines = (rb(pre + ".stderr") or b"").decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            return ids, f"page {k} stderr undecodable"
+        if not err_lines:
+            if len(items) >= 50:
+                return ids, f"page {k} full with no notice"
+            return ids, ""
+        m_notice = NOTICE.match(err_lines[0]) if len(err_lines) == 1 else None
+        if not m_notice:
+            return ids, f"page {k} unknown stderr"
+        if not items or items[-1]["runId"] != m_notice.group(1):
+            return ids, f"page {k} notice id differs from last run"
+        k += 1
+
+
+def run_show(snap, rid):
+    if not SAFE_ID.match(rid):
+        return None
+    base = os.path.join(snap, "gate", "runs", rid)
+    if (rb(base + ".exit") or b"").strip() != b"0":
+        return None
+    try:
+        obj = json.loads(rb(base + ".stdout") or b"")
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and isinstance(obj.get("run"), dict) and isinstance(obj.get("steps"), list):
+        return obj
+    return None
+
+
+def discover(snap, n, prurl):
+    """Returns (complete, reason, matches). Matches are parsed runs of this PR's merge-gate."""
+    ids, reason = gate_list_ids(snap, n)
+    complete = reason == ""
+    matches = []
+    for rid in ids:
+        show = run_show(snap, rid)
+        if show is None:
+            complete = False
+            reason = reason or f"run {rid} unparsed"
+            continue
+        r = show["run"]
+        res = r.get("result") or {}
+        if r.get("workflow") == "merge-gate" and r.get("status") == "completed" \
+                and res.get("prUrl") == prurl and res.get("merged") is True:
+            matches.append(show)
+    return complete, reason, matches
+
+
+def steps_named(show, name):
+    return [s for s in show.get("steps", []) if isinstance(s, dict) and s.get("name") == name]
+
+
+def record_of(show):
+    steps = steps_named(show, "check-record")
+    if len(steps) != 1 or steps[0].get("status") != "completed":
+        return None, "check-record step missing or not completed"
+    res = steps[0].get("result")
+    if not isinstance(res, dict) or res.get("ok") is not True:
+        return None, "check-record result not an object with ok"
+    raw = res.get("json")
+    if isinstance(raw, dict):
+        return raw, ""
+    if not isinstance(raw, str):
+        return None, "json not text"
+    if raw.endswith(("…", "...")) or len(raw) >= 8001:
+        return None, "clipped"
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None, "unparseable json"
+    return (obj, "") if isinstance(obj, dict) else (None, "json not an object")
+
+
+def waiver_state(snap):
+    fw = jload(os.path.join(snap, "waivers", "file.json"))
+    if fw is None:
+        return {"status": "incomplete", "reason": "waiver file.json unreadable"}
+    src_path = os.path.join(snap, "waivers", "source.jsonl")
+    data = rb(src_path)
+    if data is None:
+        if fw.get("exists") is False:
+            return {"status": "absent"}
+        return {"status": "incomplete", "reason": "waiver copy missing"}
+    ok = bool(data) and data.endswith(b"\n") and fw.get("size_before") == fw.get("size_after") == len(data)
+    rows = []
+    if ok:
+        for ln in data.splitlines():
+            try:
+                row = json.loads(ln)
+            except ValueError:
+                ok = False
+                break
+            if not isinstance(row, dict):
+                ok = False
+                break
+            rows.append(row)
+    if not ok:
+        return {"status": "incomplete", "reason": "waiver source not complete"}
+    return {"status": "complete", "rows": rows}
+
+
+def journal_state(snap, man):
+    fj = jload(os.path.join(snap, "journal", "file.json"))
+    data = rb(os.path.join(snap, "journal", "workflows.jsonl")) or b""
+    state = {"ok": False, "rows": [], "window": None, "size": len(data),
+             "line_count": len(data.splitlines()), "content_sha256": sha_bytes(data)}
+    if fj is None or not data or not data.endswith(b"\n"):
+        return state
+    if fj.get("size_before") != fj.get("size_after") or fj.get("size_before") != len(data):
+        return state
+    if any(str(s).startswith("workflows.jsonl.") for s in fj.get("siblings", [])):
+        return state
+    if any(f.get("source") == "journal" for f in man.get("failed_reads", [])):
+        return state
+    rows = []
+    for ln in data.splitlines():
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            return state
+        if not isinstance(row, dict):
+            return state
+        rows.append(row)
+    if not rows or not rows[0].get("utc"):
+        return state
+    state["ok"] = True
+    state["rows"] = rows
+    state["window"] = [rows[0]["utc"], man.get("journal_read_at")]
+    return state
+
+
+def judge_update(x, sl, m, p):
+    def E(check, kind, pr=None, expected="", observed="", ev=()):
+        x.run.emit(sl, m, p, pr, check, kind, expected, observed, [f"{r}#{x.files.get(r, '')}" for r in ev])
+
+    cp = jload(os.path.join(x.snap, "github", "commit-pulls", f"{m}.json"))
+    if not pages_complete(cp):
+        E("link", "incomplete", observed="commit-pulls incomplete", ev=[f"github/commit-pulls/{m}.json"])
+        return
+    cand = [i for pg in cp["pages"] for i in pg.get("items", []) if i.get("merge_commit_sha") == m]
+    valid = [i for i in cand if i.get("merged_at") and (i.get("base") or {}).get("ref") == "main"
+             and ((i.get("base") or {}).get("repo") or {}).get("full_name") == x.repo]
+    if not valid:
+        E("link", "uncovered-update", expected="one merged PR", observed=f"{len(cand)} with this merge SHA, none valid",
+          ev=[f"github/commit-pulls/{m}.json"])
+        return
+    if len(valid) > 1:
+        E("link", "ambiguous", observed=f"{len(valid)} PRs", ev=[f"github/commit-pulls/{m}.json"])
+        return
+    n = valid[0]["number"]
+    pr = jload(os.path.join(x.snap, "github", "pulls", f"{n}.json"))
+    if pr is None or pr.get("api_version") != API:
+        E("link", "incomplete", pr=n, observed="PR detail missing", ev=[f"github/pulls/{n}.json"])
+        return
+    if pr.get("merged") is not True or pr.get("merge_commit_sha") != m or pr.get("merged_at") != valid[0]["merged_at"]:
+        E("link", "link-mismatch", pr=n, expected=m, observed=str(pr.get("merge_commit_sha")), ev=[f"github/pulls/{n}.json"])
+        return
+    E("link", "ok", pr=n, expected=m, observed=m, ev=[f"github/pulls/{n}.json"])
+    if p is None:
+        E("parent", "incomplete", pr=n, observed="no first parent", ev=[])
+        return
+
+    prurl = pr.get("html_url")
+    head = (pr.get("head") or {}).get("sha") or ""
+    merged_at = pr.get("merged_at")
+    complete, reason, matches = discover(x.snap, n, prurl)
+    single = len(matches) == 1
+    if not complete:
+        E("gate", "incomplete", pr=n, observed=reason, ev=[f"gate/list/{n}"])
+    elif not matches:
+        E("gate", "no-gate-run", pr=n, expected="one merge-gate run", observed="none")
+    elif len(matches) > 1:
+        E("gate", "ambiguous", pr=n, observed=f"{len(matches)} runs")
+    else:
+        E("gate", "ok", pr=n, observed=matches[0]["run"]["runId"])
+
+    R = None
+    if single:
+        show = matches[0]
+        R, rreason = record_of(show)
+        if R is None:
+            E("record", "gate-record-unverified", pr=n, observed=rreason)
+        else:
+            if R.get("kitRun"):
+                E("record", "kit-no-local-record", pr=n, observed="kit run")
+            else:
+                recs = []
+                for name in sorted(os.listdir(os.path.join(x.snap, "records"))) if os.path.isdir(
+                        os.path.join(x.snap, "records")) else []:
+                    obj = jload(os.path.join(x.snap, "records", name))
+                    if isinstance(obj, dict) and obj.get("head") == R.get("head"):
+                        recs.append((name, obj))
+                equal = [nm for nm, obj in recs if all(obj.get(k) == R.get(k) for k in RECORD_KEYS)]
+                if not recs:
+                    E("record", "record-unverified", pr=n, observed="no local record on this head")
+                elif len(equal) == 1:
+                    E("record", "ok", pr=n, observed=f"matched {equal[0]}", ev=[f"records/{equal[0]}"])
+                elif len(equal) > 1:
+                    E("record", "ambiguous", pr=n, observed=f"{len(equal)} equal records")
+                else:
+                    E("record", "record-mismatch", pr=n, observed=f"{len(recs)} records on head, none equal")
+            if str(R.get("head") or "").lower() != head.lower():
+                E("head", "stale-approval", pr=n, expected=head, observed=str(R.get("head")))
+            bs = R.get("baseSha")
+            if not bs:
+                E("base", "kit-no-base", pr=n, observed="no baseSha")
+            elif str(bs).lower() != p:
+                E("base", "stale-approval", pr=n, expected=p, observed=str(bs))
+            else:
+                E("base", "ok", pr=n, expected=p, observed=p)
+            if bs and R.get("head"):
+                content(x, E, n, str(bs).lower(), str(R.get("head")).lower(), p, m)
+
+    if complete and not matches:
+        wstate = waiver_state(x.snap)
+        if wstate["status"] == "absent":
+            E("waiver", "waiver-unverified", pr=n, observed="no waiver source")
+        elif wstate["status"] == "incomplete":
+            E("waiver", "incomplete", pr=n, observed=wstate.get("reason", ""))
+        else:
+            rows = wstate["rows"]
+            hits = [r for r in rows if r.get("repo") == x.repo and r.get("pr") == n
+                    and str(r.get("head", "")).lower() == head.lower()]
+            rids = [r.get("row_id") for r in rows]
+            iids = [r.get("instruction_id") for r in rows]
+            if any(v and rids.count(v) > 1 for v in rids) or any(v and iids.count(v) > 1 for v in iids):
+                E("waiver", "waiver-reuse", pr=n, observed="repeated row_id or instruction_id in file")
+            if not hits:
+                E("waiver", "missing-waiver", pr=n, expected="one row for repo, PR and head", observed="0 rows")
+            elif len(hits) > 1 or any(not all(str(h.get(k) or "").strip() for k in
+                                              ["row_id", "instruction_id", "reason", "skipped_checks"])
+                                      for h in hits):
+                E("waiver", "invalid-waiver", pr=n, observed=f"{len(hits)} rows or blank fields")
+            else:
+                E("waiver", "waiver-authority-unverified", pr=n, observed="row present; authority not yet shipped")
+
+    if single or (complete and not matches) or not complete:
+        statuses(x, E, n, head, prurl, merged_at, single and complete)
+    if single:
+        contract(x, E, n)
+    closure(x, E, m, n, prurl, merged_at, R, matches, pr)
+
+
+def content(x, E, n, bs, rh, p, m):
+    g = ["git", f"--git-dir={os.path.join(x.snap, 'git.git')}"]
+
+    def have(sha):
+        return sh(g + ["cat-file", "-e", f"{sha}^{{commit}}"])[0] == 0
+
+    if not have(bs) or not have(rh):
+        E("content", "content-unverified", pr=n, observed="approved base or head not in snapshot", ev=[])
+        return
+    a_ = sh(g + ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", bs, rh])[1]
+    b_ = sh(g + ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", p, m])[1]
+    if a_ == b_:
+        E("content", "ok", pr=n, observed=sha_bytes(b_))
+    else:
+        E("content", "content-mismatch", pr=n, expected=sha_bytes(a_), observed=sha_bytes(b_))
+
+
+def statuses(x, E, n, head, prurl, merged_at, require_success):
+    st = jload(os.path.join(x.snap, "github", "statuses", f"{head}.json"))
+    complete_pages = pages_complete(st)
+    gh_items = [i for pg in (st or {}).get("pages", []) for i in pg.get("items", [])]
+    gate_items = [s for s in gh_items if str(s.get("context") or "").startswith("merge-gate/")]
+    jr = x.jrows
+    posted = [r for r in jr if r.get("action") == "status-posted" and r.get("sha") == head and r.get("prUrl") == prurl]
+    for r in [r for r in jr if r.get("action") == "foreign-status" and r.get("sha") == head and r.get("prUrl") == prurl]:
+        E("status", "foreign-status", pr=n, observed=f"journal row id {r.get('id')}")
+    if not complete_pages:
+        E("status", "incomplete", pr=n, observed="status pages incomplete", ev=[f"github/statuses/{head}.json"])
+        return
+    pin_ok = x.producer_id is not None and str(x.producer_id) == str(x.pin)
+    window = x.journal.get("window")
+    idless = [r for r in posted if not r.get("id")]
+    findings = 0
+    for s in gate_items:
+        cid = str((s.get("creator") or {}).get("id") or "")
+        if not pin_ok:
+            E("status", "producer-unverified", pr=n, observed="producer.json id differs from pin or missing")
+            findings += 1
+            continue
+        if cid != str(x.pin):
+            E("status", "foreign-status", pr=n, expected=str(x.pin), observed=f"creator {cid} id {s.get('id')}")
+            findings += 1
+            continue
+        if any(str(r.get("id")) == str(s.get("id")) and r.get("state") == s.get("state")
+               and r.get("context") == s.get("context") for r in posted):
+            continue
+        ts = parse_ts(s["created_at"]) if s.get("created_at") else None
+        outside = window is None or ts is None or ts < parse_ts(window[0]) or ts > parse_ts(window[1])
+        idless_match = any(r.get("state") == s.get("state") and r.get("context") == s.get("context") for r in idless)
+        if (not x.journal["ok"]) or outside or idless_match:
+            E("status", "producer-unverified", pr=n, observed=f"status id {s.get('id')}")
+        else:
+            E("status", "foreign-status", pr=n, expected="journal row", observed=f"status id {s.get('id')}")
+        findings += 1
+    if x.journal["ok"]:
+        gh_ids = {str(i.get("id")) for i in gh_items}
+        for r in posted:
+            if r.get("id") and str(r.get("id")) not in gh_ids:
+                E("status", "forged-record", pr=n, observed=f"journal id {r.get('id')} absent from GitHub pages")
+                findings += 1
+    if require_success and merged_at:
+        ok_before = [s for s in gate_items if s.get("context") == "merge-gate/passed" and s.get("state") == "success"
+                     and parse_ts(s.get("created_at")) <= parse_ts(merged_at)]
+        if not ok_before:
+            E("status", "missing-required-status", pr=n, expected="merge-gate/passed success before merge",
+              observed=f"{len(gate_items)} merge-gate statuses")
+            findings += 1
+    if findings == 0:
+        E("status", "ok", pr=n, observed=f"{len(gate_items)} merge-gate statuses")
+
+
+def contract(x, E, n):
+    jr = jload(os.path.join(x.snap, "contract", str(n), "journal.json"))
+    sb = rb(os.path.join(x.snap, "contract", str(n), "shartifacts.bytes"))
+    pc = jload(os.path.join(x.snap, "contract", str(n), "plane-comments.json"))
+    if jr is None or sb is None or pc is None:
+        E("contract", "contract-unverified", pr=n, observed="contract sources absent")
+        return
+    pages = pc.get("pages") or []
+    if not pages or pages[-1].get("next_page_results") is not False:
+        E("contract", "incomplete", pr=n, observed="plane comments incomplete")
+        return
+    cur = jr.get("contractDigest")
+    if sha_bytes(sb) != cur:
+        E("contract", "contract-mismatch", pr=n, observed="digest of shartifacts copy differs")
+        return
+    for am in jr.get("amendments") or []:
+        if am.get("prev_digest") != cur:
+            E("contract", "contract-mismatch", pr=n, observed="amendment chain gap or fork")
+            return
+        cur = am.get("digest")
+    comments = sorted([c for pg in pages for c in pg.get("results", []) if c.get("digest") == cur],
+                      key=lambda c: (str(c.get("created_at")), str(c.get("id"))))
+    if not comments:
+        E("contract", "contract-mismatch", pr=n, observed="no witness for final digest")
+        return
+    wa = jr.get("witnessAuthorId")
+    if not wa:
+        E("contract", "witness-authority-unverified", pr=n, observed="witnessAuthorId empty")
+    elif str(comments[0].get("created_by")) != str(wa):
+        E("contract", "contract-mismatch", pr=n, observed="witness author differs")
+    else:
+        E("contract", "ok", pr=n, observed="witness matched")
+
+
+def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
+    keys = set(pr.get("body_keys") or [])
+    if R is not None and R.get("planeItem"):
+        keys.add(str(R["planeItem"]))
+    if matches and len(matches) == 1:
+        for s in steps_named(matches[0], "resolve-plane-key"):
+            res = s.get("result")
+            if isinstance(res, dict) and res.get("ok") is True and res.get("key"):
+                keys.add(str(res["key"]))
+    for r in x.jrows:
+        if r.get("action") == "plane-done" and r.get("prUrl") == prurl and r.get("outcome") == "moved":
+            keys.add(str(r.get("detail") or "").split(": ")[0].strip())
+    keys.discard("")
+    if len(keys) > 1:
+        E("key", "plane-key-conflict", pr=n, observed=f"{len(keys)} keys")
+    dep = jload(os.path.join(x.snap, "deploy", f"{m}.json"))
+    if dep is None:
+        E("deploy", "live-unverified", pr=n, observed="no deploy readback")
+    elif dep.get("result") == "failure":
+        E("deploy", "deployment-regression", pr=n, observed="readback failure")
+    elif dep.get("result") == "success":
+        E("deploy", "ok", pr=n, observed="readback success")
+    if not keys:
+        E("closure", "closure-unverified", pr=n, observed="no Plane key")
+        return
+    if len(keys) > 1:
+        return
+    key = next(iter(keys))
+    plane = jload(os.path.join(x.snap, "plane", f"{key}.json"))
+    if plane is None or not (plane.get("pages") or []) or plane["pages"][-1].get("next_page_results") is not False:
+        E("closure", "closure-unverified", pr=n, observed="Plane activity not collected or incomplete")
+        return
+    groups = {str(s.get("id")): s.get("group") for s in plane.get("states", [])}
+    acts = sorted([a for pg in plane["pages"] for a in pg.get("results", [])
+                   if a.get("field") == "state" and groups.get(str(a.get("new_identifier"))) == "completed"
+                   and merged_at and parse_ts(a.get("created_at")) > parse_ts(merged_at)],
+                  key=lambda a: str(a.get("created_at")))
+    if not acts:
+        E("closure", "closure-unverified", pr=n, observed="no completed-state change after merge")
+        return
+    closed_at = acts[0]["created_at"]
+    if dep is not None and (dep.get("result") == "failure"
+                            or (dep.get("read_at") and parse_ts(dep["read_at"]) > parse_ts(closed_at))):
+        E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep.get('read_at')}")
+    else:
+        E("closure", "ok", pr=n, observed=f"closed {closed_at}")
+
+
+def check(a):
+    snap = os.path.abspath(a.snapshot)
+    man = jload(os.path.join(snap, "manifest.json"))
+    log_root = os.path.expanduser(a.log_root or "~/.local/state/main-audit")
+    os.makedirs(log_root, mode=0o700, exist_ok=True)
+    if man is None:
+        run = Run(log_root)
+        run.emit("manifest", "", "", None, "manifest", "incomplete", "manifest.json", "absent", [])
+        return finish(run, None, None, None, None, 0, None, None, "", "absent")
+    for rel, h in man.get("files", {}).items():
+        if sha_bytes(rb(os.path.join(snap, rel)) or b"") != h:
+            print(f"check: manifest hash mismatch for {rel}", file=sys.stderr)
+            return EXIT_USAGE
+    run = Run(log_root)
+    run.manifest_sha = sha_bytes(rb(os.path.join(snap, "manifest.json")) or b"")
+    base, tip = man["base"], man["tip"]
+    before, after = man.get("tip_seen_before"), man.get("tip_seen_after")
+    observed = after
+    if before != after:
+        run.emit("range", "", "", None, "range", "tip-moved", before, after, [])
+    for f in man.get("failed_reads", []):
+        run.emit("read", "", "", None, f.get("source", "?"), "incomplete", f.get("key", ""), f.get("reason", ""), [])
+
+    journal = journal_state(snap, man)
+    waivers = waiver_state(snap)
+    producer = jload(os.path.join(snap, "github", "producer.json")) or {}
+    pin = a.producer_id
+    if str(producer.get("id")) != str(pin):
+        run.emit("producer", "", "", None, "producer", "producer-unverified", pin, str(producer.get("id")), [])
+    x = Ctx(snap, man, run, pin, producer.get("id"), journal, waivers)
+
+    g = ["git", f"--git-dir={os.path.join(snap, 'git.git')}"]
+    requested, post = [], []
+    ok_range = True
+    if observed:
+        code, out, _ = sh(g + ["rev-list", "--first-parent", "--parents", f"{base}..{tip}"])
+        if code:
+            run.emit("range", "", "", None, "range", "incomplete", base, "requested range unreadable", [])
+            ok_range = False
+        else:
+            requested = [ln.split() for ln in out.decode().splitlines() if ln.strip()]
+        code, out, _ = sh(g + ["rev-list", "--first-parent", tip])
+        chain_tip = out.decode().split() if code == 0 else []
+        code2, out2, _ = sh(g + ["rev-list", "--first-parent", observed])
+        chain_obs = out2.decode().split() if code2 == 0 else []
+        if code or code2 or base not in chain_tip or tip not in chain_obs:
+            run.emit("range", "", "", None, "range", "range-unbound", f"{base}..{tip}", observed, [])
+            ok_range = False
+        if observed and observed != tip:
+            code3, out3, _ = sh(g + ["rev-list", "--first-parent", "--parents", f"{tip}..{observed}"])
+            if code3:
+                run.emit("range", "", "", None, "range", "incomplete", tip, observed, [])
+            else:
+                post = [ln.split() for ln in out3.decode().splitlines() if ln.strip()]
+    else:
+        run.emit("range", "", "", None, "range", "incomplete", "observed tip", "unreadable", [])
+        ok_range = False
+    if not requested and not post and ok_range:
+        run.emit("range", "", "", None, "range", "empty-range", f"{base}..{tip}", "no updates", [])
+
+    checked = 0
+    for sl, items in (("requested", requested), ("post-tip", post)):
+        for mm in items:
+            judge_update(x, sl, mm[0], mm[1] if len(mm) > 1 else None)
+            checked += 1
+    return finish(run, man, journal, waivers, a, checked, len(requested), len(post), observed, None)
+
+
+def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, absent):
+    root = os.path.dirname(run.dir)
+    with open(os.path.join(run.dir, "events.jsonl"), "w") as f:
+        for ev in run.events:
+            f.write(json.dumps(ev, sort_keys=True) + "\n")
+    c = run.counts
+    if absent or man is None:
+        code = EXIT_INC
+    elif c["discrepancies"] > 0:
+        code = EXIT_DISC
+    elif checked == 0 or c["incomplete"] or c["unverified"]:
+        code = EXIT_INC
+    else:
+        code = EXIT_OK
+    escalate = c["foreign"] + c["forged"] > 0
+    rj = {
+        "run_id": run.id, "started": run.started, "finished": stamp(),
+        "duration_ms": int((time.time() - run.t0) * 1000),
+        "revision": subprocess_rev(), "base": (man or {}).get("base"), "tip": (man or {}).get("tip"),
+        "observed_tip": observed, "manifest_sha256": getattr(run, "manifest_sha", None),
+        "producer_pin": a.producer_id if a else None,
+        "journal": {k: journal[k] for k in ["size", "line_count", "content_sha256", "window"]} if journal else None,
+        "waivers": {"status": waivers.get("status")} if waivers else None,
+        "updates": {"requested": n_req, "post_tip": n_post, "checked": checked},
+        "counts": c, "escalate": escalate, "exit": code,
+    }
+    write_json(os.path.join(run.dir, "run.json"), rj)
+    print(f"run {run.id}: exit {code}; {len(run.events)} events; discrepancies {c['discrepancies']}; "
+          f"incomplete {c['incomplete']}; unverified {c['unverified']}")
+    if escalate:
+        print(f"ESCALATE via the Coordinator: foreign {c['foreign']}, forged {c['forged']} (run {run.id}). Nothing was sent.")
+    return code
+
+
+def subprocess_rev():
+    code, out, _ = sh(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"])
+    return out.decode().strip() if code == 0 else "unknown"
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="main-audit.py", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("collect", help="take a raw read-only snapshot")
+    c.add_argument("--repo", required=True)
+    c.add_argument("--base", required=True)
+    c.add_argument("--tip", required=True)
+    c.add_argument("--out", required=True)
+    k = sub.add_parser("check", help="judge a snapshot offline")
+    k.add_argument("--snapshot", required=True)
+    k.add_argument("--producer-id", required=True)
+    k.add_argument("--log-root")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return EXIT_OK if e.code == 0 else EXIT_USAGE
+    try:
+        if a.cmd == "collect":
+            return collect(a)
+        return check(a)
+    except Usage as e:
+        print(f"usage: {e}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())
