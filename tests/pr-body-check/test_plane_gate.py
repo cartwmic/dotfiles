@@ -74,7 +74,9 @@ def pr(title="feat: x", branch="feature/x", files=("a.py",), body="", changed=No
 
 
 def green():
-    return [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "CI/fast", "status": "COMPLETED", "conclusion": "SKIPPED"}]
+    run = "https://github.com/cartwmic/dotfiles/actions/runs/1/job/"
+    return [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "2"}, {"name": "CI/fast", "status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"name": "ci-time-budget", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "3"}]
 
 
 class Gate(unittest.TestCase):
