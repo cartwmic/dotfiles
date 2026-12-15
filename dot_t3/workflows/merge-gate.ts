@@ -94,7 +94,7 @@ function textFor(key: keyof typeof BUDGET_TEXT, runId?: string): string {
   return BUDGET_TEXT[key].split("<run-id>").join(runId ?? "");
 }
 
-type BudgetVerdict ={ state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
+type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
 
 /** The budget repo's same-run pair (AGENT-323): exactly one successful `tests` and one successful `ci-time-budget` CheckRun, from the same Actions run. The first matching cause wins. Pure; the readers only read the rollup. */
 export function requiredBudget(rollup: unknown): BudgetVerdict {
