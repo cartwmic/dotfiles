@@ -87,7 +87,7 @@ export function validateAmendRecord(v: unknown): Check {
 }
 
 // Open-item store. The history is one JSON object per line and is append-only. The functions below are
-// pure: no I/O and no clock. The `open` reader and the native writers call the same two functions, so a
+// pure: no I/O and no clock. The `open` reader and `store append` call the same two functions, so a
 // line a reader would refuse is never appended. A writer appends one line only when both steps pass:
 //   1. parseStore(text) is ok;
 //   2. foldItems([...parsed.records, next]) is ok.

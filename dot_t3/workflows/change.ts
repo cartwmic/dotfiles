@@ -47,7 +47,6 @@ import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { appendObligation } from "../../.local/share/agent-harness/workflow_clients/obligations.ts";
 import type { SuiteReference } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { checkSuiteProof, runSuiteProof, suiteBudgetMs, suiteOverrun, suiteRoute } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
@@ -55,7 +54,6 @@ import { readReviewJobs } from "../../.local/share/agent-harness/workflow_client
 import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import type { ObligationRecord } from "../../.local/share/agent-harness/workflow_clients/obligations.ts";
 
 const { workflow, step, agent } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -763,7 +761,6 @@ interface PlaneClaim {
  * is the key: two runs with one name, or one that reclaims an item from another, cannot touch each other's file, and a run id with no file (a historical run, a call after `finish`) is a no-op for `onEnd`.
  */
 interface RunState {
-  obligationOpen?: boolean;
   claim: PlaneClaim | null;
 }
 function runStatePath(t3RunId: string): string {
@@ -795,8 +792,8 @@ function readRunState(t3RunId: string): RunState | null {
     return null;
   }
   try {
-    const { claim: c, obligationOpen } = JSON.parse(text) as Partial<RunState>;
-    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns }, obligationOpen: obligationOpen === true } : { claim: null, obligationOpen: obligationOpen === true };
+    const c = (JSON.parse(text) as { claim?: Partial<PlaneClaim> | null }).claim;
+    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns } } : { claim: null };
   } catch {
     return { claim: null };
   }
@@ -853,11 +850,6 @@ async function endCancelled(payload: { name: string; planeItem?: string; notifyT
     if (!state) return;
     const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${end.reason ? `: ${end.reason}` : ""}` };
     try {
-      if (state.obligationOpen) {
-        const closed = await appendObligation(t3RunId, "obligation-terminal", { id: "run:" + t3RunId, event: "terminal" });
-        safeLog(payload.name, "obligation-terminal", closed.ok ? "pass" : "execution-failure", undefined,
-          { t3_run: t3RunId, action_id: closed.actionId, reason: closed.reason });
-      }
       if (state.claim) await closePlaneClaim(payload.name, state.claim, cancelled, true);
       const thread = readThreadId(payload.notifyThreadId);
       await sendRunEndNotice(runCommand, "change", { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
@@ -1204,7 +1196,6 @@ workflow(
     // The Plane claim of this run, set by the `plane-start` step (a replay sets it again from the journaled result). Every way out passes `finish`, which closes the claim: a run that does not complete puts
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
     let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
-    let obligationOpen = false;
     let planeClosed = false;
     const closePlane = (result: ChangeResult) =>
       Effect.gen(function* () {
@@ -1247,15 +1238,6 @@ workflow(
       });
     const finish = (result: ChangeResult) =>
       Effect.gen(function* () {
-        if (obligationOpen) {
-          const closed = yield* journalObligation("obligation-terminal", { event: "terminal" });
-          // Success closes before the record is written. A failed run already
-          // has its end row. Keep that outcome and surface both failures.
-          if (!closed.ok) result = { ...result,
-            summary: "Could not close the open work record (" + closed.reason + "). " + result.summary };
-          else writeRunState(t3RunId, { claim: planeClaim }, payload.name);
-          obligationOpen = false;
-        }
         if (!usageTotalLogged) {
           usageTotalLogged = true;
           yield* step(
@@ -1844,38 +1826,6 @@ workflow(
     planeClaim = { key: planeItem, runId: started.runId, owns: started.owns };
     // again outside the step: a replay takes the journaled result and never re-runs the step body that wrote it
     writeRunState(t3RunId, { claim: planeClaim }, payload.name);
-    // Replay the journaled result. If the measure was lost after an append, do not retry the write.
-    // `record` may be a function: it is then called inside the journaled step, so any time it reads is the time of the real write.
-    type ObligationBody = { event: ObligationRecord["event"]; [key: string]: unknown };
-    const journalObligation = (stage: string, record: ObligationBody | (() => ObligationBody)) =>
-      step(stage, { returns: Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, actionId: Schema.String }) },
-        Effect.gen(function* () {
-          const t0 = Date.now();
-          const out = t3RunId
-            ? yield* Effect.promise(() => appendObligation(t3RunId, stage, { ...(typeof record === "function" ? record() : record), id: `run:${t3RunId}` }))
-            : { ok: false, reason: "t3-run-missing", actionId: "" };
-          appendStageLog(payload.name, stage, out.ok ? "pass" : "execution-failure", Date.now() - t0, {
-            t3_run: t3RunId ?? null, run_id: t3RunId ?? null, action_id: out.actionId || null, reason: out.reason,
-          });
-          return out;
-        }),
-      );
-    // Match the gate by run and name. Stop and revise are answers. A timeout leaves the wait in place.
-    const OWNER_WAIT_CHECK_MS = 24 * 60 * 60 * 1000;
-    const journalOwnerWait = (gateName: string) =>
-      journalObligation(`obligation-wait-${gateName}`, () => ({
-        event: "waiting",
-        waiting_on: { what: gateName, who: owner.threadId, ref: `gate:${t3RunId}:${gateName}` },
-        next_check_by: new Date(Date.now() + OWNER_WAIT_CHECK_MS).toISOString(),
-      }));
-    const journalOwnerAnswer = (gateName: string) => journalObligation(`obligation-answer-${gateName}`, { event: "progress" });
-    const opened = yield* journalObligation("obligation-open", {
-      event: "open", title: payload.name, owner_thread: owner.threadId, tasks: [],
-      waiting_on: null, next_check_by: null, plane_item: planeItem.toUpperCase(),
-    });
-    if (!opened.ok) return yield* endWith("execution-failure", `Could not confirm the open record (${opened.reason}). Nothing was built.`);
-    obligationOpen = true;
-    writeRunState(t3RunId, { claim: planeClaim, obligationOpen }, payload.name);
     // The body is one Effect.gen with no finalizer: suspending on `agent` or `ask` interrupts the fiber, and a finalizer would run on every suspend. A real cancel is handled by `onEnd` (see `endCancelled`).
     return yield* Effect.gen(function* () {
     // Declared outside the isAdopt split so the adopt path and the plan-and-build path share one set of outputs (the proof loop reads them).
@@ -2477,8 +2427,6 @@ workflow(
       }
 
       if (bar === "shared") {
-        const planWait = yield* journalOwnerWait(`approve-plan${sfx}`);
-        if (!planWait.ok) return yield* endWith("execution-failure", `Could not confirm the wait record at stage obligation-wait-approve-plan${sfx} (${planWait.reason}). The owner was not asked.`);
         const approvalMark = yield* markStageStart(`mark-approval-start${sfx}`);
         const approvalOpt = yield* askOwner(
           `approve-plan${sfx}`,
@@ -2495,10 +2443,6 @@ workflow(
           },
           owner,
         );
-        if (Option.isSome(approvalOpt)) {
-          const planAnswer = yield* journalOwnerAnswer(`approve-plan${sfx}`);
-          if (!planAnswer.ok) return yield* endWith("execution-failure", `Could not confirm the answer record at stage obligation-answer-approve-plan${sfx} (${planAnswer.reason}). The owner's answer was not acted on.`);
-        }
         const choice = Option.isSome(approvalOpt) ? String(approvalOpt.value.choice ?? "") : "timeout";
         const reviseReason = Option.isSome(approvalOpt) ? String(approvalOpt.value.reason ?? approvalOpt.value.note ?? "").trim() : "";
         if (choice === "revise" && reviseReason) {
@@ -2882,8 +2826,6 @@ workflow(
         );
         addShartifactId(artifact.id);
         const adoptWhere = artifact.url ? `${artifact.url} (local copy: ${artifact.path})` : artifact.path;
-        const adoptWait = yield* journalOwnerWait("approve-adopt-intent");
-        if (!adoptWait.ok) return yield* endWith("execution-failure", `Could not confirm the wait record at stage obligation-wait-approve-adopt-intent (${adoptWait.reason}). The owner was not asked.`, workDir, wt.branch);
         const mark = yield* markStageStart("mark-adopt-approval-start");
         const opt = yield* askOwner(
           "approve-adopt-intent",
@@ -2912,10 +2854,6 @@ workflow(
           }),
         );
         adoptOwnerWaitMs = waited.ownerWaitMs;
-        if (Option.isSome(opt)) {
-          const adoptAnswer = yield* journalOwnerAnswer("approve-adopt-intent");
-          if (!adoptAnswer.ok) return yield* endWith("execution-failure", `Could not confirm the answer record at stage obligation-answer-approve-adopt-intent (${adoptAnswer.reason}). The owner's answer was not acted on.`, workDir, wt.branch);
-        }
         if (choice !== "approve") return yield* endWith("adopt-rejected", `The owner did not approve the Owner Intent for adopt run ${payload.name} (answer: ${choice || "none"}). Nothing was reviewed or recorded.`, workDir, wt.branch);
         if (vouchFile) {
           const again = yield* vouchRecheck("vouch-recheck-approval");
@@ -4160,11 +4098,6 @@ workflow(
         );
         if (!fin3.ok) return yield* endWith("tree-moved", fin3.detail, workDir, wt.branch);
       }
-      // A failed close must never leave a completed change record or end row.
-      const closed = yield* journalObligation("obligation-terminal", { event: "terminal" });
-      obligationOpen = false;
-      if (!closed.ok) return yield* endWith("execution-failure", "Could not close the open work record: " + closed.reason, workDir, wt.branch);
-      writeRunState(t3RunId, { claim: planeClaim }, payload.name);
       const written = yield* step(
         "write-change-record",
         { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String), executionFailed: Schema.optionalKey(Schema.Boolean) }) },

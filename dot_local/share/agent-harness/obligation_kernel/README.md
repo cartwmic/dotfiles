@@ -4,7 +4,7 @@ A pure library (`kernel.ts`) and a command-line entry (`cli.ts`) that decide whe
 
 ## Callers
 
-- The native change workflow uses the installed `obl` command to record open work, waits, answers and terminal outcomes. On personal installs the workflow launches `proof_receipt.py`, which sends `proof_run.py` to the isolated worker. The shared `suite-receipt` command is unchanged.
+- No workflow writes the open-item store. The Watchdog runs `obl open --json` to list open items. On personal installs the change workflow launches `proof_receipt.py`, which sends `proof_run.py` to the isolated worker. The shared `suite-receipt` command is unchanged.
 - The `obl` command runs the installed `cli.ts` with Node. The merge gate does not yet evaluate the full obligation set.
 - The shared container checks in `validate.ts` are run by the CLI before any evaluation. Nothing else imports them yet.
 - Install: personal profile only. The root `.chezmoiignore` block "The obligation kernel" and the `docs/profiles.md` row gate the folder and the command. `chezmoi managed` lists both on personal and neither on axon-work-computer.
@@ -64,7 +64,7 @@ cli.ts open --json                 # lists open items from the store
 - `store init` is the only action that creates the store. It writes a marker `obl-items.installed` first, then the empty store, both at mode 0600 and created exclusively. It refuses when either file exists (`REFUSED store-init reason=already-installed`, exit 1). Nothing overwrites or truncates the store.
 - `open --json` prints one line: `{"ok":true,"read_at":"<UTC>","items":[...]}`. Terminal items are left out. An item with an attempted waiver has `"state":"waived"` only while it is open. An empty store is a valid empty list.
 - A missing store is exit 3 `store-missing`, whether or not the marker exists. An unreadable file is exit 3 `store-unreadable`. A line that is not a JSON object with a nonempty string `id`, a string `utc` and a known `event` is exit 3 `store-corrupt line=<n>`. None of these prints an empty list.
-- Both workflows can use the same writer, `store append`. It locks the existing file using Python 3 and `flock`, checks the full history plus the proposed event, appends one line and syncs it before releasing the lock. Reads use a shared lock. A timeout gives `store-lock`. A failed append gives `store-write`. On an execution failure, inspect the history before retrying. A failed measure write can follow a successful append.
+- `store append` is the only writer. It locks the existing file with util-linux `flock` at `/usr/bin/flock` on Linux, and with Python 3 elsewhere or where that `flock` is absent before locking. Reads take a shared lock and appends an exclusive lock. It checks the full history plus the proposed event, appends one line and syncs it before releasing the lock. A timeout or failed lock gives `store-lock` and is never retried. A failed append gives `store-write`. On an execution failure, inspect the history before retrying. A failed measure write can follow a successful append.
 - The first event must be `open` with all six fields listed above. Use UTC timestamps ending in Z. A wait requires a description, a person or thread, a reference or null and a future deadline. Progress can replace the task list and clears any wait and deadline. A waiver attempt remains visible until terminal. No event can follow terminal. An invalid new event fails with exit 2 before writing. An invalid stored event fails with exit 3 and its line number.
 
 - `chain` replays a typed amendment chain with `verifyAmendChain`. It prints `ACCEPTED chain records=<n> digest=<sha256>` or `REFUSED chain index=<i> reason=<reason>`, where the reason is `frozen-digest-mismatch`, `prev-digest-mismatch`, `digest-mismatch`, `malformed-record` or an amend refusal such as `proof-downgrade`. A record missing a string field or with a non-object `delta` is bad input.
@@ -82,8 +82,5 @@ Each call appends one JSON line to `$OBL_LOG`, falling back to `$XDG_STATE_HOME/
 
 ## Modes and rollback
 
-Before enabling the personal workflow for the first time, run `~/.local/bin/obl store init` once, then check `~/.local/bin/obl open --json`. If a store or installation marker already exists, inspect it before proceeding. Never initialize from a workflow or recreate a missing store to make a check pass.
-
-The change workflow checks the mode in each append measure. Both `enforce` and `report` require a working store and a matching measure. Report mode cannot yet restore a failed workflow or authorize a change with missing proof. The end-to-end fallback and activation checks remain open.
-
+Before the first `obl open --json` call (the Watchdog makes one), run `~/.local/bin/obl store init` once, then check `~/.local/bin/obl open --json`. If a store or installation marker already exists, inspect it before proceeding. Never initialize from a workflow or recreate a missing store to make a check pass.
 To roll back, revert the workflow callers before removing their installed tools. Preserve the store, its installation marker and the evidence logs.

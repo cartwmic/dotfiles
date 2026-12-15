@@ -138,7 +138,7 @@ function doChain(f: Flags): Outcome {
 }
 
 // Open items. The CLI owns this store: $XDG_STATE_HOME/agent-harness/obl-items.jsonl, one JSON record per
-// line, append-only. The record rules and the fold live in validate.ts, shared with the native writers.
+// line, append-only. The record rules and the fold live in validate.ts, shared with `store append`.
 // `store init` is the only action that creates it, with a marker beside it. Readers never create or repair
 // it. A missing, unreadable or corrupt store is an execution failure (exit 3), so it can never look like an
 // empty list.
@@ -179,9 +179,24 @@ function storeInit(): Outcome {
   return { code: 0, lines: ["STORE initialized"], verdict: "initialized", contractSha: "", unmet: [] };
 }
 
-// Both native writers send one transition on stdin. Take the lock on the existing file
-// descriptor before reading. Python's flock on the inherited descriptor lasts until
-// this process closes its copy. No lock file, stale lock recovery or create-on-read.
+// `store append` sends one transition on stdin. Take the lock on the existing file
+// descriptor before reading. The locking command gets that descriptor as fd 3, so the lock
+// lasts until this process closes its copy. No lock file, stale lock recovery or create-on-read.
+//
+// On Linux the lock is util-linux flock at /usr/bin/flock, run by absolute path with no shell
+// or PATH: shared (-s) for reads, exclusive (-x) for appends, 5 s wait. Python 3 fcntl is used
+// on other platforms, and where that flock is absent before any lock attempt. A failed or
+// timed-out lock is store-lock and is never retried.
+const FLOCK = "/usr/bin/flock";
+
+function lockCommand(append: boolean): { bin: string; args: string[] } {
+  if (process.platform === "linux" && existsSync(FLOCK)) {
+    return { bin: FLOCK, args: [append ? "-x" : "-s", "-w", "5", "3"] };
+  }
+  const mode = append ? "LOCK_EX" : "LOCK_SH";
+  return { bin: "python3", args: ["-I", "-c", "import fcntl; fcntl.flock(3, fcntl." + mode + ")"] };
+}
+
 function storeAccess(append: boolean): Outcome {
   let next: unknown;
   if (append) {
@@ -200,8 +215,8 @@ function storeAccess(append: boolean): Outcome {
   }
   try {
     if (!fstatSync(fd).isFile()) throw new StoreFailure("store-unreadable");
-    const lock = append ? "LOCK_EX" : "LOCK_SH";
-    const locked = spawnSync("python3", ["-I", "-c", "import fcntl; fcntl.flock(3, fcntl." + lock + ")"], {
+    const lock = lockCommand(append);
+    const locked = spawnSync(lock.bin, lock.args, {
       stdio: ["ignore", "ignore", "ignore", fd], timeout: 5000,
     });
     if (locked.status !== 0) throw new StoreFailure("store-lock");

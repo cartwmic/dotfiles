@@ -799,13 +799,13 @@ for (const extra of [{}, { parallel: false }]) {
     if (name === 'implement-slice-2-ui') { writes('ui.txt', 'ui\n')(name, opts, ctx); throw new Error('T3 restarted in the second slice'); }
     return passReply(name);
   };
-  const c3 = await pass(p, `resume-slices-${extra.parallel === false ? "serial" : "parallel"}`, null);
+  const c3 = await pass(p, `resume-slices-${tag}`, null);
   if (!c3.error) fail(`${tag}: the run should crash in a slice`);
   const runBranch = `change/${p.name.toLowerCase()}`;
   const want = { 'prepare-run-branch': listed(repo, runBranch), 'implement-slice-1-api': listed(repo, `${runBranch}-slice-1-api`), 'implement-slice-2-ui': listed(repo, `${runBranch}-slice-2-ui`) };
   for (const [n, d] of Object.entries(want)) if (!d) fail(`${tag}: no worktree left for ${n}`);
   script.reply = passReply;
-  const r3 = await pass(p, `resume-slices-${extra.parallel === false ? "serial" : "parallel"}`, c3.journal);
+  const r3 = await pass(p, `resume-slices-${tag}`, c3.journal);
   same(r3.error, null, `${tag}: the resumed slices run: ${r3.error && r3.error.message}`);
   same(r3.res.result.outcome, 'completed', `${tag}: the resumed slices run completes`);
   for (const [n, d] of Object.entries(want)) same(wsOf(r3.calls, n), { type: 'existing_worktree', worktreePath: d }, `${tag}: ${n} gets its own worktree`);
@@ -833,14 +833,14 @@ const edge = newRepo();
 for (const how of ['checked out in the repo itself', 'folder deleted']) {
   p = changePayload(edge, {});
   script.reply = crashes((n) => n === 'implement', 'a.txt');
-  const c5 = await pass(p, `resume-edge-${how === "folder deleted" ? "deleted" : "checkout"}`, null);
+  const c5 = await pass(p, `resume-edge-${how}`, null);
   if (!c5.error) fail(`${how}: the first run should crash`);
   const eb = `change/${p.name.toLowerCase()}`;
   const dir = listed(edge, eb);
   if (how === 'folder deleted') fs.rmSync(dir, { recursive: true, force: true });
   else { gitIn(edge, 'worktree', 'remove', '--force', dir); gitIn(edge, 'checkout', eb); }
   script.reply = passReply;
-  const r5 = await pass(p, `resume-edge-${how === "folder deleted" ? "deleted" : "checkout"}`, c5.journal);
+  const r5 = await pass(p, `resume-edge-${how}`, c5.journal);
   same(wsOf(r5.calls, 'implement').type, 'worktree', `${how}: no worktree of its own, so T3 is asked for one as before`);
   if (r5.calls.some((c) => c.opts.workspace && (c.opts.workspace.worktreePath === edge || c.opts.workspace.worktreePath === real(edge)))) fail(`${how}: the repo's own folder was handed to an agent`);
   if (how !== 'folder deleted') gitIn(edge, 'checkout', 'main');
@@ -3298,7 +3298,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 # The normal run checks pragmatism before the existing reviewers, with no extra agents.
-NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "obligation-open", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "obligation-terminal", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
+NORMAL_STEPS = ["resolve-thread", "load-seat-models", "resolve-bar", "plane-start", "write-plan-file-x", "mark-explore-start", "usage-explore-and-plan", "log-explore", "read-plan-file-x", "check-plan", "mark-plan-check-start", "usage-plan-check-opus", "usage-plan-check-neon", "log-plan-check", "write-plan-artifact", "plane-progress-plan-artifact", "log-plan-gate", "check-worktree-preconditions", "mark-implement-start", "plane-progress-build-started", "usage-implement", "resolve-worktree", "check-worktree-base", "log-implement", "commit-work", "capture-proof", "usage-checkin-c1-opus", "usage-checkin-c1-neon", "log-checkin-c1", "verify-change", "tree-baseline", "pragmatism", "mark-review-start", "usage-diff-review-opus", "usage-diff-review-neon", "check-review-deferrals", "log-review", "plane-progress-diff-review", "agent-reports-read", "final-tree-check", "write-change-record", "plane-progress-completed", "record-completion", "log-usage-total", "plane-close", "notify-run-end"]
 NORMAL_CALLS = ["explore-and-plan", "plan-check-opus", "plan-check-neon", "implement", "checkin-c1-opus", "checkin-c1-neon", "diff-review-opus", "diff-review-neon"]
 
 
