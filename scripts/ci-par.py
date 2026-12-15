@@ -505,27 +505,77 @@ def _strs(ev, key):
     return v
 
 
-def _reconcile(env, report):
-    """The budget's checks. Raises ShardFail with the reason on any failure; appends the measurements to report on the way."""
-    if env["TESTS_RESULT"] != "success":
-        raise ShardFail(f"tests {env['TESTS_RESULT'] or 'missing'}")
-    run_id, attempt, sha = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", ""), os.environ.get("GITHUB_SHA", "")
-    if not (run_id and attempt and sha):
-        raise ShardFail("no run id, run attempt or sha")
-    evs = {}
+def _load_evidence(env):
+    """Both shards' evidence files as far as they can be read: ({shard: dict}, [problems]). Never raises. A file that is missing, not JSON, not an object or
+    written for the other shard is a problem, and that shard is left out."""
+    evs, problems = {}, []
     for n, key in ((1, "CI_SHARD_EVIDENCE_1"), (2, "CI_SHARD_EVIDENCE_2")):
         try:
             with open(env[key], encoding="utf-8") as fh:
                 ev = json.load(fh)
         except (OSError, ValueError, KeyError, TypeError) as e:
-            raise ShardFail(f"shard {n} evidence missing or malformed ({e})")
+            problems.append(f"shard {n} evidence missing or malformed ({e})")
+            continue
         if not isinstance(ev, dict) or ev.get("shard") != n or type(ev.get("shard")) is not int:
-            raise ShardFail(f"shard {n} evidence is for another shard")
+            problems.append(f"shard {n} evidence is for another shard")
+            continue
+        evs[n] = ev
+    return evs, problems
+
+
+def _shown(v):
+    """A number as the report shows it, or 'not recorded' when it is missing or not a finite number."""
+    return repr(v) if type(v) in (int, float) and math.isfinite(v) else "not recorded"
+
+
+def _failed_names(evs):
+    """The jobs each shard's own evidence names as failed, as 'shard N: job' (only non-empty strings are shown)."""
+    names = []
+    for n in sorted(evs):
+        failed = evs[n].get("failed_jobs")
+        for name in failed if type(failed) is list else []:
+            if type(name) is str and name:
+                names.append(f"shard {n}: {name}")
+    return names
+
+
+def _describe(evs):
+    """What each shard's evidence shows, whatever else failed: its status, slots, tests run and outcomes, its seconds, and the jobs it names as failed.
+    A missing or malformed value shows as 'not recorded'; nothing is filled in. Never raises."""
+    lines = []
+    for n in sorted(evs):
+        ev = evs[n]
+        failed = ev.get("failed")
+        status = "failed" if failed is True else "passed" if failed is False else "status not recorded"
+        executed = ev.get("executed")
+        if type(executed) is list and all(type(p) is list and len(p) == 2 for p in executed):
+            counts = f"{len(executed)} tests run (ok {sum(p[1] == 'ok' for p in executed)}, skipped {sum(p[1] == 'skip' for p in executed)})"
+        else:
+            counts = "tests run not recorded"
+        lines.append(f"shard {n}: {status}, slots {_shown(ev.get('slots'))}, {counts}, "
+                     f"shard seconds {_shown(ev.get('mono_seconds'))}, leg seconds {_shown(ev.get('leg_seconds'))}")
+    named = _failed_names(evs)
+    lines.append("failed jobs: " + ("; ".join(named) if named else "none named in the evidence"))
+    return lines
+
+
+def _reconcile(env, report, evs):
+    """The budget's checks. evs is filled with each shard's evidence as far as it can be read, so reconcile_shards can show it when a check fails.
+    Raises ShardFail with the reason on the first failed check; appends the measurements to report on the way."""
+    loaded, problems = _load_evidence(env)
+    evs.update(loaded)
+    if env["TESTS_RESULT"] != "success":   # a red tests job stays a failure; reconcile_shards shows the evidence with it
+        raise ShardFail(f"tests {env['TESTS_RESULT'] or 'missing'}")
+    if problems:
+        raise ShardFail("; ".join(problems))
+    run_id, attempt, sha = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", ""), os.environ.get("GITHUB_SHA", "")
+    if not (run_id and attempt and sha):
+        raise ShardFail("no run id, run attempt or sha")
+    for n, ev in evs.items():
         if type(ev.get("of")) is not int or ev["of"] != 2 or ev.get("run_id") != run_id or ev.get("run_attempt") != attempt or ev.get("sha") != sha:
             raise ShardFail(f"shard {n} evidence is from another run, attempt or commit")
         if ev.get("failed") is not False:
             raise ShardFail(f"shard {n} did not pass")
-        evs[n] = ev
     discovered = _strs(evs[1], "discovered")
     if _strs(evs[2], "discovered") != discovered:
         raise ShardFail("the two shards discovered different tests")
@@ -582,8 +632,14 @@ def _reconcile(env, report):
             raise ShardFail(f"shard {n}: its start, finish and leg durations are inconsistent")
         jobs = _need(ev, "jobs", (list,))
         for j in jobs:
-            if type(j) is not dict or type(j.get("name")) is not str or any(type(j.get(k)) not in (float, int) or not math.isfinite(j[k]) for k in ("weight", "seconds", "cpu")):
+            if type(j) is not dict or type(j.get("name")) is not str or not j["name"] or any(type(j.get(k)) not in (float, int) or not math.isfinite(j[k]) for k in ("weight", "seconds", "cpu")):
                 raise ShardFail(f"shard {n} has a malformed job row")
+        job_names = [j["name"] for j in jobs]
+        if len(set(job_names)) != len(job_names) or sorted(job_names) != sorted(_strs(ev, "launch_order")):
+            raise ShardFail(f"shard {n}: its job rows are not its launch order, each job once")
+        longest = _strs(ev, "longest")
+        if len(longest) != min(5, len(jobs)) or not set(longest) <= set(job_names):
+            raise ShardFail(f"shard {n}: its longest-jobs list does not match its job rows")
         cpu[n] = sum(j["cpu"] for j in jobs)
         if a["t_recv"] > first[n] or b["t_send"] < last[n]:
             raise ShardFail(f"shard {n}: a server clock sample overlaps its measured run")
@@ -594,7 +650,7 @@ def _reconcile(env, report):
         report.append(f"shard {n}: slots {ev['slots']}, server dates {a['date']} and {b['date']}, round trips {a['t_recv'] - a['t_send']!r} s and "
                       f"{b['t_recv'] - b['t_send']!r} s, clock offset [{lo!r}, {hi!r}) width {hi - lo!r} s, shard seconds {mono!r}, "
                       f"leg seconds {leg!r}, cpu {cpu[n]!r} s, launch order starts {evs[n]['launch_order'][0]}, "
-                      f"longest {', '.join(_need(ev, 'longest', (list,)))}")
+                      f"longest {', '.join(longest)}")
         if not lo < hi:
             raise ShardFail(f"shard {n}: the two server clock samples disagree (no offset fits both)")
     start_mid = {n: first[n] + (bounds[n][0] + bounds[n][1]) / 2 for n in evs}
@@ -615,12 +671,14 @@ def _reconcile(env, report):
 def reconcile_shards(env):
     """ci.yml's budget job (CI_RECONCILE_SHARDS=1): the two shards' evidence reconciled against the full listing and timed across both machines.
     Prints one `ci-time-budget:` verdict and the measurements; returns 0 only on OK. Any missing, malformed or unreliable input is a FAIL."""
-    report = []
+    report, evs = [], {}
     try:
-        verdict = "OK - " + _reconcile(env, report)
+        verdict = "OK - " + _reconcile(env, report, evs)
         status = 0
     except Exception as e:   # fail closed: anything unexpected in the evidence is a FAIL, never a pass
-        verdict = f"FAIL - {e}"
+        named = _failed_names(evs)
+        verdict = f"FAIL - {e}" + (f" (failed jobs: {'; '.join(named)})" if named else "")
+        report[0:0] = _describe(evs)   # what the evidence shows, ahead of whatever the checks reached; a red tests job is shown the same way
         status = 1
     line = "ci-time-budget: " + verdict
     print(line)

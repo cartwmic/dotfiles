@@ -387,7 +387,7 @@ jobs:
       # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
       # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
       - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
-        if: github.event_name == 'pull_request'
+        if: ${{ matrix.shard == 1 && github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
