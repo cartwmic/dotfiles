@@ -18,8 +18,7 @@ A PASS that lists a MATERIAL or untagged item contradicts itself and exits 1. A 
 any FAIL exits 1. `--prior-residuals PATH` adds the residual lines of earlier rounds (only on exit 0).
 `--items REPORT...` prints the parsed items of the reports as JSON (exit 0; exit 2 when none can be read): the vouch workflow reads its brief and its logs from this.
 A phantom item is dropped before it counts. An item that quotes old text (`Change "old" to "new"`) and cites lines of FILE is dropped when the old text is on none of
-those lines: its quote is not in the file. Each drop prints `dropped: <item> (<reason>)`. With `--file FILE`, `--items` gives each item's lines from FILE alone (numbers past its end are
-left out), leaves phantom items out and reports `dropped`.
+those lines: its quote is not in the file. Each drop prints `dropped: <item> (<reason>)`. With `--file FILE`, `--items` gives each item's lines from FILE alone, leaves phantom items out and reports `dropped`.
 """
 import argparse
 import hashlib
@@ -93,9 +92,8 @@ def items_mode(paths, file_path=None):
         parsed = repair_items.parse_report(text)
         items = parsed["items"]
         if file_path is not None:
-            limit = len(read_report(file_path).splitlines())
             for item in items:
-                item["lines"] = [n for n in repair_items.file_lines(item["text"], [file_path]) if n <= limit]
+                item["lines"] = repair_items.file_lines(item["text"], [file_path])
             items, dropped = drop_phantoms(items, file_path)
             dropped_total += len(dropped)
         by_check[m.group(1)] = items
