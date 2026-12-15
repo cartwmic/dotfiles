@@ -270,7 +270,7 @@ def cmd_verify(call: Call) -> int:
     path = _one_file("verify", call.positionals)
     result = u.verify_file(_ports(call, path), path)
     low = result.lowered
-    _note(call, path, result.fp, level=result.level)
+    _note(call, path, result.fp, level=result.level, state=result.state)
     as_json = "json" in call.values
     if as_json:
         call.out(json.dumps(_verify_body(path, result), separators=(",", ":"), ensure_ascii=False))
