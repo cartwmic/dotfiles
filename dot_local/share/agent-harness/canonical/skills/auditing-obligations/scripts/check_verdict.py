@@ -2,7 +2,7 @@
 """The command `vouch run` runs for a check a reader (an agent) made: it turns the reader's written verdict into an exit code, tied to the exact bytes read.
 
 Usage: check_verdict.py CHECK FILE VERDICT_FILE --writer NAME [--report REPORT.md --gate severity|all [--prior-residuals PATH]]
-       check_verdict.py --items REPORT.md [REPORT.md ...]
+       check_verdict.py --items [--file FILE] REPORT.md [REPORT.md ...]
 `vouch run` records a command's exit code, so a reader's judgment is recorded by running this as that command:
   vouch run recall REPORT.md --by READER -- python3 -I check_verdict.py recall {file} VERDICT-recall.md --writer WRITER
 The reader writes VERDICT_FILE itself. It starts with these four lines and nothing above them:
@@ -17,6 +17,9 @@ untagged item (untagged counts as MATERIAL). A FAIL whose items are all TRIVIAL 
 A PASS that lists a MATERIAL or untagged item contradicts itself and exits 1. A FAIL with no readable report or no parseable items exits 1. `--gate all` (the default) is the old rule:
 any FAIL exits 1. `--prior-residuals PATH` adds the residual lines of earlier rounds (only on exit 0).
 `--items REPORT...` prints the parsed items of the reports as JSON (exit 0; exit 2 when none can be read): the vouch workflow reads its brief and its logs from this.
+A phantom item is dropped before it counts. An item that quotes old text (`Change "old" to "new"`) and cites lines of FILE is dropped when the old text is on none of
+those lines: its quote is not in the file. Each drop prints `dropped: <item> (<reason>)`. With `--file FILE`, `--items` gives each item's lines from FILE alone (numbers past its end are
+left out), leaves phantom items out and reports `dropped`.
 """
 import argparse
 import hashlib
@@ -43,10 +46,44 @@ def read_report(path):
         return None
 
 
-def items_mode(paths):
+def phantom(item, text, file_path):
+    """(True, reason) when the item quotes old text that is on none of the lines of FILE it cites; else (False, "").
+    The quote is `item["change"]["old"]` only; an item with no quote, or with no cite of a line in range, is kept."""
+    change = item.get("change")
+    if not change:
+        return False, ""
+    lines = text.splitlines()
+    cited = [n for n in repair_items.file_lines(item["text"], [file_path]) if 1 <= n <= len(lines)]
+    if not cited:
+        return False, ""
+    def squash(value):
+        return " ".join(value.split())
+    if squash(change["old"]) in " ".join(squash(lines[n - 1]) for n in cited):
+        return False, ""
+    where = ", ".join(str(n) for n in cited[:5])
+    return True, f"quotes \"{change['old'][:60]}\", which is not on line {where} of {os.path.basename(file_path)}"
+
+
+def drop_phantoms(items, file_path):
+    """(kept items, dropped as (item, reason)). Nothing is dropped when FILE cannot be read."""
+    text = read_report(file_path)
+    if text is None:
+        return list(items), []
+    kept, dropped = [], []
+    for item in items:
+        gone, reason = phantom(item, text, file_path)
+        (dropped if gone else kept).append((item, reason))
+    return [i for i, _ in kept], [(i, why) for i, why in dropped]
+
+
+def items_mode(paths, file_path=None):
     by_check = {}
     sections = {}
     readable = 0
+    dropped_total = 0
+    if file_path is not None and read_report(file_path) is None:
+        print("check_verdict.py: cannot read the checked file", file=sys.stderr)
+        return 2
     for p in paths:
         m = re.match(r"^(recall|precision|facts)-r\d+\.md$", os.path.basename(p))
         text = read_report(p)
@@ -54,13 +91,23 @@ def items_mode(paths):
             continue
         readable += 1
         parsed = repair_items.parse_report(text)
-        by_check[m.group(1)] = parsed["items"]
+        items = parsed["items"]
+        if file_path is not None:
+            limit = len(read_report(file_path).splitlines())
+            for item in items:
+                item["lines"] = [n for n in repair_items.file_lines(item["text"], [file_path]) if n <= limit]
+            items, dropped = drop_phantoms(items, file_path)
+            dropped_total += len(dropped)
+        by_check[m.group(1)] = items
         sections[m.group(1)] = {"section": parsed["section"], "empty": parsed["empty"]}
     if not readable:
         print("check_verdict.py: no readable report", file=sys.stderr)
         return 2
     summary = repair_items.summarize(by_check)
-    print(json.dumps({"checks": {c: {**sections[c], "items": by_check[c]} for c in by_check}, **summary}))
+    out = {"checks": {c: {**sections[c], "items": by_check[c]} for c in by_check}, **summary}
+    if file_path is not None:
+        out["dropped"] = dropped_total
+    print(json.dumps(out))
     return 0
 
 
@@ -94,28 +141,40 @@ def severity_decision(a, head, now, stats):
         return 1, [f"{a.check}: not passed: the reader's verdict is 'FAIL' and there is no report to read tags from ({a.report})"]
     parsed = repair_items.parse_report(text)
     items = parsed["items"]
-    hard = [i for i in items if i["severity"] != "trivial"]
-    soft = [i for i in items if i["severity"] == "trivial"]
+    kept, dropped = drop_phantoms(items, a.file)
+    stats["dropped"] = len(dropped)
+    notes = [f"dropped: {repair_items.one_line(i['text'])} ({why})" for i, why in dropped]
+    hard = [i for i in kept if i["severity"] != "trivial"]
+    soft = [i for i in kept if i["severity"] == "trivial"]
     untagged = sum(1 for i in hard if i["severity"] == "untagged")
     stats.update(material=len(hard), trivial=len(soft), untagged=untagged)
     if verdict == "PASS":
         if hard:
             stats["why"] = "PASS lists material items"
-            return 1, [f"{a.check}: not passed: PASS with {len(hard)} material ({untagged} untagged) items: the reader contradicts itself ({a.report})"]
-        return 0, [first] + residual_lines(soft, a.prior_residuals)
+            return 1, notes + [f"{a.check}: not passed: PASS with {len(hard)} material ({untagged} untagged) items: the reader contradicts itself ({a.report})"]
+        return 0, notes + [first] + residual_lines(soft, a.prior_residuals)
     if not parsed["section"] or not items:
         stats["why"] = "FAIL with no Repairs items"
-        return 1, [f"{a.check}: not passed: the reader's verdict is 'FAIL' and its report has no Repairs items to tag ({a.report})"]
+        return 1, notes + [f"{a.check}: not passed: the reader's verdict is 'FAIL' and its report has no Repairs items to tag ({a.report})"]
     if hard:
         stats["why"] = "material items"
-        return 1, [f"{a.check}: not passed: {len(hard)} material ({untagged} untagged), {len(soft)} trivial ({a.report})"]
-    return 0, [f"{a.check}: PASS (severity gate: only {len(soft)} trivial finding(s), left unfixed) by {head['reader']} on {now[:12]} ({a.verdict_file})"] + residual_lines(soft, a.prior_residuals)
+        return 1, notes + [f"{a.check}: not passed: {len(hard)} material ({untagged} untagged), {len(soft)} trivial ({a.report})"]
+    return 0, notes + [f"{a.check}: PASS (severity gate: only {len(soft)} trivial finding(s), left unfixed) by {head['reader']} on {now[:12]} ({a.verdict_file})"] + residual_lines(soft, a.prior_residuals)
 
 
 def cli(argv, stats):
     if argv and argv[0] == "--items":
         stats["check"] = "items"
-        return items_mode(argv[1:])
+        rest = list(argv[1:])
+        file_path = None
+        if "--file" in rest:
+            at = rest.index("--file")
+            if at + 1 >= len(rest):
+                print("check_verdict.py: --file needs the checked file", file=sys.stderr)
+                return 2
+            file_path = rest[at + 1]
+            del rest[at:at + 2]
+        return items_mode(rest, file_path)
     ap = argparse.ArgumentParser(prog="check_verdict.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("check", choices=CHECKS)
     ap.add_argument("file")
