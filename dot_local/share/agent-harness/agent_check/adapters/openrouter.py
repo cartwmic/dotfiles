@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -45,12 +46,78 @@ class TransientError(RuntimeError):
 # a TLS fault, or an HTTP protocol fault while reading the body (IncompleteRead, BadStatusLine).
 _TRANSIENT_TYPES = (TimeoutError, socket.timeout, ConnectionError, ssl.SSLError, http.client.HTTPException)
 
+# The one HTTP 422 whose body is kept: the prompt is over the model's input limit. Its message is fixed (INPUT_LIMIT_DIAGNOSTIC) and matched
+# exactly by merge-gate.ts. The body is read only up to INPUT_LIMIT_BODY_MAX bytes.
+INPUT_LIMIT_DIAGNOSTIC = "openrouter HTTP 422: prompt over the model's input limit"
+INPUT_LIMIT_BODY_MAX = 4096
+_INPUT_LIMIT_MESSAGE = re.compile(
+    r"The prompt for question `q[0-9]{1,2}` is over the model's input limit of [0-9]{1,9} tokens, images included, or [0-9]{1,12} bytes of text\."
+)
+_INPUT_LIMIT_PARAM = re.compile(r"questions\.q[0-9]{1,2}")
+_INPUT_LIMIT_PREFIX = "HTTP 422: "
+
+
+class InputLimitError(RuntimeError):
+    """The matched input-limit 422. Its message is INPUT_LIMIT_DIAGNOSTIC and nothing else. `local_body` is the complete provider body, for the
+    local action row only: never print, log, or put it in a message."""
+
+    def __init__(self, local_body: str) -> None:
+        super().__init__(INPUT_LIMIT_DIAGNOSTIC)
+        self.local_body = local_body
+
+
+def _no_duplicate_keys(pairs: List[Tuple[str, object]]) -> dict:
+    """object_pairs_hook: a JSON object that repeats a key is malformed, so the whole body is refused."""
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return dict(pairs)
+
+
+def _input_limit_body(exc: urllib.error.HTTPError) -> Optional[str]:
+    """The complete body of an HTTP 422 that is exactly the input-limit answer, else None. Any doubt (other code, unreadable, oversized,
+    malformed, other keys or text) is None, and the caller keeps the generic error. The body is never read past INPUT_LIMIT_BODY_MAX bytes."""
+    try:
+        if exc.code != 422:
+            return None
+        raw = exc.read(INPUT_LIMIT_BODY_MAX + 1)
+        if not raw or len(raw) > INPUT_LIMIT_BODY_MAX:
+            return None
+        text = raw.decode("utf-8")
+        outer = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+        if not isinstance(outer, dict) or set(outer) != {"error"}:
+            return None
+        head = outer["error"]
+        if not isinstance(head, dict) or set(head) != {"message", "code"}:
+            return None
+        code, message = head["code"], head["message"]
+        if type(code) is not int or code != 422 or not isinstance(message, str) or not message.startswith(_INPUT_LIMIT_PREFIX):
+            return None
+        inner = json.loads(message[len(_INPUT_LIMIT_PREFIX) :], object_pairs_hook=_no_duplicate_keys)
+        if not isinstance(inner, dict) or set(inner) != {"error"}:
+            return None
+        detail = inner["error"]
+        if not isinstance(detail, dict) or set(detail) != {"message", "type", "param", "code"}:
+            return None
+        if detail["type"] != "invalid_request_error" or detail["code"] is not None:
+            return None
+        if not isinstance(detail["message"], str) or not _INPUT_LIMIT_MESSAGE.fullmatch(detail["message"]):
+            return None
+        if not isinstance(detail["param"], str) or not _INPUT_LIMIT_PARAM.fullmatch(detail["param"]):
+            return None
+        return text
+    except Exception:
+        return None
+
 
 def classify_error(exc: BaseException) -> RuntimeError:
     """Turn what urllib raised into a TransientError or a plain RuntimeError (the caller raises it `from exc`).
 
-    HTTPError subclasses URLError, so it is sorted first: a 5xx is transient and every 4xx is final."""
+    HTTPError subclasses URLError, so it is sorted first: a 5xx is transient and every 4xx is final. The matched input-limit 422 is an
+    InputLimitError (a plain RuntimeError, so it is never retried)."""
     if isinstance(exc, urllib.error.HTTPError):
+        body = _input_limit_body(exc)
+        if body is not None:
+            return InputLimitError(body)
         msg = f"openrouter HTTP {exc.code}"
         return TransientError(msg) if exc.code >= 500 else RuntimeError(msg)
     msg = f"openrouter request failed: {exc}"

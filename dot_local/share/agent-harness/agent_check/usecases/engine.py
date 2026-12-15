@@ -308,6 +308,9 @@ def _evaluate_rule(
         verdict = classifier.classify(model, spec.question if question is None else question, text)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
+        # The matched input-limit 422 keeps its complete body in this local delivered intent row only; the outcome message (the CLI's `error:` line) stays the short diagnostic.
+        local_body = getattr(exc, "local_body", None)
+        row_err = local_body if action_name == "intent" and kind is None and isinstance(local_body, str) else err
         record(
             action_id=action_id,
             utc=utc,
@@ -320,7 +323,7 @@ def _evaluate_rule(
             confidence=None,
             duration_ms=now_ms() - t0,
             session=session,
-            error=err,
+            error=row_err,
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
 
