@@ -18,9 +18,12 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 
 API = "2022-11-28"
+PLANE_CLIENT_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "plane-sync")
+CLOSE_TOLERANCE_S = 300
 SHA = re.compile(r"^[0-9a-f]{40}$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -179,6 +182,71 @@ def stat_dir(path):
     return names
 
 
+def slim_activity(a):
+    return {"id": a.get("id"), "field": a.get("field"), "new_identifier": a.get("new_identifier"),
+            "created_at": a.get("created_at")}
+
+
+def collect_plane(snap, keys, fail):
+    """Read-only Plane GETs through the existing plane-sync client: project states and paginated activities.
+    An unavailable client, project, item or page is a failed read, so its checks stay unverified."""
+    if not keys:
+        return
+    try:
+        if PLANE_CLIENT_DIR not in sys.path:
+            sys.path.insert(0, PLANE_CLIENT_DIR)
+        import plane_sync_plane
+        client = plane_sync_plane.Plane()
+        projects = client.projects()
+    except Exception as e:  # no client, no key or no network: every key stays unverified
+        for key in sorted(keys):
+            fail("plane", key, f"client unavailable: {type(e).__name__}")
+        return
+    for key in sorted(keys):
+        ident, _, num = key.rpartition("-")
+        proj = projects.get(ident.upper())
+        if proj is None or not num.isdigit():
+            fail("plane", key, "project or number not found")
+            continue
+        pid = proj.get("id")
+        try:
+            states = client.results(client.request("GET", client.project_path(pid, "states/")))
+            items = client.issues(pid)
+        except Exception as e:
+            fail("plane", key, f"read failed: {type(e).__name__}")
+            continue
+        found = [i for i in items if str(i.get("sequence_id")) == num]
+        if len(found) != 1:
+            fail("plane", key, "work item not found exactly once")
+            continue
+        iid = found[0].get("id")
+        pages, cursor, seen, complete = [], None, set(), False
+        try:
+            for _ in range(50):
+                q = {"per_page": 100}
+                if cursor:
+                    q["cursor"] = cursor
+                page = client.request("GET", client.project_path(
+                    pid, "issues/%s/activities/?%s" % (iid, urllib.parse.urlencode(q))))
+                more = bool(page.get("next_page_results")) if isinstance(page, dict) else False
+                nxt = page.get("next_cursor") if isinstance(page, dict) else None
+                pages.append({"results": [slim_activity(a) for a in client.results(page)],
+                              "next_page_results": more, "next_cursor": nxt})
+                if not more:
+                    complete = True
+                    break
+                if not nxt or nxt in seen:
+                    break
+                seen.add(nxt)
+                cursor = nxt
+        except Exception as e:
+            fail("plane", key, f"activity read failed: {type(e).__name__}")
+        write_json(os.path.join(snap, "plane", f"{key}.json"), {
+            "states": [{"id": s.get("id"), "group": s.get("group")} for s in states], "pages": pages})
+        if not complete:
+            fail("plane", key, "activity pages incomplete")
+
+
 def collect(a):
     if not REPO.match(a.repo):
         raise Usage("--repo must be owner/name")
@@ -239,6 +307,7 @@ def collect(a):
             if it.get("merge_commit_sha") == m and it.get("number") is not None:
                 linked.setdefault(it["number"], None)
 
+    heads = set()
     for n in sorted(linked):
         status, _, body = gh_get(f"/repos/{a.repo}/pulls/{n}")
         if status != 200:
@@ -253,6 +322,8 @@ def collect(a):
         body_keys = sorted({k for ln in body_text.splitlines() if ln.lstrip().startswith("Plane:")
                             for k in PLANE_KEY.findall(ln)})
         head_sha = (d.get("head") or {}).get("sha")
+        if head_sha:
+            heads.add(head_sha)
         write_json(os.path.join(snap, "github", "pulls", f"{n}.json"), {
             "api_version": API, "number": n, "merged": d.get("merged"), "merged_at": d.get("merged_at"),
             "merge_commit_sha": d.get("merge_commit_sha"), "head": {"sha": head_sha},
@@ -270,11 +341,13 @@ def collect(a):
                 "api_version": API,
                 "pages": [{"link": p["link"], "items": [slim_status(i) for i in p["items"]]} for p in pages]})
 
+    all_run_ids = set()
     for n, prurl in sorted(linked.items()):
         if not prurl:
             fail("gate", f"list/{n}", "no PR detail")
             continue
         before_id = None
+        page_outs = []
         for k in range(20):
             cmd = ["t3", "workflow", "list", "--subject", prurl, "--status", "completed", "--limit", "50", "--json"]
             if before_id:
@@ -284,18 +357,22 @@ def collect(a):
             write_bytes(base + ".stdout", out)
             write_bytes(base + ".stderr", err)
             write_bytes(base + ".exit", f"{code}\n".encode())
+            write_bytes(base + ".before", (before_id or "").encode())
+            page_outs.append(out)
             lines = err.decode(errors="replace").splitlines()
             m_notice = NOTICE.match(lines[0]) if len(lines) == 1 else None
             if not m_notice:
                 break
             before_id = m_notice.group(1)
         ids = set()
-        try:
-            for item in json.loads(out or b"[]"):
-                if isinstance(item, dict) and isinstance(item.get("runId"), str) and SAFE_ID.match(item["runId"]):
-                    ids.add(item["runId"])
-        except ValueError:
-            pass
+        for out_k in page_outs:
+            try:
+                for item in json.loads(out_k or b"[]"):
+                    if isinstance(item, dict) and isinstance(item.get("runId"), str) and SAFE_ID.match(item["runId"]):
+                        ids.add(item["runId"])
+            except ValueError:
+                pass
+        all_run_ids.update(ids)
         for rid in sorted(ids):
             code, out, err = sh(["t3", "workflow", "show", rid, "--json"])
             base = os.path.join(snap, "gate", "runs", rid)
@@ -307,14 +384,28 @@ def collect(a):
     if not rec_dirs:
         fail("records", "dirs", "MAIN_AUDIT_RECORDS_DIR not set")
     for d in rec_dirs:
-        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        for name in (sorted(os.listdir(d)) if os.path.isdir(d) else []):
             if name.endswith(".json"):
                 data = rb(os.path.join(d, name))
-                if data is not None:
+                try:
+                    obj = json.loads(data or b"")
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict) and obj.get("head") in heads:
                     write_bytes(os.path.join(snap, "records", name), data)
-
-    fail("plane", "*", "Plane reads are not collected in this build; closure stays unverified")
-    fail("contract", "*", "contract, witness and deploy sources are not collected in this build")
+    keys = set()
+    for n in sorted(linked):
+        keys.update((jload(os.path.join(snap, "github", "pulls", f"{n}.json")) or {}).get("body_keys") or [])
+    live_urls = {u for u in linked.values() if u}
+    for rid in sorted(all_run_ids):
+        show = run_show(snap, rid)
+        if show and (show["run"].get("result") or {}).get("prUrl") in live_urls:
+            for s in steps_named(show, "resolve-plane-key"):
+                res = s.get("result")
+                if isinstance(res, dict) and res.get("ok") is True and res.get("key"):
+                    keys.add(str(res["key"]))
+    collect_plane(snap, {k for k in keys if PLANE_KEY.fullmatch(k)}, fail)
+    fail("contract", "*", "contract and deploy sources are not collected in this build")
 
     wsrc = os.environ.get("MAIN_AUDIT_WAIVER_SOURCE", "")
     wdir = os.path.dirname(wsrc) if wsrc else os.path.join(snap, "waivers")
@@ -329,6 +420,14 @@ def collect(a):
     if not wsrc:
         fail("waivers", "source", "MAIN_AUDIT_WAIVER_SOURCE not set; source unknown")
 
+    end = ls_main(url)
+    if end is None:
+        fail("git", "ls-remote-end", "end tip unreadable")
+    elif end != after:
+        code, _, _ = sh(g + ["fetch", "--quiet", "--no-tags", url, "+refs/heads/main:refs/audit/observed-main"])
+        if code:
+            fail("git", "fetch-end", "fetch failed")
+    after = end
     jpath = os.environ.get("MAIN_AUDIT_JOURNAL") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
         "agent-ops", "workflows.jsonl")
@@ -413,6 +512,7 @@ def gate_list_ids(snap, n):
     ids = []
     base = os.path.join(snap, "gate", "list", str(n))
     k = 0
+    expect_before = b""
     while True:
         pre = os.path.join(base, str(k))
         code = rb(pre + ".exit")
@@ -420,6 +520,9 @@ def gate_list_ids(snap, n):
             if k == 0:
                 return ids, "no gate list captured"
             return ids, f"page {k} missing after notice"
+        bef = rb(pre + ".before")
+        if bef is None or bef.strip() != expect_before:
+            return ids, f"page {k} cursor does not match the preceding notice"
         if code.strip() != b"0":
             return ids, f"page {k} exit {code.strip().decode(errors='replace')}"
         try:
@@ -444,6 +547,7 @@ def gate_list_ids(snap, n):
             return ids, f"page {k} unknown stderr"
         if not items or items[-1]["runId"] != m_notice.group(1):
             return ids, f"page {k} notice id differs from last run"
+        expect_before = m_notice.group(1).encode()
         k += 1
 
 
@@ -531,13 +635,14 @@ def waiver_state(snap):
             rows.append(row)
     if not ok:
         return {"status": "incomplete", "reason": "waiver source not complete"}
-    return {"status": "complete", "rows": rows}
+    return {"status": "complete", "rows": rows, "path": fw.get("path"), "size": len(data),
+            "line_count": len(data.splitlines()), "content_sha256": sha_bytes(data)}
 
 
 def journal_state(snap, man):
     fj = jload(os.path.join(snap, "journal", "file.json"))
     data = rb(os.path.join(snap, "journal", "workflows.jsonl")) or b""
-    state = {"ok": False, "rows": [], "window": None, "size": len(data),
+    state = {"ok": False, "path": (fj or {}).get("path"), "rows": [], "window": None, "size": len(data),
              "line_count": len(data.splitlines()), "content_sha256": sha_bytes(data)}
     if fj is None or not data or not data.endswith(b"\n"):
         return state
@@ -684,8 +789,11 @@ def content(x, E, n, bs, rh, p, m):
     if not have(bs) or not have(rh):
         E("content", "content-unverified", pr=n, observed="approved base or head not in snapshot", ev=[])
         return
-    a_ = sh(g + ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", bs, rh])[1]
-    b_ = sh(g + ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", p, m])[1]
+    ca, a_, _ = sh(g + ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", bs, rh])
+    cb, b_, _ = sh(g + ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", p, m])
+    if ca or cb:
+        E("content", "content-unverified", pr=n, observed="git diff failed", ev=[])
+        return
     if a_ == b_:
         E("content", "ok", pr=n, observed=sha_bytes(b_))
     else:
@@ -698,52 +806,60 @@ def statuses(x, E, n, head, prurl, merged_at, require_success):
     gh_items = [i for pg in (st or {}).get("pages", []) for i in pg.get("items", [])]
     gate_items = [s for s in gh_items if str(s.get("context") or "").startswith("merge-gate/")]
     jr = x.jrows
+    sev = [f"github/statuses/{head}.json"]
+    jev = ["journal/workflows.jsonl"]
     posted = [r for r in jr if r.get("action") == "status-posted" and r.get("sha") == head and r.get("prUrl") == prurl]
     for r in [r for r in jr if r.get("action") == "foreign-status" and r.get("sha") == head and r.get("prUrl") == prurl]:
-        E("status", "foreign-status", pr=n, observed=f"journal row id {r.get('id')}")
+        E("status", "foreign-status", pr=n, expected="no foreign-status journal row for this head",
+          observed=f"journal row id {r.get('id')} creator {r.get('creator')}", ev=jev)
     if not complete_pages:
-        E("status", "incomplete", pr=n, observed="status pages incomplete", ev=[f"github/statuses/{head}.json"])
-        return
+        E("status", "incomplete", pr=n, observed="status pages incomplete; absent rows are not inferred", ev=sev)
     pin_ok = x.producer_id is not None and str(x.producer_id) == str(x.pin)
     window = x.journal.get("window")
     idless = [r for r in posted if not r.get("id")]
     findings = 0
     for s in gate_items:
+        sid = s.get("id")
         cid = str((s.get("creator") or {}).get("id") or "")
-        if not pin_ok:
-            E("status", "producer-unverified", pr=n, observed="producer.json id differs from pin or missing")
+        desc = f"status {sid} creator {cid or 'none'} state {s.get('state')} context {s.get('context')}"
+        if not pin_ok or not cid:
+            # A missing creator ID is unverified, not positive evidence of a foreign actor.
+            E("status", "producer-unverified", pr=n, expected=f"creator {x.pin}", observed=desc, ev=sev)
             findings += 1
             continue
         if cid != str(x.pin):
-            E("status", "foreign-status", pr=n, expected=str(x.pin), observed=f"creator {cid} id {s.get('id')}")
+            # A visible wrong creator stays visible, even on a partial page.
+            E("status", "foreign-status", pr=n, expected=f"creator {x.pin}", observed=desc, ev=sev)
             findings += 1
             continue
-        if any(str(r.get("id")) == str(s.get("id")) and r.get("state") == s.get("state")
+        if any(str(r.get("id")) == str(sid) and r.get("state") == s.get("state")
                and r.get("context") == s.get("context") for r in posted):
             continue
         ts = parse_ts(s["created_at"]) if s.get("created_at") else None
         outside = window is None or ts is None or ts < parse_ts(window[0]) or ts > parse_ts(window[1])
         idless_match = any(r.get("state") == s.get("state") and r.get("context") == s.get("context") for r in idless)
-        if (not x.journal["ok"]) or outside or idless_match:
-            E("status", "producer-unverified", pr=n, observed=f"status id {s.get('id')}")
+        if (not x.journal["ok"]) or (not complete_pages) or outside or idless_match:
+            E("status", "producer-unverified", pr=n, expected="journal row for this status", observed=desc, ev=sev + jev)
         else:
-            E("status", "foreign-status", pr=n, expected="journal row", observed=f"status id {s.get('id')}")
+            E("status", "foreign-status", pr=n, expected="journal row for this status", observed=desc, ev=sev + jev)
         findings += 1
-    if x.journal["ok"]:
+    if x.journal["ok"] and complete_pages:
         gh_ids = {str(i.get("id")) for i in gh_items}
         for r in posted:
             if r.get("id") and str(r.get("id")) not in gh_ids:
-                E("status", "forged-record", pr=n, observed=f"journal id {r.get('id')} absent from GitHub pages")
+                E("status", "forged-record", pr=n, expected=f"status {r.get('id')} on the head's GitHub pages",
+                  observed=f"journal row id {r.get('id')} {r.get('state')} {r.get('context')}; absent from pages",
+                  ev=sev + jev)
                 findings += 1
-    if require_success and merged_at:
+    if require_success and merged_at and complete_pages:
         ok_before = [s for s in gate_items if s.get("context") == "merge-gate/passed" and s.get("state") == "success"
                      and parse_ts(s.get("created_at")) <= parse_ts(merged_at)]
         if not ok_before:
             E("status", "missing-required-status", pr=n, expected="merge-gate/passed success before merge",
-              observed=f"{len(gate_items)} merge-gate statuses")
+              observed=f"{len(gate_items)} merge-gate statuses", ev=sev)
             findings += 1
-    if findings == 0:
-        E("status", "ok", pr=n, observed=f"{len(gate_items)} merge-gate statuses")
+    if findings == 0 and complete_pages:
+        E("status", "ok", pr=n, observed=f"{len(gate_items)} merge-gate statuses", ev=sev)
 
 
 def contract(x, E, n):
@@ -789,31 +905,44 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
             res = s.get("result")
             if isinstance(res, dict) and res.get("ok") is True and res.get("key"):
                 keys.add(str(res["key"]))
-    for r in x.jrows:
-        if r.get("action") == "plane-done" and r.get("prUrl") == prurl and r.get("outcome") == "moved":
-            keys.add(str(r.get("detail") or "").split(": ")[0].strip())
+    moved = [r for r in x.jrows if r.get("action") == "plane-done" and r.get("prUrl") == prurl
+             and r.get("outcome") == "moved"]
+    for r in moved:
+        keys.add(key_of_row(r))
     keys.discard("")
     if len(keys) > 1:
-        E("key", "plane-key-conflict", pr=n, observed=f"{len(keys)} keys")
+        E("key", "plane-key-conflict", pr=n, observed=",".join(sorted(keys)))
+    elif keys:
+        # The resolved key is logged even when the gate's record was clipped.
+        E("key", "ok", pr=n, observed=next(iter(keys)))
+    else:
+        E("key", "closure-unverified", pr=n, observed="no Plane key")
     dep = jload(os.path.join(x.snap, "deploy", f"{m}.json"))
-    if dep is None:
+    state = deploy_state(dep, m)
+    if state == "absent":
         E("deploy", "live-unverified", pr=n, observed="no deploy readback")
-    elif dep.get("result") == "failure":
-        E("deploy", "deployment-regression", pr=n, observed="readback failure")
-    elif dep.get("result") == "success":
-        E("deploy", "ok", pr=n, observed="readback success")
-    if not keys:
-        E("closure", "closure-unverified", pr=n, observed="no Plane key")
-        return
-    if len(keys) > 1:
+    elif state == "invalid":
+        E("deploy", "incomplete", pr=n, observed="deploy readback is for another merge or malformed")
+        E("deploy", "live-unverified", pr=n, observed="deploy readback unusable")
+    elif state == "failure":
+        E("deploy", "deployment-regression", pr=n, observed=f"readback failure for {m}")
+    else:
+        E("deploy", "ok", pr=n, observed=f"readback success for {m}")
+    if len(keys) != 1:
+        E("closure", "closure-unverified", pr=n, observed=f"{len(keys)} Plane keys")
         return
     key = next(iter(keys))
     plane = jload(os.path.join(x.snap, "plane", f"{key}.json"))
-    if plane is None or not (plane.get("pages") or []) or plane["pages"][-1].get("next_page_results") is not False:
-        E("closure", "closure-unverified", pr=n, observed="Plane activity not collected or incomplete")
+    if plane is None:
+        E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} not collected")
+        return
+    pages = plane.get("pages") or []
+    if not pages or pages[-1].get("next_page_results") is not False:
+        E("closure", "incomplete", pr=n, observed=f"Plane activity for {key} incomplete")
+        E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} incomplete")
         return
     groups = {str(s.get("id")): s.get("group") for s in plane.get("states", [])}
-    acts = sorted([a for pg in plane["pages"] for a in pg.get("results", [])
+    acts = sorted([a for pg in pages for a in pg.get("results", [])
                    if a.get("field") == "state" and groups.get(str(a.get("new_identifier"))) == "completed"
                    and merged_at and parse_ts(a.get("created_at")) > parse_ts(merged_at)],
                   key=lambda a: str(a.get("created_at")))
@@ -821,11 +950,32 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
         E("closure", "closure-unverified", pr=n, observed="no completed-state change after merge")
         return
     closed_at = acts[0]["created_at"]
-    if dep is not None and (dep.get("result") == "failure"
-                            or (dep.get("read_at") and parse_ts(dep["read_at"]) > parse_ts(closed_at))):
+    near = [r for r in moved if key_of_row(r) == key and r.get("utc")
+            and abs((parse_ts(r["utc"]) - parse_ts(closed_at)).total_seconds()) <= CLOSE_TOLERANCE_S]
+    if not near:
+        E("closure", "closure-unverified", pr=n, observed=f"no moved row for {key} within tolerance of closure")
+        return
+    if state == "failure" or (state == "success" and parse_ts(dep["read_at"]) > parse_ts(closed_at)):
         E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep.get('read_at')}")
     else:
-        E("closure", "ok", pr=n, observed=f"closed {closed_at}")
+        E("closure", "ok", pr=n, observed=f"closed {closed_at}, moved row matched")
+
+
+def key_of_row(r):
+    return str(r.get("detail") or "").split(": ")[0].strip()
+
+
+def deploy_state(dep, m):
+    """absent | invalid | success | failure. A readback for another merge, a bad result or a bad time is invalid."""
+    if dep is None:
+        return "absent"
+    try:
+        parse_ts(dep.get("read_at"))
+    except (TypeError, ValueError):
+        return "invalid"
+    if dep.get("merge_sha") != m or dep.get("result") not in ("success", "failure"):
+        return "invalid"
+    return dep["result"]
 
 
 def check(a):
@@ -917,8 +1067,9 @@ def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, abse
         "revision": subprocess_rev(), "base": (man or {}).get("base"), "tip": (man or {}).get("tip"),
         "observed_tip": observed, "manifest_sha256": getattr(run, "manifest_sha", None),
         "producer_pin": a.producer_id if a else None,
-        "journal": {k: journal[k] for k in ["size", "line_count", "content_sha256", "window"]} if journal else None,
-        "waivers": {"status": waivers.get("status")} if waivers else None,
+        "journal": {k: journal[k] for k in ["path", "size", "line_count", "content_sha256", "window"]} if journal else None,
+        "waivers": ({k: waivers.get(k) for k in ["status", "path", "size", "line_count", "content_sha256"]}
+                    | {"rows": len(waivers.get("rows") or [])}) if waivers else None,
         "updates": {"requested": n_req, "post_tip": n_post, "checked": checked},
         "counts": c, "escalate": escalate, "exit": code,
     }

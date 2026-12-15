@@ -67,9 +67,14 @@ Incomplete reads, truncated output and unreadable sources are never a clean resu
 
 ## Limits
 
-- Not collected yet: Plane activity, the contract journal, the versioned contract copy, the
-  deploy readback and the waiver source path. Their checks stay unverified until those sources
-  are wired into `collect`.
+- Plane is read through the existing plane-sync client (read-only GETs: project states and
+  paginated activities). If the client, its key or a page is unavailable, that key is a failed
+  read and its closure check stays unverified.
+- Not collected yet: the contract journal, the versioned contract copy, the deploy readback and
+  the waiver source path. Their checks stay unverified until those sources are wired into
+  `collect`.
+- Closure matches a completed-state change to a journal `moved` row for the same key within
+  300 seconds.
 - A shared GitHub account cannot prove which process posted a status. The escalation remedy is
   a dedicated GitHub App.
 - Live protected-ref behaviour (base moves, a stop during merge, a deploy regression) is not
