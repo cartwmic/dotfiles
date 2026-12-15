@@ -1224,6 +1224,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         script = script.replace("= ({driver:", "= {driver:").replace("binaryPath: $bin}} + keep(.providerInstances.codex))", "binaryPath: $bin}}")
         # and the retired pi-lead instance (the merge base still wants it; OWNED keeps its id so an apply deletes a deployed entry)
         script = re.sub(r'"pi-lead":\{"config":\{"binaryPath":"[^"]*"\},"displayName":"Pi \(lead\)","driver":"pi","enabled":true\},', "", script)
+        # and the judge instance (claude-judge, personal Linux): the head wants it, the merge base does not yet
+        script = re.sub(r'"claude-judge":\{"config":\{"launchArgs":"[^"]*"\},"displayName":"Claude \(judge\)","driver":"claudeAgent","enabled":true\},', "", script)
         return script
 
     @staticmethod
@@ -1234,6 +1236,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             out.pop("workflowsEnabled", None)
             if isinstance(out.get("providerInstances"), dict):
                 out["providerInstances"].pop("pi-lead", None)  # the merge base still writes the retired instance
+                out["providerInstances"].pop("claude-judge", None)  # the merge base does not write the judge yet
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr
@@ -1275,9 +1278,11 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             block = json.loads((REPO / "dot_local/share/agent-harness/seats/seats.json").read_text(encoding="utf-8"))["t3_adapters"]
             listed = block["codex"]["seats"]
             expected = {instance_of(block, "codex", s) for s in listed} if os_name == "linux" else set()
+            judge = {"claude-judge"} if os_name == "linux" else set()  # personal Linux only; absent from main before merge
             base_owned, head_owned = set(self.owned_ids(base_script)), set(self.owned_ids(head))
             self.assertIn(base_owned & expected, (set(), expected), os_name)
-            self.assertEqual(head_owned, base_owned | expected, os_name)
+            self.assertIn(base_owned & judge, (set(), judge), os_name)
+            self.assertEqual(head_owned, base_owned | expected | judge, os_name)
             drop_owned = lambda body: re.sub(r"(?m)^OWNED='.*'\n", "", body)
             self.assertEqual(self.without_workflows_switch(drop_owned(head_body)), self.without_workflows_switch(drop_owned(base_body)), os_name)
             r = self.run_personal_over_malformed(head)
