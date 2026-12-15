@@ -847,7 +847,7 @@ for (const spec of STEWARDS) {
               appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
               return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
             }
-            const res = yield* Effect.promise(() => sendToThread(runIntentCommand, coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
+            const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
             if (!res.ok) {
               appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
               return { ok: false, detail: res.detail };
@@ -1145,11 +1145,32 @@ interface Candidates {
   quietToJudge: number;
   quietItems: QuietItem[];
   quietLeft: QuietLeft[];
+  // Hard signals (Trust 2.2a): repeat plan failures and unreadable sources. Counted as candidates, never triaged down.
+  planRepeatFlagged: number;
+  // planRepeatNew: the flags whose count is new or changed this scan. Only those are hard signals for the card, so a standing flag raises no second card.
+  planRepeatNew: number;
+  sourceErrors: number;
+  // obl open (L1 input): sources read, and items in them. Not a liveness flag.
+  livenessSources: number;
+  // I1 observability: each liveness source's status in this scan (obl=ok|missing|error, ledger=ok|missing|error), or not-read when the switch is off.
+  sourceStatus: string;
+  livenessItems: number;
+  // Hard signals (Trust 2.2a). Triage cannot downgrade them. waiverNew is the refusals that are new or changed this scan: only those are hard signals, so a refusal that stands is reported in the scan result
+  // and log on every scan, but raises no second alert. waiverRefused counts every refusal standing this scan.
+  livenessFlagged: number;
+  waiverRefused: number;
+  waiverNew: number;
+  // Every failed read-back at 30 minutes, a card's own included. Only the part that is not a card's can open a card (candidateCountOf).
+  readbackFailures: number;
+  // The card's own read-backs, counted within readbackFailures. Measured on the scan row, never a candidate: a card about a card would start a loop.
+  cardReadbackFailures: number;
+  // Failed sends and failed read-backs of a card's own notice (kind watchdog-alert). A diagnostic on the scan row, never a candidate.
+  cardNoticeFailures: number;
   details: string[];
 }
 
 function emptyCandidates(): Candidates {
-  return { agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
+  return { sourceStatus: "obl=not-read ledger=not-read", livenessSources: 0, livenessItems: 0, livenessFlagged: 0, waiverRefused: 0, waiverNew: 0, readbackFailures: 0, cardReadbackFailures: 0, cardNoticeFailures: 0, planRepeatFlagged: 0, planRepeatNew: 0, sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, churnAlerts: 0, churnTargets: 0, threadsInfo: "", stewardsInfo: "", churnInfo: "", quietInfo: "", quietThreads: 0, quietToJudge: 0, quietItems: [], quietLeft: [], details: [] };
 }
 
 const PLANE_SYNC_SOURCES = ["github", "ticktick"];
@@ -1161,7 +1182,7 @@ const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 // Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
 async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: string; waitingThreads: string[] }> {
   const p = watchdogPaths();
-  const r = await trackGates(Date.now(), {
+  const r = await trackGates(watchdogNow(), {
     runCmd: runIntentCommand,
     t3Bin: p.t3Bin,
     openItemsBin: process.env.WATCHDOG_OPEN_ITEMS_BIN || path.join(os.homedir(), ".local/bin/open-items"),
@@ -1173,6 +1194,8 @@ async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: 
 }
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server, trace or OpenRouter.
+// The public Main thread id, the same value as MAIN_THREAD_ID in decision.ts. tests/replays/obl-open/run.sh fails if the two differ.
+const MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
 function watchdogPaths() {
   const agentCheckBin = process.env.WATCHDOG_AGENT_CHECK_BIN || path.join(os.homedir(), ".local/bin/agent-check");
   return {
@@ -1191,6 +1214,7 @@ function watchdogPaths() {
     ledgerBin: process.env.WATCHDOG_LEDGER_BIN || path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
+    oblBin: process.env.WATCHDOG_OBL_BIN || "obl",
     // Open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
     openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
     t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
@@ -1199,8 +1223,9 @@ function watchdogPaths() {
 }
 
 // The number that decides between "healthy" and an alert. It is the only place that decides it.
+// Standing flags (planRepeatFlagged, waiverRefused) are on the scan row, not here: only new or changed ones count. A fresh waiver refusal is already in livenessFlagged, so it is counted once.
 function candidateCountOf(c: Candidates): number {
-  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.churnAlerts;
+  return (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale + c.linksExpiring + c.missedWakes + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.churnAlerts + c.planRepeatNew + c.sourceErrors + c.livenessFlagged + (c.readbackFailures - c.cardReadbackFailures);
 }
 
 function readLines(file: string): string[] {
@@ -1429,10 +1454,105 @@ interface Alerted {
   // Quiet threads: `quiet` (thread id -> the key `<message id>|<step>` it was judged at, that message id and the verdict word) and `quietTries` (thread id -> its failed judge calls, see recordQuietFailure).
   quiet: Record<string, QuietEntry>;
   quietTries: Record<string, QuietTries>;
+  // L1 liveness: obl item id -> the evidence (missing-handoff and its tasks) last alerted. An unchanged flag raises no second notice.
+  liveness: Record<string, string>;
+  // L4: obl item id -> the time its hold was first seen (ISO), kept when the item has no created_at. The 24-hour cap runs from it.
+  holdAnchor: Record<string, string>;
+  // L2-L3: obl or ledger item id -> when its flag was first seen (ISO), and -> when its one Main escalation was attempted (ISO).
+  liveSince: Record<string, string>;
+  mainEscalated: Record<string, string>;
+  // R-repeat (Trust 2.2a): item -> the plan-failure count last alerted for it. An unchanged count raises no second alert; a flag that clears drops its entry. Optional, so an older state file still loads.
+  repeat?: Record<string, string>;
+  // R6-R9 (Trust 2.2a): repeat item -> when its flag was first seen (ISO), and -> its one Main escalation (ISO). Optional, so an older state file still loads.
+  repeatSince?: Record<string, string>;
+  repeatMain?: Record<string, string>;
+  // The real T3 run ids of each standing repeat item, kept so an open gate on one of them still holds the item after its rows leave the six-hour window. Rebuilt each scan from the standing items, so a cleared item's ids go with it.
+  repeatRuns?: Record<string, string[]>;
+  // B1 receipts (Trust 2.2a): one record per watchdog send, written by deliverNotice and read back by readbackPass. Optional, so a state file from before this change still loads.
+  deliveries?: DeliveryRecord[];
+  // Repeat false alerts (Trust 2.2a): `<item>|<reason>|<episode>` -> the scan time it was written. The episode is the ISO time the item was first flagged, so each episode is written once. Removed when the item clears. Optional, so an older state file still loads.
+  falseAlerts?: Record<string, string>;
+  // Liveness false alerts (Trust 2.2a): item -> the alert episode (ISO) its false-alert row was written for. Removed when the item clears.
+  liveFalse: Record<string, string>;
+  // Daily cohort (Trust 2.2a). `cohort`: `<UTC day>|<item>` -> the item's first flag that day (ISO), then `|` and the time a run of the item prepared within 24 hours of that flag, once. Kept until the day is reported.
+  // `prepBuffer`: run -> its earliest preparation time, kept while the run's item is not yet known (pruned 30 hours after the preparation).
+  // `dayCounts`: `<day>|repeat-false` and `<day>|liveness-false`. `incomplete`: day -> why that day is not complete. `reportedDay`: the last day reported. `repeatScanAt`: the last successful plan-repeat read (ISO).
+  cohort: Record<string, string>;
+  prepBuffer: Record<string, string>;
+  dayCounts: Record<string, number>;
+  incomplete: Record<string, string>;
+  reportedDay: string;
+  repeatScanAt: string;
+}
+
+// B1 receipts (Trust 2.2a). A send is saved with its destination, marker, send time, attempt and pre-send anchor, then read back on later scans.
+// `anchor` is the newest message before the send ("anchor", matched by run id and text hash), "empty" for a successful read of an empty thread, or "unknown" when the pre-send read failed (such a send never confirms).
+type DeliveryAnchor = "anchor" | "empty" | "unknown" | "off";
+interface DeliveryRecord {
+  kind: string;
+  dest: string;
+  marker: string;
+  sentAt: number;
+  attempt: number;
+  // "sent": a send with read-back off (nothing to read back). "pending": a send awaiting its read-back.
+  outcome: "pending" | "sent" | "not-sent" | "confirmed" | "readback-failed";
+  anchor: DeliveryAnchor;
+  anchorRunId: string;
+  anchorSha: string;
+  // The full text, kept only while its one retry may still need it (a pending first attempt). Empty otherwise.
+  body: string;
+  // 1 when the text was cut to the cap, and the path of its full text. Set on every send.
+  noticeCut?: number;
+  fullPath?: string;
+  // false for a send made during a scan: sweepDeliveries counts its failure once, in that scan. true for a send made after the scan row: its failure is counted on its own log row, and no later scan counts it.
+  // A record with no such field predates this, and is not counted again.
+  counted?: boolean;
+  // false until the next scan counts the cut notice (sweepDeliveries). With no such field, it counts only while `counted` is false (a record from before this field).
+  cutCounted?: boolean;
+  // The items the notice names (a liveness or repeat flag, or a main escalation): how a driver matches the notice to its items.
+  items?: string[];
+}
+
+// Daily cohort state (Trust 2.2a) is checked on load. A map entry of the wrong shape is dropped, so a damaged file costs a count, never a crash.
+const DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
+const isIso = (v: unknown): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
+function isoMap(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (k !== "" && isIso(x)) out[k] = x;
+  return out;
+}
+// `<day>|<item>` -> `<iso>` or `<iso>|<iso>`.
+function cohortMap(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, x] of Object.entries(v)) {
+      if (!DAY_KEY.test(k.slice(0, 10)) || k.slice(10, 11) !== "|" || k.length <= 11 || typeof x !== "string") continue;
+      const [first, second] = x.split("|");
+      if (isIso(first) && (second === undefined || isIso(second))) out[k] = x;
+    }
+  }
+  return out;
+}
+function countMap(v: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (k !== "" && Number.isInteger(x) && (x as number) >= 0) out[k] = x as number;
+  return out;
+}
+
+// `repeatRuns`: item -> the T3 run ids its unresolved episode has had (its gate associations). Only non-empty strings survive a load.
+// Not truncated: a cap kept the oldest ids and dropped the newest, so an open gate on a newer run stopped holding its item.
+function runIdMap(v: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, x] of Object.entries(v)) {
+      if (k !== "" && Array.isArray(x)) out[k] = [...new Set(x.filter((s): s is string => typeof s === "string" && s !== ""))];
+    }
+  }
+  return out;
 }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {} };
+  const empty: Alerted = { liveness: {}, holdAnchor: {}, liveSince: {}, mainEscalated: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, churn: {}, failures: {}, quiet: {}, quietTries: {}, repeat: {}, repeatSince: {}, repeatMain: {}, repeatRuns: {}, deliveries: [], falseAlerts: {}, liveFalse: {}, cohort: {}, prepBuffer: {}, dayCounts: {}, incomplete: {}, reportedDay: "", repeatScanAt: "" };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -1441,7 +1561,8 @@ function readAlerted(file: string): Alerted {
       if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) if (typeof x === "string") out[k] = x;
       return out;
     };
-    return { plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
+    // Start from the raw file so a key this reader does not name yet (repeatSince, repeatMain, falseAlerts) survives every load and save.
+    return { ...raw, liveness: map(raw.liveness), holdAnchor: map(raw.holdAnchor), liveSince: map(raw.liveSince), mainEscalated: map(raw.mainEscalated), deliveries: Array.isArray(raw.deliveries) ? raw.deliveries : [], repeat: map(raw.repeat), repeatSince: map(raw.repeatSince), repeatMain: map(raw.repeatMain), repeatRuns: runIdMap(raw.repeatRuns), falseAlerts: map(raw.falseAlerts), liveFalse: isoMap(raw.liveFalse), cohort: cohortMap(raw.cohort), prepBuffer: isoMap(raw.prepBuffer), dayCounts: countMap(raw.dayCounts), incomplete: map(raw.incomplete), reportedDay: typeof raw.reportedDay === "string" && DAY_KEY.test(raw.reportedDay) ? raw.reportedDay : "", repeatScanAt: isIso(raw.repeatScanAt) ? raw.repeatScanAt : "", plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), churn: map(raw.churn), failures: map(raw.failures), quiet: quietMap(raw.quiet), quietTries: triesMap(raw.quietTries) };
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1646,8 +1767,14 @@ function watchdogEnvFile(): Record<string, string> {
   return out;
 }
 const watchdogSetting = (name: string): string => (process.env[name] ?? "").trim() !== "" ? String(process.env[name]).trim() : (watchdogEnvFile()[name] ?? "");
+// Clock seam for the scan (WATCHDOG_NOW, epoch milliseconds, read at every scan). Unset or not a number means real time.
+function watchdogNow(): number {
+  const raw = watchdogSetting("WATCHDOG_NOW");
+  const n = Number(raw);
+  return raw !== "" && Number.isFinite(n) ? n : Date.now();
+}
 // Off only when the process env or the file says exactly 0: the two are read together, so setting either one is enough.
-const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET" | "STEWARD_WATCHDOG_OPEN"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
+const watchdogCheckOff = (name: "STEWARD_WATCHDOG_THREADS" | "STEWARD_WATCHDOG_K8S" | "STEWARD_WATCHDOG_CHURN" | "STEWARD_WATCHDOG_QUIET" | "STEWARD_WATCHDOG_OPEN" | "STEWARD_WATCHDOG_LIVENESS" | "STEWARD_WATCHDOG_PLAN_REPEAT" | "STEWARD_WATCHDOG_READBACK"): boolean => (process.env[name] ?? "").trim() === "0" || (watchdogEnvFile()[name] ?? "").trim() === "0";
 // A whole-number setting from the env or watchdog.env, read at every scan. Unset, empty, not a whole number or out of range (`min` is at least 1) falls back to the default.
 function watchdogInt(name: string, dflt: number, min: number, max: number): number {
   const raw = watchdogSetting(name);
@@ -2106,30 +2233,27 @@ function matchesOwnerWaitRef(threadId: string, openRefs: Set<string>): boolean {
   return false;
 }
 
-// Reads the ledger's open asks and workstreams. A missing binary changes nothing; a run that fails or prints anything but two JSON arrays is `failed` and skips nothing.
-async function ledgerOpenOwnerRefs(ledgerBin: string): Promise<{ refs: Set<string>; failed: boolean }> {
+// Both liveness and quiet-thread selection use one snapshot per scan.
+// A failed ledger read suppresses no quiet thread.
+type OwnerWaits = { refs: Set<string>; failed: boolean };
+async function ledgerOpenOwnerRefs(ledgerBin: string, source?: Awaited<ReturnType<typeof ledgerWorkstreamsSource>>): Promise<OwnerWaits> {
+  const workstreams = source ?? await ledgerWorkstreamsSource(ledgerBin);
   const bin = findOnPath(ledgerBin);
-  if (!bin) return { refs: new Set(), failed: false };
+  if (!bin || !workstreams.rows) return { refs: new Set(), failed: workstreams.status === "error" };
   const opts = { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } };
-  const [asksRun, workstreamsRun] = await Promise.all([
-    runCommandResult(bin, ["list", "asks", "--state", "open", "--json"], opts),
-    runCommandResult(bin, ["list", "workstreams", "--json"], opts),
-  ]);
-  if (asksRun.timedOut || asksRun.code !== 0 || workstreamsRun.timedOut || workstreamsRun.code !== 0) return { refs: new Set(), failed: true };
-  let parsed: [unknown, unknown];
-  try {
-    parsed = [JSON.parse(asksRun.stdout), JSON.parse(workstreamsRun.stdout)];
-  } catch {
-    return { refs: new Set(), failed: true };
+  const asks = await runCommandResult(bin, ["list", "asks", "--state", "open", "--json"], opts);
+  if (!asks.timedOut && asks.code === 0) {
+    try {
+      const rows = JSON.parse(asks.stdout);
+      if (Array.isArray(rows)) return { refs: openOwnerWaitRefs(rows, workstreams.rows), failed: false };
+    } catch { /* The caller reports a failed ledger read. */ }
   }
-  const [asks, workstreams] = parsed;
-  if (!Array.isArray(asks) || !Array.isArray(workstreams)) return { refs: new Set(), failed: true };
-  return { refs: openOwnerWaitRefs(asks, workstreams), failed: false };
+  return { refs: new Set(), failed: true };
 }
 
 // The collector. Read-only against the database; it changes only the in-memory `alerted` it is given (the caller saves it). Off, or a failed query, changes nothing.
 // Order, fixed: select, compute each thread's step, forget the entries whose thread left or has a new message, drop the threads waiting on the owner (open asks in the ledger), drop the ones already judged at this key, drop the ones waiting to retry, sort longest-quiet first, then cap at 20 (so judged and failing threads never fill the slots).
-async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledgerBin: string, alerted: Alerted, found: Candidates): Promise<void> {
+async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledgerBin: string, alerted: Alerted, found: Candidates, ownerWaits?: OwnerWaits): Promise<void> {
   if (watchdogCheckOff("STEWARD_WATCHDOG_QUIET")) {
     found.quietInfo = "off";
     return;
@@ -2176,7 +2300,7 @@ async function collectQuiet(now: number, dbPath: string, sqliteBin: string, ledg
   let waitingOnOwner = 0;
   let ledgerFailed = false;
   if (selected.size > 0) {
-    const ledger = await ledgerOpenOwnerRefs(ledgerBin);
+    const ledger = ownerWaits ?? await ledgerOpenOwnerRefs(ledgerBin);
     ledgerFailed = ledger.failed;
     if (!ledger.failed && ledger.refs.size > 0) {
       for (const tid of [...selected.keys()]) {
@@ -2304,7 +2428,7 @@ FROM orchestration_v2_projection_messages m WHERE m.thread_id = ${sqlQuote(item.
           sendFailed = true;
           sendWhy = "no Coordinator thread id; the notice was not sent";
         } else {
-          const sent = await sendToThread(runIntentCommand, coordinator, noticeText);
+          const sent = await deliverNotice("quiet", coordinator, noticeText);
           sendFailed = !sent.ok;
           sendDetail = sent.ok ? "" : sent.detail;
           sendRoute = sent.route;
@@ -2359,18 +2483,1045 @@ function quietPrs(raw: unknown): { repo: string; number: number; watched: boolea
   }
 }
 
+// The obl source (Trust 2.2a, L1 input): `obl open --json` through WATCHDOG_OBL_BIN. Not installed is "missing", which raises no alert. Installed and failing, timed out, unparsable, or without a list is a source error.
+// L4 cap: an agent hold ends at most this long after its anchor (Trust 2.2a).
+const HOLD_CAP_MS = 24 * 3_600_000;
+// L2-L3: a liveness flag still open this long gets its one Main escalation.
+const MAIN_ESCALATE_MS = 2 * 3_600_000;
+// owner: thread refs of a ledger workstream (ledger rows only). An obl item never has owner refs, so owner activity can never mark it live.
+type OblItem = { id: string; tasks: string[]; owner: string[]; holdUntil: number; parkedAt?: number; progress: number; waived: string; dependency: string };
+// One obl item in the plan's format (PLAN-2.2.md §3). Only a named blocker and responsible party can set a hold deadline.
+// state "waived" is an agent's waiver attempt (W1); waived is its refusal reason, empty otherwise.
+function oblItem(raw: unknown, index: number): OblItem {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const w = (o.waiting_on && typeof o.waiting_on === "object" ? o.waiting_on : {}) as Record<string, unknown>;
+  const named = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
+  const due = typeof o.next_check_by === "string" ? Date.parse(o.next_check_by) : NaN;
+  const progress = Date.parse(String(o.last_progress_utc ?? ""));
+  const state = typeof o.state === "string" ? o.state.trim().toLowerCase() : "";
+  return {
+    id: named(o.id) ? String(o.id) : `item-${index + 1}`,
+    tasks: Array.isArray(o.tasks) ? o.tasks.filter(named).map(String) : [],
+    owner: [],
+    holdUntil: named(w.what) && named(w.who) ? due : NaN,
+    progress,
+    waived: state === "waived" ? (named(o.waiver_reason) ? String(o.waiver_reason) : "state waived with no reason given") : "",
+    dependency: named(w.ref) ? String(w.ref).trim() : "",
+  };
+}
+// Whether the owner authored a hold. This run cannot establish that: card answers are tamper-evident records, not authorship, and the shared GitHub account proves nothing. So it is false, and every agent hold ends within HOLD_CAP_MS.
+function ownerAuthored(_item: OblItem): boolean {
+  return false;
+}
+// The ledger source (Trust 2.2a, L1 input, #5864): `ledger list workstreams --json` through WATCHDOG_LEDGER_BIN. Absent is "missing", which raises no alert. Installed and failing, timed out, unparsable, or not a list is a source error.
+// Each ledger workstream row becomes one item `ledger:<name>`. The real rows carry `status` (active, parked or done), `closed_at`, `parked_at`, `parked_why`, `unparked_at`, `pane` and `conversation`. `state` is free text and is never read. A done row, or one with closed_at, is not open.
+// A parked row is a hold: it is quiet until 24 hours after parked_at (the hold cap), and only with a named blocker (parked_why) and owner thread. A row with no thread ref cannot be probed, so nothing can be working for it: it stays an item and is flagged, never dropped.
+function ledgerItems(rows: unknown[]): OblItem[] {
+  const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  const items: OblItem[] = [];
+  rows.forEach((row, index) => {
+    if (typeof row !== "object" || row === null) return;
+    const w = row as Record<string, unknown>;
+    if (str(w.closed_at) !== "" || str(w.status).toLowerCase() === "done") return;
+    const parkedAt = Date.parse(str(w.parked_at));
+    const park = str(w.status).toLowerCase() === "parked" && str(w.unparked_at) === "" && Number.isFinite(parkedAt);
+    const owner = [w.pane, w.conversation].map(stripT3Prefix).filter((r) => r !== "");
+    items.push({
+      id: `ledger:${str(w.name) || `row-${index + 1}`}`,
+      tasks: [],
+      owner,
+      holdUntil: park && str(w.parked_why) !== "" && owner.length > 0 ? parkedAt + HOLD_CAP_MS : NaN,
+      parkedAt,
+      progress: NaN,
+      waived: "",
+      dependency: "",
+    });
+  });
+  return items;
+}
+// Resolve only references actually in use. An open dependency has a null close time.
+// A missing record, unknown state or failed read is never evidence of closure.
+async function dependencyTimes(items: OblItem[], p: ReturnType<typeof watchdogPaths>): Promise<Map<string, number | null>> {
+  const refs = new Set(items.filter((i) => !i.waived && i.dependency).map((i) => i.dependency));
+  const times = new Map<string, number | null>();
+  if (!refs.size) return times;
+  if ([...refs].some((ref) => ref.startsWith("ask:"))) {
+    const bin = findOnPath(p.ledgerBin);
+    if (bin) {
+      try {
+        const res = await runCommandResult(bin, ["list", "asks", "--json"], { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } });
+        const rows = res.code === 0 && !res.timedOut ? JSON.parse(res.stdout) : null;
+        if (Array.isArray(rows)) for (const row of rows) {
+          const ref = `ask:${row?.id}`;
+          if (!refs.has(ref)) continue;
+          const at = Date.parse(row.closed_at || row.answered_at);
+          if (row.state === "open") times.set(ref, null);
+          else if (Number.isFinite(at)) times.set(ref, at);
+        }
+      } catch { /* Each unresolved reference gets its own dependency-read error below. */ }
+    }
+  }
+  for (const ref of refs) {
+    const [kind, id, gate] = ref.split(":");
+    try {
+      if (kind === "run" || kind === "gate") {
+        const journal = JSON.parse(await runText(p.t3Bin, ["workflow", "show", id, "--json"], { timeout: LEDGER_TIMEOUT_MS }));
+        if (journal?.run?.runId !== id) continue;
+        const records = kind === "run" ? [journal.run] : journal.steps.filter((step: any) => step.kind === "ask" && step.name === gate);
+        if (records.length !== 1) continue;
+        const { status, endedAt } = records[0];
+        if (["running", "waiting", "paused", "queued"].includes(status) && endedAt == null) times.set(ref, null);
+        else if (Number.isFinite(Date.parse(endedAt))) times.set(ref, Date.parse(endedAt));
+      } else if (kind === "pr") {
+        const [repo, number] = id.split("#");
+        const bin = findOnPath(p.sqliteBin);
+        if (!bin || !/^\d+$/.test(number)) continue;
+        // Use the same linked PR snapshots as quietSelect. The most recently updated copy wins.
+        const [row] = await sqliteRows(bin, p.t3Db, `SELECT json_extract(pr.value,'$.snapshot') AS snapshot
+          FROM orchestration_v2_projection_threads t, json_each(t.payload_json,'$.pullRequests') pr
+          WHERE json_extract(pr.value,'$.repository')=${sqlQuote(repo)} COLLATE NOCASE
+          AND json_extract(pr.value,'$.number')=${Number(number)}
+          ORDER BY json_extract(pr.value,'$.snapshot.updatedAt') DESC LIMIT 1;`);
+        const snapshot = JSON.parse(String(row?.snapshot));
+        const ended = Date.parse(snapshot.mergedAt ?? snapshot.closedAt);
+        if (snapshot.state === "open") times.set(ref, null);
+        else if (["merged", "closed"].includes(snapshot.state) && Number.isFinite(ended)) times.set(ref, ended);
+      }
+    } catch { /* Leave the reference unresolved for the item's dependency-read error. */ }
+  }
+  return times;
+}
+
+async function ledgerWorkstreamsSource(ledgerBin: string): Promise<{ rows?: unknown[]; status: "missing" | "ok" | "error"; detail: string; items: OblItem[] }> {
+  const bin = findOnPath(ledgerBin);
+  if (!bin) return { status: "missing", detail: "", items: [] };
+  const run = await runCommandResult(bin, ["list", "workstreams", "--json"], { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } });
+  if (run.timedOut || run.code !== 0) return { status: "error", detail: "ledger list workstreams failed or timed out", items: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(run.stdout);
+  } catch {
+    return { status: "error", detail: "ledger list workstreams output is not JSON", items: [] };
+  }
+  if (!Array.isArray(parsed)) return { status: "error", detail: "ledger list workstreams output is not a list", items: [] };
+  return { status: "ok", detail: "", items: ledgerItems(parsed), rows: parsed };
+}
+
+async function oblOpenSource(oblBin: string): Promise<{ status: "missing" | "ok" | "error"; items: OblItem[]; detail: string }> {
+  const bin = findOnPath(oblBin);
+  if (!bin) return { status: "missing", items: [], detail: "" };
+  const run = await runCommandResult(bin, ["open", "--json"], { timeout: LEDGER_TIMEOUT_MS, env: { ...process.env, PATH: checkPath() } });
+  if (run.timedOut || run.code !== 0) return { status: "error", items: [], detail: "obl open failed or timed out" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(run.stdout);
+  } catch {
+    return { status: "error", items: [], detail: "obl open output is not JSON" };
+  }
+  const list = Array.isArray(parsed) ? parsed : Array.isArray((parsed as { items?: unknown } | null)?.items) ? (parsed as { items: unknown[] }).items : null;
+  if (list === null || (parsed as { ok?: unknown } | null)?.ok === false) return { status: "error", items: [], detail: "obl open output has no list, or says ok:false" };
+  return { status: "ok", items: list.map(oblItem), detail: "" };
+}
+
+// Reads `thread show` for one task: live when it has an active run, background tasks, a blocked thread wait or a pending request. A thread that is gone (the CLI says "is no longer available", as the scratch probe showed) is "missing", which counts toward the flag.
+async function threadLiveState(t3Bin: string, id: string): Promise<"live" | "idle" | "missing"> {
+  const run = await runCommandResult(t3Bin, ["thread", "show", "--messages", "1", "--json", id], { timeout: LEDGER_TIMEOUT_MS });
+  if (run.timedOut) throw new Error("thread show timed out");
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(run.stdout);
+  } catch {
+    parsed = null;
+  }
+  const t = parsed && typeof parsed === "object" ? (parsed as { thread?: unknown }).thread : null;
+  if (!t || typeof t !== "object") {
+    if (/no longer available|not found|does not exist|no such thread/i.test(`${run.stdout}\n${run.stderr}`)) return "missing";
+    throw new Error(run.code !== 0 ? `thread show exited ${run.code}` : "thread show has no thread");
+  }
+  const th = t as Record<string, unknown>;
+  const bg = th.pendingBackgroundTasks;
+  const busy = (typeof th.activeRunId === "string" && th.activeRunId !== "") || (Array.isArray(bg) ? bg.length > 0 : Number(bg) > 0) || th.blockedOnThreadWait === true || Number(th.pendingRequestCount) > 0;
+  return busy ? "live" : "idle";
+}
+
+// L1 (Trust 2.2a). An obl item is live when one of its own tasks is: its agent-check rows reach back over the stall window, or `thread show` says it is busy. The owner thread never counts for an obl item (that is how the December 13 idle children were missed). A valid hold not yet due is quiet.
+// Returns the items still open, the ones new or changed since the last alert (alerted.liveness keeps item -> evidence, so an unchanged flag raises no second notice), and the items cleared since.
+// A failed thread read is a named error, and that item is neither flagged nor cleared on it.
+// `covers` says whether a flag belongs to a source this pass read. Only those flags can be cleared by it, so a pass over the ledger never clears an obl flag (and the other way round).
+// `askRefs` (L6) are the threads an open ask points at: an item waiting on its owner is not stalled.
+// The flags a late row can prove wrong (Trust 2.2a): an activity-based stall, not a waiver or a closed dependency.
+const STALL_FLAG_KINDS = new Set(["missing-handoff", "hold-expired"]);
+const evidenceHash = (evidence: string): string => createHash("sha256").update(evidence).digest("hex").slice(0, 16);
+// `dest` is the configured Coordinator thread (readThreadId), the destination a flag's notice is keyed to.
+async function oblLiveness(items: OblItem[], p: ReturnType<typeof watchdogPaths>, now: number, alerted: Alerted, covers: (id: string) => boolean = () => true, askRefs: Set<string> = new Set(), dest = ""): Promise<{ open: string[]; fresh: string[]; cleared: string[]; errors: string[]; waived: { id: string; reason: string }[]; early: string[] }> {
+  const since = now - stallMinutes() * 60_000;
+  const stallMs = stallMinutes() * 60_000;
+  // An item's probes: its own tasks, and for a ledger row its owner threads. Owner refs are never set on an obl item.
+  const probes = (i: OblItem): string[] => [...i.tasks, ...i.owner];
+  // Trust 2.2a liveness false alert: each stall flag still saved (open now, or cleared by this pass), with its tasks and alert time. The tasks come from the saved flag (`<kind>|<tasks>|coordinator`), read before this pass rewrites it.
+  const episodes = Object.keys(alerted.liveSince)
+    .map((id) => {
+      const parts = (alerted.liveness[id] ?? "").split("|");
+      return { id, kind: parts[0] ?? "", tasks: (parts[1] ?? "").split(",").filter((t) => t !== ""), at: Date.parse(alerted.liveSince[id]) };
+    })
+    .filter((e) => STALL_FLAG_KINDS.has(e.kind) && e.tasks.length > 0 && Number.isFinite(e.at));
+  const episodeTasks = new Map<string, { id: string; at: number }[]>();
+  for (const e of episodes) for (const t of e.tasks) episodeTasks.set(t, [...(episodeTasks.get(t) ?? []), { id: e.id, at: e.at }]);
+  const wanted = new Set([...items.flatMap(probes), ...episodeTasks.keys()]);
+  const lastLog = new Map<string, number>();
+  const early = new Set<string>();
+  if (wanted.size > 0 && fs.existsSync(p.agentCheckLog)) {
+    for (const line of readLines(p.agentCheckLog)) {
+      let row: Record<string, unknown>;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const session = typeof row.session === "string" ? row.session : "";
+      const at = rowTime(row);
+      if (wanted.has(session) && Number.isFinite(at)) lastLog.set(session, Math.max(lastLog.get(session) ?? -Infinity, at));
+      // Every row is tested against each episode, not only the newest one, so a later row cannot hide an earlier qualifying one.
+      for (const e of episodeTasks.get(session) ?? []) if (at >= e.at - stallMs && at < e.at) early.add(e.id);
+    }
+  }
+  const open: string[] = [];
+  const fresh: string[] = [];
+  const unknown = new Set<string>();
+  const errors: string[] = [];
+  const waived: { id: string; reason: string }[] = [];
+  // Keeps an item open. Its evidence is remembered, so the same flag raises one notice, not one per scan.
+  // The key is `<kind>|<tasks>|<evidence hash>|<destination>`. The kind and tasks stay first (the episode lookup above reads them there), so a change of any part is a new notice.
+  const flag = (id: string, evidence: string): void => {
+    const key = `${evidence}|${evidenceHash(evidence)}|${dest}`;
+    open.push(id);
+    if (alerted.liveness[id] !== key) {
+      fresh.push(id);
+      alerted.liveness[id] = key;
+    }
+  };
+  const deps = await dependencyTimes(items, p);
+  // Only an observed end releases the anchor. An edit or an unreadable source cannot renew a hold.
+  const holds = new Set(items.filter((i) => Number.isFinite(i.holdUntil)).map((i) => i.id));
+  for (const id of Object.keys(alerted.holdAnchor)) if (covers(id) && !holds.has(id)) delete alerted.holdAnchor[id];
+  for (const item of items) {
+    let holdEnd = item.holdUntil;
+    if (Number.isFinite(holdEnd) && !ownerAuthored(item)) {
+      // Older records stored an evidence hash before the timestamp. Only the item identifies the hold.
+      const saved = Number(String(alerted.holdAnchor[item.id]).split("|").pop());
+      const anchor = Math.min(Number.isFinite(saved) ? saved : now, item.parkedAt ?? now, now);
+      alerted.holdAnchor[item.id] = String(anchor);
+      holdEnd = Math.min(holdEnd, anchor + HOLD_CAP_MS);
+    }
+    // W1: an agent's waiver attempt is refused. The item stays open on every scan, and no acknowledgement, missing blocker or owner, or deadline clears it.
+    if (item.waived) {
+      waived.push({ id: item.id, reason: item.waived });
+      flag(item.id, `waiver-refused|${probes(item).join(",")}`);
+      continue;
+    }
+    // A closed wait overrides its deadline until the item or one of its own tasks makes progress.
+    if (item.dependency) {
+      const closedAt = deps.get(item.dependency);
+      if (closedAt === undefined) {
+        errors.push(`dependency-read ${item.id}: cannot resolve ${item.dependency} locally`);
+        unknown.add(item.id);
+        continue;
+      }
+      if (closedAt !== null && !(item.progress > closedAt) && !probes(item).some((task) => (lastLog.get(task) ?? -Infinity) > closedAt)) {
+        flag(item.id, `cleared-dependency|${probes(item).join(",")}|${item.dependency}|${closedAt}`);
+        continue;
+      }
+    }
+    if (Number.isFinite(holdEnd) && holdEnd > now) continue;
+    const holdPassed = Number.isFinite(holdEnd); // the hold's end has passed: flagged as hold-expired
+    let live = probes(item).some((task) => (lastLog.get(task) ?? -Infinity) >= since);
+    let readFailed = false;
+    for (const task of probes(item)) {
+      if (live) break;
+      try {
+        live = (await threadLiveState(p.t3Bin, task)) === "live";
+      } catch (err) {
+        readFailed = true;
+        errors.push(`thread-read ${item.id}: ${String((err as Error).message ?? err).split("\n")[0]}`);
+      }
+    }
+    if (readFailed) {
+      unknown.add(item.id);
+      continue;
+    }
+    if (live) continue;
+    // L6: an open ask (or an open owner question) that points at one of the item's threads means it is waiting on the owner, not stalled.
+    if (probes(item).some((task) => matchesOwnerWaitRef(task, askRefs))) continue;
+    flag(item.id, `${holdPassed ? "hold-expired" : "missing-handoff"}|${probes(item).join(",")}`);
+  }
+  const cleared: string[] = [];
+  for (const id of Object.keys(alerted.liveness)) {
+    if (open.includes(id) || unknown.has(id) || !covers(id)) continue;
+    delete alerted.liveness[id];
+    cleared.push(id);
+  }
+  return { open, fresh, cleared, errors, waived, early: [...early] };
+}
+
 // Scans the sources. Nothing throws: a source that cannot be read is itself a crash of the watchdog's own check, so it counts as one (fail closed).
-async function scanCandidates(now: number): Promise<Candidates> {
+// Repeat plan failures (Trust 2.2a, R1-R2 part). Reads the workflow log backwards from its end in 1 MiB chunks, stopping at the first row older than the six-hour window.
+// Only `change` rows count, and only terminal `end` rows decide failure or completion. Runs are grouped by work item (the `item` on the `plane-run-end` row); a run with no item is its own group, never dropped.
+// An item is flagged at two or more plan failures since its progress. Progress: prepare-worktree created or branch-exists, or a completed end, in any run of the item.
+// A window the 64 MiB read cap does not reach is a named source error, never a quiet scan. An unreadable log is a named source error too.
+// Open-gate suppression and the R6-R9 escalation are built (scanCandidates). Not built: recorded-park suppression. No park record is written (gate-park refuses --until, --on and --why), so no item is held by a park.
+const PLAN_REPEAT_WINDOW_MS = 6 * 3_600_000;
+const PLAN_REPEAT_MIN_FAILURES = 2;
+const PLAN_REPEAT_LOG_CAP = 64 * 1024 * 1024;
+const PLAN_REPEAT_CHUNK = 1024 * 1024;
+// The rows of the window, newest first, and whether the window was reached (a row older than it, or the file start). The cap stops the read, so an unreached window is never read as quiet.
+function readPlanRepeatWindow(file: string, since: number): { rows: Record<string, unknown>[]; reached: boolean } {
+  const rows: Record<string, unknown>[] = [];
+  const fd = fs.openSync(file, "r");
+  try {
+    let pos = fs.fstatSync(fd).size;
+    let read = 0;
+    let head: Buffer = Buffer.alloc(0); // the start of a line whose first bytes are in an earlier chunk
+    // false once the line is older than the window
+    const takeLine = (line: Buffer): boolean => {
+      const text = line.toString("utf8").trim();
+      if (!text) return true;
+      let row: Record<string, unknown>;
+      try {
+        row = JSON.parse(text);
+      } catch {
+        return true;
+      }
+      const utc = typeof row.utc === "string" ? Date.parse(row.utc) : NaN;
+      if (Number.isFinite(utc) && utc < since) return false;
+      rows.push(row);
+      return true;
+    };
+    while (pos > 0) {
+      if (read >= PLAN_REPEAT_LOG_CAP) return { rows, reached: false };
+      const size = Math.min(PLAN_REPEAT_CHUNK, pos);
+      pos -= size;
+      const chunk = Buffer.alloc(size);
+      fs.readSync(fd, chunk, 0, size, pos);
+      read += size;
+      const joined = Buffer.concat([chunk, head]);
+      let end = joined.length;
+      let nl = end > 0 ? joined.lastIndexOf(0x0a, end - 1) : -1;
+      while (nl >= 0) {
+        if (!takeLine(joined.subarray(nl + 1, end))) return { rows, reached: true };
+        end = nl;
+        nl = end > 0 ? joined.lastIndexOf(0x0a, end - 1) : -1;
+      }
+      head = joined.subarray(0, end); // the piece before the first newline may start mid-line, so it waits for the next chunk
+    }
+    takeLine(head); // the first line of the file
+    return { rows, reached: true };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+// The open gates in open-items.json. `runs`: each gate's runId -> when it was first seen (ms; Infinity if unknown). Only a `kind: "gate"` record holds a run (Trust 2.2a): a card or a paused run never does. `owners`: each open record's ownerThread, for every kind but a paused run (L6: an item waiting on its owner is not stalled).
+// A file that is missing means no gate is open. A file that is there but cannot be read is an `error`, never "no gate open".
+function readOpenGates(file: string): { runs: Map<string, number>; owners: Set<string>; error: string } {
+  const runs = new Map<string, number>();
+  const owners = new Set<string>();
+  const isMap = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+  let data: unknown;
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    // A parse error can include part of the input. Keep it out of notices.
+    const missing = (err as { code?: unknown })?.code === "ENOENT";
+    return { runs, owners, error: missing ? "" : err instanceof SyntaxError ? "invalid JSON" : "cannot read open items" };
+  }
+  if (!isMap(data) || !isMap(data.items)) return { runs, owners, error: "expected an items map" };
+  for (const v of Object.values(data.items)) {
+    if (!isMap(v) || typeof v.kind !== "string" || !v.kind.trim() ||
+        (v.ownerThread != null && typeof v.ownerThread !== "string") ||
+        (v.kind === "gate" && v.runId != null && typeof v.runId !== "string")) {
+      // Do not use a partial list of holds when a later entry is corrupt.
+      return { runs: new Map(), owners: new Set(), error: "invalid open item" };
+    }
+    if (v.kind === "paused-run") continue;
+    const owner = stripT3Prefix(v.ownerThread);
+    if (owner !== "") owners.add(owner);
+    if (v.kind !== "gate") continue;
+    if (typeof v.runId === "string" && v.runId !== "") {
+      const first = typeof v.firstSeen === "string" ? Date.parse(v.firstSeen) : NaN;
+      const at = Number.isFinite(first) ? first : Infinity;
+      runs.set(v.runId, Math.min(runs.get(v.runId) ?? Infinity, at));
+    }
+  }
+  return { runs, owners, error: "" };
+}
+
+// The earliest time an open gate was first seen on one of these T3 run ids (ms), or undefined when none of them has an open gate.
+function heldAtGate(t3Runs: string[], gateRuns: Map<string, number>): number | undefined {
+  const times = t3Runs.map((r) => gateRuns.get(r)).filter((t): t is number => t !== undefined);
+  return times.length > 0 ? Math.min(...times) : undefined;
+}
+
+// Repeat false alerts (Trust 2.2a): one `false-alert` row per item, reason and alert episode. `episode` is the ISO time the item was first flagged, so a later episode of the same item writes its own row.
+// The day's count goes to the scan day, when the row is written, so a day already reported never changes.
+function recordFalseAlert(alerted: Alerted, item: string, reason: string, episode: string, scanUtc: string): void {
+  const key = `${item}|${reason}|${episode}`;
+  alerted.falseAlerts = alerted.falseAlerts ?? {};
+  if (alerted.falseAlerts[key] !== undefined) return;
+  alerted.falseAlerts[key] = scanUtc;
+  const countKey = `${scanUtc.slice(0, 10)}|repeat-false`;
+  alerted.dayCounts[countKey] = (alerted.dayCounts[countKey] ?? 0) + 1;
+  appendWorkflowLog("watchdog-hourly", "false-alert", `${item} ${reason}`, { action: "plan-repeat", item, reason, scanUtc });
+}
+
+// Daily cohort (Trust 2.2a). A run's build preparation counts for an item's cohort entry when it falls after that entry's first flag and within 24 hours of it; each entry takes one.
+const PREP_FOLLOW_MS = DAY_MS;
+const PREP_BUFFER_MS = 30 * 3_600_000;
+function attachPrep(alerted: Alerted, item: string, prepMs: number): void {
+  for (const k of Object.keys(alerted.cohort)) {
+    if (k.slice(k.indexOf("|") + 1) !== item) continue;
+    const value = alerted.cohort[k];
+    if (value.includes("|")) continue;
+    const alertMs = Date.parse(value);
+    if (prepMs > alertMs && prepMs <= alertMs + PREP_FOLLOW_MS) alerted.cohort[k] = `${value}|${new Date(prepMs).toISOString()}`;
+  }
+}
+
+// Daily report (Trust 2.2a). Days are UTC: `day` is YYYY-MM-DD.
+const dayOf =(ms: number): string => new Date(ms).toISOString().slice(0, 10);
+const dayStart = (day: string): number => Date.parse(`${day}T00:00:00Z`);
+function markIncomplete(alerted: Alerted, day: string, why: string): void {
+  if (day <= alerted.reportedDay || alerted.incomplete[day] !== undefined) return;
+  alerted.incomplete[day] = why;
+}
+// Called on every successful read, before anything is recorded. The first read counts the day before it as reported, so the day of the first read is reported as incomplete.
+// A read after a gap of more than six hours leaves unread every day whose two-day window (its day and the next) overlaps the gap.
+function markUnreadDays(alerted: Alerted, now: number): void {
+  if (alerted.reportedDay === "") alerted.reportedDay = dayOf(now - DAY_MS);
+  const prev = Date.parse(alerted.repeatScanAt);
+  if (!Number.isFinite(prev)) {
+    for (let d = dayStart(alerted.reportedDay) + DAY_MS; d <= now; d += DAY_MS) markIncomplete(alerted, dayOf(d), "the first plan-repeat read: nothing before it was read");
+    return;
+  }
+  if (now - prev <= PLAN_REPEAT_WINDOW_MS) return;
+  for (let d = Math.floor(prev / DAY_MS) * DAY_MS - 2 * DAY_MS; d < now; d += DAY_MS) {
+    if (d + 2 * DAY_MS > prev) markIncomplete(alerted, dayOf(d), "no plan-repeat read for more than six hours in this day's window");
+  }
+}
+// The daily rows that are due, oldest day first: a day is due at its second midnight (UTC), so every alert on it has its full 24 hours. Its cohort, counts and gap note are pruned here, and reportedDay moves on.
+// The days due after a switch-off are the days of that switch-off, so the backlog is bounded by it. The caller writes the rows only after the state is saved; a failed save drops them, and the next scan builds them again.
+function takeDailyReports(alerted: Alerted, now: number, scanIso: string): { day: string; fields: Record<string, unknown> }[] {
+  const out: { day: string; fields: Record<string, unknown> }[] = [];
+  for (let d = dayStart(alerted.reportedDay) + DAY_MS; d + 2 * DAY_MS <= now; d += DAY_MS) {
+    const day = dayOf(d);
+    const keys = Object.keys(alerted.cohort).filter((k) => k.startsWith(`${day}|`));
+    const flags = keys.length;
+    const prepReached = keys.filter((k) => alerted.cohort[k].includes("|")).length;
+    const why = alerted.incomplete[day] ?? "";
+    out.push({
+      day,
+      fields: {
+        day,
+        scanUtc: scanIso,
+        flags,
+        prepReached,
+        reachedPrep24hShare: flags === 0 ? null : Number((prepReached / flags).toFixed(2)),
+        falseAlerts: alerted.dayCounts[`${day}|repeat-false`] ?? 0,
+        livenessFalseAlerts: alerted.dayCounts[`${day}|liveness-false`] ?? 0,
+        complete: why === "",
+        incompleteReason: why,
+      },
+    });
+    for (const k of keys) delete alerted.cohort[k];
+    for (const k of Object.keys(alerted.dayCounts)) if (k.startsWith(`${day}|`)) delete alerted.dayCounts[k];
+    delete alerted.incomplete[day];
+    alerted.reportedDay = day;
+  }
+  return out;
+}
+
+// One flagged repeat item, with the six fields its notice names (R6): item, count, reasons, latest run, owner, next action.
+type RepeatItem = { key: string; evidence: string; count: number; reasons: string[]; latestRun: string; owner: string };
+// `gateRuns` are the runs with an open gate (open-items.json). An item of a gated run is held, not flagged: it stays in the saved state, so it is not cleared and raised again later.
+// `clearedAt` is each item whose latest run made qualifying progress in the window: the time of that progress. The caller clears a flag only when it is after the flag was first seen.
+function planRepeatScan(now: number, gateRuns: Map<string, number> = new Map()): { flagged: number; sourceError: string; details: string[]; items?: RepeatItem[]; held?: string[]; runItems?: Map<string, string>; prepRuns?: { run: string; item: string; at: number }[]; clearedAt?: Map<string, number>; t3Runs?: Record<string, string[]> } {
+  if (!fs.existsSync(LOG_PATH)) return { flagged: 0, sourceError: "", details: [] };
+  const since = now - PLAN_REPEAT_WINDOW_MS;
+  let window: { rows: Record<string, unknown>[]; reached: boolean };
+  try {
+    window = readPlanRepeatWindow(LOG_PATH, since);
+  } catch (err) {
+    return { flagged: 0, sourceError: "plan-repeat-log", details: [`source-error plan-repeat-log: ${String((err as Error).message ?? err).split("\n")[0]}`] };
+  }
+  if (!window.reached) return { flagged: 0, sourceError: "log-window", details: ["source-error log-window: the six-hour window is not reached within 64 MiB of the log, so the repeat check cannot read it"] };
+  const runItem = new Map<string, string>();
+  const runLast = new Map<string, number>();
+  // A run's start is its first row in the window. Runs are ordered by that start, never by when a row was written.
+  const runStart = new Map<string, number>();
+  const failedAt = new Map<string, number>();
+  const progressAt = new Map<string, number>();
+  // A run's earliest build preparation in the window (prepare-worktree created or branch-exists). A completed run has progress but no preparation, so it is not here.
+  const prepAt = new Map<string, number>();
+  // Rows arrive newest first. Only a run's own notification identifies its owner.
+  // Count a given stop reason at most once per failed run, even if the log repeats it.
+  const t3Of = new Map<string, string>();
+  const ownerRun = new Map<string, string>();
+  const stopsOf = new Map<string, Set<string>>();
+  for (const row of window.rows) {
+    const utc = typeof row.utc === "string" ? Date.parse(row.utc) : NaN;
+    const run = typeof row.run === "string" ? row.run : "";
+    if (row.workflow !== "change" || !Number.isFinite(utc) || utc < since || utc > now || !run) continue;
+    if (typeof row.t3_run === "string" && row.t3_run !== "" && !t3Of.has(run)) t3Of.set(run, row.t3_run);
+    if (row.stage === "ask-owner" && row.outcome === "run-end-notified" && typeof row.threadId === "string" && row.threadId !== "" && !ownerRun.has(run)) ownerRun.set(run, row.threadId);
+    if (row.stage === "repair-stop" && (row.outcome === "uncertain" || row.outcome === "churn")) {
+      const reasons = stopsOf.get(run) ?? new Set<string>();
+      reasons.add(row.outcome);
+      stopsOf.set(run, reasons);
+    }
+    if (typeof row.item === "string" && row.item !== "" && !runItem.has(run)) runItem.set(run, row.item);
+    runLast.set(run, Math.max(runLast.get(run) ?? -Infinity, utc));
+    runStart.set(run, Math.min(runStart.get(run) ?? Infinity, utc));
+    const terminal = row.stage === "end";
+    if (terminal && row.outcome === "plan-failed") failedAt.set(run, Math.min(failedAt.get(run) ?? Infinity, utc));
+    const prep = row.stage === "prepare-worktree" && (row.outcome === "created" || row.outcome === "branch-exists");
+    if (prep) prepAt.set(run, Math.min(prepAt.get(run) ?? Infinity, utc));
+    if (prep || (terminal && row.outcome === "completed")) {
+      progressAt.set(run, Math.min(progressAt.get(run) ?? Infinity, utc));
+    }
+  }
+  const groups = new Map<string, string[]>();
+  for (const run of runLast.keys()) {
+    const key = runItem.get(run) ?? `run:${run}`;
+    groups.set(key, [...(groups.get(key) ?? []), run]);
+  }
+  const details: string[] = [];
+  const items: RepeatItem[] = [];
+  const clearedAt = new Map<string, number>();
+  const held: string[] = [];
+  const t3RunsOf: Record<string, string[]> = {}; // every item -> its episode's real T3 run ids, whatever its count. A saved flag keeps the gates of these ids while it stands (R4).
+  for (const [key, runs] of groups) {
+    // Only the latest run clears (#1576, R3). A run's progress clears the item only if no later-started run of the item had begun by the time of that progress, so a late progress row from an older run cannot clear.
+    // The clearing run is the latest such run; the count is the plan failures of runs that started after it.
+    const ordered = [...runs].sort((a, b) => (runStart.get(a) ?? 0) - (runStart.get(b) ?? 0));
+    let clearRun: string | undefined;
+    for (const run of ordered) {
+      const progress = progressAt.get(run);
+      if (progress === undefined) continue;
+      const start = runStart.get(run) ?? 0;
+      const laterStarts = ordered.map((o) => runStart.get(o) ?? 0).filter((s) => s > start);
+      const nextStart = laterStarts.length > 0 ? Math.min(...laterStarts) : Infinity;
+      if (progress < nextStart) clearRun = run;
+    }
+    const clearedProgress = clearRun === undefined ? undefined : progressAt.get(clearRun);
+    if (clearedProgress !== undefined) clearedAt.set(key, clearedProgress);
+    const clearStart = clearRun === undefined ? -Infinity : (runStart.get(clearRun) ?? -Infinity);
+    const count = runs.filter((r) => failedAt.has(r) && (runStart.get(r) ?? -Infinity) > clearStart).length;
+    // The unresolved episode's runs: those that started after the clearing progress. A run from before that progress belongs to a cleared episode and cannot hold the item.
+    const episode = runs.filter((r) => (runStart.get(r) ?? -Infinity) > clearStart);
+    // Collected whatever the count: a run with no failure of its own can open the gate that holds a saved flag once the failures have aged out.
+    t3RunsOf[key] = episode.map((r) => t3Of.get(r)).filter((t): t is string => t !== undefined);
+    if (count >= PLAN_REPEAT_MIN_FAILURES) {
+      // R4: an open gate whose runId is one of the episode's T3 run ids holds the item quietly. An unrecorded hold is not a record, so it alerts like any other flag.
+      if (heldAtGate(t3RunsOf[key], gateRuns) !== undefined) {
+        held.push(key);
+        continue;
+      }
+      // Count stops only for failed runs. Never substitute an earlier run's owner.
+      const newest = [...runs].sort((a, b) => (runStart.get(b) ?? 0) - (runStart.get(a) ?? 0));
+      const latestRun = newest[0] ?? "";
+      const counted = newest.filter((r) => failedAt.has(r) && (runStart.get(r) ?? -Infinity) > clearStart);
+      // The counted runs' stops, summed per reason: the notice reads "plan-failed x2, churn x1, uncertain x1". A run with no stop row adds nothing.
+      const stops = new Map<string, number>();
+      for (const r of counted) for (const reason of stopsOf.get(r) ?? []) stops.set(reason, (stops.get(reason) ?? 0) + 1);
+      const reasons = [`plan-failed x${count}`, ...[...stops].sort(([a], [b]) => a.localeCompare(b)).map(([s, n]) => `${s} x${n}`)];
+      const owner = ownerRun.get(latestRun) ?? "not recorded in the log";
+      details.push(`plan-repeat ${key}: ${count} plan failures since progress`);
+      items.push({ key, evidence: `${count}|${reasons.join(",")}`, count, reasons, latestRun, owner });
+    }
+  }
+  // For the daily cohort: each run's build preparation in the window, with its item (empty when the window does not name one), and each run's item.
+  const prepRuns = [...prepAt].map(([run, at]) => ({ run, item: runItem.get(run) ?? "", at }));
+  return { flagged: details.length, sourceError: "", details, items, held, runItems: runItem, prepRuns, clearedAt, t3Runs: t3RunsOf };
+}
+
+// One path for every watchdog notice (Trust 2.2a): capped at 8,000 characters with a unique marker and a path to the full text, and each send is logged.
+const NOTICE_CAP = 8_000;
+type SendResult = Awaited<ReturnType<typeof sendToThread>>;
+const READBACK_WAIT_MS = 30 * 60_000;
+const READBACK_WINDOWS = [50, 100, 200, 400, 800];
+const DELIVERY_KEEP_MS = 24 * 60 * 60_000;
+type ThreadMessage = { role?: unknown; runId?: unknown; text?: unknown };
+const messageSha = (m: ThreadMessage): string => createHash("sha256").update(String(m.text ?? "")).digest("hex");
+
+// The newest `n` messages of a thread, oldest first. Null when the read fails or the output is not the expected shape.
+async function threadMessages(t3Bin: string, dest: string, n: number): Promise<{ messages: ThreadMessage[]; activeRunId?: unknown } | null> {
+  const run = await runCommandResult(t3Bin, ["thread", "show", "--messages", String(n), "--json", dest], { timeout: LEDGER_TIMEOUT_MS });
+  if (run.timedOut || run.code !== 0) return null;
+  try {
+    const parsed = JSON.parse(run.stdout) as { messages?: unknown; thread?: { messages?: unknown; activeRunId?: unknown } } | null;
+    const msgs = Array.isArray(parsed?.messages) ? parsed?.messages : Array.isArray(parsed?.thread?.messages) ? parsed?.thread?.messages : null;
+    if (!Array.isArray(msgs)) return null;
+    // A message is an object with text (a string) and runId (a string, or null). Any other shape is a malformed read, never a boundary. An empty list is valid (the empty boundary).
+    const wellFormed = (m: unknown): boolean => typeof m === "object" && m !== null && !Array.isArray(m) && typeof (m as ThreadMessage).text === "string" && ((m as ThreadMessage).runId === null || typeof (m as ThreadMessage).runId === "string");
+    return msgs.every(wellFormed) ? { messages: msgs as ThreadMessage[], activeRunId: parsed?.thread?.activeRunId } : null;
+  } catch {
+    return null;
+  }
+}
+
+// The anchor taken just before a send: the newest message, or an explicit empty boundary, or unknown (the read failed).
+async function preSendAnchor(t3Bin: string, dest: string): Promise<{ anchor: DeliveryAnchor; runId: string; sha: string }> {
+  const first = await threadMessages(t3Bin, dest, 1);
+  const unknown = { anchor: "unknown" as const, runId: "", sha: "" };
+  if (!first) return unknown;
+  const newest = first.messages.at(-1);
+  if (!newest) return { anchor: "empty", runId: "", sha: "" };
+  // The server may replace an assistant's in-progress text. Only then, look back
+  // for the most recent stable user message before sending to this destination.
+  if (newest.role === "assistant" && first.activeRunId && newest.runId === first.activeRunId) {
+    for (const n of READBACK_WINDOWS) {
+      const page = await threadMessages(t3Bin, dest, n);
+      if (!page) return unknown;
+      const user = page.messages.findLast((m) => m.role === "user");
+      if (user) return typeof user.runId === "string" && user.runId ? { anchor: "anchor", runId: user.runId, sha: messageSha(user) } : unknown;
+      if (page.messages.length < n) break;
+    }
+    return unknown;
+  }
+  return { anchor: "anchor", runId: String(newest.runId ?? ""), sha: messageSha(newest) };
+}
+
+// Confirms only when the saved marker is in the saved destination after the anchor, in a complete read. A complete read holds the anchor (kind anchor) or
+// is a whole thread shorter than the window (kind empty). "incomplete" (a failed read, a window still full at the largest size, or an unknown anchor) never confirms.
+async function readbackOnce(t3Bin: string, d: DeliveryRecord): Promise<"confirmed" | "pending" | "incomplete"> {
+  if (d.anchor === "unknown" || d.anchor === "off") return "incomplete";
+  for (const n of READBACK_WINDOWS) {
+    const page = await threadMessages(t3Bin, d.dest, n);
+    if (!page) return "incomplete";
+    const msgs = page.messages;
+    const anchorIdx = d.anchor === "anchor" ? msgs.findIndex((m) => String(m.runId ?? "") === d.anchorRunId && messageSha(m) === d.anchorSha) : -1;
+    const complete = d.anchor === "anchor" ? anchorIdx >= 0 : msgs.length < n;
+    if (complete) {
+      const markerIdx = msgs.findIndex((m) => String(m.text ?? "").includes(d.marker));
+      if (markerIdx < 0) return "pending";
+      return d.anchor === "anchor" && anchorIdx >= markerIdx ? "incomplete" : "confirmed";
+    }
+    if (msgs.length < n) return "incomplete"; // the anchor is missing from a whole thread
+  }
+  return "incomplete";
+}
+
+// Read-modify-write of the delivery list in watchdog-alerted.json. Records older than a day are dropped unless still pending.
+function mutateDeliveries(file: string, fn: (list: DeliveryRecord[]) => void): void {
+  const alerted = readAlerted(file);
+  const list = alerted.deliveries ?? [];
+  fn(list);
+  const now = watchdogNow();
+  alerted.deliveries = list.filter((d) => d.outcome === "pending" || now - d.sentAt < DELIVERY_KEEP_MS);
+  writeAlerted(file, alerted);
+}
+
+// Later scans: each pending send is read back. Not confirmed after 30 minutes: log readback-failed, count it, and retry once with a fresh marker.
+async function readbackPass(found: Candidates): Promise<void> {
   const p = watchdogPaths();
+  const now = watchdogNow();
+  const pending = (readAlerted(p.alertedPath).deliveries ?? []).filter((d) => d.outcome === "pending");
+  for (const d of pending) {
+    // A settled record drops its full text: the retry below works from the copy this pass read.
+    const set = (outcome: DeliveryRecord["outcome"]) => mutateDeliveries(p.alertedPath, (list) => {
+      const row = list.find((x) => x.marker === d.marker);
+      if (row) {
+        row.outcome = outcome;
+        row.body = "";
+      }
+    });
+    const res = await readbackOnce(p.t3Bin, d);
+    if (res === "confirmed") {
+      set("confirmed");
+      appendWorkflowLog("watchdog-hourly", "confirmed", `${d.kind} ${d.marker}`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor });
+    } else if (now - d.sentAt >= READBACK_WAIT_MS) {
+      set("readback-failed");
+      // Every failed read-back counts once in readbackFailures, a card's own included. A card's is also counted apart (cardReadbackFailures, and cardNoticeFailures as a diagnostic), and only the rest can open a card.
+      found.readbackFailures += 1;
+      if (d.kind === "watchdog-alert") {
+        found.cardReadbackFailures += 1;
+        found.cardNoticeFailures += 1;
+      }
+      appendWorkflowLog("watchdog-hourly", "readback-failed", `${d.kind} not read back in its destination`, { action: "watchdog-readback", kind: d.kind, destination: d.dest, marker: d.marker, attempt: d.attempt, anchor: d.anchor, items: d.items ?? [] });
+      // The one retry: a fresh marker and the same full text, in the same destination. Only a first attempt that kept its text retries; a second failure stays open.
+      if (d.attempt === 1 && d.body !== "") await deliverNotice(d.kind, d.dest, d.body, 2, { items: d.items ?? [] });
+    }
+  }
+}
+
+// Notices cut to the cap, counted by sweepDeliveries at the end of the scan: the scan row's noticeCut. A send made after a scan row (the card and open-items notices) is counted in the next scan.
+let scanNoticeCuts = 0;
+// True from the start of scanCandidates until its sweep (see scanCandidates). A send made in that window is counted by that scan; one made after it counts its failure on its own log row.
+let scanActive = false;
+
+// The pre-send anchor of one thread (preSendAnchor's result).
+type PreSend = Awaited<ReturnType<typeof preSendAnchor>>;
+// The command runner for one send. sendToThread calls it for each direct `t3 thread send <id> -` it makes: the id asked for, and the id t3 suggests after a failed first try.
+type SendRunner = Parameters<typeof sendToThread>[0];
+// Before a suggested id is sent to, its own pre-send anchor is read into `anchors` (when read-back is on), so the thread the text lands on has its own boundary.
+// The asked-for id gets no read here: its anchor is the `pre` that deliverNotice read before any send. Attempt 2 (the one retry) follows no suggestion: it stays at its saved destination.
+// Every other command passes through to runIntentCommand unchanged.
+function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchors: boolean, anchors: Map<string, PreSend>): SendRunner {
+  return async (bin: string, args: string[], opts: { timeout: number; input?: string }) => {
+    const direct = args.length === 4 && args[0] === "thread" && args[1] === "send" && args[3] === "-";
+    if (direct && args[2] !== dest) {
+      if (attempt !== 1) return { code: 1, stdout: "", stderr: "a retry stays at its saved destination" };
+      if (readAnchors) {
+        let at: PreSend;
+        try {
+          at = await preSendAnchor(t3Bin, args[2]);
+        } catch {
+          at = { anchor: "unknown", runId: "", sha: "" };
+        }
+        anchors.set(args[2], at);
+      }
+    }
+    return runIntentCommand(bin, args, opts);
+  };
+}
+
+// Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the flags or items the notice is about.
+async function deliverNotice(kind: string, dest: string, text: string, attempt = 1, extra: { items?: string[] } = {}): Promise<SendResult> {
+  const p = watchdogPaths();
+  const readback = !watchdogCheckOff("STEWARD_WATCHDOG_READBACK");
+  // An empty destination (no Coordinator thread pinned) has no thread to read, and nothing is sent to it.
+  const pre = readback && dest !== "" ? await preSendAnchor(p.t3Bin, dest) : null; // taken before the send, so the send cannot be its own anchor
+  const marker = `wd-${kind}-${watchdogNow().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const suffix = `\n\n[${marker}]`;
+  let cutBody = text;
+  let noticeCut = 0;
+  let fullPath = "";
+  if (text.length + suffix.length > NOTICE_CAP) {
+    noticeCut = 1;
+    const dir = path.join(path.dirname(LOG_PATH), "watchdog-notices");
+    const full = path.join(dir, `${marker}.txt`);
+    fullPath = full;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(full, text);
+    } catch {
+      // The cut notice still goes out; the full text is what could not be saved.
+    }
+    const tail = `\n[cut: ${text.length} characters; full text at ${full}]`;
+    cutBody = text.slice(0, NOTICE_CAP - suffix.length - tail.length) + tail;
+  }
+  const sentAt = watchdogNow();
+  // sendToThread sends through anchoredRunner: each suggested id gets its own anchor read before its send. A relay send names no direct id.
+  const anchors = new Map<string, PreSend>();
+  const inScan = scanActive; // read before the send: it says whether the scan that is running will count this send
+  const runner = anchoredRunner(p.t3Bin, dest, attempt, pre !== null, anchors);
+  const res: SendResult = dest === "" ? { ok: false, detail: "no Coordinator thread id; the notice was not sent", route: "direct" } : await sendToThread(runner, dest, `${cutBody}${suffix}`);
+  // The thread the text landed on: a suggested id only when the send succeeded there. Its boundary is the anchor read for that thread before its own send. For `dest` that is `pre`, read before any send.
+  // A relay send lands on `dest` and keeps the Coordinator's boundary. Without a boundary for the landed id the anchor is unknown, and the send fails closed.
+  const landed = res.ok && typeof res.threadIdUsed === "string" && res.threadIdUsed !== "" ? res.threadIdUsed : dest;
+  const boundary: PreSend | null = pre === null ? null : landed === dest ? pre : (anchors.get(landed) ?? null);
+  const anchorKind: DeliveryAnchor = pre === null ? "off" : boundary === null ? "unknown" : boundary.anchor;
+  const anchorRunId = boundary === null ? "" : boundary.runId;
+  const anchorSha = boundary === null ? "" : boundary.sha;
+  const outcome: DeliveryRecord["outcome"] = !res.ok ? "not-sent" : readback ? "pending" : "sent";
+  mutateDeliveries(p.alertedPath, (list) => {
+    list.push({ kind, dest: landed, marker, sentAt, attempt, outcome, anchor: anchorKind, anchorRunId, anchorSha, body: outcome === "pending" && attempt === 1 ? text : "", noticeCut, fullPath, counted: !inScan, cutCounted: false, items: extra.items ?? [] });
+  });
+  // The failure is counted on this row at once. In a scan the same failure is also counted in that scan (sweepDeliveries), once.
+  const failed = res.ok ? 0 : 1;
+  appendWorkflowLog("watchdog-hourly", res.ok ? "sent" : "not-sent", `${kind} ${res.ok ? "" : res.detail}`.trim().slice(0, 240), {
+    action: "watchdog-delivery",
+    kind,
+    marker,
+    route: res.route,
+    attempt,
+    noticeCut,
+    destination: landed,
+    time: new Date(sentAt).toISOString(),
+    anchor: anchorKind,
+    items: extra.items ?? [],
+    countedIn: inScan ? "scan" : "event",
+    notifyFailures: failed,
+    cardNoticeFailures: kind === "watchdog-alert" ? failed : 0,
+  });
+  return res;
+}
+
+// Counts, once each, the failed sends not yet counted (counted false: a card's failed send is counted apart) and the cut notices not yet counted (cutCounted false). The scan calls it at its end, so a send made in the scan is counted in that scan,
+// and a send made after the scan row (the card, open items, the quiet notice) has its failure counted on its own log row, and its cut in the next scan. The file is written at once, so a count is never repeated.
+function sweepDeliveries(file: string): { notify: number; card: number; cut: number } {
+  const out = { notify: 0, card: 0, cut: 0 };
+  mutateDeliveries(file, (list) => {
+    for (const d of list) {
+      // A record from before cutCounted existed counts its cut only while it is uncounted, as it did before.
+      const cutDue = d.cutCounted === false || (d.cutCounted === undefined && d.counted === false);
+      if (d.counted === false) {
+        d.counted = true;
+        if (d.outcome === "not-sent") {
+          if (d.kind === "watchdog-alert") out.card += 1;
+          else out.notify += 1;
+        }
+      }
+      if (cutDue) {
+        d.cutCounted = true;
+        if ((d.noticeCut ?? 0) > 0) out.cut += 1;
+      }
+    }
+  });
+  return out;
+}
+
+// The scan's own sends are counted by this scan: scanActive is on from the start until the sweep, and off again even if the scan throws.
+async function scanCandidates(now: number): Promise<Candidates> {
+  scanActive = true;
+  try {
+    return await scanCandidatesBody(now);
+  } finally {
+    scanActive = false;
+  }
+}
+
+async function scanCandidatesBody(now: number): Promise<Candidates> {
+  const p = watchdogPaths();
+  scanNoticeCuts = 0;
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found = emptyCandidates();
   const alerted = readAlerted(p.alertedPath);
   const alertedBefore = JSON.stringify(alerted);
+  // The saved repeat flags that are not held, after this scan's update (see the repeat block). The Main escalation at the end of the scan reads it.
+  let standingRepeat: string[] = [];
   pruneFailures(alerted, now); // before the scans, outside every file check: a key with no log is pruned too, and a pruned key is not refreshed by the row that re-arms it
   const crash = (what: string, err: unknown) => {
     found.crashedRuns += 1;
     found.details.push(`${what}: ${String((err as Error).message ?? err).split("\n")[0]}`);
   };
+
+  // 0b. read-back of earlier sends (Trust 2.2a, B1 receipts). The switch is read at every scan; off means no read-back and no retry.
+  if (!watchdogCheckOff("STEWARD_WATCHDOG_READBACK")) {
+    try {
+      await readbackPass(found);
+    } catch (err) {
+      crash("read-back", err);
+    }
+  }
+
+  // L6 and R4 share a single gate snapshot. Either check can run on its own.
+  const livenessOn = !watchdogCheckOff("STEWARD_WATCHDOG_LIVENESS");
+  const repeatOn = !watchdogCheckOff("STEWARD_WATCHDOG_PLAN_REPEAT");
+  const gates = livenessOn || repeatOn ? readOpenGates(p.openItemsPath) : undefined;
+  if (gates?.error) {
+    found.sourceErrors += 1;
+    found.details.push(`source-error open-gates: ${gates.error}`);
+  }
+
+  let ownerWaits: OwnerWaits | undefined;
+  let liveStanding: string[] = [];
+  // 0a. obl open and ledger workstreams (Trust 2.2a, L1, #5864). An open item with no live probe of its own is flagged missing-handoff. Only a new or changed flag counts (see oblLiveness), so an unchanged flag raises no second notice.
+  // A missing source is quiet; an installed source that fails is a named source error. The two sources share one liveness pass, so a flag of one source is never cleared by a scan of the other.
+  if (livenessOn && gates) {
+    const obl = await oblOpenSource(p.oblBin);
+    const ledgerSrc = await ledgerWorkstreamsSource(p.ledgerBin);
+    ownerWaits = await ledgerOpenOwnerRefs(p.ledgerBin, ledgerSrc);
+    if (obl.status === "ok") found.livenessSources += 1;
+    if (ledgerSrc.status === "ok") found.livenessSources += 1;
+    found.sourceStatus = `obl=${obl.status} ledger=${ledgerSrc.status}`;
+    if (obl.status === "error") {
+      found.sourceErrors += 1;
+      found.details.push(`source-error obl: ${obl.detail}`);
+    }
+    if (ledgerSrc.status === "error") {
+      found.sourceErrors += 1;
+      found.details.push(`source-error ledger: ${ledgerSrc.detail}`);
+    }
+    // The pass runs only when neither installed source failed: a pass over a partial list would clear the flags of the failed one.
+    if (obl.status !== "error" && ledgerSrc.status !== "error" && (obl.status === "ok" || ledgerSrc.status === "ok")) {
+      const items = [...(obl.status === "ok" ? obl.items : []), ...(ledgerSrc.status === "ok" ? ledgerSrc.items : [])];
+      found.livenessItems += items.length;
+      try {
+        const covers = (id: string): boolean => (id.startsWith("ledger:") ? ledgerSrc.status === "ok" : obl.status === "ok");
+        // L6: the threads an open ask points at (a failed ask read adds nothing, so the scan still reads the rest). Dependency checks use the original wait references.
+        const asksRead = ownerWaits;
+        if (asksRead.failed) {
+          found.sourceErrors += 1;
+          found.details.push("source-error ledger-asks: the open asks or workstreams could not be read; the wait check ran without them");
+        }
+        // L6: an item whose thread waits on an open gate's owner is waiting on the owner, not stalled. The gate's ownerThread joins the open asks.
+        const askRefs = new Set<string>([...asksRead.refs, ...gates.owners]);
+        // The Coordinator thread the notice goes to: the configured id keys the saved flag, and the delivery record names where the text landed.
+        const coordinatorNow = readThreadId().threadId;
+        const live = await oblLiveness(items, p, now, alerted, covers, askRefs, coordinatorNow);
+        liveStanding = live.open; // Only escalate flags this scan could verify.
+        found.livenessFlagged = live.fresh.length;
+        found.waiverRefused = live.waived.length;
+        found.waiverNew = live.fresh.filter((id) => (alerted.liveness[id] ?? "").split("|")[0] === "waiver-refused").length;
+        const waivedWhy = new Map(live.waived.map((w) => [w.id, w.reason] as const));
+        const freshWhy = new Map<string, string>();
+        for (const id of live.fresh) {
+          const kind = (alerted.liveness[id] ?? "").split("|")[0];
+          const why = kind === "waiver-refused" ? `a waiver attempt is refused: ${waivedWhy.get(id) ?? "no reason given"}` : kind === "hold-expired" ? "its hold deadline has passed" : kind === "cleared-dependency" ? "the dependency closed without follow-through" : `no task or owner thread of its own is working or has logged in the last ${stallMinutes()} minutes`;
+          freshWhy.set(id, why);
+          if (kind === "waiver-refused") continue; // logged per scan below, with its reason
+          found.details.push(`liveness ${kind} ${id}: ${why}`);
+          appendWorkflowLog("watchdog-liveness", kind, id, { action: "watchdog-liveness", item: id, reason: why, detectMinutes: stallMinutes(), scanUtc: new Date(now).toISOString() });
+        }
+        // A refused waiver is reported on every scan it stands, so the scan result and the log both name the item and the reason.
+        for (const w of live.waived) {
+          found.details.push(`waiver-refused ${w.id}: ${w.reason}`);
+          appendWorkflowLog("watchdog-liveness", "waiver-refused", w.id, { action: "watchdog-liveness", item: w.id, reason: w.reason });
+        }
+        // Trust 2.2a liveness false alert: activity logged inside the stall window before this episode's flag means the item was not stalled. Once per episode (liveFalse), and before the cleared rows below drop the episode.
+        const scanIso = new Date(now).toISOString();
+        for (const id of live.early) {
+          const episode = alerted.liveSince[id];
+          if (episode === undefined || alerted.liveFalse[id] === episode) continue;
+          alerted.liveFalse[id] = episode;
+          const countKey = `${scanIso.slice(0, 10)}|liveness-false`;
+          alerted.dayCounts[countKey] = (alerted.dayCounts[countKey] ?? 0) + 1;
+          appendWorkflowLog("watchdog-liveness", "false-alert", id, { action: "watchdog-liveness", item: id, reason: "activity logged before the alert, inside the stall window", detectMinutes: stallMinutes(), scanUtc: scanIso });
+        }
+        for (const id of live.cleared) {
+          delete alerted.liveSince[id];
+          delete alerted.mainEscalated[id];
+          delete alerted.liveFalse[id];
+          appendWorkflowLog("watchdog-liveness", "cleared", id, { action: "watchdog-liveness", item: id });
+        }
+        for (const e of live.errors) {
+          found.sourceErrors += 1;
+          found.details.push(`source-error ${e}`);
+        }
+        // L2-L3: a flag is first seen at one scan. Its Main escalation is made at the end of the scan, with the repeat flags, so one message covers both.
+        const nowIso = new Date(now).toISOString();
+        for (const id of live.open) if (alerted.liveSince[id] === undefined) alerted.liveSince[id] = nowIso;
+        // One Coordinator notice per scan for the new or changed flags, each named with its reason. Each was marked when attempted (oblLiveness), so an unchanged tick sends nothing.
+        if (live.fresh.length > 0) {
+          const lines = live.fresh.map((id) => `- ${id}: ${freshWhy.get(id) ?? ""}`);
+          await deliverNotice("liveness", coordinatorNow, `Watchdog liveness: ${live.fresh.length} new or changed flag(s).\n${lines.join("\n")}\nNothing was restarted, answered or sent to a busy owner.`, 1, { items: live.fresh });
+        }
+      } catch (err) {
+        found.sourceErrors += 1;
+        found.details.push(`source-error liveness: ${String((err as Error).message ?? err).split("\n")[0]}`);
+      }
+    }
+  }
+
+  // 0. repeat plan failures (Trust 2.2a). The switch is read at every scan; off means no repeat alert at all.
+  // The daily rows due at this scan are built here and written after the save (see the end of this function).
+  const dailyRows: { day: string; fields: Record<string, unknown> }[] = [];
+  if (repeatOn && gates) {
+    const repeat = planRepeatScan(now, gates.runs);
+    // Until a read succeeds, the saved flags stand (an unreadable log keeps the saved list as it was), except a flag whose saved run ids hold an open gate: the same gate check runs on saved state. Once a read succeeds, the standing list is set after this scan's fresh flags are recorded.
+    standingRepeat = Object.keys(alerted.repeat ?? {}).filter((k) => heldAtGate((alerted.repeatRuns ?? {})[k] ?? [], gates.runs) === undefined);
+    // New or changed counts only: the saved count per item is compared, and a flag that clears is dropped from the saved list. An unreadable log keeps the saved list as it was.
+    if (!repeat.sourceError) {
+      markUnreadDays(alerted, now); // before anything is recorded: a first read or a read after a gap marks the days it did not cover
+      const seen: Record<string, string> = alerted.repeat ?? {};
+      const since: Record<string, string> = alerted.repeatSince ?? {};
+      const main: Record<string, string> = alerted.repeatMain ?? {};
+      const nowIso = new Date(now).toISOString();
+      // R3-R5 (#1576): only qualifying progress clears a flag. The item's latest run must have reached preparation or completed, after the flag was first seen. A failure row that aged out of the window is not progress: the flag and its Main timer stand.
+      const clearedAt = repeat.clearedAt ?? new Map<string, number>();
+      for (const k of Object.keys(seen)) {
+        const progress = clearedAt.get(k);
+        const firstSeen = Date.parse(since[k] ?? "");
+        if (progress === undefined || (Number.isFinite(firstSeen) && progress <= firstSeen)) continue;
+        delete seen[k];
+        delete since[k];
+        delete main[k];
+        for (const fk of Object.keys(alerted.falseAlerts ?? {})) if (fk.startsWith(`${k}|`)) delete alerted.falseAlerts?.[fk];
+        appendWorkflowLog("watchdog-hourly", "cleared", k, { action: "plan-repeat", outcome: "cleared", item: k });
+      }
+      // Associations of flags that stopped standing (cleared by progress) go with them.
+      const runsSaved: Record<string, string[]> = alerted.repeatRuns ?? {};
+      for (const k of Object.keys(runsSaved)) if (seen[k] === undefined) delete runsSaved[k];
+      // R4: an item's gate association is its saved T3 run ids plus this window's. This scan's ids are added to the saved ones, never in place of them, so a run that has left the six-hour read still holds its gate.
+      const idsOf = (k: string): string[] => [...new Set([...(runsSaved[k] ?? []), ...(repeat.t3Runs?.[k] ?? [])])];
+      // Held items (an open gate on any of those runs) are not flagged, so they neither alert nor count toward an escalation. They stay in the saved state. The gate check runs before an item is classified as new or changed.
+      const flaggedNow = repeat.items ?? [];
+      const fresh: RepeatItem[] = [];
+      for (const it of flaggedNow) {
+        if (heldAtGate(idsOf(it.key), gates.runs) !== undefined) continue;
+        if (since[it.key] === undefined) {
+          since[it.key] = nowIso; // R6-R9: first seen, for the two-hour escalation
+          // Daily cohort: an item counts once per UTC day, at its first flag that day (kept until the day is reported).
+          const cohortKey = `${nowIso.slice(0, 10)}|${it.key}`;
+          if (alerted.cohort[cohortKey] === undefined) alerted.cohort[cohortKey] = nowIso;
+        }
+        // New, or more failures than the count last noticed. A count that falls (a failure row aged out) is not a change, so it is not noticed again.
+        const savedEvidence = seen[it.key];
+        const savedCount = savedEvidence === undefined ? NaN : Number(savedEvidence.split("|")[0]);
+        if (savedEvidence === undefined || it.count > savedCount) fresh.push(it);
+      }
+      found.planRepeatNew += fresh.length;
+      // Daily cohort: a run's build preparation counts for its item (attachPrep). A run whose item the window does not name yet waits in prepBuffer until it is known.
+      for (const r of repeat.prepRuns ?? []) {
+        if (r.item !== "") attachPrep(alerted, r.item, r.at);
+        else if (alerted.prepBuffer[r.run] === undefined) alerted.prepBuffer[r.run] = new Date(r.at).toISOString();
+      }
+      for (const [run, item] of repeat.runItems ?? []) {
+        const buffered = alerted.prepBuffer[run];
+        if (buffered === undefined) continue;
+        attachPrep(alerted, item, Date.parse(buffered));
+        delete alerted.prepBuffer[run];
+      }
+      for (const run of Object.keys(alerted.prepBuffer)) if (now - Date.parse(alerted.prepBuffer[run]) > PREP_BUFFER_MS) delete alerted.prepBuffer[run];
+      // Repeat false alert (Trust 2.2a): a standing item held by an open gate whose gate was first seen before its alert was a false alert. Once per alert episode.
+      for (const k of Object.keys(seen)) {
+        const gateAt = heldAtGate(idsOf(k), gates.runs);
+        const episode = since[k] ?? "";
+        const alertedAt = Date.parse(episode);
+        if (gateAt !== undefined && Number.isFinite(alertedAt) && gateAt < alertedAt) recordFalseAlert(alerted, k, "gate-predates-alert", episode, nowIso);
+      }
+      alerted.repeat = seen;
+      alerted.repeatSince = since;
+      alerted.repeatMain = main;
+      // Fresh flags are recorded before the standing list is read, so this scan's escalation and scan-row count include them.
+      for (const it of fresh) seen[it.key] = it.evidence;
+      // R4: each standing flag keeps every T3 run id of its episode (merged, never replaced). A failed or gated run that leaves the six-hour read keeps its association.
+      for (const k of Object.keys(seen)) {
+        const ids = idsOf(k);
+        if (ids.length > 0) runsSaved[k] = ids;
+      }
+      alerted.repeatRuns = runsSaved;
+      // A held item stays in the saved list but does not stand: it neither alerts nor escalates.
+      const heldNow = new Set([...(repeat.held ?? []), ...Object.keys(seen).filter((k) => heldAtGate(runsSaved[k] ?? [], gates.runs) !== undefined)]);
+      standingRepeat = Object.keys(seen).filter((k) => !heldNow.has(k));
+      // R6: one Coordinator notice per new or changed flag, naming the six fields. A card answer never reaches this state.
+      // Each is marked as attempted before the send, so an unchanged tick sends nothing. A failed send is counted once (sweepDeliveries), not sent again.
+      if (fresh.length > 0) {
+        const lines = fresh.map((it) => `- item ${it.key}; count ${it.count}; reasons ${it.reasons.join(", ")}; latest run ${it.latestRun}; owner ${it.owner}; next action: revise the plan input or the intent, or end it; do not start the same run again. If this item is a planned hold, say so: a hold with no open gate is not visible to the watchdog.`);
+        await deliverNotice("plan-repeat", readThreadId().threadId, `Watchdog: repeated plan failures, ${fresh.length} new or changed.\n${lines.join("\n")}`, 1, { items: fresh.map((it) => it.key) });
+      }
+      // Trust 2.2a daily report: the due days are taken here (state pruned) and their rows written after the save, below.
+      dailyRows.push(...takeDailyReports(alerted, now, nowIso));
+      alerted.repeatScanAt = nowIso; // this read succeeded; the gap check above used the time before it
+    }
+    // The scan row's count of standing flags (held ones excluded). It counts flags whose failure rows have aged out of the window, and is set on the unreadable-log path too (the saved flags stand).
+    found.planRepeatFlagged = standingRepeat.length;
+    if (repeat.sourceError) found.sourceErrors += 1;
+    found.details.push(...repeat.details);
+  }
+
+  // R6-R9: one Main escalation for the standing flags, open liveness and repeated plan failures, in one message. A flag is due once it has stood for two hours.
+  // Standing flags together, five or more, make every unescalated one due, once per episode. A held item does not stand. Each flag is marked when its send is attempted,
+  // so a failed send is counted once (sweepDeliveries) and is not sent again on every tick. The switches are read here: a switched-off check contributes no flags.
+  const repeatStanding = repeatOn ? standingRepeat : [];
+  if (!alerted.repeatMain) alerted.repeatMain = {};
+  const mainRepeat = alerted.repeatMain;
+  const mainLive = alerted.mainEscalated;
+  const total = liveStanding.length + repeatStanding.length;
+  if (total < 5) delete mainRepeat["__together"]; // the together escalation is once per episode of five or more
+  const together = total >= 5 && mainRepeat["__together"] === undefined;
+  const dueLive = liveStanding.filter((id) => mainLive[id] === undefined && (together || now - Date.parse(alerted.liveSince[id]) >= MAIN_ESCALATE_MS));
+  const dueRepeat = repeatStanding.filter((k) => mainRepeat[k] === undefined && (together || now - Date.parse(alerted.repeatSince?.[k] ?? "") >= MAIN_ESCALATE_MS));
+  if (dueLive.length + dueRepeat.length > 0) {
+    const when = new Date(now).toISOString();
+    const names = [...dueLive.map((id) => `${id} (liveness)`), ...dueRepeat.map((k) => `${k} (repeated plan failures)`)];
+    const why = together ? `${total} flags stand together` : "flags unresolved for two hours or more";
+    const text = `Watchdog escalation: ${why}: ${names.join(", ")}. The Coordinator was told when each was first flagged. Nothing was restarted, answered or sent to a busy owner.`;
+    for (const id of dueLive) mainLive[id] = when;
+    for (const k of dueRepeat) mainRepeat[k] = when;
+    if (together) mainRepeat["__together"] = when;
+    await deliverNotice("main-escalation", MAIN_THREAD_ID, text, 1, { items: [...dueLive, ...dueRepeat] });
+  }
 
   // 1. agent-check errors
   try {
@@ -2402,23 +3553,21 @@ async function scanCandidates(now: number): Promise<Candidates> {
   try {
     if (fs.existsSync(LOG_PATH)) {
       // The watchdog's own notice rows are left out: a notice it could not send must not become the next scan's alert, and that alert's notice another one, for ever.
-      const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && row.stage === "ask-owner";
+      // The watchdog's own send and read-back rows are counted from the delivery records (sweepDeliveries, readbackPass), not here.
+      const own = (row: Record<string, unknown>) => row.workflow === "watchdog-hourly" && (row.stage === "ask-owner" || row.action === "watchdog-delivery" || row.action === "watchdog-readback");
       const r = scanJsonl(
         LOG_PATH,
         cutoff,
         (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
-        (row) => `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`,
+        (row) => {
+          // Count a lost notice only when its workflow failure survives the same two-hour suppression.
+          if (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")) found.notifyFailures++;
+          return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
+        },
         { alerted, prefix: "failure", repeatKey: failureKey },
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
-      found.notifyFailures = scanJsonl(
-        LOG_PATH,
-        cutoff,
-        (row) => !own(row) && (row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed")),
-        () => "",
-        { alerted, prefix: "notify", repeatKey: failureKey },
-      ).count;
     }
     if (!churnOff) scanChurn(alerted, found, now); // after the block above, never inside it: a missing log is handled by scanChurn itself (no fault, keys cleared)
   } catch (err) {
@@ -2487,11 +3636,18 @@ async function scanCandidates(now: number): Promise<Candidates> {
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. quiet threads (model-free: the judge step asks the model about the new ones)
-  await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found).catch((err) => {
+  await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found, ownerWaits).catch((err) => {
     found.quietInfo = `failed: ${String((err as Error).message ?? err).split("\n")[0].slice(0, 160)}`;
   });
 
   pruneRows(alerted, cutoff);
+  // Each failed send and each cut notice made since the last scan is counted once here (sweepDeliveries writes the count into the file first).
+  const swept = sweepDeliveries(p.alertedPath);
+  scanActive = false; // sends after this point are counted on their own log rows, not by a scan
+  found.notifyFailures += swept.notify;
+  found.cardNoticeFailures += swept.card;
+  scanNoticeCuts += swept.cut;
+  alerted.deliveries = readAlerted(p.alertedPath).deliveries; // the send and read-back records live in the file (deliverNotice and readbackPass write them there), so keep what they wrote
   let saved = true;
   if (JSON.stringify(alerted) !== alertedBefore) {
     const problem = writeAlerted(p.alertedPath, alerted);
@@ -2502,6 +3658,8 @@ async function scanCandidates(now: number): Promise<Candidates> {
   }
   // A reported thread that left the list: one row, after the drop is saved, so a thread leaves once (and the row is never written twice if the save fails and the drop repeats).
   if (saved) for (const l of found.quietLeft) appendWorkflowLog("watchdog-hourly", "left", `${l.reason}`, { action: "watchdog-quiet", threadId: l.threadId, msgId: l.msgId, reason: l.reason });
+  // Trust 2.2a daily rows: written only once their state is saved, so a failed save writes none and the next scan builds them again.
+  if (saved) for (const r of dailyRows) appendWorkflowLog("watchdog-hourly", "daily", r.day, { action: "plan-repeat", ...r.fields });
   return found;
 }
 
@@ -2511,7 +3669,7 @@ const underTmp = (file: string): boolean => {
   const root = path.resolve(os.tmpdir()) + path.sep;
   return path.resolve(file).startsWith(root);
 };
-async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now: number = Date.now()): Promise<Candidates> {
+async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now: number = watchdogNow()): Promise<Candidates> {
   const found = emptyCandidates();
   if (!underTmp(proof.t3Db) || !underTmp(proof.alertedPath)) {
     found.threadsInfo = `refused: proof paths must be under ${os.tmpdir()}`;
@@ -2532,6 +3690,10 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
 function summarizeCandidates(c: Candidates): string {
   const parts = [
     c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? `${c.agentCheckErrors} agent-check errors in the last hour` : "",
+    c.livenessFlagged ? `${c.livenessFlagged} new or changed liveness flags` : "",
+    c.planRepeatNew ? `${c.planRepeatNew} new or changed repeat flags` : "",
+    c.sourceErrors ? `${c.sourceErrors} source errors` : "",
+    c.readbackFailures ? `${c.readbackFailures} unconfirmed deliveries` : "",
     c.workflowFailures ? `${c.workflowFailures} workflow failures` : "",
     c.crashedRuns ? `${c.crashedRuns} crashed runs` : "",
     c.traceErrors ? `${c.traceErrors} server trace errors` : "",
@@ -2554,7 +3716,7 @@ async function runTriage(c: Candidates): Promise<{ ok: boolean; severity: string
   const failed = (detail: string) => ({ ok: false, severity: "", summary: "", action: "", detail: detail.slice(0, 240) });
   try {
     const { triageBin } = watchdogPaths();
-    const { notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
+    const { notifyFailures: _notifyFailures, threadCheckStreak: _threadCheckStreak, threadsInfo: _threadsInfo, stewardsInfo: _stewardsInfo, churnTargets: _churnTargets, churnInfo: _churnInfo, quietInfo: _quietInfo, quietThreads: _quietThreads, quietToJudge: _quietToJudge, quietItems: _quietItems, quietLeft: _quietLeft, planRepeatFlagged: _planRepeatFlagged, planRepeatNew: _planRepeatNew, sourceErrors: _sourceErrors, livenessFlagged: _livenessFlagged, waiverRefused: _waiverRefused, waiverNew: _waiverNew, readbackFailures: _readbackFailures, cardReadbackFailures: _cardReadbackFailures, cardNoticeFailures: _cardNoticeFailures, livenessSources: _livenessSources, livenessItems: _livenessItems, sourceStatus: _sourceStatus, ...forTriage } = c; // the triage helper takes the counts it knows and nothing else (the readiness lines and the standing churn count are for the scan row)
     const out = await runText(triageBin, ["triage"], { input: JSON.stringify({ ...forTriage, details: c.details.slice(0, MAX_DETAIL_LINES) }), timeout: 30_000 });
     const verdict = JSON.parse(out);
     if (!TRIAGE_SEVERITIES.includes(verdict?.severity) || !TRIAGE_ACTIONS.includes(verdict?.recommended_action) || typeof verdict?.summary !== "string" || !verdict.summary.trim()) {
@@ -2604,6 +3766,21 @@ workflow(
           // Added with the quiet-thread check: ids only (never message text), optional so a run journaled before it still replays.
           quietItems: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, msgId: Schema.String, step: Schema.Number, quietMinutes: Schema.Number }))),
           proof: Schema.optionalKey(Schema.Boolean),
+          // Hard signals (Trust 2.2a): optional, so a run journaled before them still replays. Any nonzero blocks the info-logged downgrade.
+          planRepeatFlagged: Schema.optionalKey(Schema.Number),
+          planRepeatNew: Schema.optionalKey(Schema.Number),
+          sourceErrors: Schema.optionalKey(Schema.Number),
+          livenessSources: Schema.optionalKey(Schema.Number),
+          sourceStatus: Schema.optionalKey(Schema.String),
+          livenessItems: Schema.optionalKey(Schema.Number),
+          livenessFlagged: Schema.optionalKey(Schema.Number),
+          waiverRefused: Schema.optionalKey(Schema.Number),
+          waiverNew: Schema.optionalKey(Schema.Number),
+          readbackFailures: Schema.optionalKey(Schema.Number),
+          // Added with the delivery records: the card's own notice failures, and the notices cut to the cap. Optional, so a run journaled before them still replays.
+          cardReadbackFailures: Schema.optionalKey(Schema.Number),
+          cardNoticeFailures: Schema.optionalKey(Schema.Number),
+          noticeCut: Schema.optionalKey(Schema.Number),
           // Added with gate tracking (B1): optional, so a run journaled before it replays with `gates` undefined, which callers read as { ran: false }.
           gates: Schema.optionalKey(Schema.Struct({ ran: Schema.Boolean, ok: Schema.Boolean, trackedAt: Schema.String, waitingThreads: Schema.Array(Schema.String) })),
         }),
@@ -2627,10 +3804,28 @@ workflow(
         }
         // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
         const gatesTracked = yield* Effect.promise(() => trackGatesNow());
-        const found = yield* Effect.promise(() => scanCandidates(Date.now()));
+        const found = yield* Effect.promise(() => scanCandidates(watchdogNow()));
         const candidateCount = candidateCountOf(found);
-        // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record.
-        appendWorkflowLog("watchdog-hourly", candidateCount > 0 ? "candidates" : "quiet", found.details.join("; "), {
+        // The hard-signal and standing counts. The same values go on the scan row and in the return, so the two cannot drift.
+        const measures = {
+          planRepeatFlagged: found.planRepeatFlagged,
+          planRepeatNew: found.planRepeatNew,
+          sourceErrors: found.sourceErrors,
+          livenessSources: found.livenessSources,
+          livenessItems: found.livenessItems,
+          sourceStatus: found.sourceStatus,
+          livenessFlagged: found.livenessFlagged,
+          waiverRefused: found.waiverRefused,
+          waiverNew: found.waiverNew,
+          readbackFailures: found.readbackFailures,
+          cardReadbackFailures: found.cardReadbackFailures,
+          cardNoticeFailures: found.cardNoticeFailures,
+          noticeCut: scanNoticeCuts,
+        };
+        // Logged here, inside the scan, so a run that later pauses or waits on a question has still left its record. With no candidates the row never says quiet after a failure:
+        // a failed read-back gives receipt-unconfirmed (it wins when both counts are set, as in the return below), and a failed send gives notice-unsent. Both totals stay on the row.
+        const quietOutcome = found.readbackFailures > 0 ? "receipt-unconfirmed" : found.notifyFailures > 0 ? "notice-unsent" : "quiet";
+        appendWorkflowLog("watchdog-hourly", candidateCount > 0 ? "candidates" : quietOutcome, found.details.join("; "), {
           action: "watchdog-scan",
           agentCheckErrors: found.agentCheckErrors,
           workflowFailures: found.workflowFailures,
@@ -2649,6 +3844,7 @@ workflow(
           stewardFaults: found.stewardFaults,
           churnTargets: found.churnTargets,
           churnAlerts: found.churnAlerts,
+          ...measures,
           threads: found.threadsInfo,
           stewards: found.stewardsInfo,
           churn: found.churnInfo || "ok",
@@ -2674,6 +3870,7 @@ workflow(
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
           churnAlerts: found.churnAlerts,
+          ...measures,
           candidateCount,
           details: found.details.join("\n"),
           quietItems: found.quietItems,
@@ -2696,7 +3893,7 @@ workflow(
         { returns: Schema.Struct({ judged: Schema.Number, handoffs: Schema.Number, errors: Schema.Number, notice: Schema.String }) },
         Effect.gen(function* () {
           return yield* Effect.promise(() =>
-            judgeQuiet(Date.now(), quietItems.map((i) => ({ threadId: i.threadId, msgId: i.msgId, step: i.step, quietMinutes: i.quietMinutes })), {
+            judgeQuiet(watchdogNow(), quietItems.map((i) => ({ threadId: i.threadId, msgId: i.msgId, step: i.step, quietMinutes: i.quietMinutes })), {
               t3Db: payload?.proof ? payload.proof.t3Db : watchdogPathsNow.t3Db,
               alertedPath: payload?.proof ? payload.proof.alertedPath : watchdogPathsNow.alertedPath,
               proof: payload?.proof !== undefined,
@@ -2718,9 +3915,9 @@ workflow(
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, tracked: Schema.Number, sent: Schema.Number, carded: Schema.Number, cleared: Schema.Number }) },
         Effect.gen(function* () {
           return yield* Effect.promise(() =>
-            processOpenItems(Date.now(), {
+            processOpenItems(watchdogNow(), {
               runCmd: runIntentCommand,
-              sendToThread: (threadId: string, message: string) => sendToThread(runIntentCommand, threadId, message),
+              sendToThread: (threadId: string, message: string) => deliverNotice("open-items", threadId, message),
               readThreadId: () => readThreadId(),
               appendWorkflowRow,
               logPath: LOG_PATH,
@@ -2735,6 +3932,38 @@ workflow(
           );
         }),
       );
+    }
+
+    // Only a card's own read-back failed (it is not a candidate, so it opens no card about itself). That is still no healthy tick: the row says so, and nothing is triaged or carded.
+    // The outcome does not end in "-failed", so the watchdog does not count its own row as a workflow failure.
+    if (check.candidateCount === 0 && (check.readbackFailures ?? 0) > 0) {
+      yield* step(
+        "log-receipt-unconfirmed",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog("watchdog-hourly", "receipt-unconfirmed", `card notice not read back: ${check.cardReadbackFailures ?? 0}`, {
+            action: "watchdog-readback",
+            readbackFailures: check.readbackFailures,
+            cardReadbackFailures: check.cardReadbackFailures ?? 0,
+          });
+          return { ok: true };
+        }),
+      );
+      return { outcome: "receipt-unconfirmed", errorsLastHour: check.errorsLastHour, candidateCount: 0, triage: "skipped" };
+    }
+
+    // A failed send with no other candidate (the Main escalation, say) is logged and returned as notice-unsent, never healthy. No card, no triage, no model call: nothing is carded for a send that failed.
+    // The outcome does not end in "-failed", so no run-end notice is sent and the failure is not re-counted on the next scan.
+    if (check.candidateCount === 0 && (check.notifyFailures ?? 0) > 0) {
+      yield* step(
+        "log-notice-unsent",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          appendWorkflowLog("watchdog-hourly", "notice-unsent", `notices not sent: ${check.notifyFailures}`, { action: "watchdog-delivery", notifyFailures: check.notifyFailures });
+          return { ok: true };
+        }),
+      );
+      return { outcome: "notice-unsent", errorsLastHour: check.errorsLastHour, candidateCount: 0, triage: "skipped" };
     }
 
     if (check.candidateCount === 0) {
@@ -2775,6 +4004,19 @@ workflow(
       quietToJudge: 0,
       quietItems: [],
       quietLeft: [],
+      // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
+      planRepeatFlagged: check.planRepeatFlagged ?? 0,
+      planRepeatNew: check.planRepeatNew ?? 0,
+      sourceErrors: check.sourceErrors ?? 0,
+      livenessSources: check.livenessSources ?? 0,
+      livenessItems: check.livenessItems ?? 0,
+      livenessFlagged: check.livenessFlagged ?? 0,
+      waiverRefused: check.waiverRefused ?? 0,
+      waiverNew: check.waiverNew ?? 0,
+      readbackFailures: check.readbackFailures ?? 0,
+      cardReadbackFailures: check.cardReadbackFailures ?? 0,
+      cardNoticeFailures: check.cardNoticeFailures ?? 0,
+      sourceStatus: check.sourceStatus ?? "obl=not-read ledger=not-read",
       details: check.details ? check.details.split("\n") : [],
     };
     const triage = yield* step(
@@ -2793,7 +4035,8 @@ workflow(
     // and a churning workflow target (the scan has already remembered it, so a quiet log here would lose the alert for good).
     // `workflowFailures` and `crashedRuns` are not guards: a routine `*-failed` run end is most of what an info stop is made of, and old paused runs kept `crashedRuns` above zero on every scan, so
     // gating on it opened an `[info, suggests ack]` card on every scan. The count is still logged on the row. A failed run the triage calls worse than info is not an info stop, so it still asks.
-    if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0) {
+    // The guards are the candidate counts (candidateCountOf), so a standing flag that is not new can be logged as an info stop; the standing counts go on the row below.
+    if (triage.ok && triage.severity === "info" && triage.action === "ack" && check.notifyFailures === 0 && (check.churnAlerts ?? 0) === 0 && (check.planRepeatNew ?? 0) === 0 && (check.sourceErrors ?? 0) === 0 && (check.livenessFlagged ?? 0) === 0 && (check.waiverNew ?? 0) === 0 && (check.readbackFailures ?? 0) === 0) {
       yield* step(
         "log-info-stop",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -2803,6 +4046,8 @@ workflow(
             workflowFailures: check.workflowFailures,
             crashedRuns: check.crashedRuns,
             notifyFailures: check.notifyFailures,
+            planRepeatFlagged: check.planRepeatFlagged,
+            waiverRefused: check.waiverRefused,
             triageSeverity: triage.severity,
             triageAction: triage.action,
           });
@@ -2816,10 +4061,24 @@ workflow(
       ? `Watchdog [${triage.severity}, suggests ${triage.action}]: ${triage.summary}`
       : `Watchdog (triage unavailable): ${deterministic}`;
     const watchdogOwner = yield* ownerGetter(watchdogHelpers, "watchdog-hourly")();
+    // The Coordinator notice for this card goes through deliverNotice, the one notice path (Trust 2.2a, row A3). The card itself opens with notify: false, so there is one send and no second notice.
+    // The notice holds the literal "watchdog-alert" and the full title. If it fails, the card title says NOT NOTIFIED, as the card did before.
+    const coordinatorId = readThreadId().threadId;
+    // Its own step, so a resumed run (the card below pauses it) does not send the notice again. The result is journaled as { ok }.
+    const cardNotice = yield* step(
+      "notify-coordinator-card",
+      { returns: Schema.Struct({ ok: Schema.Boolean }) },
+      Effect.gen(function* () {
+        const sent = yield* Effect.promise(() => deliverNotice("watchdog-alert", coordinatorId, `"watchdog-alert" card: ${title}`));
+        return { ok: sent.ok === true };
+      }),
+    );
+    const cardNotified = cardNotice.ok;
     const choiceOpt = yield* watchdogHelpers.askOwner(
       "watchdog-alert",
       {
-        title: title.slice(0, 280),
+        title: ((cardNotified ? "" : "NOT NOTIFIED: ") + title).slice(0, 280),
+        notify: false,
         choices: [
           { value: "ack", description: "Acknowledge" },
           { value: "investigate", description: "Needs follow-up", requireReason: true },
