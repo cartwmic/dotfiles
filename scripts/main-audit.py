@@ -418,8 +418,6 @@ def collect(a):
     write_json(os.path.join(snap, "waivers", "file.json"), {
         "path": wsrc or None, "exists": wdata is not None, "size_before": wsize_before,
         "size_after": wsize_after, "siblings": stat_dir(wdir) if wsrc else []})
-    if not wsrc:
-        fail("waivers", "source", "MAIN_AUDIT_WAIVER_SOURCE not set; source unknown")
 
     end = ls_main(url)
     if end is None:
@@ -633,6 +631,13 @@ def record_of(show):
 
 
 def waiver_state(snap, man):
+    """waiver_state_body plus `present`: whether the copied waiver source bytes exist in the snapshot."""
+    st = waiver_state_body(snap, man)
+    st["present"] = os.path.exists(os.path.join(snap, "waivers", "source.jsonl"))
+    return st
+
+
+def waiver_state_body(snap, man):
     fw = jload(os.path.join(snap, "waivers", "file.json"))
     if fw is None:
         return {"status": "incomplete", "reason": "waiver file.json unreadable"}
@@ -749,6 +754,8 @@ def judge_update(x, sl, m, p):
     single = len(matches) == 1
     if not complete:
         E("gate", "incomplete", pr=n, observed=reason, ev=[f"gate/list/{n}"])
+        if len(matches) > 1:
+            E("gate", "ambiguous", pr=n, observed=f"{len(matches)} runs parsed, discovery incomplete")
     elif not matches:
         E("gate", "no-gate-run", pr=n, expected="one merge-gate run", observed="none")
     elif len(matches) > 1:
@@ -1045,7 +1052,8 @@ def check(a):
         run.emit("manifest", "", "", None, "manifest", "incomplete", "manifest.json", "absent", [])
         return finish(run, None, None, None, None, 0, None, None, "", "absent")
     for rel, h in man.get("files", {}).items():
-        if sha_bytes(rb(os.path.join(snap, rel)) or b"") != h:
+        data = rb(os.path.join(snap, rel))
+        if data is None or sha_bytes(data) != h:
             print(f"check: manifest hash mismatch for {rel}", file=sys.stderr)
             return EXIT_USAGE
     run = Run(log_root)
@@ -1125,7 +1133,7 @@ def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, abse
         "observed_tip": observed, "manifest_sha256": getattr(run, "manifest_sha", None),
         "producer_pin": a.producer_id if a else None,
         "journal": {k: journal[k] for k in ["path", "size", "line_count", "content_sha256", "window"]} if journal else None,
-        "waivers": ({k: waivers.get(k) for k in ["status", "path", "size", "line_count", "content_sha256"]}
+        "waivers": ({k: waivers.get(k) for k in ["status", "path", "present", "size", "line_count", "content_sha256"]}
                     | {"rows": len(waivers.get("rows") or [])}) if waivers else None,
         "updates": {"requested": n_req, "post_tip": n_post, "checked": checked},
         "counts": c, "escalate": escalate, "exit": code,

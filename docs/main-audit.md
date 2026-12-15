@@ -33,7 +33,7 @@ Environment for `collect`:
 | 0 | At least one update checked, every check verified, no discrepancy. |
 | 1 | Any discrepancy, even if something is also incomplete. |
 | 2 | Incomplete or unverified, with no discrepancy. An empty range counts here. |
-| 3 | Usage error, or a file in the snapshot does not match its manifest hash. |
+| 3 | Usage error, or a file in the snapshot is missing or does not match its manifest hash. |
 
 Escalate only `foreign-status` and `forged-record`. `check` prints one line for that and sends
 nothing.
@@ -51,7 +51,8 @@ Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding
 - **Link:** a commit must map to exactly one merged PR with the same merge SHA. Commits with no
   PR are `uncovered-update`.
 - **Gate run:** the merge-gate run for the PR must be found. Missing gate evidence is reported
-  as `no-gate-run` (unverified), not as proof of an admin merge.
+  as `no-gate-run` (unverified), not as proof of an admin merge. If discovery is incomplete
+  and more than one run parsed, the gate step also reports `ambiguous`.
 - **Record, head, base, content:** the gate's `check-record` result must be a complete object.
   The approved head and base must match the PR head and the actual first parent. The diff bytes
   of the approved change and the landed commit must match exactly, with index lines included.
