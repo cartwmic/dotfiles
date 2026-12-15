@@ -17,6 +17,8 @@ main-audit.py check   --snapshot <snapdir> --producer-id <github-user-id> [--log
 - `check` reads only the snapshot and the local Git clone. It contacts nothing.
 - `--producer-id` is the GitHub user ID the gate must post statuses as. It is an identity to
   compare, not an approval. The audit never learns the expected ID from statuses or journal rows.
+  A status whose creator is not this ID is a foreign status even when `github/producer.json` does
+  not match it. That mismatch is one run-level `producer-unverified`, which keeps the exit at 2 or above.
 
 Environment for `collect`:
 
@@ -33,7 +35,7 @@ Environment for `collect`:
 | 0 | At least one update checked, every check verified, no discrepancy. |
 | 1 | Any discrepancy, even if something is also incomplete. |
 | 2 | Incomplete or unverified, with no discrepancy. An empty range counts here. |
-| 3 | Usage error, or a file in the snapshot is missing or does not match its manifest hash. |
+| 3 | Usage error, or a snapshot file is missing, does not match its manifest hash, or is not listed in the manifest. Each bad path is logged as an `incomplete` event with its expected and observed hash, and the run is still recorded in `run.json`. Nothing is judged. |
 
 Escalate only `foreign-status` and `forged-record`. `check` prints one line for that and sends
 nothing.
@@ -61,6 +63,9 @@ Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding
   complete and the status falls inside the journal window. It is unverified when the journal is
   incomplete, or the status falls outside the window. A journal `foreign-status` row is always a
   foreign status, even from an incomplete journal. Page completeness gates only `forged-record`.
+  A journal row is forged when its `id`, `state` and `context` match no status on the head's
+  complete pages, so a reused non-gate ID or a flipped state is caught. A missing or naive
+  timestamp is unverified, never a crash or a discrepancy.
 - **Waiver:** only for a merge with no gate run. The waiver source gets the same completeness
   test as the journal: no rotated sibling and no failed read. An incomplete source is
   `incomplete`, never a missing waiver. Exactly one matching row is needed, with no reused IDs.

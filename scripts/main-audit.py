@@ -5,8 +5,8 @@
 journal and waiver source. `check` judges that snapshot offline. It contacts nothing and makes
 no model calls. Design: docs/main-audit.md.
 
-Exit: 0 clean and complete; 1 any discrepancy; 2 incomplete or unverified; 3 usage error or
-manifest hash mismatch.
+Exit: 0 clean and complete; 1 any discrepancy; 2 incomplete or unverified; 3 usage error, or a snapshot
+file missing, altered or unlisted (each one is logged before the exit).
 """
 
 import argparse
@@ -171,6 +171,18 @@ def slim_status(i):
     c = i.get("creator") or {}
     return {"id": i.get("id"), "state": i.get("state"), "context": i.get("context"),
             "created_at": i.get("created_at"), "creator": {"id": c.get("id"), "login": c.get("login")}}
+
+
+def snapshot_files(snap):
+    """Every snapshot file's relative path, except the manifest and the git object store. collect and check share it."""
+    out = []
+    for root, dirs, names in os.walk(snap):
+        dirs[:] = [d for d in dirs if d != "git.git"]
+        for name in names:
+            rel = os.path.relpath(os.path.join(root, name), snap)
+            if rel != "manifest.json":
+                out.append(rel)
+    return out
 
 
 def stat_dir(path):
@@ -442,14 +454,7 @@ def collect(a):
         "path": jpath, "size_before": jsize_before, "size_after": jsize_after,
         "siblings": stat_dir(jdir)})
 
-    files = {}
-    for root, dirs, names in os.walk(snap):
-        dirs[:] = [d for d in dirs if d != "git.git"]
-        for name in names:
-            full = os.path.join(root, name)
-            rel = os.path.relpath(full, snap)
-            if rel != "manifest.json":
-                files[rel] = sha_bytes(rb(full) or b"")
+    files = {rel: sha_bytes(rb(os.path.join(snap, rel)) or b"") for rel in snapshot_files(snap)}
     manifest = {"schema": 1, "repo": a.repo, "base": a.base, "tip": a.tip,
                 "tip_seen_before": before, "tip_seen_after": after, "captured_at": started,
                 "journal_read_at": journal_read_at, "failed_reads": failed, "files": files}
@@ -708,7 +713,8 @@ def journal_state(snap, man):
         if not isinstance(row, dict):
             return state
         rows.append(row)
-    if not rows or not rows[0].get("utc"):
+    if not rows or safe_ts(rows[0].get("utc")) is None or safe_ts(man.get("journal_read_at")) is None:
+        # Without a readable window start and read time the journal cannot prove an absence.
         return state
     state["ok"] = True
     state["rows"] = rows
@@ -865,15 +871,15 @@ def statuses(x, E, n, head, prurl, merged_at, require_success):
         findings += 1
     if not complete_pages:
         E("status", "incomplete", pr=n, observed="status pages incomplete; absent rows are not inferred", ev=sev)
-    pin_ok = x.producer_id is not None and str(x.producer_id) == str(x.pin)
     window = x.journal.get("window")
     idless = [r for r in posted if not r.get("id")]
     for s in gate_items:
         sid = s.get("id")
         cid = str((s.get("creator") or {}).get("id") or "")
         desc = f"status {sid} creator {cid or 'none'} state {s.get('state')} context {s.get('context')}"
-        if not pin_ok or not cid:
-            # A missing creator ID is unverified, not positive evidence of a foreign actor.
+        if not cid:
+            # A missing creator ID is unverified, not positive evidence of a foreign actor. A failed /user read
+            # is a run-level producer-unverified only; it must not hide a visible wrong creator.
             E("status", "producer-unverified", pr=n, expected=f"creator {x.pin}", observed=desc, ev=sev)
             findings += 1
             continue
@@ -885,8 +891,10 @@ def statuses(x, E, n, head, prurl, merged_at, require_success):
         if any(str(r.get("id")) == str(sid) and r.get("state") == s.get("state")
                and r.get("context") == s.get("context") for r in posted):
             continue
-        ts = parse_ts(s["created_at"]) if s.get("created_at") else None
-        outside = window is None or ts is None or ts < parse_ts(window[0]) or ts > parse_ts(window[1])
+        ts = safe_ts(s.get("created_at"))
+        lo = safe_ts(window[0]) if window else None
+        hi = safe_ts(window[1]) if window else None
+        outside = ts is None or lo is None or hi is None or ts < lo or ts > hi
         idless_match = any(r.get("state") == s.get("state") and r.get("context") == s.get("context") for r in idless)
         # Page completeness gates only forged-record: a visible status the complete journal lacks is foreign.
         if (not x.journal["ok"]) or outside or idless_match:
@@ -895,17 +903,24 @@ def statuses(x, E, n, head, prurl, merged_at, require_success):
             E("status", "foreign-status", pr=n, expected="journal row for this status", observed=desc, ev=sev + jev)
         findings += 1
     if x.journal["ok"] and complete_pages:
-        gh_ids = {str(i.get("id")) for i in gh_items}
+        # The whole triple, against every status on the head: a reused ID with another state or context is forged too.
+        gh_keys = {(str(i.get("id")), i.get("state"), i.get("context")) for i in gh_items}
         for r in posted:
-            if r.get("id") and str(r.get("id")) not in gh_ids:
-                E("status", "forged-record", pr=n, expected=f"status {r.get('id')} on the head's GitHub pages",
-                  observed=f"journal row id {r.get('id')} {r.get('state')} {r.get('context')}; absent from pages",
+            if r.get("id") and (str(r.get("id")), r.get("state"), r.get("context")) not in gh_keys:
+                E("status", "forged-record", pr=n,
+                  expected=f"status {r.get('id')} {r.get('state')} {r.get('context')} on the head's GitHub pages",
+                  observed=f"journal row id {r.get('id')} {r.get('state')} {r.get('context')}; no matching status",
                   ev=sev + jev)
                 findings += 1
     if require_success and merged_at and complete_pages:
-        ok_before = [s for s in gate_items if s.get("context") == "merge-gate/passed" and s.get("state") == "success"
-                     and parse_ts(s.get("created_at")) <= parse_ts(merged_at)]
-        if not ok_before:
+        mt = safe_ts(merged_at)
+        passed = [s for s in gate_items if s.get("context") == "merge-gate/passed" and s.get("state") == "success"]
+        # An unreadable or naive time is unverified: it is neither proof of a success nor a missing one.
+        if mt is None or any(safe_ts(s.get("created_at")) is None for s in passed):
+            E("status", "incomplete", pr=n, expected="readable merge and success times",
+              observed="merged_at or a merge-gate/passed created_at unreadable or naive", ev=sev)
+            findings += 1
+        elif not [s for s in passed if safe_ts(s.get("created_at")) <= mt]:
             E("status", "missing-required-status", pr=n, expected="merge-gate/passed success before merge",
               observed=f"{len(gate_items)} merge-gate statuses", ev=sev)
             findings += 1
@@ -920,19 +935,27 @@ def contract(x, E, n):
     if jr is None or sb is None or pc is None:
         E("contract", "contract-unverified", pr=n, observed="contract sources absent")
         return
+    if not isinstance(jr, dict) or not isinstance(pc, dict):
+        E("contract", "contract-mismatch", pr=n, observed="contract journal row or Plane comments malformed")
+        return
     pages = pc.get("pages") or []
-    if not pages or pages[-1].get("next_page_results") is not False:
+    if not pages or not isinstance(pages[-1], dict) or pages[-1].get("next_page_results") is not False:
         E("contract", "incomplete", pr=n, observed="plane comments incomplete")
         return
     cur = jr.get("contractDigest")
+    amendments = jr.get("amendments") or []
+    if not is_digest(cur) or not isinstance(amendments, list):
+        E("contract", "contract-mismatch", pr=n, observed="contract digest or amendment list malformed")
+        return
     if sha_bytes(sb) != cur:
         E("contract", "contract-mismatch", pr=n, observed="digest of shartifacts copy differs")
         return
-    for am in jr.get("amendments") or []:
-        if am.get("prev_digest") != cur:
-            E("contract", "contract-mismatch", pr=n, observed="amendment chain gap or fork")
+    for am in amendments:
+        # Each amendment carries its own non-empty digest; a null digest must never match a comment lacking one.
+        if not isinstance(am, dict) or not is_digest(am.get("digest")) or am.get("prev_digest") != cur:
+            E("contract", "contract-mismatch", pr=n, observed="amendment malformed, chain gap or fork")
             return
-        cur = am.get("digest")
+        cur = am["digest"]
     comments = sorted([c for pg in pages for c in pg.get("results", []) if c.get("digest") == cur],
                       key=lambda c: (str(c.get("created_at")), str(c.get("id"))))
     if not comments:
@@ -945,6 +968,10 @@ def contract(x, E, n):
         E("contract", "contract-mismatch", pr=n, observed="witness author differs")
     else:
         E("contract", "ok", pr=n, observed="witness matched")
+
+
+def is_digest(v):
+    return isinstance(v, str) and v != ""
 
 
 def safe_ts(s):
@@ -1019,7 +1046,9 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
           observed=f"{len(acts)} completed-state changes between merge and the moved row for {key}; need one")
         return
     closed_at = acts[0]["created_at"]
-    if state == "failure" or (state == "success" and parse_ts(dep["read_at"]) > parse_ts(closed_at)):
+    read_t, closed_t = safe_ts((dep or {}).get("read_at")), safe_ts(closed_at)
+    read_after = read_t is not None and closed_t is not None and read_t > closed_t
+    if state == "failure" or (state == "success" and read_after):
         E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep.get('read_at')}")
     else:
         E("closure", "ok", pr=n, observed=f"closed {closed_at}, moved row matched")
@@ -1033,9 +1062,7 @@ def deploy_state(dep, m):
     """absent | invalid | success | failure. A readback for another merge, a bad result or a bad time is invalid."""
     if dep is None:
         return "absent"
-    try:
-        parse_ts(dep.get("read_at"))
-    except (TypeError, ValueError):
+    if not isinstance(dep, dict) or safe_ts(dep.get("read_at")) is None:
         return "invalid"
     if dep.get("merge_sha") != m or dep.get("result") not in ("success", "failure"):
         return "invalid"
@@ -1047,17 +1074,26 @@ def check(a):
     man = jload(os.path.join(snap, "manifest.json"))
     log_root = os.path.expanduser(a.log_root or "~/.local/state/main-audit")
     os.makedirs(log_root, mode=0o700, exist_ok=True)
+    run = Run(log_root)
     if man is None:
-        run = Run(log_root)
         run.emit("manifest", "", "", None, "manifest", "incomplete", "manifest.json", "absent", [])
         return finish(run, None, None, None, None, 0, None, None, "", "absent")
-    for rel, h in man.get("files", {}).items():
+    run.manifest_sha = sha_bytes(rb(os.path.join(snap, "manifest.json")) or b"")
+    # A listed file must match its hash, and any other file in the snapshot is unlisted. Each bad path is logged.
+    listed = man.get("files") or {}
+    bad = []
+    for rel, h in listed.items():
         data = rb(os.path.join(snap, rel))
         if data is None or sha_bytes(data) != h:
-            print(f"check: manifest hash mismatch for {rel}", file=sys.stderr)
-            return EXIT_USAGE
-    run = Run(log_root)
-    run.manifest_sha = sha_bytes(rb(os.path.join(snap, "manifest.json")) or b"")
+            bad.append((rel, h, "absent" if data is None else sha_bytes(data)))
+    for rel in snapshot_files(snap):
+        if rel not in listed:
+            bad.append((rel, "unlisted", sha_bytes(rb(os.path.join(snap, rel)) or b"")))
+    if bad:
+        for rel, expected, observed in bad:
+            run.emit("manifest", "", "", None, "manifest", "incomplete", expected, observed, [f"{rel}#{observed}"])
+        print(f"check: {len(bad)} snapshot file(s) absent, altered or unlisted; logged in run {run.id}", file=sys.stderr)
+        return finish(run, man, None, None, a, 0, None, None, "", None, forced=EXIT_USAGE)
     base, tip = man["base"], man["tip"]
     before, after = man.get("tip_seen_before"), man.get("tip_seen_after")
     observed = after
@@ -1111,13 +1147,15 @@ def check(a):
     return finish(run, man, journal, waivers, a, checked, len(requested), len(post), observed, None)
 
 
-def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, absent):
+def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, absent, forced=None):
     root = os.path.dirname(run.dir)
     with open(os.path.join(run.dir, "events.jsonl"), "w") as f:
         for ev in run.events:
             f.write(json.dumps(ev, sort_keys=True) + "\n")
     c = run.counts
-    if absent or man is None:
+    if forced is not None:
+        code = forced
+    elif absent or man is None:
         code = EXIT_INC
     elif c["discrepancies"] > 0:
         code = EXIT_DISC
