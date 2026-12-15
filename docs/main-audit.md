@@ -56,12 +56,23 @@ Each `check` run writes `<log-root>/<run-id>/events.jsonl` (one line per finding
   The approved head and base must match the PR head and the actual first parent. The diff bytes
   of the approved change and the landed commit must match exactly, with index lines included.
 - **Statuses:** every `merge-gate/*` status must come from the pinned creator ID and be logged
-  by the journal. A status with no journal row is a foreign status, unless the journal is
-  incomplete or the status falls outside the journal window (then unverified).
-- **Waiver:** only for a merge with no gate run. Exactly one matching row is needed, with no
-  reused IDs. A matching row never grants authority.
-- **Contract, Plane key and closure, deploy:** each is checked only where its source exists.
-  Missing sources stay unverified.
+  by the journal. A visible status with no journal row is a foreign status when the journal is
+  complete and the status falls inside the journal window. It is unverified when the journal is
+  incomplete, or the status falls outside the window. A journal `foreign-status` row is always a
+  foreign status, even from an incomplete journal. Page completeness gates only `forged-record`.
+- **Waiver:** only for a merge with no gate run. The waiver source gets the same completeness
+  test as the journal: no rotated sibling and no failed read. An incomplete source is
+  `incomplete`, never a missing waiver. Exactly one matching row is needed, with no reused IDs.
+  A matching row never grants authority.
+- **Plane key:** the key comes from the PR body's `Plane:` lines. A gate run adds its
+  completed `resolve-plane-key` results, its `payload.planeItem` (when the show output has one),
+  the change record's `planeItem` and the journal's `moved` rows. Keys that disagree are a
+  conflict. Without a gate run, only the PR body's keys are used.
+- **Closure:** the item is closed when exactly one completed-group state change falls after the
+  merge and no later than the key's one successful `moved` row. Zero or several candidates, or
+  zero or several `moved` rows, stay `closure-unverified`. No time tolerance is applied.
+- **Contract, deploy:** each is checked only where its source exists. Missing sources stay
+  unverified.
 
 Incomplete reads, truncated output and unreadable sources are never a clean result.
 
@@ -73,8 +84,9 @@ Incomplete reads, truncated output and unreadable sources are never a clean resu
 - Not collected yet: the contract journal, the versioned contract copy, the deploy readback and
   the waiver source path. Their checks stay unverified until those sources are wired into
   `collect`.
-- Closure matches a completed-state change to a journal `moved` row for the same key within
-  300 seconds.
+- Plane activity pages are complete only when the page says `next_page_results` is `false`.
+  A missing or non-boolean value is incomplete. A project's states and issues are read once per
+  `collect` run, not once per key.
 - A shared GitHub account cannot prove which process posted a status. The escalation remedy is
   a dedicated GitHub App.
 - Live protected-ref behaviour (base moves, a stop during merge, a deploy regression) is not

@@ -23,7 +23,6 @@ import uuid
 
 API = "2022-11-28"
 PLANE_CLIENT_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "plane-sync")
-CLOSE_TOLERANCE_S = 300
 SHA = re.compile(r"^[0-9a-f]{40}$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -202,6 +201,7 @@ def collect_plane(snap, keys, fail):
         for key in sorted(keys):
             fail("plane", key, f"client unavailable: {type(e).__name__}")
         return
+    cache = {}  # one states read and one issues read per project, not per key
     for key in sorted(keys):
         ident, _, num = key.rpartition("-")
         proj = projects.get(ident.upper())
@@ -210,8 +210,10 @@ def collect_plane(snap, keys, fail):
             continue
         pid = proj.get("id")
         try:
-            states = client.results(client.request("GET", client.project_path(pid, "states/")))
-            items = client.issues(pid)
+            if pid not in cache:
+                cache[pid] = (list(client.results(client.request("GET", client.project_path(pid, "states/")))),
+                              list(client.issues(pid)))
+            states, items = cache[pid]
         except Exception as e:
             fail("plane", key, f"read failed: {type(e).__name__}")
             continue
@@ -228,14 +230,16 @@ def collect_plane(snap, keys, fail):
                     q["cursor"] = cursor
                 page = client.request("GET", client.project_path(
                     pid, "issues/%s/activities/?%s" % (iid, urllib.parse.urlencode(q))))
-                more = bool(page.get("next_page_results")) if isinstance(page, dict) else False
+                # Stored raw: only an explicit false completes a read; a missing or non-boolean value stays incomplete.
+                raw_more = page.get("next_page_results") if isinstance(page, dict) else None
+                more = raw_more if isinstance(raw_more, bool) else None
                 nxt = page.get("next_cursor") if isinstance(page, dict) else None
                 pages.append({"results": [slim_activity(a) for a in client.results(page)],
                               "next_page_results": more, "next_cursor": nxt})
-                if not more:
+                if more is False:
                     complete = True
                     break
-                if not nxt or nxt in seen:
+                if more is not True or not nxt or nxt in seen:
                     break
                 seen.add(nxt)
                 cursor = nxt
@@ -400,10 +404,7 @@ def collect(a):
     for rid in sorted(all_run_ids):
         show = run_show(snap, rid)
         if show and (show["run"].get("result") or {}).get("prUrl") in live_urls:
-            for s in steps_named(show, "resolve-plane-key"):
-                res = s.get("result")
-                if isinstance(res, dict) and res.get("ok") is True and res.get("key"):
-                    keys.add(str(res["key"]))
+            keys |= gate_plane_keys(show)
     collect_plane(snap, {k for k in keys if PLANE_KEY.fullmatch(k)}, fail)
     fail("contract", "*", "contract and deploy sources are not collected in this build")
 
@@ -503,6 +504,8 @@ class Ctx:
         self.producer_id = producer_id
         self.journal = journal
         self.jrows = journal["rows"] if journal["ok"] else []
+        # Foreign-status rows count even from an incomplete journal: a row that exists is evidence.
+        self.foreign_rows = [r for r in journal.get("any_rows", []) if r.get("action") == "foreign-status"]
         self.waivers = waivers
         self.repo = man.get("repo")
 
@@ -589,6 +592,25 @@ def steps_named(show, name):
     return [s for s in show.get("steps", []) if isinstance(s, dict) and s.get("name") == name]
 
 
+def norm_key(k):
+    return str(k or "").strip().upper()
+
+
+def gate_plane_keys(show):
+    """Plane keys one gate run names: completed resolve-plane-key results (ok, with a key) and run.payload.planeItem.
+    The live `t3 workflow show --json` run object has no payload field, so that source is read only when present."""
+    keys = set()
+    for s in steps_named(show, "resolve-plane-key"):
+        res = s.get("result")
+        if s.get("status") == "completed" and isinstance(res, dict) and res.get("ok") is True and res.get("key"):
+            keys.add(norm_key(res["key"]))
+    payload = (show.get("run") or {}).get("payload")
+    if isinstance(payload, dict) and payload.get("planeItem"):
+        keys.add(norm_key(payload["planeItem"]))
+    keys.discard("")
+    return keys
+
+
 def record_of(show):
     steps = steps_named(show, "check-record")
     if len(steps) != 1 or steps[0].get("status") != "completed":
@@ -610,17 +632,23 @@ def record_of(show):
     return (obj, "") if isinstance(obj, dict) else (None, "json not an object")
 
 
-def waiver_state(snap):
+def waiver_state(snap, man):
     fw = jload(os.path.join(snap, "waivers", "file.json"))
     if fw is None:
         return {"status": "incomplete", "reason": "waiver file.json unreadable"}
+    if any(f.get("source") == "waivers" for f in (man or {}).get("failed_reads", [])):
+        return {"status": "incomplete", "reason": "failed read recorded for waivers"}
     src_path = os.path.join(snap, "waivers", "source.jsonl")
     data = rb(src_path)
     if data is None:
         if fw.get("exists") is False:
             return {"status": "absent"}
         return {"status": "incomplete", "reason": "waiver copy missing"}
-    ok = bool(data) and data.endswith(b"\n") and fw.get("size_before") == fw.get("size_after") == len(data)
+    # Same completeness test as the journal: no rotated sibling of the source file.
+    base = os.path.basename(str(fw.get("path") or ""))
+    rotated = [s for s in (fw.get("siblings") or []) if base and str(s).startswith(base + ".")]
+    ok = bool(data) and data.endswith(b"\n") and fw.get("size_before") == fw.get("size_after") == len(data) \
+        and not rotated
     rows = []
     if ok:
         for ln in data.splitlines():
@@ -639,11 +667,25 @@ def waiver_state(snap):
             "line_count": len(data.splitlines()), "content_sha256": sha_bytes(data)}
 
 
+def lenient_rows(data):
+    """Every line that parses as a JSON object, even from an incomplete journal. Used only to find foreign-status rows."""
+    rows = []
+    for ln in data.splitlines():
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
 def journal_state(snap, man):
     fj = jload(os.path.join(snap, "journal", "file.json"))
     data = rb(os.path.join(snap, "journal", "workflows.jsonl")) or b""
     state = {"ok": False, "path": (fj or {}).get("path"), "rows": [], "window": None, "size": len(data),
-             "line_count": len(data.splitlines()), "content_sha256": sha_bytes(data)}
+             "line_count": len(data.splitlines()), "content_sha256": sha_bytes(data),
+             "any_rows": lenient_rows(data)}
     if fj is None or not data or not data.endswith(b"\n"):
         return state
     if fj.get("size_before") != fj.get("size_after") or fj.get("size_before") != len(data):
@@ -752,7 +794,7 @@ def judge_update(x, sl, m, p):
                 content(x, E, n, str(bs).lower(), str(R.get("head")).lower(), p, m)
 
     if complete and not matches:
-        wstate = waiver_state(x.snap)
+        wstate = waiver_state(x.snap, x.man)
         if wstate["status"] == "absent":
             E("waiver", "waiver-unverified", pr=n, observed="no waiver source")
         elif wstate["status"] == "incomplete":
@@ -809,15 +851,16 @@ def statuses(x, E, n, head, prurl, merged_at, require_success):
     sev = [f"github/statuses/{head}.json"]
     jev = ["journal/workflows.jsonl"]
     posted = [r for r in jr if r.get("action") == "status-posted" and r.get("sha") == head and r.get("prUrl") == prurl]
-    for r in [r for r in jr if r.get("action") == "foreign-status" and r.get("sha") == head and r.get("prUrl") == prurl]:
+    findings = 0
+    for r in [r for r in x.foreign_rows if r.get("sha") == head and r.get("prUrl") == prurl]:
         E("status", "foreign-status", pr=n, expected="no foreign-status journal row for this head",
           observed=f"journal row id {r.get('id')} creator {r.get('creator')}", ev=jev)
+        findings += 1
     if not complete_pages:
         E("status", "incomplete", pr=n, observed="status pages incomplete; absent rows are not inferred", ev=sev)
     pin_ok = x.producer_id is not None and str(x.producer_id) == str(x.pin)
     window = x.journal.get("window")
     idless = [r for r in posted if not r.get("id")]
-    findings = 0
     for s in gate_items:
         sid = s.get("id")
         cid = str((s.get("creator") or {}).get("id") or "")
@@ -838,7 +881,8 @@ def statuses(x, E, n, head, prurl, merged_at, require_success):
         ts = parse_ts(s["created_at"]) if s.get("created_at") else None
         outside = window is None or ts is None or ts < parse_ts(window[0]) or ts > parse_ts(window[1])
         idless_match = any(r.get("state") == s.get("state") and r.get("context") == s.get("context") for r in idless)
-        if (not x.journal["ok"]) or (not complete_pages) or outside or idless_match:
+        # Page completeness gates only forged-record: a visible status the complete journal lacks is foreign.
+        if (not x.journal["ok"]) or outside or idless_match:
             E("status", "producer-unverified", pr=n, expected="journal row for this status", observed=desc, ev=sev + jev)
         else:
             E("status", "foreign-status", pr=n, expected="journal row for this status", observed=desc, ev=sev + jev)
@@ -896,19 +940,26 @@ def contract(x, E, n):
         E("contract", "ok", pr=n, observed="witness matched")
 
 
+def safe_ts(s):
+    """An aware UTC time, or None. A naive or unreadable time is unverified, never a comparison crash."""
+    try:
+        t = parse_ts(s)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo is not None else None
+
+
 def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
-    keys = set(pr.get("body_keys") or [])
-    if R is not None and R.get("planeItem"):
-        keys.add(str(R["planeItem"]))
-    if matches and len(matches) == 1:
-        for s in steps_named(matches[0], "resolve-plane-key"):
-            res = s.get("result")
-            if isinstance(res, dict) and res.get("ok") is True and res.get("key"):
-                keys.add(str(res["key"]))
+    # Without a gate run, the PR body's keys are the only source: no gate rows are invented.
+    keys = {norm_key(k) for k in (pr.get("body_keys") or [])}
     moved = [r for r in x.jrows if r.get("action") == "plane-done" and r.get("prUrl") == prurl
              and r.get("outcome") == "moved"]
-    for r in moved:
-        keys.add(key_of_row(r))
+    if matches:
+        if R is not None and R.get("planeItem"):
+            keys.add(norm_key(R["planeItem"]))
+        if len(matches) == 1:
+            keys |= gate_plane_keys(matches[0])
+        keys |= {norm_key(key_of_row(r)) for r in moved}
     keys.discard("")
     if len(keys) > 1:
         E("key", "plane-key-conflict", pr=n, observed=",".join(sorted(keys)))
@@ -942,19 +993,25 @@ def closure(x, E, m, n, prurl, merged_at, R, matches, pr):
         E("closure", "closure-unverified", pr=n, observed=f"Plane activity for {key} incomplete")
         return
     groups = {str(s.get("id")): s.get("group") for s in plane.get("states", [])}
-    acts = sorted([a for pg in pages for a in pg.get("results", [])
-                   if a.get("field") == "state" and groups.get(str(a.get("new_identifier"))) == "completed"
-                   and merged_at and parse_ts(a.get("created_at")) > parse_ts(merged_at)],
-                  key=lambda a: str(a.get("created_at")))
-    if not acts:
-        E("closure", "closure-unverified", pr=n, observed="no completed-state change after merge")
+    # The Done move is the one successful moved row for this key; the closure is the one completed-group
+    # transition after merge and no later than that row. Zero or several candidates stay unverified.
+    mine = [r for r in moved if norm_key(key_of_row(r)) == key]
+    lo, hi = safe_ts(merged_at), (safe_ts(mine[0].get("utc")) if len(mine) == 1 else None)
+    if len(mine) != 1 or lo is None or hi is None:
+        E("closure", "closure-unverified", pr=n,
+          observed=f"{len(mine)} successful moved rows for {key}; need exactly one with a readable time")
+        return
+    acts = []
+    for a in (a for pg in pages for a in pg.get("results", [])):
+        at = safe_ts(a.get("created_at"))
+        if a.get("field") == "state" and groups.get(str(a.get("new_identifier"))) == "completed" \
+                and at is not None and lo < at <= hi:
+            acts.append(a)
+    if len(acts) != 1:
+        E("closure", "closure-unverified", pr=n,
+          observed=f"{len(acts)} completed-state changes between merge and the moved row for {key}; need one")
         return
     closed_at = acts[0]["created_at"]
-    near = [r for r in moved if key_of_row(r) == key and r.get("utc")
-            and abs((parse_ts(r["utc"]) - parse_ts(closed_at)).total_seconds()) <= CLOSE_TOLERANCE_S]
-    if not near:
-        E("closure", "closure-unverified", pr=n, observed=f"no moved row for {key} within tolerance of closure")
-        return
     if state == "failure" or (state == "success" and parse_ts(dep["read_at"]) > parse_ts(closed_at)):
         E("closure", "premature-closure", pr=n, observed=f"closed {closed_at}, readback {dep.get('read_at')}")
     else:
@@ -1002,7 +1059,7 @@ def check(a):
         run.emit("read", "", "", None, f.get("source", "?"), "incomplete", f.get("key", ""), f.get("reason", ""), [])
 
     journal = journal_state(snap, man)
-    waivers = waiver_state(snap)
+    waivers = waiver_state(snap, man)
     producer = jload(os.path.join(snap, "github", "producer.json")) or {}
     pin = a.producer_id
     if str(producer.get("id")) != str(pin):
