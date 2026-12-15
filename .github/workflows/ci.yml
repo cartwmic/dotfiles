@@ -392,6 +392,45 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
+      # AGENT-323, the artifact clock: both legs. The marker is one tiny artifact, uploaded just before this leg's shard and bracketed by two monotonic readings of
+      # this runner. The budget (job `suite-time-budget`) reads the artifact's created_at as the common reference (scripts/ci-par.py, _marker_clock). No `if:`
+      # here: a setup failure skips these steps as it skips the other setup steps, and a failed marker step skips the steps after it.
+      - name: "Marker: monotonic before upload"
+        run: |
+          mkdir -p "$RUNNER_TEMP/marker"
+          echo "run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT sha $GITHUB_SHA leg ${{ matrix.shard }}" > "$RUNNER_TEMP/marker/marker.txt"
+          python3 -c 'import time; print(repr(time.monotonic()))' > "$RUNNER_TEMP/marker-before-mono"
+      - name: "Marker upload (artifact workflow-shard-<shard>-marker-attempt-<attempt>)"
+        id: marker
+        uses: actions/upload-artifact@v7
+        with:
+          name: workflow-shard-${{ matrix.shard }}-marker-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/marker/marker.txt
+          if-no-files-found: error
+          retention-days: 1
+      - name: "Marker: monotonic after upload (writes marker.json for the shard)"
+        env:
+          ARTIFACT_ID: ${{ steps.marker.outputs.artifact-id }}
+          MARKER_NAME: workflow-shard-${{ matrix.shard }}-marker-attempt-${{ github.run_attempt }}
+        run: |
+          python3 -I - <<'PY'
+          import time
+          after = time.monotonic()   # the first action: the reading after the upload
+          import json, math, os
+          temp = os.environ["RUNNER_TEMP"]
+          def reading(name):   # a missing or unreadable reading is null, never a made-up value
+              try:
+                  with open(os.path.join(temp, name), encoding="utf-8") as fh:
+                      value = float(fh.read().strip())
+              except (OSError, ValueError):
+                  return None
+              return value if math.isfinite(value) else None
+          artifact = os.environ.get("ARTIFACT_ID", "")
+          marker = {"name": os.environ["MARKER_NAME"], "artifact_id": int(artifact) if artifact.isdigit() else None,
+                    "before_mono": reading("marker-before-mono"), "after_mono": after}
+          with open(os.path.join(temp, "marker.json"), "w", encoding="utf-8") as fh:
+              json.dump(marker, fh)
+          PY
       # Wall time of scripts/ci-linux.sh on leg 1: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
       # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched). On leg 1 this is the primary
       # leg's Linux run: its shard (shard 1 of tests/t3-workflows), then the remaining Linux work. The cross-shard budget is job `suite-time-budget`, a separate measure.
@@ -407,6 +446,7 @@ jobs:
           CI_WORKFLOW_SHARD: ${{ matrix.shard }}/2
           CI_WORKFLOW_SHARD_FILE: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
           CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
+          CI_MARKER_FILE: ${{ runner.temp }}/marker.json
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
       # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
       - name: Stop the full-suite timer
@@ -474,7 +514,7 @@ jobs:
           esac
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
-      # Both legs: the shard's evidence (JSON: the tests it ran, outcomes, its monotonic times and the server clock samples). Job `suite-time-budget` reads
+      # Both legs: the shard's evidence (JSON: the tests it ran, outcomes, its monotonic times and the marker record). Job `suite-time-budget` reads
       # it by the name below, which is unique per shard and per run attempt. A missing file fails the upload, and the budget then fails closed.
       - name: "Keep the shard evidence (artifact workflow-shard-<shard>-attempt-<attempt>)"
         if: ${{ !cancelled() }}
@@ -486,7 +526,7 @@ jobs:
 
   # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless both legs of job `tests` succeeded, and the two shards of
   # tests/t3-workflows ran every test once, with the seven known skips, and their span across both runners (each runner's monotonic clock tied to the
-  # server's Date header, before and after its shard) took more than 0 s and under 120 s. The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the
+  # created_at of its marker artifact, uploaded just before its shard, bracketed by two monotonic readings) took more than 0 s and under 120 s. The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the
   # same pinned Python 3.14 as the tests. On a pull request it is skipped and named `suite-time-budget (main and manual runs)`. Branch protection requires
   # only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires this check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts
   # and dot_local/share/agent-harness/hooks/pr_plane_key.py).
@@ -508,19 +548,25 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - name: "Download the two shards' evidence (this run and attempt; a missing file fails the budget)"
+      - name: "Download the two shards' evidence and this run's artifact listing (this run and attempt; a missing file fails the budget)"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/ev/1" "$RUNNER_TEMP/ev/2"
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
+          # The listing gives each marker artifact's id, expiry, created_at and run: one JSON object a line. It moves into place only when every page was read,
+          # so a failed or partial listing leaves no file, and the budget fails closed. `|| true` keeps this step going so the budget can say why.
+          rm -f "$RUNNER_TEMP/ev/artifacts.jsonl" "$RUNNER_TEMP/ev/artifacts.jsonl.tmp"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | tojson' > "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" \
+            && mv "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" "$RUNNER_TEMP/ev/artifacts.jsonl" || true
       - name: "ci-time-budget: tests/t3-workflows under 120 s across both shards (blocking on cartwmic/dotfiles)"
         env:
           CI_RECONCILE_SHARDS: "1"
           TESTS_RESULT: ${{ needs.tests.result }}
           CI_SHARD_EVIDENCE_1: ${{ runner.temp }}/ev/1/workflow-shard-1.json
           CI_SHARD_EVIDENCE_2: ${{ runner.temp }}/ev/2/workflow-shard-2.json
+          CI_ARTIFACTS_FILE: ${{ runner.temp }}/ev/artifacts.jsonl
         run: python3 scripts/ci-par.py
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.

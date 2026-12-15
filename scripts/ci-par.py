@@ -31,21 +31,18 @@ Both pools run at once. Prints the wall time and, for each failure, its name and
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
 """
 import argparse
+import calendar
 import concurrent.futures as cf
-import email.utils
 import glob
 import json
 import math
 import os
 import re
-import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
 TEST_PROCESSES = 16
 
@@ -318,35 +315,50 @@ CRASH_SECONDS = 71.405
 SHARD_GROUPS = 4
 EXPECTED_SKIPS = frozenset((EXCLUDED_LIVE, *PUBLIC_FIXTURE_IDS))
 # The names only the two ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
-SHARD_ENV = ("CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_LEG_START_FILE", "CI_RECONCILE_SHARDS", "CI_SHARD_EVIDENCE_1", "CI_SHARD_EVIDENCE_2", "TESTS_RESULT")
+SHARD_ENV = ("CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_LEG_START_FILE", "CI_MARKER_FILE", "CI_ARTIFACTS_FILE", "CI_RECONCILE_SHARDS",
+             "CI_SHARD_EVIDENCE_1", "CI_SHARD_EVIDENCE_2", "TESTS_RESULT")
+# The artifact clock (AGENT-323). A leg's marker is one tiny artifact uploaded just before its shard, bracketed by two monotonic readings (ci.yml).
+# Its created_at (GitHub, whole UTC seconds) is the common reference. A runner's monotonic clock may run off the true rate by DRIFT (1000 ppm).
+DRIFT = 0.001
+MARKER_MAX_SECONDS = 60   # the upload step's bracket (a second upload or a stall): longer than this, the reading is unreliable
 
 
 class ShardFail(Exception):
     """A reason the shard run or the budget fails. Its text is the FAIL line."""
 
 
-def server_sample():
-    """One HEAD request to api.github.com with no token: the monotonic clock before and after it, and the server's Date header as whole epoch
-    seconds. GitHub's servers set Date; the runner's clock does not. An HTTP error still carries Date. The URL is unique to this request and the
-    request asks for no cache, so the Date is the server's clock now: a response with an Age above 0 came from a cache and is None. None too when
-    there is no usable Date or the request fails."""
+def _read_marker(env):
+    """The marker record ci.yml wrote for this leg (CI_MARKER_FILE), exactly as read: a dict, or None when the file is missing, unreadable or not an
+    object. Never raises. The shard does not judge it, and it does not change the shard's pass or fail; the budget judges it (_marker_clock)."""
     try:
-        request = urllib.request.Request(f"https://api.github.com/?clock={secrets.token_hex(8)}", method="HEAD",
-                                         headers={"Cache-Control": "no-cache, no-store, max-age=0", "Pragma": "no-cache"})
-        t_send = time.monotonic()
-        try:
-            with urllib.request.urlopen(request, timeout=10) as r:
-                headers = r.headers
-        except urllib.error.HTTPError as e:
-            headers = e.headers
-        t_recv = time.monotonic()
-        if t_recv - t_send > 2:   # a slow sample says nothing useful: null, and the budget fails
-            return None
-        if int(headers.get("Age") or 0) > 0:   # a cached answer: null, and the budget fails (a malformed Age raises and is None too)
-            return None
-        return {"t_send": t_send, "t_recv": t_recv, "date": int(email.utils.parsedate_to_datetime(headers.get("Date")).timestamp())}
-    except Exception:
+        with open(env["CI_MARKER_FILE"], encoding="utf-8") as fh:
+            marker = json.load(fh)
+    except (OSError, ValueError, KeyError, TypeError):
         return None
+    return marker if isinstance(marker, dict) else None
+
+
+def _load_artifacts(env):
+    """The run's artifact listing (CI_ARTIFACTS_FILE, one JSON object a line, written by ci.yml's budget job): (rows, problems). Never raises. A file that is
+    missing, unreadable or empty, or a line that is not a JSON object, is a problem, and rows is None. ci.yml moves the listing into place only when
+    the whole listing was read, so a failed or partial listing leaves no file here."""
+    try:
+        with open(env.get("CI_ARTIFACTS_FILE") or "", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, ValueError):
+        return None, ["missing, unreadable or incomplete"]
+    rows = []
+    for i, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return None, [f"line {i} is not JSON"]
+        if not isinstance(row, dict):
+            return None, [f"line {i} is not an object"]
+        rows.append(row)
+    if not rows:
+        return None, ["empty"]
+    return rows, []
 
 
 def shard_jobs(files):
@@ -414,7 +426,7 @@ def run_shard(shard, env):
     ev = {"shard": n, "of": 2, "run_id": os.environ.get("GITHUB_RUN_ID", ""), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
           "sha": os.environ.get("GITHUB_SHA", ""), "slots": 0, "discovered": [], "assigned": [], "launch_order": [], "executed": [],
           "leg_start_mono": None, "first_mono": None, "last_mono": None, "mono_seconds": None, "leg_seconds": None,
-          "samples": [None, None], "jobs": [], "longest": [], "failed_jobs": [], "failed": True}
+          "marker": None, "jobs": [], "longest": [], "failed_jobs": [], "failed": True}
     ok = False
     try:
         ok = _shard_body(n, env, ev)
@@ -430,6 +442,7 @@ def run_shard(shard, env):
 
 def _shard_body(n, env, ev):
     """Fills ev and returns True when this shard's run passed on every check it makes itself (the budget reconciles the two shards)."""
+    ev["marker"] = _read_marker(env)   # recorded as read; the budget judges it, and a bad marker never fails this shard
     files = module_ids(SHARD_DIR)
     ev["discovered"] = sorted(t for ids in files.values() for t in ids)
     if sum(ids.count(CRASH_ID) for ids in files.values()) != 1:
@@ -449,9 +462,7 @@ def _shard_body(n, env, ev):
                 fh.write("".join(t + "\n" for t in jobs[name][1]))
         cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(ev["slots"]),
                f"--packed={SHARD_DIR}", *[f"--ids={name}={idfiles[name]}" for name in names], *names]
-        ev["samples"][0] = server_sample()
         rc, text, _ = run(cmd, os.getcwd())
-        ev["samples"][1] = server_sample()
     finally:
         for path in (os.path.join(idir, f"{k}.ids") for k in range(len(names))):
             if os.path.exists(path):
@@ -566,59 +577,86 @@ def _describe(evs):
     return lines
 
 
-def _clock(n, ev):
-    """Shard n's clock check, shared by the budget and its report. Its two server samples, A before the shard and B after it, must be usable and must
-    bracket its own measured run. Returns (lo, hi, text): the offset interval [lo, hi) that both samples allow, widened by the slew allowance, and the
-    clock fields for the report. Raises ShardFail with the reason. It does not require lo < hi; the caller does."""
-    samples = _need(ev, "samples", (list,))
-    if len(samples) != 2:
-        raise ShardFail(f"shard {n} does not have its two server clock samples")
-    a, b = samples
-    for s in (a, b):
-        if type(s) is not dict or any(type(s.get(k)) not in (float, int) or not math.isfinite(s[k]) for k in ("t_send", "t_recv")) or type(s.get("date")) is not int:
-            raise ShardFail(f"shard {n} has a missing (null) or malformed server clock sample")
-        if s["t_send"] > s["t_recv"] or s["t_recv"] - s["t_send"] > 2:
-            raise ShardFail(f"shard {n} has a server clock sample that ran backwards or took over 2 s")
+def _marker_clock(n, ev, rows):
+    """Shard n's clock from its marker artifact, shared by the budget and its report. The marker is artifact workflow-shard-<n>-marker-attempt-<attempt>,
+    uploaded just before the shard. In the run's listing (rows) exactly one row must have that name, and it must be this artifact id, unexpired, from this
+    run and this commit. Its monotonic readings, b before the upload and a after it, bracket the artifact's created_at C, a whole UTC second from GitHub's
+    artifact service. The true creation time lies in [C - 1, C + 1] (rounding not stated), and it happened at some monotonic time in [b, a]. So the offset
+    k (UTC = monotonic + k) lies in [lo, hi] = [C - 1 - a, C + 1 - b]. Raises ShardFail with the reason; it never guesses. Returns (lo, hi, text)."""
+    marker = ev.get("marker")
+    if type(marker) is not dict:
+        raise ShardFail(f"shard {n} has no marker record")
+    attempt, run_id, sha = os.environ.get("GITHUB_RUN_ATTEMPT", ""), os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_SHA", "")
+    expected = f"workflow-shard-{n}-marker-attempt-{attempt}"
+    if marker.get("name") != expected:
+        raise ShardFail(f"shard {n} marker is not named {expected}")
+    artifact_id = marker.get("artifact_id")
+    if type(artifact_id) is not int or artifact_id <= 0:
+        raise ShardFail(f"shard {n} marker has no artifact id")
+    before, after = marker.get("before_mono"), marker.get("after_mono")
+    if type(before) is not float or type(after) is not float or not (math.isfinite(before) and math.isfinite(after)):
+        raise ShardFail(f"shard {n} marker has a missing or non-finite monotonic reading")
+    if not before <= after or after - before > MARKER_MAX_SECONDS:
+        raise ShardFail(f"shard {n} marker's upload bracket is reversed or over {MARKER_MAX_SECONDS} s")
     first, last = _need(ev, "first_mono", (float,)), _need(ev, "last_mono", (float,))
-    if not all(math.isfinite(x) for x in (first, last)) or last < first:
-        raise ShardFail(f"shard {n} has missing, non-finite or reversed times")
-    if a["t_recv"] > first or b["t_send"] < last:
-        raise ShardFail(f"shard {n}: a server clock sample overlaps its measured run")
-    # Each sample says the server's time at some moment in [t_send, t_recv] was in [D, D + 1). So the offset k (server = monotonic + k) is in
-    # [D - t_recv, D + 1 - t_send): a half-open interval. Both samples' intervals, widened by the slew allowance, must overlap.
-    r = 0.001 * (b["t_recv"] - a["t_send"])   # clock slew allowance
-    lo = max(a["date"] - a["t_recv"], b["date"] - b["t_recv"]) - r
-    hi = min(a["date"] + 1 - a["t_send"], b["date"] + 1 - b["t_send"]) + r
-    text = (f"server dates {a['date']} and {b['date']}, round trips {a['t_recv'] - a['t_send']!r} s and {b['t_recv'] - b['t_send']!r} s, "
-            f"clock offset [{lo!r}, {hi!r}) width {hi - lo!r} s")
+    if not (math.isfinite(first) and math.isfinite(last)) or not after <= first <= last:
+        raise ShardFail(f"shard {n}: its marker is not before its first start, or its times are missing or reversed")
+    if not isinstance(rows, list):
+        raise ShardFail("artifact listing unavailable")
+    named = [r for r in rows if isinstance(r, dict) and r.get("name") == expected]
+    if not named:
+        raise ShardFail(f"shard {n} marker {expected} is missing from the run's artifacts")
+    if len(named) > 1:
+        raise ShardFail(f"shard {n} marker name {expected} is on {len(named)} artifacts (conflicting)")
+    row = named[0]
+    wr = row.get("workflow_run")
+    if row.get("id") != artifact_id or row.get("expired") is not False:
+        raise ShardFail(f"shard {n} marker artifact {artifact_id} does not match the listing, or has expired")
+    if type(wr) is not dict or type(wr.get("id")) is not int or str(wr["id"]) != run_id or wr.get("head_sha") != sha:
+        raise ShardFail(f"shard {n} marker is from another run or commit (stale)")
+    created = row.get("created_at")
+    if type(created) is not str or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", created):
+        raise ShardFail(f"shard {n} marker created_at is missing or malformed")
+    try:
+        c = calendar.timegm(time.strptime(created, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        raise ShardFail(f"shard {n} marker created_at is not a date")
+    lo, hi = c - 1 - after, c + 1 - before
+    text = (f"marker {expected} created_at {created} (epoch {c}), upload bracket {after - before!r} s, "
+            f"clock offset [{lo!r}, {hi!r}), first start {first - after!r} s after the marker")
     return lo, hi, text
 
 
 def _span(evs, bounds):
-    """The budget's span across both shards, from each shard's first and last monotonic times and its clock interval, in seconds: (span, span_hi, skew).
-    It reads only what _clock has checked for each shard in bounds."""
-    start_mid = {n: evs[n]["first_mono"] + (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
-    end_mid = {n: evs[n]["last_mono"] + (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
+    """The budget's span across both shards on one reference, in seconds: (span, span_hi, skew). bounds[n] = (lo, hi, b) from _marker_clock, where b is
+    the marker's reading before its upload. The raw span runs from the earliest start to the latest finish at the mid offset:
+    max(last + mid) - min(first + mid), mid = (lo + hi) / 2. The worst case widens each end by its offset bound and by the drift since the marker:
+    max(last + hi + DRIFT * (last - b)) - min(first + lo - DRIFT * (first - b)). It is one span from the earliest start to the latest finish, never a
+    sum or a max of separate durations. skew is the setup skew |first_1 + mid_1 - (first_2 + mid_2)|. It reads only what _marker_clock checked."""
+    mid = {n: (bounds[n][0] + bounds[n][1]) / 2 for n in bounds}
+    start_mid = {n: evs[n]["first_mono"] + mid[n] for n in bounds}
+    end_mid = {n: evs[n]["last_mono"] + mid[n] for n in bounds}
     span = max(end_mid.values()) - min(start_mid.values())
-    span_hi = max(evs[n]["last_mono"] + bounds[n][1] for n in bounds) - min(evs[n]["first_mono"] + bounds[n][0] for n in bounds)
+    end_hi = {n: evs[n]["last_mono"] + bounds[n][1] + DRIFT * (evs[n]["last_mono"] - bounds[n][2]) for n in bounds}
+    start_lo = {n: evs[n]["first_mono"] + bounds[n][0] - DRIFT * (evs[n]["first_mono"] - bounds[n][2]) for n in bounds}
+    span_hi = max(end_hi.values()) - min(start_lo.values())
     return span, span_hi, abs(start_mid[1] - start_mid[2])
 
 
-def _clock_report(evs):
-    """The clock lines for a failed budget's report, from the same _clock and _span the budget uses: each shard's clock, a disagreement, and the span when both
-    shards' clocks agree. Never raises: a shard whose clock cannot be read is named as not checked."""
+def _clock_report(evs, rows, artifact_problems):
+    """The clock lines for a failed budget's report, from the same _marker_clock and _span the budget uses: each shard's marker clock, and the raw span,
+    worst case and setup skew when both shards check out. Never raises: a shard whose clock cannot be read is named as not checked, with why."""
+    if artifact_problems:
+        return [f"shard {n} clock: not checked (artifact listing: {'; '.join(artifact_problems)})" for n in sorted(evs)]
     lines, bounds = [], {}
     for n in sorted(evs):
         try:
-            lo, hi, text = _clock(n, evs[n])
+            lo, hi, text = _marker_clock(n, evs[n], rows)
         except Exception as e:
             lines.append(f"shard {n} clock: not checked ({e})")
             continue
         lines.append(f"shard {n} clock: {text}")
-        if lo < hi:
-            bounds[n] = (lo, hi)
-        else:
-            lines.append(f"shard {n}: clock disagreement: no offset fits both samples")
+        bounds[n] = (lo, hi, evs[n]["marker"]["before_mono"])
     if sorted(bounds) == [1, 2]:
         try:
             span, span_hi, skew = _span(evs, bounds)
@@ -628,10 +666,10 @@ def _clock_report(evs):
     return lines
 
 
-def _reconcile(env, report, evs, reached):
+def _reconcile(env, report, evs, reached, rows, artifact_problems):
     """The budget's checks. evs is filled with each shard's evidence as far as it can be read, so reconcile_shards can show it when a check fails.
-    reached is set once the checks reach the clock, so reconcile_shards does not print the clock lines twice. Raises ShardFail with the reason on the
-    first failed check; appends the measurements to report on the way."""
+    reached is set once the checks reach the clock, so reconcile_shards does not print the clock lines twice. rows and artifact_problems come from
+    _load_artifacts. Raises ShardFail with the reason on the first failed check; appends the measurements to report on the way."""
     loaded, problems = _load_evidence(env)
     evs.update(loaded)
     if env["TESTS_RESULT"] != "success":   # a red tests job stays a failure; reconcile_shards shows the evidence with it
@@ -678,12 +716,15 @@ def _reconcile(env, report, evs, reached):
         raise ShardFail(f"skipped tests are {sorted(skips)}, expected the seven known skips")
     if oks != len(discovered) - len(EXPECTED_SKIPS):
         raise ShardFail(f"{oks} passed, expected {len(discovered) - len(EXPECTED_SKIPS)}")
-    # Each shard's clock is checked by _clock: its two server samples bracket its own run, and the offset intervals they allow must overlap.
+    # Each shard's clock is its marker artifact's created_at, bracketed by the marker's two monotonic readings (_marker_clock). A missing or bad
+    # listing fails here, by name, before any shard's clock is read.
     bounds, first, last, cpu = {}, {}, {}, {}
     reached["clock"] = True
+    if artifact_problems:
+        raise ShardFail("artifact listing: " + "; ".join(artifact_problems))
     for n, ev in evs.items():
-        lo, hi, clock_text = _clock(n, ev)
-        bounds[n] = (lo, hi)
+        lo, hi, clock_text = _marker_clock(n, ev, rows)
+        bounds[n] = (lo, hi, ev["marker"]["before_mono"])
         first[n], last[n] = _need(ev, "first_mono", (float,)), _need(ev, "last_mono", (float,))
         mono = _need(ev, "mono_seconds", (float,))
         leg = _need(ev, "leg_seconds", (float,))
@@ -706,13 +747,11 @@ def _reconcile(env, report, evs, reached):
         report.append(f"shard {n}: slots {ev['slots']}, {clock_text}, shard seconds {mono!r}, "
                       f"leg seconds {leg!r}, cpu {cpu[n]!r} s, launch order starts {evs[n]['launch_order'][0]}, "
                       f"longest {', '.join(longest)}")
-        if not lo < hi:
-            raise ShardFail(f"shard {n}: the two server clock samples disagree (no offset fits both)")
     span, span_hi, skew = _span(evs, bounds)
     report.insert(0, f"raw span {span!r} s, worst case {span_hi!r} s, setup skew {skew!r} s")   # on a failure too
-    if not (0 < span < 120):
+    if not (0 < span < 120):   # NaN and inf fail this comparison too
         raise ShardFail(f"span {span!r} s is not under 120 s")
-    if span_hi >= 120:
+    if not (0 < span_hi < 120):
         raise ShardFail(f"time not reliable enough to prove under 120 s (worst case {span_hi!r} s)")
     for n, ev in evs.items():
         if span < ev["mono_seconds"] - 1e-3:
@@ -724,15 +763,16 @@ def reconcile_shards(env):
     """ci.yml's budget job (CI_RECONCILE_SHARDS=1): the two shards' evidence reconciled against the full listing and timed across both machines.
     Prints one `ci-time-budget:` verdict and the measurements; returns 0 only on OK. Any missing, malformed or unreliable input is a FAIL."""
     report, evs, reached = [], {}, {}
+    rows, artifact_problems = _load_artifacts(env)   # never raises; a problem is named where the clock is checked
     try:
-        verdict = "OK - " + _reconcile(env, report, evs, reached)
+        verdict = "OK - " + _reconcile(env, report, evs, reached, rows, artifact_problems)
         status = 0
     except Exception as e:   # fail closed: anything unexpected in the evidence is a FAIL, never a pass
         named = _failed_names(evs)
         verdict = f"FAIL - {e}" + (f" (failed jobs: {'; '.join(named)})" if named else "")
         # What the evidence shows, ahead of whatever the checks reached; a red tests job is shown the same way. The clock lines are added here only when
         # the checks did not reach the clock, since a later failure has already printed them.
-        report[0:0] = _describe(evs) + ([] if reached else _clock_report(evs))
+        report[0:0] = _describe(evs) + ([] if reached else _clock_report(evs, rows, artifact_problems))
         status = 1
     line = "ci-time-budget: " + verdict
     print(line)

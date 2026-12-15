@@ -11,11 +11,13 @@
 #
 # Usage: scripts/ci-linux.sh   (from any directory; it cd's to the repo root). Exit 1 if any step fails.
 set -eu
-# The shard names (set only by ci.yml's matrix) stay in this shell, unexported: only the two ci-par calls below see them, each for that one call.
+# The shard names and the marker file (set only by ci.yml's matrix and its Linux checks step) stay in this shell, unexported: only the two ci-par calls below
+# see them, each for that one call. The marker file is the leg's artifact clock record (AGENT-323): only the shard call gets it.
 ci_shard=${CI_WORKFLOW_SHARD:-}
 ci_shard_file=${CI_WORKFLOW_SHARD_FILE:-}
 ci_leg_start_file=${CI_LEG_START_FILE:-}
-unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_LEG_START_FILE
+ci_marker_file=${CI_MARKER_FILE:-}
+unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_LEG_START_FILE CI_MARKER_FILE
 
 cd "$(dirname "$0")/.."
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
@@ -222,7 +224,7 @@ node_tests() {
 # and it runs the executable ci-par, so the suite readers see the pool call below as the first ci-par call.
 if [ -n "$ci_shard" ]; then
   shard_rc=0
-  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" ./scripts/ci-par.py || shard_rc=1
+  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" CI_MARKER_FILE="$ci_marker_file" ./scripts/ci-par.py || shard_rc=1
   if [ "$ci_shard" != 1/2 ]; then exit "$shard_rc"; fi
   scripts/warm-chromium.sh &
   warm_pid=$!
