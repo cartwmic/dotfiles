@@ -155,6 +155,7 @@ class JsonlLogAdapter:
         kind: Optional[str] = None,
         returned_model: Optional[str] = None,
         returned_model_omitted: Optional[bool] = None,
+        patch_encoding: Optional[dict] = None,
     ) -> None:
         row = {
             "action_id": action_id,
@@ -180,6 +181,9 @@ class JsonlLogAdapter:
         # The flag is written only as true: its absence means the response named no model (or the row predates this field).
         if returned_model_omitted:
             row["returned_model_omitted"] = True
+        # Safe metrics of a golden edit encoding only (encoding, sizes, edit count and hash): never anything from the records. Only when set.
+        if patch_encoding is not None:
+            row["patch_encoding"] = patch_encoding
         self._append(self.action_log, row)
 
     def record_refusal(

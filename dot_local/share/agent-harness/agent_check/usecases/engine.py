@@ -24,6 +24,7 @@ from agent_check.domain.models import (
     TOGGLEABLE_JUDGES,
     UNVOUCHED_ARTIFACT_RULE,
     ArtifactRef,
+    encode_delivered,
     evaluate_bench,
     extract_artifact_refs,
     plan_state_text,
@@ -124,6 +125,7 @@ class LogPort(Protocol):
         kind: Optional[str] = None,
         returned_model: Optional[str] = None,
         returned_model_omitted: Optional[bool] = None,
+        patch_encoding: Optional[dict] = None,
     ) -> None:
         ...
 
@@ -263,10 +265,14 @@ def _evaluate_rule(
     block_above: Optional[float] = None,
     namer: Optional[Callable[[], NamingResult]] = None,
     kind: Optional[str] = None,
+    patch_encoding: Optional[dict] = None,
 ) -> CheckOutcome:
     """`question`, `block_above`, `namer` and `kind` are for `intent --kind plan` only; left None, the rule runs as before (its own question, the
-    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key)."""
+    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key). `patch_encoding` is the metrics of a golden edit encoding
+    (delivered intent only); it is logged as one key, and only when set."""
     tag = {} if kind is None else {"kind": kind}
+    if patch_encoding is not None:
+        tag["patch_encoding"] = patch_encoding
 
     def record(**row) -> None:
         log.record_action(**row, **tag)
@@ -579,6 +585,8 @@ def run_intent_check(
             namer=lambda: name_refused_requirement(classifier=classifier, model=model, owner=owner_messages, asks=asks_text, text=plan_text),
             kind="plan",
         )
+    # The gate's oversized golden JSONL hunk, re-expressed as exact edits. Only the delivered text is encoded; the owner and asks text is not.
+    diff_stat, patch_encoding = encode_delivered(diff_stat)
     combined = (
         f"OWNER MESSAGES:\n{owner_messages}\n\n"
         f"ASKS / INTENT CHECKLIST:\n{asks_text}\n\n"
@@ -597,6 +605,7 @@ def run_intent_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="intent",
+        patch_encoding=patch_encoding,
     )
 
 
