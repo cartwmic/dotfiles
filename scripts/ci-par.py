@@ -22,7 +22,7 @@ usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold 
 SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one per CPU at a time, run from the current directory (the repo
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
-A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE`, heaviest first, in that same
+A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE` (a CLASS_SPLIT file: one job per group of its classes, `SUITE:FILE#A+B`), heaviest first, in that same
 suite pool: its files share the pool's CPUs, and no second pool starts. Its counts are summed under the directory, and it prints its elapsed
 time from its first file to its last. A file its listing finds and no job runs, a spec named twice, or a file that runs a different number of
 tests from its listing fails the run. A class or module setup skip leaves its tests unrun and fails that check.
@@ -127,7 +127,7 @@ MEASURED_SECONDS = {
 
 
 # Per-class case seconds for the two CLASS_SPLIT files, from the four-CPU step-a receipt (721279c2d207, kgate job 20261214T195647Z-3a844a; the
-# sum of each class's case durations). These weights only set the order of the class jobs. A class it does not list counts as the mean of those it lists.
+# sum of each class's case durations). These weights set the order of the class jobs and how their classes are packed into groups (change_path_jobs). A class it does not list counts as the mean of those it lists.
 MEASURED_CLASS_SECONDS = {
     "test_t3_workflows.T3WorkflowsTests": 130.524,
     "test_vouch_workflow.VouchSecondRead": 73.773,
@@ -161,15 +161,33 @@ PUBLIC_FIXTURE_IDS = (
 )
 
 
-CLASS_SPLIT = ("test_vouch_workflow.py", "test_t3_workflows.py")   # change path: each of these files is one job per class, so no one job runs longer than its class
+CLASS_SPLIT = ("test_vouch_workflow.py", "test_t3_workflows.py")   # each of these files runs as one job per group of its classes (change_path_jobs): one job per group, packed first-fit so no group's table weight exceeds the heaviest class weight; classes keep their listing order; each group's process pays its cold setup once
+
+
+def pack_class_groups(weights, cap):
+    """First-fit decreasing over one CLASS_SPLIT file's classes. weights is [(weight, listing index)]. Each class, heaviest first (a tie goes to the
+    earlier class in the listing), joins the first group whose total stays at most cap, else opens a new group, so a class heavier than cap has a
+    group of its own. Returns the groups as lists of listing indexes, each in listing order."""
+    groups = []   # [total weight, [listing index, ...]]
+    for w, n in sorted(weights, key=lambda c: (-c[0], c[1])):
+        group = next((g for g in groups if g[0] + w <= cap), None)
+        if group is None:
+            group = [0.0, []]
+            groups.append(group)
+        group[0] += w
+        group[1].append(n)
+    return [sorted(members) for _, members in groups]
 
 
 def change_path_jobs(d, files):
-    """The change path's jobs, heaviest first: one per file, or for a CLASS_SPLIT file one per class (the owner part of each id). A file job weighs
-    MEASURED_SECONDS, a class job MEASURED_CLASS_SECONDS (unlisted: the mean of its table). Returns {SUITE:FILE or SUITE:FILE#Class: [ids]}; every listed id is in exactly one job."""
+    """The change path's jobs, heaviest first: one per file, or for a CLASS_SPLIT file one per group of its classes, SUITE:FILE#A+B. The classes are
+    packed by pack_class_groups under the heaviest class weight, and each group keeps its classes in listing order, so the group's one process pays
+    the cold setup once. A file job weighs MEASURED_SECONDS, a group the sum of its MEASURED_CLASS_SECONDS (unlisted: the mean of its table).
+    Returns {SUITE:FILE or SUITE:FILE#A+B: [ids]}; every listed id is in exactly one job."""
     seconds = MEASURED_SECONDS[d]
     mean = sum(seconds.values()) / len(seconds)
     class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
+    cap = max(MEASURED_CLASS_SECONDS.values())
     weighed = []   # (weight, name, ids)
     for spec in module_specs(d):
         f = spec.split(":", 1)[1]
@@ -177,11 +195,15 @@ def change_path_jobs(d, files):
         if f not in CLASS_SPLIT:
             weighed.append((seconds.get(f, mean), spec, ids))
             continue
-        owners = {}
+        owners = {}   # class -> its ids; the classes are in listing order, as discover lists them
         for t in ids:
             owners.setdefault(t.rsplit(".", 1)[0], []).append(t)
-        for owner, owner_ids in owners.items():
-            weighed.append((MEASURED_CLASS_SECONDS.get(owner, class_mean), f"{spec}#{owner.split('.', 1)[-1]}", owner_ids))
+        names = list(owners)
+        cls_weight = [MEASURED_CLASS_SECONDS.get(c, class_mean) for c in names]
+        for members in pack_class_groups([(w, n) for n, w in enumerate(cls_weight)], cap):
+            group = [names[n] for n in members]
+            label = "+".join(c.split(".", 1)[-1] for c in group)
+            weighed.append((sum(cls_weight[n] for n in members), f"{spec}#{label}", [t for c in group for t in owners[c]]))
     return {name: ids for _, name, ids in sorted(weighed, key=lambda w: (-w[0], w[1]))}
 
 
@@ -328,7 +350,7 @@ def main():
         if spec in MEASURED_SECONDS:
             if change:
                 measured[spec] = list(change_idfiles)
-            else:   # full mode: one listing, made before the jobs are cut (a whole-class job needs its ids); CLASS_SPLIT files run one job per class, the others stay one job per file
+            else:   # full mode: one listing, made before the jobs are cut (a whole-class job needs its ids); CLASS_SPLIT files run one job per class group, the others stay one job per file
                 try:
                     full_expect[spec] = module_ids(spec)
                 except RuntimeError as e:
@@ -513,7 +535,7 @@ def main():
     for d in measured:   # the measured suite's own time, whatever its place in the pool: its first file's start to its last file's end
         if d in spans:
             ran, skipped = totals[d]
-            files_n = len({s.split("#", 1)[0] for s in measured[d]})   # files, and the jobs they were cut into (a CLASS_SPLIT file is one job per class)
+            files_n = len({s.split("#", 1)[0] for s in measured[d]})   # files, and the jobs they were cut into (a CLASS_SPLIT file is one job per class group)
             print(f"{d}: elapsed {spans[d][1] - spans[d][0]:.1f}s from its first file to its last ({files_n} files, {len(measured[d])} jobs, heaviest first, in the suite pool); "
                   f"tests {ran}, skips {skipped}")
     failed = len(failures) + sum(1 for _, rc, _, _, _ in results if rc) + (1 if reconcile else 0)
