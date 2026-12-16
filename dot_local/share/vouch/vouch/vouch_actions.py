@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from vouch import vouch_rules as d
 from vouch.vouch_rules import LedgerError, LowerRefused, Record, SelfVouch, Usage, VouchError, WaiveRefused
@@ -197,29 +197,50 @@ def answer_sha(row: AskRow) -> str:
 
 # An answer word that starts with one of these is a refusal, even when it names the SHA-256 ("No, do not waive <sha>").
 NEGATIVE_KEYS = ("no", "reject", "deny", "stop", "hold", "cancel")
+# The answer word that names the SHA-256 must start with one of these. A decline worded any other way ("Do not waive <sha>", "Keep the
+# findings blocking on <sha>") then fails closed.
+AFFIRMATIVE_KEYS = ("waive", "yes", "accept", "approve")
+
+
+def _first_key(word: Any) -> str:
+    """The first word of `word`, lower-cased with punctuation around it removed; "" for none."""
+    tokens = word.split() if isinstance(word, str) else []
+    return tokens[0].strip(".,:;!?()[]\"'`*_-").lower() if tokens else ""
+
+
+def _choices(row: AskRow) -> List[Tuple[Any, str]]:
+    """The owner's own choices, each as (its head, its text): the option he picked (head its title, or the option when it is a string; text
+    its title and consequence), his Other text and his answer. The head is what he chose; the text is what it names."""
+    choices: List[Tuple[Any, str]] = []
+    options = row.options or []
+    if row.answer_choice is not None and 1 <= row.answer_choice <= len(options):
+        picked = options[row.answer_choice - 1]
+        if isinstance(picked, str):
+            choices.append((picked, picked))
+        elif isinstance(picked, dict):
+            choices.append((picked.get("title"), "\n".join(picked[k] for k in ("title", "consequence") if isinstance(picked.get(k), str))))
+    choices.extend((value, value) for value in (row.answer_other, row.answer) if isinstance(value, str))
+    return choices
 
 
 def negative_answer(row: AskRow) -> bool:
     """True when the owner's choice is a refusal: the picked option's title (or the option, when it is a string), his Other text or his answer
-    has a first word, lower-cased with punctuation around it removed, in NEGATIVE_KEYS. The picked option's consequence is not read: it
-    describes what follows ("No further checks run") and is not his choice."""
-    words: List[Any] = [row.answer_other, row.answer]
-    options = row.options or []
-    if row.answer_choice is not None and 1 <= row.answer_choice <= len(options):
-        picked = options[row.answer_choice - 1]
-        words.append(picked if isinstance(picked, str) else picked.get("title") if isinstance(picked, dict) else None)
-    for word in words:
-        tokens = word.split() if isinstance(word, str) else []
-        if tokens and tokens[0].strip(".,:;!?()[]\"'`*_-").lower() in NEGATIVE_KEYS:
-            return True
-    return False
+    has a first word in NEGATIVE_KEYS. The picked option's consequence is not read: it describes what follows ("No further checks run") and is
+    not his choice."""
+    return any(_first_key(head) in NEGATIVE_KEYS for head, _ in _choices(row))
 
 
 def sha_named(row: AskRow, sha: str) -> bool:
     """True when the full SHA-256 of the file is in the owner's answer itself: the option he picked (its title or consequence), his Other
-    text, or his answer (`answer_words`). The question, summary or an option he did not pick naming it is not enough: a "no" to a question
-    that names the SHA must not waive the file."""
-    return any(sha in word for word in answer_words(row))
+    text, or his answer. The question, summary or an option he did not pick naming it is not enough: a "no" to a question that names the
+    SHA must not waive the file."""
+    return any(sha in text for _, text in _choices(row))
+
+
+def affirmed(row: AskRow, sha: str) -> bool:
+    """True when a choice of the owner's that names the SHA-256 starts with a word in AFFIRMATIVE_KEYS: the picked option's title, his Other
+    text or his answer. A picked "Do not waive <sha>" or "Keep the findings blocking on <sha>" is not a waiver."""
+    return any(sha in text and _first_key(head) in AFFIRMATIVE_KEYS for head, text in _choices(row))
 
 
 def _ask_or_none(ports: Ports, decision: str) -> Optional[AskRow]:
@@ -232,7 +253,8 @@ def _ask_or_none(ports: Ports, decision: str) -> Optional[AskRow]:
 def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> Record:
     """Record the owner's waiver of this file's failed checks: one `waive` record, appended to the file's vouch records. Every failed check
     stays where it is. Refused, and nothing written, unless `by` is `owner` and not a writer of the bytes, the file is at level sign-off with
-    every check run on these bytes, and the ask `decision` holds Michael's own answer that names the file's full SHA-256."""
+    every check run on these bytes, and the ask `decision` holds Michael's own answer, not a refusal, whose
+    affirmative choice (starting waive, yes, accept or approve) names the file's full SHA-256."""
     if by != "owner":
         raise WaiveRefused(f"{path}: only the owner can waive a failed check (--by owner), not {by.strip() or 'nobody'}", "by")
     if decision.strip() == "":
@@ -264,6 +286,8 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
         raise WaiveRefused(f"{path}: the owner's answer to ask {decision.strip()} is a refusal (it starts with one of: {', '.join(NEGATIVE_KEYS)})", "negative-answer")
     if not sha_named(row, fp):
         raise WaiveRefused(f"{path}: ask {decision.strip()} does not name this file's SHA-256 ({fp}) in the owner's answer; the option he picks, or his own words, must name it", "sha-not-named")
+    if not affirmed(row, fp):
+        raise WaiveRefused(f"{path}: the owner's answer to ask {decision.strip()} that names this file's SHA-256 does not start with one of: {', '.join(AFFIRMATIVE_KEYS)}", "not-affirmative")
     record: Record = {"t": "waive", "fp": fp, "decision": decision.strip(), "reason": reason.strip(), "answer_sha": answer_sha(row),
                       "by": "owner", "at": ports.clock.now()}
     ports.store.append(record)
@@ -286,7 +310,7 @@ def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], f
         row = _ask_or_none(ports, str(waive.get("decision", "")))
     except LedgerError:
         return None
-    if row is None or owner_answer_fault(row) is not None or negative_answer(row) or not sha_named(row, fp):
+    if row is None or owner_answer_fault(row) is not None or negative_answer(row) or not affirmed(row, fp):
         return None
     return waive if answer_sha(row) == waive.get("answer_sha") else None
 

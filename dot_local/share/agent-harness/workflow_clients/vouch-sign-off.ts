@@ -8,7 +8,7 @@ type RunCommand = (bin: string, args: string[], opts: { timeout: number }) => Pr
 
 /** What the owner's waiver looks like in a refusal: the command, and the rule that the same intent file stays. */
 export function waiveHint(): string {
-  return 'If the owner waived the findings, run vouch waive FILE --by owner --decision <ask-id> --reason "..." (the option the owner picked, or his own words, must name the file\'s SHA-256) and keep the same ownerIntentFile; do not switch to inline ownerIntent.';
+  return 'If the owner waived the findings, run vouch waive FILE --by owner --decision <ask-id> --reason "..." (the option the owner picked, or his own words, must name the file\'s SHA-256 and start with Waive or Yes) and keep the same ownerIntentFile; do not switch to inline ownerIntent.';
 }
 
 export interface VouchVerify {

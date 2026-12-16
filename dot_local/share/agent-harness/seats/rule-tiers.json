@@ -871,7 +871,7 @@
    "id": "S-LEAD-12",
    "file": "seats/lead.md",
    "kind": "item",
-   "text_sha256": "46af3a293515126df5f1120f3e1464c6efd411966abf1a0dddffde0560d5764f",
+   "text_sha256": "0a947dc7057d55dac7eec548f6c53b6b8699966b52154e3f647a15409820bf32",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
