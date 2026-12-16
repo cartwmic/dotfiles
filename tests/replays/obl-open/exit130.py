@@ -64,7 +64,9 @@ def card_row(t):
 
 def card_title(t):
     need(t.file("question.json").exists(), "card-question")
-    return str(json.loads(t.file("question.json").read_text()).get("title") or "")
+    # The title sits under "request", as open-items reads it. name and runId stay at the top level.
+    request = json.loads(t.file("question.json").read_text()).get("request") or {}
+    return str(request.get("title") or "")
 
 
 def card_lines(t, marker):
@@ -110,7 +112,7 @@ def journey(case, s, ev):
               notify_failures=row.get("notifyFailures"), card_notice_failures=row.get("cardNoticeFailures"),
               readback=card.get("readback"), outcome=card.get("outcome"), title_prefixed=prefixed,
               stderr130=bool(row.get("stderr130")),
-              flag_set=("bf-card" in (t1.saved.get("liveness") or {})) and ("bf-card" in (t2.saved.get("liveness") or {})))
+              flag_set=("ledger:bf-card" in (t1.saved.get("liveness") or {})) and ("ledger:bf-card" in (t2.saved.get("liveness") or {})))
     need(ev["flag_set"], "flag-cleared")
 
     if case == "delivered":
@@ -152,14 +154,20 @@ def journey(case, s, ev):
         read_marker(s, s.main_real, marker)
         ev["marker_found"] = "main"
 
-    # Later scan: no read-back, no resend, and every count is zero. The record keeps its state.
+    # Later scan: no read-back, no resend, no new card send (no delivery row, no fresh card marker), and every count is zero.
+    # The record keeps its state.
     readback_rows = len(rws(t1, "watchdog-readback", kind="watchdog-alert")) + len(rws(t2, "watchdog-readback", kind="watchdog-alert"))
     resends = sum(marker in text for text in t2.texts)
+    card_rows = len(rws(t2, "watchdog-delivery", kind="watchdog-alert"))
+    fresh_texts = sum("wd-watchdog-alert-" in text for text in t2.texts)
     need(readback_rows == 0, "readback-row")
     need(resends == 0 and card_lines(t2, marker) == [], "resend")
+    need(card_rows == 0, "later-card-row")
+    need(fresh_texts == 0, "later-card-text")
     need(zero_scan(t2), "later-scan-counts")
     need(st_at(t2, marker) == card["outcome"], "later-state")
-    ev.update(later_readback_rows=readback_rows, later_resends=resends, later_scan_zero=True)
+    ev.update(later_readback_rows=readback_rows, later_resends=resends, later_card_rows=card_rows,
+              later_fresh_card_texts=fresh_texts, later_scan_zero=True)
 
 
 def run_case(case, root, port, main):
