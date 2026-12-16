@@ -14,11 +14,19 @@ sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
 
 from agent_check.domain import models as m  # noqa: E402
 
-ALLOWED = list(m.GOLDEN_EDIT_PATHS)
+# The contract's literal values (agent_check/CONTRACT.md, "Golden edit encoding (delivered intent)"), typed here and not read
+# from models.py: a changed or misspelled production constant must make these tests fail.
+ALLOWED = [
+    "home/.local/share/chezmoi/.chezmoiignore",
+    "other/.chezmoiignore",
+    "home/.local/share/chezmoi/dot_local/share/agent-harness/seats/seats.json",
+    "other/dot_local/share/agent-harness/seats/seats.json",
+]
+GOLDEN_PATH = "tests/golden-effects/work-mac.jsonl"
+MIN = 250_000
 OTHER = "docs/other.md"
 TOKEN = "0" * 24
 STATS = "2 files changed, 3 insertions(+), 1 deletion(-)"
-MIN = m.GOLDEN_MIN_PATCH_BYTES
 BIG_PAD = "p" * 100_000
 FILLER_HEAD = ["diff --git a/docs/filler.md b/docs/filler.md", "new file mode 100644", "--- /dev/null", "+++ b/docs/filler.md", "@@ -0,0 +1,1 @@"]
 
@@ -72,11 +80,11 @@ def golden_section(olds, news, *, index_a=None, extra=(), hunk=None):
     a = index_a or git_blob_sha1(blob_bytes(olds))[:12]
     b = git_blob_sha1(blob_bytes(news))[:12]
     return [
-        m.GOLDEN_SECTION_LINE,
+        f"diff --git a/{GOLDEN_PATH} b/{GOLDEN_PATH}",
         *extra,
         f"index {a}..{b} 100644",
-        f"--- a/{m.GOLDEN_PATH}",
-        f"+++ b/{m.GOLDEN_PATH}",
+        f"--- a/{GOLDEN_PATH}",
+        f"+++ b/{GOLDEN_PATH}",
         hunk or f"@@ -1,{len(olds)} +1,{len(news)} @@",
         *["-" + line for line in olds],
         *["+" + line for line in news],
