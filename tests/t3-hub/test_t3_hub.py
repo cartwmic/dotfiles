@@ -4,6 +4,7 @@ Everything runs through chezmoi against the real source with a minimal personal 
 chezmoi and jq but no 1Password and no network to the hub. settings.live-shape.json is a copy of the real
 ~/.t3/userdata/settings.json (three instances, no trailing newline).
 """
+import atexit
 import copy
 import difflib
 import json
@@ -20,6 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
@@ -1362,18 +1364,31 @@ def fleet_env(profile):
     return env
 
 
+_FLEET_ENVS = {}  # profile -> cached read-only fleet_env(profile)
 _FLEET_OUT = {}  # (profile, args) -> chezmoi's stdout in a fleet_env(profile) home
+
+
+def _fleet_env_cached(profile):
+    if profile not in _FLEET_ENVS:
+        env = fleet_env(profile)
+        atexit.register(env.close)
+        _FLEET_ENVS[profile] = env
+    return _FLEET_ENVS[profile]
 
 
 def fleet_chezmoi(profile, *args):
     """`chezmoi ARGS` in a fleet_env(profile) home, run once however many tests ask for the same call (the source, the config and the home are the same each time).
     An argument that starts with "~/" names a file in that home."""
     if (profile, args) not in _FLEET_OUT:
-        env = fleet_env(profile)
-        try:
+        if old_suite.OLD:
+            env = fleet_env(profile)
+            try:
+                _FLEET_OUT[(profile, args)] = env.chezmoi(*[str(env.home / a[2:]) if a.startswith("~/") else a for a in args])
+            finally:
+                env.close()
+        else:
+            env = _fleet_env_cached(profile)
             _FLEET_OUT[(profile, args)] = env.chezmoi(*[str(env.home / a[2:]) if a.startswith("~/") else a for a in args])
-        finally:
-            env.close()
     return _FLEET_OUT[(profile, args)]
 
 
@@ -1866,14 +1881,43 @@ class HindsightSkillLinkTest(unittest.TestCase):
 
     LINKS = (".claude/skills", ".agents/skills", ".codex/skills", ".pi/agent/skills", ".gemini/config/skills")
     SKILL = ".local/share/agent-harness/canonical/skills/hindsight-memory"
+    SCRIPT_20 = "run_onchange_after_20_apply_harness_config.sh.tmpl"
+    SKILLS_DIR = "dot_local/share/agent-harness/canonical/skills"
+
+    @staticmethod
+    def _hash_line(src, profile, cfg_path, home, tpl):
+        cfg_path.write_text("data:\n  profile: %s\n" % profile)
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg_path), "--config-format", "yaml",
+                            "--destination", str(home), "execute-template"],
+                           input=tpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
+        assert r.returncode == 0, r.stderr
+        lines = [l for l in r.stdout.splitlines() if l.startswith("# canonical/skills:")]
+        assert len(lines) == 1, r.stdout
+        return lines[0]
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        cls._tmp = Path(tempfile.mkdtemp(prefix="hindsight-skill-link-"))
+        cls.addClassCleanup(shutil.rmtree, cls._tmp, True)
+        cls._tpl = (REPO / cls.SCRIPT_20).read_text()
+        cls._home = cls._tmp / "home"
+        cls._home.mkdir()
+        cls._base = cls._tmp / "base"
+        shutil.copytree(source_slice.source_for(cls._tpl), cls._base, symlinks=True)
+        cls._personal_hash = cls._hash_line(cls._base, "personal", cls._tmp / "c.yaml", cls._home, cls._tpl)
 
     def test_one_apply_and_the_link_step_link_the_rendered_skill_in_every_harness(self):
         env = fleet_env("personal")
         try:
             (env.home / self.SKILL).parent.mkdir(parents=True)  # a scoped apply makes the folder itself, not its parents
-            env.chezmoi("apply", str(env.home / self.SKILL))
             (env.home / ".local/share/agent-harness/canonical/mcp").mkdir(parents=True)
-            env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"))  # the file that turns the Antigravity link step on
+            if old_suite.OLD:
+                env.chezmoi("apply", str(env.home / self.SKILL))
+                env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"))  # the file that turns the Antigravity link step on
+            else:
+                env.chezmoi("apply", str(env.home / self.SKILL), str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"))  # the file that turns the Antigravity link step on
             shutil.rmtree(env.home / ".claude/skills/hindsight-memory")  # fleet_env installs a stand-in for every kept skill; this test wants the link
             self.assertTrue((env.home / self.SKILL / "SKILL.md").is_file())
             self.assertFalse((env.home / self.SKILL / "SKILL.md.tmpl").exists())
@@ -1890,24 +1934,20 @@ class HindsightSkillLinkTest(unittest.TestCase):
     def test_adding_a_skill_template_alone_changes_script_20s_hash_list(self):
         """Render script 20 from scratch source trees that differ only by one skill: the rendered `# canonical/skills:` line must change.
         A skill that is only a template must trigger the script that links it, the same as a plain SKILL.md skill does."""
-        tpl = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
-        skills = "dot_local/share/agent-harness/canonical/skills"
+        tpl = (REPO / self.SCRIPT_20).read_text() if old_suite.OLD else self._tpl
+        skills = self.SKILLS_DIR
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "c.yaml").write_text("data:\n  profile: personal\n")
-            home = tmp / "home"
-            home.mkdir()
-            base = tmp / "base"
-            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
-
-            def hash_line(src):
-                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(tmp / "c.yaml"), "--config-format", "yaml",
-                                    "--destination", str(home), "execute-template"],
-                                   input=tpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                lines = [l for l in r.stdout.splitlines() if l.startswith("# canonical/skills:")]
-                self.assertEqual(len(lines), 1, r.stdout)
-                return lines[0]
+            if old_suite.OLD:
+                home = tmp / "home"
+                home.mkdir()
+                base = tmp / "base"
+                shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+                cfg = tmp / "c.yaml"
+                before = self._hash_line(base, "personal", cfg, home, tpl)
+            else:
+                home, base, cfg = self._home, self._base, tmp / "c.yaml"
+                before = self._personal_hash
 
             def variant(name, edit):
                 dest = tmp / name
@@ -1926,11 +1966,10 @@ class HindsightSkillLinkTest(unittest.TestCase):
                 (root / "zz-probe").mkdir()
                 (root / "zz-probe/SKILL.md").write_text("---\nname: zz-probe\ndescription: probe\n---\n")
 
-            before = hash_line(base)
             self.assertTrue((base / skills / "hindsight-memory/SKILL.md.tmpl").is_file())
-            added = hash_line(variant("added", add_template_skill))
-            dropped = hash_line(variant("dropped", drop_template_skill))
-            plain = hash_line(variant("plain", add_plain_skill))
+            added = self._hash_line(variant("added", add_template_skill), "personal", cfg, home, tpl)
+            dropped = self._hash_line(variant("dropped", drop_template_skill), "personal", cfg, home, tpl)
+            plain = self._hash_line(variant("plain", add_plain_skill), "personal", cfg, home, tpl)
             self.assertNotEqual(before, added)  # a templated skill alone changes the hash
             self.assertNotEqual(before, dropped)  # so does removing one
             self.assertNotEqual(before, plain)  # a plain skill still counts
@@ -1938,32 +1977,26 @@ class HindsightSkillLinkTest(unittest.TestCase):
     def test_script_20_hashes_main_inbox_for_personal_only(self):
         """main-inbox is personal only (the skills loop in script 20, and .chezmoitemplates/fleet_seat). A work render must hash the same list
         with the skill or without it; a personal render must hash a list that has it."""
-        tpl = (REPO / "run_onchange_after_20_apply_harness_config.sh.tmpl").read_text()
-        skills = "dot_local/share/agent-harness/canonical/skills"
+        tpl = (REPO / self.SCRIPT_20).read_text() if old_suite.OLD else self._tpl
+        skills = self.SKILLS_DIR
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            home = tmp / "home"
-            home.mkdir()
-            base = tmp / "base"
-            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            if old_suite.OLD:
+                home = tmp / "home"
+                home.mkdir()
+                base = tmp / "base"
+                shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            else:
+                home, base = self._home, self._base
             self.assertTrue((base / skills / "main-inbox/SKILL.md").is_file())
             without = tmp / "without"
             shutil.copytree(base, without, symlinks=True)
             shutil.rmtree(without / skills / "main-inbox")
-
-            def hash_line(src, profile):
-                (tmp / "c.yaml").write_text("data:\n  profile: %s\n" % profile)
-                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(tmp / "c.yaml"), "--config-format", "yaml",
-                                    "--destination", str(home), "execute-template"],
-                                   input=tpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                lines = [l for l in r.stdout.splitlines() if l.startswith("# canonical/skills:")]
-                self.assertEqual(len(lines), 1, r.stdout)
-                return lines[0]
-
-            work = hash_line(base, "axon-work-computer")
-            self.assertEqual(work, hash_line(without, "axon-work-computer"))  # the work render does not list main-inbox
-            self.assertNotEqual(hash_line(base, "personal"), work)  # the personal render lists it
+            cfg = tmp / "c.yaml"
+            work = self._hash_line(base, "axon-work-computer", cfg, home, tpl)
+            self.assertEqual(work, self._hash_line(without, "axon-work-computer", cfg, home, tpl))  # the work render does not list main-inbox
+            personal = self._hash_line(base, "personal", cfg, home, tpl) if old_suite.OLD else self._personal_hash
+            self.assertNotEqual(personal, work)  # the personal render lists it
 
 
 # --- the homelab chat seat: instance, settings file, MCP file, and the hook command's fail-closed shape (the hook's own rules are tests/homelab-chat) ---
@@ -2064,11 +2097,22 @@ def scratch_source(**flags):
     if key not in _SCRATCH:
         tmp = Path(tempfile.mkdtemp()) / "src"
         unittest.addModuleCleanup(_forget_scratch, key, tmp.parent)
-        shutil.copytree(REPO, tmp, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == REPO])
+        if old_suite.OLD:
+            shutil.copytree(REPO, tmp, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == REPO])
+        else:
+            settings_tpl = (REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text(encoding="utf-8")
+            client_tpl = (REPO / "dot_t3/private_userdata/modify_client-settings.json.tmpl").read_text(encoding="utf-8")
+            base_slice = source_slice.source_for(
+                settings_tpl,
+                client_tpl,
+                keep=("dot_t3/private_userdata/modify_private_settings.json.tmpl", "dot_t3/private_userdata/modify_client-settings.json.tmpl"),
+            )
+            shutil.copytree(base_slice, tmp, symlinks=True)
         policy = tmp / "dot_local/share/agent-harness/seats/seats.json"
         data = json.loads(policy.read_text(encoding="utf-8"))
         for harness, on in flags.items():
             data["t3_adapters"][harness]["enabled"] = on
+        policy.unlink(missing_ok=True)
         policy.write_text(json.dumps(data, indent=2), encoding="utf-8")
         _SCRATCH[key] = tmp
     return _SCRATCH[key]
@@ -2076,7 +2120,10 @@ def scratch_source(**flags):
 
 def _forget_scratch(key, root):
     """Module cleanup: drop the cached copy for `key` and remove its directory, so no caller is handed a deleted path."""
-    _SCRATCH.pop(key, None)
+    src = str(_SCRATCH.pop(key, ""))
+    if src:
+        for k in [k for k in _RENDER_TEMPLATE_CACHE if k[0] == src]:
+            _RENDER_TEMPLATE_CACHE.pop(k, None)
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2282,9 +2329,13 @@ class SeatInstanceFlagTest(unittest.TestCase):
         # Resolution is read against the flags-on policy copy, so codex's dedicated routes are live there (the shipped policy has codex off,
         # where they are unrouteable: checked below). A codex seat not in its seats list has no route on either.
         enabled_policy = scratch_source(**{h: True for h in adapters}) / "dot_local/share/agent-harness/seats/seats.json"
-        resolved = self.harness_of([iid for _, iid, _ in cases] + [f"seat-{s}" for s in self.SEATS] + ["antigravity", "pi", "codex"], policy=enabled_policy)
         unlisted = [f"seat-{s}-codex" for s in self.SEATS if s not in block["codex"]["seats"]]
-        self.assertEqual(list(self.harness_of(unlisted, policy=enabled_policy).values()), [None] * len(unlisted))
+        if old_suite.OLD:
+            resolved = self.harness_of([iid for _, iid, _ in cases] + [f"seat-{s}" for s in self.SEATS] + ["antigravity", "pi", "codex"], policy=enabled_policy)
+            self.assertEqual(list(self.harness_of(unlisted, policy=enabled_policy).values()), [None] * len(unlisted))
+        else:
+            resolved = self.harness_of([iid for _, iid, _ in cases] + [f"seat-{s}" for s in self.SEATS] + ["antigravity", "pi", "codex"] + unlisted, policy=enabled_policy)
+            self.assertEqual([resolved[iid] for iid in unlisted], [None] * len(unlisted))
         self.assertEqual(list(self.harness_of(["seat-lead-codex", "seat-builder-codex"]).values()), [None, None], "codex is off in the shipped policy")
         for harness, iid, seat in cases:
             with self.subTest(instance=iid):
@@ -2312,9 +2363,15 @@ class SeatInstanceFlagTest(unittest.TestCase):
                 self.assertNotIn("T3_SEAT", json.dumps(want.get(hand_made, {})))
 
 
+_RENDER_TEMPLATE_CACHE = {}
+
+
 def render_template(source, name, profile="personal", os_name="linux", container=False):
     """The T3 template `name` (under dot_t3/private_userdata) rendered from `source` for one profile, OS and container switch. The scratch
     config holds only the data each mode needs, and every render shares one fixed home, so a render depends on the source alone."""
+    key = (str(source), name, profile, os_name, container)
+    if not old_suite.OLD and key in _RENDER_TEMPLATE_CACHE:
+        return _RENDER_TEMPLATE_CACHE[key]
     home = Path(tempfile.gettempdir()) / "run3-gate-home"
     home.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -2322,11 +2379,14 @@ def render_template(source, name, profile="personal", os_name="linux", container
         extra = "  container:\n    enabled: true\n" if container else ""
         cfg.write_text("data:\n  profile: %s\n%s  hub:\n    enabled: false\n" % (profile, extra))
         tpl = (Path(source) / "dot_t3/private_userdata" / name).read_text()
-        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+        src = source_slice.source_for(tpl) if (Path(source) == REPO and not old_suite.OLD) else source
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                             "--destination", str(home), "execute-template", "--override-data",
                             json.dumps({"chezmoi": {"os": os_name}})],
                            input=tpl, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
         assert r.returncode == 0, r.stderr
+        if not old_suite.OLD:
+            _RENDER_TEMPLATE_CACHE[key] = r.stdout
         return r.stdout
 
 
@@ -2402,9 +2462,9 @@ class PickerHidingTest(unittest.TestCase):
         drivers = [h for h, e in block.items() if e["driver"] is not None]
         self.assertTrue(drivers, "no harness with a driver: the test would pass vacuously")
         for harness in drivers:
+            script = render_template(scratch_source(**{harness: True}), self.CLIENT)
             for text in ("", " \n\t\n"):
                 with self.subTest(harness=harness, text=repr(text)):
-                    script = render_template(scratch_source(**{harness: True}), self.CLIENT)
                     prefs = json.loads(run_modify(script, text))["providerModelPreferences"]
                     wanted = listed_seats(block, harness, self.SEATS)
                     for seat in self.SEATS:

@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "t3-hub"))
 sys.path.insert(0, str(ROOT / "tests" / "support"))
 import test_codex_seat_instances as hub  # noqa: E402  (flip_codex: the one flag flip; it asserts that no other byte changed)
+import old_suite  # noqa: E402
+import source_slice  # noqa: E402
 import source_tree  # noqa: E402
 
 # Every seat-owned path name. codex-capabilities.json has no codex-seat prefix, so it is listed by name. The hook adapter and the mapper have
@@ -45,7 +47,24 @@ def forced_source():
     return source_tree.source_for(hub.flip_codex(scratch / "tree"))
 
 
-def _chezmoi(args, profile, os_name, container, stdin=None):
+@functools.cache
+def forced_script_slice():
+    """A minimal slice of forced_source() for execute-template on RUN_SCRIPTS (copies source_slice's dir so it never mutates shared slices)."""
+    if old_suite.OLD:
+        return forced_source()
+    script_texts = [(ROOT / name).read_text() for name in RUN_SCRIPTS]
+    base_slice = source_slice.source_for(*script_texts)
+    scratch = Path(tempfile.mkdtemp(prefix="codex-gate-slice-"))
+    atexit.register(shutil.rmtree, str(scratch), True)
+    dst = scratch / "tree"
+    shutil.copytree(base_slice, dst, symlinks=True)
+    policy_rel = "dot_local/share/agent-harness/seats/seats.json"
+    (dst / policy_rel).unlink(missing_ok=True)
+    shutil.copy2(forced_source() / policy_rel, dst / policy_rel)
+    return dst
+
+
+def _chezmoi(args, profile, os_name, container, stdin=None, source=None):
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         home.mkdir()
@@ -54,7 +73,7 @@ def _chezmoi(args, profile, os_name, container, stdin=None):
         if container:
             text += "  container:\n    enabled: true\n"
         cfg.write_text(text)
-        cmd = ["chezmoi", "--source", str(forced_source()), "--config", str(cfg), "--config-format", "yaml",
+        cmd = ["chezmoi", "--source", str(source or forced_source()), "--config", str(cfg), "--config-format", "yaml",
                "--destination", str(home)] + args + ["--override-data", json.dumps({"chezmoi": {"os": os_name}})]
         return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=300,
                               env=source_tree.chezmoi_env(home))
@@ -68,7 +87,8 @@ def managed(profile, os_name, container):
 
 
 def rendered(name, profile, os_name, container):
-    done = _chezmoi(["execute-template"], profile, os_name, container, stdin=(forced_source() / name).read_text())
+    src = forced_script_slice()
+    done = _chezmoi(["execute-template"], profile, os_name, container, stdin=(src / name).read_text(), source=src)
     if done.returncode:
         raise AssertionError("execute-template %s failed: %s" % (name, done.stderr))
     return done.stdout

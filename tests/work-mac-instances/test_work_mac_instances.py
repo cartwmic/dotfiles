@@ -13,7 +13,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import gitcopy  # noqa: E402
 import golden_effects  # noqa: E402  (records each run of the script when GOLDEN_EFFECTS_DIR is set; tests/support/golden_effects.py)
+import old_suite  # noqa: E402
 golden_effects.install()
 
 HERE = Path(__file__).resolve().parent
@@ -59,7 +61,7 @@ _PROTO = []
 
 
 def prototype():
-    """Build the seed repository, its bare remote and a clone of it once; every test copies them (see make_source)."""
+    """Build the seed repository, its bare remote, clone, coordinator seed and immutable stubs once; every test copies/links them (see make_source)."""
     if _PROTO:
         return _PROTO[0]
     base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
@@ -95,8 +97,25 @@ def prototype():
     git("push", "-q", str(base / "remote.git"), "main", cwd=seed)
     git("clone", "-q", str(base / "remote.git"), str(base / "source"), cwd=base)
     git("config", "maintenance.autoDetach", "false", cwd=base / "source")
+    coord = base / "coordinator"
+    (coord / "src/coordinatord").mkdir(parents=True)
+    (coord / "src/coordinatord/main.ts").write_text("// stub\n")
+    git("init", "-q", cwd=coord)
+    write_exec(coord / "scripts/work-instance-setup.sh", '#!/bin/sh\necho run >> "$HOME/SETUP_RAN"\nexit 1\n')
+    for name, text in STUBS.items():
+        write_exec((base / "faults" if name in FAULT_STUBS else base / "bin") / name, text)
+    for name in ("node", "git", "op"):
+        write_exec(base / "tools" / name, "#!/bin/sh\nexit 0\n")
     _PROTO.append(base)
     return base
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and REAL_CHEZMOI and shutil.which("git"), "needs macOS, chezmoi and git")
@@ -115,10 +134,15 @@ class WorkMacTestCase(unittest.TestCase):
         # they go in their own directory, first on PATH only for a run that sets a STUB_ variable; every other run calls the real tool
         # without one sh start per call.
         self.faults = self.base / "faults"
-        for name, text in STUBS.items():
-            write_exec((self.faults if name in FAULT_STUBS else self.bin) / name, text)
-        for name in ("node", "git", "op"):
-            write_exec(self.tools / name, "#!/bin/sh\nexit 0\n")
+        if old_suite.OLD:
+            for name, text in STUBS.items():
+                write_exec((self.faults if name in FAULT_STUBS else self.bin) / name, text)
+            for name in ("node", "git", "op"):
+                write_exec(self.tools / name, "#!/bin/sh\nexit 0\n")
+        else:
+            proto = prototype()
+            for folder in ("bin", "faults", "tools"):
+                shutil.copytree(proto / folder, self.base / folder, copy_function=_link_or_copy)
         (self.base / "gitconfig").write_text("")
         self.genv = dict(os.environ, GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                          GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
@@ -138,18 +162,26 @@ class WorkMacTestCase(unittest.TestCase):
         """The dotfiles source (a clone of a bare remote that holds one seed commit). Built once per process, then copied for each test: the copy
         is byte for byte what `git init`, `add`, `commit`, `push` and `clone` made, and costs a file copy instead of seven git processes."""
         proto = prototype()
-        shutil.copytree(proto / "remote.git", self.remote, symlinks=True)
+        copytree = (lambda s, d: shutil.copytree(s, d, symlinks=True)) if old_suite.OLD else gitcopy.copytree
+        copytree(proto / "remote.git", self.remote)
         self.source.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(proto / "source", self.source, symlinks=True)
+        copytree(proto / "source", self.source)
         cfg = self.source / ".git/config"
         cfg.write_text(cfg.read_text().replace(str(proto / "remote.git"), str(self.remote)))
 
     def make_coordinator(self, path, git=True, main=True):
+        if git and main and not old_suite.OLD:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            gitcopy.copytree(prototype() / "coordinator", path)
+            return
         (path / "src/coordinatord").mkdir(parents=True)
         if main:
             (path / "src/coordinatord/main.ts").write_text("// stub\n")
         if git:
-            self.git("init", "-q", cwd=path)
+            if old_suite.OLD:
+                self.git("init", "-q", cwd=path)
+            else:
+                gitcopy.init_empty(path)
         # If the coordinator's setup script were ever run, this leaves a trace.
         write_exec(path / "scripts/work-instance-setup.sh", '#!/bin/sh\necho run >> "$HOME/SETUP_RAN"\nexit 1\n')
 
@@ -160,7 +192,13 @@ class WorkMacTestCase(unittest.TestCase):
     def push_upstream(self, name="upstream.txt"):
         other = self.base / "other"
         if not other.exists():
-            self.git("clone", "-q", str(self.remote), str(other), cwd=self.base)
+            if old_suite.OLD:
+                self.git("clone", "-q", str(self.remote), str(other), cwd=self.base)
+            else:
+                proto = prototype()
+                gitcopy.copytree(proto / "source", other)
+                cfg = other / ".git/config"
+                cfg.write_text(cfg.read_text().replace(str(proto / "remote.git"), str(self.remote)))
         (other / name).write_text("new\n")
         self.git("add", "-A", cwd=other)
         self.git("commit", "-q", "-m", "upstream " + name, cwd=other)

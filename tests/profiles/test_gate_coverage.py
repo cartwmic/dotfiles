@@ -11,6 +11,7 @@ For the work profile (axon-work-computer) it checks, with real chezmoi renders a
 
     python3 -m unittest discover -s tests/profiles -v
 """
+import functools
 import json
 import os
 import re
@@ -24,9 +25,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_coverage import PROFILES, managed  # noqa: E402
+import hooks_render  # noqa: E402
+import old_suite  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (test_coverage has put tests/support on the path)
-import hooks_render  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 DOC = REPO / "docs/gate-coverage.md"
@@ -64,6 +66,33 @@ def personal_data(**extra):
     return {"profile": PERSONAL, "hub": {"enabled": False}, **extra}
 
 
+_TEMPLATE_CACHE = {}
+_FILE_CACHE = {}
+_HOME_INDEPENDENT_TARGETS = {
+    ".local/share/agent-harness/hooks/profile": "dot_local/share/agent-harness/hooks/profile.tmpl",
+}
+
+
+@functools.cache
+def _template_uses_home_dir(source):
+    """Fail-closed check: True if `source`, any template it reaches, or a source-tree walk may depend on `.chezmoi.homeDir`."""
+    text = (REPO / source).read_text()
+    files = source_slice.closure(text)
+    if files is None or "homeDir" in text:
+        return True
+    return any("homeDir" in (REPO / rel).read_text(errors="replace") for rel in files)
+
+
+def _render_file(home, target, data):
+    """The rendered contents of a managed file (chezmoi cat), for the given chezmoi data."""
+    if not old_suite.OLD and target in _HOME_INDEPENDENT_TARGETS and not _template_uses_home_dir(_HOME_INDEPENDENT_TARGETS[target]):
+        key = (target, json.dumps(data, sort_keys=True))
+        if key not in _FILE_CACHE:
+            _FILE_CACHE[key] = chezmoi(["cat", str(home / target)], data, home)
+        return _FILE_CACHE[key]
+    return chezmoi(["cat", str(home / target)], data, home)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -74,10 +103,15 @@ class Base(unittest.TestCase):
 
     def render_file(self, target, data):
         """The rendered contents of a managed file (chezmoi cat), for the given chezmoi data."""
-        return chezmoi(["cat", str(self.home / target)], data, self.home)
+        return _render_file(self.home, target, data)
 
     def render_template(self, source, data):
-        return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        if old_suite.OLD:
+            return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        key = (source, json.dumps(data, sort_keys=True), str(self.home) if _template_uses_home_dir(source) else None)
+        if key not in _TEMPLATE_CACHE:
+            _TEMPLATE_CACHE[key] = chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        return _TEMPLATE_CACHE[key]
 
 
 class TableTest(unittest.TestCase):
@@ -142,17 +176,38 @@ CLEAN = ["git status", "ls -la", "gh pr list", "ci-main-status --merge-gate acme
 class WorkHookTest(Base):
     """The real hook, as the work profile renders it: `profile` and `coordinator-instance` from chezmoi, the scripts from the source."""
 
-    def setUp(self):
-        super().setUp()
-        self.hooks = self.home / ".local/share/agent-harness/hooks"
-        self.hooks.mkdir(parents=True)
+    @classmethod
+    def _populate_home(cls, home, with_instance=True):
+        hooks = home / ".local/share/agent-harness/hooks"
+        hooks.mkdir(parents=True)
         for name in ("refuse_pattern_kill.py", "bash_rules.py", "gh_surface.py"):
-            shutil.copy(hooks_render.hooks_dir() / name, self.hooks / name)
-        (self.hooks / "profile").write_text(self.render_file(".local/share/agent-harness/hooks/profile", work_data()))
-        (self.hooks.parent / "coordinator-instance").write_text(self.render_file(".local/share/agent-harness/coordinator-instance", work_data()))
+            shutil.copy(hooks_render.hooks_dir() / name, hooks / name)
+        (hooks / "profile").write_text(_render_file(home, ".local/share/agent-harness/hooks/profile", work_data()))
+        if with_instance:
+            (hooks.parent / "coordinator-instance").write_text(_render_file(home, ".local/share/agent-harness/coordinator-instance", work_data()))
         # the issue rule refuses only where the profile's coordinator checkout holds the claims command, which `issue-open` runs
-        (self.home / "coordinator-work/src/claims").mkdir(parents=True)
-        (self.home / "coordinator-work/src/claims/cli.ts").write_text("// stub\n")
+        (home / "coordinator-work/src/claims").mkdir(parents=True)
+        (home / "coordinator-work/src/claims/cli.ts").write_text("// stub\n")
+        return hooks
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        cls._class_root = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls._class_root, True)
+        cls._class_home = cls._class_root / "home"
+        cls._class_home.mkdir()
+        cls._class_hooks = cls._populate_home(cls._class_home)
+
+    def setUp(self):
+        if old_suite.OLD:
+            super().setUp()
+            self.hooks = self._populate_home(self.home)
+        else:
+            self.root = self._class_root
+            self.home = self._class_home
+            self.hooks = self._class_hooks
 
     def hook(self, command, tool="Bash"):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_PROFILE", "AGENT_HARNESS_CONTAINER", "KUBECONFIG")}
@@ -179,9 +234,13 @@ class WorkHookTest(Base):
     def test_clean_commands_pass(self):
         for command in CLEAN:
             with self.subTest(command=command):
-                self.assertEqual(self.hook(command).returncode, 0, self.hook(command).stderr)
+                r = self.hook(command)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_work_checkout_from_local_data_is_protected_too(self):
+        if not old_suite.OLD:
+            super().setUp()
+            self.hooks = self._populate_home(self.home, with_instance=False)
         (self.hooks.parent / "coordinator-instance").write_text(
             self.render_file(".local/share/agent-harness/coordinator-instance", work_data(instances={"coordinator": {"repo": "/srv/work/coordinator"}})))
         self.assertEqual(self.hook("git -C /srv/work/coordinator commit -m x").returncode, 2)

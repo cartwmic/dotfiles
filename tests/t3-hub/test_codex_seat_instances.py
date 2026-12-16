@@ -12,27 +12,34 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests" / "support"))
+import old_suite  # noqa: E402
+import source_slice  # noqa: E402
+
 POLICY_REL = "dot_local/share/agent-harness/seats/seats.json"
 SEATS = ["lead", "builder", "planner", "reviewer", "scout", "computer"]
 DEDICATED = {"lead", "builder"}
 ADVERTISED = json.loads((REPO / "tests/t3-hub/fixtures/driver-models/codex.json").read_text(encoding="utf-8"))["models"]
 
 
-def flip_codex(root):
+def flip_codex(root, src=REPO):
     """A scratch copy of the source with only t3_adapters.codex.enabled turned on. The edit is one textual span: every other byte of
     seats.json is the shipped byte."""
-    shutil.copytree(REPO, root, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == REPO])
+    src = Path(src)
+    shutil.copytree(src, root, symlinks=True, ignore=lambda d, names: [n for n in names if n in (".git", "tests") and Path(d) == src])
     policy = root / POLICY_REL
     original = policy.read_text(encoding="utf-8")
     block = original.index('"codex": {', original.index('"t3_adapters"'))
     span = original.index('"enabled": false', block)
     assert original[block + len('"codex": {'):span].strip() == "", "enabled must be codex's first key, with nothing before it"
     flipped = original[:span] + '"enabled": true' + original[span + len('"enabled": false'):]
+    policy.unlink(missing_ok=True)
     policy.write_text(flipped, encoding="utf-8")
     assert json.loads(flipped)["t3_adapters"]["codex"]["enabled"] is True
     return root
@@ -83,13 +90,24 @@ class Projection(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
-        cls.on_src = flip_codex(cls.tmp / "on")
+        if old_suite.OLD:
+            off_src = REPO
+            cls.on_src = flip_codex(cls.tmp / "on")
+        else:
+            settings_tpl = (REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text(encoding="utf-8")
+            client_tpl = (REPO / "dot_t3/private_userdata/modify_client-settings.json.tmpl").read_text(encoding="utf-8")
+            off_src = source_slice.source_for(
+                settings_tpl,
+                client_tpl,
+                keep=("dot_t3/private_userdata/modify_private_settings.json.tmpl", "dot_t3/private_userdata/modify_client-settings.json.tmpl"),
+            )
+            cls.on_src = flip_codex(cls.tmp / "on", src=off_src)
         cls.home = cls.tmp / "home"
         cls.home.mkdir()
         cls.on = render(cls.on_src, cls.home, "modify_private_settings.json.tmpl")
-        cls.off = render(REPO, cls.home, "modify_private_settings.json.tmpl")
+        cls.off = render(off_src, cls.home, "modify_private_settings.json.tmpl")
         cls.on_prefs = render(cls.on_src, cls.home, "modify_client-settings.json.tmpl")
-        cls.off_prefs = render(REPO, cls.home, "modify_client-settings.json.tmpl")
+        cls.off_prefs = render(off_src, cls.home, "modify_client-settings.json.tmpl")
 
     def test_flag_on_wants_exactly_the_two_dedicated_instances(self):
         want = want_of(self.on)

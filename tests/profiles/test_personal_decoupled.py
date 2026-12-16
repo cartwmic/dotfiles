@@ -24,6 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_coverage  # noqa: E402,F401  (puts tests/support on the path)
 import hooks_render  # noqa: E402
+import old_suite  # noqa: E402
 import source_slice  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -105,6 +106,20 @@ class Allowlist(unittest.TestCase):
 
 
 class Tripwire(unittest.TestCase):
+    @classmethod
+    def _build_hooks(cls, hooks_dir):
+        shutil.copytree(hooks_render.hooks_dir(PERSONAL), hooks_dir)
+        (hooks_dir / "profile").write_text("personal\n")
+
+    @classmethod
+    def setUpClass(cls):
+        if old_suite.OLD:
+            return
+        cls._hooks_root = Path(tempfile.mkdtemp(prefix="personal-decoupled-hooks-"))
+        cls.addClassCleanup(shutil.rmtree, cls._hooks_root, True)
+        cls._shared_hooks = cls._hooks_root / "hooks"
+        cls._build_hooks(cls._shared_hooks)
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="personal-decoupled-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -123,9 +138,11 @@ class Tripwire(unittest.TestCase):
             (self.bin / name).write_text(trap)
             (self.bin / name).chmod(0o755)
         (self.bin / "agent-refuse").symlink_to(REPO / "dot_local/bin/executable_agent-refuse")
-        self.hooks = self.dir / "hooks"
-        shutil.copytree(hooks_render.hooks_dir(PERSONAL), self.hooks)
-        (self.hooks / "profile").write_text("personal\n")
+        if old_suite.OLD:
+            self.hooks = self.dir / "hooks"
+            self._build_hooks(self.hooks)
+        else:
+            self.hooks = self._shared_hooks
 
     def env(self, **extra):
         env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin, "AGENT_HARNESS_GUARD_LOG": str(self.dir / "guard.jsonl"),

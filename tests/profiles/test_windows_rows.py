@@ -11,11 +11,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from test_coverage import DOC, PROFILES, covers
+from test_coverage import DOC, PROFILES, covers, managed as coverage_managed
+import old_suite  # noqa: E402
 import source_tree  # noqa: E402  (test_coverage has put tests/support on the path)
 
 REPO = Path(__file__).resolve().parents[2]
@@ -140,9 +142,11 @@ class RealTreeTest(unittest.TestCase):
             self.assertTrue("work profile" in reason or other in reason, "row %s must say why the %s profile is left out" % (paths, other))
 
     def test_chezmoi_deploys_nothing_under_windows_on_any_system_or_profile(self):
+        host_os = "darwin" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else None
         for system in SYSTEMS:
             for profile in PROFILES:
-                self.assertEqual(deployed_windows_paths(chezmoi_managed(source_tree.source(), system, profile)), [], (system, profile))
+                paths = coverage_managed(profile) if (not old_suite.OLD and system == host_os) else chezmoi_managed(source_tree.source(), system, profile)
+                self.assertEqual(deployed_windows_paths(paths), [], (system, profile))
 
     def test_the_agent_desktop_linux_row_is_one_row_and_points_at_the_doc(self):
         lines = [l for l in self.text.splitlines() if l.startswith("| `.local/bin/agent-desktop`")]
