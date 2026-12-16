@@ -4,6 +4,7 @@
 Every test calls the real functions with plain values. The patches are built here from strings and hashlib; nothing is read from disk."""
 import hashlib
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -124,6 +125,12 @@ def edit_line(row, j, new, *, pair=True):
     return f"{text} old={old_token(path)} new={new}" if pair else text
 
 
+EDIT_LINE = re.compile(
+    r'EDIT row=(\d+) test=("(?:[^"\\]|\\.)*") n=(-?\d+) pointer=/files/(\d+)/2 file=(\S+) mode=(0o[0-7]{3,4}) '
+    r"old=(<sha256 [0-9a-f]{64}>) new=(<sha256 [0-9a-f]{64}>)"
+)
+
+
 def encoded_edit_lines(text):
     return [line for line in text.split("\n") if line.startswith("EDIT ")]
 
@@ -214,6 +221,21 @@ class EncodeGoldenTests(unittest.TestCase):
         for j, path in enumerate(ALLOWED):
             with self.subTest(path=path):
                 self._check([(1, j, NEW_A)], [edit_line(1, j, NEW_A, pair=False)], f"Every edit replaces OLD {old_token(path)} with NEW {NEW_A}.")
+
+    def test_the_edit_lines_read_back_rebuild_the_new_rows_and_the_original_patch(self):
+        olds, news = big_rows([(1, 0, NEW_A), (2, 1, NEW_B)])
+        patch = sized_patch(golden_section(olds, news), MIN + 1)
+        text, _ = m._encode_golden(frame(patch))
+        edits = []
+        for line in encoded_edit_lines(text):
+            found = EDIT_LINE.fullmatch(line)
+            self.assertIsNotNone(found, line)
+            row, test, n, j, path, mode, old, new = found.groups()
+            edits.append((int(row), int(j), json.loads(test), int(n), path, mode, old, new))
+        self.assertEqual(len(edits), 2)
+        self.assertEqual(m._apply_edits(olds, edits), news)
+        raw = patch.encode("utf-8")
+        self.assertIn(f"The original patch is {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()};", text)
 
     def test_edits_come_out_sorted_by_row_then_file_index(self):
         self._check(
