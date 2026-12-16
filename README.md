@@ -820,7 +820,7 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   checkout moves, and a dry run checks the same way, from the files that differ between the checkout and the tested commit. A commit that changes no workflow file is not checked, and `t3` is not called.
   It stops with outcome `open-runs` and exit 1, moving and applying nothing: it names each open run (run id, workflow, status, title) and prints the one command that goes ahead, with
   `--allow-open-run <run id>` for every stopped run. The override is per run: `--allow-open-run` is repeatable and there is no blanket flag. An id that is not an open run in scope is ignored, with a note.
-  If `t3` cannot be read (missing, exits non-zero, or prints what is not a list of runs), the run stops with outcome `t3-error`, exit 1, and does not go ahead.
+  If `t3` cannot be read (missing, exits non-zero, prints what is not a list of runs, or says more runs follow than it listed), the run stops with outcome `t3-error`, exit 1, and does not go ahead.
   A direct `dotfiles-update` is not checked; it bypasses this command, as it bypasses its other checks.
 - A stop file, `~/.local/state/dotfiles-apply/stop`, holds a run before it moves or applies anything: create it to hold an apply a tool is about to make, remove it to let runs go on.
 - Every run, refused ones too, is one line in `~/.local/state/dotfiles-apply/log.jsonl`: the time, the sha it was given, the tested commit, the CI run that tested it, the paths applied, the paths asked for and the ones left to a later run, the open runs it stopped on (`open_runs`) and the ones overridden with `--allow-open-run` (`allowed_runs`), the caller (the T3, Codex or
