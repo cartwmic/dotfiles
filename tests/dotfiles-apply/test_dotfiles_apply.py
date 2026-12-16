@@ -5,6 +5,8 @@ Real chezmoi and real git against a scratch source checkout (with a bare reposit
 commit it was told is green contains SHA, no (exit 1) otherwise, so a history can be written down commit by commit. The past case is in
 `test_the_bad_day`: a change is merged, the only green commit does not contain it, and nothing may be applied until a later green commit does.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -23,7 +25,7 @@ import old_suite  # noqa: E402
 
 SCRIPT = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or ROOT / "dot_local/bin/executable_dotfiles-apply")   # a red control runs these tests against another copy (the one before the curated route)
 UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
-GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+GIT = ["git", "-c", "user.name=dotfiles-apply tests", "-c", "user.email=dotfiles-apply-tests@localhost"]   # not a placeholder: the pre-push git-author-guard refuses t <t@t>
 _APPLY_CONTRACT_RAN = False
 
 GATE = """#!/bin/sh
@@ -876,6 +878,14 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(self.read(self.WF), "v2\n")
         self.assertEqual(self.log()[-1]["allowed_runs"], ["scratch-1"])
 
+    def test_an_open_vouch_run_stops_a_workflow_apply_too(self):
+        self.install_t3([("v1", "vouch", "waiting", "vouch run")])
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, self.WF, "--dry-run")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("run v1  workflow vouch  status waiting  title vouch run", r.stdout)
+        self.assertEqual((self.checkout(), self.log()[-1]["open_runs"]), (self.base, ["v1"]))
+
     def read_or_none(self, name):
         return self.read(name) if (self.home / name).exists() else None
 
@@ -948,6 +958,103 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 r = self.apply("--contains", self.base, "--allow-open-run", value)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.gate_calls()), ("usage", []))
+
+
+REAL_RUN = {"runId": "r1", "workflow": "change", "version": 1, "title": "scratch run", "status": "running", "detail": None, "result": None, "pauses": [],
+            "retired": False, "resumesAt": None, "parentRunId": None, "parentStep": None, "startedAt": "2026-12-16T09:00:00Z",
+            "updatedAt": "2026-12-16T09:00:00Z", "endedAt": None}   # the fields `t3 workflow list --json` prints for each run
+
+
+def make_run(run_id, workflow, status="running", title="a title"):
+    """A run as parse_t3_runs returns it."""
+    return {"runId": run_id, "workflow": workflow, "status": status, "title": title}
+
+
+class OpenRunsPureTests(unittest.TestCase):
+    """The open-runs check's pure logic, called directly: no mocks, no subprocesses, no files. The journey tests above check the same logic through the command."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("dotfiles_apply_pure_under_test", str(SCRIPT))
+        cls.script = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.script)
+
+    def test_the_scope_is_change_merge_gate_and_vouch(self):
+        self.assertEqual(self.script.OPEN_RUN_WORKFLOWS, ("change", "merge-gate", "vouch"))
+        self.assertEqual(self.script.OPEN_RUN_STATUSES, ("running", "waiting", "paused"))
+
+    def test_parse_t3_runs_keeps_the_four_fields_of_a_real_run(self):
+        self.assertEqual(self.script.parse_t3_runs(json.dumps([REAL_RUN]), "running"), [make_run("r1", "change", "running", "scratch run")])
+
+    def test_parse_t3_runs_reads_an_empty_list_as_no_runs(self):
+        self.assertEqual(self.script.parse_t3_runs("[]", "waiting"), [])
+
+    def test_parse_t3_runs_reads_a_null_title_as_an_empty_title(self):
+        self.assertEqual(self.script.parse_t3_runs(json.dumps([dict(REAL_RUN, title=None)]), "running"), [make_run("r1", "change", "running", "")])
+
+    def test_parse_t3_runs_refuses_what_is_not_a_list_of_runs(self):
+        without_run_id = {key: value for key, value in REAL_RUN.items() if key != "runId"}
+        cases = {
+            "not json": "<html>not json</html>",
+            "an object, not a list": json.dumps({"runs": []}),
+            "a list of text": json.dumps(["r1"]),
+            "no runId": json.dumps([without_run_id]),
+            "a blank runId": json.dumps([dict(REAL_RUN, runId="  ")]),
+            "a null workflow": json.dumps([dict(REAL_RUN, workflow=None)]),
+            "no status": json.dumps([dict(REAL_RUN, status=None)]),
+            "a status other than the one asked for": json.dumps([dict(REAL_RUN, status="paused")]),
+            "a title that is not text": json.dumps([dict(REAL_RUN, title=5)]),
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    self.script.parse_t3_runs(raw, "running")
+
+    def test_workflow_paths_from_diff_maps_only_direct_workflow_ts_files_to_the_home_folder(self):
+        diff = "\n".join(["dot_t3/workflows/change.ts", "dot_t3/workflows/merge-gate.ts", "dot_t3/workflows/sub/nested.ts",
+                          "dot_t3/workflows/notes.md", "dot_a", "dot_t3/other.ts", ""])
+        self.assertEqual(self.script.workflow_paths_from_diff(diff, "/h"), ["/h/.t3/workflows/change.ts", "/h/.t3/workflows/merge-gate.ts"])
+        self.assertEqual(self.script.workflow_paths_from_diff("", "/h"), [])
+
+    def test_workflow_paths_from_pending_keeps_only_direct_ts_children_of_the_folder(self):
+        paths = ["/h/.t3/workflows/change.ts", "/h/.t3/workflows/sub/nested.ts", "/h/.t3/workflows/notes.md", "/h/.t3/other.ts", "/h/.t3/workflows",
+                 "/h/.config/x.ts"]
+        self.assertEqual(self.script.workflow_paths_from_pending(paths, "/h"), ["/h/.t3/workflows/change.ts"])
+
+    def test_targets_workflow_files_follows_the_whole_commit_the_named_paths_and_the_leave_list(self):
+        wf = ["/h/.t3/workflows/change.ts", "/h/.t3/workflows/merge-gate.ts"]
+        self.assertEqual(self.script.targets_workflow_files(wf, True, [], []), wf)
+        self.assertEqual(self.script.targets_workflow_files(wf, False, ["/h/.t3/workflows/change.ts"], []), [wf[0]])
+        self.assertEqual(self.script.targets_workflow_files(wf, False, ["/h/.t3/workflows"], []), wf)   # a named directory stands for the files under it
+        self.assertEqual(self.script.targets_workflow_files(wf, False, ["/h/.t3/workflows"], [wf[0]]), [wf[1]])   # a path left pending is not taken
+        self.assertEqual(self.script.targets_workflow_files(wf, False, ["/h/.t3/workflows/change"], []), [])   # a prefix of a name is not the name
+        self.assertEqual(self.script.targets_workflow_files(wf, False, ["/h/.t3/workflows/other.ts"], []), [])
+
+    def test_evaluate_open_runs_keeps_change_merge_gate_and_vouch_and_counts_each_run_once(self):
+        runs = [make_run("a", "change"), make_run("b", "watchdog-hourly"), make_run("c", "merge-gate", "waiting"), make_run("d", "vouch", "paused"),
+                make_run("e", "decision", "waiting"), make_run("a", "change")]
+        blocked, allowed, ignored = self.script.evaluate_open_runs(runs, [])
+        self.assertEqual([run["runId"] for run in blocked], ["a", "c", "d"])
+        self.assertEqual((allowed, ignored), ([], []))
+
+    def test_evaluate_open_runs_names_only_the_runs_no_override_names(self):
+        runs = [make_run("r1", "change"), make_run("r2", "merge-gate", "waiting", "second")]
+        blocked, allowed, ignored = self.script.evaluate_open_runs(runs, ["r1"])
+        self.assertEqual([run["runId"] for run in blocked], ["r2"])
+        self.assertEqual((allowed, ignored), (["r1"], []))
+
+    def test_evaluate_open_runs_counts_only_open_runs_in_scope_as_allowed_and_notes_the_rest(self):
+        runs = [make_run("a", "change"), make_run("c", "merge-gate", "waiting"), make_run("b", "watchdog-hourly")]
+        blocked, allowed, ignored = self.script.evaluate_open_runs(runs, ["a", "a", "b", "gone", "c"])
+        self.assertEqual((blocked, allowed, ignored), ([], ["a", "c"], ["b", "gone"]))
+        self.assertEqual(self.script.evaluate_open_runs([], ["x"]), ([], [], ["x"]))
+
+    def test_format_open_runs_stop_names_each_run_and_gives_one_pasteable_command_with_the_original_arguments(self):
+        blocked = [make_run("r2", "merge-gate", "waiting", "second"), make_run("r3", "vouch", "paused", "")]
+        text = self.script.format_open_runs_stop(blocked, ["--contains", "abc123", "my file.ts", "x;y"])
+        self.assertIn("  run r2  workflow merge-gate  status waiting  title second", text)
+        self.assertIn("  run r3  workflow vouch  status paused  title (none)", text)
+        self.assertIn("  dotfiles-apply --allow-open-run r2 --allow-open-run r3 --contains abc123 'my file.ts' 'x;y'", text)
 
 
 if __name__ == "__main__":
