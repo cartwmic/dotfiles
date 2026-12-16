@@ -17,26 +17,30 @@ PUBLISH = ROOT / "dot_local/bin/executable_shartifact-publish"
 
 FAKE_VOUCH = """#!/usr/bin/env python3
 import hashlib, os, sys
+import json
 args = sys.argv[1:]
-if len(args) != 2 or args[0] != "verify":
+if len(args) != 3 or args[:2] != ["verify", "--json"]:
     sys.exit(2)
-path = args[1]
+path = args[2]
+
+
+def answer(state, level, sign_off, code):
+    print(json.dumps({"file": path, "state": state, "level": level, "failed": [], "lacking": [], "sign_off": sign_off}))
+    sys.exit(code)
+
+
 try:
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
 except OSError:
-    print("%s: unreadable" % path)
-    sys.exit(1)
+    answer("not-recorded", None, False, 1)
 def listed(name):
     p = os.environ.get(name)
     return bool(p) and os.path.exists(p) and digest in open(p).read().split()
 if listed("FAKE_VOUCHED"):
-    print("%s: passed at level sign-off" % path)
-    sys.exit(0)
+    answer("passed", "sign-off", True, 0)
 if listed("FAKE_LOWERED"):
-    print("%s: let out at a lowered level (read-only)" % path)
-    sys.exit(0)
-print("%s: not vouched" % path)
-sys.exit(1)
+    answer("lowered", "read-only", False, 0)
+answer("failed", "sign-off", False, 1)
 """
 
 

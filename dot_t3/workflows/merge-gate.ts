@@ -33,6 +33,7 @@ import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients
 import type { ReviewJournal } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { vouchSignOff, waiveHint } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
 const { workflow, step, pullRequests } = T3;
@@ -1313,8 +1314,7 @@ workflow(
               return fail(`intent file missing: ${file}`);
             }
             if (!record.intentSha || sha256Text(text) !== record.intentSha) return fail("intent file changed since the change run (digest differs from the record)");
-            const v = await runCommand(vouchBin(), ["verify", file], { timeout: 60_000 });
-            if (v.code !== 0 || v.stdout.trim() !== `${file}: passed at level sign-off`) return fail("intent file is not vouched at sign-off");
+            if (!(await vouchSignOff(runCommand, vouchBin(), file))) return fail(`intent file is not vouched at sign-off. ${waiveHint()}`);
           }
           // An ordinary record's inline intent is bound to its journal row here. Kit runs, signed files and real adoptions return no text and keep their own paths.
           if (!kit && !file && !record.intentSha) {

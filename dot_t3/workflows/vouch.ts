@@ -45,11 +45,13 @@ import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { adapterOf, effortOptionOf, harnessOfInstance, loadSeatModels, modelOf, withEffort } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel, SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { agentCheckBin, runAgentCheckChurn, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { appendLineage, claimLocks, fileLockPath, folderLockPath, lineageState, nonConvergingText, peekLock, readLineage, releaseLocks, touchLocks } from "../../.local/share/agent-harness/workflow_clients/vouch-lineage.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { stageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
+import { vouchVerify } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
 // The one way this workflow reaches the Coordinator thread and writes workflows.jsonl (workflow_clients/ask-owner.ts). It asks nobody today; a bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -60,13 +62,17 @@ const LEVEL_CHECKS: Record<string, string[]> = {
   answer: ["precision"],
 };
 
+// One definition of material and trivial, for every reader brief (CHECK_MEANING and SEVERITY_RULE both carry it).
+const MATERIAL_MEANING =
+  "MATERIAL is a wrong fact, SHA or count; an unproven or overstated proof claim; or an omitted owner constraint. Everything else is TRIVIAL.";
+
 const CHECK_MEANING: Record<string, string> = {
   recall:
-    "did the file miss anything the request and the context required? Take a sample you did not choose, open the evidence yourself, and compare. FAIL if a miss would add or change something the owner acts on.",
+    "did the file miss anything the request and the context required? Take a sample you did not choose, open the evidence yourself, and compare. FAIL if a miss would add or change something the owner acts on. " + MATERIAL_MEANING,
   precision:
-    "which statements, findings or claims do not stand? For each, open the evidence and read it. A claim fails if it was done, tracked, decided, not yet due, a description and not a promise, or overstated. FAIL if one does not stand.",
+    "which statements, findings or claims do not stand? For each, open the evidence and read it. A claim fails if it was done, tracked, decided, not yet due, a description and not a promise, or overstated. FAIL if one does not stand. " + MATERIAL_MEANING,
   facts:
-    "which particulars are wrong? Check every number, name, time, line citation, count and quoted word against its source, and recount by the rule the file states. FAIL if any particular is wrong.",
+    "which particulars are wrong? Check every number, name, time, line citation, count and quoted word against its source, and recount by the rule the file states. FAIL if any particular is wrong. " + MATERIAL_MEANING,
 };
 
 // Used instead of CHECK_MEANING in a diff round (fast only). Keeps the same fail rules, scoped to what changed.
@@ -152,23 +158,24 @@ function buildScopedBrief(plan: RepairPlan, reportOf: (c: string) => string): st
 
 // Added to every reader brief when the severity gate is on (instead of the sentence that says what PASS means): the reader tags, the code reads the tags.
 const SEVERITY_RULE =
-  "Tag every item of your Repairs list [MATERIAL] or [TRIVIAL], right after its number. MATERIAL: fixing it changes a number, fact or action the owner relies on, or points the owner at the wrong thing. " +
-  "TRIVIAL: wording, a line cite, tense, provenance or a derived count. Begin each item with `Line N` of the owner's file. Write each text change as `Change \"old\" to \"new\"`. " +
-  "Write `Repairs: none` when there is nothing to repair. An item with no tag counts as MATERIAL. Write `verdict: PASS` only when no item of your list is MATERIAL: the workflow reads your tags, not the verdict word. " +
+  "Tag every item of your Repairs list [MATERIAL] or [TRIVIAL], right after its number. " + MATERIAL_MEANING + " " +
+  "Begin each item with `Line N` of the owner's file. Write each text change as `Change \"old\" to \"new\"`. " +
+  "Write `Repairs: none` when there is nothing to repair. An item with no tag counts as MATERIAL. Write `verdict: PASS` only when no item of your list is MATERIAL. " +
   "Do not pass a file to be kind.";
 
 type ParsedItem = { index: number; text: string; severity: string; lines: number[]; change: { old: string; new: string } | null; colocated?: boolean };
 type ParsedReports = {
   checks: Record<string, { section: boolean; empty: boolean; items: ParsedItem[] }>;
-  material: number; trivial: number; untagged: number; cells: number[];
+  material: number; trivial: number; untagged: number; cells: number[]; dropped?: number;
   conflicts: { line: number; a: { check: string; index: number }; b: { check: string; index: number }; smaller: string }[];
 };
 
 // The round's reports parsed by check_verdict.py `--items` (the one parser). null when no report can be read.
-function parseReports(verdictScript: string, reports: string[]): ParsedReports | null {
+function parseReports(verdictScript: string, file: string, reports: string[]): ParsedReports | null {
   const here = reports.filter((f) => fs.existsSync(f));
   if (!here.length) return null;
-  const r = sh("python3", ["-I", verdictScript, "--items", ...here]);
+  // --file: each item's lines are the checked file's, and a quote that is not on those lines is dropped before anything counts it.
+  const r = sh("python3", ["-I", verdictScript, "--items", "--file", file, ...here]);
   if (r.code !== 0) return null;
   try {
     return JSON.parse(r.out.trim().split("\n").pop() || "") as ParsedReports;
@@ -243,15 +250,12 @@ function refusedContext(p: string): string {
   return "";
 }
 
-// The failed and the lacking checks of a `vouch verify` that did not pass: "  failed: X (command exited N)" and "  lacking: X".
-function parseVerify(out: string): { failed: string[]; lacking: string[] } {
-  const failed: string[] = [];
-  const lacking: string[] = [];
-  for (const line of out.split("\n")) {
-    const m = /^\s+(failed|lacking): (\w+)/.exec(line);
-    if (m) (m[1] === "failed" ? failed : lacking).push(m[2]);
-  }
-  return { failed, lacking };
+// The churn judge over the rounds (`agent-check churn`): VOUCH_CHURN_BIN overrides it, as CHANGE_CHURN_BIN does for change.
+const churnBin = () => process.env.VOUCH_CHURN_BIN || agentCheckBin(process.env.VOUCH_AGENT_CHECK_BIN);
+
+// The findings a round gives the churn judge: every MATERIAL or untagged item of its reports, as text with its check. Trivial items are not findings.
+function findingsOf(parsed: ParsedReports | null): string[] {
+  return Object.entries(parsed?.checks ?? {}).flatMap(([c, v]) => v.items.filter((i) => i.severity !== "trivial").map((i) => `${c}: ${oneLine(i.text, 300)}`));
 }
 
 function vouchBin(): string {
@@ -295,9 +299,24 @@ function sha256(file: string): string {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-// Added and removed lines of a unified diff, headers not counted.
+// Changed lines of a unified diff, headers not counted. Each contiguous block of removed and added lines counts once per line it replaces:
+// max(removed, added), so 11 replaced lines count 11, and N removed lines count N.
 function changedLines(diff: string): number {
-  return diff.split("\n").filter((l) => (l.startsWith("+") && !l.startsWith("+++")) || (l.startsWith("-") && !l.startsWith("---"))).length;
+  let total = 0;
+  let removed = 0;
+  let added = 0;
+  const close = () => {
+    total += Math.max(removed, added);
+    removed = 0;
+    added = 0;
+  };
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+    else if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+    else close();
+  }
+  close();
+  return total;
 }
 
 function readerName(slug: string, round: number, tag: string): string {
@@ -684,6 +703,32 @@ workflow(
     let carried: { check: string; round: number; lines: string; text: string }[] = []; // TRIVIAL items no repair applied, as last reported, per check; rebuilt from step returns only
     let lineageRounds = lineageBase;
     let roundNotRun = false;
+    // The churn judge's input: one entry per round so far, oldest first. Built in the loop from each round's step returns, so a replay keeps earlier rounds.
+    let churnRounds: ChurnRoundInput[] = [];
+    const churnStep = (stepName: string, rounds: ChurnRoundInput[], isRetry: boolean) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ verdict: Schema.String, summary: Schema.String, source: Schema.String, error: Schema.optionalKey(Schema.String) }) },
+        Effect.gen(function* () {
+          const t0 = Date.now();
+          const res = yield* Effect.promise(() => runAgentCheckChurn({ bin: churnBin(), kind: "review", rounds }));
+          appendLog(payload.name, "churn", res.verdict, Date.now() - t0, {
+            round: rounds[rounds.length - 1].round,
+            source: res.source,
+            summary: res.summary,
+            ...(res.error ? { error: res.error } : {}),
+            ...(isRetry ? { retry: true } : {}),
+          });
+          return { verdict: res.verdict, summary: res.summary, source: res.source, ...(res.error ? { error: res.error } : {}) };
+        }),
+      );
+    // A judge that cannot run (source error) is retried once, as a new step; the retry's answer is the one that counts.
+    const judgeChurn = (rd: number, rounds: ChurnRoundInput[]) =>
+      Effect.gen(function* () {
+        const first = yield* churnStep(`churn-r${rd}`, rounds, false);
+        if (first.source !== "error") return first;
+        return yield* churnStep(`churn-r${rd}-retry`, rounds, true);
+      });
     while (round <= maxRounds) {
       const rd = round;
       const roundMark = yield* markStageStart(`mark-r${rd}-start`);
@@ -891,13 +936,17 @@ workflow(
               if (ran.code !== 0 || !said || said[1] !== "passed") failedRun.push(c);
             }
           }
-          const v = sh(vouchBin(), ["verify", file]);
-          const seen = parseVerify(v.out); // the same records the pass is decided on
-          const failedAll = Array.from(new Set([...failedRun, ...seen.failed]));
-          const lackingAll = Array.from(new Set([...lackingRun, ...seen.lacking])).filter((c) => !failedAll.includes(c));
-          // A pass is exit 0 AND the words of a pass at the level asked for: "let out at a lowered level" is exit 0 too, and is not a sign-off.
-          const atLevel = v.code === 0 && v.out.trim() === `${file}: passed at level ${level}`;
-          return { verdicts, verifyExit: v.code, atLevel, detail: v.out.trim().slice(0, 400), failedJson: JSON.stringify(atLevel ? [] : failedAll), lackingJson: JSON.stringify(atLevel ? [] : lackingAll) };
+          // One `vouch verify --json` answer: the same records the pass is decided on. Its `sign_off` is the sign-off rule; a lowered file is exit 0 and not a sign-off.
+          const vv = yield* Effect.promise(() => vouchVerify(runCommand, vouchBin(), file));
+          const json = vv.json;
+          const failedSeen = Array.isArray(json?.failed) ? (json?.failed as string[]) : [];
+          const lackingSeen = Array.isArray(json?.lacking) ? (json?.lacking as string[]) : [];
+          const failedAll = Array.from(new Set([...failedRun, ...failedSeen]));
+          const lackingAll = Array.from(new Set([...lackingRun, ...lackingSeen])).filter((c) => !failedAll.includes(c));
+          const atLevel = level === "sign-off"
+            ? vv.code === 0 && json?.sign_off === true
+            : vv.code === 0 && json?.state === "passed" && json?.level === "answer";
+          return { verdicts, verifyExit: vv.code ?? -1, atLevel, detail: vv.detail.slice(0, 400), failedJson: JSON.stringify(atLevel ? [] : failedAll), lackingJson: JSON.stringify(atLevel ? [] : lackingAll) };
         }),
       );
 
@@ -908,12 +957,12 @@ workflow(
         {
           returns: Schema.Struct({
             ok: Schema.Boolean, material: Schema.Number, trivial: Schema.Number, open: Schema.Number, conflicts: Schema.Number,
-            repeatedJson: Schema.String, unappliedJson: Schema.String, launches: Schema.Number, lineageNow: Schema.Number,
+            repeatedJson: Schema.String, unappliedJson: Schema.String, launches: Schema.Number, lineageNow: Schema.Number, findingsJson: Schema.String,
           }),
         },
         Effect.gen(function* () {
           const wall = Date.now() - roundMark.startedAtMs;
-          const parsed = parseReports(verdictScript, checksForLevel.map((c) => path.join(prep.roundDir, "checks", `${c}-r${rd}.md`)));
+          const parsed = parseReports(verdictScript, file, checksForLevel.map((c) => path.join(prep.roundDir, "checks", `${c}-r${rd}.md`)));
           const material = parsed?.material ?? 0;
           const trivial = parsed?.trivial ?? 0;
           // open = what still blocks a pass: material and untagged items of failed checks, a failed check whose report gave no item, a lacking check. gate "all": every item.
@@ -932,7 +981,7 @@ workflow(
           let launches = 1;
           if (decided) {
             const lineageRow = {
-              t: "round", file: realFile, run: payload.name, holder, round: rd, lineage_round: lineageBase + rd, max_rounds: maxRounds, outcome: rec.atLevel ? "pass" : "not-passed",
+              t: "round", file: realFile, run: payload.name, holder, round: rd, lineage_round: lineageBase + rd, max_rounds: maxRounds, outcome: rec.atLevel ? "pass" : "not-passed", dropped: parsed?.dropped ?? 0,
               material, trivial, open, cells: parsed?.cells ?? [], conflicts: parsed?.conflicts.length ?? 0, ...(bench ? { bench: true } : {}),
             };
             // The cells raised in 2 or more rounds, counting this row, go on the row itself so the log shows churn without a recount.
@@ -955,6 +1004,7 @@ workflow(
           const summed = readerMs.reduce((a, b) => a + b, 0);
           appendLog(payload.name, "round", rec.atLevel ? "pass" : "not-passed", wall, {
             round: rd,
+            dropped: parsed?.dropped ?? 0,
             path: prep.path,
             fast,
             reader_effort: readerEffort,
@@ -975,7 +1025,7 @@ workflow(
             verdicts: rec.verdicts,
             ...(prevRepair ? { prev_repair_unapplied: prevRepair.unapplied, prev_repair_result: prevRepair.result } : {}),
           });
-          return { ok: true, material, trivial, open, conflicts: parsed?.conflicts.length ?? 0, repeatedJson: JSON.stringify(repeated), unappliedJson: JSON.stringify(unapplied), launches, lineageNow: lineageBase + rd };
+          return { ok: true, material, trivial, open, conflicts: parsed?.conflicts.length ?? 0, repeatedJson: JSON.stringify(repeated), unappliedJson: JSON.stringify(unapplied), launches, lineageNow: lineageBase + rd, findingsJson: JSON.stringify(findingsOf(parsed)) };
         }),
       );
       if (severityOn) {
@@ -999,6 +1049,21 @@ workflow(
       if (rec.atLevel) {
         outcome = "passed";
         break;
+      }
+      // The churn judge: every round goes into its input, oldest first, with its findings and its diff from the round before (empty on round 1).
+      // From round 2 on it judges: a reversal of an earlier repair stops the run on the first reversal. progress goes on; churn and uncertain stop.
+      // The copies are the ones prepare-r${rd} archived in OUT/rN/, so the diff is between two real files.
+      const prevCopy = rd > 1 ? path.join(outDir, `r${rd - 1}`, base) : "";
+      const diffText = prevCopy ? sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out : "";
+      const findings = JSON.parse(logged.findingsJson) as string[];
+      churnRounds = [...churnRounds, { round: rd, findings, diff: diffText, diffStat: `${changedLines(diffText)} lines changed` }];
+      if (rd >= 2) {
+        const judged = yield* judgeChurn(rd, churnRounds);
+        if (judged.verdict !== "progress") {
+          outcome = judged.source === "error" ? "churn-error" : "churn";
+          lastNote = judged.error ?? judged.summary;
+          break;
+        }
       }
       if (lineageRounds >= lineageLimit && logged.open > 0) {
         outcome = "non-converging";
@@ -1035,7 +1100,7 @@ workflow(
           if (!severityOn) return { held, ok: true, detail: "", text: "", path: "", planJson: "" };
           if (scoped && !held) return { held, ok: true, detail: "", text: "", path: "", planJson: "" }; // the lock is checked before `plan` can rewrite the file
           if (!scoped) {
-            const parsed = parseReports(verdictScript, checksForLevel.map((c) => reportOf(c)));
+            const parsed = parseReports(verdictScript, file, checksForLevel.map((c) => reportOf(c)));
             const text = buildRepairBrief(parsed, failedChecks, lackingChecks, reportOf, (c) => path.join(prep.roundDir, `VERDICT-${c}-${base}.md`));
             const bp = path.join(prep.roundDir, "REPAIR-BRIEF.md");
             fs.writeFileSync(bp, text + "\n", "utf8");
@@ -1358,7 +1423,7 @@ workflow(
       passed,
       rounds,
       verifyExit: finalVerify,
-      summary: passed ? `vouch verify passed at level ${level} in ${rounds} round(s)${withdrawnNote}${residualNote}` : lastNote.slice(0, 300),
+      summary: passed ? `vouch run reached level ${level} in ${rounds} round(s)${withdrawnNote}${residualNote}` : lastNote.slice(0, 300),
     };
     yield* notifyRunEnd(owner, { outcome: result.outcome, summary: `${base}: ${result.summary}` });
     return result;

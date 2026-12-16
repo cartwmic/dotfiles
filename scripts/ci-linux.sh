@@ -250,6 +250,7 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
   trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
+sh scripts/check-vouch-pass-string.sh   # no code outside vouch compares the pass text: the sign-off answer is verify --json's sign_off
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"

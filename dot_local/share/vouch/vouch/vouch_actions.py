@@ -4,11 +4,12 @@ Nothing here touches the disk, the clock or a process; `vouch_disk.py` supplies 
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from vouch import vouch_rules as d
-from vouch.vouch_rules import LowerRefused, Record, SelfVouch, Usage, VouchError
+from vouch.vouch_rules import LedgerError, LowerRefused, Record, SelfVouch, Usage, VouchError, WaiveRefused
 
 
 @dataclass
@@ -36,11 +37,38 @@ class Runner(Protocol):
 
 
 @dataclass
+class AskRow:
+    """One ask from the owner's ledger, with its fields already parsed by the adapter. `options` holds a str or a {title, consequence} dict."""
+    id: str
+    state: Optional[str] = None
+    question: Optional[str] = None
+    summary: Optional[str] = None
+    evidence: Optional[str] = None
+    cites: Optional[str] = None
+    recommendation: Optional[str] = None
+    why: Optional[str] = None
+    answer: Optional[str] = None
+    answer_other: Optional[str] = None
+    answer_choice: Optional[int] = None
+    answered_at: Optional[str] = None
+    answered_by: Optional[str] = None
+    closed_by: Optional[str] = None
+    options: List[Any] = field(default_factory=list)
+
+
+class Ledger(Protocol):
+    def ask(self, id: str) -> Optional[AskRow]:
+        """The ask with this id, or None when there is none. Raises LedgerError when the ledger cannot be read."""
+        ...
+
+
+@dataclass
 class Ports:
     store: Store
     files: Files
     clock: Clock
     runner: Optional[Runner] = None
+    ledger: Optional[Ledger] = None
 
 
 @dataclass
@@ -70,6 +98,8 @@ class Verdict:
     lacking: List[str] = field(default_factory=list)
     failed: List[Dict[str, Any]] = field(default_factory=list)
     lowered: Optional[Record] = None
+    state: str = "failed"  # one of vouch_rules.STATES
+    waive: Optional[Record] = None
 
 
 def add_file(ports: Ports, path: str, by: str, level: str) -> Added:
@@ -123,6 +153,168 @@ def lower_file(ports: Ports, path: str, level: str, by: str, reason: str) -> Rec
     return lowered
 
 
+def _filled(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() != ""
+
+
+def owner_answer_fault(row: AskRow) -> Optional[str]:
+    """Why this ask does not hold Michael's own answer, or None when it does. Ports ledger `ownerAnswerFault` (04-owner-answer.ts), except that
+    an absent or null `answered_by` is refused here, not read as his."""
+    if row.state not in ("answered", "relayed", "decided"):
+        return "no-answer"
+    if not _filled(row.answered_at) or not (row.answer_choice is not None or _filled(row.answer_other) or _filled(row.answer)):
+        return "no-answer"
+    if row.answered_by != "michael":
+        return "not-michael"
+    if isinstance(row.closed_by, str) and row.closed_by.startswith("t3:"):
+        return "thread"
+    return None
+
+
+def answer_words(row: AskRow) -> List[str]:
+    """The words of the recorded answer, in the order of `answerWordsOf` (04-owner-answer.ts:58-61): the picked option (its title and
+    consequence, or the string), then the Other text, then the answer. Empty words are dropped."""
+    words: List[str] = []
+    options = row.options or []
+    if row.answer_choice is not None and 1 <= row.answer_choice <= len(options):
+        picked = options[row.answer_choice - 1]
+        if isinstance(picked, str):
+            words.append(picked)
+        elif isinstance(picked, dict):
+            words.extend(picked[key] for key in ("title", "consequence") if isinstance(picked.get(key), str))
+    words.extend(value for value in (row.answer_other, row.answer) if isinstance(value, str))
+    return [word for word in words if word != ""]
+
+
+def answer_sha(row: AskRow) -> str:
+    """SHA-256 of the answer words, each as its UTF-8 byte length in decimal, a colon, the bytes and a newline. One function for waive and verify."""
+    h = hashlib.sha256()
+    for word in answer_words(row):
+        raw = word.encode("utf-8")
+        h.update(f"{len(raw)}:".encode("ascii") + raw + b"\n")
+    return h.hexdigest()
+
+
+# An answer word that starts with one of these is a refusal, even when it names the SHA-256 ("No, do not waive <sha>").
+NEGATIVE_KEYS = ("no", "reject", "deny", "stop", "hold", "cancel")
+# The answer word that names the SHA-256 must start with one of these. A decline worded any other way ("Do not waive <sha>", "Keep the
+# findings blocking on <sha>") then fails closed.
+AFFIRMATIVE_KEYS = ("waive", "yes", "accept", "approve")
+
+
+def _first_key(word: Any) -> str:
+    """The first word of `word`, lower-cased with punctuation around it removed; "" for none."""
+    tokens = word.split() if isinstance(word, str) else []
+    return tokens[0].strip(".,:;!?()[]\"'`*_-").lower() if tokens else ""
+
+
+def _choices(row: AskRow) -> List[Tuple[Any, str]]:
+    """The owner's own choices, each as (its head, its text): the option he picked (head its title, or the option when it is a string; text
+    its title and consequence), his Other text and his answer. The head is what he chose; the text is what it names."""
+    choices: List[Tuple[Any, str]] = []
+    options = row.options or []
+    if row.answer_choice is not None and 1 <= row.answer_choice <= len(options):
+        picked = options[row.answer_choice - 1]
+        if isinstance(picked, str):
+            choices.append((picked, picked))
+        elif isinstance(picked, dict):
+            choices.append((picked.get("title"), "\n".join(picked[k] for k in ("title", "consequence") if isinstance(picked.get(k), str))))
+    choices.extend((value, value) for value in (row.answer_other, row.answer) if isinstance(value, str))
+    return choices
+
+
+def negative_answer(row: AskRow) -> bool:
+    """True when the owner's choice is a refusal: the picked option's title (or the option, when it is a string), his Other text or his answer
+    has a first word in NEGATIVE_KEYS. The picked option's consequence is not read: it describes what follows ("No further checks run") and is
+    not his choice."""
+    return any(_first_key(head) in NEGATIVE_KEYS for head, _ in _choices(row))
+
+
+def sha_named(row: AskRow, sha: str) -> bool:
+    """True when the full SHA-256 of the file is in the owner's answer itself: the option he picked (its title or consequence), his Other
+    text, or his answer. The question, summary or an option he did not pick naming it is not enough: a "no" to a question that names the
+    SHA must not waive the file."""
+    return any(sha in text for _, text in _choices(row))
+
+
+def affirmed(row: AskRow, sha: str) -> bool:
+    """True when a choice of the owner's that names the SHA-256 starts with a word in AFFIRMATIVE_KEYS: the picked option's title, his Other
+    text or his answer. A picked "Do not waive <sha>" or "Keep the findings blocking on <sha>" is not a waiver."""
+    return any(sha in text and _first_key(head) in AFFIRMATIVE_KEYS for head, text in _choices(row))
+
+
+def _ask_or_none(ports: Ports, decision: str) -> Optional[AskRow]:
+    """The ask from the ledger. An unreadable ledger, or no ledger port, raises LedgerError: the caller fails closed."""
+    if ports.ledger is None:
+        raise LedgerError("the owner's ledger is not available to vouch")
+    return ports.ledger.ask(decision)
+
+
+def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> Record:
+    """Record the owner's waiver of this file's failed checks: one `waive` record, appended to the file's vouch records. Every failed check
+    stays where it is. Refused, and nothing written, unless `by` is `owner` and not a writer of the bytes, the file is at level sign-off with
+    every check run on these bytes, and the ask `decision` holds Michael's own answer, not a refusal, whose
+    affirmative choice (starting waive, yes, accept or approve) names the file's full SHA-256."""
+    if by != "owner":
+        raise WaiveRefused(f"{path}: only the owner can waive a failed check (--by owner), not {by.strip() or 'nobody'}", "by")
+    if decision.strip() == "":
+        raise Usage("waive needs --decision ASK_ID, the ask that holds the owner's answer")
+    if reason.strip() == "":
+        raise Usage("waive needs --reason TEXT, why the owner accepts the failed checks")
+    fp = d.fingerprint(ports.files.read(path))
+    records = ports.store.records()
+    if not any(r.get("fp") == fp for r in d.contents(records)):
+        raise WaiveRefused(f"{path}: not recorded; record it at level sign-off and run its checks first", "not-recorded")
+    if d.same_person(by) in d.writers(records, fp):
+        raise WaiveRefused(f"{path}: {by} wrote this file and cannot waive it", "self-vouch")
+    if d.level_of(records, fp) != d.SIGN_OFF_LEVEL:
+        raise WaiveRefused(f"{path}: only a file recorded at level {d.SIGN_OFF_LEVEL} can be waived", "not-sign-off")
+    ran = d.checks_run(d.independent_checks(records, fp), fp)
+    missing = [c for c in d.needs_of(d.SIGN_OFF_LEVEL) if c not in ran]
+    if missing:
+        raise WaiveRefused(f"{path}: these checks have not run on these bytes: {', '.join(missing)}", "not-run")
+    try:
+        row = _ask_or_none(ports, decision.strip())
+    except LedgerError as error:
+        raise WaiveRefused(f"{path}: {error}", "ledger") from error
+    if row is None:
+        raise WaiveRefused(f"{path}: no ask {decision.strip()} in the owner's ledger", "no-ask")
+    fault = owner_answer_fault(row)
+    if fault is not None:
+        raise WaiveRefused(f"{path}: ask {decision.strip()} does not hold the owner's own answer ({fault})", fault)
+    if negative_answer(row):
+        raise WaiveRefused(f"{path}: the owner's answer to ask {decision.strip()} is a refusal (it starts with one of: {', '.join(NEGATIVE_KEYS)})", "negative-answer")
+    if not sha_named(row, fp):
+        raise WaiveRefused(f"{path}: ask {decision.strip()} does not name this file's SHA-256 ({fp}) in the owner's answer; the option he picks, or his own words, must name it", "sha-not-named")
+    if not affirmed(row, fp):
+        raise WaiveRefused(f"{path}: the owner's answer to ask {decision.strip()} that names this file's SHA-256 does not start with one of: {', '.join(AFFIRMATIVE_KEYS)}", "not-affirmative")
+    record: Record = {"t": "waive", "fp": fp, "decision": decision.strip(), "reason": reason.strip(), "answer_sha": answer_sha(row),
+                      "by": "owner", "at": ports.clock.now()}
+    ports.store.append(record)
+    return record
+
+
+def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Optional[Record]:
+    """The last waive record for these bytes, when it still counts: at level sign-off, by the owner who did not write the bytes, every check
+    run on them, and a fresh read of its ask still holds the owner's answer naming these bytes with the same answer words. Else None."""
+    waives = [r for r in stored if r.get("t") == "waive" and r.get("fp") == fp]
+    if not waives or level != d.SIGN_OFF_LEVEL:
+        return None
+    waive = waives[-1]
+    if waive.get("by") != "owner" or d.same_person("owner") in d.writers(stored, fp):
+        return None
+    ran = d.checks_run(records, fp)
+    if any(c not in ran for c in d.needs_of(d.SIGN_OFF_LEVEL)):
+        return None
+    try:
+        row = _ask_or_none(ports, str(waive.get("decision", "")))
+    except LedgerError:
+        return None
+    if row is None or owner_answer_fault(row) is not None or negative_answer(row) or not affirmed(row, fp):
+        return None
+    return waive if answer_sha(row) == waive.get("answer_sha") else None
+
+
 def run_check(ports: Ports, path: str, check: str, by: str, argv: Sequence[str], how: str) -> Ran:
     """Run `argv` with `{file}` in any argument replaced by `path`, and record the result as the check `check` for exactly this file's
     bytes: a clean exit is a pass, anything else a fail. The file must be recorded, or nothing runs. Whoever recorded these bytes (any content
@@ -165,7 +357,8 @@ def _failed_of(records: Sequence[Record], fp: str, checks: Sequence[str]) -> Lis
 
 def verify_file(ports: Ports, path: str) -> Verdict:
     """Has this exact text been checked at the level recorded for it? The recorded level governs; the caller names none. A check made by
-    a writer of these bytes does not count. A level that needs no check is a pass only when it was reached by lowering. A lowered file is not a pass while any check ran and found faults."""
+    a writer of these bytes does not count. A level that needs no check is a pass only when it was reached by lowering. A lowered file is not a pass while any check ran and found faults.
+    A failed file is waived when the owner's waive record still counts (`_waiver`); a passed file never opens the ledger."""
     fp = d.fingerprint(ports.files.read(path))
     stored = ports.store.records()
     files = d.contents(stored)
@@ -173,12 +366,18 @@ def verify_file(ports: Ports, path: str) -> Verdict:
     if any(r.get("fp") == fp for r in files):
         level = d.level_of(records, fp)
         if level is None:
-            return Verdict(False, d.NOT_PASSED, fp, None)
+            return Verdict(False, d.NOT_PASSED, fp, None, state="failed")
         needs = d.needs_of(level)
         missing = d.lacking(records, fp, needs)
         low = d.lowering(records, fp)
         failed = _failed_of(records, fp, missing if low is None else d.checks_run(records, fp))
         passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)
-        return Verdict(passed, d.PASSED if passed else d.NOT_PASSED, fp, level, missing, failed, low)
+        if passed:
+            return Verdict(True, d.PASSED, fp, level, missing, failed, low, state="lowered" if low is not None else "passed")
+        waive = _waiver(ports, stored, records, fp, level)
+        if waive is not None:
+            return Verdict(True, d.WAIVED, fp, level, missing, failed, None, state="waived", waive=waive)
+        return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed")
     name = d.name_of(path)
-    return Verdict(False, d.BYTES_CHANGED if any(r.get("name") == name for r in files) else d.NOT_RECORDED, fp, None)
+    changed = any(r.get("name") == name for r in files)
+    return Verdict(False, d.BYTES_CHANGED if changed else d.NOT_RECORDED, fp, None, state="bytes-changed" if changed else "not-recorded")

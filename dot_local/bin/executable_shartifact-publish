@@ -8,7 +8,7 @@ usage: shartifact-publish --title TITLE [--kind KIND] --sign-off FILE     a sign
 
 FILE may be `-` (standard input) for --draft and the plain form. Publishing prints the artifact id on the first line and its URL (BASE/view/<id>) on the second.
 `--sign-off FILE` runs the shared rule in hooks/shartifact_vouch.py (the same module the PreToolUse hook and the Stop rule use): the first line published is
-`<!-- vouched-file: /abs/path -->`, then the file's own bytes, and nothing is published when `vouch verify` does not print `<path>: passed at level sign-off`.
+`<!-- vouched-file: /abs/path -->`, then the file's own bytes, and nothing is published unless `vouch verify --json` reports `sign_off` true for the file.
 The default kind is `markdown` (`html` for a .html file). A `file` artifact is refused for a sign-off document (a /media/ URL carries no marker).
 Exit 0 published (or draft/vouched for --check), 1 unvouched (--check), 2 refused or bad arguments (nothing published), 3 the publish or the check could not be completed.
 Log: every run is one JSON line in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/shartifact-publish.jsonl (SHARTIFACT_PUBLISH_LOG moves it): ts, script, command (publish|check|usage),

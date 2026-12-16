@@ -101,14 +101,17 @@ OPTIONS = {
     "add": ("by", "level", "dir"),
     "lower": ("by", "reason", "dir"),
     "run": ("by", "dir"),
-    "verify": ("dir",),
+    "verify": ("dir", "json"),
+    "waive": ("by", "decision", "reason", "dir"),
 }
-ALL_OPTIONS = ("by", "level", "dir", "reason")
+ALL_OPTIONS = ("by", "level", "dir", "reason", "decision")
+BOOLEANS = ("json",)  # a flag that takes no value: `--json` is on, and the word after it is not its value
 USAGE = {
     "add": "FILE --by WHO --level LEVEL [--dir DIR]   record the file's exact bytes, who recorded it, when, and its level",
     "lower": "FILE LEVEL --by WHO --reason TEXT [--dir DIR]   record that the file goes out at a lighter level, with a reason; refused if a check ran and found faults",
     "run": "CHECK FILE [--by WHO] [--dir DIR] -- COMMAND...   run the command ({file} is the file), record its exit code as the check: 0 is a pass",
-    "verify": "FILE [--dir DIR]   has every check its recorded level needs passed for exactly these bytes?",
+    "verify": "FILE [--dir DIR] [--json]   has every check its recorded level needs passed for exactly these bytes? --json prints one JSON object (state, sign_off, failed, lacking, waive)",
+    "waive": "FILE --by owner --decision ASK_ID --reason TEXT [--dir DIR]   the owner accepts the failed checks of a file at level sign-off; the ask must hold his own answer naming the file's SHA-256",
 }
 
 
@@ -123,7 +126,7 @@ class Parsed:
 
 def scan(args: Sequence[str], allowed: Sequence[str], strict: bool) -> Parsed:
     """Read `--name value`, `--name=value`, positionals and a bare `--` (what follows is the command). Strict refuses what it cannot read;
-    lenient reads as much as it can, so a `Next:` line can reuse what was typed."""
+    lenient reads as much as it can, so a `Next:` line can reuse what was typed. A name in BOOLEANS is a flag: it stores "true" and takes no value."""
     out = Parsed()
     i = 0
     while i < len(args):
@@ -135,7 +138,9 @@ def scan(args: Sequence[str], allowed: Sequence[str], strict: bool) -> Parsed:
         if arg.startswith("--") and len(arg) > 2:
             name, eq, inline = arg[2:].partition("=")
             out.flags.append(name)
-            if name in allowed:
+            if name in allowed and name in BOOLEANS and not eq:
+                out.values[name] = "true"
+            elif name in allowed:
                 if eq:
                     out.values[name] = inline
                 elif i + 1 < len(args) and not (strict and args[i + 1].startswith("-") and args[i + 1] != "-"):
@@ -265,9 +270,19 @@ def cmd_verify(call: Call) -> int:
     path = _one_file("verify", call.positionals)
     result = u.verify_file(_ports(call, path), path)
     low = result.lowered
-    _note(call, path, result.fp, level=result.level)
+    _note(call, path, result.fp, level=result.level, state=result.state)
+    as_json = "json" in call.values
+    if as_json:
+        call.out(json.dumps(_verify_body(path, result), separators=(",", ":"), ensure_ascii=False))
     if result.passed:
-        call.stats["outcome"] = "pass"
+        call.stats["outcome"] = "pass" if result.state != "waived" else "waived"
+        if as_json:
+            return 0
+        if result.state == "waived":
+            call.out(f"{path}: waived at level {result.level} (decision {result.waive['decision']}); the failed checks still stand:")
+            for f in result.failed:
+                call.out(f"  failed: {f['check']}" + ("" if f.get("exit") is None else f" (command exited {f['exit']})"))
+            return 0
         if low is None:
             call.out(f"{path}: passed at level {result.level}")
         else:
@@ -293,8 +308,37 @@ def cmd_verify(call: Call) -> int:
                      _lacking_next(t, path, result.lacking, result.failed, low is not None))
 
 
-COMMANDS: Dict[str, Callable[[Call], int]] = {"add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify}
-NEXT: Dict[str, Callable[[Typed], str]] = {"add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next}
+def cmd_waive(call: Call) -> int:
+    path = _one_file("waive", call.positionals)
+    for key in ("by", "decision", "reason"):
+        if key not in call.values:
+            raise Usage(f"waive needs --{key} (waive FILE --by owner --decision ASK_ID --reason TEXT)")
+    try:
+        record = u.waive_file(_ports(call, path), path, call.values["by"], call.values["decision"], call.values["reason"])
+    except d.WaiveRefused as error:
+        _note(call, path, outcome="refused", why=error.why)
+        return call.stop(str(error), 1, waive_next(call.typed()))
+    _note(call, path, record["fp"], outcome="waived", decision=record["decision"])
+    call.out(f"{path}: waived at level {d.SIGN_OFF_LEVEL} by owner (decision {record['decision']}); verify still lists the failed checks")
+    return 0
+
+
+def waive_next(t: Typed) -> str:
+    return f"{t.program} waive {file_of(t)} --by owner --decision ASK_ID --reason TEXT{dir_of(t)}"
+
+
+def _verify_body(path: str, result: u.Verdict) -> Dict[str, Any]:
+    """The `verify --json` object: the schema in CONTRACT.md. `failed` and `lacking` never share a name."""
+    failed = [f["check"] for f in result.failed]
+    return {
+        "file": path, "sha256": result.fp, "level": result.level, "state": result.state,
+        "failed": failed, "lacking": [c for c in result.lacking if c not in failed],
+        "waive": result.waive, "sign_off": d.sign_off(result.state, result.level),
+    }
+
+
+COMMANDS: Dict[str, Callable[[Call], int]] = {"add": cmd_add, "lower": cmd_lower, "run": cmd_run, "verify": cmd_verify, "waive": cmd_waive}
+NEXT: Dict[str, Callable[[Typed], str]] = {"add": add_next, "lower": lambda t: lower_next(t), "run": run_next, "verify": verify_next, "waive": waive_next}
 
 
 # ---- the log ------------------------------------------------------------------------------------------------------------------------

@@ -54,6 +54,7 @@ import { readReviewJobs } from "../../.local/share/agent-harness/workflow_client
 import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus, triagePacket, findingRef, resolveDispositions, rosterRoundCheck, slugify } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import type { StageLimit } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { vouchSignOff, waiveHint } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -863,10 +864,9 @@ async function endCancelled(payload: { name: string; planeItem?: string; notifyT
   }
 }
 
-/** A pass is exit 0 AND the words of a pass at sign-off: `vouch lower FILE read-only` is exit 0 too ("let out at a lowered level"), and is not a sign-off. */
+/** Signed off at sign-off: `vouch verify --json` exits 0 and its `sign_off` is true (a passed file, or one the owner waived). A lowered file is not signed off. */
 async function verifyVouchSignOff(file: string): Promise<boolean> {
-  const v = await runCommand(vouchBin(), ["verify", file], { timeout: 60_000 });
-  return v.code === 0 && v.stdout.trim() === `${file}: passed at level sign-off`;
+  return vouchSignOff(runCommand, vouchBin(), file);
 }
 
 /** How bad one target's code is when targets are combined: a local failure (2, 3 or any unknown code) beats unread (1), which beats an outage (4), which beats clean (0). A local failure is never hidden behind an outage. */
@@ -1639,7 +1639,7 @@ workflow(
             } catch {
               return no("vouch-failed", `owner intent file unreadable: ${vouchFile}`);
             }
-            if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off`);
+            if (!(await verifyVouchSignOff(vouchFile))) return no("vouch-failed", `${vouchFile} does not pass vouch verify at level sign-off. ${waiveHint()}`);
             if (inlineIntent && inlineIntent !== text.trim()) return no("plan-mismatch", "payload ownerIntent differs from ownerIntentFile: the vouched bytes are not what the agents would see");
             appendStageLog(payload.name, "vouch-lock", "passed", Date.now() - t0);
             return { ok: true, outcome: "passed", detail: "vouched", text, sha: sha256Text(text) };

@@ -37,6 +37,14 @@ TS_LOADER = Path(__file__).resolve().parent / "ts_loader.js"
 SEATS = json.loads(MODELS.read_text(encoding="utf-8"))
 CHECKS_MD = REPO / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/references/checks.md"
 GOLDEN = json.loads((Path(__file__).resolve().parent / "vouch_main_briefs.json").read_text(encoding="utf-8"))  # the briefs main wrote before `fast` existed
+# Test-edit: vouch.ts now judges churn from round 2 through its own VOUCH_CHURN_BIN (change reads CHANGE_CHURN_BIN). These tests predate the judge and
+# expect the rounds they always had, so the fake judge answers "progress", which never stops a run. Without it the real judge errors and ends runs early.
+_CHURN_DIR = tempfile.mkdtemp(prefix="vouch-churn-")
+atexit.register(shutil.rmtree, _CHURN_DIR, True)
+_CHURN_BIN = Path(_CHURN_DIR) / "agent-check"
+_CHURN_BIN.write_text('#!/bin/sh\ncat >/dev/null\necho \'{"verdict":"progress","summary":"fake judge: progress","source":"model"}\'\n', encoding="utf-8")
+_CHURN_BIN.chmod(0o755)
+os.environ["VOUCH_CHURN_BIN"] = str(_CHURN_BIN)
 
 _HELPER_STATE = {"proc": None, "dir": None, "req": None, "resp": None, "contract_ran": False}
 
@@ -1150,7 +1158,8 @@ class VouchConverges(unittest.TestCase):
     # ---- proof a: tags parsed, MATERIAL fails, trivial-only passes with residuals on the record, untagged fails
     def test_a_material_item_fails_a_trivial_only_round_passes_and_the_residuals_reach_the_record(self):
         reports = {"1:recall": TAGGED_MATERIAL, "2:recall": TRIVIAL_ONLY}
-        out = run_scenario(scenario("va1", verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, writeReports=True, reports=reports, repair_lines={1: 1}))
+        # Test-edit: --items drops line numbers past the checked file's end, so the file must reach the lines the reports cite (5 and 9); the one-line default file did not.
+        out = run_scenario(scenario("va1", verdicts={"1:recall": "FAIL", "2:recall": "FAIL"}, writeReports=True, reports=reports, repair_lines={1: 1}, fileText="the report\n" + "line\n" * 9))
         res = out["result"]
         self.assertEqual((res["outcome"], res["passed"], res["rounds"]), ("passed", True, 2), out["rows"])
         brief = brief_of(out, "repair-r1")
@@ -1249,7 +1258,8 @@ class VouchConverges(unittest.TestCase):
             "1:facts": 'Repairs\n1. [MATERIAL] Line 4: Change "total is 5" to "total is 5 (of 6 rows)"\n',
         }
         # repair="agent": this test pins the OLD repairer brief's prose; the scoped equivalents are in VouchScopedRepair (conflict loser listed, trivial item applied)
-        out = run_scenario(scenario("va5", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:facts": "FAIL"}, reports=reports, repair="agent"))
+        # Test-edit: --items drops line numbers past the checked file's end, so the file must reach line 4 and hold the quoted "total is 5"; the one-line default file did not.
+        out = run_scenario(scenario("va5", {"maxRounds": 2}, verdicts={"1:recall": "FAIL", "1:facts": "FAIL"}, reports=reports, repair="agent", fileText="a\nb\nc\ntotal is 5\n"))
         brief = brief_of(out, "repair-r1")
         self.assertIn("give different text; apply recall item 1 (the smaller change) only", brief)
         self.assertIn("[apply: shares a line with a MATERIAL item]", brief)
@@ -1581,7 +1591,8 @@ class VouchScopedRepair(unittest.TestCase):
                 continue
             was = run_scenario(scenario(f"sd-{tag}", {"maxRounds": 2, **payload}, verdicts={"1:precision": "FAIL"}, reports={"1:precision": report}, fileText=DOC), wf=old)
             self.assertEqual(normalise(brief_of(was, "repair-r1")), normalise(brief), tag)
-            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms"})) for r in was["rows"]], tag)
+            # Test-edit: round rows now carry `dropped` (the phantom items check_verdict dropped); the key comparison leaves that one field out.
+            self.assertEqual([(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms", "dropped"})) for r in out["rows"]], [(r["stage"], r["outcome"], sorted(set(r) - {"duration_ms", "record_ms", "limit_ms", "dropped"})) for r in was["rows"]], tag)
             self.assertEqual(out["finalText"], was["finalText"])
 
     # ---- rules

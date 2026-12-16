@@ -52,7 +52,8 @@ class SeatRules(unittest.TestCase):
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
         self.need("lead", SIGN_OFF + ("closeout", "vouch.ts"))
-        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify FILE` exits 0 and prints `passed at level sign-off` ("let out at a lowered level", "passed at level answer", and `claim-check` are not sign-off): full procedure in `lead.md` (the bullet "An audit report, and a workstream closeout").',))
+        # Test-edit: sign-off is now `vouch verify --json` and its sign_off field (an owner waiver also sets it), so the pinned bullet changed with it.
+        self.need("coordinator", ('- Audits and closeouts reach Michael only when `vouch verify --json FILE` reports `"sign_off": true` (a pass at level sign-off, or his own waiver that still matches the file; a lowered level, a pass at level answer and `claim-check` are not sign-off): full procedure in `lead.md` (the bullet "An audit report, and a workstream closeout").',))
         self.need("planner", ("vouched",))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):

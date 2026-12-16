@@ -79,6 +79,9 @@ ALLOWLIST = {
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
     # T3 project-path lookup and read-only state files; reads the T3 CLI and runs no coordinator code
     "dot_local/bin/executable_fleet-view": "names the T3 personal hq project path ~/.local/share/coordinator-workspace for t3 thread list --project; reads T3 and the agent-ops state files (open-items.json, the Coordinator thread id) and runs no coordinator code",
+    # vouch waive checks the owner's answer in the ledger; it opens the file read-only and runs no coordinator code
+    "dot_local/share/vouch/vouch/vouch_ledger.py": "vouch waive reads one owner-answered ask from coordinator/ledger.sqlite under the data folder, opened read-only (mode=ro); it runs no coordinator code and writes nothing there",
+    "dot_local/share/vouch/vouch/CONTRACT.md": "documents the ledger path vouch_ledger.py reads read-only for vouch waive",
 }
 SCAN_DIRS = ("dot_local", "dot_claude", "dot_cursor", "dot_codex", "dot_t3", "dot_config", "dot_pi")
 
