@@ -1,21 +1,19 @@
-// Offline shadow calibration for blind review routing. Routes every due judge row to blind review and writes the
-// blind packets. No model or network request, no pass, no review recorded as done. Pinned invocation:
+// Offline routing only. No model or network requests, completed reviews or passes.
 //   node --experimental-strip-types dot_local/share/agent-harness/obligation_kernel/calibrate.ts --contract C.json
 //     --evidence E.json --target T.json --texts X.json --diff D.patch --bar personal|shared --boundary <label>
 //     --out <new dir> --log <private.jsonl> [--screen S.json] [--fault-label <label>]
 // Exit 0 complete, 4 incomplete, 2 bad input (refused before any output), 3 execution failure.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import type { Contract, Row, Target } from "./kernel.ts";
+import type { Contract, Target } from "./kernel.ts";
 import { validateContract, validateEvidence, validateTarget } from "./validate.ts";
-import { FAMILY, HEX_RE, STATES, countEvidence, isRec, judgment, rowFault, screenReport } from "./route.ts";
-import type { Bar, ScreenSource, Screened } from "./route.ts";
+import { type Bar, type ScreenSource, type Screened, FAMILY, HEX_RE, STATES, countEvidence, isRec, judgment, rowFault, screenReport } from "./route.ts";
 
 type Stage = "args" | "log" | "contract" | "texts" | "target" | "evidence" | "screen" | "route" | "write" | "readback";
 type Halt = { exit: 2 | 3; stage: Stage; field: string; reason: string; index: number | null };
-type Ctx = { stage: Stage; fd: number | null; logPath: string; out: string };
-type Facts = Record<string, any>;
+type Ctx = { stage: Stage; out: string };
+type Action = ReturnType<typeof newRecord>;
 
 const FLAGS = ["contract", "evidence", "target", "texts", "diff", "bar", "boundary", "out", "log", "screen", "fault-label"];
 const REQUIRED = ["contract", "evidence", "target", "texts", "bar", "boundary", "out", "log"];
@@ -29,8 +27,7 @@ const halt = (stage: Stage, field: string, reason: string, index: number | null 
 const broke = (stage: Stage, reason: string): Halt => ({ exit: 3, stage, field: stage, reason, index: null });
 const codeOf = (e: unknown): string => (isRec(e) && typeof e.code === "string" ? e.code : "");
 const isHalt = (e: unknown): e is Halt => isRec(e) && (e.exit === 2 || e.exit === 3) && typeof e.stage === "string";
-const tally = (m: Facts, key: string): void => { m[key] = Number(m[key] ?? 0) + 1; };
-// True when child is parent or sits under it. Both are resolved first.
+const tally = (m: Record<string, unknown>, key: string): void => { m[key] = Number(m[key] ?? 0) + 1; };
 const inside = (child: string, parent: string): boolean => (resolve(child) + sep).startsWith(resolve(parent) + sep);
 const tryRead = (path: string): Buffer | null => { try { return readFileSync(path); } catch { return null; } };
 
@@ -56,7 +53,7 @@ function flagValue(argv: string[], name: string): string | undefined {
 // Creation mode does not protect an existing log. Check the opened file before appending.
 function openLog(path: string): number {
   let fd = -1;
-  try { fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600); }
+  try { fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600); }
   catch (e) { throw halt("log", "log", codeOf(e) === "ELOOP" ? "symlink" : "open-failed"); }
   const st = fstatSync(fd);
   if (st.isFile() && (st.mode & 0o077) === 0) return fd;
@@ -66,16 +63,6 @@ function openLog(path: string): number {
 
 function checkOk(check: { ok: true } | { ok: false; field: string }, stage: Stage): void {
   if (!check.ok) throw halt(stage, VALIDATOR_FIELDS.indexOf(check.field) >= 0 ? check.field : "unknown", "invalid");
-}
-
-// Local row checks run first (rowFault), then the validator, then the judge rule.
-function checkRows(value: unknown): Row[] {
-  const fault = rowFault(value);
-  if (fault !== null) throw halt("contract", fault.field, fault.reason, fault.index);
-  checkOk(validateContract(value), "contract");
-  const rows = (value as Contract).rows;
-  if (!rows.some((r) => r.proof.kind === "judge")) throw halt("contract", "rows", "judge-missing");
-  return rows;
 }
 
 function checkTexts(value: unknown): Map<string, string> {
@@ -88,7 +75,6 @@ function checkTexts(value: unknown): Map<string, string> {
   return new Map(Object.entries(value) as [string, string][]);
 }
 
-// Empty, absent or non-utf8 diffs make the routes incomplete; they never make a packet.
 function readDiff(path: string | undefined) {
   const bytes = path === undefined ? null : tryRead(path);
   const arg = path === undefined ? "omitted" : "absent";
@@ -114,17 +100,15 @@ function readScreen(path: string | undefined) {
   return { arg: "present", src: { kind: "parsed", value } as ScreenSource, sha: sha(bytes), label };
 }
 
-// Hashes of the four source files, read beside this script.
-function candidate(): Facts {
+function candidate() {
   try { const dir = dirname(resolve(process.argv[1])); return Object.fromEntries(["route", "calibrate", "kernel", "validate"].map((n) => [n, sha(readFileSync(join(dir, n + ".ts")))])); }
   catch { return {}; }
 }
 
-// One action record per run. Every step writes into this record; nothing is copied into a second table.
-function newRecord(actionId: string, t0: number): Facts {
+function newRecord(t0: number) {
   return {
-    schema: 1, action: "obligation-calibrate", action_id: actionId, utc_start: new Date(t0).toISOString(), utc_end: null, elapsed_ms: null,
-    outcome: null, exit: null, stage: null, cause: null, candidate_sha256: null, bar: null, boundary: null, fault_label: null,
+    schema: 1, action: "obligation-calibrate", action_id: randomUUID(), utc_start: new Date(t0).toISOString(),
+    bar: null, boundary: null, fault_label: null,
     input_sha256: { contract: null, texts: null, target: null, evidence: null, diff: null, screen: null },
     diff_arg: "omitted", screen_arg: "omitted", screen_label_sha256: null, due: 0, slots: 0, routed: 0, skipped: 0, excess: 0,
     texts_extra: 0, screen_extra_keys: 0, incomplete: { count: 0, reasons: {} }, screen_faults: { count: 0, reasons: {} },
@@ -134,36 +118,41 @@ function newRecord(actionId: string, t0: number): Facts {
   };
 }
 
-// Runs every check, then routes and builds packets in memory. Nothing is written until all checks pass.
-function calibrate(argv: string[], ctx: Ctx, rec: Facts): number {
+function calibrate(argv: string[], ctx: Ctx, rec: Action): number {
   const a = parseArgs(argv);
   if (a.bar !== "personal" && a.bar !== "shared") throw halt("args", "bar", "bad-value");
   if (!LABEL_RE.test(a.boundary)) throw halt("args", "boundary", "bad-format");
   if (a["fault-label"] !== undefined && !LABEL_RE.test(a["fault-label"])) throw halt("args", "fault_label", "bad-format");
-  const bar = a.bar as Bar; Object.assign(rec, { bar, boundary: a.boundary, fault_label: a["fault-label"] ?? null });
-  const load = (stage: Stage, path: string): unknown => {
+  const bar = a.bar as Bar;
+  Object.assign(rec, { bar, boundary: a.boundary, fault_label: a["fault-label"] ?? null });
+  const load = (stage: "contract" | "texts" | "target" | "evidence", path: string): unknown => {
     ctx.stage = stage; const bytes = tryRead(path);
     if (bytes === null) throw halt(stage, stage, "unreadable");
-    rec.input_sha256[stage] = sha(bytes);
+    Object.assign(rec.input_sha256, { [stage]: sha(bytes) });
     try { return JSON.parse(bytes.toString("utf8")); } catch { throw halt(stage, stage, "not-json"); }
   };
-  const rows = checkRows(load("contract", a.contract));
+  const contract = load("contract", a.contract);
+  const fault = rowFault(contract);
+  if (fault) throw halt("contract", fault.field, fault.reason, fault.index);
+  checkOk(validateContract(contract), "contract");
+  const rows = (contract as Contract).rows;
+  const judges = rows.filter((r) => r.proof.kind === "judge");
+  if (!judges.length) throw halt("contract", "rows", "judge-missing");
   const texts = checkTexts(load("texts", a.texts));
   const target = load("target", a.target) as Target; checkOk(validateTarget(target), "target");
   const evidence = load("evidence", a.evidence) as unknown[]; checkOk(validateEvidence(evidence), "evidence");
 
   // Unmatched and malformed items go to the lead by index. Evidence itself is never copied.
-  const lead: string[] = [];
-  const note = (o: Facts): void => { lead.push(JSON.stringify(o) + "\n"); };
   const ev = countEvidence(evidence, new Set(rows.map((r) => r.id)));
-  ev.notes.forEach((n) => note(n));
+  const lead: object[] = [...ev.notes];
 
-  ctx.stage = "screen"; const screen = readScreen(a.screen); ctx.stage = "route";
-  const judges = rows.filter((r) => r.proof.kind === "judge");
+  ctx.stage = "screen";
+  const screen = readScreen(a.screen);
+  ctx.stage = "route";
   const diff = readDiff(a.diff);
   const report = screenReport(screen.src, judges.map((r) => r.id));
-  report.malformed.forEach((index) => note({ kind: "malformed-screen", index }));
-  report.unmatched.forEach((u) => note({ kind: "unmatched-screen", index: u.index, id_sha256: sha(u.id) }));
+  report.malformed.forEach((index) => lead.push({ kind: "malformed-screen", index }));
+  report.unmatched.forEach((u) => lead.push({ kind: "unmatched-screen", index: u.index, id_sha256: sha(u.id) }));
   Object.assign(rec, {
     due: judges.length, matched: { evidence: ev.matched }, diff_arg: diff.arg, screen_arg: screen.arg, screen_label_sha256: screen.label,
     screen_extra_keys: report.extra_keys, unmatched: { evidence: ev.unmatched, screen: report.unmatched.length },
@@ -178,18 +167,18 @@ function calibrate(argv: string[], ctx: Ctx, rec: Facts): number {
     tally(rec.screen_states, shot.state);
     if (shot.state === "unusable") {
       tally(rec.screen_faults, "count"); tally(rec.screen_faults.reasons, shot.reason ?? "unknown");
-      note({ kind: "screen-fault", judgment_id: row.id, reason: shot.reason });
+      lead.push({ kind: "screen-fault", judgment_id: row.id, reason: shot.reason });
     }
     const j = judgment(row, bar, shot, texts.get(row.text_sha256), target, diff);
     const bodySha = j.built === null ? null : sha(j.built.body);
     if (j.built !== null && bodySha !== null) packets.push({ judgment_id: row.id, file: j.built.file, body: j.built.body, sha: bodySha });
     if (j.why.length > 0) {
       tally(rec.incomplete, "count"); j.why.forEach((r) => tally(rec.incomplete.reasons, r));
-      note({ kind: "incomplete", judgment_id: row.id, reasons: j.why });
+      lead.push({ kind: "incomplete", judgment_id: row.id, reasons: j.why });
     }
     if (j.routes.length > FAMILY[bar].length) {
       rec.excess += 1;
-      note({ kind: "excess", judgment_id: row.id, slots: j.routes.length, minimum: FAMILY[bar].length });
+      lead.push({ kind: "excess", judgment_id: row.id, slots: j.routes.length, minimum: FAMILY[bar].length });
     }
     routeLines.push(...j.routes.map((r) => JSON.stringify({ ...r, packet_sha256: bodySha }) + "\n"));
   }
@@ -207,64 +196,75 @@ function calibrate(argv: string[], ctx: Ctx, rec: Facts): number {
     mkdirSync(blind, { mode: 0o700 });
     for (const p of packets) { if (dirname(resolve(a.out, p.file)) !== blind) throw broke("write", "write"); put(p.file, p.body); }
     put("routes.jsonl", routeLines.join(""));
-    put("lead.jsonl", lead.join(""));
+    put("lead.jsonl", lead.map((n) => JSON.stringify(n) + "\n").join(""));
   } catch (err) { throw isHalt(err) ? err : broke("write", "write"); }
   return packets.length === judges.length ? 0 : 4;
 }
 
-// Appends the action record to the private log, writes its copy beside the output, and reads both back.
-function persist(ctx: Ctx, rec: Facts): Halt | null {
-  if (ctx.fd === null) return null;
-  const text = JSON.stringify(rec) + "\n";
-  const made = ctx.out !== "";
-  const readsBack = (path: string): boolean => JSON.parse(readFileSync(path, "utf8").trimEnd().split("\n").pop() ?? "").action_id === rec.action_id;
-  try { if (made) writeFileSync(join(ctx.out, "log.json"), text, { flag: "wx", mode: 0o600 }); } catch { return broke("write", "write"); }
-  try { writeSync(ctx.fd, text); } catch { return broke("write", "log-write"); }
-  try { return readsBack(ctx.logPath) && (!made || readsBack(join(ctx.out, "log.json"))) ? null : broke("readback", "readback"); }
-  catch { return broke("readback", "readback"); }
+// Check only new appends. Another run may have written after ours.
+function append(fd: number, path: string, text: string): void {
+  const start = Math.max(0, fstatSync(fd).size - 1);
+  try {
+    if (writeSync(fd, text) !== Buffer.byteLength(text)) throw broke("write", "log-write");
+  } catch { throw broke("write", "log-write"); }
+  const reader = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const bytes = Buffer.alloc(fstatSync(fd).size - start);
+    const n = readSync(reader, bytes, 0, bytes.length, start);
+    const lines = bytes.toString("utf8", 0, n).split("\n").slice(0, -1);
+    if (!lines.some((s) => s + "\n" === text && JSON.parse(s).action_id)) throw broke("readback", "readback");
+  } finally { closeSync(reader); }
 }
 
-function main(): void {
+function main(argv: string[]): void {
   const t0 = Date.now();
-  const argv = process.argv.slice(2);
-  const rec = newRecord(randomUUID(), t0);
-  const ctx: Ctx = { stage: "args", fd: null, logPath: "", out: "" };
-  let halted: Halt | null = null; let exit = 0;
+  const rec = newRecord(t0);
+  const ctx: Ctx = { stage: "args", out: "" };
+  const log = flagValue(argv, "log");
+  let fd: number | undefined;
+  let halted: Halt | null = null;
+  let result = 0;
   try {
-    const log = flagValue(argv, "log");
     if (log === undefined) throw halt("args", "args", "missing-flag");
     const out = flagValue(argv, "out");
     if (out !== undefined && inside(log, out)) throw halt("log", "log", "inside-out");
-    ctx.logPath = log;
-    ctx.fd = openLog(log);
-    exit = calibrate(argv, ctx, rec);
-  } catch (e) {
-    halted = isHalt(e) ? e : broke(ctx.stage, "exception");
-    exit = halted.exit;
+    fd = openLog(log);
+    result = calibrate(argv, ctx, rec);
+  } catch (e) { halted = isHalt(e) ? e : broke(ctx.stage, "exception"); }
+
+  function finish(): string {
+    const cause = halted && { field: halted.field, reason: halted.reason, index: halted.index };
+    const exit = halted?.exit ?? result;
+    return JSON.stringify({ ...rec, utc_end: new Date().toISOString(), elapsed_ms: Date.now() - t0,
+      outcome: OUTCOMES[exit], exit, stage: halted?.stage ?? ctx.stage, cause, candidate_sha256: candidate() }) + "\n";
   }
-  const cause = halted === null ? null : { field: halted.field, reason: halted.reason, index: halted.index };
-  Object.assign(rec, {
-    utc_end: new Date().toISOString(), elapsed_ms: Date.now() - t0, outcome: OUTCOMES[exit], exit,
-    stage: halted?.stage ?? ctx.stage, cause, candidate_sha256: candidate(),
-  });
-  // A refusal at the log stage has no valid log to write to, so stderr is then the only account.
-  if (halted?.stage !== "log") {
-    const failed = persist(ctx, rec);
-    if (failed !== null) { halted = failed; exit = 3; }
+  // Finalize any copy failure before the single private append.
+  let text = finish();
+  if (ctx.out) {
+    const copy = join(ctx.out, "log.json");
+    try {
+      writeFileSync(copy, text, { flag: "wx", mode: 0o600 });
+      ctx.stage = "readback";
+      const saved = readFileSync(copy, "utf8");
+      if (saved !== text || JSON.parse(saved).action_id !== rec.action_id) throw broke("readback", "readback");
+    } catch { halted = broke(ctx.stage, ctx.stage); text = finish(); }
   }
-  if (exit === 0 || exit === 4) {
-    const summary = {
-      action_id: rec.action_id, outcome: OUTCOMES[exit], ok: exit === 0, due: rec.due, slots: rec.slots, routed: rec.routed, skipped: 0,
+  try {
+    if (fd !== undefined && log !== undefined) {
+      try { append(fd, log, text); } finally { closeSync(fd); }
+    }
+  } catch (e) { halted = isHalt(e) ? e : broke("readback", "readback"); }
+  if (!halted) {
+    process.stdout.write(JSON.stringify({
+      action_id: rec.action_id, outcome: OUTCOMES[result], ok: result === 0, due: rec.due, slots: rec.slots, routed: rec.routed, skipped: 0,
       incomplete: rec.incomplete.count, unmatched: rec.unmatched.evidence + rec.unmatched.screen, recall: "unknown",
-    };
-    process.stdout.write(JSON.stringify(summary) + "\n");
+    }) + "\n");
   } else {
-    const h = halted ?? broke(ctx.stage, "exception");
-    const at = h.index === null ? "" : " index=" + h.index;
-    const line = h.exit === 3 ? "EXECUTION-FAILURE " + h.reason : "BAD-INPUT " + h.field + " " + h.reason + at;
+    const at = halted.index === null ? "" : " index=" + halted.index;
+    const line = halted.exit === 3 ? "EXECUTION-FAILURE " + halted.reason : "BAD-INPUT " + halted.field + " " + halted.reason + at;
     process.stderr.write(line + " action=" + rec.action_id + "\n");
   }
-  process.exitCode = exit;
+  process.exitCode = halted?.exit ?? result;
 }
 
-main();
+main(process.argv.slice(2));

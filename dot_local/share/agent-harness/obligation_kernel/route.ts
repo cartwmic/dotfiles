@@ -44,8 +44,9 @@ export function rowFault(value: unknown): Fault | null {
     if (RESERVED_RE.test(r.id.toLowerCase())) return fail("rows.id", "reserved-name");
     if (typeof r.text_sha256 !== "string" || !HEX_RE.test(r.text_sha256)) return fail("rows.text_sha256", "bad-format");
     if (typeof p.kind !== "string" || KINDS.indexOf(p.kind) < 0) return fail("rows.proof.kind", "bad-kind");
+    // Every slot lists all peers. Refuse oversized requests before allocating this quadratic output.
     const m = p.min_producers;
-    if (m !== undefined && (typeof m !== "number" || !Number.isInteger(m) || m < 1)) return fail("rows.min_producers", "bad-value");
+    if (m !== undefined && (typeof m !== "number" || !Number.isInteger(m) || m < 1 || m > 256)) return fail("rows.min_producers", "bad-value");
   }
   return null;
 }
@@ -68,7 +69,7 @@ export function countEvidence(items: unknown[], ids: Set<string>) {
 }
 
 // Slots for one judgment: the bar's table, or the row's own count when that is higher.
-// Every slot needs its own distinct producer. Routes say nothing about completion.
+// Routes are private. Only the referenced blind packet may go to a reviewer.
 export function routesFor(row: Row, bar: Bar, screen: Screened, packet: string | null, reasons: string[]) {
   const n = Math.max(FAMILY[bar].length, row.proof.min_producers ?? 1);
   const slots = Array.from({ length: n }, (_, i) => i + 1);
