@@ -36,11 +36,22 @@ export type Ruling = {
   reason?: string;
   ref?: string;
 };
+// A waiver is a Michael-only, head-pinned override for one named row. It never clears an off-limits rail.
+export type Waiver = {
+  row: string;
+  head: string;
+  reason: string;
+  followup: string;
+  owner_ref: string;
+  author: string;
+  utc: string;
+};
 export type Contract = {
   schema: 1;
   rows: Row[];
   not_rows: { text_sha256: string; source: string; reason: string }[];
   rulings?: Ruling[];
+  waivers?: Waiver[];
 };
 export type Citation = { file: string; line: number };
 export type Evidence = {
@@ -73,8 +84,9 @@ export type Target = {
   lines?: Record<string, number>;
 };
 export type OwnerAnswer = "verified" | "unverified" | "unavailable";
+export type OwnerBinding = { verb: "waive"; row: string; head: string };
 export interface OwnerSource {
-  verify(ref: string): OwnerAnswer;
+  verify(ref: string, binding?: OwnerBinding): OwnerAnswer;
 }
 export type ItemResult = { producer: string; status: Verdict; cause?: Cause; detail?: string };
 export type RowResult = { row: string; status: Verdict; causes: string[]; items: ItemResult[] };
@@ -88,8 +100,17 @@ export type Delta = {
   proof?: Proof;
   scope?: Scope;
   ruling?: unknown;
+  waiver?: unknown;
 };
-export type AmendReason = "untyped-rewrite" | "not-owner" | "proof-downgrade" | "decision-scope" | "duplicate-ruling";
+export type AmendReason =
+  | "untyped-rewrite"
+  | "not-owner"
+  | "proof-downgrade"
+  | "decision-scope"
+  | "duplicate-ruling"
+  | "off-limits"
+  | "bad-followup"
+  | "duplicate-waiver";
 export type AmendResult =
   | { ok: true; contract: Contract }
   | { ok: false; reason: AmendReason; detail: string };
@@ -113,6 +134,58 @@ const PROOF_FIELDS = [
   "kind", "covers", "watched", "min_producers", "legacy_review_ok", "allowed_skips",
 ];
 const RULING_FIELDS = ["id", "text", "text_sha256", "scope", "by", "created_at", "reason", "ref"];
+const WAIVER_FIELDS = ["row", "head", "reason", "followup", "owner_ref", "author", "utc"];
+
+function exactToken(v: unknown): v is string {
+  return typeof v === "string" && v !== "" && v.trim() === v;
+}
+
+function nonEmptyTrimmed(v: unknown): boolean {
+  return typeof v === "string" && v.trim() !== "";
+}
+
+export function isValidFollowup(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  return /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/[1-9][0-9]*$/.test(v) ||
+    /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(v);
+}
+
+export function isOffLimitsRail(row: string): boolean {
+  return /(?:^|[-_.:])(leaked-secret|secret-leak|secrets?)(?:$|[-_.:])/i.test(row) ||
+    /(?:^|[-_.:])store[-_]?corrupt(?:$|[-_.:])/i.test(row) ||
+    /(?:^|[-_.:])(signed-file|signed-input|signed-mutation|in-place-mutation|mutate-signed)(?:$|[-_.:])/i.test(row);
+}
+
+function isWatchedObserveRow(row: Row): boolean {
+  return row.proof.kind === "observe" && Array.isArray(row.proof.watched) && row.proof.watched.length > 0;
+}
+
+function validWaiverShape(v: unknown): v is Waiver {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const w = v as Record<string, unknown>;
+  if (hasUnknown(Object.keys(w), WAIVER_FIELDS)) return false;
+  return (
+    exactToken(w.row) &&
+    exactToken(w.head) &&
+    nonEmptyTrimmed(w.reason) &&
+    isValidFollowup(w.followup) &&
+    exactToken(w.owner_ref) &&
+    nonEmptyTrimmed(w.author) &&
+    nonEmptyTrimmed(w.utc)
+  );
+}
+
+function hasVerifiedWaiver(c: Contract, row: Row, head: string, items: ItemResult[], owner: OwnerSource): boolean {
+  if (isOffLimitsRail(row.id) || isWatchedObserveRow(row)) return false;
+  if (items.some((it) => it.cause === "watched-path-changed")) return false;
+  if (!Array.isArray(c.waivers)) return false;
+  for (const w of c.waivers) {
+    if (!validWaiverShape(w)) continue;
+    if (w.row !== row.id || w.head !== head) continue;
+    if (owner.verify(w.owner_ref, { verb: "waive", row: row.id, head }) === "verified") return true;
+  }
+  return false;
+}
 
 export function ownerNone(): OwnerSource {
   return { verify: () => "unavailable" };
@@ -277,6 +350,10 @@ export function evaluate(c: Contract, ev: Evidence[], t: Target, owner: OwnerSou
       status = "unproven";
       rowCauses = ["missing/too-few-producers"];
     }
+    if (status !== PASS && hasVerifiedWaiver(c, row, t.head, items, owner)) {
+      status = PASS;
+      rowCauses = [];
+    }
     rows.push({ row: row.id, status, causes: rowCauses, items });
     if (status === "violated") verdict = "violated";
     else if (status === "unproven" && verdict === PASS) verdict = "unproven";
@@ -318,7 +395,7 @@ export function freeze(c: Contract, sentences: string[]): FreezeResult {
 
 function asDelta(v: unknown): Delta | undefined {
   const d = v as Delta | null;
-  if (!["add", "remove", "edit", "ruling"].includes(d?.op ?? "")) return undefined;
+  if (!["add", "remove", "edit", "ruling", "waive"].includes(d?.op ?? "")) return undefined;
   return d ?? undefined;
 }
 
@@ -402,11 +479,71 @@ export function addRuling(frozen: Contract, ruling: unknown): AmendResult {
   return { ok: true, contract: { ...frozen, rulings: [...existing, clean] } };
 }
 
+export function addWaiver(frozen: Contract, waiver: unknown, owner: OwnerSource): AmendResult {
+  if (!uniqueRowIds(frozen)) return refuse("untyped-rewrite", "duplicate row id");
+  if (frozen.waivers !== undefined) {
+    if (!Array.isArray(frozen.waivers)) return refuse("untyped-rewrite", "waivers must be an array");
+    for (const x of frozen.waivers) {
+      if (
+        typeof x !== "object" ||
+        x === null ||
+        Array.isArray(x) ||
+        !exactToken((x as { row?: unknown }).row) ||
+        !exactToken((x as { head?: unknown }).head)
+      ) {
+        return refuse("untyped-rewrite", "malformed existing waiver");
+      }
+    }
+  }
+  if (typeof waiver !== "object" || waiver === null || Array.isArray(waiver)) {
+    return refuse("untyped-rewrite", "waiver must be an object");
+  }
+  const w = waiver as Record<string, unknown>;
+  if (hasUnknown(Object.keys(w), WAIVER_FIELDS)) return refuse("untyped-rewrite", "waiver has an unknown field");
+  if (
+    !exactToken(w.row) ||
+    !exactToken(w.head) ||
+    !nonEmptyTrimmed(w.reason) ||
+    !nonEmptyTrimmed(w.author) ||
+    !nonEmptyTrimmed(w.utc)
+  ) {
+    return refuse("untyped-rewrite", "waiver needs exact row and head plus nonempty reason, author and utc");
+  }
+  const row = w.row;
+  const head = w.head;
+  const targetRow = frozen.rows.find((r) => r.id === row);
+  if (isOffLimitsRail(row) || (targetRow !== undefined && isWatchedObserveRow(targetRow))) {
+    return refuse("off-limits", "cannot waive an off-limits rail");
+  }
+  if (!isValidFollowup(w.followup)) {
+    return refuse("bad-followup", "followup must be a GitHub issue URL or Plane key");
+  }
+  if (targetRow === undefined) return refuse("untyped-rewrite", "unknown row");
+  if (!exactToken(w.owner_ref) || owner.verify(w.owner_ref, { verb: "waive", row, head }) !== "verified") {
+    return refuse("not-owner", "waive needs a verified owner message");
+  }
+  const existing = frozen.waivers ?? [];
+  if (existing.some((x) => x.row === row && x.head === head)) {
+    return refuse("duplicate-waiver", "waiver already recorded for row and head");
+  }
+  const clean: Waiver = {
+    row,
+    head,
+    reason: (w.reason as string).trim(),
+    followup: w.followup as string,
+    owner_ref: w.owner_ref,
+    author: (w.author as string).trim(),
+    utc: (w.utc as string).trim(),
+  };
+  return { ok: true, contract: { ...frozen, waivers: [...existing, clean] } };
+}
+
 export function amend(frozen: Contract, delta: unknown, author: string, owner: OwnerSource): AmendResult {
   if (!uniqueRowIds(frozen)) return refuse("untyped-rewrite", "duplicate row id");
   const d = asDelta(delta);
   if (d === undefined) return refuse("untyped-rewrite", droppedDetail(frozen, delta));
   if (d.op === "ruling") return addRuling(frozen, d.ruling);
+  if (d.op === "waive") return addWaiver(frozen, d.waiver, owner);
   if (d.op === "add") {
     if (typeof d.row !== "object" || d.row === null || Array.isArray(d.row)) {
       return refuse("untyped-rewrite", "add needs a row object");
@@ -423,7 +560,8 @@ export function amend(frozen: Contract, delta: unknown, author: string, owner: O
       return refuse("untyped-rewrite", "add needs a new row id");
     }
     const rulings = frozen.rulings === undefined ? {} : { rulings: frozen.rulings };
-    return { ok: true, contract: { schema: frozen.schema, rows: [...frozen.rows, r], not_rows: frozen.not_rows, ...rulings } };
+    const waivers = frozen.waivers === undefined ? {} : { waivers: frozen.waivers };
+    return { ok: true, contract: { schema: frozen.schema, rows: [...frozen.rows, r], not_rows: frozen.not_rows, ...rulings, ...waivers } };
   }
   const old = frozen.rows.find((r) => r.id === d.row);
   if (old === undefined) return refuse("untyped-rewrite", "unknown row");

@@ -10,8 +10,8 @@ import type { Check } from "./validate.ts";
 // R1 (rulings) imports: kept on their own lines so the parallel R2 change rebases cleanly.
 import { createHash } from "node:crypto";
 import { renameSync, unlinkSync } from "node:fs";
-import { addRuling } from "./kernel.ts";
-import type { Ruling } from "./kernel.ts";
+import { addRuling, addWaiver } from "./kernel.ts";
+import type { Ruling, Waiver } from "./kernel.ts";
 
 // The owner adapter, owner-answers.ts. cli.ts never imports it at the top: it is loaded only when a command is
 // given --owner-answers (attachOwnerAdapter). A failed load is "import-failed" and the command says so.
@@ -219,12 +219,12 @@ function authorizeRuling(ctx: Ctx): { ok: true; by: string } | { ok: false } {
 }
 
 // Writes next to the destination, then renames over it, so a reader never sees half a contract.
-function writeAtomic(dest: string, text: string): void {
+function writeAtomic(dest: string, text: string, failureName = "ruling-write"): void {
   const tmp = dest + "." + process.pid + ".tmp";
   try {
     writeFileSync(tmp, text, { flag: "wx" });
   } catch {
-    throw new StoreFailure("ruling-write");
+    throw new StoreFailure(failureName);
   }
   try {
     renameSync(tmp, dest);
@@ -234,7 +234,7 @@ function writeAtomic(dest: string, text: string): void {
     } catch {
       // Already gone.
     }
-    throw new StoreFailure("ruling-write");
+    throw new StoreFailure(failureName);
   }
 }
 
@@ -283,6 +283,60 @@ function doRuling(ctx: Ctx, rest: string[]): Outcome {
   };
 }
 // --- end R1 ---
+
+// --- R4: waivers ---
+const WAIVE_FLAGS = ["--contract", "--row", "--head", "--reason", "--followup", "--owner-answers", "--owner-message", "--out"];
+
+function doWaive(ctx: Ctx, f: Flags): Outcome {
+  for (const key of Object.keys(f)) if (!WAIVE_FLAGS.includes(key)) throw new BadInput("bad-args");
+  const contractArg = need(f, "contract");
+  if (contractArg.trim() === "") throw new BadInput("field=contract reason=empty");
+  const row = need(f, "row");
+  if (row.trim() === "") throw new BadInput("field=row reason=empty");
+  const head = need(f, "head");
+  if (head.trim() === "") throw new BadInput("field=head reason=empty");
+  const reason = need(f, "reason");
+  if (reason.trim() === "") throw new BadInput("field=reason reason=empty");
+  const followup = need(f, "followup");
+  if (followup.trim() === "") throw new BadInput("field=followup reason=empty");
+  if (f["--out"] !== undefined && f["--out"].trim() === "") throw new BadInput("field=out reason=empty");
+  const contractPath = resolve(ctx.cwd, contractArg);
+  const outPath = f["--out"] === undefined ? contractPath : resolve(ctx.cwd, f["--out"]);
+  const contract = load(contractPath);
+  must(validateContract(contract));
+  const sha = contractDigest(contract as Contract);
+  const waiver: Waiver = {
+    row,
+    head,
+    reason,
+    followup,
+    owner_ref: f["--owner-message"] ?? "",
+    author: "michael",
+    utc: new Date().toISOString(),
+  };
+  const res = addWaiver(contract as Contract, waiver, ownerFrom(ctx, f));
+  if (!res.ok) {
+    return {
+      code: 1,
+      lines: ["REFUSED waive row=" + row + " reason=" + res.reason],
+      verdict: "refused",
+      contractSha: sha,
+      unmet: [],
+      meta: { head, row, followup, reason: res.reason },
+    };
+  }
+  const newSha = contractDigest(res.contract);
+  writeAtomic(outPath, JSON.stringify(res.contract, null, 2) + "\n", "waive-write");
+  return {
+    code: 0,
+    lines: ["ACCEPTED waive row=" + row + " head=" + head + " digest=" + newSha],
+    verdict: "accepted",
+    contractSha: newSha,
+    unmet: [],
+    meta: { head, row, followup, owner_ref: waiver.owner_ref, waiver_by: "michael" },
+  };
+}
+// --- end R4 ---
 
 // Open items. The CLI owns this store: $XDG_STATE_HOME/agent-harness/obl-items.jsonl, one JSON record per
 // line, append-only. The record rules and the fold live in validate.ts, shared with `store append`.
@@ -549,6 +603,7 @@ function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
   if (cmd === "ruling") return doRuling(ctx, rest);
   const f = flags(rest);
   if (cmd === "render-context") return doRenderContext(f);
+  if (cmd === "waive") return doWaive(ctx, f);
   if (cmd === "evaluate") return doEvaluate(ctx, f);
   if (cmd === "freeze") return doFreeze(f);
   if (cmd === "amend") return doAmend(ctx, f);
@@ -692,7 +747,7 @@ export function storeCall(i: StoreCall): StoreResult {
 async function attachOwnerAdapter(ctx: Ctx): Promise<void> {
   if (resolveMode(ctx) === undefined) return;
   const cmd = ctx.argv[0] ?? "";
-  if (cmd !== "evaluate" && cmd !== "amend" && cmd !== "chain") return;
+  if (cmd !== "evaluate" && cmd !== "amend" && cmd !== "chain" && cmd !== "waive") return;
   let f: Flags;
   try {
     f = flags(ctx.argv.slice(1));
