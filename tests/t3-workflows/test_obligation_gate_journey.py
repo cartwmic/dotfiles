@@ -7,8 +7,10 @@ rules and the workflow log are the real ones. Each case runs in its own process,
 RealChain runs the kernel chain for real, without the merge-gate harness: record.ts, `obl evaluate`, owner-answers on a
 scratch T3-shaped store, and receipts from proof_run.py. MergeGateReal runs the merge-gate path itself with those real binaries
 on the shared-bar dotfiles repo (the bar comes from the PR's repo), so the owner row is required. It also checks the Plane
-refusal comment and report mode past a real record.ts exit 1 and exit 2. Not yet covered: a held record written by a real
-harness change run (the harness writes the change record itself).
+refusal comment and report mode past a real record.ts exit 1 and exit 2.
+
+ChangeRunRecordsDiffCutFalse runs change.ts for real in the harness and reads back the change record it writes: every review in
+it carries diffCut false, after a first pass and after a fix round. That record is not run through the gate.
 
     python3 tests/t3-workflows/test_obligation_gate_journey.py
 """
@@ -25,6 +27,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_lib import CHANGE_COMMON  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
 
 PRELUDE = r"""
@@ -387,6 +390,56 @@ class MergeGateReal(ChainFixture):
 
     def test_missing_obl_is_an_execution_failure_with_a_gate_row(self):
         self.run_gate(suite=True, obl=str(self.tmp / "no-such-obl"), merged=False, rows=[["gate", "exec-failure"]])
+
+
+# A real change run: change.ts itself, with the harness's stand-in agents. The builder writes a file, every reviewer passes, and the run
+# writes its change record, which is read back here.
+REAL_CHANGE_RUN_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+  scripted({ implement: writes('a.txt') });
+  const r = await done(changePayload(repo, { name: 'diffcut-real-run', ownerIntent: 'Every review in the change record says whether its diff was cut' }));
+  const rec = JSON.parse(fs.readFileSync(recordFileFor(r.result.name), 'utf8'));
+  console.log(JSON.stringify({ outcome: r.result.outcome, expectedReviewers: rec.expectedReviewers, reviews: rec.reviews }));
+});
+"""
+
+
+# The same run, but the first diff round fails every reviewer on a finding the builder fixes; the second round passes. The record keeps that round's reviews.
+REAL_FIX_ROUND_RUN_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+  const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] };
+  const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+  const fixes = (name, o, ctx) => {
+    writes(name.replace(/[^a-z0-9]/gi, '_') + '.txt')(name, o, ctx);
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref) => ({ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the file is written' })) };
+  };
+  scripted({ implement: writes('a.txt'), 'diff-review-*': (n) => (n.includes('-f2') ? PASS : FAIL), 'fix-review-f*': fixes });
+  script.answer = (name) => (name.startsWith('repair-stop') ? 'continue' : 'approve');
+  const r = await done(changePayload(repo, { name: 'diffcut-fix-round-run', ownerIntent: 'Every review in the change record says whether its diff was cut' }));
+  const rec = JSON.parse(fs.readFileSync(recordFileFor(r.result.name), 'utf8'));
+  console.log(JSON.stringify({ outcome: r.result.outcome, expectedReviewers: rec.expectedReviewers, reviews: rec.reviews }));
+});
+"""
+
+
+class ChangeRunRecordsDiffCutFalse(unittest.TestCase):
+    def assert_every_review_not_cut(self, out):
+        self.assertEqual(out["outcome"], "completed")
+        self.assertTrue(out["reviews"], "the change record has reviews")
+        self.assertEqual(sorted(r["name"] for r in out["reviews"]), sorted(out["expectedReviewers"]))
+        for r in out["reviews"]:
+            # A missing field is not false: the kernel's adapter reads a missing diffCut as unproven.
+            self.assertIn("diffCut", r, r["name"])
+            self.assertIs(r["diffCut"], False, r["name"])
+
+    def test_every_review_in_a_real_change_record_says_its_diff_was_not_cut(self):
+        first = run_harness("diffcut-real-first-pass", REAL_CHANGE_RUN_JS)
+        self.assert_every_review_not_cut(first)
+        fixed = run_harness("diffcut-real-after-fix", REAL_FIX_ROUND_RUN_JS)
+        self.assert_every_review_not_cut(fixed)
+        # The fix-round record's reviews come from the second round (stage names end -f2), not the first pass.
+        self.assertEqual({r["voteSource"]["stage"] for r in fixed["reviews"]}, {f"diff-review-{r['name']}-f2" for r in fixed["reviews"]})
 
 
 if __name__ == "__main__":
