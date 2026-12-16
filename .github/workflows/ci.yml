@@ -23,9 +23,10 @@ name: CI
 # `full-suite wall time: <seconds> s` to its log and run summary (steps "Start the full-suite timer" to "Log the full-suite wall time"), so that median can be read. To run the whole suite by hand:
 #   gh workflow run ci.yml --ref <branch>        (a person or an agent)
 # Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`). On a push to main the suite runs in full and job `plan` may skip it by reuse; the PR-only steps
-# (test edits, refusal baseline, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and `plan` is skipped.
+# (test edits, refusal baseline, proof shape, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and `plan` is skipped.
 # The way back from the full suite on every push to main: delete the `push:` trigger below (the file is then manual plus pull request again). The way back from the fast job: delete the `pull_request:` trigger below
 # (job `fast` then never runs). The way back from job `reached-lines`: delete the job (the `Reached lines` note then runs nowhere). The way back to the full suite on every pull request: delete the `github.event_name != 'pull_request'` conditions and the `fast` job.
+# The way back from the proof-shape check: delete its step in job `fast`.
 on:
   workflow_dispatch:
   push:
@@ -62,7 +63,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0 # the two commit-walk steps below read every commit of the PR
+          fetch-depth: 0 # the two commit-walk steps and the proof-shape merge base below need every commit of the PR
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -129,6 +130,20 @@ jobs:
           name: rule-tiers-check-trailer-log
           path: ${{ runner.temp }}/state/agent-harness/rule-tiers.jsonl
           if-no-files-found: warn
+      # Two-Lane proof shape (design-principles.md §12): refuse lines a PR adds that import a mock library, hand-write a stand-in for an I/O port, write
+      # another component's private store, or build with curl or gcc under tests/. PRs only; push to main is not judged. It diffs from the merge base, not
+      # base.sha, so mock lines main removed after the branch point are not read as added. Way back: delete this step.
+      - name: "Proof shape: fail when a PR adds a mock, a port stand-in, a foreign store write or a test build step (dot_local/bin/executable_check-proof-shape)"
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+        run: |
+          set -euo pipefail
+          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          echo "proof shape: diff $MERGE_BASE..$HEAD_SHA (merge base of $BASE_SHA and the head)"
+          python3 dot_local/bin/executable_check-proof-shape --base "$MERGE_BASE" --head "$HEAD_SHA"
       # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
       # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
       - name: "Refusal baseline: fail when it gains a line or raises a count since the base (scripts/check-refusal-log.py --base)"
