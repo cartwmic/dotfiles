@@ -58,7 +58,8 @@ exec "$CHEZMOI_REAL" "$@"
 """
 
 # A stub `t3` in the real shape of `t3 workflow list --status STATUS --json`: the runs in T3_RUNS (a JSON file) that have that status, as a JSON list of
-# objects with the real fields. T3_MODE=fail exits 1; T3_MODE=garbage prints what is not JSON. Every call is appended to T3_LOG.
+# objects with the real fields. T3_MODE=fail exits 1; T3_MODE=garbage prints what is not JSON; T3_MODE=object prints a JSON object instead of a list.
+# Every call is appended to T3_LOG.
 T3_STUB = """#!%(python)s
 import json
 import os
@@ -75,6 +76,9 @@ if os.environ.get("T3_MODE") == "fail":
     sys.exit(1)
 if os.environ.get("T3_MODE") == "garbage":
     print("<html>not json</html>")
+    sys.exit(0)
+if os.environ.get("T3_MODE") == "object":
+    print(json.dumps({"runs": []}))
     sys.exit(0)
 out = []
 for run in json.load(open(os.environ["T3_RUNS"])):
@@ -898,7 +902,8 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         if shutil.which("t3", path="/usr/bin:/bin"):
             self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
         change = self.workflow_commit("change.ts")
-        cases = (("missing", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}))
+        cases = (("missing", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}),
+                 ("prints an object, not a list", "object", {}))
         for name, mode, env in cases:
             with self.subTest(name):
                 if mode is None:
