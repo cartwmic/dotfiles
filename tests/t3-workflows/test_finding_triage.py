@@ -12,19 +12,16 @@ Uses the same stand-in T3 runtime as test_t3_workflows.py (run_harness) and CHAN
 """
 from __future__ import annotations
 
-import copy
 import json
 import re
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from harness_lib import CHANGE_COMMON, MODELS  # noqa: E402
+from harness_lib import CHANGE_COMMON  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
 from test_t3_workflows import ADOPT_FIXTURE  # noqa: E402
-from test_merge_gate_triage import PRELUDE_JS, scenario  # noqa: E402
 
 TRIAGE_MAIN_JS = CHANGE_COMMON + r"""
 runScenario(async () => {

@@ -231,6 +231,17 @@ class AcceptReviews(unittest.TestCase):
         rec["reviews"][0]["findingCount"] = 1
         self.assertRefused(rec, "a pass carries findings")
 
+    def test_a_fail_vote_with_no_findings_is_refused(self):
+        rec = copy.deepcopy(self.record)
+        rec["reviews"][2]["findings"] = []
+        rec["reviews"][2]["findingCount"] = 0
+        self.assertRefused(rec, "a fail has no findings")
+
+    def test_an_unknown_verdict_is_refused(self):
+        rec = copy.deepcopy(self.record)
+        rec["reviews"][0]["verdict"] = "maybe"
+        self.assertRefused(rec, "verdict is")
+
 
 class References(unittest.TestCase):
     def test_slugify_is_the_change_workflow_rule(self):
