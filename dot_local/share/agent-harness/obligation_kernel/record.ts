@@ -313,6 +313,9 @@ function decide(argv: string[], t: Trace): Files {
     if (isFull && hasWorkflowId && (typeof record.workflowId !== "string" || !WORKFLOW_ID.test(record.workflowId))) {
       stop(2, "bad-workflow-id");
     }
+    // A valid sha always names the owner row's text. A malformed one is refused only in the full+workflowId branch.
+    const validIntent = hasIntent && typeof record.approvedIntentSha === "string" && DIGEST.test(record.approvedIntentSha);
+    if (validIntent) intentSha = record.approvedIntentSha;
     if (!isFull) {
       noteRow(t, "owner-intent", "owner-ref-unresolved");
     } else if (!hasWorkflowId) {
@@ -320,11 +323,7 @@ function decide(argv: string[], t: Trace): Files {
     } else if (!hasIntent) {
       noteRow(t, "owner-intent", "missing-intent-sha");
     } else {
-      // The intent sha is read only for a full record with a workflowId, so a malformed sha elsewhere exits 0.
-      if (typeof record.approvedIntentSha !== "string" || !DIGEST.test(record.approvedIntentSha)) {
-        stop(2, "bad-intent-sha");
-      }
-      intentSha = record.approvedIntentSha;
+      if (!validIntent) stop(2, "bad-intent-sha");
       ownerReady = true;
     }
   }
