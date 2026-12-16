@@ -166,6 +166,10 @@ class ChainFixture(unittest.TestCase):
         (self.bin / "owner-answers").symlink_to(REPO / "dot_local" / "bin" / "executable_owner-answers")
         (self.bin / "obl").write_text(f"#!/bin/sh\nexec node --experimental-strip-types '{KERNEL / 'cli.ts'}' \"$@\"\n")
         (self.bin / "obl").chmod(0o755)
+        # record.ts reads the mode file under HOME. A scratch HOME with an `enforce` file means the host's own file never decides.
+        self.home = self.tmp / "home"
+        (self.home / ".config" / "agent-harness").mkdir(parents=True)
+        (self.home / ".config" / "agent-harness" / "obligations-mode").write_text("enforce\n")
         self.store = self.tmp / "statev2.sqlite"
         self.set_store(session="mobile")
         self.suite(SUITE_CMD)
@@ -175,7 +179,8 @@ class ChainFixture(unittest.TestCase):
 
     def env(self):
         return {**os.environ, "PATH": f"{self.bin}:{os.environ.get('PATH', '')}", "XDG_STATE_HOME": str(self.state),
-                "OBL_T3_STORE": str(self.store), "OBL_LOG": str(self.tmp / "obl.jsonl"), "OBLIGATIONS_MODE": "enforce"}
+                "OBL_T3_STORE": str(self.store), "OBL_LOG": str(self.tmp / "obl.jsonl"), "OBLIGATIONS_MODE": "enforce",
+                "HOME": str(self.home), "BARS_PATH": str(REPO / "dot_local" / "share" / "agent-harness" / "seats" / "bars.json")}
 
     def set_store(self, session="mobile", message=None):
         if self.store.exists():
