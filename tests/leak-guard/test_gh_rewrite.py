@@ -253,11 +253,51 @@ class Wrapper(WrapperBase):
     def test_a_flag_that_is_in_no_flags_row_leaves_the_watch_alone(self):
         self.assertEqual(self.run_gh("run", "watch", "9", "--madeup-flag"), ["run", "watch", "9", "--madeup-flag"])
 
-    @pruned
     def test_plain_api_reads_get_the_cache_unless_urgent(self):
-        self.assertEqual(self.run_gh("api", "repos/a/b/branches/main"), ["api", "repos/a/b/branches/main", "--cache", "15s"])
-        self.assertEqual(self.run_gh("api", "repos/a/b/branches/main", urgent=True), ["api", "repos/a/b/branches/main"])
+        self.assertEqual(self.run_gh("api", "repos/a/b/pulls"), ["api", "repos/a/b/pulls", "--cache", "15s"])
+        self.assertEqual(self.run_gh("api", "repos/a/b/pulls", urgent=True), ["api", "repos/a/b/pulls"])
+        self.assertEqual(self.run_gh("api", "repos/a/b/pulls", "--cache", "5m"), ["api", "repos/a/b/pulls", "--cache", "5m"])
         self.assertEqual(self.run_gh("api", "rate_limit"), ["api", "rate_limit"])
+
+        cached_endpoints = (
+            "repos/a/b/pulls?base=branches/main",
+            "repos/a/b/contents/branches/main.txt",
+            "repos/a/b/git/commits/abc1234",
+            "repos/a/b/branches-extra/main",
+        )
+        for endpoint in cached_endpoints:
+            with self.subTest(cached=endpoint):
+                self.assertEqual(self.run_gh("api", endpoint), ["api", endpoint, "--cache", "15s"])
+
+        exempt_calls = (
+            ("api", "repos/a/b/git/ref/heads/main"),
+            ("api", "repos/a/b/git/ref/heads/feat/nested"),
+            ("api", "api/v3/repos/a/b/git/ref/heads/main"),
+            ("api", "repos/a/b/git/ref/heads/main", "--jq", ".object.sha"),
+            ("api", "repos/a/b/git/refs"),
+            ("api", "repos/a/b/git/refs/heads/feat/nested?per_page=10"),
+            ("api", "https://ghe.example.com/api/v3/repos/a/b/git/refs/heads/main"),
+            ("api", "repos/a/b/git/matching-refs"),
+            ("api", "https://api.github.com/repos/a/b/git/matching-refs/heads/feat/nested?foo=bar"),
+            ("api", "repos/a/b/branches"),
+            ("api", "repos/a/b/branches/main"),
+            ("api", "repos/a/b/branches/feat/nested?protected=true"),
+            ("api", "/repos/a/b/branches/main"),
+            ("api", "repos/{owner}/{repo}/branches/main"),
+            ("api", "repos/a/b/branches/main", "--cache", "5m"),
+        )
+        for argv in exempt_calls:
+            with self.subTest(exempt=argv):
+                self.assertEqual(self.run_gh(*argv), list(argv))
+
+        log_path = self.home / ".local" / "state" / "gh-wrapper" / "calls.jsonl"
+        entries = [json.loads(line) for line in log_path.read_text().splitlines()]
+        expected_log = (
+            [("rewrite", "cache 15s"), ("pass", None), ("pass", None), ("pass", None)]
+            + [("rewrite", "cache 15s")] * len(cached_endpoints)
+            + [("pass", None)] * len(exempt_calls)
+        )
+        self.assertEqual([(e["action"], e["rewrite"]) for e in entries], expected_log)
 
     @pruned
     def test_writes_and_bodies_are_left_alone(self):
@@ -265,8 +305,11 @@ class Wrapper(WrapperBase):
         self.assertEqual(self.run_gh("api", "repos/a/b/issues", "--input", "x.json", "-X", "GET"), ["api", "repos/a/b/issues", "--input", "x.json", "-X", "GET"])
 
     def test_a_read_of_a_guarded_repository_is_rewritten_and_still_runs(self):
-        self.assertEqual(self.run_gh("api", "repos/%s/branches/main" % GUARDED, cwd=self.guarded_cwd),
-                         ["api", "repos/%s/branches/main" % GUARDED, "--cache", "15s"])
+        self.assertEqual(self.run_gh("api", "repos/%s/pulls" % GUARDED, cwd=self.guarded_cwd),
+                         ["api", "repos/%s/pulls" % GUARDED, "--cache", "15s"])
+        for endpoint in ("repos/%s/branches/main" % GUARDED, "repos/%s/git/ref/heads/main" % GUARDED):
+            with self.subTest(exempt=endpoint):
+                self.assertEqual(self.run_gh("api", endpoint, cwd=self.guarded_cwd), ["api", endpoint])
 
     @pruned
     def test_with_the_budget_off_only_the_watch_default_runs_and_the_budget_and_log_layers_are_not_read(self):
