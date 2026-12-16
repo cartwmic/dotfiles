@@ -309,7 +309,7 @@ class MergeGateReal(ChainFixture):
     def set_store(self, session="mobile", message=None, run=GATE_RUN):
         super().set_store(session=session, message=message, run=run)
 
-    def run_gate(self, *, suite, mode="enforce\n", obl=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None):
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False):
         merged = suite if merged is None else merged
         rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
         over = {"approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
@@ -318,6 +318,13 @@ class MergeGateReal(ChainFixture):
         if suite:
             over["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
         over.update(extra or {})
+        if inherit:
+            # An adopt record whose owner card is on an earlier full record in the same folder (change.ts writes these for adopt runs).
+            # The owner walk needs the real file beside its ancestor, so the gate must pass record.ts the record it read, not a copy.
+            write = (f"const anc = writeRecord({{ workflowId: 'wf-prior-1', approvedIntentSha: {json.dumps(INTENT)}, reviewSource: {{ kind: 'full' }} }});\n"
+                     f"const recPath = writeRecord({{ ...{json.dumps(over)}, reviewSource: {{ kind: 'adopt', intentApprovedBy: 'inherited-record', inheritedRecord: path.basename(anc), inheritedRun: 'wf-prior-1', inheritedHead: {json.dumps(self.head)} }} }});")
+        else:
+            write = f"const recPath = writeRecord({json.dumps(over)});"
         lines = [
             f"setMode({'null' if mode is None else json.dumps(mode)});",
             f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(str(KERNEL / 'record.ts'))};",
@@ -325,7 +332,7 @@ class MergeGateReal(ChainFixture):
             f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};",
             f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;",
             f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});",
-            f"const recPath = writeRecord({json.dumps(over)});",
+            write,
             # The change run's journal row for this record (the merge-gate reads it to bind an inline intent to its run and head).
             f"fs.appendFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'workflows.jsonl'), JSON.stringify({{ utc: new Date().toISOString(), workflow: 'change', stage: 'change-record', outcome: 'written', run: JSON.parse(fs.readFileSync(recPath, 'utf8')).name, path: recPath, head: {json.dumps(self.head)}, intent_sha: {json.dumps(INTENT)} }}) + '\\n');",
         ]
@@ -337,6 +344,8 @@ class MergeGateReal(ChainFixture):
             f"same(out.merged, {'true' if merged else 'false'}, 'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().slice(-6)).slice(0, 1400));",
             f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');",
         ]
+        if inherit:  # record.ts logs the file it was given: the real name, not a copy's
+            lines.append("same(JSON.parse(fs.readFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-harness', 'obl-record.jsonl'), 'utf8').trim().split('\\n').pop()).record, path.basename(recPath), 'record.ts logs the real record file name');")
         if blocked_by:
             lines.append(f"same(out.outcome, {json.dumps('blocked: ' + blocked_by)}, 'the gate blocked for this cause');")
         if plane:
@@ -350,6 +359,11 @@ class MergeGateReal(ChainFixture):
 
     def test_merge_gate_merges_a_holding_real_chain(self):
         self.run_gate(suite=True)
+
+    def test_merge_gate_holds_an_inherited_record_adopt(self):
+        # The owner card is on the ancestor (run wf-prior-1), not on this record. The walk must reach it from the real folder.
+        self.set_store(run="wf-prior-1")
+        self.run_gate(suite=True, inherit=True)
 
     def test_merge_gate_blocks_on_no_suite_receipt(self):
         self.run_gate(suite=False, plane="refused the merge (obligations-unproven)", blocked_by="obligations-unproven")

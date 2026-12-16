@@ -297,7 +297,8 @@ function runBin(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ 
   });
 }
 
-async function runObligations(prUrl: string, head: string, record: Record<string, any>, projectPath: string | undefined): Promise<{ ok: boolean; block: string; detail: string }> {
+// `recordPath` is the record file check-record read. record.ts walks inherited records beside it, so it must be the real file, never a copy.
+async function runObligations(prUrl: string, head: string, record: Record<string, any>, recordPath: string, projectPath: string | undefined): Promise<{ ok: boolean; block: string; detail: string }> {
   const started = Date.now();
   const runId = typeof record.workflowId === "string" && record.workflowId.trim() ? record.workflowId.trim() : null;
   let raw = "";
@@ -321,10 +322,8 @@ async function runObligations(prUrl: string, head: string, record: Record<string
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "merge-gate-obl-"));
   try {
     const out = path.join(dir, "out");
-    const recFile = path.join(dir, "record.json");
-    fs.writeFileSync(recFile, JSON.stringify(record));
     const env = { ...process.env, OBL_STAGE: "merge-gate", ...(runId ? { OBL_RUN_ID: runId } : {}) };
-    const rec = await runBin(process.execPath, ["--experimental-strip-types", recordTs(), "--record", recFile, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
+    const rec = await runBin(process.execPath, ["--experimental-strip-types", recordTs(), "--record", recordPath, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
     if (rec.code === null || rec.code >= 3) return stop("exec-failure", "execution-failure", "obligations-record-exec-failure", true);
     if (rec.code !== 0) {
       // record.ts prints `BLOCKED <cause>` (1) or `BAD-INPUT <cause>` (2) on stdout; its causes and rows reach the gate unchanged.
@@ -1274,10 +1273,10 @@ workflow(
     const recordFile = payload.changeRecord?.trim() ?? "";
     const rec = yield* step(
       "check-record",
-      { returns: Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, json: Schema.String, intentFile: Schema.String, noLiveWork: Schema.optionalKey(Schema.Boolean) }) },
+      { returns: Schema.Struct({ ok: Schema.Boolean, reason: Schema.String, json: Schema.String, intentFile: Schema.String, recordPath: Schema.String, noLiveWork: Schema.optionalKey(Schema.Boolean) }) },
       Effect.gen(function* () {
         return yield* Effect.promise(async () => {
-          const fail = (reason: string) => ({ ok: false, reason, json: "", intentFile: "" });
+          const fail = (reason: string) => ({ ok: false, reason, json: "", intentFile: "", recordPath: "" });
           const kit = payload.kitRun && !isBlank(payload.kitRun.id) ? { ...payload.kitRun, id: payload.kitRun.id.trim() } : undefined;
           if (recordFile && payload.kitRun) return fail("both a change record and a kit run are named: name one");
           if (!recordFile && !kit) return fail("no change record: the PR did not come through the change workflow");
@@ -1364,7 +1363,7 @@ workflow(
             if (!inline.ok) return fail(inline.reason);
             if (inline.text) record.intentText = inline.text;
           }
-          return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file, noLiveWork: cleared };
+          return { ok: true, reason: "record ok", json: JSON.stringify(record), intentFile: file, recordPath: path.resolve(source), noLiveWork: cleared };
         });
       }),
     );
@@ -1412,7 +1411,7 @@ workflow(
       "obligations",
       { returns: Schema.Struct({ ok: Schema.Boolean, block: Schema.String, detail: Schema.String }) },
       Effect.gen(function* () {
-        return yield* Effect.promise(() => runObligations(payload.prUrl, prInfo.head, record, payload.projectPath));
+        return yield* Effect.promise(() => runObligations(payload.prUrl, prInfo.head, record, rec.recordPath, payload.projectPath));
       }),
     );
     if (!obligations.ok) return yield* blockWith(obligations.block, obligations.detail);
