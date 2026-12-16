@@ -1,5 +1,19 @@
+{{- /* main-audit on/off (the same logic is in .chezmoiignore; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
+Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
+{{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
+{{- $mainAudit := $mainAuditDefault -}}
+{{- $mainAuditSet := printf "%v" (dig "mainAudit" "enabled" "" .) -}}
+{{- if ne $mainAuditSet "" -}}
+{{-   if not (has $mainAuditSet (list "true" "false")) -}}
+{{-     fail (printf "mainAudit.enabled must be true or false, got %q" $mainAuditSet) -}}
+{{-   end -}}
+{{-   if and (eq $mainAuditSet "true") (not $mainAuditDefault) -}}
+{{-     fail "mainAudit.enabled can only be true on the personal profile on Linux: the timer runs the live-hash check on this host's own home" -}}
+{{-   end -}}
+{{-   $mainAudit = eq $mainAuditSet "true" -}}
+{{- end -}}
 {{- $run := false -}}
-{{- if eq (includeTemplate "main_audit_config" .) "true" -}}
+{{- if $mainAudit -}}
 {{-   $rows := include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml -}}
 {{-   if not (hasKey $rows.schedules "main-audit") -}}
 {{-     fail "schedule-approvals.yaml has no main-audit row" -}}
@@ -13,7 +27,7 @@
 # live-hash drift check once a day; this script never runs the check itself, so apply does not wait on it.
 # service: {{ include "dot_config/systemd/user/main-audit.service.tmpl" | sha256sum }}
 # timer: {{ include "dot_config/systemd/user/main-audit.timer" | sha256sum }}
-# setting: {{ includeTemplate "main_audit_config" . }}
+# setting: {{ $mainAudit }}
 # run: {{ $run }}
 #
 # Fails (and so fails the apply) when systemd does not end up with the timer active: chezmoi records a run_onchange script only when it succeeds,
@@ -27,7 +41,7 @@ if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment
   exit 0
 fi
 dir="$HOME/.config/systemd/user"
-{{- if eq (includeTemplate "main_audit_config" .) "true" }}
+{{- if $mainAudit }}
 {{-   if $run }}
 if [ ! -f "$dir/main-audit.service" ] || [ ! -f "$dir/main-audit.timer" ]; then
   log ERROR "$dir/main-audit.service or main-audit.timer is not installed; apply them too, then apply again"
