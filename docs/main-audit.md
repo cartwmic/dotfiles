@@ -42,8 +42,10 @@ What it does, in order:
 
 1. Fetches `origin/main` (`git fetch origin main`, the remote-tracking ref only; `--no-fetch` skips
    this). Its branches, index and working tree are never touched.
-2. Exports that commit into a temporary folder. Every archive external's URL is replaced by an empty
-   local file, so no network is used.
+2. Exports that commit into a temporary folder. Every archive external's URL is replaced by a local
+   `.tar.gz` that holds one empty file per `include` pattern (`**` becomes `f`, `*` becomes `x`), under the
+   table's `stripComponents`. So no network is used, and the file that names the externals still renders.
+   Externals are not compared (step 3 leaves them out).
 3. Asks chezmoi for every target (`managed`, then `dump`) with a copy of the chezmoi config whose
    `hooks` block is removed. The config is converted by chezmoi itself. A read never runs a hook.
    Every chezmoi call runs with `HOME` set to `--home`, the XDG folders unset and a closed proxy, so
