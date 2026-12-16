@@ -35,6 +35,7 @@ type Trace = {
   bar: string | null;
   mode: string | null;
   rows: Map<string, string>;
+  rowIds: string[];
   notes: string[];
   outDir: string | null;
   madeOut: boolean;
@@ -190,9 +191,10 @@ function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj
     skipped += rec.skips;
     if (rec.exit !== 0) allZero = false;
   }
+  // Same order as the kernel's checks: errored, then moved-base, then skipped.
   if (!allZero) noteRow(t, "suite", "suite-failed");
-  if (skipped > 0) noteRow(t, "suite", "suite-skipped");
   if (pair.base !== record.baseSha) noteRow(t, "suite", "suite-base-moved");
+  if (skipped > 0) noteRow(t, "suite", "suite-skipped");
   return suiteItem(pair.head, pair.tree, pair.base, allZero ? 0 : 1, skipped);
 }
 
@@ -293,6 +295,8 @@ function decide(argv: string[], t: Trace): Files {
   const bar = resolved ?? "shared";
   t.bar = bar;
   const shared = bar === "shared";
+  // The owner row's rows, in contract order, for the log. Set once the bar is known.
+  t.rowIds = ["suite", ...(roster as string[]).map((name) => "judge-" + name), ...(shared ? ["owner-intent"] : [])];
 
   const reviews: unknown[] = Array.isArray(record.reviews) ? record.reviews : [];
   for (const r of reviews) if (!isObj(r) || !roster.includes(r.name)) t.notes.push("extra-review");
@@ -301,19 +305,26 @@ function decide(argv: string[], t: Trace): Files {
   let ownerRaw: string | null = null;
   let ownerItem: Obj | null = null;
   let intentSha: string | null = null;
+  let ownerReady = false;
   if (shared) {
+    const hasWorkflowId = record.workflowId !== undefined && record.workflowId !== null;
+    const hasIntent = record.approvedIntentSha !== undefined && record.approvedIntentSha !== null;
+    // Malformed inputs are refused whatever the record's kind; the workflowId check applies to full records only.
+    if (isFull && hasWorkflowId && (typeof record.workflowId !== "string" || !WORKFLOW_ID.test(record.workflowId))) {
+      stop(2, "bad-workflow-id");
+    }
+    if (hasIntent && (typeof record.approvedIntentSha !== "string" || !DIGEST.test(record.approvedIntentSha))) {
+      stop(2, "bad-intent-sha");
+    }
+    if (hasIntent) intentSha = record.approvedIntentSha;
     if (!isFull) {
       noteRow(t, "owner-intent", "owner-ref-unresolved");
-    } else if (record.workflowId === undefined || record.workflowId === null) {
+    } else if (!hasWorkflowId) {
       noteRow(t, "owner-intent", "missing-workflow-id");
-    } else if (typeof record.workflowId !== "string" || !WORKFLOW_ID.test(record.workflowId)) {
-      stop(2, "bad-workflow-id");
-    } else if (record.approvedIntentSha === undefined || record.approvedIntentSha === null) {
+    } else if (!hasIntent) {
       noteRow(t, "owner-intent", "missing-intent-sha");
-    } else if (typeof record.approvedIntentSha !== "string" || !DIGEST.test(record.approvedIntentSha)) {
-      stop(2, "bad-intent-sha");
     } else {
-      intentSha = record.approvedIntentSha;
+      ownerReady = true;
     }
   }
 
@@ -352,7 +363,7 @@ function decide(argv: string[], t: Trace): Files {
   fs.mkdirSync(outDir, { recursive: true });
   t.stage = fs.mkdtempSync(path.join(outDir, ".record-"));
 
-  if (shared && intentSha !== null) {
+  if (ownerReady) {
     const owner = ownerEvidence(t, record.workflowId, t.stage);
     ownerRaw = owner.raw;
     ownerItem = owner.item;
@@ -399,7 +410,7 @@ function writeLog(t: Trace, code: number, cause: string | null, started: number)
     outcome,
     cause,
     duration_ms: Date.now() - started,
-    rows: [...t.rows.entries()].map(([row, c]) => ({ row, cause: c })),
+    rows: t.rowIds.map((row) => ({ row, cause: t.rows.get(row) ?? null })),
     notes: t.notes,
   };
   const dir = path.join(stateHome(), "agent-harness");
@@ -420,7 +431,7 @@ function cleanup(t: Trace): void {
 
 function main(): number {
   const started = Date.now();
-  const t: Trace = { record: null, prHead: null, bar: null, mode: null, rows: new Map(), notes: [], outDir: null, madeOut: false, stage: null };
+  const t: Trace = { record: null, prHead: null, bar: null, mode: null, rows: new Map(), rowIds: [], notes: [], outDir: null, madeOut: false, stage: null };
   let code = 0;
   let cause: string | null = null;
   let files: Files | null = null;
