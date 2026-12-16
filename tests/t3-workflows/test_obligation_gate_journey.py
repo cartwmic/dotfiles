@@ -163,7 +163,9 @@ class ChainFixture(unittest.TestCase):
         self.state = self.tmp / "state"
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        (self.bin / "owner-answers").symlink_to(REPO / "dot_local" / "bin" / "executable_owner-answers")
+        # The same Python that runs this test, so the exporter's imports (sqlite3) match on every host (the suite host failed on `python3` in the shebang).
+        (self.bin / "owner-answers").write_text(f"#!/bin/sh\nexec '{sys.executable}' '{REPO / 'dot_local' / 'bin' / 'executable_owner-answers'}' \"$@\"\n")
+        (self.bin / "owner-answers").chmod(0o755)
         (self.bin / "obl").write_text(f"#!/bin/sh\nexec node --experimental-strip-types '{KERNEL / 'cli.ts'}' \"$@\"\n")
         (self.bin / "obl").chmod(0o755)
         # record.ts reads the mode file under HOME. A scratch HOME with an `enforce` file means the host's own file never decides.
