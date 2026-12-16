@@ -1,7 +1,9 @@
 // Turns one change record into the four inputs `obl evaluate` takes: contract.json, evidence.json,
 // target.json and owner-answers.json. Rows come from a fixed template; the record supplies evidence only.
-// This run covers full records (reviewSource.kind "full"). Adopt and inherited records get the same rows
-// with no owner evidence (the owner-ref walk is a later piece).
+// Full records (reviewSource.kind "full") name their plan card: the highest-round approve-plan* on workflowId.
+// Adopt records (kind "adopt") name the approve-adopt-intent card: owner-gate records name it on their own
+// workflowId; inherited-record records walk reviewSource.inheritedRecord to the ancestor that names it. Any fault
+// on that walk leaves the owner row with no evidence (owner-ref-unresolved); no card is ever guessed.
 //
 // Usage: node --experimental-strip-types record.ts --record <file> --pr-head <sha> --out <dir> [--repo <dir>]
 // Exit 0: inputs written. 1: BLOCKED <cause> (refused whole). 2: BAD-INPUT <cause>. 3: FAILED <cause> (execution failure).
@@ -26,9 +28,13 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const WORKFLOW_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SOURCE = "record.ts";
 const PLAN_ROUNDS = 9;
+const ADOPT_CARD = "approve-adopt-intent";
+const HOP_CAP = 10;
 
 type Obj = Record<string, any>;
 type Files = Record<string, string>;
+type CardRule = "plan" | "adopt";
+type Namer = { workflowId: string; rule: CardRule };
 type Trace = {
   record: string | null;
   prHead: string | null;
@@ -40,6 +46,7 @@ type Trace = {
   outDir: string | null;
   madeOut: boolean;
   stage: string | null;
+  ownerRef: Obj | null;
 };
 
 class Stop {
@@ -203,12 +210,15 @@ function suiteItem(head: string, tree: string, base: string, exit: number, skipp
   return { row: "suite", kind: "static", producer: "suite-proof", command: SUITE_COMMAND, head, tree, base, status: "ok", exit, skipped };
 }
 
-// Owner evidence: the owner-answers command copies the T3 cards; this function decides which card is the plan approval.
-function ownerEvidence(t: Trace, workflowId: string, stage: string): { item: Obj | null; raw: string | null } {
+// Owner evidence: the owner-answers command copies the T3 cards; this function decides which card is the approval.
+// "plan" takes the highest-round approve-plan card; "adopt" takes the approve-adopt-intent card. Both on workflowId.
+function ownerEvidence(t: Trace, workflowId: string, stage: string, rule: CardRule): { item: Obj | null; raw: string | null } {
   const store = process.env.OBL_T3_STORE || path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
   if (kindOf(store) !== "file") stop(3, "t3-store-missing");
-  const refs = ["approve-plan", ...Array.from({ length: PLAN_ROUNDS }, (_, i) => "approve-plan-o" + (i + 1))]
-    .map((name) => "t3:" + workflowId + ":" + name);
+  const names = rule === "adopt"
+    ? [ADOPT_CARD]
+    : ["approve-plan", ...Array.from({ length: PLAN_ROUNDS }, (_, i) => "approve-plan-o" + (i + 1))];
+  const refs = names.map((name) => "t3:" + workflowId + ":" + name);
   const outFile = path.join(stage, "owner-answers.json");
   try {
     execFileSync("owner-answers", ["--store", store, "--out", outFile, ...refs.flatMap((r) => ["--ref", r])], {
@@ -233,7 +243,15 @@ function ownerEvidence(t: Trace, workflowId: string, stage: string): { item: Obj
   }
   if (!isObj(parsed) || parsed.schema !== 1 || !Array.isArray(parsed.answers)) stop(3, "owner-answers-error");
   const answers = parsed.answers as Obj[];
-  const capRef = "t3:" + workflowId + ":approve-plan-o" + PLAN_ROUNDS;
+  if (rule === "adopt") {
+    const want = "t3:" + workflowId + ":" + ADOPT_CARD;
+    if (!answers.some((a) => isObj(a) && a.ref === want && a.answeredAt)) {
+      noteRow(t, "owner-intent", "no-adopt-card");
+      return { item: null, raw };
+    }
+    return { item: { row: "owner-intent", kind: "owner", producer: "owner-answers", owner_ref: want }, raw };
+  }
+  const capRef ="t3:" + workflowId + ":approve-plan-o" + PLAN_ROUNDS;
   if (answers.some((a) => isObj(a) && a.ref === capRef && a.answeredAt)) stop(1, "plan-rounds-over-cap");
   const re = new RegExp("^t3:" + workflowId + ":approve-plan(?:-o([1-9][0-9]*))?$");
   let best: { round: number; ref: string } | null = null;
@@ -251,10 +269,83 @@ function ownerEvidence(t: Trace, workflowId: string, stage: string): { item: Obj
   return { item: { row: "owner-intent", kind: "owner", producer: "owner-answers", owner_ref: best.ref }, raw };
 }
 
+// The digest and workflowId every record on the walk must carry (the child included). An empty digest never matches.
+function adoptFault(rec: Obj): string | null {
+  if (rec.approvedIntentSha === undefined || rec.approvedIntentSha === null) return "missing-intent-sha";
+  if (rec.approvedIntentSha === "") return "digest-empty";
+  if (typeof rec.approvedIntentSha !== "string" || !DIGEST.test(rec.approvedIntentSha)) return "digest-invalid";
+  if (rec.workflowId === undefined || rec.workflowId === null) return "missing-workflow-id";
+  if (typeof rec.workflowId !== "string" || !WORKFLOW_ID.test(rec.workflowId)) return "bad-workflow-id";
+  return null;
+}
+
+// Finds the record that names the owner's card for an adopt record. Ancestors must sit under the record's own folder.
+// A fault sets t.ownerRef and returns null; the caller then leaves the owner row with no evidence. The hop in a fault
+// is the record the walk was looking at (for a walk fault, the ancestor it could not read).
+function resolveOwnerRef(t: Trace, record: Obj, recordPath: string): Namer | null {
+  const root = fs.realpathSync(path.dirname(recordPath));
+  const self = fs.realpathSync(recordPath);
+  const within = (p: string): boolean => p.startsWith(root + path.sep);
+  const rel = (p: string): string | null => (within(p) ? path.relative(root, p) : null);
+  const fail = (hop: number, reason: string, where: string | null): null => {
+    t.ownerRef = { status: "unresolved", hop, path: where, reason };
+    noteRow(t, "owner-intent", "owner-ref-unresolved");
+    return null;
+  };
+  const found = (hop: number, rule: CardRule, workflowId: string, where: string | null): Namer => {
+    t.ownerRef = { status: "resolved", hop, rule, workflow_id: workflowId, path: where };
+    return { workflowId, rule };
+  };
+  const seen = new Set<string>([self]);
+  let node: Obj = record;
+  let nodeReal = self;
+  let childSha: string | null = null;
+  for (let hop = 0; ; hop++) {
+    const where = rel(nodeReal);
+    const fault = adoptFault(node);
+    if (fault !== null) return fail(hop, fault, where);
+    if (hop === 0) childSha = node.approvedIntentSha;
+    else if (node.approvedIntentSha !== childSha) return fail(hop, "digest-mismatch", where);
+    const rs: Obj | null = isObj(node.reviewSource) ? node.reviewSource : null;
+    if (rs === null) return fail(hop, "unresolved-kind", where);
+    if (rs.kind === "full") return found(hop, "plan", node.workflowId, where);
+    if (rs.kind !== "adopt") return fail(hop, "unresolved-kind", where);
+    if (rs.intentApprovedBy === "owner-gate") return found(hop, "adopt", node.workflowId, where);
+    if (rs.intentApprovedBy !== "inherited-record") return fail(hop, "unresolved-kind", where);
+
+    // Inherited: step to the ancestor. Walk faults name the ancestor's hop.
+    const next = hop + 1;
+    if (next > HOP_CAP) return fail(next, "hop-cap", where);
+    const link = rs.inheritedRecord;
+    if (typeof link !== "string" || link === "") return fail(next, "bad-path", where);
+    const lexical = path.resolve(root, link);
+    const lexicalRel = within(lexical) ? path.relative(root, lexical) : null;
+    let real: string;
+    try {
+      real = fs.realpathSync(lexical);
+    } catch {
+      return fail(next, within(lexical) ? "missing-ancestor" : "path-escape", lexicalRel);
+    }
+    if (!within(real)) return fail(next, "path-escape", null);
+    if (seen.has(real)) return fail(next, "cycle", rel(real));
+    let raw: unknown = null;
+    try {
+      if (fs.statSync(real).isFile()) raw = JSON.parse(fs.readFileSync(real, "utf8"));
+    } catch {
+      raw = null;
+    }
+    if (!isObj(raw)) return fail(next, "missing-ancestor", rel(real));
+    seen.add(real);
+    node = raw;
+    nodeReal = real;
+  }
+}
+
 function decide(argv: string[], t: Trace): Files {
   t.mode = readMode();
   const a = parseArgs(argv);
   t.record = path.basename(a["--record"] ?? "");
+  const recordPath = path.resolve(a["--record"] ?? "");
   const prHead = a["--pr-head"] ?? "";
   t.prHead = prHead;
   if (!SHA40.test(prHead)) stop(2, "bad-pr-head");
@@ -312,7 +403,7 @@ function decide(argv: string[], t: Trace): Files {
   let ownerRaw: string | null = null;
   let ownerItem: Obj | null = null;
   let intentSha: string | null = null;
-  let ownerReady = false;
+  let ownerNamer: Namer | null = null;
   if (shared) {
     const hasWorkflowId = record.workflowId !== undefined && record.workflowId !== null;
     const hasIntent = record.approvedIntentSha !== undefined && record.approvedIntentSha !== null;
@@ -324,14 +415,16 @@ function decide(argv: string[], t: Trace): Files {
     const validIntent = hasIntent && typeof record.approvedIntentSha === "string" && DIGEST.test(record.approvedIntentSha);
     if (validIntent) intentSha = record.approvedIntentSha;
     if (!isFull) {
-      noteRow(t, "owner-intent", "owner-ref-unresolved");
+      // Adopt (and any other non-full shape): the owner-ref walk names the card, or leaves the row unresolved.
+      ownerNamer = resolveOwnerRef(t, record, recordPath);
     } else if (!hasWorkflowId) {
       noteRow(t, "owner-intent", "missing-workflow-id");
     } else if (!hasIntent) {
       noteRow(t, "owner-intent", "missing-intent-sha");
     } else {
       if (!validIntent) stop(2, "bad-intent-sha");
-      ownerReady = true;
+      ownerNamer = { workflowId: record.workflowId, rule: "plan" };
+      t.ownerRef = { status: "resolved", hop: 0, rule: "plan", workflow_id: record.workflowId, path: path.basename(recordPath) };
     }
   }
 
@@ -376,8 +469,8 @@ function decide(argv: string[], t: Trace): Files {
   fs.mkdirSync(outDir, { recursive: true });
   t.stage = fs.mkdtempSync(path.join(outDir, ".record-"));
 
-  if (ownerReady) {
-    const owner = ownerEvidence(t, record.workflowId, t.stage);
+  if (ownerNamer !== null) {
+    const owner = ownerEvidence(t, ownerNamer.workflowId, t.stage, ownerNamer.rule);
     ownerRaw = owner.raw;
     ownerItem = owner.item;
   }
@@ -425,6 +518,7 @@ function writeLog(t: Trace, code: number, cause: string | null, started: number)
     duration_ms: Date.now() - started,
     rows: t.rowIds.map((row) => ({ row, cause: t.rows.get(row) ?? null })),
     notes: t.notes,
+    owner_ref: t.ownerRef,
   };
   const dir = path.join(stateHome(), "agent-harness");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -444,7 +538,7 @@ function cleanup(t: Trace): void {
 
 function main(): number {
   const started = Date.now();
-  const t: Trace = { record: null, prHead: null, bar: null, mode: null, rows: new Map(), rowIds: [], notes: [], outDir: null, madeOut: false, stage: null };
+  const t: Trace = { record: null, prHead: null, bar: null, mode: null, rows: new Map(), rowIds: [], notes: [], outDir: null, madeOut: false, stage: null, ownerRef: null };
   let code = 0;
   let cause: string | null = null;
   let files: Files | null = null;
