@@ -1557,7 +1557,9 @@ workflow(
     const checkTips = (name: string) => step(
       name,
       { returns: Schema.Struct({ kind: Schema.String, detail: Schema.String }) },
-      Effect.promise(async () => pinProblem(await readPins(payload.prUrl), record.head, record.baseSha, "PR head or state unreadable during the revision check", "head changed since the record", "the PR is no longer open") ?? { kind: "", detail: "" }),
+      Effect.gen(function* () {
+        return yield* Effect.promise(async () => pinProblem(await readPins(payload.prUrl), record.head, record.baseSha, "PR head or state unreadable during the revision check", "head changed since the record", "the PR is no longer open") ?? { kind: "", detail: "" });
+      }),
     );
     const reviewTips = yield* checkTips("check-review-tips");
     if (reviewTips.kind) return yield* blockWith(reviewTips.kind, reviewTips.detail);
