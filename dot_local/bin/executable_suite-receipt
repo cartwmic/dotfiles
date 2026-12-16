@@ -76,7 +76,7 @@ def utc(t=None):
 
 def receipt_line(sub, outcome, code, fields):
     """The fields of one log row, without its time and thread. Every row has lane, wall_s, starts and cpu_util. Ordinary runs are the
-    `suite` lane: wall_s is the run's seconds, starts is 1 once kgate was asked to run, and cpu_util is null (not measured on this lane)."""
+    `suite` lane: wall_s is the run's seconds, starts is 1 once kgate's process was created, and cpu_util is null (not measured on this lane)."""
     base = {"sub": sub, "outcome": outcome, "exit": code, "lane": "suite", "wall_s": fields.get("seconds"), "starts": 0, "cpu_util": None}
     return {**base, **fields}
 
@@ -398,9 +398,10 @@ def cmd_run(args):
 
     def ran(code, receipt=None, **extra):
         stopped = sig.signum is not None
+        started = int(sig.child is not None)   # kgate counts as started only when its process was created
         if stopped:
-            return finish(128 + sig.signum, "interrupted", starts=1, **extra)
-        return finish(code, "pass" if code == 0 else "fail", receipt=receipt, starts=1, **extra)
+            return finish(128 + sig.signum, "interrupted", starts=started, **extra)
+        return finish(code, "pass" if code == 0 else "fail", receipt=receipt, starts=started, **extra)
 
     if os.environ.get("SUITE_RECEIPT_DISABLE") == "1":
         return ran(run_kgate(argv, sig), disabled=True)
