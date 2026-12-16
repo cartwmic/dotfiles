@@ -282,6 +282,14 @@ function recordRefusalRows(head: string, since: number): string[] {
   }
   return [];
 }
+// True when obl logged an `evaluate` row at or after `since`. A missing file or a bad line counts as no row.
+function oblLoggedSince(since: number): boolean {
+  let lines: string[] = [];
+  try { lines = fs.readFileSync(oblLogFile(), "utf8").split("\n").filter(Boolean); } catch { return false; }
+  return lines.some((line) => {
+    try { const row = JSON.parse(line); return row.cmd === "evaluate" && Date.parse(String(row.utc)) >= since; } catch { return false; }
+  });
+}
 // Read per run, so a test or an operator can point the step at other binaries.
 const recordTs = (): string => process.env.MERGE_GATE_RECORD_TS || path.join(os.homedir(), ".local", "share", "agent-harness", "obligation_kernel", "record.ts");
 const oblBin = (): string => process.env.MERGE_GATE_OBL_BIN || "obl";
@@ -327,7 +335,9 @@ async function runObligations(prUrl: string, head: string, record: Record<string
     if (rec.code === null || rec.code >= 3) return stop("exec-failure", "execution-failure", "obligations-record-exec-failure", true);
     if (rec.code !== 0) {
       // record.ts prints `BLOCKED <cause>` (1) or `BAD-INPUT <cause>` (2) on stdout; its causes and rows reach the gate unchanged.
-      const cause = /^(?:BLOCKED|BAD-INPUT|FAILED) (\S+)/m.exec(rec.out)?.[1] ?? "unknown";
+      // A non-zero exit with no such line is an execution failure: it blocks in both modes.
+      const cause = /^(?:BLOCKED|BAD-INPUT|FAILED) (\S+)/m.exec(rec.out)?.[1];
+      if (!cause) return stop("exec-failure", "execution-failure", "obligations-record-exec-failure", true);
       return stop("record-refused", rec.code === 2 ? "bad-input" : "refused", `obligations-record-${cause}`, enforce, recordRefusalRows(head, started));
     }
     const obl = await runBin(oblBin(), ["evaluate", "--contract", path.join(out, "contract.json"), "--evidence", path.join(out, "evidence.json"),
@@ -335,7 +345,8 @@ async function runObligations(prUrl: string, head: string, record: Record<string
     // obl never ran (ENOENT, spawn error, timeout): the gate writes the row. Otherwise obl already logged its own run.
     if (obl.code === null) return stop("exec-failure", "execution-failure", "obligations-exec-failure", true);
     const verdict = /^VERDICT (\S+)/m.exec(obl.out)?.[1];
-    if (!verdict) return stop("exec-failure", "execution-failure", "obligations-exec-failure", true, [], false);
+    // No VERDICT: obl logged its own row if it got as far as cli.ts. If it did not, the gate writes the row.
+    if (!verdict) return stop("exec-failure", "execution-failure", "obligations-exec-failure", true, [], !oblLoggedSince(started));
     const blocks = enforce && verdict !== "holds";
     appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, gate: blocks ? "blocked" : "continued" });
     return blocks

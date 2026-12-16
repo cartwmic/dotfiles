@@ -108,7 +108,8 @@ same(oblRows().map((r) => [r.cmd, r.outcome, r.verdict, r.cause]), [['gate', 'ba
     def test_obl_bad_input_logs_one_row_not_two(self):
         scenario("obl-bad-input", r"""
 setMode('enforce\n');
-process.env.MERGE_GATE_OBL_BIN = oblWith('echo "{\\"cmd\\":\\"evaluate\\",\\"outcome\\":\\"bad-input\\"}" >> "$OBL_LOG"\necho "BAD-INPUT missing"\nexit 2');
+const rowJs = recordJs("require('fs').appendFileSync(process.env.OBL_LOG, JSON.stringify({ utc: new Date().toISOString(), cmd: 'evaluate', outcome: 'bad-input' }) + '\\n');");
+process.env.MERGE_GATE_OBL_BIN = oblWith('"' + process.execPath + '" "' + rowJs + '"\necho "BAD-INPUT missing"\nexit 2');
 const out = await gate();
 same(out.merged, false, 'enforce blocks a bad-input obl run');
 same(oblRows().map((r) => [r.cmd, r.outcome]), [['evaluate', 'bad-input']], 'obl wrote its one row; the gate adds none');
@@ -306,7 +307,7 @@ class MergeGateReal(ChainFixture):
     def set_store(self, session="mobile", message=None, run=GATE_RUN):
         super().set_store(session=session, message=message, run=run)
 
-    def run_gate(self, *, suite, mode="enforce\n", obl=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False):
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, record=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False):
         merged = suite if merged is None else merged
         rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
         over = {"approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
@@ -324,7 +325,7 @@ class MergeGateReal(ChainFixture):
             write = f"const recPath = writeRecord({json.dumps(over)});"
         lines = [
             f"setMode({'null' if mode is None else json.dumps(mode)});",
-            f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(str(KERNEL / 'record.ts'))};",
+            f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(record or str(KERNEL / 'record.ts'))};",
             f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};",
             f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};",
             f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;",
@@ -401,6 +402,19 @@ class MergeGateReal(ChainFixture):
 
     def test_missing_obl_is_an_execution_failure_with_a_gate_row(self):
         self.run_gate(suite=True, obl=str(self.tmp / "no-such-obl"), merged=False, rows=[["gate", "exec-failure"]])
+
+    def test_missing_record_ts_blocks_in_report_with_a_gate_row(self):
+        # record.ts is not there: node exits 1 with no BLOCKED/BAD-INPUT/FAILED line. That is an execution failure, which blocks in report too.
+        self.run_gate(suite=True, mode="report\n", record=str(self.tmp / "no-such-record.ts"), merged=False,
+                      rows=[["gate", "exec-failure"]], blocked_by="obligations-record-exec-failure")
+
+    def test_obl_launcher_without_its_cli_blocks_in_report_with_one_gate_row(self):
+        # The launcher runs, but its cli.ts is missing: obl exits with no VERDICT and no row, so the gate writes the one row.
+        launcher = self.tmp / "obl-no-cli"
+        launcher.write_text(f"#!/bin/sh\nexec node --experimental-strip-types {self.tmp / 'no-cli.ts'} \"$@\"\n")
+        launcher.chmod(0o755)
+        self.run_gate(suite=True, mode="report\n", obl=str(launcher), merged=False, rows=[["gate", "exec-failure"]],
+                      blocked_by="obligations-exec-failure")
 
 
 # A real change run: change.ts itself, with the harness's stand-in agents. The builder writes a file, every reviewer passes, and the run
