@@ -115,7 +115,6 @@ MEASURED_SECONDS = {
         "test_gate_tracking.py": 0.212,
         "test_merge_gate_kit_run.py": 12.45,
         "test_merge_gate_public_patch.py": 54.926,
-        "test_merge_gate_triage.py": 3.569,
         "test_node_worker.py": 1.196,
         "test_open_items.py": 33.166,
         "test_plane_lifecycle.py": 16.357,
