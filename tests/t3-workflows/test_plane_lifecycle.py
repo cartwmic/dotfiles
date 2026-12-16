@@ -477,7 +477,7 @@ console.log(JSON.stringify({ ok: true }));
         run_harness("gate-comments", r"""
 runScenario(async () => {
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
-const gate = async (rec = {}) => (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR, changeRecord: writeRecord(rec) })).result;
+const gate = async (rec = {}) => { clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR, changeRecord: writeRecord(rec) })).result; };
 setGh({ pr: { body: 'Plane: WORK-12\n' } });
 same((await gate()).outcome, 'merged', 'a merge');
 const t = planeTexts('WORK-12');

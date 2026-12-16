@@ -494,9 +494,9 @@ function parsePr(url: string): { owner: string; repo: string; number: string } |
 /** A commit id: 40 lower-case hex digits. */
 const isSha40 = (s: string): boolean => /^[0-9a-f]{40}$/.test(s);
 
-/** The PR's head and base tips, whether its source is its own repository (null when GitHub does not say), that source repository and its changed-file count, from one `gh pr view`. Null when GitHub does not answer. A field GitHub leaves out reads as empty, null or -1, and the check refuses on it. */
+/** The PR's head and live base tips, source kind, source repository and changed-file count; null when GitHub fails. */
 async function readPrSources(prUrl: string): Promise<{ head: string; base: string; cross: boolean | null; headRepo: string; changedFiles: number } | null> {
-  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,baseRefOid,isCrossRepository,headRepository,headRepositoryOwner,changedFiles"], { timeout: 15_000 });
+  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner,changedFiles"], { timeout: 15_000 });
   if (res.code !== 0) return null;
   try {
     const j = JSON.parse(res.stdout);
@@ -504,14 +504,12 @@ async function readPrSources(prUrl: string): Promise<{ head: string; base: strin
     const name = j.headRepository?.name;
     return {
       head: String(j.headRefOid ?? "").toLowerCase(),
-      base: String(j.baseRefOid ?? "").toLowerCase(),
+      base: await readBaseTip(prUrl, String(j.baseRefName ?? "")),
       cross: typeof j.isCrossRepository === "boolean" ? j.isCrossRepository : null,
       headRepo: typeof owner === "string" && typeof name === "string" ? `${owner}/${name}`.toLowerCase() : "",
       changedFiles: Number.isInteger(j.changedFiles) ? j.changedFiles : -1,
     };
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 /** The fixed reason for a source repository whose visibility GitHub does not give under its own name. */
@@ -756,14 +754,27 @@ function loggedIds(action: string, match: (row: Record<string, unknown>) => bool
   return ids;
 }
 
-/** Read both tips together. Failure statuses can still be posted on a known head if the base is unavailable. */
+/** Live commit SHA of `branch` from GitHub refs, or "". */
+async function readBaseTip(prUrl: string, branch: string): Promise<string> {
+  const pr = parsePr(prUrl);
+  if (!pr || !branch) return "";
+  const res = await runCommand("gh", ["api", `repos/${pr.owner}/${pr.repo}/git/ref/heads/${branch}`], { timeout: 15_000 });
+  try {
+    const j = res.code === 0 ? JSON.parse(res.stdout) : null;
+    const sha = typeof j?.object?.sha === "string" ? j.object.sha.toLowerCase() : "";
+    return j?.ref === `refs/heads/${branch}` && j?.object?.type === "commit" && isSha40(sha) ? sha : "";
+  } catch { return ""; }
+}
+
+/** Read head, state, and live base tip. Failure statuses can still post on a known head if base is unavailable. */
 async function readPins(prUrl: string) {
-  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,baseRefOid,baseRefName,state,mergeCommit"], { timeout: 30_000 });
+  const res = await runCommand("gh", ["pr", "view", prUrl, "--json", "headRefOid,baseRefName,state,mergeCommit"], { timeout: 30_000 });
   try {
     const j = res.code === 0 ? JSON.parse(res.stdout) : {};
-    return { ok: typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()) && ["OPEN", "CLOSED", "MERGED"].includes(j.state),
-      branch: typeof j.baseRefName === "string" ? j.baseRefName : "",
-      merge: typeof j.mergeCommit?.oid === "string" ? j.mergeCommit.oid.toLowerCase() : "", head: String(j.headRefOid ?? ""), base: typeof j.baseRefOid === "string" ? j.baseRefOid : "", state: String(j.state ?? "") };
+    const ok = typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()) && ["OPEN", "CLOSED", "MERGED"].includes(j.state);
+    const branch = typeof j.baseRefName === "string" ? j.baseRefName : "";
+    return { ok, branch, merge: typeof j.mergeCommit?.oid === "string" ? j.mergeCommit.oid.toLowerCase() : "", head: String(j.headRefOid ?? ""),
+      base: ok && j.state === "OPEN" ? await readBaseTip(prUrl, branch) : "", state: String(j.state ?? "") };
   } catch {
     return { ok: false, branch: "", merge: "", head: "", base: "", state: "" };
   }
@@ -774,6 +785,16 @@ function baseProblem(current: string, reviewed: string | undefined) {
   if (typeof current !== "string" || !isSha40(current.toLowerCase())) return { kind: "execution-failure", detail: "PR base unreadable" };
   if (current.toLowerCase() !== reviewed.toLowerCase()) return { kind: "base-moved", detail: "base moved since the record" };
   return null;
+}
+
+function pinProblem(now: Awaited<ReturnType<typeof readPins>>, head: string, base: string | undefined, unreadable: string, headMsg: string, closedMsg: string, allowMerged = false) {
+  if (!now.ok) return { kind: "execution-failure", detail: unreadable };
+  const target = targetProblem(now.branch);
+  if (target) return target;
+  if (now.head.toLowerCase() !== head.toLowerCase()) return { kind: "head-moved", detail: headMsg };
+  if (now.state === "MERGED" && allowMerged) return null;
+  if (now.state !== "OPEN") return { kind: "pr-closed", detail: closedMsg };
+  return baseProblem(now.base, base);
 }
 
 /**
@@ -1016,16 +1037,9 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
   let last: { kind: string; detail: string } = { kind: "failed", detail: "no attempt" };
   for (let i = 1; i <= attempts; i++) {
     const current = await readPins(prUrl);
-    if (!current.ok) return { ok: false, kind: "execution-failure", detail: "PR head or state unreadable" };
-    const target = targetProblem(current.branch);
-    if (target) return { ok: false, ...target };
-    if (current.head.toLowerCase() !== head.toLowerCase()) {
-      return { ok: false, kind: "head-moved", detail: "head moved after the pass" };
-    }
+    const pre = pinProblem(current, head, base, "PR head or state unreadable", "head moved after the pass", "the PR closed before merge", true);
+    if (pre) return { ok: false, ...pre };
     if (current.state === "MERGED") return reconcile(current, i - 1);
-    if (current.state !== "OPEN") return { ok: false, kind: "pr-closed", detail: "the PR closed before merge" };
-    const problem = baseProblem(current.base, base);
-    if (problem) return { ok: false, ...problem };
     appendWorkflowLog({ action: "merge-request", prUrl, method, head, base, attempt: i });
     const res = await runCommand("gh", ["api", "-X", "PUT", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${head}`], { timeout: 60_000 });
     const got = classifyMerge(res);
@@ -1039,14 +1053,9 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
     // An error or a timeout may still have merged: the PR is read again, and counts as merged only on the head the record covers.
     if (got.kind !== "head-moved") {
       const now = await readPins(prUrl);
-      if (!now.ok) return { ok: false, kind: "execution-failure", detail: `${last.detail}. Could not reconcile the merge response` };
-      const movedTarget = targetProblem(now.branch);
-      if (movedTarget) return { ok: false, ...movedTarget };
-      if (now.head.toLowerCase() !== head.toLowerCase()) return { ok: false, kind: "head-moved", detail: "head changed during merge" };
+      const post = pinProblem(now, head, base, `${last.detail}. Could not reconcile the merge response`, "head changed during merge", "the PR closed during merge", true);
+      if (post) return { ok: false, ...post };
       if (now.state === "MERGED") return reconcile(now, i);
-      if (now.state !== "OPEN") return { ok: false, kind: "pr-closed", detail: "the PR closed during merge" };
-      const changed = baseProblem(now.base, base);
-      if (changed) return { ok: false, ...changed };
     }
     if (got.kind !== "base-moved") break;
     if (i < attempts) {
@@ -1233,28 +1242,23 @@ workflow(
           title: Schema.String,
           detail: Schema.String,
           head: Schema.String,
-          base: Schema.String,
           body: Schema.String,
         }),
       },
       Effect.gen(function* () {
         const prRead = yield* pullRequests.read(prRef);
         const title = String(prRead?.title ?? payload.prUrl);
-        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefOid,baseRefName,body"], { timeout: 30_000 }));
+        const fail = (detail: string) => ({ ok: false, title, detail, head: "", body: "" });
+        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefName,body"], { timeout: 30_000 }));
         try {
-          if (res.code !== 0) return { ok: false, title, detail: "gh pr view failed", head: "", base: "", body: "" };
+          if (res.code !== 0) return fail("gh pr view failed");
           const parsed = JSON.parse(res.stdout);
           const head = String(parsed.headRefOid ?? "");
-          const base = typeof parsed.baseRefOid === "string" ? parsed.baseRefOid : "";
           const body = String(parsed.body ?? "");
-          if (parsed.state !== "OPEN") {
-            return { ok: false, title, detail: `state=${parsed.state}`, head, base, body };
-          }
+          if (parsed.state !== "OPEN") return fail(`state=${parsed.state}`);
           const target = targetProblem(parsed.baseRefName);
-          if (target) return { ok: false, title, detail: target.detail, head, base, body };
-          if (parsed.mergeable !== "MERGEABLE") {
-            return { ok: false, title, detail: `mergeable=${parsed.mergeable}`, head, base, body };
-          }
+          if (target) return fail(target.detail);
+          if (parsed.mergeable !== "MERGEABLE") return fail(`mergeable=${parsed.mergeable}`);
           // On the budget repo the same-run pair is read from this head's own check list (AGENT-323). An unreadable list refuses as ambiguous, never as green.
           let budget: BudgetVerdict | undefined;
           if (repoOf(payload.prUrl) === BUDGET_REPO) {
@@ -1262,12 +1266,9 @@ workflow(
             budget = got === "unreadable" ? ambiguousBudget() : got;
           }
           const chk = checksAreClean(parsed.statusCheckRollup, repoOf(payload.prUrl), budget);
-          if (!chk.ok) {
-            return { ok: false, title, detail: chk.detail, head, base, body };
-          }
-          return { ok: true, title, detail: `mergeable; ${chk.detail}`, head, base, body };
+          return chk.ok ? { ok: true, title, detail: `mergeable; ${chk.detail}`, head, body } : fail(chk.detail);
         } catch (err) {
-          return { ok: false, title, detail: String(err).slice(0, 200), head: "", base: "", body: "" };
+          return fail(String(err).slice(0, 200));
         }
       }),
     );
@@ -1552,21 +1553,11 @@ workflow(
     }
 
     // Forks, private repositories and changes without an intent file can
-    // bypass the public patch check. Require the reviewed base on every path.
-    const stale = baseProblem(prInfo.base, record.baseSha);
-    if (stale) return yield* blockWith(stale.kind, stale.detail);
+    // bypass the public patch check. Check the reviewed base on every path.
     const checkTips = (name: string) => step(
       name,
       { returns: Schema.Struct({ kind: Schema.String, detail: Schema.String }) },
-      Effect.gen(function* () {
-        const current = yield* Effect.promise(() => readPins(payload.prUrl));
-        if (!current.ok) return { kind: "execution-failure", detail: "PR head or state unreadable during the revision check" };
-        const target = targetProblem(current.branch);
-        if (target) return target;
-        if (current.state !== "OPEN") return { kind: "pr-closed", detail: "the PR is no longer open" };
-        if (current.head.toLowerCase() !== record.head.toLowerCase()) return { kind: "head-moved", detail: "head changed since the record" };
-        return baseProblem(current.base, record.baseSha) ?? { kind: "", detail: "" };
-      }),
+      Effect.promise(async () => pinProblem(await readPins(payload.prUrl), record.head, record.baseSha, "PR head or state unreadable during the revision check", "head changed since the record", "the PR is no longer open") ?? { kind: "", detail: "" }),
     );
     const reviewTips = yield* checkTips("check-review-tips");
     if (reviewTips.kind) return yield* blockWith(reviewTips.kind, reviewTips.detail);
