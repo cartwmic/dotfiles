@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { amend, contractDigest, evaluate, freeze, ownerNone, render, verifyAmendChain } from "./kernel.ts";
 import type { Contract, Delta, Evidence, Target } from "./kernel.ts";
 import { foldItems, parseStore, validateAmendRecord, validateContract, validateDeltas, validateEvidence, validateTarget } from "./validate.ts";
@@ -21,6 +22,18 @@ type Outcome = {
   contractSha: string;
   unmet: string[];
   meta?: Record<string, unknown>;
+};
+
+// Inputs for one call. The command line fills this from the process. storeCall fills it per call.
+// Nothing in it is read from or written to process state, so a call cannot leak into another.
+type Env = Record<string, string | undefined>;
+type Ctx = {
+  argv: string[];
+  env: Env;
+  home: string;
+  cwd: string;
+  readStdin: () => Uint8Array;
+  lock: { bin: string; ms: number } | null;
 };
 
 function flags(rest: string[]): Flags {
@@ -146,30 +159,29 @@ function doChain(f: Flags): Outcome {
 // Named store failures, printed as "EXECUTION-FAILURE <name>" with exit 3.
 class StoreFailure extends Error {}
 
-function stateDir(): string {
-  const env = process.env;
-  if (env.XDG_STATE_HOME) return join(env.XDG_STATE_HOME, "agent-harness");
-  return join(homedir(), ".local", "state", "agent-harness");
+function stateDir(ctx: Ctx): string {
+  if (ctx.env.XDG_STATE_HOME) return resolve(ctx.cwd, ctx.env.XDG_STATE_HOME, "agent-harness");
+  return join(ctx.home, ".local", "state", "agent-harness");
 }
 
-function itemsPath(): string {
-  return join(stateDir(), "obl-items.jsonl");
+function itemsPath(ctx: Ctx): string {
+  return join(stateDir(ctx), "obl-items.jsonl");
 }
 
-function markerPath(): string {
-  return join(stateDir(), "obl-items.installed");
+function markerPath(ctx: Ctx): string {
+  return join(stateDir(ctx), "obl-items.installed");
 }
 
 // Explicit first install. The marker is written before the store, so a store lost later reads as
 // store-missing, never as a fresh empty one. Existing files are refused, never overwritten.
-function storeInit(): Outcome {
-  if (existsSync(markerPath()) || existsSync(itemsPath())) {
+function storeInit(ctx: Ctx): Outcome {
+  if (existsSync(markerPath(ctx)) || existsSync(itemsPath(ctx))) {
     return { code: 1, lines: ["REFUSED store-init reason=already-installed"], verdict: "refused", contractSha: "", unmet: [] };
   }
   try {
-    mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
-    writeFileSync(markerPath(), "installed " + new Date().toISOString() + "\n", { flag: "wx", mode: 0o600 });
-    writeFileSync(itemsPath(), "", { flag: "wx", mode: 0o600 });
+    mkdirSync(stateDir(ctx), { recursive: true, mode: 0o700 });
+    writeFileSync(markerPath(ctx), "installed " + new Date().toISOString() + "\n", { flag: "wx", mode: 0o600 });
+    writeFileSync(itemsPath(ctx), "", { flag: "wx", mode: 0o600 });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") {
       return { code: 1, lines: ["REFUSED store-init reason=already-installed"], verdict: "refused", contractSha: "", unmet: [] };
@@ -197,11 +209,11 @@ function lockCommand(append: boolean): { bin: string; args: string[] } {
   return { bin: "python3", args: ["-I", "-c", "import fcntl; fcntl.flock(3, fcntl." + mode + ")"] };
 }
 
-function storeAccess(append: boolean): Outcome {
+function storeAccess(ctx: Ctx, append: boolean): Outcome {
   let next: unknown;
   if (append) {
     try {
-      next = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(0)));
+      next = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(ctx.readStdin()));
     } catch {
       throw new BadInput("bad-json");
     }
@@ -209,16 +221,18 @@ function storeAccess(append: boolean): Outcome {
   let fd: number;
   try {
     const flags = append ? constants.O_RDWR | constants.O_APPEND : constants.O_RDONLY;
-    fd = openSync(itemsPath(), flags | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openSync(itemsPath(ctx), flags | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (e) {
     throw new StoreFailure((e as NodeJS.ErrnoException).code === "ENOENT" ? "store-missing" : "store-unreadable");
   }
   try {
     if (!fstatSync(fd).isFile()) throw new StoreFailure("store-unreadable");
     const lock = lockCommand(append);
+    const lockStart = performance.now();
     const locked = spawnSync(lock.bin, lock.args, {
-      stdio: ["ignore", "ignore", "ignore", fd], timeout: 5000,
+      stdio: ["ignore", "ignore", "ignore", fd], timeout: 5000, env: ctx.env, cwd: ctx.cwd,
     });
+    ctx.lock = { bin: lock.bin, ms: performance.now() - lockStart };
     if (locked.status !== 0) throw new StoreFailure("store-lock");
     let text: string;
     try {
@@ -254,21 +268,21 @@ function storeAccess(append: boolean): Outcome {
 // OBLIGATIONS_MODE: unset means enforce. Only enforce and report are known. Any other value, even empty,
 // is an execution failure before any input is read. The exit codes do not depend on the mode; the
 // workflows decide what a refusal does. The mode is written to the log line.
-function resolveMode(): string | undefined {
-  const raw = process.env.OBLIGATIONS_MODE;
+function resolveMode(ctx: Ctx): string | undefined {
+  const raw = ctx.env.OBLIGATIONS_MODE;
   if (raw === undefined) return "enforce";
   return raw === "enforce" || raw === "report" ? raw : undefined;
 }
 
-function run(cmd: string, rest: string[]): Outcome {
+function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
   if (cmd === "open") {
     if (rest.length !== 1 || rest[0] !== "--json") throw new BadInput("bad-args");
-    return storeAccess(false);
+    return storeAccess(ctx, false);
   }
   if (cmd === "store") {
-    if (rest.length === 1 && rest[0] === "append") return storeAccess(true);
+    if (rest.length === 1 && rest[0] === "append") return storeAccess(ctx, true);
     if (rest.length !== 1 || rest[0] !== "init") throw new BadInput("bad-args");
-    return storeInit();
+    return storeInit(ctx);
   }
   const f = flags(rest);
   if (cmd === "evaluate") return doEvaluate(f);
@@ -278,21 +292,21 @@ function run(cmd: string, rest: string[]): Outcome {
   throw new BadInput("unknown-cmd");
 }
 
-function logPath(): string {
-  const env = process.env;
-  if (env.OBL_LOG) return env.OBL_LOG;
-  if (env.XDG_STATE_HOME) return join(env.XDG_STATE_HOME, "agent-harness", "obl.jsonl");
-  return join(homedir(), ".local", "state", "agent-harness", "obl.jsonl");
+// The log is the file at OBL_LOG, else the state directory's obl.jsonl. A relative OBL_LOG resolves
+// against the call's cwd. The default is the same file the state directory holds.
+function logPath(ctx: Ctx): string {
+  if (ctx.env.OBL_LOG) return resolve(ctx.cwd, ctx.env.OBL_LOG);
+  return join(stateDir(ctx), "obl.jsonl");
 }
 
 // Any failure to write the log is a failed write. The caller turns it into an execution failure.
-function writeLog(record: Record<string, unknown>): boolean {
-  const path = logPath();
+function writeLog(ctx: Ctx, record: Record<string, unknown>): boolean {
+  const path = logPath(ctx);
   const line = JSON.stringify(record) + "\n";
   try {
     // A log override must never turn a read or refusal into a store append.
-    if (process.env.OBL_LOG) {
-      for (const protectedPath of [itemsPath(), markerPath()]) {
+    if (ctx.env.OBL_LOG) {
+      for (const protectedPath of [itemsPath(ctx), markerPath(ctx)]) {
         if (resolve(path) === resolve(protectedPath)) return false;
         const dest = statSync(path, { throwIfNoEntry: false });
         const store = statSync(protectedPath, { throwIfNoEntry: false });
@@ -322,28 +336,28 @@ function executionFailure(reason: string): Outcome {
 
 // Optional identifiers come from the caller's environment. The CLI has no other source for them, so
 // a missing one is logged as null, never invented.
-function envText(name: string): string | null {
-  const v = process.env[name];
+function envText(ctx: Ctx, name: string): string | null {
+  const v = ctx.env[name];
   return v === undefined || v === "" ? null : v;
 }
 
-function envRound(): number | null {
-  const v = process.env.OBL_ROUND;
+function envRound(ctx: Ctx): number | null {
+  const v = ctx.env.OBL_ROUND;
   return v !== undefined && /^[0-9]+$/.test(v) ? Number(v) : null;
 }
 
-function main(): void {
+// One call from start to log row. The command line and storeCall both run this.
+function execute(ctx: Ctx): Outcome {
   const started = Date.now();
-  const args = process.argv.slice(2);
-  const cmd = args[0] ?? "";
-  const mode = resolveMode();
+  const cmd = ctx.argv[0] ?? "";
+  const mode = resolveMode(ctx);
   let out: Outcome;
   let crashed = false;
   if (mode === undefined) {
     out = executionFailure("mode-unknown");
   } else {
     try {
-      out = run(cmd, args.slice(1));
+      out = run(ctx, cmd, ctx.argv.slice(1));
     } catch (e) {
       crashed = !(e instanceof BadInput) && !(e instanceof StoreFailure);
       if (e instanceof BadInput) out = { code: 2, lines: ["BAD-INPUT " + e.message], verdict: "bad-input", contractSha: "", unmet: [] };
@@ -355,9 +369,9 @@ function main(): void {
   const duration = Date.now() - started;
   const record = {
     utc,
-    run_id: envText("OBL_RUN_ID"),
-    action_id: envText("OBL_ACTION_ID"),
-    stage: envText("OBL_STAGE"),
+    run_id: envText(ctx, "OBL_RUN_ID"),
+    action_id: envText(ctx, "OBL_ACTION_ID"),
+    stage: envText(ctx, "OBL_STAGE"),
     cmd,
     head: null,
     tree: null,
@@ -372,15 +386,65 @@ function main(): void {
     reused: null,
     skips: null,
     crashed,
-    round: envRound(),
+    round: envRound(ctx),
     duration_ms: duration,
     // Time to first useful proof starts at the caller's run, which one CLI call cannot see. The caller sets it.
     first_useful_proof_ms: null,
     ...out.meta,
   };
-  if (!writeLog(record)) out = executionFailure("log-write");
+  if (!writeLog(ctx, record)) out = executionFailure("log-write");
+  return out;
+}
+
+// Store operation for the test helper, one call at a time. It takes its whole input per call and changes no
+// process state. It runs the same flow as the command line for `store` and `open` only: the same checks, the
+// same real lock process, the same log row. Production never calls it. Argument and path errors throw before
+// anything runs or logs, so the caller can still fall back to a real launch.
+export type StoreCall = {
+  argv: string[];
+  stdin: Uint8Array;
+  env: Env;
+  home: string;
+  cwd: string;
+};
+export type StoreResult = {
+  code: number;
+  stdout: string;
+  stderr: string;
+  lock: { bin: string; ms: number } | null;
+};
+
+export function storeCall(i: StoreCall): StoreResult {
+  if (i.argv[0] !== "store" && i.argv[0] !== "open") throw new Error("storeCall: not a store operation");
+  if (!isAbsolute(i.home) || !isAbsolute(i.cwd)) throw new Error("storeCall: home and cwd must be absolute");
+  const ctx: Ctx = { argv: [...i.argv], env: { ...i.env }, home: i.home, cwd: i.cwd, readStdin: () => i.stdin, lock: null };
+  const out = execute(ctx);
+  return { code: out.code, stdout: out.lines.map((l) => l + "\n").join(""), stderr: "", lock: ctx.lock };
+}
+
+function main(): void {
+  const out = execute({
+    argv: process.argv.slice(2),
+    env: process.env,
+    home: homedir(),
+    cwd: process.cwd(),
+    readStdin: () => readFileSync(0),
+    lock: null,
+  });
   for (const line of out.lines) console.log(line);
   process.exitCode = out.code;
 }
 
-main();
+// Same file by real path, so a symlinked launcher still runs the command. If a path cannot be resolved,
+// compare the resolved paths instead, so the command still runs.
+function sameFile(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return resolve(a) === resolve(b);
+  }
+}
+
+// Importing this file runs nothing. Only the entry point runs the command.
+const entry = process.argv[1];
+if (entry && sameFile(entry, fileURLToPath(import.meta.url))) main();
