@@ -8,6 +8,7 @@ a third of the time. Each runs the workflows against the strict stand-in for the
 """
 from __future__ import annotations
 
+import os
 import unittest
 
 import node_worker  # noqa: E402
@@ -702,6 +703,9 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_change_publishes_the_intent_review_and_the_vouched_closeout_on_shartifacts(self):
         run_harness("shartifacts", SHARTIFACTS)
 
+    # 35 s alone, one Node run of the whole watchdog scenario. CI's fast job sets FAST_LANE_SKIP_WATCHDOG=1 and skips it (dotfiles#1941); the full lane (scripts/ci-par.py, CRASH_ID) and a
+    # direct run leave it unset and run it, and a PR that changes the watchdog's files runs it in its own ci.yml step.
+    @unittest.skipIf(os.environ.get("FAST_LANE_SKIP_WATCHDOG") == "1", "runs in the full lane and on a PR that changes the watchdog's files, not in the fast job")
     def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
         run_harness("watchdog", WATCHDOG)
 

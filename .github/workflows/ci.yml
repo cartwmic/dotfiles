@@ -162,12 +162,14 @@ jobs:
         run: python3 scripts/check-ci-coverage.py
       - name: "Obligation replays: the kernel's structural guard, then the nine historical replays through cli.ts (tests/obligation-replays/run.ts)"
         run: node --experimental-strip-types tests/obligation-replays/run.ts
+      # The one 35 s watchdog test (FAST_LANE_SKIP_WATCHDOG) is skipped here: the full lane runs it as before, and the next step runs it on a PR that changes the watchdog's files. Way back: delete the env line and that step.
       # Each file also prints its ten slowest tests (unittest --durations 10), so the step's 99-109 s can be split into per-test numbers (dotfiles#1941). Way back: delete the flag.
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
       # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
         env:
           FAST_JOBS: "4"
+          FAST_LANE_SKIP_WATCHDOG: "1" # the 35 s watchdog scenario runs in the full lane and, below, on a PR that changes the watchdog's files (dotfiles#1941)
         run: |
           out=$(mktemp -d)
           run_one() {
@@ -224,6 +226,23 @@ jobs:
             elapsed=$((now - STARTED))
             echo "elapsed_s=$elapsed" >> "$GITHUB_OUTPUT"
             echo "fast build-and-test elapsed: ${elapsed}s"
+            echo "fast build-and-test elapsed: ${elapsed} s (budget 120 s)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # The watchdog scenario is skipped in the fast suites above. On a PR that changes a file the watchdog is built from (dot_t3/workflows/stewards.ts, the four files it imports, the scenario's own
+      # harness and test file), run it here, after the timer, so those PRs keep their cover and the budget measures the usual fast job. The full lane runs it on every push to main either way.
+      - name: "Watchdog scenario: run the crash-aware watchdog test when the PR changes a file it is built from"
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          if git diff --name-only "$MERGE_BASE" "$HEAD_SHA" | grep -E '^(dot_t3/workflows/stewards\.ts|dot_local/share/agent-harness/(agent_check/intent-check\.ts|seats/load-seat-models\.ts|workflow_clients/(ask-owner|stalled-items)\.ts)|tests/t3-workflows/(harness_lib\.py|test_t3_workflows_gate_and_watchdog\.py))$'; then
+            echo "watchdog: the PR changes a file the watchdog scenario reads; running it"
+            python3 -u tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates
+          else
+            echo "watchdog: no changed file it is built from; it runs in the full lane on main"
           fi
 
   # A fix that adds a branch its tests never reach passes every test with the branch deleted (dotfiles#1405 round 2). The full "untested hunks" step in `tests` below
