@@ -65,8 +65,7 @@ def card_row(t):
 def card_title(t):
     need(t.file("question.json").exists(), "card-question")
     # The title sits under "request", as open-items reads it. name and runId stay at the top level.
-    request = json.loads(t.file("question.json").read_text()).get("request") or {}
-    return str(request.get("title") or "")
+    return json.loads(t.file("question.json").read_text())["request"]["title"]
 
 
 def card_lines(t, marker):
