@@ -260,9 +260,10 @@ export function resolveRepoBar(opts: {
       opts.log("resolve-bar", "bar-unknown", Date.now() - t0, { repo });
       return none("unknown", `no bar is known for ${repo || "this repo"}: add it to seats/bars.json`, remote, repo);
     }
-    if (resolved.invalidPath) {
+    if (resolved.invalidPath !== null) {
+      const shown = resolved.invalidPath.trim() ? resolved.invalidPath.slice(0, 120) : "(empty)";
       opts.log("resolve-bar", "bar-incomplete", Date.now() - t0, { repo, detail: "invalid intended path" });
-      return none("incomplete", `invalid intended path: ${resolved.invalidPath.slice(0, 120)}`, remote, repo);
+      return none("incomplete", `invalid intended path: ${shown}`, remote, repo);
     }
     opts.log("resolve-bar", "bar-resolved", Date.now() - t0, {
       repo, bar: resolved.bar, base_bar: resolved.baseBar, escalated: resolved.escalated, matched_paths: resolved.matchedPaths, phase: "intended",
@@ -311,7 +312,7 @@ export function recheckRepoBar(opts: {
     const gitRes = await readGitChangedPaths(opts.workDir, opts.baseSha, opts.headSha, opts.run);
     if (!gitRes.ok) return fail(gitRes.detail);
     const resolved = resolveBarWithPaths(bars, rem.remote, gitRes.paths);
-    if (!resolved || resolved.invalidPath) return fail("cannot resolve bar for changed paths");
+    if (!resolved || resolved.invalidPath !== null) return fail("cannot resolve bar for changed paths");
     opts.log("recheck-bar", "bar-resolved", Date.now() - t0, {
       phase: "actual",
       repo: opts.repo,
@@ -410,7 +411,7 @@ export function recheckPrBar(opts: {
     if (!prRes.ok) return fail(prRes.kind === "head-moved" ? "head-moved" : "incomplete", prRes.source, prRes.detail);
     const rPr = resolveBarWithPaths(bars, opts.prRemote, prRes.paths);
     const rLoc = resolveBarWithPaths(bars, opts.localRemote, prRes.paths);
-    if (!rPr || !rLoc || rPr.invalidPath || rLoc.invalidPath) return fail("incomplete", prRes.source, "cannot resolve bar for PR paths");
+    if (!rPr || !rLoc || rPr.invalidPath !== null || rLoc.invalidPath !== null) return fail("incomplete", prRes.source, "cannot resolve bar for PR paths");
     const baseBar: "personal" | "shared" = rPr.baseBar === "shared" || rLoc.baseBar === "shared" ? "shared" : "personal";
     const matchedPaths = [...new Set([...rPr.matchedPaths, ...rLoc.matchedPaths])];
     const escalated = baseBar !== "shared" && matchedPaths.length > 0;

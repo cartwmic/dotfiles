@@ -2463,6 +2463,16 @@ r = await done(p);
 same([r.result.outcome, recordOf(r.result).bar], ['completed', 'shared'], 'dotfiles stays shared');
 same(asks.map((a) => a.name), ['approve-plan'], 'dotfiles asks approve-plan');
 same(rowsFor(p.name, 'resolve-bar').find((x) => x.outcome === 'bar-resolved').escalated, false, 'already-shared repo does not mark escalated');
+
+// 7. Empty-string intendedPaths fails closed as bar-incomplete before building even when followed by a protected path.
+for (const badPaths of [[''], ['', 'scripts/media-steward/chat/cmd.py'], ['   '], ['../escape']]) {
+  reset();
+  p = { ...homelab(HOMELAB_GH, { intendedPaths: badPaths }), bar: 'personal' };
+  r = await runAsync('change', p);
+  same([r.result.outcome, r.calls.length], ['bar-incomplete', 0], `invalid intendedPaths ${JSON.stringify(badPaths)} fails closed before agents`);
+  if (r.result.worktreePath) fail(`invalid intendedPaths ${JSON.stringify(badPaths)} created a worktree`);
+  if (!rowsFor(p.name, 'resolve-bar').some((x) => x.outcome === 'bar-incomplete')) fail('missing resolve-bar bar-incomplete row');
+}
 console.log(JSON.stringify({ ok: true }));
 });
 """

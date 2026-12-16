@@ -145,7 +145,8 @@ class Resolver(unittest.TestCase):
             "  ghBridge: lb.resolveBarWithPaths(bars, gh, ['k8s/media-steward/bridge.py']),"
             "  ghRoutine: lb.resolveBarWithPaths(bars, gh, ['scripts/media-steward/chat2/cmd.py', 'k8s/other/app.yaml']),"
             "  dotShared: lb.resolveBarWithPaths(bars, dot, ['README.md']),"
-            "  badPath: lb.resolveBarWithPaths(bars, gh, ['../escape'])"
+            "  badPath: lb.resolveBarWithPaths(bars, gh, ['../escape']),"
+            "  emptyPath: lb.resolveBarWithPaths(bars, gh, ['', 'scripts/media-steward/chat/cmd.py'])"
             "}));"
         )
         r = node(script)
@@ -162,7 +163,9 @@ class Resolver(unittest.TestCase):
         self.assertFalse(res["ghRoutine"]["escalated"])
         self.assertEqual(res["dotShared"]["bar"], "shared")
         self.assertFalse(res["dotShared"]["escalated"])
+        self.assertIsNone(res["ghChat"]["invalidPath"])
         self.assertEqual(res["badPath"]["invalidPath"], "../escape")
+        self.assertEqual(res["emptyPath"]["invalidPath"], "")
 
 
 class Loader(unittest.TestCase):

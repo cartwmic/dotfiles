@@ -26,7 +26,7 @@ export interface BarResolution {
   escalated: boolean;
   matchedPaths: string[];
   hasRules: boolean;
-  invalidPath: string;
+  invalidPath: string | null;
 }
 export interface BarRunner {
   (bin: string, args: string[], opts: { timeout: number }): Promise<{ code: number | null; stdout: string; stderr: string }>;
@@ -177,7 +177,7 @@ export function resolveBarWithPaths(bars: Bars, remote: string, paths: readonly 
   }
   const escalated = baseBar !== "shared" && matchedPaths.length > 0;
   const bar: "personal" | "shared" = baseBar === "shared" || escalated ? "shared" : "personal";
-  return { bar, baseBar, escalated, matchedPaths, hasRules, invalidPath: "" };
+  return { bar, baseBar, escalated, matchedPaths, hasRules, invalidPath: null };
 }
 
 /** `git -C <dir> remote get-url origin`, through the caller's runner. Never throws: a failure comes back as ok:false and a short reason. */
