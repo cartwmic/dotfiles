@@ -215,6 +215,36 @@ class LiveHashJourney(unittest.TestCase):
         self.assertEqual(last["error"]["stage"], "skipped")
         self.assertFalse(os.path.exists(self.output_marker))
 
+    def test_reviewed_skipped_templates_exit_zero_and_never_run(self):
+        # The three templates the owner reviewed (EXPECTED_SKIPPED). Same source names as the repo's, so this
+        # also proves the destination names chezmoi gives them. A clean home with only these skipped exits 0.
+        sh(["git", "-C", self.src, "checkout", "-q", "-b", "with-reviewed"], self.root)
+        reviewed = {
+            "dot_pi/private_agent/private_models.json.tmpl": ".pi/agent/models.json",
+            "dot_pi/private_agent/private_pi-sub-bar-settings.json.tmpl": ".pi/agent/pi-sub-bar-settings.json",
+            "dot_local/share/agent-harness/readonly_codex-seat-manifest.json.tmpl":
+                ".local/share/agent-harness/codex-seat-manifest.json",
+        }
+        for src_name in reviewed:
+            path = os.path.join(self.src, src_name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write('{{ output "touch" "' + self.output_marker + '" }}\n')
+        sh(GIT + ["-C", self.src, "add", "-A"], self.root)
+        sh(GIT + ["-C", self.src, "commit", "-qm", "reviewed"], self.root)
+        sh(["git", "-C", self.src, "checkout", "-q", "main"], self.root)
+        sh(["git", "-C", self.src, "push", "--no-verify", "-q", "origin", "with-reviewed"], self.root)
+        self.write_clean_home()
+        p, last = self.live("--ref", "origin/with-reviewed")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        expected_paths = sorted(os.path.join(self.home, rel) for rel in reviewed.values())
+        for path in expected_paths:
+            self.assertIn("skipped\t" + path, p.stdout)
+        self.assertEqual(last["skipped"], 3)
+        self.assertEqual(last["skipped_paths"], expected_paths)
+        self.assertIsNone(last["error"])
+        self.assertFalse(os.path.exists(self.output_marker))
+
     def test_unexpected_error_exits_two_and_is_logged_as_internal(self):
         """A config that converts to a JSON list is an error the run does not expect. It must exit 2 and be logged,
         not end as a Python traceback (exit 1, which the unit and the journal read as drift)."""
