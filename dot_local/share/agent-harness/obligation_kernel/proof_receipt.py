@@ -1,6 +1,7 @@
 """Personal workflow receipt entry point. Run only through suite-proof.ts."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -216,6 +217,10 @@ def split_receipt(stdout):
     return stdout[:cut - 1], rec
 
 
+def number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def check_receipt(rec, output, want):
     """The reasons the runner's receipt does not prove this run. Each claim is compared with what the host expects; none is trusted alone."""
     reasons = []
@@ -224,7 +229,10 @@ def check_receipt(rec, output, want):
         if not ok:
             reasons.append(reason)
 
-    need(rec.get("ok") is True and rec.get("reasons") == [], "runner-not-ok")
+    runner_reasons = rec.get("reasons")
+    need(rec.get("ok") is True and runner_reasons == [], "runner-not-ok")
+    if isinstance(runner_reasons, list) and all(isinstance(r, str) for r in runner_reasons):
+        reasons.extend(runner_reasons)   # deadline, drain-timeout, idle-cpu reach the log line this way
     need(rec.get("nonce") == want["nonce"], "nonce-mismatch")
     need(rec.get("runner_sha256") in (None, want["runner_sha"]), "runner-sha-mismatch")
     need(rec.get("cmd") == want["cmd"] and type(rec.get("exit")) is int and rec["exit"] == 0, "cmd-not-passed")
@@ -238,15 +246,23 @@ def check_receipt(rec, output, want):
     # This checks recording integrity only. The hostname above must match the actual job.
     cgroup = rec.get("cgroup")
     need(isinstance(cgroup, str) and bool(cgroup.strip()) and rec.get("cgroup_sha256") == sha256_bytes(cgroup.encode()), "cgroup-unexpected")
+    # The guard fields. Off: no deadline and no idle guard, so deadline_s is null. On: a deadline in (0, 300].
+    off = want["deadline_off"]
+    need(rec.get("deadline_off") is off, "deadline-mismatch")
+    ds = rec.get("deadline_s")
+    need(ds is None if off else (number(ds) and 0 < ds <= 300), "deadline-s-invalid")
+    need(number(rec.get("wall_s")) and rec["wall_s"] >= 0, "wall-s-invalid")
+    need(rec.get("cpu_util") is None or (number(rec.get("cpu_util")) and rec["cpu_util"] >= 0), "cpu-util-invalid")
     return reasons
 
 
-def obl_argv(argv, runner, parser, binding, nonce):
+def obl_argv(argv, runner, parser, binding, nonce, deadline_off=False):
     """kgate's flags and its `--`, then the inline runner with the host's own flags, then CMD. Watches and environment come from the binding only."""
     k = argv.index("--")
     flags = [f for p in binding["watches"] for f in ("--watch", p)]
     flags += [f for name, value in sorted(binding["env"].items()) for f in ("--env", name + "=" + value)]
-    return argv[:k + 1] + ["python3", "-I", "-c", runner.decode("utf-8"), "--skip-parser", parser, "--nonce", nonce] + flags + ["--"] + argv[k + 1:]
+    guard = ["--deadline-off"] if deadline_off else []
+    return argv[:k + 1] + ["python3", "-I", "-c", runner.decode("utf-8"), "--skip-parser", parser, "--nonce", nonce] + guard + flags + ["--"] + argv[k + 1:]
 
 
 def failures_dir():
@@ -308,23 +324,39 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
         return refused("unreadable watched path", bkey)
     inputs = {"binding": bind_sha, "parser": parser, "cwd": tr.cwd, "argv": argv, "suite": base["suite"], "rel_cwd": tr.rel_cwd, "tree": tree, "head": head,
               "runner": runner_sha, "wrapper": wrapper_sha, "helper": helper_sha, "kgate": tr.kgate_sha, "profile": shared.profile_sha(argv[1:], tr.wt), "watch": watch_host}
+    if os.environ.get(mod.DEADLINE_OFF_ENV) == "1":
+        inputs["deadline_off"] = True   # only when on: the key of every run that was not off is unchanged
     key = sha256_bytes(json.dumps(inputs, sort_keys=True).encode("utf-8"))
     shared.prune()
 
-    def done(code, outcome, reasons, **extra):
-        finish(code, outcome, key=key, reasons=reasons, **extra)
-        return dict(ok=code == 0, outcome=outcome, exit=code, reasons=reasons, suite=base["suite"], tree=tree, key=key)
+    def done(code, outcome, reasons, receipt=None, runner=None, starts=0, **extra):
+        """Log the run's row, then settle the result. A row that was not written fails the run; a pass this run just wrote is then forgotten."""
+        measured = runner if isinstance(runner, dict) else {}
+        wall, util = measured.get("wall_s"), measured.get("cpu_util")
+        written = finish(code, outcome, key=key, reasons=reasons, lane="obl-proof", starts=starts, deadline_off=inputs.get("deadline_off") is True,
+                         wall_s=wall if number(wall) else None, cpu_util=util if number(util) else None, **extra)
+        result, unlink, note = shared.settle(dict(ok=code == 0, outcome=outcome, exit=code, reasons=reasons, suite=base["suite"], tree=tree, key=key),
+                                             written, receipt is not None and outcome == "pass")
+        if note:
+            print(note, file=sys.stderr, flush=True)
+        if unlink:
+            try:
+                os.unlink(receipt)
+            except OSError:
+                pass
+        return result
 
     def evidence(job, nonce):
         if not isinstance(nonce, str) or not re.fullmatch(key + "-[0-9a-f]{32}", nonce):
             return None, None, ["nonce-invalid"]
-        proof = obl_argv(argv, runner, parser, binding, nonce)
+        proof = obl_argv(argv, runner, parser, binding, nonce, inputs.get("deadline_off") is True)
         got, error = worker_evidence(tr.kg.state_dir(), job, proof[proof.index("--") + 1:], inputs)
         if error:
             return None, None, [error]
         node, output, receipt, recorded_exit = got
         reasons = check_receipt(receipt, output, {"nonce": nonce, "runner_sha": runner_sha, "parser": parser,
-                                "cmd": argv[argv.index("--") + 1:], "env": binding["env"], "watch": watch_host, "pod": job})
+                                "cmd": argv[argv.index("--") + 1:], "env": binding["env"], "watch": watch_host, "pod": job,
+                                "deadline_off": inputs.get("deadline_off") is True})
         if recorded_exit != 0:
             reasons.append("job-failed")
         if parser in ("unittest", "unittest-counted"):  # Check the original output on both fresh executions and cache hits.
@@ -376,7 +408,9 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
     if expired or changed():
         return refused("lock expired or proof inputs changed before launch", key)
     nonce = key + "-" + secrets.token_hex(16)
-    code, job = run_kgate_obl(obl_argv(argv, runner, parser, binding, nonce), sig, tr)
+    if inputs.get("deadline_off") is True:
+        print("suite-receipt: deadline and idle guards OFF (SUITE_RECEIPT_DEADLINE_OFF)", file=sys.stderr, flush=True)
+    code, job = run_kgate_obl(obl_argv(argv, runner, parser, binding, nonce, inputs.get("deadline_off") is True), sig, tr)
     verified, output, reasons = evidence(job, nonce)
     if sig.signum is not None:
         reasons.append("signal-%d" % sig.signum)
@@ -402,8 +436,8 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
                    "kgate_exit": code, "inputs": inputs, "pod": job, "obl": verified}
         if not record_failure(key, failure):
             return refused("cannot save failed run: " + ", ".join(reasons), key, outcome="execution-failure")
-        return done(exit_code, "interrupted" if stopped else "fail", reasons, lock_wait_expired=expired)
-    return done(0, "pass", [], lock_wait_expired=expired)
+        return done(exit_code, "interrupted" if stopped else "fail", reasons, runner=(verified or {}).get("receipt"), starts=1, lock_wait_expired=expired)
+    return done(0, "pass", [], receipt=shared.receipt_file(key), runner=verified["receipt"], starts=1, lock_wait_expired=expired)
 
 
 def main(args, digest, refused, base):
@@ -434,6 +468,11 @@ def main(args, digest, refused, base):
     sig = shared.Signals()
 
     def finish(code, outcome, **extra):
-        return shared.log("run", outcome, code, seconds=round(time.monotonic() - t0, 3), **base, **extra)
+        """The run's row. True when it was written; the caller decides what that means for the run."""
+        seconds = round(time.monotonic() - t0, 3)
+        fields = dict(seconds=seconds, **base, **extra)
+        if fields.get("wall_s") is None:
+            fields["wall_s"] = seconds
+        return shared.write_line(shared.log_path(), shared.row("run", outcome, code, fields))
 
     return run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused)

@@ -209,6 +209,7 @@ bin/**
 .local/share/agent-harness/obligation_kernel/**
 .local/bin/obl
 .local/bin/owner-answers
+.config/agent-harness/obligations-mode
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch
