@@ -206,7 +206,7 @@ Rewrites a call the caller did not ask to change. `plan()` is pure: the argument
 | `gh pr checks --watch`, with no `-i` or `--interval` | `--interval 60` | every profile |
 | a non-urgent `gh api` GET read on the core or search bucket | `--cache 15s` | where the budget file says `on` (personal) |
 
-The cache rewrite is skipped for a call that names a method other than GET, sends fields (`-f`, `-F`, `--field`, `--raw-field`) or a body (`--input`), already has `--cache`, asks for help, or has no endpoint. `gh api rate_limit` (free) and GraphQL (`api POST graphql`) are never touched. `GH_URGENT=1` keeps a read fresh. Writes are never rewritten.
+The cache rewrite is skipped for a call that names a method other than GET, sends fields (`-f`, `-F`, `--field`, `--raw-field`) or a body (`--input`), already has `--cache`, asks for help, has no endpoint, or reads mutable Git refs or branches under `repos/{owner}/{repo}/` (`git/ref/`, `git/refs/`, `git/matching-refs/`, and `branches/`, including collection endpoints, nested names, query strings, and equivalent endpoint spellings such as leading `/`, `api/v3/`, or full URLs). Explicit caller `--cache` flags and the 15-second default on other eligible GETs are preserved. `gh api rate_limit` (free) and GraphQL (`api POST graphql`) are never touched. `GH_URGENT=1` keeps a read fresh. Writes are never rewritten.
 
 A caller's `-i` or `--interval` is honoured and never clamped; for a repeated flag the last value counts, as gh keeps it. A call whose flags cannot be read (an unknown flag, a value flag with no value) is left as it is.
 

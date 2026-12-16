@@ -3,7 +3,8 @@
 - `gh run watch` with no -i/--interval gets `--interval 60`. Each poll is about 4 REST calls, so gh's default of 3 seconds costs about 64 calls a minute (measured).
 - `gh pr checks --watch` with no -i/--interval gets `--interval 60` (gh's default is 10; each poll is GraphQL).
 - A non-urgent `gh api` GET read on the core or search bucket gets `--cache 15s`. Not: a call that names another method, sends fields or a body, already has
-  --cache, or asks for help. `api rate_limit` (free) and GraphQL (`api POST graphql` in gh_classify) are never touched. GH_URGENT=1 keeps a read fresh.
+  --cache, asks for help, or reads mutable Git refs or branches under `repos/{owner}/{repo}/` (`git/ref/`, `git/refs/`, `git/matching-refs/`, `branches/`).
+  `api rate_limit` (free) and GraphQL (`api POST graphql` in gh_classify) are never touched. GH_URGENT=1 keeps a read fresh.
 
 Profiles: the two watch defaults run wherever the wrapper runs, the work Mac included. The `gh api` cache runs only where the budget file says on (personal).
 The wrapper loads this layer on every profile (gh_layers.ALWAYS) and passes it call.budget_on.
@@ -18,10 +19,14 @@ call.action "rewrite" and call.rewrite ("interval 60", "cache 15s") when it chan
 gh polls at, the caller's own or the default, an int when it is a number.
 """
 import os
+import re
 
 WATCH_INTERVAL = 60     # seconds, for a watch the caller did not time
 API_CACHE = "15s"       # the gh api cache time for a non-urgent read
 TRUE_VALUES = {"1", "t", "T", "TRUE", "true", "True"}      # what gh's flag library (strconv.ParseBool) reads as true
+MUTABLE_REF_ENDPOINT = re.compile(
+    r"repos/[^/]+/[^/]+/(?:branches|git/(?:ref|refs|matching-refs))(?:/.*)?"
+)
 
 
 def insert(args, extra):
@@ -49,14 +54,28 @@ def watch(args, parsed, switch):
     return insert(args, ["--interval", str(WATCH_INTERVAL)]), "interval %d" % WATCH_INTERVAL, WATCH_INTERVAL
 
 
+def is_mutable_ref_endpoint(endpoint):
+    """True when `endpoint` targets mutable Git refs or branches under `repos/{owner}/{repo}/`."""
+    path = re.split(r"[?#]", endpoint, maxsplit=1)[0]
+    path = re.sub(r"^https?://[^/]+/", "", path, flags=re.I)
+    path = re.sub(r"^/*(?:api/v3/+)?", "", path).rstrip("/")
+    return bool(MUTABLE_REF_ENDPOINT.fullmatch(path))
+
+
 def cached(args, parsed, urgent):
-    """A `gh api` GET read: (args, rewrite, None). Only a read that sends nothing, names no method but GET, has no cache of its own and is not urgent."""
+    """A `gh api` GET read: (args, rewrite, None). Only a read that sends nothing, names no method but GET, has no cache of its own, is not urgent,
+    and does not target mutable Git refs or branches."""
     if urgent or parsed is None:
         return args, None, None
     flags, positionals = parsed
     names = {name for name, _ in flags}
     methods = [val for name, val in flags if name == "method"]
-    if not positionals or names & {"help", "field", "raw-field", "input", "cache"} or (methods and methods[-1].upper() != "GET"):
+    if (
+        not positionals
+        or names & {"help", "field", "raw-field", "input", "cache"}
+        or (methods and methods[-1].upper() != "GET")
+        or is_mutable_ref_endpoint(positionals[0])
+    ):
         return args, None, None
     return insert(args, ["--cache", API_CACHE]), "cache %s" % API_CACHE, None
 
