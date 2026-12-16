@@ -12,6 +12,9 @@ refusal comment and report mode past a real record.ts exit 1 and exit 2.
 ChangeRunRecordsDiffCutFalse runs change.ts for real in the harness and reads back the change record it writes: every review in
 it carries diffCut false, after a first pass and after a fix round. That record is not run through the gate.
 
+RulingJourney runs `obl ruling add` on real record.ts output: Main and Michael are accepted, agent sessions and worker seats are
+refused, a ruling cannot touch an owner row, and a bad rulings list in the change record fails closed.
+
     python3 tests/t3-workflows/test_obligation_gate_journey.py
 """
 from __future__ import annotations
@@ -262,6 +265,181 @@ class ChainFixture(unittest.TestCase):
         self.assertNotEqual(obl.returncode, 0, obl.stdout + obl.stderr)
         self.assertNotIn("VERDICT holds", obl.stdout)
         self.assertIn(f"causes={cause}", obl.stdout)
+
+AGENT_SESSION_MARKERS = [
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_AGENT_SDK_VERSION", "CODEX_THREAD_ID",
+    "CODEX_SANDBOX", "PI_SESSION_FILE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID",
+    "COORDINATOR_SEAT", "T3_SEAT",
+]
+MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+OTHER_THREAD = "11111111-2222-3333-4444-555555555555"
+
+
+class RulingJourney(ChainFixture):
+    # `obl ruling add` against the real record.ts output and the real obl shim. env() drops every agent-session marker,
+    # so a test that sets one sets only that one.
+    def env(self):
+        env = super().env()
+        for name in AGENT_SESSION_MARKERS:
+            env.pop(name, None)
+        return env
+
+    def main_env(self):
+        env = self.env()
+        env["T3CODE_THREAD_ID"] = MAIN_THREAD
+        return env
+
+    def contract(self, name):
+        out = self.tmp / ("out-" + name)
+        rec = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(self.record()),
+                              "--pr-head", self.head, "--out", str(out), "--repo", str(self.repo)], capture_output=True, text=True, env=self.env())
+        self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+        return out
+
+    def ruling(self, contract, env, *args):
+        return subprocess.run(["obl", "ruling", "add", "--contract", str(contract), *args], capture_output=True, text=True, env=env)
+
+    def evaluate(self, out):
+        return subprocess.run(["obl", "evaluate", "--contract", str(out / "contract.json"), "--evidence", str(out / "evidence.json"),
+                               "--target", str(out / "target.json"), "--owner-answers", str(out / "owner-answers.json")],
+                              capture_output=True, text=True, env=self.env())
+
+    def log(self):
+        return [json.loads(line) for line in (self.tmp / "obl.jsonl").read_text().splitlines() if line.strip()]
+
+    def test_main_thread_adds_ruling_and_contract_still_holds(self):
+        out = self.contract("main")
+        contract = out / "contract.json"
+        self.assertEqual(json.loads(contract.read_text())["rulings"], [])
+        added = self.ruling(contract, self.main_env(), "--id", "R1", "--text", "The revert is final.")
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        self.assertIn("ACCEPTED ruling=R1", added.stdout)
+        self.assertEqual(json.loads(contract.read_text())["rulings"][0]["by"], "main:" + MAIN_THREAD)
+        last = self.log()[-1]
+        self.assertEqual((last["cmd"], last["outcome"], last["ruling_by"]), ("ruling", "pass", "main:" + MAIN_THREAD))
+        holds = self.evaluate(out)
+        self.assertEqual(holds.returncode, 0, holds.stdout + holds.stderr)
+        self.assertIn("VERDICT holds", holds.stdout)
+        # A scratch override file moves the pin: the canonical Main id is refused, the override id is accepted.
+        pin = self.state / "agent-ops"
+        pin.mkdir(parents=True, exist_ok=True)
+        (pin / "main-thread-id").write_text("t3:" + OTHER_THREAD + "\n")
+        moved = self.ruling(contract, self.main_env(), "--id", "R2", "--text", "Pinned elsewhere.")
+        self.assertEqual(moved.returncode, 1, moved.stdout + moved.stderr)
+        self.assertIn("reason=not-authorized", moved.stdout)
+        other = self.env()
+        other["T3CODE_THREAD_ID"] = OTHER_THREAD
+        pinned = self.ruling(contract, other, "--id", "R3", "--text", "Pinned to the override.")
+        self.assertEqual(pinned.returncode, 0, pinned.stdout + pinned.stderr)
+        self.assertEqual(json.loads(contract.read_text())["rulings"][-1]["by"], "main:" + OTHER_THREAD)
+
+    def test_direct_michael_adds_ruling_and_non_t3_agents_refused(self):
+        out = self.contract("michael")
+        contract = out / "contract.json"
+        added = self.ruling(contract, self.env(), "--id", "M1", "--text", "Michael's call.")
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        self.assertEqual(json.loads(contract.read_text())["rulings"][0]["by"], "michael")
+        markers = [("CLAUDECODE", "1"), ("CLAUDE_CODE_ENTRYPOINT", "cli"), ("CLAUDE_CODE_SESSION_ID", "s1"),
+                   ("CLAUDE_AGENT_SDK_VERSION", "1.0.0"), ("CODEX_THREAD_ID", "c1"), ("CODEX_SANDBOX", "seatbelt"),
+                   ("PI_SESSION_FILE", "/tmp/pi-session.jsonl"), ("ANTIGRAVITY_AGENT", "1"),
+                   ("ANTIGRAVITY_CONVERSATION_ID", "conv-1"), ("COORDINATOR_SEAT", "main")]
+        for i, (name, value) in enumerate(markers):
+            env = self.env()
+            env[name] = value
+            refused = self.ruling(contract, env, "--id", "A" + str(i), "--text", "Agent text.")
+            self.assertEqual(refused.returncode, 1, name + ": " + refused.stdout + refused.stderr)
+            self.assertIn("reason=not-authorized", refused.stdout, name)
+
+    def test_worker_seats_and_unpinned_thread_refused(self):
+        out = self.contract("seats")
+        contract = out / "contract.json"
+        before = contract.read_bytes()
+        cases = []
+        for seat in ("builder", "lead", "reviewer"):
+            env = self.main_env()
+            env["COORDINATOR_SEAT"] = seat
+            cases.append(env)
+        env = self.main_env()
+        env["T3_SEAT"] = "builder"
+        cases.append(env)
+        env = self.env()
+        env["T3CODE_THREAD_ID"] = OTHER_THREAD
+        cases.append(env)
+        for i, env in enumerate(cases):
+            refused = self.ruling(contract, env, "--id", "W" + str(i), "--text", "Worker text.")
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("reason=not-authorized", refused.stdout)
+        self.assertEqual(contract.read_bytes(), before)
+        rows = [r for r in self.log() if r.get("cmd") == "ruling" and r.get("outcome") == "refused"]
+        self.assertEqual(len(rows), len(cases))
+
+    def test_decision_scope_cannot_weaken_or_remove_owner_or_standing_rows(self):
+        out = self.contract("scope")
+        contract = out / "contract.json"
+        digest = "0" * 64
+        deltas = [
+            {"op": "remove", "row": "owner-intent", "scope": "decision", "author": "main"},
+            {"op": "remove", "row": "suite", "scope": "decision", "author": "main"},
+            {"op": "edit", "row": "owner-intent", "scope": "decision", "author": "main", "proof": {"kind": "owner"}},
+            {"op": "edit", "row": "suite", "scope": "decision", "author": "main", "proof": {"kind": "observe"}},
+            {"op": "add", "author": "main", "row": {"id": "owner-intent", "text_sha256": digest, "source": "decision",
+                                                    "scope": "decision", "proof": {"kind": "static"}}},
+            {"op": "edit", "row": "suite", "scope": "decision", "author": "main"},
+        ]
+        deltas_path = self.tmp / "deltas-scope.json"
+        deltas_path.write_text(json.dumps(deltas))
+        amended = subprocess.run(["obl", "amend", "--contract", str(contract), "--deltas", str(deltas_path),
+                                  "--owner-answers", str(out / "owner-answers.json")], capture_output=True, text=True, env=self.env())
+        self.assertEqual(amended.returncode, 1, amended.stdout + amended.stderr)
+        self.assertNotIn("EXECUTION-FAILURE", amended.stdout)
+        for i in range(5):
+            self.assertIn("REFUSED delta=" + str(i) + " reason=decision-scope", amended.stdout)
+        self.assertIn("REFUSED delta=5 reason=untyped-rewrite", amended.stdout)
+        shadow = self.ruling(contract, self.main_env(), "--id", "owner-intent", "--text", "Shadow.")
+        self.assertEqual(shadow.returncode, 1, shadow.stdout + shadow.stderr)
+        self.assertIn("reason=decision-scope", shadow.stdout)
+
+    def test_malformed_existing_rulings_refused_without_crash(self):
+        out = self.contract("malformed")
+        contract = out / "contract.json"
+        doc = json.loads(contract.read_text())
+        doc["rulings"] = [None]
+        contract.write_text(json.dumps(doc))
+        refused = self.ruling(contract, self.main_env(), "--id", "R5", "--text", "Text.")
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("reason=untyped-rewrite", refused.stdout)
+        last = self.log()[-1]
+        self.assertFalse(last["crashed"])
+        self.assertEqual(last["outcome"], "refused")
+        self.assertEqual(json.loads(contract.read_text())["rulings"], [None])
+
+    def test_record_carries_valid_rulings_and_refuses_bad_ones(self):
+        base = json.loads(self.record().read_text())
+        text = "The #6299 revert is final."
+        good = {"id": "R6", "text": text, "text_sha256": hashlib.sha256(text.encode()).hexdigest(), "scope": "decision",
+                "by": "main:" + MAIN_THREAD, "created_at": "2026-12-16T10:00:00.000Z"}
+
+        def run_record(name, rulings):
+            rec = dict(base, rulings=rulings)
+            path = self.tmp / ("record-" + name + ".json")
+            path.write_text(json.dumps(rec))
+            out = self.tmp / ("out-" + name)
+            proc = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(path),
+                                   "--pr-head", self.head, "--out", str(out), "--repo", str(self.repo)], capture_output=True, text=True, env=self.env())
+            return proc, out
+
+        proc, out = run_record("good", [good])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([r["id"] for r in json.loads((out / "contract.json").read_text())["rulings"]], ["R6"])
+        proc, out = run_record("collide", [dict(good, id="owner-intent")])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("BLOCKED ruling-decision-scope", proc.stdout)
+        self.assertFalse((out / "contract.json").exists())
+        proc, out = run_record("bad", [dict(good, text_sha256="0" * 64)])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("BAD-INPUT bad-rulings", proc.stdout)
+        self.assertFalse((out / "contract.json").exists())
+
 
 class RealChain(ChainFixture):
     def test_real_chain_holds(self):

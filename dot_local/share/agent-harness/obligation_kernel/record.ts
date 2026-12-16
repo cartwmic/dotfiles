@@ -14,6 +14,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { loadBars, resolveBar } from "../seats/load-bars.ts";
+import { addRuling } from "./kernel.ts";
+import type { Contract } from "./kernel.ts";
 
 const SUITE = "tests/t3-workflows";
 const PARSER = "unittest-counted";
@@ -490,7 +492,17 @@ function decide(argv: string[], t: Trace): Files {
     rows.push({ id: "owner-intent", text_sha256: text, source: SOURCE, scope: "owner", proof: { kind: "owner" } });
   }
 
-  const contract = { schema: 1, not_rows: [], rows };
+  // Rulings from the change record go through kernel.ts. Any refusal stops the run before anything is written.
+  let contract: Contract = { schema: 1, not_rows: [], rows, rulings: [] };
+  if (record.rulings !== undefined) {
+    if (!Array.isArray(record.rulings)) stop(2, "bad-rulings");
+    for (const entry of record.rulings) {
+      const res = addRuling(contract, entry);
+      if (!res.ok && res.reason === "decision-scope") stop(1, "ruling-decision-scope");
+      if (!res.ok) stop(2, "bad-rulings");
+      contract = res.contract;
+    }
+  }
   const target = { head: prHead, tree, base: record.baseSha, author: AUTHOR };
   const files: Files = {
     "contract.json": JSON.stringify(contract, null, 2) + "\n",
