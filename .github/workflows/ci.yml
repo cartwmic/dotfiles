@@ -339,7 +339,7 @@ jobs:
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   # On a pull request this job is skipped and shown as `tests (main and manual runs)`, so no pull request run carries the name `tests`. Its evidence is read by job `suite-time-budget`.
   # AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (matrix shard 1 and 2). Leg 1 keeps the name `tests` and the full-suite
-  # clock; leg 2 is `tests-workflows-shard-2`. Both run the same pinned setup, then scripts/ci-linux.sh, which runs each leg's shard first.
+  # clock; leg 2 is `tests-workflows-shard-2`. Both use the same Python, Node and chezmoi setup. Only leg 1 needs the apt packages and Pi SDK cache.
   # Exception to "within existing resources" (AGENT-323, #6109): one extra standard GitHub-hosted Linux runner, full runs only (this job).
   tests:
     name: ${{ github.event_name == 'pull_request' && (matrix.shard == 2 && 'tests-workflows-shard-2 (main and manual runs)' || 'tests (main and manual runs)') || (matrix.shard == 2 && 'tests-workflows-shard-2' || 'tests') }}
@@ -371,8 +371,10 @@ jobs:
       # after this change fill it once, and a later change to the folder's contents needs a new suffix.
       - name: Pi SDK version (read from scripts/ci-linux.sh)
         id: pi_sdk
+        if: ${{ matrix.shard == 1 }}
         run: echo "version=$(sed -n 's/^pi_sdk_version=//p' scripts/ci-linux.sh)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
+        if: ${{ matrix.shard == 1 }}
         with:
           path: ~/.cache/dotfiles-ci
           key: pi-sdk-${{ steps.pi_sdk.outputs.version }}-node${{ steps.node.outputs.node-version }}-cc1
@@ -383,6 +385,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
       - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
+        if: ${{ matrix.shard == 1 }}
         run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
       # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
       # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
