@@ -132,18 +132,14 @@ jobs:
           if-no-files-found: warn
       # Two-Lane proof shape (design-principles.md §12): refuse lines a PR adds that import a mock library, hand-write a stand-in for an I/O port, write
       # another component's private store, or build with curl or gcc under tests/. PRs only; push to main is not judged. It diffs from the merge base, not
-      # base.sha, so mock lines main removed after the branch point are not read as added. Way back: delete this step.
+      # base.sha, so mock lines main removed after the branch point are not read as added. A PR that edits the check itself is judged by main's copy of it (scripts/ci-proof-shape.sh), so it cannot loosen the check and pass itself. Way back: delete this step.
       - name: "Proof shape: fail when a PR adds a mock, a port stand-in, a foreign store write or a test build step (dot_local/bin/executable_check-proof-shape)"
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           XDG_STATE_HOME: ${{ runner.temp }}/state
-        run: |
-          set -euo pipefail
-          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          echo "proof shape: diff $MERGE_BASE..$HEAD_SHA (merge base of $BASE_SHA and the head)"
-          python3 dot_local/bin/executable_check-proof-shape --base "$MERGE_BASE" --head "$HEAD_SHA"
+        run: scripts/ci-proof-shape.sh "$BASE_SHA" "$HEAD_SHA"
       - name: "Proof shape: save the check's log (check-proof-shape.jsonl) as a workflow artifact"
         if: ${{ always() && github.event_name == 'pull_request' }}
         uses: actions/upload-artifact@v7
