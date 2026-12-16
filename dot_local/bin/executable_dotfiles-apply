@@ -308,14 +308,14 @@ def read_open_runs():
     runs = []
     for status in OPEN_RUN_STATUSES:
         try:
-            result = subprocess.run(["t3", "workflow", "list", "--status", status, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            result = subprocess.run(["t3", "workflow", "list", "--status", status, "--limit", "500", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                     errors="replace")
         except OSError as error:
             raise Stop("t3-error", "cannot run t3 to read the open runs (%s), so nothing was moved or applied." % error)
         if result.returncode != 0:
             raise Stop("t3-error", "t3 workflow list --status %s --json exited %d, so the open runs cannot be read and nothing was moved or applied: %s"
                        % (status, result.returncode, (result.stderr or result.stdout).strip()[:300]))
-        if "More runs follow" in (result.stderr or ""):   # t3 lists up to 500 runs and says on stderr that more follow: an open run could be on the next page
+        if "More runs follow" in (result.stderr or ""):   # t3 says on stderr that more runs follow only when it is given a --limit (500 is its most): an open run could be on the next page
             raise Stop("t3-error", "t3 workflow list --status %s --json says more runs follow than it listed, so the open runs cannot all be read and nothing was moved or applied." % status)
         try:
             runs += parse_t3_runs(result.stdout, status)

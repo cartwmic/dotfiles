@@ -68,8 +68,8 @@ import sys
 with open(os.environ["T3_LOG"], "a") as log:
     log.write(" ".join(sys.argv[1:]) + "\\n")
 args = sys.argv[1:]
-if len(args) != 5 or args[:2] != ["workflow", "list"] or args[2] != "--status" or args[3] not in ("running", "waiting", "paused") or args[4] != "--json":
-    sys.stderr.write("usage: t3 workflow list --status running|waiting|paused --json\\n")
+if len(args) != 7 or args[:2] != ["workflow", "list"] or args[2] != "--status" or args[3] not in ("running", "waiting", "paused") or args[4:] != ["--limit", "500", "--json"]:
+    sys.stderr.write("usage: t3 workflow list --status running|waiting|paused --limit 500 --json\\n")
     sys.exit(2)
 if os.environ.get("T3_MODE") == "fail":
     sys.stderr.write("t3: the daemon is not running\\n")
@@ -879,12 +879,13 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(self.log()[-1]["allowed_runs"], ["scratch-1"])
 
     def test_an_open_vouch_run_stops_a_workflow_apply_too(self):
-        self.install_t3([("v1", "vouch", "waiting", "vouch run")])
+        self.install_t3([("v1", "vouch", "waiting", "vouch run"), ("v2", "vouch", "paused", None)])   # a paused run with no title, as t3 prints one
         change = self.workflow_commit("change.ts")
         r = self.apply("--contains", change, self.WF, "--dry-run")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("run v1  workflow vouch  status waiting  title vouch run", r.stdout)
-        self.assertEqual((self.checkout(), self.log()[-1]["open_runs"]), (self.base, ["v1"]))
+        self.assertIn("run v2  workflow vouch  status paused  title (none)", r.stdout)
+        self.assertEqual((self.checkout(), self.log()[-1]["open_runs"]), (self.base, ["v1", "v2"]))
 
     def read_or_none(self, name):
         return self.read(name) if (self.home / name).exists() else None
