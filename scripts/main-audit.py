@@ -1259,6 +1259,185 @@ def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, abse
     return code
 
 
+
+# --- live-hash: the live home against what chezmoi would write from origin/main -------------
+# Pure core (no I/O). An entry is (kind, digest, exec_bit): kind file|symlink|absent|other.
+ABSENT = ("absent", None, False)
+NEEDS_RAW = "needs-raw"
+UNKNOWN = "unknown"
+ATTR_PREFIXES = ("create_", "modify_", "remove_", "run_", "once_", "onchange_", "before_", "after_",
+                 "encrypted_", "private_", "executable_", "empty_", "exact_", "readonly_", "symlink_")
+# Read-only functions the repo's templates use (scanned, see docs/main-audit.md), plus Go's builtins
+# and keywords. A name outside this set makes its template skipped, never rendered.
+SAFE = frozenset("""
+if else end range with define block template break continue nil true false and or not eq ne lt le gt ge
+len index slice print printf println html js urlquery
+default empty coalesce ternary required fail
+string toString list dict get set hasKey keys values merge mergeOverwrite concat first last rest initial
+has hasPrefix hasSuffix contains lower upper title trim trimSuffix trimPrefix trimAll replace regexMatch
+regexReplaceAll regexReplaceAllLiteral regexFind regexSplit split splitList join quote squote cat nospace
+printf atoi int int64 float64 b64enc b64dec sha256sum sha1sum md5sum toJson fromJson toYaml fromYaml
+toToml fromToml include includeTemplate stat glob lookPath base dir ext clean joinPath splitList
+dig uniq sortAlpha until untilStep seq mustHas add sub mul div mod max min round floor ceil
+semver semverCompare kindIs kindOf typeOf typeIs deepEqual
+append prepend pick omit toPrettyJson regexFindAll
+""".split())
+
+
+def attr_prefixes(basename):
+    """Attribute prefixes of a chezmoi source name, up to `dot_` or the name (e.g. private_empty_dot_x)."""
+    out, s = [], basename
+    while True:
+        for p in ATTR_PREFIXES:
+            if s.startswith(p) and len(s) > len(p):
+                out.append(p)
+                s = s[len(p):]
+                break
+        else:
+            return out
+
+
+def select_targets(managed):
+    """`chezmoi managed --path-style all` records -> absolute paths of the targets the daily check reads.
+    modify_ and create_ targets are left out: their content is computed from the live file at apply time, so the
+    live copy is by design not a fixed copy of origin/main."""
+    out = []
+    for rec in managed.values():
+        base = os.path.basename(rec["sourceRelative"])
+        if base.startswith("modify_") or base.startswith("create_"):
+            continue
+        out.append(rec["absolute"])
+    return sorted(out)
+
+
+_TOKEN = re.compile(r"""
+    (?P<comment>/\*.*?\*/)
+  | (?P<dq>"(?:\\.|[^"\\\n])*")
+  | (?P<raw>`[^`]*`)
+  | (?P<ch>'(?:\\.|[^'\\\n])*')
+  | (?P<field>\.[A-Za-z_]\w*)
+  | (?P<var>\$[A-Za-z_]\w*|\$)
+  | (?P<ident>[A-Za-z_]\w*)
+  | (?P<num>\d[\w.]*)
+  | (?P<ws>\s+)
+  | (?P<other>.)
+""", re.X | re.S)
+# A comment action ends at its `*/`, so a `}}` inside a comment is text, as in Go's template lexer.
+_ACTION = re.compile(r"\{\{((?:-?\s*/\*.*?\*/\s*-?)|.*?)\}\}", re.S)
+
+
+def _tokens(body):
+    return [(m.lastgroup, m.group()) for m in _TOKEN.finditer(body)
+            if m.lastgroup not in ("comment", "ws")]
+
+
+def _scan(text, templates, seen):
+    actions = [_tokens(m.group(1)) for m in _ACTION.finditer(text)]
+    defs = set()
+    for toks in actions:
+        for i, (kind, val) in enumerate(toks):
+            if kind == "ident" and val in ("define", "block") and i + 1 < len(toks) and toks[i + 1][0] in ("dq", "raw"):
+                defs.add(toks[i + 1][1][1:-1])
+    for toks in actions:
+        for i, (kind, val) in enumerate(toks):
+            if kind != "ident":
+                continue
+            if val in ("template", "includeTemplate"):
+                if i + 1 >= len(toks) or toks[i + 1][0] not in ("dq", "raw"):
+                    return True                      # dynamic name: fail closed
+                name = toks[i + 1][1][1:-1]
+                if name in defs or name in seen:
+                    continue
+                if name not in templates:
+                    return True                      # names nothing we can read: fail closed
+                if _scan(templates[name], templates, seen | {name}):
+                    return True
+            elif val not in SAFE:
+                return True
+    return False
+
+
+def runs_command(text, templates=None, basename=None):
+    """True when a template could run a command, reach a secret store or do anything but read locally.
+    Allowlist: every bare identifier in an action must be in SAFE, and each template/includeTemplate must name
+    a known literal. `encrypted_` sources are always true (dump would run age or gpg)."""
+    if basename is not None and "encrypted_" in attr_prefixes(basename):
+        return True
+    return _scan(text, templates or {}, frozenset())
+
+
+def sha_digest(text_or_bytes):
+    b = text_or_bytes.encode("utf-8") if isinstance(text_or_bytes, str) else text_or_bytes
+    return hashlib.sha256(b).hexdigest()
+
+
+def expected_entry(rec):
+    """One `chezmoi dump --format json` record -> entry, NEEDS_RAW, or UNKNOWN (never a guess)."""
+    kind = rec.get("type")
+    if kind == "file":
+        contents = rec.get("contents")
+        if not isinstance(contents, str) or not isinstance(rec.get("perm"), int):
+            return UNKNOWN
+        if "�" in contents:
+            return NEEDS_RAW                          # JSON replaced invalid UTF-8: read the raw bytes instead
+        return ("file", sha_digest(contents), bool(rec["perm"] & 0o100))
+    if kind == "symlink":
+        link = rec.get("linkname")
+        if not isinstance(link, str) or "�" in link:
+            return UNKNOWN
+        return ("symlink", sha_digest(link), False)
+    if kind == "remove":
+        return ABSENT
+    return UNKNOWN                                    # dir, script, or anything new
+
+
+def resolve_omitted(cat_exit, cat_bytes, source_basename):
+    """A selected target that a successful dump left out. A template that renders empty (without `empty_`)
+    is listed by managed but omitted from dump; its `chezmoi cat` is exit 0 with no bytes, so chezmoi would
+    remove the target. Anything else is UNKNOWN (counted as unreadable)."""
+    if cat_exit != 0 or cat_bytes != b"":
+        return UNKNOWN
+    if "empty_" in attr_prefixes(source_basename):
+        return UNKNOWN
+    return ABSENT
+
+
+def compare_targets(expected, live):
+    """Two maps path -> (kind, digest, exec_bit) to a sorted list of (kind, path) findings.
+    Kinds: differs, missing, type-changed. A live path that is not expected gives no finding."""
+    findings = []
+    for path in sorted(expected):
+        ek, edig, eexec = expected[path]
+        lk, ldig, lexec = live.get(path, ABSENT)
+        if ek == "absent":
+            if lk != "absent":
+                findings.append(("type-changed", path))
+        elif lk == "absent":
+            findings.append(("missing", path))
+        elif lk == "other" or lk != ek:
+            findings.append(("type-changed", path))
+        elif ldig != edig or lexec != eexec:
+            findings.append(("differs", path))
+    return findings
+
+
+def live_hash_exit(expected, findings, unreadable, skipped):
+    """Same order as `check`: any drift is 1; otherwise 2 when nothing was expected or any target was
+    unreadable or skipped; otherwise 0. `error` is None only when every target was read."""
+    if not expected:
+        error = {"stage": "empty-expected", "detail": "chezmoi expected no targets"}
+    elif unreadable:
+        error = {"stage": "unreadable", "detail": f"{len(unreadable)} target(s) unreadable"}
+    elif skipped:
+        error = {"stage": "skipped", "detail": f"{len(skipped)} template(s) skipped"}
+    else:
+        error = None
+    if findings:
+        return EXIT_DISC, error
+    if error is not None:
+        return EXIT_INC, error
+    return EXIT_OK, None
+
 def subprocess_rev():
     code, out, _ = sh(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"])
     return out.decode().strip() if code == 0 else "unknown"
