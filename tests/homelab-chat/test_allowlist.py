@@ -68,7 +68,8 @@ class BashTest(HookCase):
                  "radarr lookup Dune", "radarr add --tmdb-id 5", "radarr monitor 3 --search", "readarr lookup --kind ebook 'The Good Daughter'", "readarr add --kind ebook --foreign-book-id 1", "readarr kindle --book-id 3474 --to reader@kindle.com",
                  "yamtrack lookup --type book --query 'Slaughterhouse-Five'", "yamtrack add --type book --source hardcover --id 122240 --status Planning", "yamtrack status --type book --source hardcover --id 122240",
                  "queue", "download status", "download status Dune", "jellyfin search Dune", "discord history", "seedbox status", "discord history --limit 50 --before 1578940016455979171",
-                 "readarr add --kind ebook --foreign-book-id 1 --for krcartwright", "readarr kindle --book-id 3474 --for krcartwright"]
+                 "readarr add --kind ebook --foreign-book-id 1 --for krcartwright", "readarr kindle --book-id 3474 --for krcartwright",
+                 "readarr replace --kind ebook --book-id 3474", "readarr replace --kind audiobook --book-id 3474", "radarr replace --movie-id 12", "sonarr replace --episode-id 345"]
         for path in (BOT, BOT_ABS):
             for verb in verbs:
                 with self.subTest(path=path, verb=verb):
@@ -86,6 +87,20 @@ class BashTest(HookCase):
 
     def test_readarr_kindle_to_passes_quoted(self):
         self.allowed(bash("python3 %s readarr kindle --book-id 3474 --to 'reader@kindle.com'" % BOT))
+
+    def test_replace_passes_for_readarr_radarr_and_sonarr_only(self):
+        for verb in ("readarr replace --kind ebook --book-id 3474", "radarr replace --movie-id 12", "sonarr replace --episode-id 345"):
+            with self.subTest(verb=verb):
+                self.allowed(bash("python3 %s %s" % (BOT, verb)))
+        for verb in ("replace --movie-id 12", "jellyfin replace x", "yamtrack replace --type book --source hardcover --id 1", "seedbox replace", "discord replace", "kube replace x"):
+            with self.subTest(verb=verb):
+                self.denied(bash("python3 %s %s" % (BOT, verb)))
+
+    def test_other_destructive_arr_verbs_are_still_refused(self):
+        for verb in ("readarr delete --kind ebook --book-id 1", "readarr remove --book-id 1", "radarr delete --movie-id 1", "radarr rename --movie-id 1", "sonarr delete --series-id 1",
+                     "sonarr rolling 5 --on", "sonarr blocklist --episode-id 1"):
+            with self.subTest(verb=verb):
+                self.denied(bash("python3 %s %s" % (BOT, verb)))
 
     def test_unlisted_yamtrack_verbs_are_refused(self):
         for verb in ("yamtrack delete --type book --source hardcover --id 1", "yamtrack edit --type book --source hardcover --id 1", "yamtrack", "yamtrack import x"):
