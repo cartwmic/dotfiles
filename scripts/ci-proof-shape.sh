@@ -20,6 +20,7 @@ if git diff --name-only --no-renames "$merge_base" "$head" | grep -qE '^(dot_loc
   echo "proof shape: the PR edits the check, so main's copy at $base runs it"
 fi
 copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
 # shellcheck disable=SC2086
 git archive "$ref" $paths | tar -x -C "$copy"
 CHECK_PROOF_SHAPE_FROM=$from python3 -I "$copy/dot_local/bin/executable_check-proof-shape" --base "$merge_base" --head "$head"

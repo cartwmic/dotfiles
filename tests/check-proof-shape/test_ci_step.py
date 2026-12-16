@@ -89,6 +89,16 @@ class CiStepTest(unittest.TestCase):
         self.assertIn(f"{MOCK_TEST}: mock-import", proc.stdout)
         self.assertNotIn("main's copy", proc.stdout)
 
+    def test_the_temp_copy_is_removed_whatever_the_verdict(self):
+        for name, edits in (("rm-clean", [(CLEAN_TEST, CLEAN_LINE, False)]), ("rm-refused", [(MOCK_TEST, MOCK_LINE, False)])):
+            with self.subTest(name):
+                repo, head = self.head(name, edits)
+                scratch = self.tmp / f"scratch-{name}"
+                scratch.mkdir()
+                env = dict(os.environ, XDG_STATE_HOME=str(self.tmp / "state"), TMPDIR=str(scratch))
+                subprocess.run(["sh", str(SCRIPT), self.base, head], cwd=repo, capture_output=True, text=True, env=env)
+                self.assertEqual(list(scratch.iterdir()), [])
+
     def test_a_clean_pr_is_accepted(self):
         repo, head = self.head("plain-clean", [(CLEAN_TEST, CLEAN_LINE, False)])
         proc = run_step(repo, self.base, head, self.tmp)
