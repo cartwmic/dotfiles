@@ -12,11 +12,16 @@ file missing, altered or unlisted (each one is logged before the exit).
 import argparse
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -1438,6 +1443,256 @@ def live_hash_exit(expected, findings, unreadable, skipped):
         return EXIT_INC, error
     return EXIT_OK, None
 
+# --- live-hash: the I/O shell -----------------------------------------------------------------
+# Exit: 0 no drift and every target read; 1 any drift; 2 could not finish or something skipped or unreadable (never a
+# clean 0); 3 usage error. One log line per run (on every path past argument parsing) to <log-root>/live-hash.jsonl.
+LIVE_HASH_KEYS = ["ts", "ref", "checked", "drift", "exit", "duration_ms", "unreadable", "unreadable_paths",
+                  "skipped", "skipped_paths", "error"]
+PROXY = "http://127.0.0.1:9"   # a closed port: any network reach from chezmoi fails loudly
+XDG_KEYS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+
+
+class LiveHashFail(Exception):
+    def __init__(self, stage, detail):
+        super().__init__(detail)
+        self.stage, self.detail = stage, str(detail)[:200]
+
+
+def first_line(data):
+    text = (data.decode("utf-8", "replace") if isinstance(data, bytes) else data).strip().splitlines()
+    return (text[0] if text else "")[:200]
+
+
+def run_cmd(args, env, cwd, stage):
+    try:
+        p = subprocess.run(args, capture_output=True, env=env, cwd=cwd, timeout=600)
+    except FileNotFoundError:
+        raise LiveHashFail(stage, f"{args[0]} not found")
+    return p.returncode, p.stdout, p.stderr
+
+
+def chezmoi_env(home):
+    """Every chezmoi call: HOME is the home under test, XDG dirs unset, and no network (closed proxy)."""
+    env = {k: v for k, v in os.environ.items() if k not in XDG_KEYS}
+    env.update({"HOME": home, "HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "https_proxy": PROXY,
+                "http_proxy": PROXY, "NO_PROXY": "", "GIT_TERMINAL_PROMPT": "0"})
+    return env
+
+
+def git_env():
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def template_map(export):
+    """Text of every file in the export, by source path; .chezmoitemplates files also by their bare name."""
+    out = {}
+    for root, _dirs, files in os.walk(export):
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, export).replace(os.sep, "/")
+            with open(full, "rb") as fh:
+                text = fh.read().decode("utf-8", "replace")
+            out[rel] = text
+            if rel.startswith(".chezmoitemplates/"):
+                out[name] = text
+    return out
+
+
+def config_json(tmp, cfg_path, env):
+    """The chezmoi config as JSON with its hooks removed. chezmoi converts it, so no YAML or TOML parser is needed here."""
+    fmt = {".yaml": "fromYaml", ".yml": "fromYaml", ".toml": "fromToml", ".json": "fromJson"}.get(
+        os.path.splitext(cfg_path)[1].lower())
+    if fmt is None:
+        raise LiveHashFail("config", f"{cfg_path}: not .yaml, .yml, .toml or .json")
+    empty, src = os.path.join(tmp, "empty.json"), os.path.join(tmp, "empty-src")
+    with open(empty, "w") as fh:
+        fh.write("{}\n")
+    os.makedirs(src, exist_ok=True)
+    expr = "{{ include " + json.dumps(cfg_path) + " | " + fmt + " | toJson }}"
+    code, out, err = run_cmd(["chezmoi", "--no-tty", "--config", empty, "--config-format", "json", "--source", src,
+                              "--persistent-state", os.path.join(tmp, "conv.boltdb"),
+                              "--cache", os.path.join(tmp, "conv-cache"), "execute-template", expr],
+                             env, tmp, "config")
+    if code != 0:
+        raise LiveHashFail("config", f"{cfg_path}: exit {code}: {first_line(err)}")
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise LiveHashFail("config", f"{cfg_path}: did not convert to JSON")
+    for key in [k for k in data if k.lower() == "hooks"]:
+        del data[key]
+    path = os.path.join(tmp, "chezmoi.json")
+    write_json(path, data)
+    return path
+
+
+def live_entry(path):
+    """The live copy of one target, read without following links: (kind, digest, exec_bit), or ABSENT."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ABSENT
+    if stat.S_ISREG(st.st_mode):
+        with open(path, "rb") as fh:
+            return ("file", sha_digest(fh.read()), bool(st.st_mode & stat.S_IXUSR))
+    if stat.S_ISLNK(st.st_mode):
+        return ("symlink", hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest(), False)
+    return ("other", None, False)
+
+
+def live_hash_run(a, home, repo, tmp, rec):
+    if shutil.which("chezmoi") is None:
+        raise LiveHashFail("chezmoi-missing", "chezmoi is not on PATH")
+    cenv, genv = chezmoi_env(home), git_env()
+    if not a.no_fetch:
+        code, _out, err = run_cmd(["git", "-C", repo, "fetch", "origin", "main"], genv, None, "fetch")
+        if code != 0:
+            raise LiveHashFail("fetch", f"exit {code}: {first_line(err)}")
+    code, out, _err = run_cmd(["git", "-C", repo, "rev-parse", "--verify", "--quiet", a.ref + "^{commit}"],
+                              genv, None, "ref")
+    if code != 0 or not out.strip():
+        raise LiveHashFail("ref", a.ref)
+    sha = out.decode().strip()
+    rec["ref"] = sha
+    code, data, err = run_cmd(["git", "-C", repo, "archive", sha], genv, None, "export")
+    if code != 0:
+        raise LiveHashFail("export", f"exit {code}: {first_line(err)}")
+    export = os.path.join(tmp, "export")
+    os.makedirs(export)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(export, filter="data")
+        else:
+            tf.extractall(export)
+    cfg_path = a.config or next(
+        (p for p in (os.path.join(os.path.expanduser("~"), ".config", "chezmoi", "chezmoi." + ext)
+                     for ext in ("yaml", "yml", "toml", "json")) if os.path.isfile(p)), None)
+    if cfg_path is None or not os.path.isfile(cfg_path):
+        raise LiveHashFail("config", f"no chezmoi config at {cfg_path or 'the default paths'}")
+    cfg = config_json(tmp, os.path.abspath(cfg_path), cenv)
+    base = ["chezmoi", "--no-tty", "--config", cfg, "--config-format", "json", "--source", export,
+            "--destination", home, "--persistent-state", os.path.join(tmp, "state.boltdb"),
+            "--cache", os.path.join(tmp, "cache")]
+    code, out, err = run_cmd(base + ["managed", "--include", "files,symlinks", "--exclude", "externals",
+                                     "--path-style", "all", "--format", "json"], cenv, tmp, "managed")
+    if code != 0:
+        raise LiveHashFail("managed", f"exit {code}: {first_line(err)}")
+    try:
+        managed = json.loads(out)
+    except ValueError:
+        raise LiveHashFail("managed", "output did not parse")
+    chosen = select_targets(managed)
+    if not chosen:
+        raise LiveHashFail("select-empty", "chezmoi managed listed no file or symlink targets")
+    by_abs = {r["absolute"]: r for r in managed.values()}
+    templates = template_map(export)
+    skipped, dump_paths = [], []
+    for path in chosen:
+        src = by_abs[path]["sourceRelative"]
+        name = os.path.basename(src)
+        if src.endswith(".tmpl") or "encrypted_" in attr_prefixes(name):
+            if runs_command(templates.get(src, ""), templates, name):
+                skipped.append(path)
+                continue
+        dump_paths.append(path)
+    unreadable, expected, dumped = {}, {}, {}
+    if dump_paths:
+        code, out, err = run_cmd(base + ["dump", "--format", "json", "--exclude", "scripts,externals,dirs", "--"]
+                                 + dump_paths, cenv, tmp, "dump")
+        if code == 0:
+            try:
+                dumped = json.loads(out)
+            except ValueError:
+                raise LiveHashFail("dump", "output did not parse")
+        else:
+            for path in dump_paths:   # isolate the failing target(s)
+                c2, o2, e2 = run_cmd(base + ["dump", "--format", "json", "--exclude", "scripts,externals,dirs",
+                                             "--", path], cenv, tmp, "dump")
+                if c2 != 0:
+                    unreadable[path] = first_line(e2) or f"exit {c2}"
+                    continue
+                try:
+                    dumped.update(json.loads(o2))
+                except ValueError:
+                    unreadable[path] = "dump output did not parse"
+    for path in dump_paths:
+        if path in unreadable:
+            continue
+        key = os.path.relpath(path, home).replace(os.sep, "/")
+        if key in dumped:
+            entry = expected_entry(dumped[key])
+            if entry == NEEDS_RAW:
+                c3, raw, _e = run_cmd(base + ["cat", "--", path], cenv, tmp, "dump")
+                if c3 != 0:
+                    unreadable[path] = f"cat exit {c3}"
+                    continue
+                entry = ("file", sha_digest(raw), bool(dumped[key].get("perm", 0) & 0o100))
+            if entry == UNKNOWN:
+                unreadable[path] = f"unsupported dump type {dumped[key].get('type')!r}"
+                continue
+            expected[path] = entry
+        else:   # a successful dump left it out: a template that renders empty
+            c4, raw, _e = run_cmd(base + ["cat", "--", path], cenv, tmp, "dump")
+            entry = resolve_omitted(c4, raw, os.path.basename(by_abs[path]["sourceRelative"]))
+            if entry == UNKNOWN:
+                unreadable[path] = f"omitted from dump; cat exit {c4}"
+            else:
+                expected[path] = entry
+    live = {}
+    for path in dump_paths:
+        if path in unreadable:
+            continue
+        try:
+            live[path] = live_entry(path)
+        except OSError as e:
+            unreadable[path] = type(e).__name__
+    cmp_expected = {p: e for p, e in expected.items() if p not in unreadable}
+    findings = compare_targets(cmp_expected, {p: live[p] for p in cmp_expected if p in live})
+    unreadable_paths, skipped_paths = sorted(unreadable), sorted(skipped)
+    code, error = live_hash_exit(expected, findings, unreadable_paths, skipped_paths)
+    for kind, path in findings:
+        print(f"{kind}\t{path}")
+    for path in unreadable_paths:
+        print(f"unreadable\t{path}\t{unreadable[path]}")
+    for path in skipped_paths:
+        print(f"skipped\t{path}")
+    print(f"checked {len(cmp_expected)}, drift {len(findings)}, ref {sha}")
+    rec.update(checked=len(cmp_expected), drift=len(findings), unreadable=len(unreadable_paths),
+               unreadable_paths=[{"path": p, "reason": unreadable[p]} for p in unreadable_paths],
+               skipped=len(skipped_paths), skipped_paths=skipped_paths, error=error)
+    return code
+
+
+def live_hash(a):
+    home = os.path.abspath(os.path.expanduser(a.home))
+    repo = os.path.abspath(os.path.expanduser(a.repo))
+    log_root = os.path.abspath(os.path.expanduser(a.log_root or os.path.join("~", ".local", "state", "main-audit")))
+    rec = {"ts": stamp(), "ref": None, "checked": 0, "drift": 0, "exit": EXIT_INC, "duration_ms": 0,
+           "unreadable": 0, "unreadable_paths": [], "skipped": 0, "skipped_paths": [], "error": None}
+    t0 = time.time()
+    tmp = tempfile.mkdtemp(prefix="main-audit-live-hash-")
+    code = EXIT_INC
+    try:
+        code = live_hash_run(a, home, repo, tmp, rec)
+    except LiveHashFail as e:
+        rec["error"] = {"stage": e.stage, "detail": e.detail}
+        print(f"live-hash: {e.stage}: {e.detail}", file=sys.stderr)
+        code = EXIT_INC
+    except Exception as e:
+        rec["error"] = {"stage": "internal", "detail": f"{type(e).__name__}: {e}"[:200]}
+        raise
+    finally:
+        rec["exit"] = code
+        rec["duration_ms"] = int((time.time() - t0) * 1000)
+        os.makedirs(log_root, mode=0o700, exist_ok=True)
+        with open(os.path.join(log_root, "live-hash.jsonl"), "a") as fh:
+            fh.write(json.dumps({k: rec[k] for k in LIVE_HASH_KEYS}, sort_keys=True) + "\n")
+        shutil.rmtree(tmp, ignore_errors=True)
+    return code
+
+
 def subprocess_rev():
     code, out, _ = sh(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"])
     return out.decode().strip() if code == 0 else "unknown"
@@ -1455,6 +1710,13 @@ def main(argv=None):
     k.add_argument("--snapshot", required=True)
     k.add_argument("--producer-id", required=True)
     k.add_argument("--log-root")
+    lh = sub.add_parser("live-hash", help="report files on this host that drift from origin/main (read only)")
+    lh.add_argument("--ref", default="origin/main")
+    lh.add_argument("--repo", default="~/.local/share/chezmoi")
+    lh.add_argument("--home", default="~")
+    lh.add_argument("--config")
+    lh.add_argument("--no-fetch", action="store_true")
+    lh.add_argument("--log-root")
     try:
         a = p.parse_args(argv)
     except SystemExit as e:
@@ -1462,6 +1724,8 @@ def main(argv=None):
     try:
         if a.cmd == "collect":
             return collect(a)
+        if a.cmd == "live-hash":
+            return live_hash(a)
         return check(a)
     except Usage as e:
         print(f"usage: {e}", file=sys.stderr)

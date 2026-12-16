@@ -1,0 +1,10 @@
+# Starts main-audit.service once a day at 09:00 UTC. Persistent: a run missed while the machine was off happens at the next start.
+[Unit]
+Description=main-audit daily live-hash drift check
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -412,6 +412,17 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 94_plane_sync_systemd.sh
 {{- end }}
 
+{{- $mainAudit := eq (includeTemplate "main_audit_config" .) "true" }}
+{{- if not $mainAudit }}
+# main-audit (the daily live-hash drift check): the timer units. chezmoi data mainAudit.enabled, default true on personal Linux only. Disabled: chezmoi leaves the units alone;
+# the load script below stops the timer and removes them.
+.config/systemd/user/main-audit.service
+.config/systemd/user/main-audit.timer
+{{- end }}
+{{- if and (not $mainAudit) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/main-audit.timer"))) }}
+97_main_audit_systemd.sh
+{{- end }}
+
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
 # NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
 # `true` only works on the personal profile on Linux outside container mode. Disabled (every other profile, container mode, and personal without the key): none of it is managed.
