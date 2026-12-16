@@ -351,11 +351,15 @@ class MergeGateReal(ChainFixture):
         ]
         if diff_cut:  # the judge's review says its diff was cut: the same record, one field changed
             lines.append("{ const r = JSON.parse(fs.readFileSync(recPath, 'utf8')); r.reviews = r.reviews.map((v) => ({ ...v, diffCut: true })); fs.writeFileSync(recPath, JSON.stringify(r)); }")
-        if exec_path:  # inside T3 process.execPath is the t3 binary; the gate must still run record.ts under node on PATH
-            lines.append(f"process.execPath = {json.dumps(exec_path)};")
+        # The gate's runAsync call. With exec_path, process.execPath is the stub only while it runs: inside T3 it is the t3 binary, and the
+        # gate must still run record.ts under node on PATH. The finally restores it before the assertions and if the call throws.
+        call = f"runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, ...{pp_js}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})"
+        if exec_path:
+            call = (f"(async () => {{ const realExecPath = process.execPath; process.execPath = {json.dumps(exec_path)}; "
+                    f"try {{ return await {call}; }} finally {{ process.execPath = realExecPath; }} }})()")
         lines += [
             "script.answer = () => 'merge';  // the shared bar asks the owner to approve the merge: he approves it here\n"
-            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, ...{pp_js}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})).result;",
+            f"const out = (await {call}).result;",
             f"same(out.merged, {'true' if merged else 'false'}, 'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().slice(-6)).slice(0, 1400));",
             f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');",
         ]
