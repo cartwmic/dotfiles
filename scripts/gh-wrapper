@@ -998,6 +998,262 @@ def api_facts(args, read=None):
     return (method or ("POST" if fields or inputs else "GET")).upper(), path, mutation
 
 
+# ---- the PR role gate (AGENT-312 PR 2a) ---------------------------------------------------------------------------------------------------------------------
+# On the installed personal Linux wrapper with policy on (omarchy and the agent-host pod), a lead or the Coordinator may not create or merge a PR with gh,
+# directly or through gh api: pr-open (from a feature branch) and the merge gate do it. The identity rule is seat_bind.role (AGENT-312 PR 1), loaded by
+# lib/role_gate.py only for a protected or unresolved call. Every other copy, and every ordinary call, does nothing here. docs/gh-wrapper.md has the table.
+
+GATE_SEATS_OTHER = frozenset(["planner", "builder", "builder_small", "reviewer", "computer", "scout", "homelab-chat"])      # = seat_bind.SEATS_OTHER (checked statically)
+GATE_TEXT = {"refuse_a": "gh-wrapper: lead seats do not create or merge PRs directly; open PRs with pr-open from a feature branch and merge through the merge gate.",
+             "refuse_b": "gh-wrapper: role check unavailable; open PRs with pr-open and merge through the merge gate, or retry shortly.",
+             "refuse_c": "gh-wrapper: this gh call cannot be read safely; use plain flags, an inline -f query='...', or pr-open / the merge gate."}
+GATE_PROTECTED_FIELDS = frozenset(["createPullRequest", "mergePullRequest", "enablePullRequestAutoMerge"])
+GATE_REST_CREATE = (re.compile(r"repos/[^/]+/[^/]+/pulls"), re.compile(r"repositories/[^/]+/pulls"))
+GATE_REST_MERGE = (re.compile(r"repos/[^/]+/[^/]+/pulls/[^/]+/merge"), re.compile(r"repositories/[^/]+/pulls/[^/]+/merge"))
+GATE_WORD = re.compile(r"\w+")
+
+
+def gate_home():
+    """The home of this copy when it is the installed personal Linux wrapper with policy on (its file is ~/.local/share/gh-wrapper/bin/gh and the policy
+    file says `on`), else None. Reads that policy file and nothing else. Any failure is None: the gate is then off for this call."""
+    try:
+        if sys.platform != "linux":
+            return None
+        parts = os.path.realpath(__file__).split("/")
+        if parts[-5:] != [".local", "share", "gh-wrapper", "bin", "gh"]:
+            return None
+        home = "/".join(parts[:-5])
+        if not home:
+            return None
+        with open(os.path.join(home, ".config", "gh-wrapper", "policy")) as f:
+            return home if f.read().strip() == "on" else None
+    except Exception:
+        return None
+
+
+def gate_fault_verdict():
+    """The verdict after a fault: the rule of seat_bind._fault_verdict. Allow another seat, or no seat and no thread; an explicit lead or coordinator is refused."""
+    try:
+        seat = os.environ.get("COORDINATOR_SEAT", "").strip()
+        thread = os.environ.get("T3CODE_THREAD_ID", "").strip()
+        if seat in GATE_SEATS_OTHER or (seat not in ("lead", "coordinator") and not thread):
+            return "allow"
+    except Exception:
+        pass
+    return "refuse_b"
+
+
+def gate_log(home, kind, role, fault, outcome, reason, t0):
+    """One line in H/.local/state/gh-wrapper/role-gate.jsonl: fixed words only (never the arguments, identity, repo, branch, path, text or an exception). The
+    directory is made 0700 and must not be a symlink; the file is opened 0600, no-follow, append. A failure is said on stderr and changes no verdict."""
+    import stat
+    import uuid
+    entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action_id": uuid.uuid4().hex, "kind": kind,
+             "role": role, "fault": fault, "outcome": outcome, "reason": reason, "duration_ms": int((time.time() - t0) * 1000), "replay": False}
+    try:
+        state = os.path.join(home, ".local", "state", "gh-wrapper")
+        os.makedirs(state, mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(os.lstat(state).st_mode):
+            raise OSError("the log directory is not a directory")
+        fd = os.open(os.path.join(state, "role-gate.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry) + "\n").encode())
+        finally:
+            os.close(fd)
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        print("gh-wrapper: role-gate log not written", file=sys.stderr)
+
+
+def gql_names(text):
+    """Every word of a GraphQL document that is not inside a string or a comment, and not followed by a colon (an alias or argument name), except a
+    $variable. None when a string is not closed. One left-to-right pass, so a # inside a string is not a comment."""
+    names, i, n = set(), 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith('"""', i):
+            end = text.find('"""', i + 3)
+            if end < 0:
+                return None
+            i = end + 3
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                return None
+            i = j + 1
+        elif c == "#":
+            end = text.find("\n", i)
+            i = n if end < 0 else end + 1
+        elif GATE_WORD.match(text, i):
+            m = GATE_WORD.match(text, i)
+            word, k = m.group(0), m.end()
+            while k < n and text[k] in " \t\r\n,":
+                k += 1
+            colon = k < n and text[k] == ":"
+            dollar = i > 0 and text[i - 1] == "$"
+            if not word[0].isdigit() and (dollar or not colon):
+                names.add(word)
+            i = m.end()
+        else:
+            i += 1
+    return names
+
+
+def gate_pr(vector):
+    """(kind, facts, reuse) of a call whose group is pr. `pr new` is read as `pr create` before any table lookup. Help is ordinary."""
+    _, verb, ambiguous = split_command(vector)
+    if ambiguous:
+        return "unresolved", None, None
+    verb = "create" if verb == "new" else verb
+    if verb not in ("create", "merge"):
+        return "ordinary", None, None
+    flags, _, unknown, missing = parse_flags(normalize_group_flags(vector)[2:], "pr", verb)
+    if unknown is not None or missing is not None:
+        return "unresolved", None, None
+    if last_help(flags) is True:
+        return "ordinary", None, None
+    if verb == "merge":
+        return "pr_merge", None, None
+    return "pr_create", {"heads": [v for name, v in flags if name == "head"], "repos": [v for name, v in flags if name == "repo"]}, None
+
+
+def gate_api(vector, top):
+    """(kind, facts, reuse) of a gh api call. Its flags are parsed once here; `reuse` hands that parse to the layers (main) when the call is top-level
+    with no leading flags, and is None otherwise."""
+    read = parse_flags(vector[1:], "api", "")
+    reuse = (vector[1:], FOR_LAYERS["api"], read) if top else None
+    flags, _, unknown, missing = read
+    if unknown is None and missing is None and last_help(flags) is True:
+        return "ordinary", None, reuse
+    facts = api_facts(vector, read)
+    if facts is None:
+        return "unresolved", None, reuse
+    method, endpoint = facts[0], facts[1].split("?", 1)[0].rstrip("/")
+    if endpoint in ("graphql", "api/graphql"):
+        _, _, fields, inputs, _, _, _, _ = read_api(read)
+        if inputs:
+            return "unresolved", None, reuse
+        found = False
+        for typed, kv in fields:
+            key, _, val = kv.partition("=")
+            if key != "query":
+                continue
+            if typed and val.startswith("@"):
+                return "unresolved", None, reuse
+            names = gql_names(val)
+            if names is None:
+                return "unresolved", None, reuse
+            found = found or bool(names & GATE_PROTECTED_FIELDS)
+        return ("api_graphql" if found else "ordinary"), None, reuse
+    if method == "POST" and any(p.fullmatch(endpoint) for p in GATE_REST_CREATE):
+        return "api_rest_create", None, reuse
+    if method == "PUT" and any(p.fullmatch(endpoint) for p in GATE_REST_MERGE):
+        return "api_rest_merge", None, reuse
+    return "ordinary", None, reuse
+
+
+def gate_kind(args, real, depth=0):
+    """(kind, facts, reuse) of a call, by the table in docs/gh-wrapper.md: ordinary, pr_create, pr_merge, api_rest_create, api_rest_merge, api_graphql,
+    or unresolved. A leading flag is reattached in front of the group (as rule_command does) for the classification only; the call itself runs as given.
+    An unknown top-level word is an alias: looked up once (lookup_alias), expanded once (depth 1), and an expansion is never expanded again. Raises only
+    what the helpers raise; the caller turns any exception into a classification fault."""
+    if not args:
+        return "ordinary", None, None
+    lead, rest = [], args
+    if args[0].startswith("-"):
+        read = leading_flags(args)
+        if read is None:
+            return "unresolved", None, None
+        lead, rest = read
+        if not rest:
+            return "ordinary", None, None
+    vector = rest[:1] + lead + rest[1:]
+    group = vector[0]
+    if group == "pr":
+        return gate_pr(vector)
+    if group == "api":
+        return gate_api(vector, not lead and depth == 0)
+    if group in BUILTIN or group in NOT_REPO:
+        return "ordinary", None, None
+    if depth:
+        return "unresolved", None, None
+    try:
+        expansion = lookup_alias(real, group)
+    except Refuse:
+        return "unresolved", None, None
+    if expansion is None:
+        return "ordinary", None, None      # not an alias: an extension, or a typo that gh reports itself
+    if not expansion.strip() or expansion.startswith("!"):
+        return "unresolved", None, None      # an empty alias, or a shell alias: what it runs cannot be read
+    try:
+        expanded = expand_alias(expansion, rest)
+    except Refuse:
+        return "unresolved", None, None
+    if not expanded or not expanded[0] or expanded[0].startswith("-"):
+        return "unresolved", None, None
+    return gate_kind(expanded[:1] + lead + expanded[1:], real, 1)
+
+
+def gate_role(home, kind, facts):
+    """(verdict, role, reason, fault stage) from role_gate.decide. The module is loaded from its installed path by spec (never imported, never in sys.modules,
+    and no bytecode is written while it loads). Any failure before a verdict is a fault, which gate() turns into the fault verdict."""
+    import importlib.util
+    stage = "load"
+    saved = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        path = os.path.join(home, ".local", "share", "gh-wrapper", "lib", "role_gate.py")
+        if os.path.realpath(path) != path:
+            raise ImportError("role_gate.py is not at its installed path")
+        spec = importlib.util.spec_from_file_location("gh_role_gate", path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no loader for role_gate.py")
+        module = importlib.util.module_from_spec(spec)
+        stage = "module"
+        spec.loader.exec_module(module)
+        stage = "lookup"
+        result = module.decide(kind, facts, home)
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        return "fault", "fault", "fault", stage
+    finally:
+        sys.dont_write_bytecode = saved
+    if isinstance(result, tuple) and len(result) == 4 and result[0] in ("allow", "refuse_a", "refuse_b", "refuse_c", "fault"):
+        return result
+    return "fault", "fault", "fault", "return"
+
+
+def gate(args, real):
+    """(exit code or None, reuse). An exit code means the call is refused and gh is not run. `reuse` goes to main (see gate_kind). On an inactive copy this
+    returns (None, None) and does nothing. Only KeyboardInterrupt escapes."""
+    home = gate_home()
+    if home is None:
+        return None, None
+    t0 = time.time()
+    fault = None
+    try:
+        kind, facts, reuse = gate_kind(args, real)
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        kind, facts, reuse, fault = "unresolved", None, None, "classify"
+    if kind == "ordinary":
+        return None, reuse
+    verdict, role, reason, stage = gate_role(home, kind, facts)
+    if verdict == "fault":
+        verdict, role, reason = gate_fault_verdict(), "fault", "fault"
+        fault = fault or stage
+    gate_log(home, kind, role, fault, "allowed" if verdict == "allow" else "refused", reason, t0)
+    if verdict == "allow":
+        return None, reuse
+    print(GATE_TEXT[verdict], file=sys.stderr)
+    return 1, None
+
+
 def main(argv):
     t0 = time.time()
     args = argv[1:]
@@ -1007,6 +1263,9 @@ def main(argv):
         return 127
     if exempt(args):
         return checked_run(real, args, t0, False)
+    refused, reuse = gate(args, real)      # the PR role gate (AGENT-312 PR 2a): None on every copy but the installed personal one
+    if refused is not None:
+        return refused
     on = layers_on()
     try:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
@@ -1018,7 +1277,8 @@ def main(argv):
         name = name or "unrecognised"
         group, _, verb = name.partition(" ")
         read = group == "search" or verb in READ.get(group, ())
-        parsed = parse_flags(named[1:], *FOR_LAYERS[name]) if name in FOR_LAYERS and readable else None      # the one parse of the call's flags: the classification and the layers share it
+        same = reuse is not None and name == "api" and reuse[0] == named[1:] and reuse[1] == FOR_LAYERS["api"]      # the gate's api parse, for this same argument list only
+        parsed = (reuse[2] if same else parse_flags(named[1:], *FOR_LAYERS[name])) if name in FOR_LAYERS and readable else None      # the one parse of the call's flags: the classification and the layers share it
         layered = layer_flags(parsed) if parsed else None
         call = gh_layers.Call(args, gh_classify.classify(name, read, api_facts(args, parsed) if name == "api" else None), budget_on=on,
                               parsed=layered, real=real)
