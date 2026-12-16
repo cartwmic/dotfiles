@@ -297,6 +297,7 @@ python3 scripts/ci-par.py \
   tests/comment-sync \
   tests/kgate-split \
   tests/suite-receipt \
+  tests/main-audit \
   tests/check-proof-shape \
   dot_local/share/agent-alert/tests:test_doorbell.py \
   tests/dotfiles-apply \

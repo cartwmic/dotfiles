@@ -425,6 +425,11 @@
     },
     {
       "kind": "approval-row",
+      "id": "main-audit",
+      "reason": "Systemd user timer; daily live-hash drift check; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
       "id": "pve-pool01-replicate",
       "reason": "Systemd timer for ZFS replication; the row says no model call."
     },
