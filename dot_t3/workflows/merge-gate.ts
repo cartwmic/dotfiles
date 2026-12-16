@@ -1149,7 +1149,9 @@ workflow(
     const barRes = yield* step(
       "resolve-bar",
       { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, prRemote: Schema.String, localRemote: Schema.String, hasRules: Schema.Boolean, detail: Schema.String }) },
-      Effect.promise(() => resolvePrBar({ prUrl: payload.prUrl, projectPath: payload.projectPath, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (action, outcome, _d, extra) => appendWorkflowLog({ action, prUrl: payload.prUrl, outcome, ...extra }) })),
+      Effect.gen(function* () {
+        return yield* Effect.promise(() => resolvePrBar({ prUrl: payload.prUrl, projectPath: payload.projectPath, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (action, outcome, _d, extra) => appendWorkflowLog({ action, prUrl: payload.prUrl, outcome, ...extra }) }));
+      }),
     );
     if (barRes.kind !== "ok") {
       return yield* finish({ merged: false, outcome: barRes.kind === "config" ? "config-failed" : "bar-unknown", prUrl: payload.prUrl });
@@ -1542,7 +1544,9 @@ workflow(
       const recheck = yield* step(
         "recheck-bar",
         { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, detail: Schema.String }) },
-        Effect.promise(() => recheckPrBar({ prUrl: payload.prUrl, projectPath: payload.projectPath!.trim(), prRemote: barRes.prRemote, localRemote: barRes.localRemote, repo: barRes.repo, baseSha: String(record.baseSha), headSha: String(record.head), recordBar: record.bar, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (action, outcome, _d, extra) => appendWorkflowLog({ action, prUrl: payload.prUrl, outcome, ...extra }) })),
+        Effect.gen(function* () {
+          return yield* Effect.promise(() => recheckPrBar({ prUrl: payload.prUrl, projectPath: payload.projectPath!.trim(), prRemote: barRes.prRemote, localRemote: barRes.localRemote, repo: barRes.repo, baseSha: String(record.baseSha), headSha: String(record.head), recordBar: record.bar, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (action, outcome, _d, extra) => appendWorkflowLog({ action, prUrl: payload.prUrl, outcome, ...extra }) }));
+        }),
       );
       if (recheck.kind !== "ok") return yield* blockWith(recheck.kind === "incomplete" ? "bar-incomplete" : recheck.kind, recheck.detail);
       if (recheck.bar === "shared") bar = "shared";

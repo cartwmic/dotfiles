@@ -2292,7 +2292,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-const CHANGE_SHARED_PATHS = r"""
+CHANGE_SHARED_PATHS = r"""
 runScenario(async () => {
 """ + CHANGE_COMMON + r"""
 const HOMELAB_GH = 'https://github.com/cartwmic/cartwmic-homelab-v2.git';
@@ -2392,7 +2392,7 @@ let revCalls = 0;
 scripted({
   implement: writeAt('k8s/other/app.yaml'),
   'diff-review-opus': () => (++revCalls === 1 ? 'VERDICT: FAIL\nadd primer' : 'VERDICT: PASS'),
-  'fix-1': writeAt('k8s/media-steward/primer.txt'),
+  'fix-review-f1': writeAt('k8s/media-steward/primer.txt'),
 });
 script.answer = () => 'approve';
 p = homelab(HOMELAB_GH, { intendedPaths: ['k8s/other/app.yaml'] });

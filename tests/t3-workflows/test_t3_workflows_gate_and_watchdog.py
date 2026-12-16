@@ -289,7 +289,8 @@ for (const [label, files] of [
 for (const [label, want, patch] of [
   ['changedFiles mismatch', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], changedFiles: 2 } }],
   ['rename missing previous_filename', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'scripts/other/x.py', status: 'renamed' }] } }],
-  ['baseRefOid mismatch', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], baseRefOid: 'c'.repeat(40) } }],
+  ['baseRefOid mismatch', 'blocked: base-moved', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], baseRefOid: 'c'.repeat(40) } }],
+  ['base moved mid-read', 'blocked: bar-incomplete', { moveBaseOnFiles: 'c'.repeat(40), pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],
   ['files API failure', 'blocked: bar-incomplete', { failFiles: true, pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],
   ['malformed files JSON', 'blocked: bar-incomplete', { prFilesRaw: '{bad', pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],
   ['head moved mid-read', 'blocked: head-moved', { moveHeadOnFiles: 'd'.repeat(40), pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],

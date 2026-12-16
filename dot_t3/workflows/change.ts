@@ -1629,7 +1629,9 @@ workflow(
     const barRes = yield* step(
       "resolve-bar",
       { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, remote: Schema.String, hasRules: Schema.Boolean, detail: Schema.String }) },
-      Effect.promise(() => resolveRepoBar({ repoPath, intendedPaths: payload.intendedPaths, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (s, o, d, e) => appendStageLog(payload.name, s, o, d, e) })),
+      Effect.gen(function* () {
+        return yield* Effect.promise(() => resolveRepoBar({ repoPath, intendedPaths: payload.intendedPaths, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (s, o, d, e) => appendStageLog(payload.name, s, o, d, e) }));
+      }),
     );
     if (barRes.kind === "config") return yield* endWith("config-failed", barRes.detail);
     if (barRes.kind === "incomplete") return yield* endWith("bar-incomplete", barRes.detail);
@@ -1641,7 +1643,9 @@ workflow(
       step(
         stepName,
         { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, escalated: Schema.Boolean, matchedPaths: Schema.Array(Schema.String), detail: Schema.String }) },
-        Effect.promise(() => recheckRepoBar({ workDir: dir, baseSha: shaBase, headSha: shaHead, repo: barRes.repo, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (s, o, d, e) => appendStageLog(payload.name, s, o, d, e) })),
+        Effect.gen(function* () {
+          return yield* Effect.promise(() => recheckRepoBar({ workDir: dir, baseSha: shaBase, headSha: shaHead, repo: barRes.repo, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (s, o, d, e) => appendStageLog(payload.name, s, o, d, e) }));
+        }),
       );
     // One line in each builder brief: report a problem you can work around, then carry on. The run name and stage are filled in so the agent looks nothing up; the log is read later, nobody answers it.
     const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
