@@ -102,7 +102,7 @@ cli.ts render-context --intent I.md [--intent-label <text>] [--rulings R.json] [
 `cli.ts render-context` prints the markdown block that builder, check-in and reviewer prompts carry: Owner Intent first, then rulings, then waivers. It reads only the files it is given. It does not check who wrote a ruling or waiver; the caller passes only ones it has verified.
 
 - `--intent <file>` (required) is printed exactly as the file gives it. Nothing is trimmed. A blank file prints `## Owner Intent` and `(no Owner Intent given)`. `--intent-label` replaces the default label `verbatim — takes precedence`.
-- `--rulings <file>` is a JSON array of `{ id?, text, author?, utc? }`. `text` must be a nonempty string. Rulings print as a list under `## Rulings`.
+- `--rulings <file>` accepts the `rulings` array from a contract written by `ruling add`. The renderer reads `{ id?, text, by?, created_at? }`. `text` must be a nonempty string. Rulings print as a list under `## Rulings`.
 - `--waivers <file>` is a JSON array of `{ row, head, reason, followup, author?, utc? }`. `row`, `head`, `reason` and `followup` must be nonempty strings. Waivers print under `## Waivers`, each with its pinned `head`.
 - `--head <sha>` keeps only the waivers whose `head` is that commit. Without it, every waiver prints.
 - A line break inside a ruling or waiver field becomes a space, so a field cannot start a new heading.

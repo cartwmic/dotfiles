@@ -403,7 +403,7 @@ function storeAccess(ctx: Ctx, append: boolean): Outcome {
 // prompts: Owner Intent verbatim, then the rulings, then the waivers for --head. It reads only the files it is
 // given. It never reads the store, the contract or the owner answers. Every ruling and waiver field is checked
 // here, and each field is kept to one line, so a ruling cannot start a heading of its own.
-type ContextRuling = { id?: string; text: string; author?: string; utc?: string };
+type ContextRuling = Pick<Ruling, "text"> & Partial<Pick<Ruling, "id" | "by" | "created_at">>;
 type ContextWaiver = { row: string; head: string; reason: string; followup: string; author?: string; utc?: string };
 
 const CONTEXT_FLAGS = ["--intent", "--intent-label", "--rulings", "--waivers", "--head"];
@@ -434,8 +434,8 @@ function validateRulings(list: unknown): ContextRuling[] {
     const o = plainObject(item, at);
     nonEmptyText(o.text, at + ".text");
     optionalText(o.id, at + ".id");
-    optionalText(o.author, at + ".author");
-    optionalText(o.utc, at + ".utc");
+    optionalText(o.by, at + ".by");
+    optionalText(o.created_at, at + ".created_at");
   });
   return list as ContextRuling[];
 }
@@ -465,7 +465,7 @@ function attribution(author: string | undefined, utc: string | undefined): strin
 
 function rulingLine(r: ContextRuling): string {
   const id = r.id === undefined || oneLine(r.id) === "" ? "" : "[" + oneLine(r.id) + "] ";
-  return "- " + id + oneLine(r.text) + attribution(r.author, r.utc);
+  return "- " + id + oneLine(r.text) + attribution(r.by, r.created_at);
 }
 
 function waiverLine(w: ContextWaiver): string {
