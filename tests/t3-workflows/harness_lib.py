@@ -1560,9 +1560,13 @@ function oblReuseExec(bin, args, opts, cb, issued) {
 // A breach writes OBL-CROSSCHECK-FAIL to stderr, and run_harness fails the test on that marker, so a hosted pass cannot hide a lost or duplicate action.
 function oblCrossCheck() {
   const file = path.join(tmpState, 'agent-harness', 'obl-reuse.jsonl');
-  if (!fs.existsSync(file)) return;
+  const recs = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l)) : [];
+  const inScratch = (f) => typeof f === 'string' && f.startsWith(tmpRoot + path.sep);
+  // A record whose log is outside this scenario's scratch is skipped, not judged, and counted as skipped-outside. The count goes to a scratch file only
+  // (never stdout, stderr or the step summary). It is written on every run, zero included, before any check can return, and before the scratch is removed.
+  fs.writeFileSync(path.join(tmpRoot, 'obl-crosscheck.json'), JSON.stringify({ 'skipped-outside': recs.filter((r) => !inScratch(r.log)).length }) + '\n');
+  if (recs.length === 0) return;
   const fail = (why) => console.error('OBL-CROSSCHECK-FAIL ' + why);
-  const recs = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l));
   const counts = new Map(); // action id -> records
   for (const r of recs) {
     counts.set(r.action, (counts.get(r.action) || 0) + 1);
@@ -1586,7 +1590,6 @@ function oblCrossCheck() {
     }
     return logs.get(log);
   };
-  const inScratch = (f) => typeof f === 'string' && f.startsWith(tmpRoot + path.sep);
   for (const r of recs) {
     if (!inScratch(r.log)) continue;
     const n = rowsOf(r.log).get(r.action) || 0;
@@ -2113,15 +2116,31 @@ function stageOblEnv(name, value) {
   if (cur === undefined || cur === '' || cur === oblHarnessSet[name]) process.env[name] = value;
   oblHarnessSet[name] = value;
 }
-// The Watchdog reads the store only while its liveness check is on. This is the test stewards.ts makes (watchdogCheckOff), read at every scan: off when the
-// process env or watchdog.env says exactly 0. readOpenGates always returns an object, so this switch is the whole gate for the store read.
+// The Watchdog reads the store only while its liveness check is on. This is the same test stewards.ts makes (watchdogCheckOff, with its watchdogEnvFile and
+// scalarOf), read at every scan: off when the process env says exactly 0, or when the last watchdog.env line for the name, read the way scalarOf reads it, says 0.
+// stewards.ts does not export these, so they are copied here unchanged; stewards.ts is not edited. readOpenGates always returns an object, so this switch is the whole gate for the store read.
+function oblScalarOf(rest) {
+  const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(rest.trim());
+  if (quoted) return quoted[2].trim();
+  const bare = rest.replace(/(^|\s)#.*$/, '').trim();
+  return bare === 'null' || bare === '~' ? '' : bare;
+}
+function oblWatchdogEnvFile() {
+  const out = {};
+  try {
+    const file = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agent-harness', 'watchdog.env');
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
+      if (m) out[m[1]] = oblScalarOf(m[2]);
+    }
+  } catch (e) {
+    // no file: nothing is set there
+  }
+  return out;
+}
 function oblLivenessOn() {
   const name = 'STEWARD_WATCHDOG_LIVENESS';
-  if ((process.env[name] ?? '').trim() === '0') return false;
-  let text = '';
-  try { text = fs.readFileSync(path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agent-harness', 'watchdog.env'), 'utf8'); } catch (e) { text = ''; }
-  const m = new RegExp('^\\s*(?:export\\s+)?' + name + '\\s*=(.*)$', 'm').exec(text);
-  return !(m && m[1].trim().replace(/^["']|["']$/g, '') === '0');
+  return !((process.env[name] ?? '').trim() === '0' || (oblWatchdogEnvFile()[name] ?? '').trim() === '0');
 }
 // The single readiness path. It stages the launcher (mode 0700) and its three kernel files, then runs the real `obl store init` once per home, and
 // checks its output, the marker, the store and the one log row for its action id. Each step's record goes to obl-reuse.jsonl when it settles.
