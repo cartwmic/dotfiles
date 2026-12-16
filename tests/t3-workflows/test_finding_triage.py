@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Finding triage in an ordinary diff review (writer side, main case).
+"""Diff-review and repair paths that do not depend on builder self-clearing.
 
-Three-reviewer shape from the plan, on the two reviewers the stand-in runtime configures: one passes, one fails with two findings.
-The builder answers both findings with a decline each and leaves the tree unchanged. The run must clear the reviewed commit with
-no second diff review and no assessment, and the change record must hold both original votes and both reasons, and pass
-acceptReviews (the record is written only when it does).
+The builder no longer answers review findings or clears them; the cases that tested that path are removed. What remains: the
+reviewer brief, the deferral and verify checks, the repair baseline, the all-pass text, the review round count, the final tree check
+and the adopt refusal.
 
 Uses the same stand-in T3 runtime as test_t3_workflows.py (run_harness) and CHANGE_COMMON from harness_lib.py.
 
@@ -38,7 +37,7 @@ scripted({
 });
 const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
 const r = await done(p);
-const rec = recordOf(r.result);
+const rec = r.result.outcome === 'completed' ? recordOf(r.result) : { head: '', triage: null, reviews: [] };
 console.log(JSON.stringify({
   outcome: r.result.outcome,
   calls: r.calls.map((c) => c.name),

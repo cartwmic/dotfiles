@@ -101,6 +101,16 @@ process.on('exit', () => {
 const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
 fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
 process.env.HOME = scratchHome;
+// E2: merge-gate's obligations step reads the mode file under HOME and runs record.ts and `obl`. Defaults: a report-mode file, a record shim that exits 0
+// and an obl shim that holds, so every gate scenario keeps today's outcome. The real path is in the gate journey (test_obligation_gate_journey.py).
+fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
+fs.writeFileSync(path.join(scratchHome, '.config', 'agent-harness', 'obligations-mode'), 'report\n');
+const oblShim = path.join(tmpRoot, 'obl-shim');
+fs.writeFileSync(oblShim, '#!/bin/sh\necho "VERDICT holds"\n', { mode: 0o755 });
+const recordShim = path.join(tmpRoot, 'record-shim.js');
+fs.writeFileSync(recordShim, '');
+process.env.MERGE_GATE_OBL_BIN = oblShim;
+process.env.MERGE_GATE_RECORD_TS = recordShim;
 // Inherited store and Watchdog launcher overrides are cleared here; each staged home sets its own (see ensureOblStaged).
 delete process.env.OBL_LOG;
 delete process.env.WATCHDOG_OBL_BIN;

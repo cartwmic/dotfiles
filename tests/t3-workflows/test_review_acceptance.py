@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Review acceptance (workflow_clients/review-acceptance.ts) and the private-reasons marker in ask-owner.ts.
 
-The TypeScript runs through the loader the workflow tests use (ts_loader.js), in one node process per batch of calls. The mutation tests start from
-fixtures/finding-triage-record.json (three reviewers: two pass, one fails with two findings, both declined) and from
-fixtures/finding-triage-legacy.json (an old pass-only record).
+The TypeScript runs through the loader the workflow tests use (ts_loader.js), in one node process per batch of calls. The records
+are built here in the test, from a passing three-reviewer record.
 
     python3 -B tests/t3-workflows/test_review_acceptance.py -v
 """
@@ -22,8 +21,8 @@ HARNESS = REPO / "dot_local/share/agent-harness"
 LOADER = REPO / "tests/t3-workflows/ts_loader.js"
 ACCEPTANCE = HARNESS / "workflow_clients/review-acceptance.ts"
 ASK_OWNER = HARNESS / "workflow_clients/ask-owner.ts"
-FIXTURES = REPO / "tests/t3-workflows/fixtures"
 MARKER = "\n--- private reasons (not for notices) ---\n"
+HEAD = "3c1f0a9d2b7e4f6a8c5d0e1f2a3b4c5d6e7f8a9b"
 
 # One node process: load the helpers through ts_loader.js, call each named function, and report each value or error.
 RUNNER = r"""
@@ -34,7 +33,7 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   const ra = loadTs(req.acceptance);
   const ao = loadTs(req.askOwner);
   const fns = {
-    acceptReviews: ra.acceptReviews, resolveDispositions: ra.resolveDispositions, slugify: ra.slugify, findingRef: ra.findingRef,
+    acceptReviews: ra.acceptReviews, slugify: ra.slugify,
     privateReasonsMarker: ao.privateReasonsMarker, stripPrivateReasons: ao.stripPrivateReasons, askNoticeText: ao.askNoticeText,
   };
   if (req.workflow) Object.assign(fns, loadTs(req.workflow));
@@ -63,13 +62,19 @@ def accept(record):
     return v["ok"], v["reason"]
 
 
-def fixture(name):
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+def passing_record():
+    def vote(name):
+        return {"name": name, "verdict": "pass", "failed": False, "invalidDeferral": False, "findings": [], "findingCount": 0, "text": "VERDICT: pass"}
+
+    return {
+        "outcome": "completed", "name": "agent-41-example", "head": HEAD, "baseSha": "b" * 40, "reviewRound": 1,
+        "triageSchema": 1, "expectedReviewers": ["alpha", "beta", "gamma"], "reviews": [vote("alpha"), vote("beta"), vote("gamma")],
+    }
 
 
 class AcceptReviews(unittest.TestCase):
     def setUp(self):
-        self.record = fixture("finding-triage-record.json")
+        self.record = passing_record()
 
     def assertAccepted(self, record):
         ok, reason = accept(record)
@@ -81,57 +86,32 @@ class AcceptReviews(unittest.TestCase):
         self.assertFalse(ok, f"accepted but should refuse ({because}): {reason}")
         self.assertIn(because, reason)
 
-    def test_the_triaged_record_is_accepted(self):
-        """A triaged record needs independent confirmation before acceptance."""
-        self.assertRefused(self.record, "unconfirmed decline")
+    def test_an_all_pass_record_is_accepted(self):
+        self.assertAccepted(self.record)
 
-    def test_an_old_pass_only_record_is_accepted(self):
-        """The old pass-only format cannot establish review coverage."""
-        self.assertRefused(fixture("finding-triage-legacy.json"), "legacy pass-only record")
+    def test_a_record_that_carries_triage_is_refused(self):
+        rec = copy.deepcopy(self.record)
+        rec["triage"] = {"round": 1, "head": HEAD, "dispositions": []}
+        self.assertRefused(rec, "the record carries triage")
 
-    def test_an_old_record_with_a_failed_vote_is_refused(self):
-        rec = fixture("finding-triage-legacy.json")
+    def test_a_pass_only_record_without_triageSchema_is_refused(self):
+        rec = copy.deepcopy(self.record)
+        del rec["triageSchema"]
+        self.assertRefused(rec, "triageSchema is not 1")
+
+    def test_a_failed_vote_is_refused(self):
+        rec = copy.deepcopy(self.record)
         rec["reviews"][1]["verdict"] = "fail"
         self.assertRefused(rec, "did not pass: beta")
 
-    def test_an_all_pass_record_with_history_is_accepted(self):
+    def test_an_unknown_verdict_is_refused(self):
         rec = copy.deepcopy(self.record)
-        rec["reviews"][2] = {"name": "gamma", "verdict": "pass", "failed": False, "invalidDeferral": False, "findings": [], "findingCount": 0, "text": "VERDICT: pass"}
-        del rec["triage"]
-        rec["triageHistory"] = [{"round": 1, "result": "changed"}]
-        self.assertAccepted(rec)
+        rec["reviews"][0]["verdict"] = "maybe"
+        self.assertRefused(rec, "did not pass: alpha")
 
-    def test_an_uppercase_head_is_accepted(self):
-        rec = copy.deepcopy(self.record)
-        rec["head"] = rec["head"].upper()
-        rec["triage"]["head"] = rec["triage"]["head"].upper()
-        head, tree, base = self.record["head"], "1" * 40, "2" * 40
-        target = {"run": rec["name"], "workflow": "workflow-1", "head": head, "tree": tree, "base": base, "round": rec["reviewRound"]}
-        judges = [
-            {**target, "stage": "judge-" + name, "runId": "job-" + name, "threadId": "thread-" + name,
-             "providerInstanceId": "provider-" + name, "executedModel": "model-" + name, "family": "family-" + name,
-             "output_sha256": name * 64, "blind": True}
-            for name in ("b", "c")
-        ]
-        evidence = {
-            "target": target,
-            "builder": {**target, "stage": "builder", "runId": "job-a", "threadId": "thread-a", "providerInstanceId": "provider-a",
-                        "executedModel": "model-a", "family": "family-a", "output_sha256": "a" * 64, "blind": False},
-            "judges": judges,
-            "confirmations": [
-                {**d, "judge": j["runId"], "confirms": True}
-                for j in judges
-                for d in rec["triage"]["dispositions"]
-            ],
-        }
-        (v,) = run([["acceptReviews", [rec, evidence, "shared"]]])
-        self.assertTrue(v["ok"], v["reason"])
-        self.assertIn("2 declined", v["reason"])
-
-    def test_a_missing_roster_with_a_failed_vote_removed_is_refused(self):
+    def test_a_missing_roster_is_refused(self):
         rec = copy.deepcopy(self.record)
         del rec["expectedReviewers"]
-        del rec["reviews"][2]
         self.assertRefused(rec, "expectedReviewers")
 
     def test_a_missing_vote_is_refused(self):
@@ -149,47 +129,10 @@ class AcceptReviews(unittest.TestCase):
         rec["reviews"].append(copy.deepcopy(rec["reviews"][0]))
         self.assertRefused(rec, "appears twice")
 
-    def test_a_blank_finding_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][2]["findings"][1] = "   "
-        self.assertRefused(rec, "a finding is blank")
-
-    def test_a_finding_repeated_after_trimming_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][2]["findings"][1] = rec["reviews"][2]["findings"][0] + "  "
-        rec["reviews"][2]["findingCount"] = 2
-        self.assertRefused(rec, "a finding repeats")
-
-    def test_a_dropped_finding_with_its_answer_is_refused_by_the_kept_count(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][2]["findings"].pop(1)
-        rec["triage"]["dispositions"].pop(1)
-        self.assertRefused(rec, "findingCount 2 does not match 1 findings")
-
     def test_a_finding_count_that_does_not_match_is_refused(self):
         rec = copy.deepcopy(self.record)
         rec["reviews"][2]["findingCount"] = 3
-        self.assertRefused(rec, "findingCount 3 does not match 2 findings")
-
-    def test_a_disposition_with_the_wrong_finding_text_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0]["finding"] = "a softer wording of the finding"
-        self.assertRefused(rec, "does not match its original reviewer and finding")
-
-    def test_a_disposition_with_the_wrong_reviewer_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0]["reviewer"] = "alpha"
-        self.assertRefused(rec, "does not match its original reviewer and finding")
-
-    def test_a_forged_ref_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][1]["ref"] = rec["triage"]["dispositions"][1]["ref"][:-1] + "9"
-        self.assertRefused(rec, "is not a finding under review")
-
-    def test_a_stale_round_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["round"] = 2
-        self.assertRefused(rec, "triage is for round 2")
+        self.assertRefused(rec, "findingCount 3 does not match 0 findings")
 
     def test_a_round_that_is_not_a_positive_integer_is_refused(self):
         for bad in (0, "1", 1.5):
@@ -230,17 +173,6 @@ class AcceptReviews(unittest.TestCase):
         rec["reviews"][0]["findings"] = ["something"]
         rec["reviews"][0]["findingCount"] = 1
         self.assertRefused(rec, "a pass carries findings")
-
-    def test_a_fail_vote_with_no_findings_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][2]["findings"] = []
-        rec["reviews"][2]["findingCount"] = 0
-        self.assertRefused(rec, "a fail has no findings")
-
-    def test_an_unknown_verdict_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][0]["verdict"] = "maybe"
-        self.assertRefused(rec, "verdict is")
 
 
 class References(unittest.TestCase):
@@ -294,9 +226,8 @@ class LoaderAndPurity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wf = Path(tmp) / "change.ts"
             wf.write_text(src, encoding="utf-8")
-            (v,) = run([["probe", [fixture("finding-triage-record.json")]]], workflow=str(wf))
-        self.assertFalse(v["ok"])
-        self.assertIn("unconfirmed decline", v["reason"])
+            (v,) = run([["probe", [passing_record()]]], workflow=str(wf))
+        self.assertTrue(v["ok"], v["reason"])
         self.assertEqual(v["slug"], "agent-41-example")
 
     def test_the_helper_imports_nothing_and_exports_only_functions(self):

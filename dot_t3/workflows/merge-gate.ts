@@ -22,6 +22,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { agentCheckBin, isIntentRefusal, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
@@ -32,7 +33,7 @@ import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, workflowLogPath 
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { ReviewJournal } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
-import { acceptReviews, checkCleanJobs, readTriageEvidence, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
+import { acceptReviews, checkCleanJobs, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { vouchSignOff, waiveHint } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
 
@@ -259,12 +260,68 @@ function recordHeadProblem(rec: unknown, prHead: string): RecordCheck | undefine
   return undefined;
 }
 
+// E2: the obligation gate. record.ts writes the kernel's inputs and `obl evaluate` decides. The mode file is the only source of the mode; a missing or
+// other value blocks in both modes. Until `obl` is on PATH the step fails closed as an execution failure, in both modes.
+const OBL_MODE_FILE = path.join(os.homedir(), ".config", "agent-harness", "obligations-mode");
+const OBL_LOG_FILE = process.env.OBL_LOG || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-harness", "obl.jsonl");
+const RECORD_TS = process.env.MERGE_GATE_RECORD_TS || path.join(os.homedir(), ".local", "share", "agent-harness", "obligation_kernel", "record.ts");
+const OBL_BIN = process.env.MERGE_GATE_OBL_BIN || "obl";
+
+function runBin(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ code: number | null; out: string }> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { env, timeout: 120_000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+      const out = `${stdout}${stderr}`;
+      if (!err) return resolve({ code: 0, out });
+      const code = (err as { code?: unknown }).code;
+      resolve({ code: typeof code === "number" ? code : null, out });
+    });
+  });
+}
+
+async function runObligations(prUrl: string, head: string, record: Record<string, any>, projectPath: string | undefined): Promise<{ ok: boolean; block: string; detail: string }> {
+  const started = Date.now();
+  const runId = typeof record.workflowId === "string" && record.workflowId.trim() ? record.workflowId.trim() : null;
+  let raw = "";
+  try { raw = fs.readFileSync(OBL_MODE_FILE, "utf8"); } catch { raw = ""; }
+  const mode = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+  const modeName = mode === "report" || mode === "enforce" ? mode : "invalid";
+  const enforce = mode === "enforce";
+  // One obl.jsonl row per gate run. `obl evaluate` writes its own row when it runs; every other path writes this one.
+  const decide = (verdict: string, cause: string, outcome: string, blocks: boolean) => {
+    const gate = blocks ? "blocked" : "continued";
+    fs.mkdirSync(path.dirname(OBL_LOG_FILE), { recursive: true });
+    fs.appendFileSync(OBL_LOG_FILE, JSON.stringify({ utc: new Date().toISOString(), run_id: runId, stage: "merge-gate", cmd: "gate", mode: modeName, verdict, outcome, cause, unmet: [], duration_ms: Date.now() - started, gate }) + "\n");
+    appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, cause, gate });
+    return { ok: !blocks, block: blocks ? cause : "", detail: `obligations ${verdict}: ${cause}` };
+  };
+  if (modeName === "invalid") return decide("mode-invalid", "obligations-mode-invalid", "mode-invalid", true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "merge-gate-obl-"));
+  try {
+    const out = path.join(dir, "out");
+    const recFile = path.join(dir, "record.json");
+    fs.writeFileSync(recFile, JSON.stringify(record));
+    const env = { ...process.env, OBL_STAGE: "merge-gate", ...(runId ? { OBL_RUN_ID: runId } : {}) };
+    const rec = await runBin(process.execPath, ["--experimental-strip-types", RECORD_TS, "--record", recFile, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
+    if (rec.code === null || rec.code >= 3) return decide("exec-failure", "obligations-record-exec-failure", "execution-failure", true);
+    if (rec.code !== 0) return decide("record-refused", `obligations-record-${rec.code === 2 ? "no-worktree" : "refused"}`, "record-refused", enforce);
+    const obl = await runBin(OBL_BIN, ["evaluate", "--contract", path.join(out, "contract.json"), "--evidence", path.join(out, "evidence.json"),
+      "--target", path.join(out, "target.json"), "--owner-answers", path.join(out, "owner-answers.json")], { ...env, OBLIGATIONS_MODE: mode });
+    const verdict = /^VERDICT (\S+)/m.exec(obl.out)?.[1];
+    if (obl.code !== 0 || !verdict) return decide("exec-failure", "obligations-exec-failure", "execution-failure", true);
+    appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, gate: enforce && verdict !== "holds" ? "blocked" : "continued" });
+    if (verdict === "holds" || !enforce) return { ok: true, block: "", detail: `obligations ${verdict}` };
+    return { ok: false, block: `obligations-${verdict}`, detail: `obligations ${verdict}: ${obl.out.trim().slice(-300)}` };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** What a change record must say for this PR head: pure, so a test can read each rule. Intent-file checks need the disk and `vouch`, and run in the workflow. */
-export function validateChangeRecord(rec: unknown, prHead: string, evidence?: unknown, bar?: string): RecordCheck {
+export function validateChangeRecord(rec: unknown, prHead: string): RecordCheck {
   const problem = recordHeadProblem(rec, prHead);
   if (problem) return problem;
   const r = rec as Record<string, any>;
-  const reviews = acceptReviews(r, evidence, bar); // the one rule: a pass-only record as before, or a triaged record whose declines and follow-ups clear every failed finding
+  const reviews = acceptReviews(r); // the one rule: every reviewer passed; a failed finding is fixed in a new round
   if (!reviews.ok) return reviews;
   const c = r.checkin;
   if (!c || typeof c !== "object") return { ok: false, reason: "change record has no check-in" };
@@ -295,7 +352,7 @@ function wellFormedReview(d: Record<string, any> | null, author: string): boolea
  * One review stands for the run: the first well-formed review of the latest intent, by someone other than the intent's author (the kit's own rule, `reviewForm` in its reviewed gate; `wellFormedReview` is the gate's subset of it). It passes when every effectively blocking finding has a disposition with a reason
  * (`fixed` or `rejected`, the kit's own rule) and every question it answered `fail` is covered by one of those findings. The kit has no single verdict, so this is the gate's reading of it.
  * The dropped-asks check-in has no kit counterpart (`not-applicable`): the kit's `owner-decision` on the intent, which its own gates need before `end`, is the owner's sign-off. `head` is the PR head: the caller proves the run's tree is on it.
- * The record's `name` is the run's id and its `baseSha` is the kit's base. A passing review is in the evidence form `acceptReviews` reads (one reviewer on the run's roster, no findings). A failing one keeps the legacy form, so its refusal names the reviewer and the open finding.
+ * The record's `name` is the run's id and its `baseSha` is the kit's base. A passing review is in the evidence form `acceptReviews` reads (one reviewer on the run's roster, no findings). A failing one keeps its verdict and why, so its refusal names the reviewer and the open finding.
  */
 export function kitRunToRecord(show: unknown, head: string): Record<string, any> {
   const res = ((show as Record<string, any> | null)?.result ?? null) as Record<string, any> | null;
@@ -960,34 +1017,7 @@ async function mergePr(prUrl: string, method: string, head: string, base: string
   return { ok: false, kind: last.kind, detail: last.detail };
 }
 
-/** The dispositions of a triaged record: one per finding the builder answered. Empty for an all-pass record. */
-function triageOf(rec: Record<string, any>): Array<Record<string, any>> {
-  return Array.isArray(rec.triage?.dispositions) ? rec.triage.dispositions : [];
-}
-
-/** A triaged record has at least one answered finding. Its public surfaces say counts only; the reasons go to the owner's card. */
-const isTriaged = (rec: Record<string, any>): boolean => triageOf(rec).length > 0;
-
-/** Counts for the public surfaces, e.g. "2 passed, 1 failed with 2 findings (2 declined, 0 follow-up)". No reason text. */
-function triageSummary(rec: Record<string, any>): string {
-  const ds = triageOf(rec);
-  const reviews = Array.isArray(rec.reviews) ? rec.reviews : [];
-  const passed = reviews.filter((x: any) => x?.verdict === "pass").length;
-  const failed = reviews.filter((x: any) => x?.verdict === "fail").length;
-  const declined = ds.filter((d) => d.outcome === "declined").length;
-  const followUp = ds.filter((d) => d.outcome === "follow-up").length;
-  return `${passed} passed, ${failed} failed with ${ds.length} finding${ds.length === 1 ? "" : "s"} (${declined} declined, ${followUp} follow-up)`;
-}
-
-/** Every reason the owner reads before deciding: the reviewer, the finding, the failed test, the section, the scope evidence and the reason. */
-function triageReasons(rec: Record<string, any>): string {
-  return triageOf(rec)
-    .map((d) => `- ${String(d.reviewer)}: ${String(d.finding)}\n  ${String(d.outcome)}${d.test ? ` (${String(d.test)}${d.section ? `, ${String(d.section)}` : ""})` : ""}${d.scope ? `; scope: ${String(d.scope)}` : ""}: ${String(d.reason)}`)
-    .join("\n");
-}
-
 function reviewComment(rec: Record<string, any>, prUrl: string): string {
-  const triaged = isTriaged(rec);
   const lines = [
     "## merge-gate: dual-reviewer summary",
     "",
@@ -996,13 +1026,8 @@ function reviewComment(rec: Record<string, any>, prUrl: string): string {
     `Dropped-asks check-in: ${rec.checkin?.state ?? "?"}${rec.checkin?.reason ? ` (${String(rec.checkin.reason).replace(/\s+/g, " ").slice(0, 300)})` : ""}`,
     ...(rec.intentOverride ? [`Intent gate override by the owner: ${String(rec.intentOverride.reason).replace(/\s+/g, " ").slice(0, 300)}`] : []),
     "",
-    ...(triaged ? [`Review: ${triageSummary(rec)}. The reasons are on the owner's approval card.`, ""] : []),
     ...(Array.isArray(rec.reviews)
-      ? rec.reviews.flatMap((x: any) =>
-          triaged
-            ? [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", `${triageOf(rec).filter((d) => d.reviewer === x.name).length} finding(s) answered`, ""]
-            : [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", String(x.text ?? "").slice(0, 1500), ""],
-        )
+      ? rec.reviews.flatMap((x: any) => [`### ${x.name}: ${String(x.verdict).toUpperCase()}`, "", String(x.text ?? "").slice(0, 1500), ""])
       : []),
     ...(rec.kitRun ? [`Kit review (separate from native review) — ${rec.kitReviewer}: PASS`, ""] : []),
     `PR: ${prUrl}`,
@@ -1243,29 +1268,20 @@ workflow(
           } catch {
             return fail(kit ? "native adoption record unreadable" : "change record unreadable");
           }
-          // Reuse the exact server journal read for the review, including
-          // triaged changes. Older check-record results have no clearance.
+          // Reuse the exact server journal read for the review.
           let cleared = false;
           const readJobs: typeof readReviewJobs = async (workflow, stages) => {
             const data = await readReviewJobs(workflow, stages);
             cleared = data.ok && noLiveWork(data.journal, record);
             return data;
           };
-          // A stale or unfinished record cannot name review jobs for this PR.
-          const evidence = record?.triage && !recordHeadProblem(record, prInfo.head)
-            ? await readTriageEvidence(record, "completed", readJobs, sha256Text)
-            : undefined;
-          const valid = validateChangeRecord(record, prInfo.head, evidence, bar);
+          const valid = validateChangeRecord(record, prInfo.head);
           const logReview = (result: { ok: boolean; reason: string }) => appendWorkflowLog({
             action: "review-jobs", prUrl: payload.prUrl, phase: "merge", workflow_id: record?.workflowId,
             outcome: reviewJobStatus(result), reason: result.reason.slice(0, 240),
           });
           if (!valid.ok) {
-            if (valid.jobEvidenceIssue) {
-              logReview(valid);
-            } else {
-              appendWorkflowLog({ action: "change-record", prUrl: payload.prUrl, outcome: "refused", reason: valid.reason.slice(0, 240) });
-            }
+            appendWorkflowLog({ action: "change-record", prUrl: payload.prUrl, outcome: "refused", reason: valid.reason.slice(0, 240) });
             return fail(valid.reason);
           }
           // Older records did not carry the name. They still require main
@@ -1276,7 +1292,7 @@ workflow(
             appendWorkflowLog({ action: "check-plan", prUrl: payload.prUrl, outcome: "incomplete", patch: "refused: " + reason });
             return fail(reason);
           }
-          const jobs = record.triage?.dispositions?.length ? valid : await checkCleanJobs(record, "completed", readJobs, sha256Text);
+          const jobs = await checkCleanJobs(record, "completed", readJobs, sha256Text);
           logReview(jobs);
           if (!jobs.ok) return fail(jobs.reason);
           // Only a kit run checked here can add kit details to the public summary.
@@ -1361,6 +1377,14 @@ workflow(
       return yield* blockWith(planeKeyRes.block, planeKeyRes.detail);
     }
     const planeItem = planeKeyRes.key;
+    const obligations = yield* step(
+      "obligations",
+      { returns: Schema.Struct({ ok: Schema.Boolean, block: Schema.String, detail: Schema.String }) },
+      Effect.gen(function* () {
+        return yield* Effect.promise(() => runObligations(payload.prUrl, prInfo.head, record, payload.projectPath));
+      }),
+    );
+    if (!obligations.ok) return yield* blockWith(obligations.block, obligations.detail);
 
     // Owner comments: any unread comment on the PR (including ones that arrived after the change run) stops the merge. The gate's own earlier summary comments are acked first, so a rerun never blocks on them.
     const comments = yield* step(
@@ -1545,10 +1569,7 @@ workflow(
       const decisionOpt = yield* askOwner(
         "approve-merge",
         {
-          // A triaged record: the counts show in the notice; the marker keeps every reason on this card only.
-          title: isTriaged(record)
-            ? `Merge shared PR (${method}): ${prInfo.title}?\nReview: ${triageSummary(record)}. Full reasons are on this card.${privateReasonsMarker()}${triageReasons(record)}`
-            : `Merge shared PR (${method}): ${prInfo.title}?`,
+          title: `Merge shared PR (${method}): ${prInfo.title}?`,
           links: [{ label: "Pull Request", url: payload.prUrl }],
           choices: [
             { value: "merge", description: `Checks passed (${prInfo.detail}) — ${method} and merge now` },
@@ -1576,9 +1597,7 @@ workflow(
       "post-status-success",
       { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, kind: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
-        const statusText = isTriaged(record)
-          ? `change record ok; ${triageSummary(record)}; check-in ${record.checkin?.state}` // counts only, inside GitHub's 140-character status limit
-          : `${record.kitRun ? `kit run ${String(record.kitRun).slice(0, 40)}` : "change record"} ok; reviewers passed; check-in ${record.checkin?.state}`;
+        const statusText = `${record.kitRun ? `kit run ${String(record.kitRun).slice(0, 40)}` : "change record"} ok; reviewers passed; check-in ${record.checkin?.state}`;
         const res = yield* Effect.promise(() => postGateStatus(payload.prUrl, "success", statusText, record.head, record.baseSha));
         appendWorkflowLog({ action: "status", prUrl: payload.prUrl, state: "success", posted: res.posted, detail: res.detail });
         return { ok: res.posted, detail: res.detail, kind: res.kind ?? (res.posted ? "posted" : "status-not-posted") };

@@ -1,13 +1,8 @@
 // The one rule for whether a change record's review evidence is trusted. Pure: no imports and only `export function`, so the T3 loader and
 // tests/t3-workflows/ts_loader.js both load it as it is. merge-gate.ts calls acceptReviews before it accepts a record.
-// Ordinary and adopted diff reviews write the new evidence (findings, findingCount, failed, invalidDeferral, triage). A record without it is the legacy
-// pass-only form and is refused. Both declines and follow-ups require host-resolved confirmation. The caller supplies its own repository bar.
+// Every reviewer must pass. A failed review is fixed in a new review round; the builder never clears its own findings.
 
-const OUTCOMES = ["fixed", "declined", "follow-up", "unresolved"];
-const DECLINE_TESTS = ["real", "useful", "maintainable"];
-const ANSWER_KEYS = ["ref", "outcome", "test", "section", "scope", "reason", "check"];
-const NEW_RECORD_KEYS = ["reviewRound", "triageSchema", "expectedReviewers", "triage", "triageHistory"];
-const NEW_REVIEW_KEYS = ["findings", "findingCount", "failed", "invalidDeferral"];
+
 const HEX40 = /^[0-9a-f]{40}$/i;
 const HEX64 = /^[a-f0-9]{64}$/;
 const ORIGIN_TEXT = ["run", "workflow", "runId", "stage", "threadId", "providerInstanceId", "executedModel", "family"];
@@ -18,77 +13,22 @@ export function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "run";
 }
 
-/** The reference of one finding: `<slug>:<head>:r<round>:<reviewer>:<i>`, with the head lowercased and i counted from 1. */
-export function findingRef(slug: string, head: string, round: number, reviewer: string, i: number): string {
-  return `${slug}:${String(head).toLowerCase()}:r${round}:${reviewer}:${i}`;
-}
-
 /**
- * Decide each reference once. Every reference needs exactly one valid answer: none missing, none extra, none repeated, in any reply order.
- * `clear` only when every answer is declined or follow-up. `mode` "assess" refuses `fixed`, because a read-only assessment cannot fix.
- * This checks proposals only. Every decision to leave a finding unfixed still needs independent confirmation.
+ * Accept or refuse a change record's review evidence. Every reviewer must have passed: a failed review is never cleared by the builder. It is fixed in a
+ * new review round or the run stops at a human card. A record must name its run, head, round and full roster; every vote must be explicit and unblocked
+ * with its findings and count. A record that carries `triage` is refused.
  */
-export function resolveDispositions(
-  expectedRefs: string[],
-  replies: unknown[],
-  mode: string,
-): { clear: boolean; unresolved: string[]; invalid: Array<{ ref: string; problem: string }>; counts: { fixed: number; declined: number; followUp: number; unresolved: number; invalid: number } } {
-  const expected = new Set(expectedRefs);
-  const byRef = new Map<string, unknown[]>();
-  for (const reply of replies) {
-    const ref = refOf(reply);
-    byRef.set(ref, [...(byRef.get(ref) ?? []), reply]);
-  }
-  const invalid: Array<{ ref: string; problem: string }> = [];
-  const answers = new Map<string, any>();
-  for (const [ref, list] of byRef) {
-    if (!expected.has(ref)) invalid.push({ ref, problem: "not a finding under review" });
-    else if (list.length > 1) invalid.push({ ref, problem: `answered ${list.length} times` });
-    else {
-      const problem = answerProblem(list[0], mode);
-      if (problem) invalid.push({ ref, problem });
-      else answers.set(ref, plain(list[0]));
-    }
-  }
-  for (const ref of expectedRefs) if (!byRef.has(ref)) invalid.push({ ref, problem: "no answer" });
-  const counts = { fixed: 0, declined: 0, followUp: 0, unresolved: 0, invalid: invalid.length };
-  const unresolved: string[] = [];
-  for (const [ref, a] of answers) {
-    if (a.outcome === "fixed") counts.fixed++;
-    else if (a.outcome === "declined") counts.declined++;
-    else if (a.outcome === "follow-up") counts.followUp++;
-    else {
-      counts.unresolved++;
-      unresolved.push(ref);
-    }
-  }
-  const clear = invalid.length === 0 && counts.fixed === 0 && counts.unresolved === 0;
-  return { clear, unresolved, invalid, counts };
-}
-
-/**
- * Accept or refuse a change record's review evidence. A record with none of the new fields is the legacy pass-only form: it is refused, and a legacy
- * record with a failed vote names the reviewers that did not pass. A new record must name its run, head, round and full roster; every vote must be
- * explicit and unblocked with its original findings and count; an all-pass record carries no current triage; a record with a failed vote needs a
- * triage whose references match the independent findings exactly and clear by declines or follow-ups. Each proposal also needs a host-resolved
- * blind-judge confirmation in `evidence`. The caller resolves `bar` separately. Neither comes from `rec`.
- * An all-pass record is accepted here on its structure alone, with no origins. A caller that grants authority must also require origins.
- */
-export function acceptReviews(rec: unknown, evidence?: unknown, bar?: unknown): { ok: boolean; reason: string; jobEvidenceIssue?: true } {
+export function acceptReviews(rec: unknown): { ok: boolean; reason: string } {
   const r = plain(rec);
   if (!r) return refuse("change record is not an object");
   if (!Array.isArray(r.reviews) || r.reviews.length === 0) return refuse("change record holds no reviews");
   const reviews: any[] = r.reviews;
-  const isNew = NEW_RECORD_KEYS.some((k) => has(r, k)) || reviews.some((v) => plain(v) !== null && NEW_REVIEW_KEYS.some((k) => has(plain(v), k)));
-  if (!isNew) {
-    const notPassed = reviews
-      .filter((v) => plain(v) === null || v.verdict !== "pass")
-      .map((v) => (plain(v) ? `${String(v.name ?? "?")}${v.why ? ` (${String(v.why).slice(0, 200)})` : ""}` : "?"));
-    return notPassed.length > 0
-      ? refuse(`reviewer(s) did not pass: ${notPassed.join(", ")}`)
-      : refuse("legacy pass-only record is refused: it carries no review evidence (findings, triage or reviewRound)");
-  }
+  const notPassed = reviews
+    .filter((v) => plain(v) === null || v.verdict !== "pass")
+    .map((v) => (plain(v) ? `${String(v.name ?? "?")}${v.why ? ` (${String(v.why).slice(0, 200)})` : ""}` : "?"));
+  if (notPassed.length > 0) return refuse(`reviewer(s) did not pass: ${notPassed.join(", ")}`);
   if (r.triageSchema !== 1) return refuse("triageSchema is not 1");
+  if (r.triage !== undefined && r.triage !== null) return refuse("the record carries triage: a finding is fixed in a new review round, not cleared by the builder");
   if (!nonblank(r.name)) return refuse("the run has no name");
   if (typeof r.head !== "string" || !HEX40.test(r.head)) return refuse("head is not a full 40-hex commit");
   const round = r.reviewRound;
@@ -102,97 +42,13 @@ export function acceptReviews(rec: unknown, evidence?: unknown, bar?: unknown): 
   if (JSON.stringify([...roster].sort()) !== JSON.stringify([...names].sort())) {
     return refuse(`reviews do not match the roster: expected ${[...roster].sort().join(", ")}; got ${[...names].sort().join(", ")}`);
   }
-  const failing: Array<{ reviewer: string; findings: string[] }> = [];
   for (const v of reviews) {
     if (v.failed !== false) return refuse(`${v.name}: failed must be false`);
     if (v.invalidDeferral !== false) return refuse(`${v.name}: invalidDeferral must be false`);
-    if (v.verdict !== "pass" && v.verdict !== "fail") return refuse(`${v.name}: verdict is ${JSON.stringify(v.verdict)}`);
-    if (!Array.isArray(v.findings) || !v.findings.every((f: unknown) => typeof f === "string")) return refuse(`${v.name}: findings is not an array of strings`);
-    if (v.findingCount !== v.findings.length) return refuse(`${v.name}: findingCount ${JSON.stringify(v.findingCount)} does not match ${v.findings.length} findings`);
-    const trimmed = v.findings.map((f: string) => f.trim());
-    if (trimmed.some((f: string) => f === "")) return refuse(`${v.name}: a finding is blank`);
-    if (new Set(trimmed).size !== trimmed.length) return refuse(`${v.name}: a finding repeats`);
-    if (v.verdict === "pass" && v.findings.length > 0) return refuse(`${v.name}: a pass carries findings`);
-    if (v.verdict === "fail" && v.findings.length === 0) return refuse(`${v.name}: a fail has no findings`);
-    if (v.verdict === "fail") failing.push({ reviewer: v.name, findings: v.findings });
+    if (!Array.isArray(v.findings) || v.findings.length > 0) return refuse(`${v.name}: a pass carries findings`);
+    if (v.findingCount !== 0) return refuse(`${v.name}: findingCount ${JSON.stringify(v.findingCount)} does not match 0 findings`);
   }
-  const triage = plain(r.triage);
-  if (failing.length === 0) {
-    if (r.triage === undefined || r.triage === null) return accept("all reviewers passed");
-    if (!triage || !Array.isArray(triage.dispositions)) return refuse("triage is not a dispositions record");
-    return triage.dispositions.length === 0 ? accept("all reviewers passed") : refuse("triage has dispositions but no review failed");
-  }
-  if (!triage) return refuse("a review failed and the record has no triage");
-  if (triage.round !== round) return refuse(`triage is for round ${JSON.stringify(triage.round)}, not the record's round ${round}`);
-  if (typeof triage.head !== "string" || !HEX40.test(triage.head) || triage.head.toLowerCase() !== r.head.toLowerCase()) {
-    return refuse("triage is for another head");
-  }
-  if (!Array.isArray(triage.dispositions)) return refuse("triage has no dispositions array");
-  const slug = slugify(r.name);
-  const expected = new Map<string, { reviewer: string; finding: string }>();
-  for (const f of failing) {
-    f.findings.forEach((finding, i) => expected.set(findingRef(slug, r.head, round, f.reviewer, i + 1), { reviewer: f.reviewer, finding }));
-  }
-  for (const d of triage.dispositions) {
-    const p = plain(d);
-    if (!p) return refuse("a disposition is not an object");
-    const want = expected.get(p.ref);
-    if (!want) return refuse(`disposition ref ${JSON.stringify(p.ref)} is not a finding under review`);
-    if (p.reviewer !== want.reviewer || p.finding !== want.finding) return refuse(`disposition ${p.ref} does not match its original reviewer and finding`);
-  }
-  const refs = [...expected.keys()];
-  const res = resolveDispositions(refs, triage.dispositions, "repair");
-  if (!res.clear) {
-    const fixed = triage.dispositions.filter((d: any) => plain(d)?.outcome === "fixed").map((d: any) => `${d.ref}: fixed, not a decline`);
-    const problems = res.invalid.map((i) => `${i.ref}: ${i.problem}`).concat(res.unresolved.map((u) => `${u}: unresolved`), fixed);
-    return refuse(`triage does not clear ${refs.length} finding(s): ${problems.join("; ")}`);
-  }
-  // resolveDispositions rules out fixed and unresolved answers here. A builder cannot turn
-  // a decline into a follow-up to avoid an independent decision about scope.
-  const problem = confirmationProblem(r, triage.dispositions, evidence, bar);
-  if (problem) return { ok: false, reason: problem, jobEvidenceIssue: true };
-  return accept(`${refs.length} finding(s) cleared: ${res.counts.declined} declined, ${res.counts.followUp} follow-up`);
-}
-
-// Structural checks on origins. Get each origin from resolveJobOrigin, or an equivalent host projection. The caller must also check the
-// result digest against the submitted output before calling.
-export function validateOrigins(target: unknown, builder: unknown, judges: unknown, bar: unknown): { ok: boolean; reason: string } {
-  const t = plain(target);
-  if (!t || !nonblank(t.run) || !nonblank(t.workflow)) return refuse("missing workflow identity");
-  if (!Number.isSafeInteger(t.round) || t.round < 1) return refuse("invalid review round");
-  for (const k of ORIGIN_HEX) if (typeof t[k] !== "string" || !HEX40.test(t[k])) return refuse(`invalid target ${k}`);
-  if (bar !== "shared" && bar !== "personal") return refuse("unknown review bar");
-  if (!Array.isArray(judges) || !judges.length) return refuse("no judge origin");
-  const seen = new Set<string>();
-  const families = new Set<string>();
-  const byModel = new Map<string, string>();
-  for (const [i, raw] of [builder, ...judges].entries()) {
-    const o = plain(raw);
-    const who = i === 0 ? "builder" : `judge ${i}`;
-    if (!o) return refuse(`${who} origin is not an object`);
-    for (const k of ORIGIN_TEXT) {
-      if (!nonblank(o[k]) || o[k] !== o[k].trim()) return refuse(`${who} origin has invalid ${k}`);
-    }
-    if (typeof o.output_sha256 !== "string" || !HEX64.test(o.output_sha256)) return refuse(`${who} has no output digest`);
-    if (o.run !== t.run || o.workflow !== t.workflow || o.round !== t.round) return refuse(`${who} origin is for another run or round`);
-    for (const k of ORIGIN_HEX) {
-      if (typeof o[k] !== "string" || o[k].toLowerCase() !== t[k].toLowerCase()) return refuse(`${who} origin is for another ${k}`);
-    }
-    // runId, threadId and stage must each be distinct. providerInstanceId is required but may repeat: one provider can serve many threads.
-    for (const k of ["runId", "threadId", "stage"]) {
-      const key = k + ":" + o[k];
-      if (seen.has(key)) return refuse(`${who} repeats a ${k}`);
-      seen.add(key);
-    }
-    if (o.blind !== (i !== 0)) return refuse(`${who} has the wrong blind review role`);
-    const model = o.executedModel.toLowerCase();
-    const family = o.family.toLowerCase();
-    if (byModel.has(model) && byModel.get(model) !== family) return refuse("conflicting model families");
-    byModel.set(model, family);
-    if (i !== 0) families.add(family);
-  }
-  if (bar === "shared" && families.size < 2) return refuse("shared review needs two model families");
-  return accept("independent review origins");
+  return accept("all reviewers passed");
 }
 
 // Read the agent step from workflow show and the job from a separate t3_thread_read.
@@ -201,10 +57,10 @@ export function validateOrigins(target: unknown, builder: unknown, judges: unkno
 export function resolveJobOrigin(input: unknown, sha256: (text: string) => string): {
   ok: boolean; reason: string; origin?: Record<string, unknown>;
 } {
-  return matchJobOrigin(input, sha256, false);
+  return matchJobOrigin(input, sha256);
 }
 
-function matchJobOrigin(input: unknown, sha256: (text: string) => string, triage: boolean): {
+function matchJobOrigin(input: unknown, sha256: (text: string) => string): {
   ok: boolean; reason: string; origin?: Record<string, unknown>;
 } {
   const i = plain(input);
@@ -238,7 +94,7 @@ function matchJobOrigin(input: unknown, sha256: (text: string) => string, triage
   const pin = adopt ? pins[0] : commits.length === 1 ? commits[0] : null;
   if (pin?.kind !== "step" || pin.status !== "completed" || pin.result?.ok !== true
       || (adopt ? pin.result.pinnedHead : pin.result.head) !== target.head) return refuse("wrong or missing journal head");
-  if (!exactText(a.stage) || !["builder", "judge"].includes(a.role) || typeof a.blind !== "boolean") {
+  if (!exactText(a.stage) || a.role !== "judge" || typeof a.blind !== "boolean") {
     return refuse("missing stage or review role");
   }
   const steps = journal.steps.filter((s: any) => s?.name === a.stage);
@@ -266,40 +122,28 @@ function matchJobOrigin(input: unknown, sha256: (text: string) => string, triage
   if (families.length !== 1 || !exactText(families[0].family)) return refuse("unknown or ambiguous executed model family");
 
   const result = step.result;
-  if (triage) {
-    // The proposal and fresh confirmation jobs follow the pinned commit.
-    // Their exact stage names and returned answers are checked by readTriageEvidence.
-    if (adopt || !(time(pin.endedAt) <= start) || !plain(result)) return refuse("stale or missing triage decision");
-  } else if (a.role === "judge") {
-    if (!exactText(a.reviewer)) return refuse("missing reviewer assignment");
-    const slot = "diff-review-" + a.reviewer;
-    if (a.stage !== slot + suffix) return refuse("wrong reviewer stage");
-    const rounds = journal.steps.filter((s: any) => s?.kind === "agent" && time(s.startedAt) <= start
-      && typeof s.name === "string" && s.name.startsWith(slot) && /^(?:-f[1-9][0-9]*)?$/.test(s.name.slice(slot.length)));
-    if (rounds.length !== target.round || !(time(pin.endedAt) <= start)) return refuse("wrong review round or stale commit");
-    if (!plain(result) || result.verdict !== "pass" || result.failed || result.invalidDeferral
-        || (adopt ? result.findings !== "" : !Array.isArray(result.findings) || result.findings.length !== 0)
-        || !Array.isArray(result.deferrals)) return refuse("no clean structured review vote");
-    if (result.deferrals.length) {
-      const checks = journal.steps.filter((s: any) => s?.name === "check-review-deferrals" + suffix);
-      const check = checks[0];
-      if (checks.length !== 1 || check.kind !== "step" || check.status !== "completed"
-          || !(end <= time(check.startedAt))) return refuse("missing deferral check for this review");
-      let checked;
-      try { checked = JSON.parse(check.result.json); } catch { return refuse("unreadable deferral check"); }
-      const votes = Array.isArray(checked?.reviews) ? checked.reviews.filter((v: any) => v?.name === a.reviewer) : [];
-      const vote = votes[0];
-      if (!Array.isArray(checked?.unverified) || checked.unverified.length || votes.length !== 1
-          || vote.verdict !== "pass" || vote.failed !== false || vote.invalidDeferral
-          || vote.voteSource?.stage !== step.name || vote.voteSource.threadId !== step.threadId
-          || vote.voteSource.output_sha256 !== a.output_sha256) return refuse("deferrals were not verified for this vote");
-    }
-  } else {
-    const built = a.fixRounds === 0 ? /^implement(?:-slice-.+)?$/.test(a.stage)
-      : a.stage === "fix-gaps" + suffix || a.stage === "fix-review" + suffix;
-    const proposal = a.stage === "assess-review-r" + target.round || a.stage === "fix-review-f" + (a.fixRounds + 1);
-    if (adopt || a.blind || !(built && end <= time(pin.startedAt) || proposal && time(pin.endedAt) <= start)
-        || (!nonblank(result) && !Array.isArray(plain(result)?.dispositions))) return refuse("wrong builder stage or missing result");
+  if (!exactText(a.reviewer)) return refuse("missing reviewer assignment");
+  const slot = "diff-review-" + a.reviewer;
+  if (a.stage !== slot + suffix) return refuse("wrong reviewer stage");
+  const rounds = journal.steps.filter((s: any) => s?.kind === "agent" && time(s.startedAt) <= start
+    && typeof s.name === "string" && s.name.startsWith(slot) && /^(?:-f[1-9][0-9]*)?$/.test(s.name.slice(slot.length)));
+  if (rounds.length !== target.round || !(time(pin.endedAt) <= start)) return refuse("wrong review round or stale commit");
+  if (!plain(result) || result.verdict !== "pass" || result.failed || result.invalidDeferral
+      || (adopt ? result.findings !== "" : !Array.isArray(result.findings) || result.findings.length !== 0)
+      || !Array.isArray(result.deferrals)) return refuse("no clean structured review vote");
+  if (result.deferrals.length) {
+    const checks = journal.steps.filter((s: any) => s?.name === "check-review-deferrals" + suffix);
+    const check = checks[0];
+    if (checks.length !== 1 || check.kind !== "step" || check.status !== "completed"
+        || !(end <= time(check.startedAt))) return refuse("missing deferral check for this review");
+    let checked;
+    try { checked = JSON.parse(check.result.json); } catch { return refuse("unreadable deferral check"); }
+    const votes = Array.isArray(checked?.reviews) ? checked.reviews.filter((v: any) => v?.name === a.reviewer) : [];
+    const vote = votes[0];
+    if (!Array.isArray(checked?.unverified) || checked.unverified.length || votes.length !== 1
+        || vote.verdict !== "pass" || vote.failed !== false || vote.invalidDeferral
+        || vote.voteSource?.stage !== step.name || vote.voteSource.threadId !== step.threadId
+        || vote.voteSource.output_sha256 !== a.output_sha256) return refuse("deferrals were not verified for this vote");
   }
   if (typeof sha256 !== "function") return refuse("missing result digest function");
   const digest = sha256(JSON.stringify(result));
@@ -351,7 +195,6 @@ export function resolveReviewVotes(
   if (r.outcome !== "completed" || !acceptReviews(r).ok) return refuse("the record is not a complete review record");
   const reviews: any[] = r.reviews;
   if (reviews.some((v) => plain(v)?.verdict !== "pass")) return refuse("a review did not pass");
-  if (r.triage !== undefined && r.triage !== null) return refuse("the record carries triage: not a clean review");
   if (r.name !== t.run || r.workflowId !== t.workflow || r.head !== t.head || r.tree !== t.tree || r.baseSha !== t.base || r.reviewRound !== t.round) {
     return refuse("the record is for another run, workflow, head, tree, base or round");
   }
@@ -435,122 +278,6 @@ export function checkCleanJobs(
   })().catch(() => refuse("execution-failure: could not resolve clean review jobs"));
 }
 
-// Only the current proposal goes to each new thread. A vote binds the exact
-// target and every proposed answer, including private reasons and scope.
-export function triagePacket(r: any): string {
-  return JSON.stringify({
-    run: r.name, workflow: r.workflowId, head: r.head, tree: r.tree, base: r.baseSha,
-    round: r.reviewRound, fixRounds: r.reviewFixRounds, proposal: r.triage.proposal,
-    dispositions: r.triage.dispositions.map((d: any) => ({
-      ref: d.ref, reviewer: d.reviewer, finding: d.finding, outcome: d.outcome,
-      test: d.test, section: d.section, scope: d.scope, reason: d.reason, check: d.check,
-    })),
-  });
-}
-
-// Neither a submitted record nor its author supplies the answers or the jobs.
-// Return no evidence on any incomplete read. acceptReviews then reports the
-// underlying malformed record or the unconfirmed proposal.
-export function readTriageEvidence(
-  r: any, phase: "write" | "completed", read: (workflow: string, stages: string[]) => Promise<any>,
-  sha256: (text: string) => string,
-): Promise<unknown> {
-  return (async () => {
-    // Without evidence, only a structurally valid triage reaches confirmation.
-    // Leave malformed records and clean votes to the caller's normal validation.
-    if (!acceptReviews(r).jobEvidenceIssue) return undefined;
-    if (!r?.triage || !exactText(r.workflowId) || !Array.isArray(r.triage.dispositions)
-        || !Array.isArray(r.expectedReviewers) || !r.expectedReviewers.every(exactText)) return { readFailure: "malformed triage assignment" };
-    const proposal = r.triage.proposal;
-    const assessment = "assess-review-r" + r.reviewRound;
-    if (proposal !== assessment && !(Number.isSafeInteger(r.fixRounds) && r.fixRounds > r.reviewFixRounds
-        && proposal === "fix-review-f" + r.fixRounds)) return { readFailure: "unexpected proposal stage" };
-    const judges = r.expectedReviewers.slice(0, 2);
-    const stages = [proposal, ...judges.map((name: string) => "confirm-r" + r.reviewRound + "-" + name)];
-    const data = await read(r.workflowId, stages);
-    if (!data?.ok) return { readFailure: data?.reason || "execution-failure: review job read failed" };
-    const { journal, reads } = data;
-    const { run, reviewers, steps } = journal;
-    if (run.runId !== r.workflowId || run.workflow !== "change" || reads.length !== stages.length
-        || !Array.isArray(reviewers) || JSON.stringify(reviewers.map((v: any) => v.name)) !== JSON.stringify(r.expectedReviewers)) return { readFailure: "workflow or reviewer roster mismatch" };
-    if (phase === "write" ? run.status !== "running" || run.result != null
-        : run.status !== "completed" || run.result?.outcome !== "completed" || run.result?.name !== r.name) return { readFailure: "wrong workflow state for confirmation" };
-    const target = { run: r.name, workflow: r.workflowId, head: r.head, tree: r.tree, base: r.baseSha, round: r.reviewRound };
-    const packet = triagePacket(r);
-    const pins = steps.filter((s: any) => s.name === "pin-triage-r" + r.reviewRound);
-    if (pins.length !== 1 || pins[0].kind !== "step" || pins[0].status !== "completed" || pins[0].result !== packet) return { readFailure: "missing or stale proposal pin" };
-    const digest = sha256(packet);
-    const origins = [];
-    const confirmations = [];
-    const answers = r.triage.dispositions;
-    for (const [i, stage] of stages.entries()) {
-      const step = steps.find((s: any) => s.name === stage);
-      const threadRead = reads.find((v: any) => v.stage === stage)?.threadRead;
-      if (!step?.result || !threadRead) return { readFailure: "missing proposal or confirmation job" };
-      if (i ? !(Date.parse(pins[0].endedAt) <= Date.parse(step.startedAt))
-          : !(Date.parse(step.endedAt) <= Date.parse(pins[0].startedAt))) return { readFailure: "job order does not match the proposal pin" };
-      const assignment = { ...target, stage, attempt: step.attempts, fixRounds: r.reviewFixRounds,
-        output_sha256: sha256(JSON.stringify(step.result)), role: i ? "judge" : "builder", blind: i > 0 };
-      if (i > 0 && (threadRead.thread?.runCount !== 1 || threadRead.recentRuns?.length !== 1)) return { readFailure: "confirmation thread was reused" };
-      const familyByModel = data.familyByModel;
-      const match = matchJobOrigin({ target, assignment, journal, threadRead, familyByModel }, sha256, true);
-      if (!match.ok || !match.origin) return { readFailure: match.reason };
-      origins.push(match.origin);
-      const result = step.result;
-      if (i === 0) {
-        if (!Array.isArray(result.dispositions) || result.dispositions.length !== answers.length) return { readFailure: "proposal count differs from recorded answers" };
-        for (const d of answers) {
-          const original = result.dispositions.find((v: any) => v.ref === d.ref);
-          if (!original || ANSWER_KEYS.some((key) => original[key] !== d[key])) return { readFailure: "the proposed disposition changed" };
-        }
-        continue;
-      }
-      if (match.origin.providerInstanceId !== reviewers[i - 1].instanceId || result.digest !== digest
-          || !Array.isArray(result.answers) || result.answers.length !== answers.length) return { readFailure: "confirmation instance, digest or answer count differs" };
-      for (const d of answers) {
-        const response = result.answers.find((v: any) => v.ref === d.ref);
-        if (!response || !nonblank(response.reason)) return { readFailure: "missing confirmation or blank reason" };
-        confirmations.push({ ...d, judge: match.origin.runId, confirms: response.verdict === "confirm" });
-      }
-    }
-    return { target, builder: origins[0], judges: origins.slice(1), confirmations };
-  })().catch(() => ({ readFailure: "execution-failure: could not resolve the review jobs" }));
-}
-
-function confirmationProblem(r: any, proposals: any[], evidence: unknown, bar: unknown): string | null {
-  const ev = plain(evidence);
-  const issue = (reason: string, proposal = proposals[0]) => `unconfirmed ${proposal.outcome}: ${reason}`;
-  if (!ev) return issue("no host-resolved evidence");
-  if (ev.readFailure) return ev.readFailure;
-  const t = plain(ev.target);
-  if (!t || t.run !== r.name || typeof t.head !== "string" || t.head.toLowerCase() !== r.head.toLowerCase() || t.round !== r.reviewRound) {
-    return issue("the evidence is for another run, head or round");
-  }
-  const judges: any[] = Array.isArray(ev.judges) ? ev.judges.map(plain) : [];
-  const roster = validateOrigins(t, ev.builder, judges, bar);
-  if (!roster.ok) return issue(roster.reason);
-  const wanted = new Set(proposals.map((d) => d.ref));
-  const confirmations: any[] = Array.isArray(ev.confirmations) ? ev.confirmations.map(plain) : [];
-  if (confirmations.some((c) => !c || !wanted.has(c.ref))) return issue("unknown confirmation reference");
-  for (const d of proposals) {
-    const mine = confirmations.filter((c) => c.ref === d.ref);
-    if (!mine.length) return issue("missing blind-judge confirmation", d);
-    if (mine.some((c) => c.confirms !== true)) return issue("withdrawn or not confirmed", d);
-    // Confirm the classification and its rationale, not just the original finding.
-    if (mine.some((c) => c.finding !== d.finding || ANSWER_KEYS.some((k) => c[k] !== d[k]))) {
-      return issue("the finding or proposed answer changed", d);
-    }
-    // Each confirmation is keyed by its judge's actual runId. A run ID no judge carries is refused as "judge has no origin".
-    const runIds = new Set(mine.map((c) => c.judge));
-    if (runIds.size !== mine.length) return issue("duplicate confirmation", d);
-    const named = judges.filter((j) => runIds.has(j.runId));
-    if (named.length !== runIds.size) return issue("judge has no origin", d);
-    const quorum = validateOrigins(t, ev.builder, named, bar);
-    if (!quorum.ok) return issue(quorum.reason, d);
-  }
-  return null;
-}
-
 function accept(reason: string): { ok: boolean; reason: string } {
   return { ok: true, reason };
 }
@@ -570,42 +297,6 @@ function exactText(v: unknown): boolean {
 
 function plain(v: unknown): any {
   return v !== null && typeof v === "object" && !Array.isArray(v) ? v : null;
-}
-
-function has(v: any, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(v, key);
-}
-
-function refOf(reply: unknown): string {
-  const p = plain(reply);
-  return p && typeof p.ref === "string" ? p.ref : "";
-}
-
-// The first problem with one answer in this mode, or null when the answer is valid.
-function answerProblem(reply: unknown, mode: string): string | null {
-  const a = plain(reply);
-  if (!a) return "the answer is not an object";
-  for (const k of ANSWER_KEYS) if (typeof a[k] !== "string") return `${k} is missing or not a string`;
-  if (!OUTCOMES.includes(a.outcome)) return `outcome ${JSON.stringify(a.outcome)} is not one of ${OUTCOMES.join(", ")}`;
-  if (a.outcome === "fixed") {
-    if (mode !== "repair") return "fixed is not allowed in assess mode";
-    if (!nonblank(a.check)) return "fixed needs the check that proves the fix";
-    return a.test === "" ? null : "fixed leaves test empty";
-  }
-  if (a.outcome === "unresolved") {
-    if (!nonblank(a.reason)) return "unresolved needs the real fix it requires";
-    return a.test === "" ? null : "unresolved leaves test empty";
-  }
-  if (a.outcome === "declined") {
-    if (!DECLINE_TESTS.includes(a.test)) return "declined needs the failed test: real, useful or maintainable";
-    if (!nonblank(a.reason)) return "declined needs a reason with its evidence";
-    if (a.test === "maintainable" && !nonblank(a.section)) return "a maintainability decline needs a design-principles section";
-    return null;
-  }
-  if (a.test !== "in-intent") return "a follow-up needs test in-intent";
-  if (!nonblank(a.scope)) return "a follow-up needs a scope: why it is unrelated and existed before this change";
-  if (!nonblank(a.reason)) return "a follow-up needs a reason";
-  return null;
 }
 
 /**
