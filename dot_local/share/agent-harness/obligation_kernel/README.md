@@ -92,9 +92,22 @@ cli.ts ruling add --contract C.json --id <id> --text <text> [--reason <text>] [-
 cli.ts store init                  # first install only: creates the open-item store
 cli.ts store append < event.json   # one workflow transition on stdin
 cli.ts open --json                 # lists open items from the store
+cli.ts render-context --intent I.md [--intent-label <text>] [--rulings R.json] [--waivers W.json] [--head <sha>]  # prompt context
 ```
 
 `ruling add` rewrites the contract in place (or to `--out`) with the new ruling appended. It exits 0 with `ACCEPTED ruling=<id> digest=<sha>`, 1 with `REFUSED ruling=<id> reason=<reason>` (not authorized, decision-scope, duplicate-ruling, untyped-rewrite), or 2 for bad input. Every call writes one `obl.jsonl` row with `cmd: "ruling"`.
+
+## Context renderer (`render-context`)
+
+`cli.ts render-context` prints the markdown block that builder, check-in and reviewer prompts carry: Owner Intent first, then rulings, then waivers. It reads only the files it is given. It does not check who wrote a ruling or waiver; the caller passes only ones it has verified.
+
+- `--intent <file>` (required) is printed exactly as the file gives it. Nothing is trimmed. A blank file prints `## Owner Intent` and `(no Owner Intent given)`. `--intent-label` replaces the default label `verbatim — takes precedence`.
+- `--rulings <file>` accepts the `rulings` array from a contract written by `ruling add`. The renderer reads `{ id?, text, by?, created_at? }`. `text` must be a nonempty string. Rulings print as a list under `## Rulings`.
+- `--waivers <file>` is a JSON array of `{ row, head, reason, followup, author?, utc? }`. `row`, `head`, `reason` and `followup` must be nonempty strings. Waivers print under `## Waivers`, each with its pinned `head`.
+- `--head <sha>` keeps only the waivers whose `head` is that commit. Without it, every waiver prints.
+- A line break inside a ruling or waiver field becomes a space, so a field cannot start a new heading.
+- Exit 0 prints the block. Exit 2 prints `BAD-INPUT <detail>` for an unknown flag, a missing `--intent`, an unreadable file, bad JSON or a bad field. Exit 3 prints `EXECUTION-FAILURE mode-unknown` for a bad `OBLIGATIONS_MODE`, before any file is read.
+- The log row has `cmd` `render-context`, `verdict` `rendered` and `outcome` `pass`, plus `head` (from `--head`), `rulings` and `waivers_rendered` (the counts printed).
 
 ## Open items and first install
 

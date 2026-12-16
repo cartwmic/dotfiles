@@ -399,6 +399,134 @@ function storeAccess(ctx: Ctx, append: boolean): Outcome {
   }
 }
 
+// Context renderer (obl render-context). One formatter for the text injected into builder, check-in and reviewer
+// prompts: Owner Intent verbatim, then the rulings, then the waivers for --head. It reads only the files it is
+// given. It never reads the store, the contract or the owner answers. Every ruling and waiver field is checked
+// here, and each field is kept to one line, so a ruling cannot start a heading of its own.
+type ContextRuling = Pick<Ruling, "text"> & Partial<Pick<Ruling, "id" | "by" | "created_at">>;
+type ContextWaiver = { row: string; head: string; reason: string; followup: string; author?: string; utc?: string };
+
+const CONTEXT_FLAGS = ["--intent", "--intent-label", "--rulings", "--waivers", "--head"];
+const CONTEXT_DEFAULT_LABEL = "verbatim — takes precedence";
+
+// Line breaks become one space, and the ends are trimmed.
+function oneLine(s: string): string {
+  return s.replace(/(\r\n|\r|\n|\u2028|\u2029)+/g, " ").trim();
+}
+
+function plainObject(v: unknown, field: string): Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new BadInput("field=" + field + " reason=must be an object");
+  return v as Record<string, unknown>;
+}
+
+function nonEmptyText(v: unknown, field: string): void {
+  if (typeof v !== "string" || v.trim() === "") throw new BadInput("field=" + field + " reason=must be a nonempty string");
+}
+
+function optionalText(v: unknown, field: string): void {
+  if (v !== undefined && typeof v !== "string") throw new BadInput("field=" + field + " reason=must be a string when present");
+}
+
+function validateRulings(list: unknown): ContextRuling[] {
+  if (!Array.isArray(list)) throw new BadInput("field=rulings reason=must be an array");
+  list.forEach((item: unknown, i: number) => {
+    const at = "rulings[" + i + "]";
+    const o = plainObject(item, at);
+    nonEmptyText(o.text, at + ".text");
+    optionalText(o.id, at + ".id");
+    optionalText(o.by, at + ".by");
+    optionalText(o.created_at, at + ".created_at");
+  });
+  return list as ContextRuling[];
+}
+
+function validateWaivers(list: unknown): ContextWaiver[] {
+  if (!Array.isArray(list)) throw new BadInput("field=waivers reason=must be an array");
+  list.forEach((item: unknown, i: number) => {
+    const at = "waivers[" + i + "]";
+    const o = plainObject(item, at);
+    nonEmptyText(o.row, at + ".row");
+    nonEmptyText(o.head, at + ".head");
+    nonEmptyText(o.reason, at + ".reason");
+    nonEmptyText(o.followup, at + ".followup");
+    optionalText(o.author, at + ".author");
+    optionalText(o.utc, at + ".utc");
+  });
+  return list as ContextWaiver[];
+}
+
+// " (by <author>, <utc>)", with whichever part is present, or nothing when neither is.
+function attribution(author: string | undefined, utc: string | undefined): string {
+  const by = author === undefined || oneLine(author) === "" ? "" : "by " + oneLine(author);
+  const when = utc === undefined ? "" : oneLine(utc);
+  const parts = [by, when].filter((p) => p !== "");
+  return parts.length === 0 ? "" : " (" + parts.join(", ") + ")";
+}
+
+function rulingLine(r: ContextRuling): string {
+  const id = r.id === undefined || oneLine(r.id) === "" ? "" : "[" + oneLine(r.id) + "] ";
+  return "- " + id + oneLine(r.text) + attribution(r.by, r.created_at);
+}
+
+function waiverLine(w: ContextWaiver): string {
+  return "- row=" + oneLine(w.row) + " head=" + oneLine(w.head) + " reason=" + oneLine(w.reason) +
+    " followup=" + oneLine(w.followup) + attribution(w.author, w.utc);
+}
+
+// With --head, only the waivers for that commit. Without it, every waiver, each with its pinned head printed.
+function pinnedWaivers(waivers: ContextWaiver[], head: string | undefined): ContextWaiver[] {
+  return head === undefined ? waivers : waivers.filter((w) => w.head.trim() === head);
+}
+
+// Pure. Sections are joined by one blank line. Owner Intent comes first, exactly as the file gave it.
+function renderContext(intent: string, label: string | undefined, rulings: ContextRuling[], waivers: ContextWaiver[], head: string | undefined): string {
+  const sections: string[] = [];
+  if (intent.trim() === "") sections.push("## Owner Intent\n(no Owner Intent given)");
+  else sections.push("## Owner Intent (" + (label ?? CONTEXT_DEFAULT_LABEL) + ")\n" + intent);
+  if (rulings.length > 0) {
+    sections.push(["## Rulings (operational decisions — do not fail on ruled items)", ...rulings.map(rulingLine)].join("\n"));
+  }
+  const active = pinnedWaivers(waivers, head);
+  if (active.length > 0) {
+    sections.push(["## Waivers (owner-approved, pinned to one row and one commit)", ...active.map(waiverLine)].join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+function readText(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    throw new BadInput("no-file");
+  }
+}
+
+function doRenderContext(f: Flags): Outcome {
+  for (const key of Object.keys(f)) if (!CONTEXT_FLAGS.includes(key)) throw new BadInput("bad-args");
+  const intent = readText(need(f, "intent"));
+  let label: string | undefined;
+  if (f["--intent-label"] !== undefined) {
+    label = oneLine(f["--intent-label"]);
+    if (label === "") throw new BadInput("field=intent-label reason=must be a nonempty string");
+  }
+  let head: string | undefined;
+  if (f["--head"] !== undefined) {
+    head = f["--head"].trim();
+    if (head === "") throw new BadInput("field=head reason=must be a nonempty string");
+  }
+  const rulings: ContextRuling[] = f["--rulings"] === undefined ? [] : validateRulings(load(f["--rulings"]));
+  const waivers: ContextWaiver[] = f["--waivers"] === undefined ? [] : validateWaivers(load(f["--waivers"]));
+  const rendered = renderContext(intent, label, rulings, waivers, head);
+  return {
+    code: 0,
+    lines: rendered.split("\n"),
+    verdict: "rendered",
+    contractSha: "",
+    unmet: [],
+    meta: { head: head ?? null, rulings: rulings.length, waivers_rendered: pinnedWaivers(waivers, head).length },
+  };
+}
+
 // OBLIGATIONS_MODE: unset means enforce. Only enforce and report are known. Any other value, even empty,
 // is an execution failure before any input is read. The exit codes do not depend on the mode; the
 // workflows decide what a refusal does. The mode is written to the log line.
@@ -420,6 +548,7 @@ function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
   }
   if (cmd === "ruling") return doRuling(ctx, rest);
   const f = flags(rest);
+  if (cmd === "render-context") return doRenderContext(f);
   if (cmd === "evaluate") return doEvaluate(ctx, f);
   if (cmd === "freeze") return doFreeze(f);
   if (cmd === "amend") return doAmend(ctx, f);
