@@ -306,7 +306,7 @@ function runBin(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ 
 }
 
 // `recordPath` is the record file check-record read. record.ts walks inherited records beside it, so it must be the real file, never a copy.
-async function runObligations(prUrl: string, head: string, record: Record<string, any>, recordPath: string, projectPath: string | undefined): Promise<{ ok: boolean; block: string; detail: string }> {
+async function runObligations(prUrl: string, head: string, record: Record<string, any>, recordPath: string, projectPath: string): Promise<{ ok: boolean; block: string; detail: string }> {
   const started = Date.now();
   const runId = typeof record.workflowId === "string" && record.workflowId.trim() ? record.workflowId.trim() : null;
   let raw = "";
@@ -331,7 +331,7 @@ async function runObligations(prUrl: string, head: string, record: Record<string
   try {
     const out = path.join(dir, "out");
     const env = { ...process.env, OBL_STAGE: "merge-gate", ...(runId ? { OBL_RUN_ID: runId } : {}) };
-    const rec = await runBin(process.execPath, ["--experimental-strip-types", recordTs(), "--record", recordPath, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
+    const rec = await runBin("node", ["--experimental-strip-types", recordTs(), "--record", recordPath, "--pr-head", head, "--out", out, "--repo", projectPath], env);
     if (rec.code === null || rec.code >= 3) return stop("exec-failure", "execution-failure", "obligations-record-exec-failure", true);
     if (rec.code !== 0) {
       // record.ts prints `BLOCKED <cause>` (1) or `BAD-INPUT <cause>` (2) on stdout; its causes and rows reach the gate unchanged.
@@ -1136,8 +1136,7 @@ workflow(
       return yield* finish({ merged: false, outcome: "notify-thread-failed", prUrl: payload.prUrl });
     }
 
-    // The repo's bar comes from seats/bars.json by the PR's repo, never from the caller. When `projectPath` is given its origin remote must be the PR's repo. An unknown repo, a mismatch or a bad bars file
-    // ends the run before anything is posted: no status is written to GitHub, since a failure status on a repo the gate cannot place is not its to make.
+    // The bar comes from seats/bars.json by the PR's repo. `projectPath` is required and its origin must be the PR's repo; else end before posting, since the gate cannot place the repo.
     const barRes = yield* step(
       "resolve-bar",
       { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, detail: Schema.String }) },
@@ -1156,11 +1155,10 @@ workflow(
         if (!remote) return fail("unknown", "the PR url is not a github.com pull request url");
         const repo = repoSlug(remote);
         const local = payload.projectPath?.trim();
-        if (local) {
-          const rem = yield* Effect.promise(() => remoteOfRepo(local, runCommand));
-          if (!rem.ok) return fail("unknown", `cannot read the origin remote of ${local} (${rem.detail})`, repo);
-          if (repoSlug(rem.remote).toLowerCase() !== repo.toLowerCase()) return fail("unknown", `${local} is ${repoSlug(rem.remote) || "another repo"}, not the PR's repo ${repo}`, repo);
-        }
+        if (!local) return fail("unknown", "projectPath is required", repo);
+        const rem = yield* Effect.promise(() => remoteOfRepo(local, runCommand));
+        if (!rem.ok) return fail("unknown", `cannot read the origin remote of ${local} (${rem.detail})`, repo);
+        if (repoSlug(rem.remote).toLowerCase() !== repo.toLowerCase()) return fail("unknown", `${local} is ${repoSlug(rem.remote) || "another repo"}, not the PR's repo ${repo}`, repo);
         const found = resolveBar(bars, remote);
         if (!found) return fail("unknown", `no bar is known for ${repo}: add it to seats/bars.json`, repo);
         appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: "bar-resolved", repo, bar: found });
@@ -1422,7 +1420,7 @@ workflow(
       "obligations",
       { returns: Schema.Struct({ ok: Schema.Boolean, block: Schema.String, detail: Schema.String }) },
       Effect.gen(function* () {
-        return yield* Effect.promise(() => runObligations(payload.prUrl, prInfo.head, record, rec.recordPath, payload.projectPath));
+        return yield* Effect.promise(() => runObligations(payload.prUrl, prInfo.head, record, rec.recordPath, payload.projectPath!.trim()));
       }),
     );
     if (!obligations.ok) return yield* blockWith(obligations.block, obligations.detail);
