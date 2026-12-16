@@ -5,7 +5,7 @@ Drives runSuiteProof and checkSuiteProof through node + tests/t3-workflows/ts_lo
 installed-layout tools (proof_receipt.py, proof_run.py, executable_suite-receipt), a clean scratch git
 checkout, per-case XDG_STATE_HOME, and a scripted external kgate backend. No mocks or port stand-ins.
 
-    python3 -m unittest tests/suite-receipt/test_suite_proof_journey.py
+    python3 tests/suite-receipt/test_suite_proof_journey.py
 """
 import hashlib
 import json
