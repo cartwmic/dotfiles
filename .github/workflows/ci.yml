@@ -162,6 +162,7 @@ jobs:
         run: python3 scripts/check-ci-coverage.py
       - name: "Obligation replays: the kernel's structural guard, then the nine historical replays through cli.ts (tests/obligation-replays/run.ts)"
         run: node --experimental-strip-types tests/obligation-replays/run.ts
+      # Each file also prints its ten slowest tests (unittest --durations 10), so the step's 99-109 s can be split into per-test numbers (dotfiles#1941). Way back: delete the flag.
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
       # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
@@ -171,7 +172,7 @@ jobs:
           out=$(mktemp -d)
           run_one() {
             log="$out/$(echo "$1" | tr / _).log"
-            { echo "::group::$1"; python3 -u "$1" 2>&1 || echo "$1" >> "$out/failed"; echo "::endgroup::"; } > "$log"
+            { echo "::group::$1"; python3 -u "$1" --durations 10 2>&1 || echo "$1" >> "$out/failed"; echo "::endgroup::"; } > "$log"
             flock "$out/lock" cat "$log"
           }
           for t in \
