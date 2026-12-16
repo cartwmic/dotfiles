@@ -79,16 +79,42 @@ retry hit rate.
 outcome (hit|hit-after-wait|pass|fail|interrupted|refused|ok|error), exit, suite, tree, rel_cwd, repo, seconds, thread (T3CODE_THREAD_ID), job (RUN_AND_WAKE_JOB),
 run (SUITE_RECEIPT_RUN or --run)` and the flags `lock_wait_expired`, `tree_changed`, `nocache`, `disabled`, with a `reason` where there is one.
 
+Every run row also carries four fields: `lane` (`suite` for ordinary runs, `obl-proof` for obligation proofs), `wall_s` (the run's seconds), `starts`
+(1 when kgate was asked to run, 0 for a hit or a refusal) and `cpu_util` (the share of the pod's CPUs used during the run, to 3 places). `cpu_util` is
+measured only on the `obl-proof` lane. `null` means not measured, and it does not mean zero. A row that cannot be written fails its run (exit 3).
+
 `suite-receipt report` counts the trees seen from two or more different `thread` values within one `run` (a retry), and the share where a later thread got a
 `hit`, `hit-after-wait`, or a `status` that found passes.
 
 **Decision rule.** If that share is below 20% over the next 10 change runs, receipts are not the fix: split the slow suites with `kgate-split` instead. If any
 change run's builder still hits the 30-minute cap, change course.
 
+## Proof deadline and idle guard
+
+An obligation proof run (`proof_run.py`, in the kgate pod) has two limits.
+
+- **Deadline.** A run past 300 s has its process group killed. Its receipt says `deadline`. If a process that left the group still holds the output
+  pipe, the run waits 5 s more and then says `drain-timeout`. Either way the run ends within about 305 s.
+- **Idle guard.** On a container with more than 4 CPUs, a run of 30 s or more that used under 15% of its CPUs fails with `idle-cpu`. A 5 s run with the
+  same low use passes. `cpus` comes from the container's cgroup `cpu.max`. kgate always sets a limit, so a profile whose limit is above its request is
+  measured against the limit. If `cpu.max` or `cpu.stat` cannot be read, the idle guard is skipped and the deadline still applies.
+
+A process group is killed on every exit, including a stop signal. A descendant that called `setsid` is not in the group and is not killed. The drain bound
+stops it from holding the run open, and the pod's end removes it.
+
+The workflow path still stops at CI's 120 s budget first. The 300 s deadline bites on `obl prove`-style runs and direct kgate runs.
+
+A failed log write fails the run with `log-write-failed` (exit 3), and a pass that run just remembered is removed. Proofs pinned to the old runner are
+refused on re-check (`runner-sha-mismatch`) and run once more.
+
 ## Ordinary cache rollback
 
 `SUITE_RECEIPT_DISABLE=1` runs the job and reads and writes nothing (logged `disabled`). Reverting the AGENT-38 pull request removes the helper, and the brief
 paragraph with it.
+
+**Deadline and idle guard off:** `SUITE_RECEIPT_DEADLINE_OFF=1` turns off both guards for obligation proofs. Nothing is printed inside the pod. The host
+writes `suite-receipt: deadline and idle guards OFF (SUITE_RECEIPT_DEADLINE_OFF)` to stderr, and the receipt line carries `deadline_off: true`. The switch
+has its own cache key, so a run with it on never reuses a run with it off. The log row still must be written. Reverting the pull request also removes the guards.
 
 ## Ordinary cache limits
 

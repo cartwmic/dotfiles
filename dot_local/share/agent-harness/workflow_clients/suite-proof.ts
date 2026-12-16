@@ -151,6 +151,7 @@ interface ShardReport {
 // What one shard's readback proves, checked from disk.
 interface LegEvidence {
   shard: Shard;
+  deadlineOff: boolean;
   key: string;
   actionId: string;
   outcome: string;
@@ -355,9 +356,11 @@ def refused(message, key=None, *, outcome="refused"):
     failures = state / "suite-receipts" / "obl-failures"
     code = {"refused": 64, "bad-input": 2, "execution-failure": 3}[outcome]
     result = dict(ok=False, outcome=outcome, exit=code, reasons=[message], suite=base["suite"])
+    elapsed = round(time.monotonic() - started, 3)
     row = dict(base, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), sub="run",
                thread=os.environ.get("T3CODE_THREAD_ID") or None, job=os.environ.get("RUN_AND_WAKE_JOB") or None,
-               seconds=round(time.monotonic() - started, 3), key=key)
+               seconds=elapsed, key=key, lane="obl-proof", wall_s=elapsed, starts=0, cpu_util=None,
+               deadline_off=os.environ.get("SUITE_RECEIPT_DEADLINE_OFF") == "1")
 
     def persistence_error():
         result.update(exit=3, outcome="execution-failure", reasons=["cannot persist proof failure"],
@@ -423,8 +426,14 @@ const legInner = (shard: Shard): string[] => ["scripts/ci-suite", "--change-shar
 const legArgv = (shard: Shard): string[] => ["kgate", "--cpu", "4", "--mem", "1Gi", "--mem-limit", "1Gi", "--", ...legInner(shard)];
 
 /** The command each pod runs inside the runner. This is the wrapper's own construction, so the pod's log row must show it exactly. */
-function podCommand(shard: Shard, runnerText: string, nonce: string): string[] {
-  return ["python3", "-I", "-c", runnerText, "--skip-parser", PARSER, "--nonce", nonce, ...WATCHES.flatMap((p) => ["--watch", p]), "--", ...legInner(shard)];
+export function podCommand(shard: Shard, runnerText: string, nonce: string, deadlineOff: boolean): string[] {
+  const guard = deadlineOff ? ["--deadline-off"] : [];
+  return ["python3", "-I", "-c", runnerText, "--skip-parser", PARSER, "--nonce", nonce, ...guard, ...WATCHES.flatMap((p) => ["--watch", p]), "--", ...legInner(shard)];
+}
+
+/** The text of the checked wrapper, for the launcher and the tests. It is the exact bytes the workflow runs. */
+export function pinnedWrapper(): string {
+  return PINNED_WRAPPER;
 }
 
 /** The binding bytes for one shard. Its digest is the key the wrapper checks. */
@@ -573,7 +582,7 @@ function parseShard(output: Buffer, shard: Shard): ShardReport | string {
 }
 
 /** Why the runner's receipt does not prove this shard: identity, inputs, watches, pod, output bytes, nonce and cgroup. */
-function receiptReasons(top: Record<string, unknown>, pin: Pinned, shard: Shard, key: string, bindingSha: string, output: Buffer): string[] {
+export function receiptReasons(top: Record<string, unknown>, pin: Pinned, shard: Shard, key: string, bindingSha: string, output: Buffer, deadlineOff: boolean): string[] {
   const o = obj(top.obl);
   const inputs = obj(o.inputs);
   const watch = obj(inputs.watch);
@@ -600,6 +609,10 @@ function receiptReasons(top: Record<string, unknown>, pin: Pinned, shard: Shard,
   need(typeof run.nonce === "string" && new RegExp("^" + key + "-[0-9a-f]{32}$").test(run.nonce) &&
     (run.runner_sha256 === undefined || run.runner_sha256 === null || run.runner_sha256 === pin.runnerSha), "receipt-nonce-runner");
   need(run.output_bytes === output.length && run.output_sha256 === sha256(output), "receipt-output");
+  // The guard settings: the host sends the off flag only when the environment asks for it, and the runner records what it did.
+  need(inputs.deadline_off === undefined || inputs.deadline_off === true, "receipt-deadline-inputs");
+  need(run.deadline_off === deadlineOff, "receipt-deadline-off");
+  need(deadlineOff ? run.deadline_s === null : typeof run.deadline_s === "number" && Number.isFinite(run.deadline_s) && run.deadline_s > 0 && run.deadline_s <= 300, "receipt-deadline-s");
   need(run.env_sha256 === sha256("{}") && typeof run.cgroup === "string" && run.cgroup.trim() !== "" && run.cgroup_sha256 === sha256(run.cgroup), "receipt-cgroup");
   return bad;
 }
@@ -611,7 +624,7 @@ async function kgateRows(job: string): Promise<Array<Record<string, unknown>>> {
 }
 
 /** The kgate worker's own records for one pod: its log row and its job bytes. The output is framed and split here, and not yet parsed. */
-async function jobRecord(pin: Pinned, shard: Shard, job: string, nonce: string): Promise<JobRecord> {
+async function jobRecord(pin: Pinned, shard: Shard, job: string, nonce: string, deadlineOff: boolean): Promise<JobRecord> {
   const refuse = (error: string): JobRecord => ({ errors: [error], node: "" });
   if (!POD.test(job)) return refuse("pod-unproven");
   const rows = (await kgateRows(job).catch(() => [])).filter((r) => r.id === job);
@@ -619,7 +632,7 @@ async function jobRecord(pin: Pinned, shard: Shard, job: string, nonce: string):
   const row = rows[0];
   const raw = await fs.promises.readFile(path.join(kgateDir(), job + ".log")).catch(() => null);
   if (!raw) return refuse("job-unreadable");
-  const command = podCommand(shard, pin.runnerText, nonce);
+  const command = podCommand(shard, pin.runnerText, nonce, deadlineOff);
   const node = row.node;
   if (row.ran !== true || row.cleanup !== true || typeof row.exit !== "number" || !Number.isInteger(row.exit) || row.tree !== pin.tree ||
       row.head !== pin.head || row.cwd !== pin.cwd || row.cmd !== shellJoin(command) || typeof node !== "string" || node === "" ||
@@ -664,12 +677,14 @@ async function readShard(pin: Pinned, shard: Shard, ref: LegRef, rows: Array<Rec
       row.outcome !== ref.outcome || row.exit !== 0 || row.obligation !== true || !same(row.reasons, [])) errors.push("no unique matching action log");
   const nonce = typeof run.nonce === "string" ? run.nonce : "";
   const job = typeof obl.pod === "string" ? obl.pod : "";
-  const worker = await jobRecord(pin, shard, job, nonce);
+  // The recorded receipt decides the guard setting, never the current environment.
+  const deadlineOff = obj(obl.inputs).deadline_off === true;
+  const worker = await jobRecord(pin, shard, job, nonce, deadlineOff);
   errors.push(...worker.errors);
   if (worker.output && worker.receipt) {
     if (worker.node !== obl.node) errors.push("worker-node-mismatch");
     if (!same(worker.receipt, run)) errors.push("receipt-not-the-worker-record");
-    errors.push(...receiptReasons(top, pin, shard, ref.key, bindingSha256, worker.output));
+    errors.push(...receiptReasons(top, pin, shard, ref.key, bindingSha256, worker.output, deadlineOff));
   }
   // The output is checked against the receipt above. Only after that does it count as the shard's report.
   if (errors.length || !worker.output) return { errors };
@@ -678,7 +693,7 @@ async function readShard(pin: Pinned, shard: Shard, ref: LegRef, rows: Array<Rec
   return {
     errors: [],
     leg: {
-      shard, key: ref.key, actionId: ref.actionId, outcome: ref.outcome, bindingSha256, receiptSha256,
+      shard, deadlineOff, key: ref.key, actionId: ref.actionId, outcome: ref.outcome, bindingSha256, receiptSha256,
       pod: job, node: String(obl.node), outputBytes: worker.output.length, outputSha256: sha256(worker.output),
       watch: canonicalWatch(obj(obj(obl.inputs).watch)), report,
     },
@@ -787,6 +802,7 @@ export function checkSuiteProof(input: SuiteProofInput, sp: SuiteReference): Pro
 }
 
 export function runSuiteProof(input: SuiteProofInput): Promise<Capture> {
+  if (process.env.SUITE_RECEIPT_DEADLINE_OFF === "1") console.error("suite-receipt: deadline and idle guards OFF (SUITE_RECEIPT_DEADLINE_OFF)");
   return proofRun(input);
 }
 
@@ -830,7 +846,10 @@ async function proofRun(input: SuiteProofInput): Promise<Capture> {
     if (failures.length) return fail(failures.join("; "), runs.some((r) => !r.ok && r.timedOut));
     const reads = await Promise.all(launches.map((leg, i) =>
       readBack(pin, leg.shard, { key: passed[i].key, actionId: leg.actionId, outcome: passed[i].outcome }, rows[i])));
-    const problems = reads.flatMap((r, i) => r.errors.map((e) => "change shard " + SHARDS[i] + ": " + e));
+    // A fresh run must have the guard setting its environment asks for. A mismatch means the run is not the one that was asked for.
+    const envOff = process.env.SUITE_RECEIPT_DEADLINE_OFF === "1";
+    const problems = reads.flatMap((r, i) => [...r.errors, ...(r.leg && r.leg.deadlineOff !== envOff ? ["deadline guard differs from the environment"] : [])]
+      .map((e) => "change shard " + SHARDS[i] + ": " + e));
     const [a, b] = reads.map((r) => r.leg);
     if (problems.length || !a || !b) return fail(problems.join("; ") || "receipt or log unreadable");
     const pairProblems = crossCheck(a, b);
