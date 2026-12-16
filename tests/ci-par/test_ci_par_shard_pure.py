@@ -40,6 +40,7 @@ class ChangeRecordProblemTest(unittest.TestCase):
             ("empty job", {"rc": 0, "events": [], "out": ""}, [], None),
             ("exit 1", rec(rc=1), IDS, "exit 1"),
             ("exit is the string 0", rec(rc="0"), IDS, "exit '0'"),
+            ("exit is False, which is not the int 0", rec(rc=False), IDS, "exit False"),
             ("exit missing", {"events": [["a", "ok"], ["b", "ok"]], "out": RAN_2_OK}, IDS, "exit None"),
             ("events not a list", rec(events="ab"), IDS, PAIRS),
             ("event with three items", rec(events=[["a", "ok", "x"], ["b", "ok"]]), IDS, PAIRS),
@@ -62,6 +63,7 @@ class CountsTest(unittest.TestCase):
         cases = [
             ("no Ran line", "", (0, 0)),
             ("only a result line", "OK\n", (0, 0)),
+            ("a single test", "Ran 1 test in 0.1s\n\nOK\n", (1, 0)),
             ("passing run with skips", "Ran 5 tests in 0.2s\n\nOK (skipped=2)\n", (5, 2)),
             ("failing run with skips", "Ran 4 tests in 0.2s\n\nFAILED (failures=1, skipped=2)\n", (4, 2)),
             ("echoed child run before the real one", "Ran 9 tests in 1.0s\n\nOK\nnoise\nRan 3 tests in 0.1s\n\nOK\n", (3, 0)),
@@ -116,6 +118,16 @@ class ShardJobsTest(unittest.TestCase):
             f"{DIR}:{GATE}#T3WorkflowsTests/2": (per, [ms[1]]),
             f"{DIR}:{GATE}#T3WorkflowsTests/3": (per, [ms[2]]),
             f"{DIR}:{GATE}#T3WorkflowsTests/4": (per, [ms[3]]),
+        }
+        self.assert_jobs({GATE: [CP.CRASH_ID, *ms]}, want)
+
+    def test_a_gate_file_with_fewer_methods_than_groups_gets_no_empty_jobs(self):
+        ms = [f"{GATE_CLASS}.test_method_{i}" for i in range(2)]
+        per = (SECONDS[GATE] - CP.CRASH_SECONDS) / 2
+        want = {
+            **CRASH,
+            f"{DIR}:{GATE}#T3WorkflowsTests/1": (per, [ms[0]]),
+            f"{DIR}:{GATE}#T3WorkflowsTests/2": (per, [ms[1]]),
         }
         self.assert_jobs({GATE: [CP.CRASH_ID, *ms]}, want)
 
@@ -194,6 +206,7 @@ class PackClassGroupsTest(unittest.TestCase):
             ("an exact fill of the cap is allowed", [(6, 0), (4, 1)], 10, [[0, 1]]),
             ("uneven weights pack first-fit decreasing", [(5, 0), (4, 1), (3, 2), (2, 3), (1, 4)], 6, [[0, 4], [1, 3], [2]]),
             ("a class over the cap has a group of its own", [(12, 0), (3, 1), (4, 2)], 10, [[0], [1, 2]]),
+            ("listed lightest first: heaviest classes still pack first", [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)], 6, [[0, 4], [1, 3], [2]]),
             ("equal weights: the lower listing index goes first", [(4, 2), (4, 0), (4, 1)], 8, [[0, 1], [2]]),
         ]
         for name, weights, cap, want in cases:
