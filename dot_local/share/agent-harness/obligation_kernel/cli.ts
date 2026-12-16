@@ -4,9 +4,14 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { amend, contractDigest, evaluate, freeze, ownerNone, render, verifyAmendChain } from "./kernel.ts";
-import type { Contract, Delta, Evidence, Target } from "./kernel.ts";
+import type { Contract, Delta, Evidence, OwnerSource, Target } from "./kernel.ts";
 import { foldItems, parseStore, validateAmendRecord, validateContract, validateDeltas, validateEvidence, validateTarget } from "./validate.ts";
 import type { Check } from "./validate.ts";
+
+// The owner adapter, owner-answers.ts. cli.ts never imports it at the top: it is loaded only when a command is
+// given --owner-answers (attachOwnerAdapter). A failed load is "import-failed" and the command says so.
+type OwnerLoad = { ok: true; source: OwnerSource } | { ok: false; reason: string };
+type OwnerAdapter = (path: string) => OwnerLoad;
 
 // Command-line entry for the obligation kernel. Exit 0: holds or accepted. Exit 1: evidence refused.
 // Exit 2: bad input (bad JSON or shape, missing file, unknown command, bad args); nothing is changed.
@@ -34,6 +39,7 @@ type Ctx = {
   cwd: string;
   readStdin: () => Uint8Array;
   lock: { bin: string; ms: number } | null;
+  ownerAdapter?: OwnerAdapter | "import-failed";
 };
 
 function flags(rest: string[]): Flags {
@@ -72,15 +78,26 @@ function must(c: Check): void {
   if (!c.ok) throw new BadInput("field=" + c.field + " reason=" + c.reason);
 }
 
+// The owner source for one call. No --owner-answers keeps every owner row unavailable, as before. With it, the
+// adapter reads the file and decides each row. Called only after the mode check, so a bad mode never reads the file.
+function ownerFrom(ctx: Ctx, f: Flags): OwnerSource {
+  const path = f["--owner-answers"];
+  if (path === undefined) return ownerNone();
+  if (ctx.ownerAdapter === undefined || ctx.ownerAdapter === "import-failed") throw new StoreFailure("owner-adapter-load");
+  const loaded = ctx.ownerAdapter(path);
+  if (!loaded.ok) throw new BadInput("owner-answers-" + loaded.reason);
+  return loaded.source;
+}
+
 // The evaluator checks individual evidence fields and reports unmet requirements (exit 1).
-function doEvaluate(f: Flags): Outcome {
+function doEvaluate(ctx: Ctx, f: Flags): Outcome {
   const contract = load(need(f, "contract"));
   const evidence = load(need(f, "evidence"));
   const target = load(need(f, "target"));
   must(validateContract(contract));
   must(validateEvidence(evidence));
   must(validateTarget(target));
-  const result = evaluate(contract as Contract, evidence as Evidence[], target as Target, ownerNone());
+  const result = evaluate(contract as Contract, evidence as Evidence[], target as Target, ownerFrom(ctx, f));
   const lines = render(result);
   if (result.verdict === "holds") lines.push("VERDICT holds");
   const unmet: string[] = [];
@@ -107,20 +124,21 @@ function doFreeze(f: Flags): Outcome {
   return { code: 1, lines, verdict: "refused", contractSha: sha, unmet: [] };
 }
 
-function doAmend(f: Flags): Outcome {
+function doAmend(ctx: Ctx, f: Flags): Outcome {
   const contract = load(need(f, "contract"));
   const deltas = load(need(f, "deltas"));
   must(validateContract(contract));
   must(validateDeltas(deltas));
   const list = deltas as unknown[];
   const sha = contractDigest(contract as Contract);
+  const owner = ownerFrom(ctx, f);
   let current = contract as Contract;
   const lines: string[] = [];
   let refused = 0;
   for (let i = 0; i < list.length; i = i + 1) {
     const delta = list[i] as Delta;
     const author = typeof delta?.author === "string" ? delta.author : "";
-    const result = amend(current, delta, author, ownerNone());
+    const result = amend(current, delta, author, owner);
     if (result.ok) {
       current = result.contract;
       lines.push("ACCEPTED delta=" + i);
@@ -134,7 +152,7 @@ function doAmend(f: Flags): Outcome {
 }
 
 // Replays a typed amendment chain from a frozen contract and the digest freeze printed.
-function doChain(f: Flags): Outcome {
+function doChain(ctx: Ctx, f: Flags): Outcome {
   const contract = load(need(f, "contract"));
   const records = load(need(f, "records"));
   const digest = need(f, "digest");
@@ -142,7 +160,7 @@ function doChain(f: Flags): Outcome {
   if (!Array.isArray(records)) throw new BadInput("field=records reason=must be an array");
   for (const r of records) must(validateAmendRecord(r));
   const sha = contractDigest(contract as Contract);
-  const result = verifyAmendChain(contract as Contract, digest, records, ownerNone());
+  const result = verifyAmendChain(contract as Contract, digest, records, ownerFrom(ctx, f));
   if (result.ok) {
     return { code: 0, lines: ["ACCEPTED chain records=" + records.length + " digest=" + result.digest], verdict: "accepted", contractSha: sha, unmet: [] };
   }
@@ -285,10 +303,10 @@ function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
     return storeInit(ctx);
   }
   const f = flags(rest);
-  if (cmd === "evaluate") return doEvaluate(f);
+  if (cmd === "evaluate") return doEvaluate(ctx, f);
   if (cmd === "freeze") return doFreeze(f);
-  if (cmd === "amend") return doAmend(f);
-  if (cmd === "chain") return doChain(f);
+  if (cmd === "amend") return doAmend(ctx, f);
+  if (cmd === "chain") return doChain(ctx, f);
   throw new BadInput("unknown-cmd");
 }
 
@@ -422,15 +440,39 @@ export function storeCall(i: StoreCall): StoreResult {
   return { code: out.code, stdout: out.lines.map((l) => l + "\n").join(""), stderr: "", lock: ctx.lock };
 }
 
-function main(): void {
-  const out = execute({
+// Loads the owner adapter only for evaluate, amend or chain with --owner-answers, and only with a valid mode. The
+// import is dynamic so every other call, including storeCall's, never loads owner-answers.ts. A failed import is
+// recorded, and the command then fails with owner-adapter-load when it needs the adapter.
+async function attachOwnerAdapter(ctx: Ctx): Promise<void> {
+  if (resolveMode(ctx) === undefined) return;
+  const cmd = ctx.argv[0] ?? "";
+  if (cmd !== "evaluate" && cmd !== "amend" && cmd !== "chain") return;
+  let f: Flags;
+  try {
+    f = flags(ctx.argv.slice(1));
+  } catch {
+    return; // bad args: execute reports them
+  }
+  if (f["--owner-answers"] === undefined) return;
+  try {
+    const mod = await import("./owner-answers.ts");
+    ctx.ownerAdapter = mod.loadOwnerAnswers;
+  } catch {
+    ctx.ownerAdapter = "import-failed";
+  }
+}
+
+async function main(): Promise<void> {
+  const ctx: Ctx = {
     argv: process.argv.slice(2),
     env: process.env,
     home: homedir(),
     cwd: process.cwd(),
     readStdin: () => readFileSync(0),
     lock: null,
-  });
+  };
+  await attachOwnerAdapter(ctx);
+  const out = execute(ctx);
   for (const line of out.lines) console.log(line);
   process.exitCode = out.code;
 }
@@ -447,4 +489,9 @@ function sameFile(a: string, b: string): boolean {
 
 // Importing this file runs nothing. Only the entry point runs the command.
 const entry = process.argv[1];
-if (entry && sameFile(entry, fileURLToPath(import.meta.url))) main();
+if (entry && sameFile(entry, fileURLToPath(import.meta.url))) {
+  main().catch(() => {
+    console.log("EXECUTION-FAILURE exception");
+    process.exitCode = 3;
+  });
+}

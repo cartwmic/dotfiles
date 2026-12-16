@@ -40,7 +40,30 @@ A row with no items is `missing/no-evidence`. A row with too few distinct ok pro
 
 ## Owner rows
 
-Owner rows go through one interface, `OwnerSource.verify`. The only adapter, `ownerNone()`, answers `unavailable`, so no owner row can hold and no replay asserts an owner pass. Tamper-evident records are the planned later step. They are not tamper-proof: an agent with the owner's credentials could write a matching record.
+Owner rows go through one interface, `OwnerSource.verify`. Without `--owner-answers`, the adapter is `ownerNone()`, which answers `unavailable`, so no owner row can hold and no replay asserts an owner pass. With `--owner-answers FILE` (see "Owner answers" below), `owner-answers.ts` decides each row.
+
+## Owner answers (`--owner-answers`)
+
+`evaluate`, `amend` and `chain` take `--owner-answers <file>`. The file is written by `owner-answers` (`dot_local/bin/executable_owner-answers`, personal profile only), which copies fields from T3's store read-only and decides nothing. `owner-answers.ts` is the adapter and the only place that decides. `cli.ts` loads it lazily, only when the flag is passed. Without the flag nothing changes.
+
+File schema 1, exactly as the intent gives it:
+
+```
+{"schema":1,"answers":[{"ref":"t3:<runId>:<stepName>","choice":"approve","openedAt":"<utc>","answeredAt":"<utc>",
+  "answeredBy":"<name>","session":{"id":"<id>","deviceType":"mobile|desktop|<other>"} | null,
+  "ownerMessage":{"id":"<id>","createdBy":"user|agent","creationSource":"mobile|web|mcp|server","createdAt":"<utc>","text":"<text>"} | null}]}
+```
+
+An owner row holds if and only if `choice` is `approve` and one of these is true:
+
+1. **He answered the card himself.** `session` is present and `deviceType` is `mobile` or `desktop`.
+2. **He typed it in chat and Main relayed it.** `ownerMessage` is present, `createdBy` is `user`, `creationSource` is `mobile` or `web`, `createdAt` is after `openedAt` and before `answeredAt`, and the text contains "approve" (any case).
+
+Any other row is unverified, and the kernel reports `missing/owner-unverified`. Also unverified: an answer with `answeredBy` null (a pending-request answer records no actor and never counts, whatever else it carries); a row with a missing, wrong-typed or invalid time (only that row; the file still loads); and a repeated `ref`. Times compare as UTC instants, so `...18.123Z` sorts before `...18.5Z`. A file that is missing, not JSON, not schema 1, or has no `answers` list is a bad input (exit 2, `BAD-INPUT owner-answers-<reason>`). If the adapter cannot be loaded, the command exits 3 `EXECUTION-FAILURE owner-adapter-load`. An agent answer carries no session (0 of 1,200 in the store, 2026-12-16), and `createdBy=user` alone is not enough: 18 agent-written questions carry it with `creationSource=server`.
+
+The exporter (`owner-answers --store <statev2.sqlite> --out <file> [--since <utc>] [--ref <ref> ...]`) opens the store with `mode=ro` only. Exit 0 written, 1 store unreadable or its tables missing, 64 usage. Each call appends one JSON line to `OWNER_ANSWERS_LOG` (default `~/.local/state/agent-harness/owner-answers.jsonl`): `id`, `utc`, `action`, `duration_ms`, `outcome`, `rows`. Set `OWNER_ANSWERS_LOG` to a scratch path for hand proofs.
+
+`decision-answer send --owner-message <id>` puts the id of Michael's chat message into the answer as `ownerMessage`. T3 keeps the extra key with the answer. The first live Main relay that carries an id shows it in the store; until then this is read from T3's code, not seen on a live relay. Tamper-evident records are the planned later step. They are not tamper-proof: an agent with the owner's credentials could write a matching record.
 
 ## Replay r6 is tuned
 
@@ -49,10 +72,10 @@ Guard-log rows hold no session id. The r6 replay shows that a denial happened in
 ## Command line
 
 ```
-cli.ts evaluate --contract C.json --evidence E.json --target T.json
+cli.ts evaluate --contract C.json --evidence E.json --target T.json [--owner-answers A.json]
 cli.ts freeze   --contract C.json --sentences S.json
-cli.ts amend    --contract C.json --deltas D.json
-cli.ts chain    --contract C.json --digest <freeze sha256> --records R.json
+cli.ts amend    --contract C.json --deltas D.json [--owner-answers A.json]
+cli.ts chain    --contract C.json --digest <freeze sha256> --records R.json [--owner-answers A.json]
 cli.ts store init                  # first install only: creates the open-item store
 cli.ts store append < event.json   # one workflow transition on stdin
 cli.ts open --json                 # lists open items from the store

@@ -5,9 +5,11 @@
         Print the open decision cards, one numbered item each: key, question, recommendation, choices, links, runId and name.
         "Nothing is open." when there are none. With --has-key, say whether a card with that key is open.
         --exclude-run drops the card with that runId before numbering (open-items uses it for a card shown on its gate's line).
-    decision-answer send --run RUN --wait NAME --id ID --choice CHOICE [--reason-stdin]
+    decision-answer send --run RUN --wait NAME --id ID --choice CHOICE [--reason-stdin] [--owner-message ID]
         Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
-        and one trailing newline is dropped.
+        and one trailing newline is dropped. --owner-message is the id of Michael's own chat message that carries a relayed approval
+        (his messageId from t3_thread_read). It goes into the answer as "ownerMessage" and T3 keeps it with the answer, so the
+        obligation kernel can check who typed the approval and when. Pass it only for an approval he typed; never invent one.
 
 Exit codes: 0 ok (listed, open, or delivered), 1 cli-error or input-refused, 2 not-open (--has-key), 3 kept-not-delivered (T3 kept the
 answer: no run waits on that --wait name), 64 usage-error.
@@ -61,7 +63,7 @@ class Call:
             "id": uuid.uuid4().hex,
             "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "cmd": cmd, "action": None, "key": None, "run_id": None, "wait": None, "signal_id": None, "choice": None,
-            "has_reason": None, "t3_exit": None, "t3_reply": None,
+            "has_reason": None, "owner_message": None, "t3_exit": None, "t3_reply": None,
         }
 
     def finish(self, code, outcome):
@@ -96,6 +98,8 @@ def build_parser():
     for flag in ("--run", "--wait", "--id", "--choice"):
         send.add_argument(flag, required=True)
     send.add_argument("--reason-stdin", dest="reason_stdin", action="store_true", help="read the reason from stdin")
+    send.add_argument("--owner-message", dest="owner_message", default=None, metavar="ID",
+                      help="the id of Michael's chat message that relays this approval (kept in the answer)")
     return top
 
 
@@ -181,11 +185,13 @@ def first_line(text):
     return lines[0][:200] if lines else ""
 
 
-def signal_value(choice, reason):
-    """The JSON that `t3 workflow signal` takes: the choice, and the reason when one is given."""
+def signal_value(choice, reason, owner_message=None):
+    """The JSON that `t3 workflow signal` takes: the choice, the reason when one is given, and the owner message id when one is given."""
     value = {"choice": choice}
     if reason is not None:
         value["reason"] = reason
+    if owner_message is not None:
+        value["ownerMessage"] = owner_message
     return json.dumps(value, separators=(",", ":"))
 
 
@@ -230,10 +236,13 @@ def do_list(call, args):
 
 
 def do_send(call, args):
+    if args.owner_message is not None and not args.owner_message.strip():
+        return usage(call, "--owner-message needs the message id, not an empty value")
     reason = read_reason() if args.reason_stdin else None
-    call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None)
+    call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None,
+                    owner_message=args.owner_message)
     code, out, err = run_t3(["workflow", "signal", "--run", args.run, "--wait", args.wait, "--id", args.id,
-                             signal_value(args.choice, reason)])
+                             signal_value(args.choice, reason, args.owner_message)])
     call.rec["t3_exit"] = code
     if code != 0:
         print((err.strip() or "t3 workflow signal failed with exit %s." % code), file=sys.stderr)
