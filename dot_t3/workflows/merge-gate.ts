@@ -264,8 +264,9 @@ function recordHeadProblem(rec: unknown, prHead: string): RecordCheck | undefine
 // other value blocks in both modes. Until `obl` is on PATH the step fails closed as an execution failure, in both modes.
 const OBL_MODE_FILE = path.join(os.homedir(), ".config", "agent-harness", "obligations-mode");
 const OBL_LOG_FILE = process.env.OBL_LOG || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-harness", "obl.jsonl");
-const RECORD_TS = process.env.MERGE_GATE_RECORD_TS || path.join(os.homedir(), ".local", "share", "agent-harness", "obligation_kernel", "record.ts");
-const OBL_BIN = process.env.MERGE_GATE_OBL_BIN || "obl";
+// Read per run, so a test or an operator can point the step at other binaries.
+const recordTs = (): string => process.env.MERGE_GATE_RECORD_TS || path.join(os.homedir(), ".local", "share", "agent-harness", "obligation_kernel", "record.ts");
+const oblBin = (): string => process.env.MERGE_GATE_OBL_BIN || "obl";
 
 function runBin(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ code: number | null; out: string }> {
   return new Promise((resolve) => {
@@ -301,13 +302,13 @@ async function runObligations(prUrl: string, head: string, record: Record<string
     const recFile = path.join(dir, "record.json");
     fs.writeFileSync(recFile, JSON.stringify(record));
     const env = { ...process.env, OBL_STAGE: "merge-gate", ...(runId ? { OBL_RUN_ID: runId } : {}) };
-    const rec = await runBin(process.execPath, ["--experimental-strip-types", RECORD_TS, "--record", recFile, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
+    const rec = await runBin(process.execPath, ["--experimental-strip-types", recordTs(), "--record", recFile, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
     if (rec.code === null || rec.code >= 3) return decide("exec-failure", "obligations-record-exec-failure", "execution-failure", true);
     if (rec.code !== 0) return decide("record-refused", `obligations-record-${rec.code === 2 ? "no-worktree" : "refused"}`, "record-refused", enforce);
-    const obl = await runBin(OBL_BIN, ["evaluate", "--contract", path.join(out, "contract.json"), "--evidence", path.join(out, "evidence.json"),
+    const obl = await runBin(oblBin(), ["evaluate", "--contract", path.join(out, "contract.json"), "--evidence", path.join(out, "evidence.json"),
       "--target", path.join(out, "target.json"), "--owner-answers", path.join(out, "owner-answers.json")], { ...env, OBLIGATIONS_MODE: mode });
     const verdict = /^VERDICT (\S+)/m.exec(obl.out)?.[1];
-    if (obl.code !== 0 || !verdict) return decide("exec-failure", "obligations-exec-failure", "execution-failure", true);
+    if (obl.code === null || !verdict) return decide("exec-failure", "obligations-exec-failure", "execution-failure", true);
     appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, gate: enforce && verdict !== "holds" ? "blocked" : "continued" });
     if (verdict === "holds" || !enforce) return { ok: true, block: "", detail: `obligations ${verdict}` };
     return { ok: false, block: `obligations-${verdict}`, detail: `obligations ${verdict}: ${obl.out.trim().slice(-300)}` };
