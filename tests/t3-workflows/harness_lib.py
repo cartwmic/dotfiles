@@ -518,7 +518,19 @@ function squashCommit(base, tree = 'c'.repeat(40)) {
 // change on each side so the gate compares the diffs with git patch-id.
 function graphReply(st, a, route) {
   if (a.includes('-X')) return;
-  if (route.endsWith('/git/ref/heads/main')) return JSON.stringify(st.destinationRef);
+  const ref = /\/git\/ref\/heads\/(.+)$/.exec(route);
+  if (ref) {
+    const branch = ref[1];
+    if ((st.pr.state === 'MERGED' || (st.posts || []).some((p) => p.kind === 'merge')) && branch === 'main') {
+      return JSON.stringify(st.destinationRef);
+    }
+    if (st.baseRef !== undefined) {
+      if (st.baseRef === null || st.baseRef === 'error') return undefined;
+      if (typeof st.baseRef === 'string') return JSON.stringify({ ref: 'refs/heads/' + branch, object: { type: 'commit', sha: st.baseRef } });
+      return JSON.stringify(st.baseRef);
+    }
+    return JSON.stringify({ ref: 'refs/heads/' + branch, object: { type: 'commit', sha: st.pr.baseRefOid } });
+  }
   const commit = st.mergeCommit;
   if (!commit) return;
   if (st.mergeAttempts.at(-1)?.merge_method === 'rebase') {

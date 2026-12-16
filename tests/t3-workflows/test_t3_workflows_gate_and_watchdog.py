@@ -255,6 +255,14 @@ const moved = await gate();
 same([moved.merged, moved.outcome], [false, 'blocked: head-moved'], 'a push after the pass blocks the merge');
 same(mergeList(), [], 'the moved head was not merged');
 resetGh();
+// dotfiles#1964: stale baseRefOid still matches the reviewed base while live git/ref/heads/main has moved -> ends base-moved with no merge call
+setGh({ pr: { baseRefOid: 'b'.repeat(40) }, baseRef: 'f'.repeat(40) });
+const baseMoved = await gate();
+same([baseMoved.merged, baseMoved.outcome], [false, 'blocked: base-moved'], 'a moved live main tip blocks before merge even when pr baseRefOid is stale');
+same(ghState().mergeAttempts.length, 0, 'no merge request sent when live main moved');
+same(mergeList(), [], 'the stale-base PR was not merged');
+same(statusPosts().slice(-1).map((x) => [x.state, x.description.startsWith('base-moved')]), [['failure', true]], 'the failure status names base-moved');
+resetGh();
 // a PR that is no longer open gets no status; an unreadable PR gets none either, and neither merges
 setGh({ pr: { state: 'CLOSED' } });
 const closed = await gate();
