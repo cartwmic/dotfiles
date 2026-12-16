@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "One row per durable agent (a thread or a pod): host, brain, triggers with schedule and approval row, seat, owner repo. Checked by scripts/check-agents-register.py against stewards.ts, schedule-approvals.yaml, seats.json, the coordinator lead types and the homelab k8s steward directories (pinned copies in tests/agents-register/pinned-sources.json; AGENTS_REGISTER_LIVE=1 checks the real repos). keeper:<type>/<schedule id> is the lead-type-file identity, not the live job id (ids are lead-<ledger id>-<schedule id>). The register records; it changes no schedule or approval row.",
+  "note": "One row per durable agent (a thread or a pod): host, brain, triggers with schedule and approval row, seat, owner repo, and (for Kubernetes stewards) workload. Checked by scripts/check-agents-register.py against stewards.ts, schedule-approvals.yaml, seats.json, the coordinator lead types and the homelab k8s steward manifests (pinned copies in tests/agents-register/pinned-sources.json; AGENTS_REGISTER_LIVE=1 checks the real repos). keeper:<type>/<schedule id> is the lead-type-file identity, not the live job id (ids are lead-<ledger id>-<schedule id>). The register records; it changes no schedule or approval row.",
   "agents": [
     {
       "name": "steward-x-list",
@@ -267,6 +267,11 @@
       "brain": "pod:budget-steward",
       "seat": "lead",
       "owner_repo": "cartwmic/budget-steward",
+      "workload": {
+        "namespace": "budget-steward",
+        "kind": "deployment",
+        "name": "budget-steward"
+      },
       "triggers": [
         {
           "trigger": "shim:budget-steward",
@@ -298,10 +303,15 @@
       "brain": "pod:homelab-steward",
       "seat": "lead",
       "owner_repo": "cartwmic/cartwmic-homelab-v2",
+      "workload": {
+        "namespace": "homelab-steward",
+        "kind": "deployment",
+        "name": "homelab-steward"
+      },
       "triggers": [
         {
           "trigger": "shim:homelab-steward",
-          "schedule": "event: Alertmanager alerts and #alerts messages",
+          "schedule": "event: Alertmanager alerts",
           "approval_row": "none",
           "note": "event-driven, no schedule."
         }
@@ -332,6 +342,11 @@
       "brain": "pod:spotify-steward",
       "seat": "lead",
       "owner_repo": "cartwmic/cartwmic-homelab-v2",
+      "workload": {
+        "namespace": "spotify-steward",
+        "kind": "deployment",
+        "name": "agent-pod"
+      },
       "triggers": [
         {
           "trigger": "shim:spotify-steward",
@@ -348,6 +363,11 @@
       "brain": "thread:homelab-chat",
       "seat": "homelab-chat",
       "owner_repo": "cartwmic/cartwmic-homelab-v2",
+      "workload": {
+        "namespace": "media-steward",
+        "kind": "statefulset",
+        "name": "media-steward-bridge"
+      },
       "triggers": [
         {
           "trigger": "bridge:media-steward",

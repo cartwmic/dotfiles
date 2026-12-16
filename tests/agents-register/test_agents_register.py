@@ -53,7 +53,7 @@ class Case(unittest.TestCase):
     def agent(self, name):
         return next(a for a in self.reg["agents"] if a["name"] == name)
 
-    def cli(self, *, reg=None, pinned=None, ts=None, approvals=None, k8s=None, leads=None, threads=None):
+    def cli(self, *, reg=None, pinned=None, ts=None, approvals=None, k8s=None, leads=None, threads=None, retired_hook=None):
         """Run the real CLI on temp copies; returns (exit code, output)."""
         argv = [sys.executable, "-I", str(SCRIPT)]
         files = {"register": (reg if reg is not None else self.reg), "pinned": (pinned if pinned is not None else self.pinned)}
@@ -69,6 +69,10 @@ class Case(unittest.TestCase):
         for flag, val in (("k8s-dir", k8s), ("leads-dir", leads), ("threads-file", threads)):
             if val is not None:
                 argv += [f"--{flag}", str(val)]
+        if retired_hook is True:
+            argv.append("--check-retired-hook")
+        elif retired_hook is not None:
+            argv += ["--check-retired-hook", str(retired_hook)]
         return self.run_cli(argv[3:])
 
     def run_cli(self, args, real=False):
@@ -122,7 +126,6 @@ class TestClean(Case):
     APPROVALS_SAMPLE = 'version: 1\nschedules:\n  # a comment\n  one-row:\n    kind: t3-workflow\n    schedule: "daily 06:00"\n  two_row:\n    kind: systemd\n    enabled: true\nother:\n  not-a-row:\n'
     STEWARDS_SAMPLE = (
         'const STEWARDS: StewardSpec[] = [\n  {\n    name: "a-one",\n    threadKey: "a-key",\n  },\n  {\n    name: "b-two",\n    // a comment between name and threadKey\n    threadKey: "b-key",\n  },\n];\n'
-        'const K8S_STEWARDS: K8sStewardSpec[] = [\n  { name: "x-steward", namespace: "x-ns", kind: "deployment", workload: "x" },\n];\n'
     )
 
     def test_approvals_parser(self):
@@ -133,9 +136,26 @@ class TestClean(Case):
         self.assertEqual(checker.parse_stewards(self.STEWARDS_SAMPLE), [("a-one", "a-key"), ("b-two", "b-key")])
         self.assertTrue(checker.parse_stewards(STEWARDS_TS.read_text()))
 
-    def test_k8s_stewards_parser(self):
-        self.assertEqual(checker.parse_k8s_stewards(self.STEWARDS_SAMPLE), [("x-steward", "x-ns")])
-        self.assertTrue(checker.parse_k8s_stewards(STEWARDS_TS.read_text()))
+    def test_k8s_workloads_parser(self):
+        k8s = self.tmp / "k8s-parse"
+        (k8s / "agent-own-pod" / "base").mkdir(parents=True)
+        (k8s / "agent-own-pod" / "base" / "kustomization.yaml").write_text("resources:\n  - ./deployment.yaml\n")
+        (k8s / "agent-own-pod" / "base" / "deployment.yaml").write_text("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: agent-pod\n")
+        (k8s / "alpha-steward").mkdir()
+        (k8s / "alpha-steward" / "kustomization.yaml").write_text(
+            "namespace: alpha-steward\nresources:\n  - ../agent-own-pod/base\npatches:\n  - target: {kind: Deployment, name: agent-pod}\n    patch: |-\n      - {op: replace, path: /metadata/name, value: alpha-steward}\n"
+        )
+        (k8s / "beta-steward").mkdir()
+        (k8s / "beta-steward" / "statefulset.yaml").write_text("apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: beta-bridge\n  namespace: beta-steward\n")
+        (k8s / "steward-shim").mkdir()
+        got = checker.tree_k8s_workloads(k8s, excluded_dirs={"steward-shim"})
+        self.assertEqual(
+            got,
+            {
+                "alpha-steward": {"namespace": "alpha-steward", "kind": "deployment", "name": "alpha-steward"},
+                "beta-steward": {"namespace": "beta-steward", "kind": "statefulset", "name": "beta-bridge"},
+            },
+        )
 
     def test_empty_stewards_ts_is_bad_input(self):
         self.bad_input(ts="")
@@ -154,6 +174,18 @@ class TestClean(Case):
         code, _ = self.run_cli(["--register", str(self.tmp / "nope.json")])
         self.assertEqual(code, 2)
 
+    def test_unreadable_json_register_is_bad_input(self):
+        bad = self.tmp / "bad-agents.json"
+        bad.write_text("{not-json")
+        code, out = self.run_cli(["--register", str(bad)])
+        self.assertEqual(code, 2, out)
+        self.assertIn("not valid JSON", out)
+
+    def test_homelab_trigger_does_not_name_alerts_channel(self):
+        sched = self.agent("homelab-steward")["triggers"][0]["schedule"]
+        self.assertEqual(sched, "event: Alertmanager alerts")
+        self.assertNotIn("#alerts", sched)
+
     def test_measure_every_steward_is_in_the_register(self):
         """Derived from the real stewards.ts, schedule-approvals.yaml and pinned trees, so adding or retiring a steward needs no edit here."""
         ts = STEWARDS_TS.read_text()
@@ -163,8 +195,9 @@ class TestClean(Case):
             self.assertIn("workflow:" + name, triggers)
             row = next(a for a in self.reg["agents"] if any(t["trigger"] == "workflow:" + name for t in a["triggers"]))
             self.assertEqual(row["brain"], "thread:" + key, name)
-        for _, ns in checker.parse_k8s_stewards(ts):
-            self.assertTrue("own-pod:" + ns in hosts or "bridge:" + ns in triggers or "shim:" + ns in triggers, ns)
+        by_wl_ns = {a["workload"]["namespace"]: a["workload"] for a in self.reg["agents"] if "workload" in a}
+        for d, wl in self.pinned["k8s_workloads"].items():
+            self.assertEqual(by_wl_ns.get(wl["namespace"]), wl, d)
         excluded = {e["id"] for e in self.reg["not_agents"] if e["kind"] == "k8s-dir"}
         for d in self.pinned["k8s_steward_dirs"]:
             self.assertTrue("own-pod:" + d in hosts or "bridge:" + d in triggers or "shim:" + d in triggers or d in excluded, d)
@@ -297,6 +330,30 @@ class TestShape(Case):
         self.reg["not_agents"].append({"kind": "k8s-dir", "id": ["x"], "reason": "x"})
         self.fails("needs kind")
 
+    def test_missing_workload_on_k8s_steward(self):
+        for name in ("budget-steward", "media-steward"):
+            reg = copy.deepcopy(self.reg)
+            del next(a for a in reg["agents"] if a["name"] == name)["workload"]
+            self.fails(f"agents[{name}].workload: missing", reg=reg)
+
+    def test_duplicate_workload_and_namespace(self):
+        self.agent("spotify-steward")["workload"] = copy.deepcopy(self.agent("budget-steward")["workload"])
+        self.fails("agents[spotify-steward].workload.namespace: duplicate of budget-steward")
+        self.fails("agents[spotify-steward].workload: duplicate of budget-steward")
+
+    def test_bad_workload_kind_name_and_namespace(self):
+        reg = copy.deepcopy(self.reg)
+        next(a for a in reg["agents"] if a["name"] == "budget-steward")["workload"]["kind"] = "daemonset"
+        self.fails("agents[budget-steward].workload.kind: must be one of deployment, statefulset", reg=reg)
+
+        reg = copy.deepcopy(self.reg)
+        next(a for a in reg["agents"] if a["name"] == "budget-steward")["workload"]["name"] = "Bad_Name"
+        self.fails("agents[budget-steward].workload.name: 'Bad_Name' is not a valid k8s DNS label", reg=reg)
+
+        reg = copy.deepcopy(self.reg)
+        next(a for a in reg["agents"] if a["name"] == "budget-steward")["workload"]["namespace"] = "other-ns"
+        self.fails("agents[budget-steward].workload.namespace: 'other-ns' differs from host own-pod:budget-steward", reg=reg)
+
 
 class TestCoverage(Case):
     def test_a_spec_removed_from_the_register(self):
@@ -314,12 +371,13 @@ class TestCoverage(Case):
         self.agent("steward-retro")["triggers"].append({"trigger": "workflow:steward-ghost", "schedule": "daily 01:00", "approval_row": "steward-retro"})
         self.fails("workflow:steward-ghost is not a spec in stewards.ts")
 
-    def test_a_k8s_steward_namespace_missing(self):
-        text = STEWARDS_TS.read_text()
-        marker = "const K8S_STEWARDS: K8sStewardSpec[] = [\n"
-        self.assertIn(marker, text)
-        text = text.replace(marker, marker + '  { name: "x-steward", namespace: "x-steward", kind: "deployment", workload: "x" },\n', 1)
-        self.fails("K8S_STEWARDS x-steward (namespace x-steward)", ts=text)
+    def test_a_pinned_k8s_workload_mismatch(self):
+        self.pinned["k8s_workloads"]["spotify-steward"]["name"] = "other-pod"
+        self.fails("agents[spotify-steward].workload: expected deployment other-pod from k8s/spotify-steward, got deployment agent-pod")
+
+    def test_an_extra_workload_on_non_k8s_row(self):
+        self.agent("steward-retro")["workload"] = {"namespace": "steward-retro", "kind": "deployment", "name": "retro"}
+        self.fails("agents[steward-retro].workload: namespace 'steward-retro' has no matching k8s manifest workload")
 
     def test_an_approvals_row_left_unlisted(self):
         text = APPROVALS.read_text() + '  brand-new-agent:\n    kind: t3-workflow\n    schedule: "daily 01:00"\n    enabled: true\n'
@@ -533,8 +591,17 @@ class TestLiveTrees(Case):
         k8s, leads = self.tmp / "t" / "k8s", self.tmp / "t" / "leads"
         k8s.mkdir(parents=True)
         leads.mkdir(parents=True)
+        base = k8s / "agent-own-pod" / "base"
+        base.mkdir(parents=True)
+        (base / "kustomization.yaml").write_text("resources:\n  - ./deployment.yaml\n")
+        (base / "deployment.yaml").write_text("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: agent-pod\n")
         for d in self.pinned["k8s_steward_dirs"]:
             (k8s / d).mkdir(exist_ok=True)
+        (k8s / "media-steward" / "kustomization.yaml").write_text("resources:\n  - ./statefulset.yaml\n")
+        (k8s / "media-steward" / "statefulset.yaml").write_text("apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: media-steward-bridge\n  namespace: media-steward\n")
+        for d, renamed in (("budget-steward", "budget-steward"), ("homelab-steward", "homelab-steward"), ("spotify-steward", None)):
+            patch = f"patches:\n  - target: {{kind: Deployment, name: agent-pod}}\n    patch: |-\n      - {{op: replace, path: /metadata/name, value: {renamed}}}\n" if renamed else ""
+            (k8s / d / "kustomization.yaml").write_text(f"namespace: {d}\nresources:\n  - ../agent-own-pod/base\n{patch}")
         for t, ids in self.pinned["lead_types"].items():
             (leads / f"{t}.json").write_text(json.dumps({"type": t, "schedules": [{"id": i} for i in ids]}))
         by_file = {}
@@ -585,12 +652,59 @@ class TestLiveTrees(Case):
     def test_a_k8s_dir_in_the_tree_with_no_row(self):
         k8s, leads = self.trees()
         (k8s / "x-steward").mkdir()
+        (k8s / "x-steward" / "deployment.yaml").write_text("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x-steward\n  namespace: x-steward\n")
         self.fails("k8s/x-steward: no row has host own-pod:x-steward", k8s=k8s, leads=leads)
+
+    def test_a_renamed_deployment_in_the_tree(self):
+        k8s, leads = self.trees()
+        f = k8s / "homelab-steward" / "kustomization.yaml"
+        f.write_text(f.read_text().replace("value: homelab-steward", "value: homelab-renamed"))
+        self.fails("agents[homelab-steward].workload: expected deployment homelab-renamed from k8s/homelab-steward, got deployment homelab-steward", k8s=k8s, leads=leads)
+
+    def test_a_removed_statefulset_in_the_tree(self):
+        k8s, leads = self.trees()
+        (k8s / "media-steward" / "statefulset.yaml").unlink()
+        (k8s / "media-steward" / "kustomization.yaml").write_text("resources: []\n")
+        self.fails("k8s/media-steward: no Deployment or StatefulSet workload found in manifests", k8s=k8s, leads=leads)
+
+    def test_a_changed_kind_in_the_tree(self):
+        k8s, leads = self.trees()
+        f = k8s / "media-steward" / "statefulset.yaml"
+        f.write_text(f.read_text().replace("kind: StatefulSet", "kind: Deployment"))
+        self.fails("agents[media-steward].workload: expected deployment media-steward-bridge from k8s/media-steward, got statefulset media-steward-bridge", k8s=k8s, leads=leads)
 
     def test_a_lead_type_in_the_tree_with_no_row(self):
         k8s, leads = self.trees()
         (leads / "new-type.json").write_text(json.dumps({"type": "new-type", "schedules": []}))
         self.fails("coordinator lead type new-type", k8s=k8s, leads=leads)
+
+
+class TestRetiredHook(Case):
+    def test_live_hook_fails_retired_permissions_check(self):
+        code, out = self.cli(retired_hook=True)
+        self.assertEqual(code, 1, out)
+        for label, _ in checker.RETIRED_HOOK_CASES:
+            self.assertIn(f"retired hook ({label}): expected exit 2 (denied), got 0", out)
+        (rec,) = self.log_lines()
+        self.assertEqual((rec["outcome"], rec["exit"], rec["retired_hook_checked"]), ("failed", 1, True))
+
+    def test_cleaned_hook_fixture_passes_retired_permissions_check(self):
+        hook = self.tmp / "cleaned_hook.py"
+        hook.write_text(
+            "import json, sys\n"
+            "p = json.load(sys.stdin)\n"
+            "cmd = (p.get('tool_input') or {}).get('command', '')\n"
+            "if p.get('tool_name') == 'Bash' and ('coordinator ' in cmd or 'approve-schedule' in cmd):\n"
+            "    sys.exit(2)\n"
+            "sys.exit(0)\n"
+        )
+        code, out = self.cli(retired_hook=hook)
+        self.assertEqual(code, 0, out)
+        (rec,) = self.log_lines()
+        self.assertEqual((rec["outcome"], rec["exit"], rec["retired_hook_checked"]), ("ok", 0, True))
+
+    def test_missing_retired_hook_is_bad_input(self):
+        self.bad_input(retired_hook=self.tmp / "nope.py")
 
 
 @unittest.skipUnless(LIVE, "set AGENTS_REGISTER_LIVE=1 to check the real homelab and coordinator repos")

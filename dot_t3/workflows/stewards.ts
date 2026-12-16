@@ -12,6 +12,8 @@ import { runCommand as runIntentCommand } from "../../.local/share/agent-harness
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { gateSendsOn, processOpenItems, trackGates } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
+import { loadK8sStewards, stewardState } from "../../.local/share/agent-harness/workflow_clients/k8s-stewards.ts";
+import type { K8sStewardSpec, StewardState } from "../../.local/share/agent-harness/workflow_clients/k8s-stewards.ts";
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -1215,6 +1217,7 @@ function watchdogPaths() {
     kubectlBin: process.env.WATCHDOG_KUBECTL_BIN || "kubectl",
     opBin: process.env.WATCHDOG_OP_BIN || "op",
     oblBin: process.env.WATCHDOG_OBL_BIN || "obl",
+    agentsRegister: process.env.WATCHDOG_AGENTS_REGISTER || path.join(os.homedir(), ".local/share/agent-harness/agents.json"),
     // Open items (S1): the shared file, and two test seams for T3's paused-run list and decision-card list (a file instead of `t3 workflow ... --json`).
     openItemsPath: path.join(path.dirname(LOG_PATH), "open-items.json"),
     t3PausedListFile: process.env.WATCHDOG_T3_PAUSED_LIST_FILE || "",
@@ -1915,62 +1918,12 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
   }
 }
 
-// Check (b): the four Kubernetes Discord stewards, read with the view-only kubeconfig. The kubeconfig is fetched at tick time into a 0600 file in a private folder, deleted afterwards, and never logged
+// Check (b): the Kubernetes Discord stewards listed in agents.json, read with the view-only kubeconfig. The kubeconfig is fetched at tick time into a 0600 file in a private folder, deleted afterwards, and never logged
 // (a failure is logged by its exit code only). Where kubectl or op is absent the check is skipped quietly: the op shim that stands in on a host without 1Password exits 127, which also counts as absent.
-interface K8sStewardSpec { name: string; namespace: string; kind: "deployment" | "statefulset"; workload: string }
-const K8S_STEWARDS: K8sStewardSpec[] = [
-  { name: "media-steward", namespace: "media-steward", kind: "statefulset", workload: "media-steward-bridge" },
-  { name: "homelab-steward", namespace: "homelab-steward", kind: "deployment", workload: "homelab-steward" },
-  { name: "budget-steward", namespace: "budget-steward", kind: "deployment", workload: "budget-steward" },
-  { name: "spotify-steward", namespace: "spotify-steward", kind: "deployment", workload: "agent-pod" },
-];
 const KUBECONFIG_REF = "op://developer/homelab-bot/kubeconfig";
 const K8S_TIMEOUT_MS = 30_000;
-// A pod younger than this is mid-rollout: its readiness is not judged yet, and the steward's alerts stay as they were. A restart storm is a crash-looping container, or 3 or more restarts with the last one inside the window.
-const K8S_ROLLOUT_MS = 5 * 60_000;
-const K8S_STORM_RESTARTS = 3;
-const K8S_STORM_WINDOW_MS = 30 * 60_000;
 
-interface StewardState { line: string; faults: Map<string, string>; rolling: boolean; unread: boolean }
-
-// One steward's state from `kubectl get <workload>,pods -o json` for its namespace. The pods are the ones the workload's own selector picks, so a backup Job's pod in the same namespace is left out.
-function stewardState(spec: K8sStewardSpec, json: unknown, now: number): StewardState {
-  const faults = new Map<string, string>();
-  const items = Array.isArray((json as { items?: unknown })?.items) ? ((json as { items: Record<string, any>[] }).items) : [];
-  const wl = items.find((i) => String(i.kind ?? "").toLowerCase() === spec.kind && i.metadata?.name === spec.workload);
-  if (!wl) {
-    faults.set(`${spec.name}|missing`, `${spec.name}: ${spec.kind} ${spec.workload} is not in namespace ${spec.namespace}`);
-    return { line: `${spec.name}=missing`, faults, rolling: false, unread: false };
-  }
-  const desired = Number(wl.spec?.replicas ?? 1);
-  const ready = Number(wl.status?.readyReplicas ?? 0);
-  const wanted: Record<string, string> = wl.spec?.selector?.matchLabels ?? {};
-  const pods = items.filter((i) => i.kind === "Pod" && Object.entries(wanted).every(([k, v]) => i.metadata?.labels?.[k] === v));
-  const age = (p: Record<string, any>) => now - Date.parse(String(p.metadata?.creationTimestamp ?? ""));
-  const rolling = pods.some((p) => age(p) < K8S_ROLLOUT_MS);
-  let restarts = 0;
-  let storm = "";
-  const notReady: string[] = [];
-  for (const p of pods) {
-    const cs: Record<string, any>[] = p.status?.containerStatuses ?? [];
-    const readyCond = (p.status?.conditions ?? []).find((c: Record<string, any>) => c.type === "Ready")?.status === "True";
-    if (!rolling && (p.status?.phase !== "Running" || !readyCond || cs.some((c) => !c.ready))) notReady.push(`${p.metadata?.name} is ${p.status?.phase ?? "unknown"}${readyCond ? "" : ", not Ready"}`);
-    for (const c of cs) {
-      restarts += Number(c.restartCount ?? 0);
-      const last = Date.parse(String(c.lastState?.terminated?.finishedAt ?? ""));
-      if (c.state?.waiting?.reason === "CrashLoopBackOff" || (Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
-    }
-  }
-  if (!rolling) {
-    if (ready === 0) faults.set(`${spec.name}|zero-ready`, `${spec.name}: 0 of ${desired} replicas ready`);
-    else if (ready < desired) faults.set(`${spec.name}|short`, `${spec.name}: ${ready} of ${desired} replicas ready`);
-    if (notReady.length > 0) faults.set(`${spec.name}|pod`, `${spec.name}: ${notReady.join("; ")}`);
-  }
-  if (storm) faults.set(`${spec.name}|restarts`, `${spec.name}: restart storm, ${storm}`);
-  return { line: `${spec.name}=${ready}/${desired} ${rolling ? "rolling-out" : faults.size > 0 ? "FAULT" : "ok"} pods=${pods.length} restarts=${restarts}`, faults, rolling, unread: false };
-}
-
-async function scanStewards(opBin: string, kubectlBin: string, alerted: Alerted, found: Candidates, now: number): Promise<string> {
+async function scanStewards(opBin: string, kubectlBin: string, registerPath: string, alerted: Alerted, found: Candidates, now: number): Promise<string> {
   const kubectl = findOnPath(kubectlBin);
   const op = findOnPath(opBin);
   if (!kubectl || !op) return `skipped: no ${!kubectl ? "kubectl" : "op"} on this host`;
@@ -1984,7 +1937,13 @@ async function scanStewards(opBin: string, kubectlBin: string, alerted: Alerted,
     }
     return `unreadable: ${why}; ${lines.join("; ")}`;
   };
-  const unknownLines = K8S_STEWARDS.map((s) => `${s.name}=unknown`);
+  let specs: K8sStewardSpec[];
+  try {
+    specs = loadK8sStewards(registerPath);
+  } catch (err) {
+    return cluster(String((err as Error).message ?? err).split("\n")[0].slice(0, 120), ["register=unreadable"]);
+  }
+  const unknownLines = specs.map((s) => `${s.name}=unknown`);
   let dir = "";
   try {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "watchdog-kube-"));
@@ -1994,7 +1953,7 @@ async function scanStewards(opBin: string, kubectlBin: string, alerted: Alerted,
     if (got.code !== 0 || !got.stdout.trim()) return cluster(`op read exited ${got.code}`, unknownLines);
     fs.writeFileSync(file, got.stdout, { mode: 0o600 });
     const states = await Promise.all(
-      K8S_STEWARDS.map(async (spec): Promise<StewardState> => {
+      specs.map(async (spec): Promise<StewardState> => {
         const r = await runCommandResult(kubectl, ["--kubeconfig", file, "--request-timeout=20s", "-n", spec.namespace, "get", `${spec.kind},pods`, "-o", "json"], { timeout: K8S_TIMEOUT_MS, env });
         const unread = { line: `${spec.name}=unknown`, faults: new Map<string, string>(), rolling: false, unread: true };
         if (r.code !== 0) return unread;
@@ -2006,10 +1965,10 @@ async function scanStewards(opBin: string, kubectlBin: string, alerted: Alerted,
       }),
     );
     const lines = states.map((s) => s.line);
-    const unreadNames = K8S_STEWARDS.filter((_, i) => states[i].unread).map((s) => s.name);
+    const unreadNames = specs.filter((_, i) => states[i].unread).map((s) => s.name);
     // The faults of a steward that could not be read, or is mid-rollout, are left as they were: only a steward read cleanly can clear or raise its own.
     const current = new Map<string, string>();
-    K8S_STEWARDS.forEach((spec, i) => {
+    specs.forEach((spec, i) => {
       const settled = !states[i].unread && !states[i].rolling;
       if (settled) for (const [k, d] of states[i].faults) current.set(k, d);
       else for (const [k, d] of Object.entries(alerted.stewards)) if (k.startsWith(`${spec.name}|`)) current.set(k, d);
@@ -3663,9 +3622,9 @@ async function scanCandidatesBody(now: number): Promise<Candidates> {
   if (watchdogCheckOff("STEWARD_WATCHDOG_THREADS")) found.threadsInfo = "off";
   else found.threadsInfo = await scanThreads(p.t3Db, p.sqliteBin, alerted, found).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
-  // 9. the four Kubernetes Discord stewards
+  // 9. the Kubernetes Discord stewards listed in agents.json
   if (watchdogCheckOff("STEWARD_WATCHDOG_K8S")) found.stewardsInfo = "off";
-  else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
+  else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, p.agentsRegister, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. quiet threads (model-free: the judge step asks the model about the new ones)
   await collectQuiet(now, p.t3Db, p.sqliteBin, p.ledgerBin, alerted, found, ownerWaits).catch((err) => {

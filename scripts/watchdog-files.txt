@@ -5,12 +5,13 @@
 ^dot_t3/workflows/[a-z-]+\.ts$
 ^dot_local/share/agent-harness/agent_check/intent-check\.ts$
 ^dot_local/share/agent-harness/seats/load-(bars|seat-models)\.ts$
-^dot_local/share/agent-harness/workflow_clients/(ask-owner|plane-item|plane-lifecycle|review-acceptance|review-jobs|schedule-approval|stage-limits|stalled-items|suite-proof|vouch-lineage|vouch-sign-off)\.ts$
+^dot_local/share/agent-harness/workflow_clients/(ask-owner|k8s-stewards|plane-item|plane-lifecycle|review-acceptance|review-jobs|schedule-approval|stage-limits|stalled-items|suite-proof|vouch-lineage|vouch-sign-off)\.ts$
 ^dot_local/share/agent-harness/workflow_clients/gate-movers\.json$
 # The obligation kernel the workflows call:
 ^dot_local/bin/executable_obl$
 ^dot_local/share/agent-harness/obligation_kernel/(cli|kernel|owner-answers|validate)\.ts$
 # Data the scenario loads:
+^dot_local/share/agent-harness/agents\.json$
 ^dot_config/private_agent-harness/schedule-approvals\.yaml$
 ^tests/seat-models/fixtures/seat-models\.json$
 # A script the harness runs as a program (replay-db builds the scenario's scratch database):
