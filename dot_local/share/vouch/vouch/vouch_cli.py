@@ -193,6 +193,16 @@ def _note(call: Call, path: str, fp: str = "", **more: Any) -> None:
     call.stats.update({"name": d.name_of(path), "fp": fp[:12], **more})
 
 
+def _file_fp(path: str) -> str:
+    """The file's SHA-256 for a log line, or "" when the file cannot be read. A plain open, not the ports: a refusal can come before the
+    file is read, and an unreadable file must still log its refusal rather than an error."""
+    try:
+        with open(path, "rb") as fh:
+            return d.fingerprint(fh.read())
+    except OSError:
+        return ""
+
+
 def cmd_add(call: Call) -> int:
     path = _one_file("add", call.positionals)
     if "by" not in call.values:
@@ -316,7 +326,7 @@ def cmd_waive(call: Call) -> int:
     try:
         record = u.waive_file(_ports(call, path), path, call.values["by"], call.values["decision"], call.values["reason"])
     except d.WaiveRefused as error:
-        _note(call, path, outcome="refused", why=error.why)
+        _note(call, path, _file_fp(path), outcome="refused", why=error.why)
         return call.stop(str(error), 1, waive_next(call.typed()))
     _note(call, path, record["fp"], outcome="waived", decision=record["decision"])
     call.out(f"{path}: waived at level {d.SIGN_OFF_LEVEL} by owner (decision {record['decision']}); verify still lists the failed checks")

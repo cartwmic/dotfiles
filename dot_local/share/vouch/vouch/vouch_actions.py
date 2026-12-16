@@ -243,6 +243,14 @@ def affirmed(row: AskRow, sha: str) -> bool:
     return any(sha in text and _first_key(head) in AFFIRMATIVE_KEYS for head, text in _choices(row))
 
 
+def other_affirmed(row: AskRow) -> bool:
+    """True when the owner's Other text, if he typed any, starts with a word in AFFIRMATIVE_KEYS. Whitespace-only Other text is no Other text.
+    A stricter rule than negative_answer: "Actually, keep it blocked" and "I waive it" both fail it, so an Other answer must itself say yes."""
+    if not _filled(row.answer_other):
+        return True
+    return _first_key(row.answer_other) in AFFIRMATIVE_KEYS
+
+
 def _ask_or_none(ports: Ports, decision: str) -> Optional[AskRow]:
     """The ask from the ledger. An unreadable ledger, or no ledger port, raises LedgerError: the caller fails closed."""
     if ports.ledger is None:
@@ -288,6 +296,8 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
         raise WaiveRefused(f"{path}: ask {decision.strip()} does not name this file's SHA-256 ({fp}) in the owner's answer; the option he picks, or his own words, must name it", "sha-not-named")
     if not affirmed(row, fp):
         raise WaiveRefused(f"{path}: the owner's answer to ask {decision.strip()} that names this file's SHA-256 does not start with one of: {', '.join(AFFIRMATIVE_KEYS)}", "not-affirmative")
+    if not other_affirmed(row):
+        raise WaiveRefused(f"{path}: the owner's Other text in ask {decision.strip()} does not start with one of: {', '.join(AFFIRMATIVE_KEYS)}", "other-not-affirmative")
     record: Record = {"t": "waive", "fp": fp, "decision": decision.strip(), "reason": reason.strip(), "answer_sha": answer_sha(row),
                       "by": "owner", "at": ports.clock.now()}
     ports.store.append(record)
@@ -310,7 +320,7 @@ def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], f
         row = _ask_or_none(ports, str(waive.get("decision", "")))
     except LedgerError:
         return None
-    if row is None or owner_answer_fault(row) is not None or negative_answer(row) or not affirmed(row, fp):
+    if row is None or owner_answer_fault(row) is not None or negative_answer(row) or not affirmed(row, fp) or not other_affirmed(row):
         return None
     return waive if answer_sha(row) == waive.get("answer_sha") else None
 
