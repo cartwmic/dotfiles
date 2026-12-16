@@ -505,7 +505,7 @@ const ghDir = path.join(tmpRoot, 'gh-bin');
 fs.mkdirSync(ghDir);
 const ghStatePath = path.join(tmpRoot, 'gh-state.json');
 const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
-const HEAD = 'a'.repeat(40);
+const HEAD = process.env.HARNESS_HEAD || 'a'.repeat(40); // a real commit when the real obligation chain runs (test_obligation_gate_journey.py)
 // the gate fails closed on a PR with no check at all, so a PR that should merge has one clean check
 const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 // the same-run pair the budget repo requires (AGENT-323): one successful full-suite `tests` and `ci-time-budget` from run 1
@@ -658,7 +658,7 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const rec = cleanGateInput({ schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS ok' }],
+  const rec = cleanGateInput({ schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, diffCut: false, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, diffCut: false, text: 'VERDICT: PASS ok' }],
     checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', liveRequirements: [] }, over);
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;

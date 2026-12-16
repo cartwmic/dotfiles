@@ -144,7 +144,8 @@ def proof_receipt(tmp, cmd, skip_parser="unittest-counted"):
     return out.returncode == 0, json.loads(line[len("OBL-RECEIPT "):])
 
 
-class RealChain(unittest.TestCase):
+class ChainFixture(unittest.TestCase):
+    # A scratch PR head in a real git repo, its suite receipts and pair, and a scratch store and bin dir. No tests here.
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
@@ -239,6 +240,7 @@ class RealChain(unittest.TestCase):
         self.assertNotIn("VERDICT holds", obl.stdout)
         self.assertIn(f"causes={cause}", obl.stdout)
 
+class RealChain(ChainFixture):
     def test_real_chain_holds(self):
         obl = self.chain(self.record())
         self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
@@ -274,6 +276,62 @@ class RealChain(unittest.TestCase):
     def test_server_relay_blocks(self):
         self.set_store(session=None, message=("m1", "2026-12-16T10:02:00.000Z", json.dumps({"createdBy": "user", "creationSource": "server", "text": "approve"})))
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
+
+
+SCRATCH_ORIGIN = "https://github.com/cartwmic/scratch.git"  # merge-gate needs the PR's repo (cartwmic/scratch) to be the origin
+
+
+class MergeGateReal(ChainFixture):
+    """merge-gate's obligations step with the real record.ts, obl and owner-answers. The harness's gh fake reports the real PR head
+    (HARNESS_HEAD), so the record names a commit that exists in the scratch repo."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "remote", "set-url", "origin", SCRATCH_ORIGIN)
+        self.base = "b" * 40  # the harness's gh fake reports this base; the suite pair names it
+        self.suite(SUITE_CMD)
+
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, merged=None, rows=None):
+        merged = suite if merged is None else merged
+        rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
+        over = {"worktreePath": str(self.repo)}
+        if suite:
+            over["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
+        body = (
+            f"setMode({'null' if mode is None else json.dumps(mode)});\n"
+            f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(str(KERNEL / 'record.ts'))};\n"
+            f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};\n"
+            f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};\n"
+            f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;\n"
+            f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});\n"
+            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, prUrl: JPR, changeRecord: writeRecord({json.dumps(over)}) }})).result;\n"
+            f"same(out.merged, {'true' if merged else 'false'},'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().filter((r) => /record|review/.test(r.action)).slice(-3)).slice(0, 900));\n"
+            f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');\n"
+        )
+        os.environ["HARNESS_HEAD"] = self.head
+        try:
+            return scenario("gate-real-" + ("holds" if suite else "no-receipt"), body)
+        finally:
+            os.environ.pop("HARNESS_HEAD", None)
+
+    def test_merge_gate_merges_a_holding_real_chain(self):
+        self.run_gate(suite=True)
+
+    def test_merge_gate_blocks_on_no_suite_receipt(self):
+        self.run_gate(suite=False)
+
+    def test_merge_gate_blocks_on_a_bare_ok_receipt(self):
+        self.suite(BARE_OK_CMD)  # the real proof_run.py refuses it (checked in RealChain); the gate sees no evidence
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]])
+
+    def test_report_mode_lets_the_no_receipt_chain_merge(self):
+        self.run_gate(suite=False, mode="report\n", merged=True, rows=[["evaluate", "unproven"]])
+
+    def test_missing_mode_file_blocks_with_a_gate_row(self):
+        self.run_gate(suite=True, mode=None, merged=False, rows=[["gate", "mode-invalid"]])
+
+    def test_missing_obl_is_an_execution_failure_with_a_gate_row(self):
+        self.run_gate(suite=True, obl=str(self.tmp / "no-such-obl"), merged=False, rows=[["gate", "exec-failure"]])
 
 
 if __name__ == "__main__":
