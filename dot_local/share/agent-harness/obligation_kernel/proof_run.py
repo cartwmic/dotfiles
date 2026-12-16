@@ -2,7 +2,7 @@
 """Isolated proof runner for obligation suite receipts. Standard library only.
 
 Usage:
-  proof_run.py --nonce ID --skip-parser {unittest,pytest,obl-replay,declared} [--watch PATH ...] -- CMD [ARGS ...]
+  proof_run.py --nonce ID --skip-parser {unittest,unittest-counted,pytest,obl-replay,declared} [--watch PATH ...] -- CMD [ARGS ...]
 
 Runs CMD with a disposable HOME, records the cgroup and hostname, digests the watched paths before
 and after, counts skips with the named parser, removes HOME and checks that it is gone. Output is
@@ -109,11 +109,11 @@ def digest_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def count_skips(parser, output, declared_text, cmd=()):
-    """Return the skip count for a parser, or None when it cannot be parsed (fail closed). `cmd` is CMD's argv (ci-suite needs it)."""
-    if parser == "unittest":
-        # The selected workflow suite emits one aggregate count and an explicit skip total.
-        # Ordinary unittest also allows a bare OK when nothing was skipped.
+def count_skips(parser, output, declared_text):
+    """Return the skip count for a parser, or None when it cannot be parsed (fail closed)."""
+    if parser in ("unittest", "unittest-counted"):
+        # One aggregate count and one verdict line. Plain unittest reads a bare OK as zero skips.
+        # unittest-counted needs the explicit `OK (skipped=N)` line, so a bare OK cannot pass.
         lines = output.splitlines()
         counts = [n for n, line in enumerate(lines) if line.startswith("Ran ")]
         verdicts = [n for n, line in enumerate(lines) if re.match(r"^(?:OK|FAILED)\b", line)]
@@ -122,7 +122,7 @@ def count_skips(parser, output, declared_text, cmd=()):
         if not re.fullmatch(r"Ran [1-9][0-9]* tests?(?: in [0-9]+(?:\.[0-9]+)?s)?", lines[counts[0]]):
             return None
         verdict = lines[verdicts[0]]
-        if verdict == "OK" and tuple(cmd) != ("scripts/ci-suite", "tests/t3-workflows"):
+        if verdict == "OK" and parser == "unittest":
             return 0
         match = re.fullmatch(r"OK \(skipped=([0-9]+)\)", verdict)
         return int(match[1]) if match else None
@@ -152,7 +152,7 @@ def cgroup_text():
 
 def main():
     parser = argparse.ArgumentParser(description="Isolated proof runner for obligation receipts.")
-    parser.add_argument("--skip-parser", required=True, choices=["unittest", "pytest", "obl-replay", "declared"])
+    parser.add_argument("--skip-parser", required=True, choices=["unittest", "unittest-counted", "pytest", "obl-replay", "declared"])
     parser.add_argument("--watch", action="append", default=[], help="a path whose digest must not change")
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="a variable CMD may see; nothing else from the host")
     parser.add_argument("--nonce", required=True, help="the host's per-run token, echoed in the receipt")
@@ -193,7 +193,7 @@ def main():
     if ran is not None:
         if ran != 0:
             reasons.append("exit-" + str(ran))
-        skips = count_skips(args.skip_parser, text, text if args.skip_parser == "declared" else "", cmd)
+        skips = count_skips(args.skip_parser, text, text if args.skip_parser == "declared" else "")
         if skips is None:
             reasons.append("skips-unparsable")
         elif skips != 0:

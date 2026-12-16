@@ -11,6 +11,8 @@ import * as path from "node:path";
 
 const REPO = "cartwmic/dotfiles";
 const SUITE = "tests/t3-workflows";
+// The skip parser for this suite. It needs the explicit `OK (skipped=N)` line; a bare OK is refused.
+const PARSER = "unittest-counted";
 const VERIFY = "scripts/ci-suite tests/t3-workflows";
 const WATCHES = ["scripts/ci-par.py", "scripts/ci-suite", "tests/t3-workflows"];
 const PASSING = ["pass", "hit", "hit-after-wait"];
@@ -422,7 +424,7 @@ const legArgv = (shard: Shard): string[] => ["kgate", "--cpu", "4", "--mem", "1G
 
 /** The command each pod runs inside the runner. This is the wrapper's own construction, so the pod's log row must show it exactly. */
 function podCommand(shard: Shard, runnerText: string, nonce: string): string[] {
-  return ["python3", "-I", "-c", runnerText, "--skip-parser", "unittest", "--nonce", nonce, ...WATCHES.flatMap((p) => ["--watch", p]), "--", ...legInner(shard)];
+  return ["python3", "-I", "-c", runnerText, "--skip-parser", PARSER, "--nonce", nonce, ...WATCHES.flatMap((p) => ["--watch", p]), "--", ...legInner(shard)];
 }
 
 /** The binding bytes for one shard. Its digest is the key the wrapper checks. */
@@ -482,7 +484,7 @@ function wrapperArgs(pin: Pinned, shard: Shard): string[] {
 }
 
 function legEnv(leg: Launch): NodeJS.ProcessEnv {
-  return { ...process.env, SUITE_RECEIPT_SKIP_PARSER: "unittest", SUITE_RECEIPT_OBL_INPUT: leg.bindingFile, SUITE_RECEIPT_RUN: leg.actionId };
+  return { ...process.env, SUITE_RECEIPT_SKIP_PARSER: PARSER, SUITE_RECEIPT_OBL_INPUT: leg.bindingFile, SUITE_RECEIPT_RUN: leg.actionId };
 }
 
 /** The last stdout line, which must be the one OBL-RESULT line, and the output must end in a newline. */
@@ -582,7 +584,7 @@ function receiptReasons(top: Record<string, unknown>, pin: Pinned, shard: Shard,
   };
   need(top.ok === true && top.key === key && top.suite === SUITE && top.tree === pin.tree && top.rel_cwd === "." && same(top.argv, legArgv(shard)), "receipt-identity");
   need(
-    inputs.suite === SUITE && inputs.binding === bindingSha && inputs.head === pin.head && inputs.tree === pin.tree && inputs.parser === "unittest" &&
+    inputs.suite === SUITE && inputs.binding === bindingSha && inputs.head === pin.head && inputs.tree === pin.tree && inputs.parser === PARSER &&
       inputs.cwd === pin.cwd && inputs.rel_cwd === "." && same(inputs.argv, legArgv(shard)) && inputs.runner === pin.runnerSha &&
       inputs.wrapper === pin.wrapperSha && inputs.helper === pin.helperSha && inputs.kgate === pin.kgateSha,
     "receipt-inputs",
@@ -591,7 +593,7 @@ function receiptReasons(top: Record<string, unknown>, pin: Pinned, shard: Shard,
     sameMap(run.watched_before, watch) && sameMap(run.watched_after, watch), "receipt-watches");
   need(typeof o.pod === "string" && POD.test(o.pod) && typeof o.node === "string" && o.node !== "" && run.hostname === o.pod, "receipt-pod");
   need(
-    run.ok === true && same(run.reasons, []) && run.exit === 0 && run.skip_parser === "unittest" && run.skips === 0 && run.home_removed === true &&
+    run.ok === true && same(run.reasons, []) && run.exit === 0 && run.skip_parser === PARSER && run.skips === 0 && run.home_removed === true &&
       same(run.cmd, legInner(shard)) && same(run.env_names, []),
     "receipt-run",
   );
