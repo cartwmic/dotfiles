@@ -1003,7 +1003,8 @@ def api_facts(args, read=None):
 # directly or through gh api: pr-open (from a feature branch) and the merge gate do it. The identity rule is seat_bind.role (AGENT-312 PR 1), loaded by
 # lib/role_gate.py only for a protected or unresolved call. Every other copy, and every ordinary call, does nothing here. docs/gh-wrapper.md has the table.
 
-GATE_SEATS_OTHER = frozenset(["planner", "builder", "builder_small", "reviewer", "computer", "scout", "homelab-chat"])      # = seat_bind.SEATS_OTHER (checked statically)
+# Keep this fault fallback in sync with seat_bind.SEATS_OTHER by hand. It must work when seat_bind cannot load.
+GATE_SEATS_OTHER = frozenset(["planner", "builder", "builder_small", "reviewer", "computer", "scout", "homelab-chat"])
 GATE_TEXT = {"refuse_a": "gh-wrapper: lead seats do not create or merge PRs directly; open PRs with pr-open from a feature branch and merge through the merge gate.",
              "refuse_b": "gh-wrapper: role check unavailable; open PRs with pr-open and merge through the merge gate, or retry shortly.",
              "refuse_c": "gh-wrapper: this gh call cannot be read safely; use plain flags, an inline -f query='...', or pr-open / the merge gate."}
@@ -1077,10 +1078,13 @@ def gql_names(text):
     while i < n:
         c = text[i]
         if text.startswith('"""', i):
-            end = text.find('"""', i + 3)
-            if end < 0:
+            i += 3
+            while i < n and not text.startswith('"""', i):
+                # An escaped triple quote is part of the block string.
+                i += 4 if text.startswith('\\"""', i) else 1
+            if i == n:
                 return None
-            i = end + 3
+            i += 3
         elif c == '"':
             j = i + 1
             while j < n and text[j] != '"':
@@ -1089,8 +1093,8 @@ def gql_names(text):
                 return None
             i = j + 1
         elif c == "#":
-            end = text.find("\n", i)
-            i = n if end < 0 else end + 1
+            while i < n and text[i] not in "\r\n":
+                i += 1
         elif GATE_WORD.match(text, i):
             m = GATE_WORD.match(text, i)
             word, k = m.group(0), m.end()

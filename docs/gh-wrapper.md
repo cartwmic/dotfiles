@@ -224,12 +224,12 @@ On the installed personal Linux wrapper with policy `on` (omarchy, and the agent
 
 Use these instead:
 - Open a PR with `pr-open` from a feature branch. The genuine `pr-open` is allowed, and only that. It can still push its branch before gh refuses anything (the push is a separate change, AGENT-312 PR 2b).
-- Merge through the merge gate.
+- Leads request a merge through `merge-gate`. The workflow sends the merge request from the T3 server with the reviewed head SHA. Its child inherits the server environment. With neither `T3CODE_THREAD_ID` nor `COORDINATOR_SEAT` present, the wrapper forwards the request even if the role helper is unavailable. A lead or Coordinator invoking `gh pr merge` directly is refused even with `--admin`. This also applies to helper scripts that inherit that identity. AGENT-366 tracks the older Bash advice and both pin update helpers.
 - For a `gh api` GraphQL call, give the query inline: `-f query='...'` with `-F var=value` for the variables. A query read from a file or from `--input` cannot be checked, so it is refused.
 
 Other writes are not affected. `test-ledger` status posts, `triaging-automated-review` replies and resolutions, `reviewing-prs` review posts and `pr-open --edit` are ordinary calls. Ordinary calls never load the role check.
 
-Off everywhere else: the work Mac, termux, a copy not at `~/.local/share/gh-wrapper/bin/gh` (the wrapper tests' own temp layouts), and policy `off`. Those run exactly as before, with no new import, lookup, output or log. A temp home that installer 47 renders is at the installed path, so the gate is on there only when its policy reads `on`. The installer's pr-create journey (`GhJourney` in `tests/leak-guard/test_gh_installer.py`) renders the work profile, so the gate is off there; that test is also `@pruned` and runs only with `CI_OLD_SUITE=1`. The container-mode tests render the personal profile, so the gate is on there. Their `sh` helper passes no identity variables. A personal temp home without `seat_bind.py` (installer 47 alone does not install it) is a fault: a call that runs with `T3CODE_THREAD_ID` set and `COORDINATOR_SEAT` unset, or with `COORDINATOR_SEAT` `lead`, gets refusal B.
+The gate is off on the work Mac, on Termux, outside the installed path and when policy is `off`. These copies do no new lookup or logging. The installer’s PR creation journey renders the work profile with the gate off. It runs only with `CI_OLD_SUITE=1`. Container tests render the personal profile with the gate on and pass no identity variables. If a personal test home lacks `seat_bind.py`, protected or unresolved calls get refusal B for an explicit lead or Coordinator, or a thread with no recognized seat. Ordinary calls skip the lookup.
 
 Which kind a call is (the classification; a leading flag is reattached in front of the group for this only, and the call runs as given):
 
@@ -275,4 +275,4 @@ The identity is the one the PR 1 hook uses (`seats/seat_bind.py`, CONTRACT.md "P
 
 Each protected, unresolved or faulted decision on this copy is one line in `~/.local/state/gh-wrapper/role-gate.jsonl` (fixed words only; no arguments, repository, branch, URL or text). Count the reasons with `jq -s 'group_by(.reason)|map({reason:.[0].reason,n:length})' ~/.local/state/gh-wrapper/role-gate.jsonl`.
 
-Limits: identity is set by environment variables, so a caller that sets them itself gets the rule of the seat it names. gh by absolute path, curl and other clients bypass the gate. Linux only.
+Limits: identity is set by environment variables, so a caller that sets them itself gets the rule of the seat it names. gh by absolute path, extensions, curl and other clients bypass the gate. Linux only. The default branch check trusts the working directory’s origin and requires `--repo` to match it. A running pod process retains its PATH. The check applies when that process invokes the installed wrapper through the shared symlink.
