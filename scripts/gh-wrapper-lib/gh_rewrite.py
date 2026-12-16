@@ -56,7 +56,7 @@ def watch(args, parsed, switch):
 
 def is_mutable_ref_endpoint(endpoint):
     """True when `endpoint` targets mutable Git refs or branches under `repos/{owner}/{repo}/`."""
-    path = re.split(r"[?#]", endpoint, 1)[0]
+    path = re.split(r"[?#]", endpoint, maxsplit=1)[0]
     path = re.sub(r"^https?://[^/]+/", "", path, flags=re.I)
     path = re.sub(r"^/*(?:api/v3/+)?", "", path).rstrip("/")
     return bool(MUTABLE_REF_ENDPOINT.fullmatch(path))
