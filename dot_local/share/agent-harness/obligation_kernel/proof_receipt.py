@@ -65,7 +65,7 @@ def write_json(path, rec):
         return False
 
 
-OBL_PARSERS = ("unittest", "pytest", "obl-replay", "declared")
+OBL_PARSERS = ("unittest", "unittest-counted", "pytest", "obl-replay", "declared")
 OBL_SCHEMA = 1
 OBL_KEYS = ("schema", "suite", "argv", "head", "base", "author", "producer", "coverage", "watches", "env", "runner_sha256", "wrapper_sha256", "helper_sha256", "kgate_sha256")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -271,7 +271,7 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
         return refused("an obligation proof run cannot override the installed kgate")
     parser = os.environ.get("SUITE_RECEIPT_SKIP_PARSER") or ""
     if parser not in OBL_PARSERS:
-        return refused("an obligation proof run needs SUITE_RECEIPT_SKIP_PARSER: unittest, pytest, obl-replay or declared")
+        return refused("parser-missing: SUITE_RECEIPT_SKIP_PARSER must name one of " + ", ".join(OBL_PARSERS) + "; nothing is defaulted")
     try:
         runner = (KERNEL / "proof_run.py").read_bytes()
         runner_sha = sha256_bytes(runner)
@@ -288,8 +288,8 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
     cmd = argv[argv.index("--") + 1:]
     workflow_suite = "tests/t3-workflows"
     if binding["suite"] == workflow_suite or (cmd[:1] == ["scripts/ci-suite"] and any(workflow_suite in a or a.startswith("--change-shard") for a in cmd)):
-        if parser != "unittest" or binding["suite"] != workflow_suite or binding["env"] or argv not in WORKFLOW_ARGVS:
-            return refused("the workflow suite runs only as one of these exact commands, with the unittest parser and no extra environment: "
+        if parser != "unittest-counted" or binding["suite"] != workflow_suite or binding["env"] or argv not in WORKFLOW_ARGVS:
+            return refused("the workflow suite runs only as one of these exact commands, with the unittest-counted parser and no extra environment: "
                            + " | ".join(" ".join(a) for a in WORKFLOW_ARGVS), bkey)
     try:
         tr = pinned_tree(binding["kgate_sha256"])
@@ -327,8 +327,8 @@ def run_obligation(argv, base, sig, finish, t0, lock_wait, lock_poll, refused):
                                 "cmd": argv[argv.index("--") + 1:], "env": binding["env"], "watch": watch_host, "pod": job})
         if recorded_exit != 0:
             reasons.append("job-failed")
-        if parser == "unittest":  # Check the original output on both fresh executions and cache hits.
-            recount = mod.count_skips(parser, output.decode("utf-8", errors="replace"), "", cmd)
+        if parser in ("unittest", "unittest-counted"):  # Check the original output on both fresh executions and cache hits.
+            recount = mod.count_skips(parser, output.decode("utf-8", errors="replace"), "")
             if recount is None:
                 reasons.append("host-recount-unparsable")
             elif recount != 0:

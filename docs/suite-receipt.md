@@ -23,7 +23,7 @@ For the dotfiles workflow suite the host runs exactly this command at the checko
     scripts/ci-suite tests/t3-workflows
 
 The wrapper requests four CPUs. The worker supplies a fresh home and passes no extra command environment.
-The unittest parser requires one positive aggregate test count and an explicit zero skips.
+The workflow suite uses the `unittest-counted` parser. It requires one positive aggregate test count and an explicit `OK (skipped=0)` line, so a bare `OK` is refused.
 The host checks the recorded output again on reuse. A refusal ends verification without a local retry.
 
 The workflow log records `suite_elapsed_ms` from wrapper launch through the receipt and log checks, including lock wait.
@@ -35,7 +35,7 @@ The receipt identifies the tested tree. Independent reviews and full pre-merge C
 
 The personal workflow launches `~/.local/share/agent-harness/obligation_kernel/proof_receipt.py` with isolated Python.
 It supplies a private JSON binding in `SUITE_RECEIPT_OBL_INPUT`
-and a skip parser in `SUITE_RECEIPT_SKIP_PARSER`. The binding fixes the command, approved environment, covered and watched
+and a skip parser in `SUITE_RECEIPT_SKIP_PARSER`. The parsers are `unittest`, `unittest-counted`, `pytest`, `obl-replay` and `declared`. Only `unittest` reads a bare `OK` as zero skips; `unittest-counted` needs `OK (skipped=N)`, and the workflow suite must use it. A missing or unknown name is refused as `parser-missing`, and nothing defaults it. The binding fixes the command, approved environment, covered and watched
 paths, author, producer, head and base. It pins four installed files by SHA-256. The host checks the personal wrapper before executing it.
 The wrapper checks the shared `suite-receipt` helper, the `proof_run.py` worker and the `kgate` client.
 Each digest contributes to the cache key and is checked again on reuse. The ordinary command remains unchanged on both profiles.
