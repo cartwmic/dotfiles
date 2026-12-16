@@ -1261,7 +1261,7 @@
    "id": "P-26",
    "file": "canonical/skills/main-inbox/SKILL.md",
    "kind": "paragraph",
-   "text_sha256": "ad4ec5c67004ba5f0a8a386c312a6cc39c7889918b749c58f7afcde22d572247",
+   "text_sha256": "0ea9488e90bb85aa46fae3ee2220c2faf897274f0f724cdc73015308dd9a7b04",
    "actual": 4,
    "should_be": 4,
    "enforcer": null,
