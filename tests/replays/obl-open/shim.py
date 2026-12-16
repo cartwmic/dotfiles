@@ -80,6 +80,24 @@ if args[1] == "send":
     with tempfile.NamedTemporaryFile(dir=env["SCRATCH_SEND_DIR"], delete=False) as f:
         body = sys.stdin.buffer.read()
         f.write(body)
+    # Exit 130 faults apply only to a direct card notice to the named thread. Any other send passes through below.
+    if mode.startswith("exit130-") and len(args) == 4 and original == who and b"wd-watchdog-alert-" in body:
+        if mode == "exit130-before":
+            # Not delivered: nothing reaches the thread. The fault is logged only in the .faulted file.
+            append(sends + ".faulted", "faulted", original)
+            event(mode)
+            print("t3: interrupted", file=sys.stderr)
+            sys.exit(130)
+        if mode == "exit130-wrong":
+            # Delivered to scratch Main instead, then exits 130 with a suggestion that points at Main.
+            mapped = main
+            args = ["thread", "send", main, "-"]
+        with open(f.name, "rb") as stream:
+            subprocess.run([cli, *args], stdin=stream, check=True)
+        append(sends, f.name, original, mapped)
+        event(mode)
+        print(f"t3: interrupted. Did you mean `{main}`?" if mode == "exit130-wrong" else "t3: interrupted", file=sys.stderr)
+        sys.exit(130)
     rerouted = Path(sends + ".rerouted")
     if mode == "wrong-thread" and len(args) == 4 and not rerouted.exists() and arg.encode() in body:
         rerouted.touch()
