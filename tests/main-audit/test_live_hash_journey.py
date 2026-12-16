@@ -161,7 +161,7 @@ class LiveHashJourney(unittest.TestCase):
     def test_missing_executable_is_named(self):
         self.write_clean_home()
         os.remove(os.path.join(self.home, ".run"))
-        p, _ = self.live("--ref", "main", "--no-fetch")
+        p, last = self.live("--ref", "main", "--no-fetch")
         self.assertEqual(p.returncode, 1)
         self.assertIn("missing\t" + os.path.join(self.home, ".run"), p.stdout)
         self.assertIsNone(last["error"])
