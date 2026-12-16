@@ -1,0 +1,203 @@
+"""Thin real-caller journey for `main-audit.py live-hash` (Two-Lane rule, decision #6271).
+
+The real CLI runs in a subprocess, from an unrelated folder, on a scratch git repo (with a bare origin) and a scratch
+home that this test writes by hand. Nothing here runs `chezmoi apply`, and the scratch chezmoi config has a hook that
+would write a marker file: the marker must never appear. Skipped, and it says so, where chezmoi is not installed.
+"""
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts", "main-audit.py")
+KEYS = {"ts", "ref", "checked", "drift", "exit", "duration_ms", "unreadable", "unreadable_paths",
+        "skipped", "skipped_paths", "error"}
+GIT = ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=test"]
+
+
+def sh(args, cwd, check=True):
+    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise AssertionError(f"{args}: exit {p.returncode}: {p.stderr}")
+    return p
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed: the live-hash journey is skipped")
+class LiveHashJourney(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="main-audit-journey-")
+        cls.src = os.path.join(cls.root, "src")
+        cls.origin = os.path.join(cls.root, "origin.git")
+        cls.home = os.path.join(cls.root, "home")
+        cls.log_root = os.path.join(cls.root, "log")
+        cls.marker = os.path.join(cls.root, "hook-marker")
+        cls.output_marker = os.path.join(cls.root, "output-marker")
+        os.makedirs(cls.src)
+        os.makedirs(cls.home)
+        cls.config = os.path.join(cls.root, "chezmoi.yaml")
+        with open(cls.config, "w") as fh:
+            fh.write(f"hooks:\n  read-source-state:\n    pre:\n      command: touch {cls.marker}\n")
+        files = {
+            "dot_plain": "hello\n",
+            "executable_dot_run": "#!/bin/sh\necho run\n",
+            "symlink_dot_link": "target-x",
+            "create_dot_seed": "seed\n",
+            "modify_dot_mod.tmpl": '{{ output "touch" "' + cls.output_marker + '" }}\n',
+            "dot_home.tmpl": "{{ .chezmoi.homeDir }}\n",
+            "dot_empty.tmpl": "",
+            ".chezmoiexternal.toml": ('[".ext"]\n    type = "archive"\n    url = "https://127.0.0.1:9/x.tar.gz"\n'
+                                      '    include = ["*"]\n'),
+        }
+        for name, text in files.items():
+            with open(os.path.join(cls.src, name), "w") as fh:
+                fh.write(text)
+        os.chmod(os.path.join(cls.src, "executable_dot_run"), 0o755)
+        sh(["git", "init", "-q", "-b", "main", cls.src], cls.root)
+        sh(["git", "init", "-q", "--bare", cls.origin], cls.root)
+        sh(GIT + ["-C", cls.src, "add", "-A"], cls.root)
+        sh(GIT + ["-C", cls.src, "commit", "-qm", "init"], cls.root)
+        sh(["git", "-C", cls.src, "remote", "add", "origin", cls.origin], cls.root)
+        cls.write_clean_home()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    @classmethod
+    def write_clean_home(cls):
+        """The home a clean apply of `main` would leave: .empty is absent (its template renders nothing)."""
+        shutil.rmtree(cls.home, ignore_errors=True)
+        os.makedirs(cls.home)
+        with open(os.path.join(cls.home, ".plain"), "w") as fh:
+            fh.write("hello\n")
+        run = os.path.join(cls.home, ".run")
+        with open(run, "w") as fh:
+            fh.write("#!/bin/sh\necho run\n")
+        os.chmod(run, 0o755)
+        os.symlink("target-x", os.path.join(cls.home, ".link"))
+        with open(os.path.join(cls.home, ".home"), "w") as fh:
+            fh.write(cls.home + "\n")
+
+    def live(self, *extra):
+        args = ["python3", "-I", SCRIPT, "live-hash", "--repo", self.src, "--home", self.home,
+                "--config", self.config, "--log-root", self.log_root] + list(extra)
+        p = sh(args, self.root, check=False)
+        log = os.path.join(self.log_root, "live-hash.jsonl")
+        with open(log) as fh:
+            last = json.loads(fh.read().splitlines()[-1])
+        self.assertEqual(set(last), KEYS)
+        self.assertEqual(last["exit"], p.returncode)
+        self.assertFalse(os.path.exists(self.marker), "the read-source-state hook ran")
+        self.assertFalse(os.path.exists(self.output_marker), "a modify_ template or output() ran")
+        return p, last
+
+    def test_chezmoi_empty_template_behaviour_on_this_install(self):
+        # If chezmoi changes this, the journey fails loudly rather than the check guessing.
+        cfg = os.path.join(self.root, "empty.json")
+        with open(cfg, "w") as fh:
+            fh.write("{}\n")
+        env = dict(os.environ, HOME=self.home, HTTPS_PROXY="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9")
+        # A copy without the external: this checks template behaviour only, and chezmoi would fetch the external's URL.
+        plain = os.path.join(self.root, "src-plain")
+        shutil.copytree(self.src, plain, ignore=shutil.ignore_patterns(".git", ".chezmoiexternal.toml"))
+        base = ["chezmoi", "--no-tty", "--config", cfg, "--config-format", "json",
+                "--source", plain, "--destination", self.home,
+                "--persistent-state", os.path.join(self.root, "j.boltdb"), "--cache", os.path.join(self.root, "jc")]
+        managed = subprocess.run(base + ["managed", "--include", "files,symlinks", "--exclude", "externals",
+                                         "--path-style", "all", "--format", "json"],
+                                 cwd=self.root, env=env, capture_output=True, text=True, check=True)
+        self.assertIn(".empty", json.loads(managed.stdout))
+        target = os.path.join(self.home, ".empty")
+        dump = subprocess.run(base + ["dump", "--format", "json", "--exclude", "scripts,externals,dirs", "--", target],
+                              cwd=self.root, env=env, capture_output=True, text=True, check=True)
+        self.assertNotIn(".empty", json.loads(dump.stdout))
+        cat = subprocess.run(base + ["cat", "--", target], cwd=self.root, env=env, capture_output=True, check=True)
+        self.assertEqual(cat.stdout, b"")
+
+    def test_clean_home_exits_zero(self):
+        self.write_clean_home()
+        p, last = self.live("--ref", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIsNone(last["error"])
+        self.assertEqual(last["skipped"], 0)
+        self.assertEqual(last["checked"], 5)
+
+    def test_present_empty_target_is_type_changed(self):
+        self.write_clean_home()
+        with open(os.path.join(self.home, ".empty"), "w") as fh:
+            fh.write("")
+        p, _ = self.live("--ref", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("type-changed\t" + os.path.join(self.home, ".empty"), p.stdout)
+        os.remove(os.path.join(self.home, ".empty"))
+
+    def test_one_changed_file_is_named(self):
+        self.write_clean_home()
+        with open(os.path.join(self.home, ".plain"), "a") as fh:
+            fh.write("more\n")
+        p, last = self.live("--ref", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 1)
+        findings = [line for line in p.stdout.splitlines() if line.startswith("differs\t")]
+        self.assertEqual(findings, ["differs\t" + os.path.join(self.home, ".plain")])
+        self.assertEqual(last["drift"], 1)
+
+    def test_create_target_is_not_drift(self):
+        self.write_clean_home()
+        with open(os.path.join(self.home, ".seed"), "w") as fh:
+            fh.write("edited by hand\n")
+        p, _ = self.live("--ref", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 0, p.stdout)
+
+    def test_missing_executable_is_named(self):
+        self.write_clean_home()
+        os.remove(os.path.join(self.home, ".run"))
+        p, _ = self.live("--ref", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("missing\t" + os.path.join(self.home, ".run"), p.stdout)
+
+    def test_unresolved_ref_exits_two_and_the_log_says_why(self):
+        self.write_clean_home()
+        p, last = self.live("--ref", "deadbeef", "--no-fetch")
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(last["ref"])
+        self.assertEqual(last["error"]["stage"], "ref")
+        self.assertIn("deadbeef", last["error"]["detail"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read a chmod 000 file")
+    def test_unreadable_target_exits_two_and_is_named(self):
+        self.write_clean_home()
+        target = os.path.join(self.home, ".plain")
+        os.chmod(target, 0)
+        try:
+            p, last = self.live("--ref", "main", "--no-fetch")
+        finally:
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(last["error"]["stage"], "unreadable")
+        self.assertEqual(last["unreadable_paths"], [{"path": target, "reason": "PermissionError"}])
+
+    def test_skipped_template_exits_two_and_never_runs(self):
+        sh(["git", "-C", self.src, "checkout", "-q", "-b", "with-cmd"], self.root)
+        with open(os.path.join(self.src, "dot_cmd.tmpl"), "w") as fh:
+            fh.write('{{ output "touch" "' + self.output_marker + '" }}\n')
+        sh(GIT + ["-C", self.src, "add", "-A"], self.root)
+        sh(GIT + ["-C", self.src, "commit", "-qm", "cmd"], self.root)
+        sh(["git", "-C", self.src, "checkout", "-q", "main"], self.root)
+        self.write_clean_home()
+        p, last = self.live("--ref", "with-cmd", "--no-fetch")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("skipped\t" + os.path.join(self.home, ".cmd"), p.stdout)
+        self.assertEqual(last["skipped"], 1)
+        self.assertEqual(last["skipped_paths"], [os.path.join(self.home, ".cmd")])
+        self.assertEqual(last["error"]["stage"], "skipped")
+        self.assertFalse(os.path.exists(self.output_marker))
+
+
+if __name__ == "__main__":
+    unittest.main()

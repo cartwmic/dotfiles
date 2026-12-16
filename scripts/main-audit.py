@@ -1542,6 +1542,22 @@ def live_entry(path):
     return ("other", None, False)
 
 
+def externals_standin(export, tmp):
+    """No network for externals: every archive url in the export's .chezmoiexternal.toml points at an empty local
+    .tar.gz in the temp dir. The file itself stays, so an `include ".chezmoiexternal.toml"` still renders."""
+    path = os.path.join(export, ".chezmoiexternal.toml")
+    if not os.path.isfile(path):
+        return
+    archive = os.path.join(tmp, "external-standin.tar.gz")
+    with tarfile.open(archive, "w:gz"):
+        pass
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    text = re.sub(r'(?m)^(\s*url\s*=\s*)"[^"]*"', lambda m: m.group(1) + json.dumps("file://" + archive), text)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def live_hash_run(a, home, repo, tmp, rec):
     if shutil.which("chezmoi") is None:
         raise LiveHashFail("chezmoi-missing", "chezmoi is not on PATH")
@@ -1566,6 +1582,7 @@ def live_hash_run(a, home, repo, tmp, rec):
             tf.extractall(export, filter="data")
         else:
             tf.extractall(export)
+    externals_standin(export, tmp)
     cfg_path = a.config or next(
         (p for p in (os.path.join(os.path.expanduser("~"), ".config", "chezmoi", "chezmoi." + ext)
                      for ext in ("yaml", "yml", "toml", "json")) if os.path.isfile(p)), None)
