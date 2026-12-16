@@ -1,0 +1,9 @@
+import sqlite3
+
+SCHEMA = """
+CREATE TABLE orchestration_v2_projection_x (id TEXT PRIMARY KEY)
+"""
+
+
+def test_schema():
+    sqlite3.connect(":memory:").executescript(SCHEMA)

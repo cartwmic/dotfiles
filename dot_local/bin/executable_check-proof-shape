@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""check-proof-shape --base SHA --head SHA [REPO]: refuse test shapes the Two-Lane rule forbids (design-principles.md section 12).
+
+The library lives beside this command in ~/.local/share/agent-harness/check_proof_shape (or the source checkout's copy)."""
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+for candidate in (HERE.parent / "share" / "agent-harness", Path.home() / ".local" / "share" / "agent-harness"):
+    if (candidate / "check_proof_shape" / "cli.py").is_file():
+        sys.path.insert(0, str(candidate))
+        break
+from check_proof_shape.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

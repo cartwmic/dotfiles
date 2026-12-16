@@ -1,0 +1,59 @@
+const AGENT_CHECK_ERROR_THRESHOLD = 5;
+export type Candidates = Record<string, number>;
+type TitlePart = { key: string; n: number; hard: boolean; long: string; short: string };
+function titleTriggers(c: Candidates): TitlePart[] {
+  const liveness = Math.max(0, c.livenessFlagged - c.waiverNew);
+  const unconfirmed = c.readbackFailures - c.cardReadbackFailures;
+  const agentCheck = c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0;
+  const parts: TitlePart[] = [
+    { key: "waiverNew", n: c.waiverNew, hard: true, long: `${c.waiverNew} refused waivers`, short: `waivers refused ${c.waiverNew}` },
+    { key: "livenessFlagged", n: liveness, hard: true, long: `${liveness} new or changed liveness flags`, short: `liveness ${liveness}` },
+    { key: "notifyFailures", n: c.notifyFailures, hard: true, long: `${c.notifyFailures} failed notice sends`, short: `sends failed ${c.notifyFailures}` },
+    { key: "sourceErrors", n: c.sourceErrors, hard: true, long: `${c.sourceErrors} source errors`, short: `source errors ${c.sourceErrors}` },
+    { key: "planRepeatNew", n: c.planRepeatNew, hard: true, long: `${c.planRepeatNew} new or changed repeat flags`, short: `repeats ${c.planRepeatNew}` },
+    { key: "readbackFailures", n: unconfirmed, hard: true, long: `${unconfirmed} unconfirmed deliveries`, short: `deliveries unconfirmed ${unconfirmed}` },
+    { key: "cardReadbackFailures", n: c.cardReadbackFailures, hard: true, long: `${c.cardReadbackFailures} unconfirmed watchdog card notices`, short: `card notices unconfirmed ${c.cardReadbackFailures}` },
+    { key: "churnAlerts", n: c.churnAlerts, hard: true, long: `${c.churnAlerts} churning workflow targets`, short: `churn ${c.churnAlerts}` },
+    { key: "agentCheckErrors", n: agentCheck, hard: false, long: `${agentCheck} agent-check errors in the last hour`, short: `agent-check errors/h ${agentCheck}` },
+    { key: "workflowFailures", n: c.workflowFailures, hard: false, long: `${c.workflowFailures} workflow failures`, short: `workflow failures ${c.workflowFailures}` },
+    { key: "crashedRuns", n: c.crashedRuns, hard: false, long: `${c.crashedRuns} crashed runs`, short: `crashes ${c.crashedRuns}` },
+    { key: "traceErrors", n: c.traceErrors, hard: false, long: `${c.traceErrors} server trace errors`, short: `trace errors ${c.traceErrors}` },
+    { key: "planeSyncFailures", n: c.planeSyncFailures, hard: false, long: `${c.planeSyncFailures} plane-sync sources failing twice in a row`, short: `sync failing ${c.planeSyncFailures}` },
+    { key: "planeSyncStale", n: c.planeSyncStale, hard: false, long: `${c.planeSyncStale} stale plane-sync logs`, short: `sync stale ${c.planeSyncStale}` },
+    { key: "linksExpiring", n: c.linksExpiring, hard: false, long: `${c.linksExpiring} T3 links within 5 days of expiry`, short: `links expiring ${c.linksExpiring}` },
+    { key: "missedWakes", n: c.missedWakes, hard: false, long: `${c.missedWakes} missed scheduled wakes`, short: `missed wakes ${c.missedWakes}` },
+    { key: "incompleteApprovals", n: c.incompleteApprovals, hard: false, long: `${c.incompleteApprovals} schedule approvals missing approved_by or approved_at`, short: `approvals incomplete ${c.incompleteApprovals}` },
+    { key: "stalledThreads", n: c.stalledThreads, hard: false, long: `${c.stalledThreads} stalled T3 threads`, short: `stalled threads ${c.stalledThreads}` },
+    { key: "threadCheckFailures", n: c.threadCheckFailures, hard: false, long: `${c.threadCheckFailures} T3 thread check failures (the check could not read T3's state; not a stalled thread)`, short: `thread checks failed ${c.threadCheckFailures}` },
+    { key: "orphanSubagents", n: c.orphanSubagents, hard: false, long: `${c.orphanSubagents} orphaned subagents`, short: `orphans ${c.orphanSubagents}` },
+    { key: "stewardFaults", n: c.stewardFaults, hard: false, long: `${c.stewardFaults} Kubernetes steward faults`, short: `steward faults ${c.stewardFaults}` },
+  ];
+  return parts.filter((p) => p.n > 0);
+}
+
+// The card title is prefixed "NOT NOTIFIED: " when the notice fails. The budget leaves room for that prefix, so the title is never cut by the 280-character limit.
+const CARD_TITLE_LIMIT = 280;
+const TITLE_BUDGET = CARD_TITLE_LIMIT - "NOT NOTIFIED: ".length;
+// Long form when it fits; else the short form; else every hard part by name and count, routine parts in order while room remains, and a counted tail for the rest (the notice lists them all).
+function renderTitle(prefix: string, parts: TitlePart[]): { title: string; full: boolean } {
+  const longForm = `${prefix}${parts.map((p) => p.long).join(", ")} in the latest watchdog scan`;
+  if (longForm.length <= TITLE_BUDGET) return { title: longForm, full: true };
+  const shortForm = `${prefix}${parts.map((p) => p.short).join(", ")}`;
+  if (shortForm.length <= TITLE_BUDGET) return { title: shortForm, full: false };
+  const text = (shown: TitlePart[]): string => {
+    const folded = parts.filter((p) => !shown.includes(p));
+    const tail = folded.length === 0 ? "" : `, +${folded.length} more triggers (${folded.reduce((sum, p) => sum + p.n, 0)}) listed in the notice`;
+    return `${prefix}${shown.map((p) => p.short).join(", ")}${tail}`;
+  };
+  const shown = parts.filter((p) => p.hard);
+  for (const p of parts.filter((q) => !q.hard)) {
+    if (text([...shown, p]).length <= TITLE_BUDGET) shown.push(p);
+  }
+  return { title: text(shown), full: false };
+}
+
+// Copied verbatim from stewards.ts @68f365ce (line 1300).
+function isWorkflowFailureOutcome(outcome: string): boolean {
+  return outcome.endsWith("-failed") || outcome.startsWith("publish-failed") || outcome.startsWith("refused-") || outcome === "threads-file-corrupt";
+}
+export { titleTriggers, renderTitle, TITLE_BUDGET, isWorkflowFailureOutcome };

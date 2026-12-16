@@ -1,0 +1,7 @@
+import { test } from "node:test";
+import type { Clock } from "../../src/clock/port_iface.ts";
+
+test("x", () => {
+  const fake: Clock = { now: () => 1 };
+  fake.now();
+});

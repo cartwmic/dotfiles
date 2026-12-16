@@ -1,0 +1,6 @@
+import sqlite3
+
+
+def test_read():
+    rows = sqlite3.connect(":memory:").execute("SELECT id FROM orchestration_v2_threads")
+    assert rows is not None

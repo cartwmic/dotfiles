@@ -1,0 +1,7 @@
+import { execFile } from "node:child_process";
+import { test } from "node:test";
+
+test("fetch", () => {
+  execFile(
+    "curl", ["-o", "x", "URL"], () => {});
+});

@@ -1,0 +1,7 @@
+import { mock, test } from "node:test";
+
+test("x", () => {
+  const o = { f: () => 1 };
+  mock.method(o, "f", () => 2);
+  o.f();
+});

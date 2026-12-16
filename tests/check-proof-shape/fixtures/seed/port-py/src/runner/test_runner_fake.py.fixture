@@ -1,0 +1,10 @@
+from runner import Runner
+
+
+class FakeRunner(Runner):
+    def run(self, args):
+        return 0
+
+
+def test_fake():
+    assert FakeRunner().run([]) == 0

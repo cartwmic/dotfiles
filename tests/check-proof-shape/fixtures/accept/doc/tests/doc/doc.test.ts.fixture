@@ -1,0 +1,7 @@
+/* vi.mock( and const f: GuardRun = x */
+import { test } from "node:test";
+
+test("doc", () => {
+  const s = `vi.mock( and const f: GuardRun = x`;
+  if (!s) throw new Error(s);
+});

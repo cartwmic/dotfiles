@@ -1,0 +1,6 @@
+import sqlite3
+
+
+def test_doc():
+    """Says: from unittest import mock and subprocess.run(["gcc"])."""
+    assert sqlite3

@@ -1,0 +1,6 @@
+from runner import Runner
+
+
+def test_annot():
+    fake: Runner = None
+    assert fake is None

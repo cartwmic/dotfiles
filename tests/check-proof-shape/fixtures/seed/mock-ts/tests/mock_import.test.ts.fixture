@@ -1,0 +1,6 @@
+import sinon from "sinon";
+import { test } from "node:test";
+
+test("x", () => {
+  sinon.spy();
+});

@@ -1,0 +1,7 @@
+import { test } from "node:test";
+import { sorted, type Compare } from "./sort.ts";
+
+test("sort", () => {
+  const cmp: Compare = (a, b) => a - b;
+  if (sorted([2, 1], cmp)[0] !== 1) throw new Error("order");
+});

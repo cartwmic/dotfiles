@@ -1,0 +1,9 @@
+import subprocess
+
+
+def test_fetch():
+    subprocess.run(
+        "cd /tmp && curl -o x URL",
+        shell=True,
+        check=True,
+    )
