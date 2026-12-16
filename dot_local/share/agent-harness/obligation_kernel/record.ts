@@ -191,8 +191,9 @@ function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj
     skipped += rec.skips;
     if (rec.exit !== 0) allZero = false;
   }
-  // Same order as the kernel's checks: errored, then moved-base, then skipped.
+  // Same order as the kernel's checks: errored, then stale, then moved-base, then skipped.
   if (!allZero) noteRow(t, "suite", "suite-failed");
+  if (pair.head !== prHead || pair.tree !== tree) noteRow(t, "suite", "suite-stale");
   if (pair.base !== record.baseSha) noteRow(t, "suite", "suite-base-moved");
   if (skipped > 0) noteRow(t, "suite", "suite-skipped");
   return suiteItem(pair.head, pair.tree, pair.base, allZero ? 0 : 1, skipped);
@@ -342,15 +343,25 @@ function decide(argv: string[], t: Trace): Files {
       continue;
     }
     const r = matches[0];
-    const verdict = r.verdict === "pass" && r.failed !== true ? "pass" : r.verdict === "fail" || r.failed === true ? "fail" : undefined;
+    // Causes are noted in the kernel's check order (author, status, complete, stale, verdict); the first one noted wins.
     const item: Obj = { row, kind: "judge", producer: name, head: record.head, citations: [], legacy: true };
+    if (name === AUTHOR) noteRow(t, row, "author-produced");
+    // failed:true means the reviewer invocation did not return a usable reply (change.ts reviewedFrom). It is not a
+    // review verdict: status error makes the kernel report unproven (errored), not violated.
+    const failed = r.failed === true;
+    if (failed) {
+      item.status = "error";
+      noteRow(t, row, "judge-errored");
+    }
+    const verdict = failed ? undefined : r.verdict === "pass" ? "pass" : r.verdict === "fail" ? "fail" : undefined;
     if (verdict !== undefined) item.verdict = verdict;
-    else noteRow(t, row, "no-verdict");
     // A pass whose diff went through cutText is unproven. Only diffCut:false counts as an uncut diff.
     if (verdict === "pass" && r.diffCut !== false) {
       item.complete = false;
       noteRow(t, row, "judge-diff-cut");
     }
+    if (record.head !== prHead) noteRow(t, row, "judge-stale");
+    if (verdict === undefined) noteRow(t, row, "no-verdict");
     judges.push(item);
   }
 
