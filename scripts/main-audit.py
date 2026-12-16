@@ -1558,6 +1558,25 @@ def externals_standin(export, tmp):
         fh.write(text)
 
 
+def dump_isolating(base, cenv, tmp, paths, out, unreadable):
+    """One `chezmoi dump` for the paths. If it fails, halve the list until each failing path stands alone: a failing
+    template is named (unreadable) and the rest still dump, in a few calls rather than one per target."""
+    code, data, err = run_cmd(base + ["dump", "--format", "json", "--exclude", "scripts,externals,dirs", "--"] + paths,
+                              cenv, tmp, "dump")
+    if code == 0:
+        try:
+            out.update(json.loads(data))
+        except ValueError:
+            raise LiveHashFail("dump", "output did not parse")
+        return
+    if len(paths) == 1:
+        unreadable[paths[0]] = first_line(err) or f"exit {code}"
+        return
+    mid = len(paths) // 2
+    dump_isolating(base, cenv, tmp, paths[:mid], out, unreadable)
+    dump_isolating(base, cenv, tmp, paths[mid:], out, unreadable)
+
+
 def live_hash_run(a, home, repo, tmp, rec):
     if shutil.which("chezmoi") is None:
         raise LiveHashFail("chezmoi-missing", "chezmoi is not on PATH")
@@ -1616,24 +1635,7 @@ def live_hash_run(a, home, repo, tmp, rec):
         dump_paths.append(path)
     unreadable, expected, dumped = {}, {}, {}
     if dump_paths:
-        code, out, err = run_cmd(base + ["dump", "--format", "json", "--exclude", "scripts,externals,dirs", "--"]
-                                 + dump_paths, cenv, tmp, "dump")
-        if code == 0:
-            try:
-                dumped = json.loads(out)
-            except ValueError:
-                raise LiveHashFail("dump", "output did not parse")
-        else:
-            for path in dump_paths:   # isolate the failing target(s)
-                c2, o2, e2 = run_cmd(base + ["dump", "--format", "json", "--exclude", "scripts,externals,dirs",
-                                             "--", path], cenv, tmp, "dump")
-                if c2 != 0:
-                    unreadable[path] = first_line(e2) or f"exit {c2}"
-                    continue
-                try:
-                    dumped.update(json.loads(o2))
-                except ValueError:
-                    unreadable[path] = "dump output did not parse"
+        dump_isolating(base, cenv, tmp, dump_paths, dumped, unreadable)
     for path in dump_paths:
         if path in unreadable:
             continue
