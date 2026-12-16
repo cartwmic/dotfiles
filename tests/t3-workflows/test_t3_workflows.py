@@ -2862,6 +2862,26 @@ script.answer = () => 'hold';
 same((await gate({ planeItem: ITEM, bar: 'shared' })).outcome, 'held:hold', 'the owner held the merge');
 same(mergeList(), [], 'nothing was merged');
 same(planeCalls().length, n, 'plane-item was not called when nothing merged');
+// the real chain: a completed `change` run writes its record, and the unmodified merge-gate reads that record and its journal. An empty list moves Plane to Done; a non-empty list keeps the item In Progress as live-pending
+script.answer = () => 'approve';
+for (const [liveRequirements, prNumber, outcome] of [[[], 42, 'moved'], [['x'], 43, 'live-pending']]) {
+  const p = changePayload(repo, { liveRequirements });
+  setIntentMode('pass');
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  same(r.result.outcome, 'completed', `a real change run with liveRequirements ${JSON.stringify(liveRequirements)} completes`);
+  const recFile = path.join(tmpState, 'agent-ops', 'change-records', `${p.name}.json`);
+  const rec = JSON.parse(fs.readFileSync(recFile, 'utf8'));
+  const url = `https://github.com/cartwmic/scratch/pull/${prNumber}`;
+  setGh({ mergeCommit: squashCommit(rec.baseSha, execFileSync('git', ['-C', repo, 'rev-parse', rec.head + '^{tree}'], { encoding: 'utf8' }).trim()), pr: { headRefOid: rec.head, baseRefOid: rec.baseSha, body: `Plane: ${p.planeItem}\n` } });
+  clearMerges();
+  const before = planeCalls().length;
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: url, changeRecord: recFile })).result;
+  same([out.merged, out.outcome], [true, 'merged'], `liveRequirements ${JSON.stringify(liveRequirements)}: the real record merges`);
+  same(logRows().filter((x) => x.workflow === 'merge-gate' && x.prUrl === url && x.action === 'plane-done').map((x) => x.outcome), [outcome], `liveRequirements ${JSON.stringify(liveRequirements)}: the plane-done row`);
+  same(planeCalls().slice(before).filter((c) => c === `transition|${p.planeItem}|--state|Done`).length, outcome === 'moved' ? 1 : 0, `liveRequirements ${JSON.stringify(liveRequirements)}: Plane moved to Done only for an empty list`);
+  same(planeItemOf(p.planeItem).state, outcome === 'moved' ? 'Done' : 'In Progress', `liveRequirements ${JSON.stringify(liveRequirements)}: the item's state`);
+}
 console.log(JSON.stringify({ ok: true }));
 });
 """
