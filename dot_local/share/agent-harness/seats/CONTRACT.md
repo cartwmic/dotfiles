@@ -286,7 +286,7 @@ Kind of each call (the wrapper's classification; a leading flag is reattached in
 
 Path forms: the leading slash, an absolute URL, an `api/v3/` prefix and a query or trailing slash are dropped first. `--hostname` and the URL's host are ignored, so the rule is the same on every host. Field values are read as `key=value` from `-f`, `-F`, `--raw-field` and `--field` (long and short). The GraphQL scan is one left-to-right pass over the inline text: strings and comments skipped, a name followed by a colon skipped unless it is `$`-prefixed. A variable or fragment named like a protected field is refused too (a deliberate false positive, for leads only).
 
-Decision (`role_gate.decide`; seat_bind.role called once with `XDG_STATE_HOME` = `<H>/.local/state` and `COORDINATOR_STATE_DIR` = `<H>/.local/share/coordinator` set in a copy of the environment, never in `os.environ`):
+Decision (`role_gate.decide`; seat_bind.role called once, with a copy of the environment in which two pins are set, never `os.environ`: `XDG_STATE_HOME` = `<H>/.local/state`, and `COORDINATOR_STATE_DIR` = the personal `$leadState` of `dot_claude/modify_settings.json.tmpl:111`, with `<H>` as the home. That template line is the source of truth; `role_gate.py` sets both pins the same way):
 
 | Kind | Role answer | Verdict |
 |---|---|---|
