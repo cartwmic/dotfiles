@@ -53,7 +53,7 @@ def forced_script_slice():
     if old_suite.OLD:
         return forced_source()
     script_texts = [(ROOT / name).read_text() for name in RUN_SCRIPTS]
-    base_slice = source_slice.source_for(*script_texts)
+    base_slice = source_slice.source_for(*script_texts, keep=RUN_SCRIPTS)
     scratch = Path(tempfile.mkdtemp(prefix="codex-gate-slice-"))
     atexit.register(shutil.rmtree, str(scratch), True)
     dst = scratch / "tree"
