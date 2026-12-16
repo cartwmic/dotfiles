@@ -144,7 +144,7 @@ def main(argv=None):
     action_id = str(uuid.uuid4())
     print(f"check-proof-shape action_id={action_id}", file=sys.stderr)
     record = {"action_id": action_id, "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "repo": None, "base": None,
-              "head": None, "files_read": 0, "refusals": [], "outcome": None, "exit": None, "duration_s": None}
+              "head": None, "check_from": os.environ.get("CHECK_PROOF_SHAPE_FROM"), "files_read": 0, "refusals": [], "outcome": None, "exit": None, "duration_s": None}
 
     def finish(code, outcome):
         record.update(exit=code, outcome=outcome, duration_s=round(time.monotonic() - started, 3))
