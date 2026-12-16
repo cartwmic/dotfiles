@@ -1,0 +1,6 @@
+import sqlite3
+
+
+def test_write():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("INSERT INTO orchestration_v2_threads VALUES (1)")

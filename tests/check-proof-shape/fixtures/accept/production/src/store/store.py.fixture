@@ -1,0 +1,5 @@
+import sqlite3
+
+
+def write(conn):
+    conn.execute("INSERT INTO orchestration_v2_threads VALUES (1)")

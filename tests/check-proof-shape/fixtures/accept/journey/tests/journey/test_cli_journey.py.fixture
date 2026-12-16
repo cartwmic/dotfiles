@@ -1,0 +1,27 @@
+"""Thin real-caller journey: runs the real git binary, in parallel, with no mocks."""
+import subprocess
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+
+def run_git(args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True)
+
+
+class CliJourney(unittest.TestCase):
+    def test_version_and_init(self):
+        def init_repo(_):
+            with tempfile.TemporaryDirectory() as tmp:
+                run_git(["init", "-q", tmp])
+                return run_git(["-C", tmp, "rev-parse", "--is-inside-work-tree"]).stdout.strip()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            version = pool.submit(run_git, ["--version"])
+            inside = list(pool.map(init_repo, [0, 1]))
+        self.assertIn("git version", version.result().stdout)
+        self.assertEqual(inside, ["true", "true"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,336 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import register, {
+	GUARD_EXTENSION,
+	handleToolCall,
+	isManaged,
+	refusalFor,
+	roleArgs,
+	roleOf,
+	type Call,
+	type GuardRun,
+	type Launch,
+} from "./index.ts";
+
+// The real seat guard in this source tree (four folders up from this file is the repo root). Its policy, seats.json, sits beside it.
+const REAL_GUARD = fileURLToPath(new URL("../../../../dot_local/share/agent-harness/seats/seat_guard.py", import.meta.url));
+
+/** The explicit guard argument a managed seat launch carries, as the T3 seat template writes it. */
+const GUARD_ARGS = ["--extension", GUARD_EXTENSION];
+
+function scratch() {
+	const dir = mkdtempSync(join(tmpdir(), "seat-guard-pi-"));
+	return { dir, logPath: join(dir, "seat-guard.jsonl") };
+}
+
+/** A guard runner that records each call and answers with `answer` (exit 0 unless told otherwise). */
+function fakeGuard(answer: Partial<ReturnType<GuardRun>> = {}) {
+	const calls: { args: string[]; env: NodeJS.ProcessEnv; input: string }[] = [];
+	const run: GuardRun = (args, env, input) => {
+		calls.push({ args, env, input });
+		return { status: 0, stderr: "", ...answer };
+	};
+	return { run, calls };
+}
+
+/**
+ * Options for a test that stubs the guard run. The script is the real one in this tree, so the control check passes
+ * everywhere (a machine without a deployed guard must not change the result); only the run is faked.
+ */
+const stub = (run: GuardRun, logPath: string) => ({ script: REAL_GUARD, run, logPath });
+
+/** A launch the way the extension builds it: managed is decided from argv, as the extension does on each call. */
+function launch(argv: string[], env: NodeJS.ProcessEnv = {}): Launch {
+	return { managed: isManaged(argv), argv, env };
+}
+
+const call = (toolName: string, l: Launch): Call => ({ ...l, toolName });
+
+test("plain Pi: no seat name and no guard path, so nothing is checked, no guard runs and no line is written", () => {
+	const fake = fakeGuard();
+	const s = scratch();
+	assert.equal(refusalFor(call("bash", launch(["pi"])), stub(fake.run, s.logPath)), undefined);
+	assert.equal(fake.calls.length, 0);
+	assert.equal(existsSync(s.logPath), false, "plain Pi writes no refusal line");
+});
+
+test("plain Pi with an ordinary --name is still plain: a name alone is not a seat", () => {
+	const l = launch(["pi", "--name", "my-notes"]);
+	assert.equal(l.managed, false);
+	const fake = fakeGuard({ status: 2, stderr: "should not run" });
+	assert.equal(refusalFor(call("bash", l), stub(fake.run, scratch().logPath)), undefined);
+	assert.equal(fake.calls.length, 0);
+});
+
+test("plain Pi with some other extension is plain: only this guard's path makes a launch a seat launch", () => {
+	assert.equal(isManaged(["pi", "--extension", "/tmp/other/index.ts"]), false);
+});
+
+test("isManaged: a seat name or this guard's explicit path makes the session managed; nothing else does", () => {
+	assert.equal(isManaged(["pi", "--name", "seat:builder"]), true);
+	assert.equal(isManaged(["pi", "-n", "seat:builder"]), true);
+	assert.equal(isManaged(["pi", ...GUARD_ARGS]), true);
+	assert.equal(isManaged(["pi", "-e", GUARD_EXTENSION]), true);
+	assert.equal(isManaged(["pi", "--name", "builder"]), false, "a role without the seat prefix is not a seat launch");
+	assert.equal(isManaged(["pi", "--name=seat:builder"]), false, "Pi does not read --name=value as a name");
+	assert.equal(isManaged(["pi"]), false);
+});
+
+test("a guard path Pi swallows as the --name value still makes the session managed, and is refused for a missing role", () => {
+	const argv = ["pi", "--name", ...GUARD_ARGS];
+	assert.equal(isManaged(argv), true, "the guard path is seen even where Pi would read it as the name");
+	const fake = fakeGuard({ status: 0 });
+	const s = scratch();
+	const reason = refusalFor(call("bash", { managed: true, argv, env: {} }), stub(fake.run, s.logPath));
+	assert.match(reason ?? "", /missing role/);
+	assert.equal(fake.calls.length, 0);
+});
+
+test("roleArgs reads --name and -n the way Pi does: the next token is the value", () => {
+	assert.deepEqual(roleArgs(["pi", "--name", "seat:builder", "-n", "seat:builder"]), ["seat:builder", "seat:builder"]);
+	assert.deepEqual(roleArgs(["pi", "--name=seat:builder"]), [], "Pi does not read --name=value as a name, so it is no role here");
+	assert.deepEqual(roleArgs(["pi", "--name"]), [""], "a --name with no value is an empty name");
+	assert.deepEqual(roleArgs(["pi", "--name", "--name", "seat:builder"]), [""], "the second --name is the first one's value, not a name");
+});
+
+test("roleOf: the seat comes from --name seat:<seat>, and COORDINATOR_SEAT alone never supplies it", () => {
+	assert.deepEqual(roleOf(launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"])), { seat: "builder" });
+	const alone = roleOf({ managed: true, argv: ["pi", ...GUARD_ARGS], env: { COORDINATOR_SEAT: "builder" } });
+	assert.equal((alone as { rule?: string }).rule, "missing_role");
+});
+
+test("roleOf: a name without the seat prefix, or an empty seat, is a missing role", () => {
+	const plain = roleOf(launch(["pi", ...GUARD_ARGS, "--name", "builder"]));
+	assert.equal((plain as { rule?: string }).rule, "missing_role");
+	const empty = roleOf(launch(["pi", ...GUARD_ARGS, "--name", "seat:"]));
+	assert.equal((empty as { rule?: string }).rule, "missing_role");
+});
+
+test("roleOf: a COORDINATOR_SEAT that agrees with --name is fine; one that differs conflicts", () => {
+	assert.deepEqual(roleOf({ managed: true, argv: ["pi", "--name", "seat:builder"], env: { COORDINATOR_SEAT: "builder" } }), { seat: "builder" });
+	const other = roleOf({ managed: true, argv: ["pi", "--name", "seat:builder"], env: { COORDINATOR_SEAT: "reviewer" } });
+	assert.equal((other as { rule?: string }).rule, "conflicting_roles");
+});
+
+test("valid managed call: the guard runs as that seat with the raw Pi tool name, and an allow lets the call through", () => {
+	const fake = fakeGuard({ status: 0 });
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"], { COORDINATOR_SEAT: "" });
+	assert.equal(refusalFor(call("bash", l), stub(fake.run, scratch().logPath)), undefined);
+	assert.equal(fake.calls.length, 1);
+	const { args, env, input } = fake.calls[0];
+	assert.equal(args[0], "-I");
+	assert.equal(args[args.indexOf("--seat") + 1], "builder");
+	assert.equal(args[args.indexOf("--harness") + 1], "pi");
+	assert.equal(env.COORDINATOR_SEAT, "builder");
+	assert.equal(input, JSON.stringify({ tool_name: "bash" }), "only the raw Pi tool name is sent, never its input");
+});
+
+test("managed, role missing: refused before any guard runs, logged as missing_role with no tool input", () => {
+	const fake = fakeGuard({ status: 0 });
+	const s = scratch();
+	const reason = refusalFor(call("bash", launch(["pi", ...GUARD_ARGS])), stub(fake.run, s.logPath));
+	assert.match(reason ?? "", /missing role/);
+	assert.equal(fake.calls.length, 0, "no guard run, so no effect");
+	const line = JSON.parse(readFileSync(s.logPath, "utf8").trim());
+	assert.equal(line.rule, "missing_role");
+	assert.equal(line.outcome, "deny");
+	assert.equal(line.harness, "pi");
+	assert.equal(line.tool, "bash");
+	assert.equal(line.mapped, null, "the Pi mapper has not run, so no mapped name is written");
+	assert.ok(!("input" in line) && !("tool_input" in line), "tool input is never logged");
+});
+
+test("managed, no --name but COORDINATOR_SEAT set: refused as missing_role, never run as the inherited seat", () => {
+	const fake = fakeGuard({ status: 0 });
+	const l = launch(["pi", ...GUARD_ARGS], { COORDINATOR_SEAT: "builder" });
+	assert.match(refusalFor(call("bash", l), stub(fake.run, scratch().logPath)) ?? "", /missing role/);
+	assert.equal(fake.calls.length, 0);
+});
+
+test("managed, --name with no value is a missing role, not an owner session", () => {
+	const fake = fakeGuard({ status: 0 });
+	const l = launch(["pi", ...GUARD_ARGS, "--name"]);
+	assert.match(refusalFor(call("bash", l), stub(fake.run, scratch().logPath)) ?? "", /missing role/);
+	assert.equal(fake.calls.length, 0);
+});
+
+test("managed, two different seats: refused as conflicting roles before any guard runs", () => {
+	const fake = fakeGuard({ status: 0 });
+	const s = scratch();
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:builder", "--name", "seat:reviewer"]);
+	assert.match(refusalFor(call("bash", l), stub(fake.run, s.logPath)) ?? "", /conflicting roles/);
+	assert.equal(fake.calls.length, 0);
+	assert.equal(JSON.parse(readFileSync(s.logPath, "utf8").trim()).rule, "conflicting_roles");
+});
+
+test("managed, the same seat given twice (long and short form) is not a conflict", () => {
+	const fake = fakeGuard({ status: 0 });
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:builder", "-n", "seat:builder"]);
+	assert.equal(refusalFor(call("bash", l), stub(fake.run, scratch().logPath)), undefined);
+	assert.equal(fake.calls.length, 1);
+});
+
+test("managed, --name and COORDINATOR_SEAT disagree: refused as conflicting roles before any guard runs", () => {
+	const fake = fakeGuard({ status: 0 });
+	const s = scratch();
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"], { COORDINATOR_SEAT: "reviewer" });
+	assert.match(refusalFor(call("bash", l), stub(fake.run, s.logPath)) ?? "", /conflicting roles/);
+	assert.equal(fake.calls.length, 0);
+});
+
+test("managed, missing control: no guard script, or no seats.json beside it, is refused before any effect", () => {
+	const fake = fakeGuard({ status: 0 });
+	const s = scratch();
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"]);
+	const noScript = refusalFor(call("bash", l), { run: fake.run, script: join(s.dir, "absent", "seat_guard.py"), logPath: s.logPath });
+	assert.match(noScript ?? "", /missing control/);
+	const bare = join(s.dir, "bare");
+	mkdirSync(bare);
+	writeFileSync(join(bare, "seat_guard.py"), "");
+	const noPolicy = refusalFor(call("bash", l), { run: fake.run, script: join(bare, "seat_guard.py"), logPath: s.logPath });
+	assert.match(noPolicy ?? "", /missing control/);
+	assert.equal(fake.calls.length, 0);
+	const rules = readFileSync(s.logPath, "utf8").trim().split("\n").map((text) => JSON.parse(text).rule);
+	assert.deepEqual(rules, ["missing_control", "missing_control"]);
+});
+
+test("managed, the guard does not answer (timeout or no exit code): refused as guard_failed, never allowed", () => {
+	const s = scratch();
+	const fake = fakeGuard({ status: null, error: new Error("ETIMEDOUT") });
+	const reason = refusalFor(call("bash", launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"])), stub(fake.run, s.logPath));
+	assert.match(reason ?? "", /guard_failed/);
+	assert.equal(JSON.parse(readFileSync(s.logPath, "utf8").trim()).rule, "guard_failed");
+});
+
+test("managed, the guard exits 1 (neither allow nor deny): refused as guard_failed", () => {
+	const s = scratch();
+	const fake = fakeGuard({ status: 1, stderr: "" });
+	assert.match(refusalFor(call("bash", launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"])), stub(fake.run, s.logPath)) ?? "", /guard_failed/);
+});
+
+test("managed, the guard denies with a reason: the reason comes back and this extension adds no second line", () => {
+	const s = scratch();
+	const fake = fakeGuard({ status: 2, stderr: "seat guard: deny_class: Write is in builder's deny_tool_classes\n" });
+	const reason = refusalFor(call("write", launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"])), stub(fake.run, s.logPath));
+	assert.match(reason ?? "", /deny_class/);
+	assert.equal(existsSync(s.logPath), false, "the guard logged this deny itself");
+});
+
+test("managed, the guard exits 2 with no reason text: refused as guard_failed", () => {
+	const s = scratch();
+	const fake = fakeGuard({ status: 2, stderr: "" });
+	assert.match(refusalFor(call("bash", launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"])), stub(fake.run, s.logPath)) ?? "", /guard_failed/);
+});
+
+test("handleToolCall: a refusal blocks with the reason, and an allow lets the call run", () => {
+	const s = scratch();
+	const blocked = handleToolCall({ toolName: "bash" }, launch(["pi", ...GUARD_ARGS]), { logPath: s.logPath });
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /missing role/);
+	const fake = fakeGuard({ status: 0 });
+	assert.equal(handleToolCall({ toolName: "bash" }, launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"]), stub(fake.run, s.logPath)), undefined);
+});
+
+test("handleToolCall: a fault while checking a managed call blocks it as guard_failed and is logged", () => {
+	const s = scratch();
+	const blocked = handleToolCall({ toolName: "bash" }, launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"]), {
+		script: REAL_GUARD,
+		run: () => {
+			throw new TypeError("boom");
+		},
+		logPath: s.logPath,
+	});
+	assert.equal(blocked?.block, true, "a fault never lets a managed call run");
+	assert.match(blocked?.reason ?? "", /guard_failed/);
+	const line = JSON.parse(readFileSync(s.logPath, "utf8").trim());
+	assert.equal(line.rule, "guard_failed");
+	assert.equal(line.seat, "builder");
+});
+
+/** A stand-in for Pi's extension API: it records what the default export registers. Calling a flag method would throw here. */
+function fakePi() {
+	const registeredFlags: string[] = [];
+	const handlers: ((event: { toolName: string }) => unknown)[] = [];
+	const pi = {
+		on: (_event: string, fn: (event: { toolName: string }) => unknown) => {
+			handlers.push(fn);
+		},
+	};
+	register(pi as unknown as Parameters<typeof register>[0]);
+	return { registeredFlags, handlers };
+}
+
+test("the default export registers exactly one tool_call handler and no flag, so the guard loads and runs once", () => {
+	const { registeredFlags, handlers } = fakePi();
+	assert.deepEqual(registeredFlags, []);
+	assert.equal(handlers.length, 1);
+});
+
+test("the default export leaves a plain session alone (no seat name and no guard path in argv)", () => {
+	const before = process.argv;
+	process.argv = ["node", "pi"];
+	try {
+		assert.equal(fakePi().handlers[0]({ toolName: "bash" }), undefined);
+	} finally {
+		process.argv = before;
+	}
+});
+
+test("the default export reads this process's argv: a guard path with no seat name is refused as missing_role", () => {
+	const s = scratch();
+	const before = { argv: process.argv, log: process.env.SEAT_GUARD_LOG };
+	process.argv = ["node", "pi", ...GUARD_ARGS, "--name", "notes"];
+	process.env.SEAT_GUARD_LOG = s.logPath; // the refusal writes its line to the log, so keep it out of the real one
+	try {
+		const blocked = fakePi().handlers[0]({ toolName: "bash" }) as { block: boolean; reason: string };
+		assert.equal(blocked.block, true);
+		assert.match(blocked.reason, /missing role/);
+	} finally {
+		process.argv = before.argv;
+		if (before.log === undefined) delete process.env.SEAT_GUARD_LOG;
+		else process.env.SEAT_GUARD_LOG = before.log;
+	}
+});
+
+test("real guard, valid managed call: the ordinary guard allows Bash for builder", () => {
+	const s = scratch();
+	const guardLog = join(s.dir, "guard.jsonl");
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:builder"], { ...process.env, COORDINATOR_SEAT: "", SEAT_GUARD_LOG: guardLog });
+	assert.equal(refusalFor(call("bash", l), { script: REAL_GUARD, logPath: s.logPath }), undefined);
+	const line = JSON.parse(readFileSync(guardLog, "utf8").trim());
+	assert.equal(line.outcome, "allow");
+	assert.equal(line.harness, "pi");
+	assert.equal(line.seat, "builder");
+	assert.equal(line.mapped, "Bash");
+});
+
+test("real guard, scout may not write: refused by the guard's not_allowed_class rule, and the guard logs it", () => {
+	const s = scratch();
+	const guardLog = join(s.dir, "guard.jsonl");
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:scout"], { ...process.env, COORDINATOR_SEAT: "", SEAT_GUARD_LOG: guardLog });
+	assert.match(refusalFor(call("write", l), { script: REAL_GUARD, logPath: s.logPath }) ?? "", /not_allowed_class/);
+	const line = JSON.parse(readFileSync(guardLog, "utf8").trim());
+	assert.equal(line.outcome, "deny");
+	assert.equal(line.mapped, "Write");
+	assert.equal(existsSync(s.logPath), false, "the guard logged this deny, so the extension adds no line");
+});
+
+test("real guard, powershell is judged as Bash: scout may run it, as it may run bash", () => {
+	const s = scratch();
+	const guardLog = join(s.dir, "guard.jsonl");
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:scout"], { ...process.env, COORDINATOR_SEAT: "", SEAT_GUARD_LOG: guardLog });
+	assert.equal(refusalFor(call("powershell", l), { script: REAL_GUARD, logPath: s.logPath }), undefined);
+	const line = JSON.parse(readFileSync(guardLog, "utf8").trim());
+	assert.equal(line.tool, "powershell");
+	assert.equal(line.mapped, "Bash");
+});
+
+test("real guard, unknown role: refused by the guard's unknown_seat rule", () => {
+	const s = scratch();
+	const l = launch(["pi", ...GUARD_ARGS, "--name", "seat:no-such-seat"], { ...process.env, COORDINATOR_SEAT: "", SEAT_GUARD_LOG: join(s.dir, "guard.jsonl") });
+	assert.match(refusalFor(call("bash", l), { script: REAL_GUARD, logPath: s.logPath }) ?? "", /unknown_seat/);
+});

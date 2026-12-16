@@ -1,0 +1,58 @@
+// Prototype of the paved road: the Watchdog title cases from ledger_journey.py, run against the pure functions directly.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { titleTriggers, renderTitle, TITLE_BUDGET, isWorkflowFailureOutcome } from "./watchdog-title.ts";
+
+const zero = (over: Record<string, number>) => ({
+  waiverNew: 0, livenessFlagged: 0, notifyFailures: 0, sourceErrors: 0, planRepeatNew: 0, readbackFailures: 0,
+  cardReadbackFailures: 0, churnAlerts: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, traceErrors: 0,
+  planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, stalledThreads: 0,
+  threadCheckFailures: 0, orphanSubagents: 0, stewardFaults: 0, ...over,
+});
+const title = (c: Record<string, number>) => renderTitle("Watchdog alert: ", titleTriggers(zero(c) as any)).title;
+
+test("g-crash-plus: repeat + crash, no workflow failure", () => {
+  assert.equal(title({ planRepeatNew: 1, crashedRuns: 1 }),
+    "Watchdog alert: 1 new or changed repeat flags, 1 crashed runs in the latest watchdog scan");
+});
+test("g-crash-plus with the plan failure counted (the 85-minute run's mismatch)", () => {
+  assert.equal(title({ planRepeatNew: 1, workflowFailures: 1, crashedRuns: 1 }),
+    "Watchdog alert: 1 new or changed repeat flags, 1 workflow failures, 1 crashed runs in the latest watchdog scan");
+});
+test("a refused waiver is named once, not also as liveness", () => {
+  assert.equal(title({ waiverNew: 1, livenessFlagged: 1 }), "Watchdog alert: 1 refused waivers in the latest watchdog scan");
+});
+test("agent-check errors show only at the threshold", () => {
+  assert.doesNotMatch(title({ agentCheckErrors: 4, crashedRuns: 1 }), /agent-check/);
+  assert.match(title({ agentCheckErrors: 5, crashedRuns: 1 }), /5 agent-check errors/);
+});
+test("card read-backs are not counted twice as deliveries", () => {
+  assert.equal(title({ readbackFailures: 2, cardReadbackFailures: 1 }),
+    "Watchdog alert: 1 unconfirmed deliveries, 1 unconfirmed watchdog card notices in the latest watchdog scan");
+});
+test("every trigger at once: fits the budget, keeps every hard part, folds routine parts into a counted tail", () => {
+  const many = { waiverNew: 1, livenessFlagged: 3, notifyFailures: 1, sourceErrors: 1, planRepeatNew: 1, readbackFailures: 2,
+    cardReadbackFailures: 1, churnAlerts: 1, agentCheckErrors: 5, workflowFailures: 3, crashedRuns: 1, traceErrors: 1,
+    linksExpiring: 1, stalledThreads: 1, orphanSubagents: 1, planeSyncFailures: 1, planeSyncStale: 1, missedWakes: 1,
+    incompleteApprovals: 1, threadCheckFailures: 1, stewardFaults: 1 };
+  const { title: t, full } = renderTitle("Watchdog alert: ", titleTriggers(zero(many) as any));
+  assert.equal(full, false);
+  assert.ok(t.length <= TITLE_BUDGET, `${t.length} > ${TITLE_BUDGET}`);
+  for (const hard of ["waivers refused 1", "liveness 2", "sends failed 1", "source errors 1", "repeats 1",
+    "deliveries unconfirmed 1", "card notices unconfirmed 1", "churn 1"]) assert.ok(t.includes(hard), hard);
+  assert.match(t, /\+\d+ more triggers \(\d+\) listed in the notice$/);
+});
+test("NOT NOTIFIED prefix still fits the 280-char card limit", () => {
+  const huge = Object.fromEntries(Object.keys(zero({})).map((k) => [k, 999]));
+  const { title: t } = renderTitle("Watchdog alert: ", titleTriggers(zero(huge) as any));
+  assert.ok(("NOT NOTIFIED: " + t).length <= 280);
+});
+
+test("76d0bb's real question: a seeded plan-failed row is a workflow failure, so g-crash-plus names it", () => {
+  const seeded = [{ outcome: "plan-failed" }]; // the g-crash-plus seed; the repeat dedupe makes two runs one row
+  const workflowFailures = seeded.filter((r) => isWorkflowFailureOutcome(r.outcome)).length;
+  assert.equal(workflowFailures, 1);
+  assert.equal(title({ planRepeatNew: 1, workflowFailures, crashedRuns: 1 }),
+    "Watchdog alert: 1 new or changed repeat flags, 1 workflow failures, 1 crashed runs in the latest watchdog scan");
+  assert.equal(isWorkflowFailureOutcome("ok"), false);
+});

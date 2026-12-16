@@ -1,0 +1,7 @@
+from unittest import mock
+
+X = 1
+
+
+def test_old():
+    assert mock is not None

@@ -1,0 +1,8 @@
+import subprocess
+
+
+def test_build():
+    subprocess.run(
+        ["gcc", "-o", "out", "x.c"],
+        check=True,
+    )

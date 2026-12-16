@@ -1,0 +1,6 @@
+import { test } from "node:test";
+const sep = `${ "`" }`;
+vi.mock("./x.js");
+test("separator is set", () => {
+  if (sep.length < 1) throw new Error("sep");
+});

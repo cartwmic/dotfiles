@@ -1,0 +1,2 @@
+#!/bin/sh
+mkdir -p out && gcc -o out/x x.c

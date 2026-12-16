@@ -1,0 +1,3 @@
+import { spawnSync } from "node:child_process";
+export type Options = { script?: string; run?: (args: string[]) => number };
+export const run = (o: Options) => spawnSync("true", [], { env: {} }).status;

@@ -1,0 +1,6 @@
+import { test } from "node:test";
+const quote = /'/;
+vi.mock("./x.js");
+test("quote matches", () => {
+  if (!quote.test("'")) throw new Error("quote");
+});

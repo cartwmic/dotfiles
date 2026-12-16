@@ -1,0 +1,11 @@
+from typing import Protocol
+
+
+class Runner(Protocol):
+    def run(self, args: list[str]) -> int: ...
+
+
+class SubprocessRunner:
+    def run(self, args: list[str]) -> int:
+        import subprocess
+        return subprocess.run(args).returncode

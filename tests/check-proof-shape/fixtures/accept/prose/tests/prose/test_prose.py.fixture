@@ -1,0 +1,6 @@
+# from unittest import mock is what we avoid here
+NOTE = "unittest.mock and curl are words in prose"
+
+
+def test_note():
+    assert NOTE

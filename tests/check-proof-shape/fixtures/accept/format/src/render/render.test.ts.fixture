@@ -1,0 +1,7 @@
+import { test } from "node:test";
+import { render, type Format } from "./render.ts";
+
+test("render passes the formatter through", () => {
+  const f: Format = (x) => String(x);
+  if (render(1, f).charAt(0) !== "1") throw new Error("format");
+});

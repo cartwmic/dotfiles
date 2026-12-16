@@ -18,10 +18,10 @@
   "DP-09": "Actual and should 4: whether a cap hides incorrect behaviour or reflects a real external limit is judgment; no code, static or runtime check can tell them apart.",
   "DP-10": "Actual and should 4: whether a shortcut is good enough for the repo's bar is a judgment about that bar; no code, static or runtime check can judge good enough.",
   "DP-11": "Actual and should 4: whether a prior-art search was real and sufficient is judged in the design record; no check can see the search or judge its finding.",
-  "DP-12": "Actual 4: a model reads for outside proof in review. Should 3: a merge gate refuses a PR with no outside proof run, a verification check; no such gate exists yet.",
+  "DP-12": "Actual 4: a model reads for outside proof in review. Should 3: a verification check refuses a change whose wiring has no real-caller journey and whose new pure logic has no zero-mock pure test; the check-proof-shape command (Two-Lane) is the first step, and its CI step waits for Kernel Wiring B.",
   "DP-13": "Actual and should 4: finding an intent tension and recommending a resolution is judgment; no code, static or runtime check can see it.",
   "DP-14": "Actual and should 4: a log-schema check could refuse a malformed record, but whether an action needs a record or a log replays the user's experience is judgment; no code, static or runtime check can judge that.",
-  "DP-15": "Actual 4: a model reads for slow suites. Should 3: a timed run refuses a proof suite over its time budget, a verification check; no such run exists yet.",
+  "DP-15": "Actual 4: a model reads for slow suites. Should 3: a timed run refuses a proof suite over its time budget, a verification check. Two-Lane: the journey top stays thin and capped, and the timed refusal waits for PR 2b's 300 s deadline, which is not merged yet.",
   "DP-16": "Actual and should 4: whether a reviewer finds nothing to clean up later is judgment; no code, static or runtime check can see future cleanup.",
   "DP-ENF": "Actual and should 4. Reviewers judge whether a gate gives the exact command, helper or pattern and whether it saves work. No automated check makes that judgment."
  },
@@ -1561,13 +1561,13 @@
    "id": "DP-12",
    "file": "design-principles.md",
    "kind": "section",
-   "text_sha256": "3511cdee987bd1e5daa9ef97ec2b13d72e6863369504ac7823344da48374535e",
+   "text_sha256": "6fbfd766c7b62de2e97a9e64e41829565c2ec2a598163386efbdd1db615f5b4e",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
    "judge": {
-    "question": "Does the complete proposed change prove itself through a real user or caller entry point, ending in an observable completed result? Does it show a distinct fault that journey catches, and an equivalent internal rewrite that still gives the same result? A scripted outside service may stand in for an outside dependency. An isolated helper call, a relabelled test or a green count is not that proof. Keep complementary coverage. Flag brittle internals, vacuous checks, redundancy and avoidable scaffolding, each with concrete evidence and its consequence. Resolve missing proof by getting the caller evidence or by removing the unsupported addition from the proposal. Never resolve it by deleting existing coverage.",
-    "evidence": "The complete base-to-candidate test-case diff for the exact revisions, wherever the changes are and whatever the files are named. It covers new suites, cases added inside existing suites, parameter rows, moves, rewrites and removals. Give enough source context and the actual journey receipts to check every citation. A verified empty diff is evidence. A missing, truncated, mismatched or stale diff is not. The verdict is holds only on sufficient cited evidence, violated when a breach is shown, and unproven when proof is missing. The first independent judgments are blind to screening, expected answers, private labels and each other. The later shared judge path produces, checks and delivers these inputs. Main may approve a future control only for a genuine gap. That needs a specific observable failure that a real journey demonstrably cannot induce or distinguish, the journey attempted and the reason it fails, and the smallest complementary check that catches that fault and survives a behavior-preserving rewrite. The outer journey is still required. This grants no present exception, agent waiver, permission to add tests or blanket allowance for library changes."
+    "question": "Does wiring or an effect in the proposed change prove itself through a real user or caller entry point, ending in an observable completed result? Does it show a distinct fault that journey catches, and an equivalent internal rewrite that still gives the same result? Does new pure logic have a zero-mock pure test, run in-process, whose absence is a finding? Mocks, patches and hand-written stand-ins of I/O ports are refused as proof. A scripted outside service may stand in for an outside dependency. A relabelled test or a green count is not that proof. Keep complementary coverage. Flag brittle internals, vacuous checks, redundancy and avoidable scaffolding, each with concrete evidence and its consequence. Resolve missing proof by getting the caller evidence or by removing the unsupported addition from the proposal. Never resolve it by deleting existing coverage.",
+    "evidence": "The complete base-to-candidate test-case diff for the exact revisions, wherever the changes are and whatever the files are named. It covers new suites, cases added inside existing suites, parameter rows, moves, rewrites and removals. Give enough source context and the actual journey receipts to check every citation. A verified empty diff is evidence. A missing, truncated, mismatched or stale diff is not. The verdict is holds only on sufficient cited evidence, violated when a breach is shown, and unproven when proof is missing. The first independent judgments are blind to screening, expected answers, private labels and each other. The later shared judge path produces, checks and delivers these inputs. Two-Lane evidence: the real-caller journey run for wiring and effects, and a zero-mock pure test for new pure logic. No Untested-change: waiver covers pure logic."
    },
    "audit_id": null
   },
@@ -1595,7 +1595,7 @@
    "id": "DP-15",
    "file": "design-principles.md",
    "kind": "section",
-   "text_sha256": "3723bac43cb52f4beea169ead8399c3f6e3a5f989db214d120858af7c5840d33",
+   "text_sha256": "4739787ba9b6ce7d2cc8a87e95e4c0147b515854da2a1b80e9c8d3da808548d9",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,

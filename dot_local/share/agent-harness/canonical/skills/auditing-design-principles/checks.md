@@ -30,7 +30,7 @@ Judge layers by import direction, not folder names, and scale to the component, 
 - **Domain and use cases split** where the component is big enough that the split pays.
 - **Composition root.** Concrete adapters built inside domain code instead of once at the edge.
 - **Swap test.** For each adapter, write "to replace X with Y I would change …". A swap that touches domain code is a leak.
-- **Testable without real I/O.** Domain and use cases tested with in-memory fakes of their ports. Tests that mock the domain itself point at the wrong dependency (also §12).
+- **Testable without real I/O.** Domain and use cases tested with zero-mock pure tests of their logic and real-caller journeys for wiring; tests that fake ports or mock the domain are a finding (also §12).
 - **Feature flow.** If history allows, sample recent features in `git log`: one that had to change outer layers first suggests a missing inner abstraction.
 - Gate: as in §2.
 
@@ -68,7 +68,7 @@ Look for a recorded adopt / wrap / borrow / build decision per component (design
 ## 12. Verified from the outside
 - Find a test or journey that drives the real entry point (the CLI, the page, the public API) to a finished outcome. Run it in the scratch worktree.
 - Sample 3–5 tests and apply the section's two imagined edits. Report tests that fail either.
-- Count mocks or monkeypatches of the repo's own modules per test file; state the threshold and why.
+- Pure logic without a zero-mock pure test is a finding. Any mock, patch or hand-written port stand-in in a test is a finding; run `check-proof-shape` on the change when there is a diff.
 - External systems in tests should be dummies or scripted backends unless the test is about that system.
 
 ## 13. Resolve intent tensions

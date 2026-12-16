@@ -1,0 +1,2298 @@
+"""Ledger journey for the owed-commitment checks: real manual `watchdog-hourly` starts on a disposable T3 server, per ref.
+
+Each case owns one scratch home and one loopback server. The only constructed inputs are the ledger stub's owed,
+open-asks and all-asks replies (each can fail or return malformed rows), the canned thread reads, the obl source and the
+owner's agent-check rows, which sit at fixed minutes before the scan clock (WATCHDOG_NOW).
+The staged ref runs unmodified apart from the scratch timer removal done by replay.stage.
+
+Observations are printed as they are seen. HEAD is compared with its expectations; main is checked for the
+outcomes it must show without owed rows. A LEDGER line is printed only for a ref with no mismatch and no missing
+evidence, and only after every journey (standing, title_journeys, delivery_journeys) has returned and the scratch
+root is removed.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import handoffs  # noqa: E402
+import receipts  # noqa: E402
+import replay  # noqa: E402
+import triage  # noqa: E402
+from scratch import Scratch, append_rows, iso, now_ms, read_json, read_rows, write_json  # noqa: E402
+
+UTC = dt.timezone.utc
+OWNER = {"ws-a": "ws-a-owner", "ws-b": "ws-b-owner"}
+WS_A = "ledger:ws-a"
+# Constructed hold openings, worded as the approved amendment sets. The observed openings stay in the fixture only.
+EXCLUSION_STATES = {
+    "ex-idle": "Idle on purpose under the fleet hold",
+    "ex-paused": "Paused on purpose under the fleet hold",
+    "ex-quiet": "Quiet on purpose under the fleet hold",
+    "ex-held": "Held under the fleet hold",
+    "ex-park": "Parked: waiting on review",
+}
+EXCLUDED_FLAGS = ["ex-kept", "ex-lead", "ex-idle", "ex-paused", "ex-quiet", "ex-held"]
+# Liveness rows that are flags. `cleared` and `false-alert` rows are not counted as flags.
+FLAG_OUTCOMES = {"missing-handoff", "hold-expired", "overdue-owed", "cleared-dependency", "waiver-refused"}
+# Commitment text that must never reach the triage model (stewards.ts:1238).
+TRIAGE_LEAKS = ("#owed:", "owed:", "overdue-owed", "owed #", "ledger-asks-all")
+MALFORMED_REPLIES = {
+    "owed-malformed-workstream": json.dumps([{"name": "ws-a", "pane": "t3:x"}]),
+    "owed-malformed-mixed": json.dumps([
+        {"id": 1, "state": "open", "workstream": "ws-a", "due_at": None, "ask_id": None, "ask_trigger": False},
+        {"name": "ws-a"}]),
+    "owed-malformed-no-trigger": json.dumps([{"id": 1, "state": "open", "workstream": "ws-a", "due_at": None, "ask_id": 11}]),
+    "owed-malformed-ask-id": json.dumps([{"id": 1, "state": "open", "workstream": "ws-a", "due_at": None,
+                                          "ask_id": "11", "ask_trigger": True}]),
+    "owed-malformed-object": json.dumps({"rows": []}),
+    "owed-malformed-text": "not json",
+}
+# Cases whose HEAD requirement is a named error and a real watchdog-alert card. _observe checks the card on strict HEAD only.
+ALERT_CASES = set(MALFORMED_REPLIES) | {"owed-failed-direct", "owed-failed-gate", "owed-failed-both", "failed-full-asks"}
+TYPES = {
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "null": lambda v: v is None,
+}
+CLEARED_CASES = ["cleared", "cleared-log-before", "cleared-log-running", "cleared-log-read-error", "cleared-log-after",
+                 "cleared-relay", "cleared-running", "cleared-read-error", "cleared-closed-only", "cleared-no-valid-time"]
+WRONG_CASES = {"different-id": "wrongAsk", "closed": "wrongAsk-closed", "no-trigger": "wrongAsk-notrigger"}
+
+
+def _ledger(name, status, pane="", state="free text, never read", **extra):
+    row = {"name": name, "status": status, "state": state, "pane": pane,
+           "conversation": "", "closed_at": None, "parked_at": None, "parked_why": None, "unparked_at": None}
+    row.update(extra)
+    return row
+
+
+def _owed(item_id, workstream, due_at=None, ask_id=None, trigger=False):
+    return {"id": item_id, "state": "open", "workstream": workstream, "due_at": due_at,
+            "ask_id": ask_id, "ask_trigger": trigger}
+
+
+def _ask(item_id, workstream=None, worker=None, state="open", answered_at=None, closed_at=None):
+    # The schema's worker is a string, so an ask with no named worker gets a constructed pane that no owner thread uses.
+    return {"id": item_id, "state": state, "workstream": workstream, "worker": worker or f"t3:constructed-worker-{item_id}",
+            "answered_at": answered_at, "closed_at": closed_at}
+
+
+DEFAULT_ROWS = [_ledger("ws-a", "active", "t3:ws-a-owner"), _ledger("ws-b", "active", "t3:ws-b-owner")]
+
+
+def _fits(value, spec):
+    """True when the value matches one alternative of a schema type such as `string|null`."""
+    return any(TYPES[alt](value) for alt in spec.split("|") if alt in TYPES)
+
+
+def _schema_check(fixture):
+    """First replay step: the constructed rows and the observed rows match the fixture's schema names and types."""
+    problems = []
+    schema = fixture["observed"]["schema"]
+    for kind, make_samples in (
+            ("owed", [_owed(1, "ws-a"), _owed(1, "ws-a", due_at="2026-12-14T00:00:00Z", ask_id=11, trigger=True)]),
+            ("asks", [_ask(11, workstream="ws-a", worker="w", state="answered", answered_at="t", closed_at="t"),
+                      _ask(11, workstream=None, worker="w")])):
+        declared = {}
+        for entry in schema[kind]:
+            name, spec = entry.split(":", 1)
+            declared[name] = spec
+        for sample in make_samples:
+            if set(sample) != set(declared):
+                problems.append(f"{kind}: keys {sorted(sample)} != schema {sorted(declared)}")
+            for name, value in sample.items():
+                if name in declared and not _fits(value, declared[name]):
+                    problems.append(f"{kind}.{name}={value!r} does not fit {declared[name]}")
+    owed_names = {e.split(":", 1)[0] for e in schema["owed"]}
+    for row in fixture["observed"]["owed_rows"]:
+        names = {k for k in row if not k.startswith("_")}
+        if names != owed_names:
+            problems.append(f"observed owed row keys {sorted(names)} do not match the owed schema")
+    if problems:
+        raise SystemExit("SCHEMA MISMATCH: " + "; ".join(problems))
+    print(f"schema: owed and asks constructors match fixture observed.schema "
+          f"({len(schema['owed'])} owed, {len(schema['asks'])} asks names)", flush=True)
+
+
+def _ledger_stub(s, owed, open_asks, all_asks, *, owed_text=None, owed_exit=0, all_exit=0, rows=None):
+    """Ledger argv answered separately: owed rows (or a raw reply), open asks, all asks; anything else is the workstream list."""
+    files = {}
+    # rows=None is the default workstreams; rows=[] is an explicit empty list, so a control can have no workstreams.
+    for key, value in (("open", open_asks), ("all", all_asks), ("rows", DEFAULT_ROWS if rows is None else rows)):
+        path = s.work / f"ledger-{key}.json"
+        write_json(path, value)
+        files[key] = shlex.quote(str(path))
+    owed_path = s.work / "ledger-owed.txt"
+    if owed_text is None:
+        write_json(owed_path, owed)
+    else:
+        owed_path.write_text(owed_text)
+    files["owed"] = shlex.quote(str(owed_path))
+    s.stub("ledger", "#!/bin/sh\n"
+           'case "$*" in\n'
+           f'  "list owed --state open --json") cat {files["owed"]}; exit {owed_exit} ;;\n'
+           f'  "list asks --state open --json") cat {files["open"]} ;;\n'
+           f'  "list asks --json") cat {files["all"]}; exit {all_exit} ;;\n'
+           f'  *) cat {files["rows"]} ;;\n'
+           "esac\n")
+
+
+def _threads(s, extra=None):
+    # Owners are idle unless `extra` says otherwise: no run, no background task, no request, no wait, no recent log.
+    threads = {OWNER["ws-a"]: {"thread": {}}, OWNER["ws-b"]: {"thread": {}}}
+    threads.update(extra or {})
+    write_json(s.ops / "canned-threads.json", threads)
+
+
+def _notice(s, t, case):
+    """The one liveness notice this scan sent: its captured text, and a real read-back at its saved destination. None when no flag was new."""
+    sent = t.sent("liveness")
+    if not sent:
+        return None
+    if len(sent) != 1:
+        raise SystemExit(f"missing evidence: {case}: {len(sent)} liveness notices sent, want one")
+    row = sent[0]
+    dest, marker = row.get("destination") or "", row.get("marker") or ""
+    text = receipts.captured(t, marker, dest) if marker and dest else None
+    if text is None:
+        raise SystemExit(f"missing evidence: {case}: the liveness notice has no captured text at its destination")
+    s.cli_read(dest, 50, marker)
+    return {"destination": dest, "items": sorted(str(i) for i in (row.get("items") or [])), "text": text, "readback": "ok"}
+
+
+def _triage(s, case, flags, scan, strict):
+    """The triage input of this scan. Required whenever the scan had candidates. On HEAD its keys are triage.TRIAGE_FIELDS, and no commitment text is in it."""
+    required = bool(flags) or (scan.get("candidateCount") or 0) > 0
+    if not s.triage_input.exists():
+        if required:
+            raise SystemExit(f"missing evidence: {case}: the scan had candidates but no triage input was written")
+        return {"keysOk": None, "leaks": []}
+    text = s.triage_input.read_text(errors="replace")
+    keys = set(read_json(s.triage_input))
+    leaks = [n for n in TRIAGE_LEAKS if n in text] + [f for f in flags if "#owed:" in f and f in text]
+    return {"keysOk": keys == triage.TRIAGE_FIELDS if strict else None, "leaks": leaks}
+
+
+def _observe(s, case, strict, at=None):
+    """One manual tick at the fixed clock `at` (or real time), read back: the measured flags (flag outcomes only), the scan details
+    split by line, the liveness notice and the triage input. On strict HEAD an alert case also reads its watchdog-alert card (_alert).
+    The triage file is removed first, so it is this tick's input only."""
+    s.triage_input.unlink(missing_ok=True)
+    t = s.tick(case, at)
+    flags = sorted(str(r.get("item")) for r in t.rows if r.get("action") == "watchdog-liveness" and r.get("outcome") in FLAG_OUTCOMES)
+    details = t.result.get("details") or ""
+    lines = details.splitlines() if isinstance(details, str) else [str(x) for x in details]
+    notice = _notice(s, t, case)
+    if flags and notice is None:
+        raise SystemExit(f"missing evidence: {case}: {len(flags)} flags and no liveness notice")
+    obs = {"case": case, "flags": flags, "flagRows": len(flags), "livenessFlagged": t.scan.get("livenessFlagged"),
+            "candidateCount": t.scan.get("candidateCount"), "sourceStatus": t.scan.get("sourceStatus"),
+            "livenessOverdueActive": t.scan.get("livenessOverdueActive"),
+            "livenessClearedActive": t.scan.get("livenessClearedActive"),
+            "detailLines": lines, "notice": notice, "triage": _triage(s, case, flags, t.scan, strict),
+            "starts": len(s.runs),
+            "errors": [e for e in lines if any(k in e for k in (
+                "dependency-read", "ledger-owed", "ledger-asks-all", "unknown-dependency", "thread-read"))]}
+    if strict and case in ALERT_CASES:
+        obs["alert"] = _alert(s, t, case)
+    return obs
+
+
+def _alert(s, t, case):
+    """The watchdog-alert card an alert case must send on strict HEAD. Its captured question, acknowledgement, run record and
+    body, the marker read back at the saved destination, one card saved to the Coordinator and run outcome alerted:ack are all
+    required: any gap is missing evidence and fails closed. Returns counts, flags, outcome and lengths only, never the marker,
+    the destination or the text."""
+    card = _card(s, t)
+    captured = all(t.file(name).is_file() for name in ("question.json", "ack.json", "run.json"))
+    outcome = receipts.runout(t) if captured else None
+    gaps = []
+    if card["cards"] != 1:
+        gaps.append(f"watchdog-alert cards {card['cards']}, want 1")
+    if card["dest"] != s.coord:
+        gaps.append("the watchdog-alert card is not saved to the Coordinator")
+    if not captured:
+        gaps.append("the watchdog-alert card has no captured question, acknowledgement or run record")
+    if not (card["body"] and card["marker"]):
+        gaps.append("the watchdog-alert card has no captured body or marker")
+    if card["readback"] != "ok":
+        gaps.append("the watchdog-alert marker was not read back at its saved destination")
+    if outcome != "alerted:ack":
+        gaps.append(f"run outcome {outcome!r}, want alerted:ack")
+    if gaps:
+        raise SystemExit(f"missing evidence: {case}: " + "; ".join(gaps))
+    return {"cards": card["cards"], "atCoord": card["dest"] == s.coord, "captured": captured, "readBack": card["readback"] == "ok",
+            "outcome": outcome, "titleChars": len(card["title"]), "bodyChars": len(card["body"])}
+
+
+def _case(root, ref, main, strict, name, owed, open_asks, all_asks, *, owed_text=None, owed_exit=0,
+          all_exit=0, rows=None, threads=None, gates=None, at=None, activity=()):
+    """One real manual start in its own scratch home. The ledger stub, canned threads, gates and the owner's agent-check rows
+    (`activity`: (session, minutes before the clock)) are the only constructed inputs. `at` is the fixed scan clock."""
+    if activity:
+        assert at is not None, "activity rows need the fixed scan clock"
+    port = replay.ports(1)[0]
+    work = root / "homes" / name
+    s = Scratch(root, work, port, main, strict)
+    try:
+        with s.server():
+            s.source("obl", {"ok": True, "items": []})
+            _ledger_stub(s, owed, open_asks, all_asks, owed_text=owed_text, owed_exit=owed_exit,
+                         all_exit=all_exit, rows=rows)
+            _threads(s, threads)
+            # The owner's real agent-check log rows: session without the t3: prefix, a utc time at a fixed offset before the clock.
+            if activity:
+                append_rows(s.ops / "agent-check.jsonl", [dict(action="owed-probe", rule="constructed", outcome="pass",
+                                                               session=sess, utc=iso(at - mins * MINUTE))
+                                                          for sess, mins in activity])
+            # A known receipt boundary in both threads, so the notice read-back has a fixed starting point.
+            s.seed_message(s.coord)
+            s.seed_message(s.main_real)
+            if gates is not None:
+                write_json(s.ops / "open-items.json", {"items": gates})
+            obs = _observe(s, name, strict, at)
+    except AssertionError:
+        # Show the server's own last lines before the scratch root is removed.
+        print((work / "server.log").read_text(errors="replace")[-1500:], file=sys.stderr)
+        raise
+    obs["ref"] = ref
+    # The notice's text is scratch evidence, so the printed line gives its length only.
+    shown = dict(obs, notice=None if obs["notice"] is None else dict(obs["notice"], text=f"{len(obs['notice']['text'])} chars"))
+    print("OBSERVED " + json.dumps(shown, sort_keys=True), flush=True)
+    return obs
+
+
+def _in_scope(flag, scope):
+    """A flag belongs to the scope when it is the scope's item or one of its owed siblings. No scope means every flag."""
+    return scope is None or flag == scope or flag.startswith(scope + "#")
+
+
+def _problems(obs, exp):
+    """Compare one observation with its expectation. Returns mismatch sentences (empty when it matches).
+    flags_has is exact element membership; flags_not is substring; flags_exact is the exact in-scope set."""
+    out = []
+    flags = obs["flags"]
+    scoped = sorted(f for f in flags if _in_scope(f, exp.get("scope")))
+    if "flags_exact" in exp and scoped != sorted(exp["flags_exact"]):
+        out.append(f"flags {scoped} are not {sorted(exp['flags_exact'])}")
+    for needle in exp.get("flags_has", []):
+        if needle not in flags:
+            out.append(f"no flag {needle!r}")
+    joined = " ".join(flags)
+    for needle in exp.get("flags_not", []):
+        if needle in joined:
+            out.append(f"flag containing {needle!r} present")
+    if isinstance(obs["livenessFlagged"], int) and obs["livenessFlagged"] != obs["flagRows"]:
+        out.append(f"flag rows {obs['flagRows']} differ from livenessFlagged {obs['livenessFlagged']}")
+    for needle in exp.get("errors_has", []):
+        if not any(needle in e for e in obs["errors"]):
+            out.append(f"no error containing {needle!r}")
+    for needle in exp.get("errors_not", []):
+        if any(needle in e for e in obs["errors"]):
+            out.append(f"error containing {needle!r} present")
+    for item in exp.get("active_has", []):
+        if item not in (obs["livenessOverdueActive"] or []):
+            out.append(f"livenessOverdueActive lacks {item!r}")
+    for item in exp.get("cleared_active_has", []):
+        if item not in (obs["livenessClearedActive"] or []):
+            out.append(f"livenessClearedActive lacks {item!r}")
+    # Exact active lists: the scan names only these ids, no more and no fewer.
+    if "active_exact" in exp and sorted(obs["livenessOverdueActive"] or []) != sorted(exp["active_exact"]):
+        out.append(f"livenessOverdueActive {sorted(obs['livenessOverdueActive'] or [])} is not {sorted(exp['active_exact'])}")
+    if "cleared_active_exact" in exp and sorted(obs["livenessClearedActive"] or []) != sorted(exp["cleared_active_exact"]):
+        out.append(f"livenessClearedActive {sorted(obs['livenessClearedActive'] or [])} is not {sorted(exp['cleared_active_exact'])}")
+    for needle in exp.get("source_status_has", []):
+        if needle not in (obs["sourceStatus"] or ""):
+            out.append(f"sourceStatus lacks {needle!r}")
+    for needle in exp.get("detail_has", []):
+        if not any(needle in line for line in obs["detailLines"]):
+            out.append(f"no scan detail containing {needle!r}")
+    for needle in exp.get("detail_not", []):
+        if any(needle in line for line in obs["detailLines"]):
+            out.append(f"scan detail containing {needle!r} present")
+    notice = obs["notice"]
+    if exp.get("notice_absent") and notice is not None and any(_in_scope(i, exp.get("scope")) for i in notice["items"]):
+        out.append("a liveness notice names the scope")
+    text = notice["text"] if notice else ""
+    for needle in exp.get("notice_has", []):
+        if needle not in text:
+            out.append(f"liveness notice lacks {needle!r}")
+    for needle in exp.get("notice_not", []):
+        if needle in text:
+            out.append(f"liveness notice contains {needle!r}")
+    if notice and "flags_exact" in exp:
+        in_notice = sorted(i for i in notice["items"] if _in_scope(i, exp.get("scope")))
+        if in_notice != sorted(exp["flags_exact"]):
+            out.append(f"liveness notice items {in_notice} are not the flags")
+    if obs["triage"]["keysOk"] is False:
+        out.append("triage input keys differ from triage.TRIAGE_FIELDS")
+    if obs["triage"]["leaks"]:
+        out.append(f"triage input carries commitment text {obs['triage']['leaks']}")
+    return out
+
+
+def _expectations(base):
+    """HEAD outcomes the new code must produce. `base` is the fixed scan clock in milliseconds (see _timed_specs)."""
+    # A malformed or failed owed read is a named error, a hard alert (the item is flagged and the notice names it), and no exemption.
+    malformed = {name: {"flags_has": [WS_A], "errors_has": ["ledger-owed"], "notice_has": [WS_A], "source_status_has": ["ledger-owed=error"]}
+                 for name in MALFORMED_REPLIES}
+    overdue_notice = ["ledger:ws-a#owed:2", "ledger:ws-a#owed:3", "owed #2 on ws-a", "owed #3 on ws-a"]
+    table = {
+        # Verified trigger (ask 11 open), no direct wait on A's thread: the workstream stays quiet.
+        "wait": {"scope": WS_A, "flags_exact": [], "notice_absent": True},
+        # Trigger on ws-a names id 11, which is not open. The shared-owner ask and the second ask have other ids.
+        "wait-direct": {"scope": WS_A, "flags_exact": [WS_A]},
+        # A verified, B and C overdue, and an open owner ask that cannot excuse the overdue pair.
+        "overdue": {"scope": WS_A, "flags_exact": [WS_A, "ledger:ws-a#owed:2", "ledger:ws-a#owed:3"],
+                    "flags_not": ["#owed:1"],
+                    "detail_has": ["liveness overdue-owed ledger:ws-a#owed:2", "liveness overdue-owed ledger:ws-a#owed:3"],
+                    "detail_not": ["#owed:1"], "notice_has": overdue_notice, "notice_not": ["#owed:1"]},
+        "prose": {"scope": WS_A, "flags_exact": [WS_A], "notice_has": [WS_A], "notice_not": ["#owed:"]},
+        "prose-overdue": {"scope": WS_A, "flags_exact": [WS_A, "ledger:ws-a#owed:2"], "flags_not": ["#owed:1"],
+                          "detail_has": ["liveness overdue-owed ledger:ws-a#owed:2"], "detail_not": ["#owed:1"],
+                          "notice_has": ["ledger:ws-a#owed:2"], "notice_not": ["#owed:1"]},
+        "wrongAsk": {"flags_has": [WS_A]},
+        "wrongAsk-closed": {"flags_has": [WS_A]},
+        "wrongAsk-notrigger": {"flags_has": [WS_A], "errors_not": ["dependency-read"]},
+        "owed-failed-direct": {"flags_has": [WS_A], "errors_has": ["ledger-owed"], "notice_has": [WS_A], "source_status_has": ["ledger-owed=error"]},
+        "owed-failed-gate": {"flags_has": [WS_A], "errors_has": ["ledger-owed"], "notice_has": [WS_A], "source_status_has": ["ledger-owed=error"]},
+        "owed-failed-both": {"flags_has": [WS_A], "errors_has": ["ledger-owed"], "notice_has": [WS_A], "source_status_has": ["ledger-owed=error"]},
+        # The owed rows are fine and the full asks read fails on a linked trigger for ask 11, which is not open: the named error, a hard alert.
+        "failed-full-asks": {"flags_has": [WS_A], "errors_has": ["ledger-asks-all"], "notice_has": [WS_A], "flags_not": ["#owed:1"]},
+        # Four observed hold openings, completed work kept open and a durable lead are quiet. Park prose stays visible.
+        "exclusions": {"flags_exact": ["ledger:ex-park"], "flags_not": EXCLUDED_FLAGS},
+        "threadless": {"scope": "ledger:ws-threadless", "flags_exact": ["ledger:ws-threadless"],
+                       "notice_has": ["ledger:ws-threadless"]},
+        # An open ask or gate with no workstream, on A's exact owner thread, excuses A.
+        "direct-unlinked": {"scope": WS_A, "flags_exact": []},
+        "direct-unlinked-near": {"scope": WS_A, "flags_exact": [WS_A]},
+        "direct-unlinked-prose": {"scope": WS_A, "flags_exact": [WS_A]},
+        "direct-gate": {"scope": WS_A, "flags_exact": []},
+        "direct-gate-prose": {"scope": WS_A, "flags_exact": [WS_A]},
+        # Running turn on the owner: the overdue sibling is live, so no flag, and its id is named as active.
+        "activeOverdue-run": {"flags_not": ["#owed:2"], "active_has": ["ledger:ws-a#owed:2"], "active_exact": ["ledger:ws-a#owed:2"]},
+        # Answered three days ago, no activity: the flag names owed #1, the ask and the answer time (the notice shows the time).
+        "cleared": {"flags_has": ["ledger:ws-a#owed:1"],
+                    "notice_has": [f"owed #1 on ws-a: ask #11 closed at {iso(base - 4320 * MINUTE)} without follow-through"]},
+        "cleared-running": {"flags_not": ["ledger:ws-a#owed:1"], "cleared_active_has": ["ledger:ws-a#owed:1"],
+                            "cleared_active_exact": ["ledger:ws-a#owed:1"]},
+        "cleared-read-error": {"flags_not": ["ledger:ws-a#owed:1"], "errors_has": ["thread-read"]},
+        "cleared-closed-only": {"flags_has": ["ledger:ws-a#owed:1"], "errors_not": ["unknown-dependency"],
+                                "notice_has": [f"owed #1 on ws-a: ask #11 closed at {iso(base - 4320 * MINUTE)} without follow-through"]},
+        "cleared-no-valid-time": {"flags_not": ["ledger:ws-a#owed:1"],
+                                  "errors_has": ["unknown-dependency owed:1: no valid close time"]},
+    }
+    table.update(malformed)
+    table.update(_timed_expectations(base))
+    return table
+
+
+def _timed_specs(now):
+    """Timed probes for rulings 4 and 5 and case 7. The owner's agent-check rows sit at fixed minutes before the scan clock, the
+    ask times come from the same clock, and each case ticks at that clock through the WATCHDOG_NOW seam. Returns (name, kwargs) pairs."""
+    at = int(now.timestamp()) * 1000
+    session = OWNER["ws-a"]
+    owed_cleared = [_owed(1, "ws-a", ask_id=11, trigger=True)]
+    running = {OWNER["ws-a"]: {"thread": {"activeRunId": "constructed-run"}}}
+    erroring = {OWNER["ws-a"]: {"error": True}}
+
+    def settled(answered, closed, state="answered"):
+        # Minutes before the clock; None leaves the field null.
+        return [_ask(11, workstream="ws-a", worker="t3:ws-a-owner", state=state,
+                     answered_at=None if answered is None else iso(at - answered * MINUTE),
+                     closed_at=None if closed is None else iso(at - closed * MINUTE))]
+
+    def probe(*minutes):
+        return [(session, m) for m in minutes]
+
+    return [
+        # The answer 20 minutes back, the owner's last log 25 minutes back (before the close): flagged, no running turn.
+        ("cleared-log-before", dict(owed=owed_cleared, open_asks=[], all_asks=settled(20, 20), at=at, activity=probe(25))),
+        # The same, with a running turn: live, so not flagged and named as cleared-active.
+        ("cleared-log-running", dict(owed=owed_cleared, open_asks=[], all_asks=settled(20, 20), at=at, activity=probe(25),
+                                     threads=running)),
+        # The same, with the owner's thread read refused: unknown, no flag, a named thread-read error.
+        ("cleared-log-read-error", dict(owed=owed_cleared, open_asks=[], all_asks=settled(20, 20), at=at, activity=probe(25),
+                                        threads=erroring)),
+        # The answer 40 minutes back and the owner's log 10 minutes back, after it: no flag.
+        ("cleared-log-after", dict(owed=owed_cleared, open_asks=[], all_asks=settled(40, 40), at=at, activity=probe(10))),
+        # Relayed: the answer 40 minutes back, closed_at moved to 5 minutes back, the owner's log 20 minutes back (between the two).
+        # The answer time is the one used, so the log counts as follow-through: no flag.
+        ("cleared-relay", dict(owed=owed_cleared, open_asks=[], all_asks=settled(40, 5, "relayed"), at=at, activity=probe(20))),
+        # Overdue sibling 2 with the owner's log 5 minutes back and no running turn: live, so no flag, and its id is named as active.
+        ("activeOverdue-log", dict(owed=[_owed(2, "ws-a", due_at=iso(at - 1440 * MINUTE))], open_asks=[], all_asks=[], at=at,
+                                   activity=probe(5))),
+    ]
+
+
+def _timed_expectations(at):
+    """Expectations for the timed probes: the flag id, the named close time in the notice, and the exact active lists."""
+    owed1 = "ledger:ws-a#owed:1"
+
+    def closed(minutes):
+        return f"owed #1 on ws-a: ask #11 closed at {iso(at - minutes * MINUTE)} without follow-through"
+
+    # The constructed owed row has no due time, so no overdue row exists: the overdue active list is empty in every case below.
+    quiet = {"scope": WS_A, "flags_exact": [], "flags_not": [owed1], "active_exact": [], "cleared_active_exact": [], "errors_not": ["unknown-dependency"]}
+    return {
+        "cleared-log-before": {"scope": WS_A, "flags_exact": [owed1], "notice_has": [closed(20)],
+                               "detail_has": [f"liveness cleared-dependency {owed1}"], "active_exact": [], "cleared_active_exact": []},
+        "cleared-log-running": {"scope": WS_A, "flags_exact": [], "flags_not": [owed1], "active_exact": [], "cleared_active_exact": [owed1]},
+        "cleared-log-read-error": {"flags_not": [owed1], "errors_has": ["thread-read"], "active_exact": [], "cleared_active_exact": []},
+        "cleared-log-after": dict(quiet),
+        "cleared-relay": dict(quiet),
+        "activeOverdue-log": {"scope": WS_A, "flags_exact": [], "flags_not": ["#owed:2"], "detail_not": ["#owed:2"],
+                              "active_exact": ["ledger:ws-a#owed:2"], "cleared_active_exact": []},
+    }
+
+
+def _main_expectations():
+    """Main's outcomes for the same inputs. Main never reads owed rows: a direct ask or gate on A's thread excuses A, and a wait
+    on another workstream does not excuse A. Main's threadless and exclusion outcomes are recorded only, not asserted."""
+    return {
+        "wait": {"scope": WS_A, "flags_exact": [WS_A]},
+        "wait-direct": {"scope": WS_A, "flags_exact": []},
+        "overdue": {"scope": WS_A, "flags_exact": [], "notice_absent": True, "detail_not": ["#owed:"]},
+        "prose": {"scope": WS_A, "flags_exact": [WS_A]},
+        "prose-overdue": {"scope": WS_A, "flags_exact": [WS_A], "detail_not": ["#owed:"], "notice_not": ["#owed:"]},
+        "direct-unlinked": {"scope": WS_A, "flags_exact": []},
+        "direct-unlinked-near": {"scope": WS_A, "flags_exact": [WS_A]},
+        "direct-unlinked-prose": {"scope": WS_A, "flags_exact": []},
+        "direct-gate": {"scope": WS_A, "flags_exact": []},
+        "direct-gate-prose": {"scope": WS_A, "flags_exact": []},
+    }
+
+
+def _main_problems(results):
+    """Main: no owed flag or ledger-owed error anywhere, and the positive and negative outcomes of _main_expectations."""
+    out = []
+    for name, obs in results.items():
+        if any("#owed:" in f for f in obs["flags"]):
+            out.append(f"{name}: owed flag on main")
+        if any("ledger-owed" in e for e in obs["errors"]):
+            out.append(f"{name}: ledger-owed error on main")
+    for name, exp in _main_expectations().items():
+        out += [f"{name} on main: {p}" for p in _problems(results[name], exp)]
+    return out
+
+
+def _specs(now):
+    """Each journey: the owed rows, the open and all asks, and any owed reply, thread or ledger row override."""
+    due = (now - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    due2 = (now - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past = (now - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ask11 = [_ask(11, workstream="ws-a", worker="t3:ws-a-owner")]
+    owner_a = "t3:ws-a-owner"
+    ex_rows = [_ledger("ex-kept", "active", "t3:ex-kept-owner", kept_open_at=past),
+               _ledger("ex-lead", "active", "t3:ex-lead-owner", lead_type="durable")]
+    ex_rows += [_ledger(name, "active", f"t3:{name}-owner", state=state) for name, state in EXCLUSION_STATES.items()]
+    ex_threads = {f"{n}-owner": {"thread": {}} for n in ["ex-kept", "ex-lead"] + list(EXCLUSION_STATES)}
+    gate_a = {"g-ws-a": {"kind": "gate", "ownerThread": owner_a}}
+    specs = [
+        # Verified trigger with a matching open ask on another workstream. No direct wait. The worker names no probed thread.
+        ("wait", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True)],
+                      open_asks=[_ask(11, workstream="ws-b", worker="t3:ws-b-other")],
+                      all_asks=[_ask(11, workstream="ws-b", worker="t3:ws-b-other")])),
+        # Trigger names id 11, which is not open. The shared-owner ask (21) and a second open ask (22) have other ids.
+        ("wait-direct", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True)],
+                             open_asks=[_ask(21, workstream="ws-b", worker=owner_a),
+                                        _ask(22, workstream="ws-b", worker="t3:ws-b-other")],
+                             all_asks=[_ask(21, workstream="ws-b", worker=owner_a),
+                                       _ask(22, workstream="ws-b", worker="t3:ws-b-other")])),
+        # A is verified by open ask 11. B and C are past due. Open ask 13 is a direct wait on ws-a's owner thread, which cannot excuse B or C.
+        ("overdue", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True), _owed(2, "ws-a", due_at=due),
+                               _owed(3, "ws-a", due_at=due2)],
+                         open_asks=[_ask(11, workstream="ws-b", worker="t3:ws-b-other"), _ask(13, worker=owner_a)],
+                         all_asks=[_ask(11, workstream="ws-b", worker="t3:ws-b-other"), _ask(13, worker=owner_a)])),
+        ("prose", dict(owed=[_owed(1, "ws-a")], open_asks=[], all_asks=[])),
+        ("prose-overdue", dict(owed=[_owed(1, "ws-a"), _owed(2, "ws-a", due_at=due)], open_asks=[], all_asks=[])),
+        # Trigger names id 11; the only open ask is id 12.
+        ("wrongAsk", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True)],
+                          open_asks=[_ask(12, workstream="ws-a", worker=owner_a)],
+                          all_asks=[_ask(12, workstream="ws-a", worker=owner_a)])),
+        # Trigger names id 11, which is answered. Another numeric ask, id 12, is open, so the open list is not empty.
+        ("wrongAsk-closed", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True)],
+                                 open_asks=[_ask(12, workstream="ws-b", worker="t3:ws-b-other")],
+                                 all_asks=[_ask(11, workstream="ws-a", worker=owner_a, state="answered", answered_at=past, closed_at=past),
+                                           _ask(12, workstream="ws-b", worker="t3:ws-b-other")])),
+        # Link without trigger: open ask 11 exists, ask_trigger is false, so no exemption.
+        ("wrongAsk-notrigger", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=False)],
+                                    open_asks=ask11, all_asks=ask11)),
+        # Owed read fails while an unlinked direct ask sits on ws-a's exact owner thread. No exemption.
+        ("owed-failed-direct", dict(owed=[], open_asks=[_ask(11, worker=owner_a)],
+                                    all_asks=[_ask(11, worker=owner_a)], owed_text="", owed_exit=1)),
+        # The same read failure with an unlinked gate on ws-a's exact owner thread instead of an ask. No exemption.
+        ("owed-failed-gate", dict(owed=[], open_asks=[], all_asks=[], owed_text="", owed_exit=1, gates=gate_a)),
+        # The same read failure with both signals in one scan: an unlinked direct ask and the gate, both on ws-a's exact owner thread.
+        ("owed-failed-both", dict(owed=[], open_asks=[_ask(11, worker=owner_a)], all_asks=[_ask(11, worker=owner_a)],
+                                  owed_text="", owed_exit=1, gates=gate_a)),
+        # Owed rows are fine, the full asks read fails. Open id 12 does not match the trigger's id 11, so the full read runs and
+        # fails: the named error and a hard alert, with no silent clearance.
+        ("failed-full-asks", dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True)],
+                                  open_asks=[_ask(12, workstream="ws-b", worker="t3:ws-b-other")],
+                                  all_asks=[], all_exit=1)),
+        # A missing thread alone is a stall: the only row has no pane and no conversation.
+        ("threadless", dict(owed=[], open_asks=[], all_asks=[], rows=[_ledger("ws-threadless", "active", "")])),
+        # An unlinked open ask on ws-a's exact owner thread excuses ws-a. Only ws-a is asserted; ws-b is not excused.
+        ("direct-unlinked", dict(owed=[], open_asks=[_ask(13, worker=owner_a)], all_asks=[_ask(13, worker=owner_a)])),
+        # The same, with a near-miss worker that is not the exact owner thread. No exemption.
+        ("direct-unlinked-near", dict(owed=[], open_asks=[_ask(13, worker="t3:ws-a-owner-2")],
+                                      all_asks=[_ask(13, worker="t3:ws-a-owner-2")])),
+        # A prose-only commitment is not excused by HEAD, even with an unlinked ask on the exact thread.
+        ("direct-unlinked-prose", dict(owed=[_owed(1, "ws-a")], open_asks=[_ask(13, worker=owner_a)],
+                                       all_asks=[_ask(13, worker=owner_a)])),
+        ("direct-gate", dict(owed=[], open_asks=[], all_asks=[], gates=gate_a)),
+        ("direct-gate-prose", dict(owed=[_owed(1, "ws-a")], open_asks=[], all_asks=[], gates=gate_a)),
+    ]
+    for name, text in MALFORMED_REPLIES.items():
+        specs.append((name, dict(owed=[], open_asks=ask11, all_asks=ask11, owed_text=text)))
+    specs.append(("exclusions", dict(owed=[], open_asks=[], all_asks=[], rows=ex_rows, threads=ex_threads)))
+    # Overdue row 2 on ws-a with a running turn on the owner: live, so no #owed:2 flag; the id is recorded as active.
+    specs.append(("activeOverdue-run", dict(owed=[_owed(2, "ws-a", due_at=due)], open_asks=[], all_asks=[],
+                                            threads={OWNER["ws-a"]: {"thread": {"activeRunId": "constructed-run"}}})))
+    # Cleared wait: trigger names id 11, which is answered in the all-asks read. No log is seeded, so the
+    # live-turn probe and the close time decide.
+    owed_cleared = [_owed(1, "ws-a", ask_id=11, trigger=True)]
+    settled = [_ask(11, workstream="ws-a", state="answered", answered_at=past, closed_at=past)]
+    running = {OWNER["ws-a"]: {"thread": {"activeRunId": "constructed-run"}}}
+    specs += [
+        ("cleared", dict(owed=owed_cleared, open_asks=[], all_asks=settled)),
+        ("cleared-running", dict(owed=owed_cleared, open_asks=[], all_asks=settled, threads=running)),
+        ("cleared-read-error", dict(owed=owed_cleared, open_asks=[], all_asks=settled,
+                                    threads={OWNER["ws-a"]: {"error": True}})),
+        ("cleared-closed-only", dict(owed=owed_cleared, open_asks=[], all_asks=[
+            _ask(11, workstream="ws-a", state="answered", answered_at=None, closed_at=past)])),
+        ("cleared-no-valid-time", dict(owed=owed_cleared, open_asks=[], all_asks=[
+            _ask(11, workstream="ws-a", state="answered", answered_at=None, closed_at=None)])),
+    ]
+    return specs
+
+
+def _fmt(obs):
+    """Compact observed outcome of one case: flags, errors and the source status as the run reported them."""
+    flags = " ".join(obs["flags"]) or "none"
+    errors = " | ".join(obs["errors"]) or "none"
+    return f"flags[{flags}] errors[{errors}] sources[{obs['sourceStatus']}]"
+
+
+def _compact(text):
+    """One line with no run, thread, tree or path values: UUIDs, long hex ids and absolute paths are replaced."""
+    text = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "<id>", text)
+    text = re.sub(r"\b[0-9a-f]{12,}\b", "<id>", text)
+    text = re.sub(r"/\S+", "<path>", text)
+    return " ".join(text.split())
+
+
+def _observed_strings(results):
+    """Six of the eight ledger observations, each a compact summary of what the run printed."""
+    r = results
+    cleared = "; ".join(
+        f"{name} {_fmt(r[name])} clearedActive[{','.join(r[name]['livenessClearedActive'] or []) or 'none'}]"
+        for name in CLEARED_CASES)
+    wrong = "; ".join(f"{label} {_fmt(r[name])}" for label, name in WRONG_CASES.items())
+    active, log = r["activeOverdue-run"], r["activeOverdue-log"]
+    names = {"run": ",".join(active["livenessOverdueActive"] or []) or "none", "log": ",".join(log["livenessOverdueActive"] or []) or "none"}
+    return {
+        "wait": f"wait {_fmt(r['wait'])}; wait-direct {_fmt(r['wait-direct'])}",
+        "overdue": f"overdue {_fmt(r['overdue'])}",
+        "prose": f"prose {_fmt(r['prose'])}; prose-overdue {_fmt(r['prose-overdue'])}",
+        "wrongAsk": wrong,
+        "cleared": cleared,
+        "activeOverdue": (f"activeOverdue-run {_fmt(active)} overdueActive[{names['run']}]; "
+                          f"activeOverdue-log {_fmt(log)} overdueActive[{names['log']}]"),
+    }
+
+
+# Case 3 title journeys. stewards.ts TITLE_BUDGET is the 280-character card limit less the "NOT NOTIFIED: " prefix.
+TITLE_BUDGET = 266
+AGENT_CHECK_THRESHOLD = 5  # stewards.ts AGENT_CHECK_ERROR_THRESHOLD
+TITLE_WAIT_MIN = 31  # the second scan falls past the 30-minute read-back wait of the first scan's notice
+TITLE_THREADLESS = ["title-threadless-a", "title-threadless-b"]
+TITLE_WAIVER = "title-waiver-constructed"
+TITLE_REPEATS = ["title-repeat-first", "title-repeat-second"]
+TITLE_TRIAGE = "Watchdog [info, suggests ack]: scratch stub triage"
+# (scan key, hard, long phrase, short phrase), in stewards.ts titleTriggers order. {n} is the part's count.
+TITLE_PARTS = [
+    ("waiverNew", True, "{n} refused waivers", "waivers refused {n}"),
+    ("livenessFlagged", True, "{n} new or changed liveness flags", "liveness {n}"),
+    ("notifyFailures", True, "{n} failed notice sends", "sends failed {n}"),
+    ("sourceErrors", True, "{n} source errors", "source errors {n}"),
+    ("planRepeatNew", True, "{n} new or changed repeat flags", "repeats {n}"),
+    ("readbackFailures", True, "{n} unconfirmed deliveries", "deliveries unconfirmed {n}"),
+    ("cardReadbackFailures", True, "{n} unconfirmed watchdog card notices", "card notices unconfirmed {n}"),
+    ("churnAlerts", True, "{n} churning workflow targets", "churn {n}"),
+    ("agentCheckErrors", False, "{n} agent-check errors in the last hour", "agent-check errors/h {n}"),
+    ("workflowFailures", False, "{n} workflow failures", "workflow failures {n}"),
+    ("crashedRuns", False, "{n} crashed runs", "crashes {n}"),
+    ("traceErrors", False, "{n} server trace errors", "trace errors {n}"),
+    ("planeSyncFailures", False, "{n} plane-sync sources failing twice in a row", "sync failing {n}"),
+    ("planeSyncStale", False, "{n} stale plane-sync logs", "sync stale {n}"),
+    ("linksExpiring", False, "{n} T3 links within 5 days of expiry", "links expiring {n}"),
+    ("missedWakes", False, "{n} missed scheduled wakes", "missed wakes {n}"),
+    ("incompleteApprovals", False, "{n} schedule approvals missing approved_by or approved_at", "approvals incomplete {n}"),
+    ("stalledThreads", False, "{n} stalled T3 threads", "stalled threads {n}"),
+    ("threadCheckFailures", False, "{n} T3 thread check failures (the check could not read T3's state; not a stalled thread)",
+     "thread checks failed {n}"),
+    ("orphanSubagents", False, "{n} orphaned subagents", "orphans {n}"),
+    ("stewardFaults", False, "{n} Kubernetes steward faults", "steward faults {n}"),
+]
+
+
+def _title_waiver():
+    """One obl item whose agent waiver attempt is refused (state waived). The reason is constructed."""
+    return {"id": TITLE_WAIVER, "state": "waived", "waiver_reason": "constructed refusal reason", "tasks": []}
+
+
+def _title_parts(scan):
+    """(count, hard, long phrase, short phrase) for each title part the scan's counts call for, in titleTriggers order. Built from
+    the scan row's counts, never from the title read back. The liveness part is livenessFlagged less the refused waivers, and the
+    unconfirmed part is readbackFailures less the card's own failures. The agent-check part shows only at the threshold."""
+    counts = {key: scan.get(key, 0) for key, _h, _l, _s in TITLE_PARTS}
+    counts["livenessFlagged"] = max(0, counts["livenessFlagged"] - counts["waiverNew"])
+    counts["readbackFailures"] = counts["readbackFailures"] - counts["cardReadbackFailures"]
+    if counts["agentCheckErrors"] < AGENT_CHECK_THRESHOLD:
+        counts["agentCheckErrors"] = 0
+    parts = []
+    for key, hard, long_text, short_text in TITLE_PARTS:
+        n = counts[key]
+        if n > 0:
+            parts.append((n, hard, long_text.format(n=n), short_text.format(n=n)))
+    return parts
+
+
+def _title_render(prefix, parts):
+    """stewards.ts renderTitle: the long form if it fits, else the short form, else the hard parts by count with the routine parts
+    in order while room remains, and a counted tail for the rest. Returns (title, full long form)."""
+    long_form = prefix + ", ".join(p[2] for p in parts) + " in the latest watchdog scan"
+    if len(long_form) <= TITLE_BUDGET:
+        return long_form, True
+    short_form = prefix + ", ".join(p[3] for p in parts)
+    if len(short_form) <= TITLE_BUDGET:
+        return short_form, False
+
+    def text(shown):
+        folded = [p for p in parts if p not in shown]
+        tail = "" if not folded else f", +{len(folded)} more triggers ({sum(p[0] for p in folded)}) listed in the notice"
+        return prefix + ", ".join(p[3] for p in shown) + tail
+
+    shown = [p for p in parts if p[1]]
+    for p in [q for q in parts if not q[1]]:
+        if len(text(shown + [p])) <= TITLE_BUDGET:
+            shown.append(p)
+    return text(shown), False
+
+
+def _title_of(s, t):
+    """(card title, captured notice, marker, first-attempt card count) for the card a scan sent. The title is the question's
+    request title as the run saved it; the notice is the text the shim captured for the Coordinator."""
+    question = read_json(t.file("question.json")) if t.file("question.json").is_file() else {}
+    title = (question.get("request") or {}).get("title") or ""
+    cards = t.sent("watchdog-alert", 1)
+    marker = (cards[0].get("marker") or "") if len(cards) == 1 else ""
+    notice = (receipts.captured(t, marker, s.coord) or "") if marker else ""
+    return title, notice, marker, len(cards)
+
+
+TITLE_WORKFLOW_ROWS = 2  # turn failures on tick B, each with its own detail so failureKey counts both
+TITLE_CHURN_ROWS = 6  # stewards.ts CHURN_NOT_PASSED: not-passed rounds of one vouch run and file
+TITLE_CHURN_RUN, TITLE_CHURN_FILE = "title-churn-run", "title-churn-file.md"
+TITLE_STALLED_THREAD, TITLE_STALLED_RUN = "title-stalled-thread", "title-stalled-run"
+TITLE_ORPHAN_PARENT, TITLE_ORPHAN_SUBAGENT = "title-orphan-parent", "title-orphan-subagent"
+TITLE_LINK = "title-expiring-link"
+TITLE_TRACE_SPAN = "title-trace-defect-span"
+# The T3 projection tables the threads check selects from, with the columns it reads (as harness_lib.py creates them, lines 155-161).
+TITLE_THREADS_SCHEMA = """
+CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}', provider_instance_id TEXT);
+CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, completed_at TEXT, ordinal INTEGER, requested_at TEXT);
+CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, child_thread_id TEXT, origin TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL);
+"""
+
+
+def _title_threads_db(path):
+    """An empty scratch-only T3 state file with the projection tables. Made before the server starts, so the check finds it."""
+    con = sqlite3.connect(path)
+    try:
+        con.executescript(TITLE_THREADS_SCHEMA)
+    finally:
+        con.close()
+
+
+def _title_threads_rows(path, real_now):
+    """One stalled thread (open run, silent) and one orphaned subagent (running, no child, parent with no open run). Dated from the
+    wall clock, because the check's SQL uses SQLite's own now; the scan clock is 31 minutes ahead of it. Three hours quiet clears the
+    30-minute stall limit."""
+    old = iso(real_now - 180 * MINUTE)
+    con = sqlite3.connect(path)
+    try:
+        with con:
+            con.execute("INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at) VALUES (?, ?, ?)",
+                        (TITLE_STALLED_THREAD, "title stalled constructed", old))
+            con.execute("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status, ordinal) VALUES (?, ?, 'running', 1)",
+                        (TITLE_STALLED_RUN, TITLE_STALLED_THREAD))
+            con.execute("INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at) VALUES (?, ?, ?)",
+                        (TITLE_ORPHAN_PARENT, "title orphan parent constructed", old))
+            con.execute("INSERT INTO orchestration_v2_projection_subagents "
+                        "(subagent_id, thread_id, child_thread_id, origin, status, updated_at) "
+                        "VALUES (?, ?, NULL, 'app_owned', 'running', ?)", (TITLE_ORPHAN_SUBAGENT, TITLE_ORPHAN_PARENT, old))
+    finally:
+        con.close()
+
+
+def _title_home(root, ref, main, strict, name, faulted):
+    """Many-trigger control, one fresh home. Tick A is a warmup under pre-send-read-fail: the repeat notice and the first-attempt
+    card both go out with unknown anchors, so at tick B both fail their read-back, one as an ordinary delivery and one as a card.
+    Tick B, 31 minutes later, carries every other seeded signal: a refused waiver, threadless liveness rows, an unreadable source,
+    a new repeat, two turn failures and a lost notice, churn, agent-check errors at the threshold, a crashed run, a server trace
+    defect, an expiring link, a stalled thread and an orphaned subagent. Faulted: the Coordinator send fails in tick B (shim
+    send-fail, before stdin is captured), so the card is not sent and carries NOT NOTIFIED. Sent: no send fault. Tick C, five minutes
+    later with no fault, checks the refused waiver stays open and is not counted or named again. Returns (observed text, manual
+    starts, mismatches, missing evidence)."""
+    s = Scratch(root, root / "homes" / name, replay.ports(1)[0], main, strict)
+    bad, missing = [], []
+
+    def want(ok, msg):
+        if not ok:
+            bad.append(f"{name}: {msg}")
+
+    def need(ok, msg):
+        if not ok:
+            missing.append(f"{name}: {msg}")
+
+    # Scratch-only inputs, set before the server starts. _in_home restores the environment when this home ends.
+    threads_db = s.work / "title-threads.sqlite"
+    _title_threads_db(threads_db)
+    _crash_list(s, False)
+    os.environ["WATCHDOG_T3_LIST_FILE"] = str(s.work / "crash-list.json")
+    os.environ["WATCHDOG_T3_DB"] = str(threads_db)
+    trace = s.work / "title-server.trace.ndjson"
+    os.environ["WATCHDOG_TRACE_PATH"] = str(trace)
+    with s.server():
+        s.switch("THREADS", 1)
+        s.switch("CHURN", 1)
+        s.source("obl", {"ok": True, "items": []})
+        s.source("ledger", [])
+        _threads(s)
+        s.seed_message(s.coord)
+        s.seed_message(s.main_real)
+        t_a = now_ms()
+        t_b = t_a + TITLE_WAIT_MIN * MINUTE
+        t_c = t_b + 5 * MINUTE
+        # Tick A, the warmup: the repeat notice and the first-attempt card are sent with the pre-send anchor read refused.
+        _seed_plan_failures(s, [TITLE_REPEATS[0]], t_a)
+        ta = s.tick("title-a", t_a, fault="pre-send-read-fail")
+        need(receipts.hit(ta, "pre-send-read-fail"), "tick A: no pre-send-read-fail hit")
+        repeat_a = receipts.srow(ta, "plan-repeat")
+        card_a = receipts.srow(ta, "watchdog-alert", 1)
+        need(bool(repeat_a) and repeat_a.get("anchor") == "unknown", "tick A: the repeat notice does not have an unknown anchor")
+        need(bool(card_a) and card_a.get("anchor") == "unknown", "tick A: the first-attempt card does not have an unknown anchor")
+        m_repeat = (repeat_a or {}).get("marker") or ""
+        m_card = (card_a or {}).get("marker") or ""
+        # Tick B inputs, written after tick A so nothing here is alerted before the scan that counts it.
+        _ledger_stub(s, [], [], [], rows=[receipts.ledger_row(n) for n in TITLE_THREADLESS])
+        s.source("obl", {"ok": True, "items": [_title_waiver()]})
+        write_json(s.ops / "open-items.json", {"items": "bad"})
+        _seed_plan_failures(s, [TITLE_REPEATS[1]], t_b)
+        _seed(s, t_b, "routine", TITLE_WORKFLOW_ROWS)
+        _seed(s, t_b, "lost-notice", None)
+        append_rows(s.ops / "agent-check.jsonl",
+                    [dict(action="title-check", rule="title-rule", outcome="error", utc=iso(t_b - n * MINUTE))
+                     for n in range(1, AGENT_CHECK_THRESHOLD + 1)])
+        append_rows(s.log, [dict(workflow="vouch", run=TITLE_CHURN_RUN, file=TITLE_CHURN_FILE, stage="round", outcome="not-passed",
+                                 utc=iso(t_b - n * MINUTE)) for n in range(1, TITLE_CHURN_ROWS + 1)])
+        _crash_list(s, True)
+        _title_threads_rows(threads_db, now_ms())
+        write_json(s.work / "links.json", [dict(environmentId=TITLE_LINK, label="title constructed link",
+                                                 expiresAt=iso(now_ms() + 2 * 86_400_000))])
+        trace.write_text(json.dumps({"name": "title-trace-defect", "spanId": TITLE_TRACE_SPAN,
+                                     "endTimeUnixNano": str((t_b - 3 * MINUTE) * 1_000_000),
+                                     "exit": {"_tag": "Failure", "cause": "Defect: constructed title trace defect"}}) + "\n")
+        # The watchdog reads a trace file only when its mtime is inside the window, which is the scan clock's, not the wall clock's.
+        os.utime(trace, (t_b / 1000 - 60, t_b / 1000 - 60))
+        # Tick B: every other seeded signal. Faulted: the one Coordinator send fault.
+        tb = s.tick("title-b", t_b, fault=f"send-fail {s.coord}" if faulted else "")
+        scan = tb.scan
+        card = _card(s, tb)
+        parts = _title_parts(scan)
+        expect, full = _title_render("Watchdog alert: ", parts)
+        seen = json.dumps([tb.result, scan])
+        if strict:
+            need(scan.get("waiverNew") == 1, f"waiverNew is {scan.get('waiverNew')}, want 1")
+            need(scan.get("livenessFlagged") == 1 + len(TITLE_THREADLESS),
+                 f"livenessFlagged is {scan.get('livenessFlagged')}, want the waiver plus {len(TITLE_THREADLESS)} threadless rows")
+            need(scan.get("readbackFailures") == 2 and scan.get("cardReadbackFailures") == 1,
+                 f"readbackFailures {scan.get('readbackFailures')}, cardReadbackFailures {scan.get('cardReadbackFailures')}, want 2 and 1")
+            need(scan.get("sourceErrors") == 1, f"sourceErrors is {scan.get('sourceErrors')}, want 1")
+            need(scan.get("planRepeatNew") == 1, f"planRepeatNew is {scan.get('planRepeatNew')}, want 1")
+            need(scan.get("workflowFailures") == 3,
+                 f"workflowFailures is {scan.get('workflowFailures')}, want 3: two turn failures and the lost notice")
+            if faulted:
+                need(scan.get("notifyFailures", 0) >= 2, f"notifyFailures is {scan.get('notifyFailures')}, want the lost notice and the in-scan send")
+                # stewards.ts sweepDeliveries: a failed non-card send counted in this scan. The card's own failure is counted apart.
+                in_scan = [r for r in tb.rows if r.get("action") == "watchdog-delivery" and r.get("outcome") == "not-sent"
+                           and r.get("kind") != "watchdog-alert" and r.get("countedIn") == "scan"]
+                need(scan.get("notifyFailures") == 1 + len(in_scan),
+                     f"notifyFailures is {scan.get('notifyFailures')}, want 1 seeded lost notice plus {len(in_scan)} in-scan not-sent notices")
+            else:
+                need(scan.get("notifyFailures") == 1, f"notifyFailures is {scan.get('notifyFailures')}, want the lost notice only")
+            need(scan.get("churnAlerts") == 1, f"churnAlerts is {scan.get('churnAlerts')}, want 1")
+            need(scan.get("agentCheckErrors") == AGENT_CHECK_THRESHOLD,
+                 f"agentCheckErrors is {scan.get('agentCheckErrors')}, want {AGENT_CHECK_THRESHOLD}")
+            need(scan.get("crashedRuns") == 1, f"crashedRuns is {scan.get('crashedRuns')}, want 1")
+            need(scan.get("traceErrors") == 1, f"traceErrors is {scan.get('traceErrors')}, want 1")
+            need(scan.get("linksExpiring") == 1, f"linksExpiring is {scan.get('linksExpiring')}, want 1")
+            need(scan.get("stalledThreads") == 1, f"stalledThreads is {scan.get('stalledThreads')}, want 1")
+            need(scan.get("orphanSubagents") == 1, f"orphanSubagents is {scan.get('orphanSubagents')}, want 1")
+            need(scan.get("threadCheckFailures") == 0, f"threadCheckFailures is {scan.get('threadCheckFailures')}, want 0")
+            need("source-error open-gates" in seen, "no open-gates source error")
+            need(CRASH_NEEDLE in seen, "the constructed crashed run is not named")
+            for needle in (TITLE_CHURN_RUN, TITLE_STALLED_THREAD, TITLE_ORPHAN_SUBAGENT, TITLE_LINK, "title-trace-defect"):
+                need(needle in seen, f"the scan does not name {needle}")
+        # The two ticks-A deliveries fail their read-back at tick B: one ordinary, one card, each at attempt 1 with its marker.
+        failed = receipts.rws(tb, "watchdog-readback", outcome="readback-failed")
+        need(len(failed) == 2 and sorted(r.get("kind") or "" for r in failed) == ["plan-repeat", "watchdog-alert"]
+             and {r.get("marker") for r in failed} == {m_repeat, m_card}
+             and all(r.get("attempt") == 1 and r.get("destination") == s.coord for r in failed),
+             f"scan B: {len(failed)} readback-failed rows, want the tick A repeat and card at attempt 1 on the Coordinator")
+        if faulted:
+            not_sent = [r for r in tb.rows if r.get("action") == "watchdog-delivery" and r.get("kind") == "watchdog-alert"
+                        and r.get("outcome") == "not-sent" and r.get("attempt") == 1]
+            need(receipts.hit(tb, "send-fail", s.coord), "no send-fail event on the faulted scan")
+            faulted_log = Path(str(s.send_log) + ".faulted")
+            need(faulted_log.is_file() and any(line.split()[:2] == ["faulted", s.coord] for line in faulted_log.read_text().splitlines()),
+                 "the .faulted record for the Coordinator send is missing")
+            need(len(not_sent) == 1 and card["cards"] == 0, "the card send was not one not-sent attempt-1 row with no sent card")
+            # Both scans retain an attempt-1 card. Match the new refusal by its delivery marker.
+            need(receipts.drow(tb, m_card).get("outcome") == "readback-failed",
+                 "the warm-up card lost its failed read-back")
+            if len(not_sent) == 1:
+                faulted_marker = str(not_sent[0].get("marker") or "")
+                need(bool(faulted_marker) and faulted_marker != m_card and not_sent[0].get("destination") == s.coord,
+                     "the refused card lacks a fresh marker or the Coordinator destination")
+                rec = receipts.drow(tb, faulted_marker)
+                need(rec.get("kind") == "watchdog-alert" and rec.get("attempt") == 1
+                     and rec.get("outcome") == "not-sent" and rec.get("dest") == s.coord,
+                     "the refused card has no unique matching attempt-1 record at the Coordinator")
+                need(rec.get("body") == "", "the saved not-sent card record holds a body")
+                transmitted = [e for e in receipts.sends(tb) if len(e) == 3 and Path(e[0]).is_file()
+                               and faulted_marker in Path(e[0]).read_text()]
+                need(bool(faulted_marker) and not transmitted, "the faulted card marker was transmitted")
+                try:
+                    need(bool(faulted_marker) and receipts.absent_from(s, s.coord, faulted_marker),
+                         "the faulted card marker is in the Coordinator thread")
+                except Exception as err:
+                    need(False, f"the Coordinator thread could not be read for the faulted marker ({type(err).__name__})")
+            need(not any(len(e) == 3 and e[1] == s.coord for e in receipts.sends(tb)),
+                 "a send to the Coordinator reached the send log on the faulted scan, so a body may exist")
+            need(card["body"] == "" and card["marker"] == "" and card["readback"] == "not-read",
+                 "the faulted card has a body, a marker or a read-back")
+            need(bool(card["title"]), "the faulted card's question title is missing at request.title")
+            if strict:
+                want(card["title"] == "NOT NOTIFIED: " + expect, "the faulted title is not NOT NOTIFIED plus the rendered title")
+                want(len(card["title"]) <= 280, f"the faulted title is {len(card['title'])} characters, over 280")
+            else:
+                need(card["title"] == "NOT NOTIFIED: " + TITLE_TRIAGE, "main faulted title is not NOT NOTIFIED plus the triage title")
+        else:
+            need(card["cards"] == 1, f"tick B sent {card['cards']} first-attempt cards, want 1")
+            need(card["dest"] == s.coord and card["readback"] == "ok",
+                 f"the card is not read back at the saved Coordinator: {card['readback']}")
+            need(bool(card["title"]), "the card's question title is missing at request.title")
+            retry = receipts.rws(tb, "watchdog-delivery", kind="watchdog-alert", attempt=2, outcome="sent")
+            need(len(retry) == 1 and retry[0].get("destination") == s.coord and retry[0].get("marker") != m_card,
+                 "scan B: want one attempt-2 card retry to the Coordinator with a new marker")
+            if strict:
+                want(card["title"] == expect, "the title is not the rendered title the counts give")
+                want(len(card["title"]) <= TITLE_BUDGET, f"the title is {len(card['title'])} characters, over {TITLE_BUDGET}")
+                need(not full and re.search(r", \+\d+ more triggers \(\d+\) listed in the notice$", card["title"]) is not None,
+                     "the title does not fold routine triggers into the counted tail")
+                if full:
+                    want(" | all triggers: " not in card["body"], "the notice repeats a full list the title already holds")
+                else:
+                    want(" | all triggers: " + ", ".join(p[2] for p in parts) in card["body"], "the notice lacks the full trigger list")
+                for _count, hard, long_text, short_text in parts:
+                    if hard:
+                        want(short_text in card["title"] or long_text in card["title"], f"hard part {long_text!r} is not in the title")
+                want(card["body"].startswith('"watchdog-alert" card: ' + card["title"]), "the notice does not open with the card title")
+                want(" | triage [info, suggests ack]: scratch stub triage" in card["body"], "the notice lacks the triage verdict")
+            else:
+                need(card["title"] == TITLE_TRIAGE, "main sent title is not the original triage title")
+        # Tick C: the same refused waiver, no fault. It must stay open, count as standing, and not be sent or named again.
+        (s.ops / "open-items.json").unlink(missing_ok=True)
+        _crash_list(s, False)
+        s.source("obl", {"ok": True, "items": [_title_waiver()]})
+        tc = s.tick("title-c", t_c)
+        title_c, _notice_c, _marker_c, cards_c = _title_of(s, tc)
+        if strict:
+            need(tc.scan.get("waiverRefused") == 1, f"tick C waiverRefused is {tc.scan.get('waiverRefused')}, want 1")
+            want(tc.scan.get("waiverNew") == 0, "the standing refusal counted as new on tick C")
+            want(tc.scan.get("livenessFlagged") == 0, "a standing flag counted as new on tick C")
+            want(len(tc.sent("liveness")) == 0, "a liveness notice repeated the standing flags on tick C")
+            want("refused waivers" not in title_c, "a later card repeats the refused waiver")
+            refused = [r for r in tc.rows if r.get("action") == "watchdog-liveness" and r.get("outcome") == "waiver-refused"
+                       and r.get("item") == TITLE_WAIVER]
+            want(len(refused) == 1, f"waiver-refused log rows on tick C: {len(refused)}, want one")
+        need(len(s.runs) == 3, f"manual starts {len(s.runs)}, want 3")
+        text = (f"{name} scanB[title {len(card['title'])} chars: {card['title']} | notice {len(card['body'])} chars | "
+                f"parts {' ; '.join(p[3] for p in parts)} | fullLong {int(full)}] "
+                f"scanC[waiverRefused {tc.scan.get('waiverRefused')} waiverNew {tc.scan.get('waiverNew')} "
+                f"cards {cards_c} title {len(title_c)} chars] ticks[{len(s.runs)}]")
+    if bad:
+        print("title observed " + text, file=sys.stderr, flush=True)
+    return text, len(s.runs), bad, missing
+
+
+# ---- Case 3 info/ack guard controls. Each control is one fresh home with its own real manual ticks. ----
+INFO_VERDICT = {"severity": "info", "summary": "scratch stub triage", "recommended_action": "ack"}
+WARN_VERDICT = {"severity": "warn", "summary": "scratch stub triage", "recommended_action": "ack"}
+UNUSABLE = "unusable"  # written to the triage stub's file: the stub echoes "not json" and runTriage rejects it, so triage fails
+LIVENESS_ROW = "title-liveness-threadless"
+REPEAT_ITEM = "guard-repeat-item-constructed"
+WAIVER_SPEC = dict(name="g-waiver", obl="waiver", counts={"waiverNew": 1, "livenessFlagged": 1},
+                   title="Watchdog alert: 1 refused waivers in the latest watchdog scan", absent=["liveness"])
+RECEIPT_SPEC = dict(name="g-receipt", counts={"readbackFailures": 1}, words=["1 unconfirmed deliveries"])
+
+
+class _Checks:
+    """Mismatches (`bad`, fails HEAD only) and missing proof (`missing`, fails both refs) for one control."""
+
+    def __init__(self, name):
+        self.name, self.bad, self.missing = name, [], []
+
+    def want(self, ok, msg):
+        if not ok:
+            self.bad.append(f"{self.name}: {msg}")
+
+    def need(self, ok, msg):
+        if not ok:
+            self.missing.append(f"{self.name}: {msg}")
+
+
+def _verdict_title(v):
+    return f"Watchdog [{v['severity']}, suggests {v['recommended_action']}]: {v['summary']}"
+
+
+def _verdict_suffix(v):
+    return f" | triage [{v['severity']}, suggests {v['recommended_action']}]: {v['summary']}"
+
+
+def _seed(s, ms, kind, arg):
+    """Constructed run rows in the two-hour window before the scan clock, in the shape the watchdog counts."""
+    if kind == "routine":
+        # failureKey (stewards.ts:1431) is workflow, stage, outcome and detail only, so each row needs its own detail to count.
+        append_rows(s.log, [dict(workflow="change", run=f"guard-routine-{n}", item=f"guard-routine-item-{n}", stage="end",
+                                 outcome="turn-failed", detail=f"constructed turn failure {n}",
+                                 utc=iso(ms - (3 + n) * MINUTE)) for n in range(1, arg + 1)])
+    elif kind == "lost-notice":
+        # The row the watchdog counts as a lost notice (stewards.ts scan: notify-thread-failed). It is also a workflow failure.
+        append_rows(s.log, [dict(workflow="change", run="guard-lost-notice", item="guard-lost-notice-item", stage="end",
+                                 outcome="notify-thread-failed", utc=iso(ms - 4 * MINUTE))])
+    elif kind == "plan-failed":
+        _seed_plan_failures(s, [arg], ms)
+    else:
+        raise ValueError(f"unknown seed {kind}")
+
+
+def _guard_setup(s, spec):
+    """Each home: real empty sources unless the control names them, the canned idle owners, both receipt boundaries, and the
+    triage verdict the stub returns (or the unusable one)."""
+    s.source("obl", {"ok": True, "items": [_title_waiver()] if spec.get("obl") == "waiver" else []})
+    if spec.get("obl") == "error":
+        s.stub("obl", "#!/bin/sh\nexit 1\n")
+    s.source("ledger", [receipts.ledger_row(n) for n in spec.get("ledger", [])])
+    _threads(s)
+    s.seed_message(s.coord)
+    s.seed_message(s.main_real)
+    verdict = spec.get("verdict", INFO_VERDICT)
+    if verdict == UNUSABLE:
+        s.triage_file.write_text("not json\n")
+    else:
+        write_json(s.triage_file, verdict)
+
+
+def _fixed(spec, scan):
+    """HEAD's fixed title for this scan: the spec's exact title, else the renderTitle rule over the measured parts."""
+    if spec.get("title"):
+        return spec["title"]
+    prefix = "Watchdog (triage unavailable): " if spec.get("verdict") == UNUSABLE else "Watchdog alert: "
+    return _title_render(prefix, _title_parts(scan))[0]
+
+
+def _want(strict, verdict, fixed):
+    """(card title, notice body) each ref must show. Main: the triage title, or the fixed title when triage failed. HEAD: the
+    fixed title, and the notice carries the triage verdict after it when triage succeeded."""
+    ok = verdict != UNUSABLE
+    if not strict:
+        title = _verdict_title(verdict) if ok else fixed
+        return title, f'"watchdog-alert" card: {title}'
+    return fixed, f'"watchdog-alert" card: {fixed}' + (_verdict_suffix(verdict) if ok else "")
+
+
+def _card(s, t):
+    """The card one tick sent: the question title as saved, the notice body without its [marker] line, and the read-back at the
+    destination saved with the delivery."""
+    title, notice, marker, cards = _title_of(s, t)
+    dest = (receipts.srow(t, "watchdog-alert", 1) or {}).get("destination", "")  # the sent row's saved destination
+    readback = "not-read"
+    if marker and dest:
+        try:
+            s.cli_read(dest, 50, marker)
+            readback = "ok"
+        except AssertionError as err:
+            readback = f"failed: {err}"
+    body = notice.removesuffix(f"\n\n[{marker}]") if marker and notice else ""
+    return {"title": title, "body": body, "marker": marker, "cards": cards, "dest": dest, "readback": readback}
+
+
+def _check_card(chk, s, t, spec, strict):
+    """The one card the tick sent: exact title and notice body on this ref's rule, read back at the saved destination."""
+    card = _card(s, t)
+    fixed = _fixed(spec, t.scan)
+    eq = chk.want if strict else chk.need
+    if strict:
+        for word in spec.get("words", []):
+            chk.want(word in fixed, f"title lacks {word!r}: {fixed!r}")
+        for word in spec.get("absent", []):
+            chk.want(word not in fixed, f"title names {word!r}: {fixed!r}")
+    want_title, want_body = _want(strict, spec.get("verdict", INFO_VERDICT), fixed)
+    if spec.get("triage_title"):
+        # The crash-only exception: both refs keep the triage title, and its notice has no suffix. Wrong or missing on either ref fails.
+        want_title, want_body = _want(False, spec.get("verdict", INFO_VERDICT), fixed)
+        eq = chk.need
+    chk.need(card["cards"] == 1, f"tick sent {card['cards']} first-attempt cards, want 1")
+    chk.need(card["dest"] == s.coord, f"card notice saved to {card['dest']!r}, want the Coordinator")
+    chk.need(card["readback"] == "ok", f"card notice read-back at its saved destination: {card['readback']}")
+    eq(card["title"] == want_title, f"card title {card['title']!r}, want {want_title!r}")
+    eq(card["body"] == want_body, f"notice body {card['body']!r}, want {want_body!r}")
+    chk.need(receipts.runout(t) == "alerted:ack", f"run outcome is {receipts.runout(t)!r}, want alerted:ack")
+    return card
+
+
+def _check_tick(chk, s, t, spec, strict):
+    """Exact scan counts, every other hard trigger zero, then the card or the info-logged stop the spec names."""
+    scan = t.scan
+    for key, want_n in spec["counts"].items():
+        chk.need(scan.get(key) == want_n, f"{key} is {scan.get(key)}, want {want_n}")
+    for key, hard, _long, _short in TITLE_PARTS:
+        if hard and key not in spec["counts"]:
+            chk.need(scan.get(key) == 0, f"{key} is {scan.get(key)}, want 0")
+    for needle in spec.get("detail", []):
+        chk.need(needle in str(scan.get("detail", "")), f"scan detail lacks {needle!r}")
+    if not spec.get("card", True):
+        chk.need(receipts.runout(t) == "info-logged", f"run outcome is {receipts.runout(t)!r}, want info-logged")
+        chk.need(not t.sent("watchdog-alert") and not t.file("question.json").exists(), "a card opened on a routine info/ack tick")
+        chk.need(any(r.get("workflow") == "watchdog-hourly" and r.get("outcome") == "info-logged" for r in t.rows),
+                 "no info-logged row on the scan")
+        return None
+    if spec.get("verdict") == UNUSABLE:
+        chk.need(read_json(s.triage_input).get("workflowFailures") == spec["counts"]["workflowFailures"],
+                 "the triage input lacks the deterministic workflow failure count")
+    return _check_card(chk, s, t, spec, strict)
+
+
+def _observed(card):
+    if card is None:
+        return "no card"
+    return (f"card[sends {card['cards']}; title {len(card['title'])} chars: {card['title']}; "
+            f"notice {len(card['body'])} chars; readback {card['readback']}]")
+
+
+def _single_run(s, chk, spec, strict):
+    """One constructed scan: seeds, one manual start, then the spec's checks."""
+    _guard_setup(s, spec)
+    ms = now_ms()
+    for kind, arg in spec.get("seeds", []):
+        _seed(s, ms, kind, arg)
+    if spec.get("crash"):
+        _crash_list(s, True)
+    t = s.tick(spec["name"], ms)
+    if spec.get("crash"):
+        _crash_seen(t, chk, True)
+        chk.need(len(s.runs) == 1, f"manual starts {len(s.runs)}, want 1")
+    card = _check_tick(chk, s, t, spec, strict)
+    return f"{spec['name']} {_observed(card)} starts[{len(s.runs)}]"
+
+
+def _waiver_run(s, chk, spec, strict):
+    """Refused waiver: one scan opens the card, and a scan five minutes later reports the same refusal without a second card."""
+    ms_a = now_ms()
+    _guard_setup(s, spec)
+    ta = s.tick(spec["name"] + "-a", ms_a)
+    card = _check_tick(chk, s, ta, spec, strict)
+    refused = receipts.rws(ta, "watchdog-liveness", outcome="waiver-refused", item=TITLE_WAIVER)
+    chk.need(len(refused) == 1 and refused[0].get("reason") == _title_waiver()["waiver_reason"],
+             f"waiver-refused rows for the item on the first scan: {len(refused)}, want one with its reason")
+    tc = s.tick(spec["name"] + "-c", ms_a + 5 * MINUTE)
+    chk.need(tc.scan.get("waiverRefused") == 1, f"second scan waiverRefused is {tc.scan.get('waiverRefused')}, want 1")
+    chk.want(tc.scan.get("waiverNew") == 0, "the standing refusal counted as new on the second scan")
+    chk.want(tc.scan.get("livenessFlagged") == 0, "a standing flag counted as new on the second scan")
+    chk.want(not tc.sent("liveness"), "a liveness notice repeated the standing refusal")
+    chk.want(not tc.sent("watchdog-alert"), "the standing refusal opened a second card")
+    chk.want(len(receipts.rws(tc, "watchdog-liveness", outcome="waiver-refused", item=TITLE_WAIVER)) == 1,
+             "the standing refusal is not logged once on the second scan")
+    return (f"{spec['name']} {_observed(card)} second[waiverRefused {tc.scan.get('waiverRefused')} "
+            f"waiverNew {tc.scan.get('waiverNew')} cards {len(tc.sent('watchdog-alert'))}] starts[{len(s.runs)}]")
+
+
+def _receipt_run(s, chk, spec, strict):
+    """Failed non-card receipt: a repeat notice is rerouted to scratch Main, so its read-back at the Coordinator fails on a scan
+    31 minutes later. The card is not rerouted and must not be counted as a card receipt."""
+    ms_a = now_ms()
+    _guard_setup(s, spec)
+    _seed_plan_failures(s, [TITLE_REPEATS[0]], ms_a)
+    ta = s.tick(spec["name"] + "-a", ms_a, fault=f"wrong-thread item {TITLE_REPEATS[0]};")
+    chk.need(receipts.hit(ta, "wrong-thread", s.coord), "the first scan made no wrong-thread reroute")
+    chk.need(ta.scan.get("planRepeatNew") == 1, f"first scan planRepeatNew is {ta.scan.get('planRepeatNew')}, want 1")
+    rerouted = ta.sent("plan-repeat")
+    chk.need(len(rerouted) == 1, f"first scan sent {len(rerouted)} repeat notices, want 1")
+    m1 = (rerouted[0].get("marker") or "") if len(rerouted) == 1 else ""
+    chk.need(bool(m1), "the rerouted repeat notice has no marker")
+    if m1:
+        try:
+            s.cli_read(s.main_real, 50, m1)
+        except AssertionError as err:
+            chk.need(False, f"the rerouted notice is not in scratch Main: {err}")
+        chk.need(receipts.absent_from(s, s.coord, m1), "the rerouted notice is in the Coordinator on the first scan")
+    tb = s.tick(spec["name"] + "-b", ms_a + TITLE_WAIT_MIN * MINUTE)
+    card = _check_tick(chk, s, tb, spec, strict)
+    if m1:
+        rb = receipts.rws(tb, "watchdog-readback", outcome="readback-failed", marker=m1)
+        chk.need(len(rb) == 1 and rb[0].get("destination") == s.coord,
+                 "the late scan has no readback-failed row for the rerouted notice at the saved Coordinator")
+        chk.need(receipts.absent_from(s, s.coord, m1), "after the late scan the rerouted notice is in the Coordinator")
+    return f"{spec['name']} {_observed(card)} starts[{len(s.runs)}]"
+
+
+CRASH_RUN = {"runId": "guard-crash-run", "workflow": "guard-crash-workflow", "status": "failed"}
+CRASH_NEEDLE = f"run {CRASH_RUN['workflow']} {CRASH_RUN['runId'][:8]} is failed"  # the scan's describeRun text
+LIVE_ITEM = "ledger:" + LIVENESS_ROW
+LIVENESS_TITLE = "Watchdog alert: 1 new or changed liveness flags in the latest watchdog scan"
+CRASH_TITLE = "Watchdog alert: 1 new or changed repeat flags, 1 workflow failures, 1 crashed runs in the latest watchdog scan"
+CRASH_SEND_TITLE = "Watchdog alert: 1 failed notice sends, 1 crashed runs in the latest watchdog scan"
+CARD_READBACK_TITLE = ("Watchdog alert: 1 new or changed repeat flags, 1 unconfirmed watchdog card notices, "
+                       "1 workflow failures in the latest watchdog scan")
+
+
+def _crash_list(s, on):
+    """The run list the watchdog reads for this home. It is kept apart from workflows.json, which Scratch.complete rewrites."""
+    write_json(s.work / "crash-list.json", [CRASH_RUN] if on else [])
+
+
+def _crash_seen(t, chk, named):
+    """The crashed run is counted from the constructed list entry: the scan names it, and no list read failed."""
+    text = json.dumps([t.result, t.scan])
+    chk.need((CRASH_NEEDLE in text) == named, f"scan names the constructed crashed run {CRASH_NEEDLE in text}, want {named}")
+    chk.need("t3 workflow list" not in text, "the run list could not be read, so the crash count is not from the entry")
+
+
+def _crash_send_run(s, chk, spec, strict):
+    """Crash plus a failed send only. Scan A flags one threadless liveness row and opens its card. Scan B, five minutes later,
+    confirms both sends and sends nothing. Scan C, two hours after A, makes the one Main escalation, which is refused; the
+    crashed run is in the list for that scan only. The card still reaches the Coordinator."""
+    ms_a = now_ms()
+    _guard_setup(s, spec)
+    ta = s.tick(spec["name"] + "-a", ms_a)
+    _crash_seen(ta, chk, False)
+    live = receipts.srow(ta, "liveness", 1) or {}
+    chk.need(live.get("destination") == s.coord and live.get("items") == [LIVE_ITEM],
+             "scan A: no liveness notice to the Coordinator for the threadless row")
+    _check_tick(chk, s, ta, dict(spec, counts={"livenessFlagged": 1}, title=LIVENESS_TITLE), strict)
+    card_a = receipts.srow(ta, "watchdog-alert", 1) or {}
+    tb = s.tick(spec["name"] + "-b", ms_a + 5 * MINUTE)
+    chk.need(not tb.sent("liveness") and not tb.sent("watchdog-alert") and not tb.sent("main-escalation"),
+             "scan B sent a notice before the two-hour deadline")
+    chk.need(receipts.st_at(tb, live.get("marker")) == "confirmed", "scan B: the liveness notice is not confirmed")
+    chk.need(receipts.st_at(tb, card_a.get("marker")) == "confirmed", "scan B: the card is not confirmed")
+    _crash_list(s, True)
+    tc = s.tick(spec["name"] + "-c", ms_a + 2 * HOUR, fault=f"send-fail {s.main}")
+    _crash_seen(tc, chk, True)
+    chk.need(receipts.hit(tc, "send-fail", s.main), "scan C: no send-fail on the Main escalation")
+    faulted = Path(str(s.send_log) + ".faulted")
+    chk.need(faulted.is_file() and any(line.split()[:2] == ["faulted", s.main] for line in faulted.read_text().splitlines()),
+             "scan C: no faulted record for the Main escalation")
+    refused = receipts.rws(tc, "watchdog-delivery", kind="main-escalation", outcome="not-sent", destination=s.main)
+    chk.need(len(refused) == 1 and refused[0].get("attempt") == 1 and refused[0].get("items") == [LIVE_ITEM],
+             f"scan C: {len(refused)} refused Main escalation rows, want one for the threadless row")
+    chk.need(not tc.sent("main-escalation"), "scan C: a Main escalation was sent")
+    card = _check_tick(chk, s, tc, dict(spec, counts={"notifyFailures": 1, "crashedRuns": 1}, title=CRASH_SEND_TITLE), strict)
+    chk.need(len(s.runs) == 3, f"manual starts {len(s.runs)}, want 3")
+    return f"{spec['name']} {_observed(card)} starts[{len(s.runs)}]"
+
+
+def _card_readback_run(s, chk, spec, strict):
+    """The card's own read-back fails, with another trigger. Scan A flags one threadless liveness row and opens its card; the
+    card's notice is rerouted to scratch Main by its header, so its read-back at the Coordinator fails 31 minutes later. Scan B,
+    31 minutes after A, has one new repeat flag: one failed card receipt, one attempt-2 retry, one first-attempt card."""
+    ms_a = now_ms()
+    _guard_setup(s, spec)
+    ta = s.tick(spec["name"] + "-a", ms_a, fault='wrong-thread "watchdog-alert" card:')
+    chk.need(receipts.hit(ta, "wrong-thread", s.coord), "scan A: the card was not rerouted by its header")
+    cards = ta.sent("watchdog-alert", 1)
+    chk.need(len(cards) == 1 and cards[0].get("destination") == s.coord,
+             f"scan A: {len(cards)} first-attempt cards, want one saved to the Coordinator")
+    marker = (cards[0].get("marker") or "") if len(cards) == 1 else ""
+    chk.need(bool(marker), "scan A: the card has no marker")
+    if marker:
+        try:
+            s.cli_read(s.main_real, 50, marker)
+        except AssertionError as err:
+            chk.need(False, f"scan A: the rerouted card is not in scratch Main: {err}")
+        chk.need(receipts.absent_from(s, s.coord, marker), "scan A: the rerouted card is in the Coordinator")
+    eq = chk.want if strict else chk.need
+    eq(_title_of(s, ta)[0] == _want(strict, INFO_VERDICT, LIVENESS_TITLE)[0], "scan A: the card title is not the liveness title")
+    ms_b = ms_a + TITLE_WAIT_MIN * MINUTE
+    _seed(s, ms_b, "plan-failed", REPEAT_ITEM)
+    tb = s.tick(spec["name"] + "-b", ms_b)
+    failed = receipts.rws(tb, "watchdog-readback", outcome="readback-failed")
+    chk.need(len(failed) == 1 and failed[0].get("kind") == "watchdog-alert" and failed[0].get("marker") == marker
+             and failed[0].get("attempt") == 1 and failed[0].get("destination") == s.coord,
+             f"scan B: {len(failed)} readback-failed rows, want the one card row at attempt 1")
+    retry = receipts.rws(tb, "watchdog-delivery", kind="watchdog-alert", attempt=2, outcome="sent")
+    chk.need(len(retry) == 1 and retry[0].get("destination") == s.coord and retry[0].get("marker") != marker,
+             "scan B: want one attempt-2 card retry to the Coordinator with a new marker")
+    card = _check_tick(chk, s, tb, dict(spec, counts={"readbackFailures": 1, "cardReadbackFailures": 1,
+                                                      "planRepeatNew": 1, "workflowFailures": 1},
+                                        detail=["change end plan-failed"], title=CARD_READBACK_TITLE,
+                                        absent=["unconfirmed deliveries"]), strict)
+    chk.need(len(s.runs) == 2, f"manual starts {len(s.runs)}, want 2")
+    return f"{spec['name']} {_observed(card)} starts[{len(s.runs)}]"
+
+
+GUARD_CONTROLS = [
+    (dict(name="g-info-logged", seeds=[("routine", 1)], counts={"workflowFailures": 1}, card=False), _single_run),
+    (dict(name="g-liveness", ledger=[LIVENESS_ROW], counts={"livenessFlagged": 1},
+          title="Watchdog alert: 1 new or changed liveness flags in the latest watchdog scan"), _single_run),
+    (WAIVER_SPEC, _waiver_run),
+    (RECEIPT_SPEC, _receipt_run),
+    (dict(name="g-lost-notice", seeds=[("routine", 1), ("lost-notice", None)], counts={"notifyFailures": 1, "workflowFailures": 2},
+          words=["1 failed notice sends"]), _single_run),
+    (dict(name="g-repeat", seeds=[("plan-failed", REPEAT_ITEM)], counts={"planRepeatNew": 1},
+          words=["1 new or changed repeat flags"]), _single_run),
+    (dict(name="g-unreadable", obl="error", counts={"sourceErrors": 1}, detail=["source-error obl:"],
+          title="Watchdog alert: 1 source errors in the latest watchdog scan"), _single_run),
+    (dict(name="g-warn", verdict=WARN_VERDICT, seeds=[("routine", 1)], counts={"workflowFailures": 1},
+          title="Watchdog alert: 1 workflow failures in the latest watchdog scan"), _single_run),
+    (dict(name="g-triage-unavailable", verdict=UNUSABLE, seeds=[("routine", 2)], counts={"workflowFailures": 2},
+          title="Watchdog (triage unavailable): 2 workflow failures in the latest watchdog scan"), _single_run),
+    (dict(name="g-crash-only", verdict=WARN_VERDICT, crash=True, counts={"crashedRuns": 1}, triage_title=True), _single_run),
+    (dict(name="g-crash-plus", crash=True, seeds=[("plan-failed", REPEAT_ITEM)],
+          counts={"planRepeatNew": 1, "workflowFailures": 1, "crashedRuns": 1},
+          detail=["change end plan-failed"], title=CRASH_TITLE), _single_run),
+    (dict(name="g-crash-send", crash=True, ledger=[LIVENESS_ROW]), _crash_send_run),
+    (dict(name="g-card-readback", ledger=[LIVENESS_ROW]), _card_readback_run),
+]
+
+
+def _control_home(root, main, strict, spec, run):
+    """One fresh home for one guard control, with its own loopback server. Returns (observed text, starts, bad, missing)."""
+    s = Scratch(root, root / "homes" / spec["name"], replay.ports(1)[0], main, strict)
+    chk = _Checks(spec["name"])
+    if spec.get("crash"):
+        # Set before the server starts, so the watchdog reads this home's own list. Empty until a tick needs the crash.
+        os.environ["WATCHDOG_T3_LIST_FILE"] = str(s.work / "crash-list.json")
+        _crash_list(s, False)
+    with s.server():
+        text = run(s, chk, spec, strict)
+    return text, len(s.runs), chk.bad, chk.missing
+
+
+class SignalRefused(Exception):
+    """The proof start has no question, so a signal on it is an unexpected question and is refused before it is forwarded."""
+
+
+def _start_input(s, text):
+    """Replace the input of this home's one manual start. Scratch.complete hardcodes "{}"; every other CLI call is unchanged,
+    except a signal, which is refused before it reaches the CLI so no question on the proof start can be acknowledged."""
+    real = s.cli
+
+    def cli(*args, raw=False):
+        if args and args[0] == "signal":
+            raise SignalRefused("a signal was asked for on the proof start")
+        if args and args[0] == "start":
+            at = args.index("--input") + 1
+            args = (*args[:at], text, *args[at + 1:])
+        return real(*args, raw=raw)
+
+    s.cli = cli
+
+
+def _proof_home(root, ref, main, strict):
+    """Live proof start (stewards.ts:3902-3925, 4038-4042, 4147-4148): one real `t3 workflow start` whose input is the proof payload, on
+    a scratch T3 database and its own dedupe file under the scratch temp folder. Only the thread check runs: no triage, no question,
+    no card, no notice, and the ordinary alerted file is unchanged. Returns (observed text, manual starts, mismatches, missing evidence)."""
+    s = Scratch(root, root / "homes" / "proof", replay.ports(1)[0], main, strict)
+    chk = _Checks("proof")
+    threads_db, proof_alerted = s.work / "proof-threads.sqlite", s.work / "proof-alerted.json"
+    _title_threads_db(threads_db)
+    _title_threads_rows(threads_db, now_ms())
+    s.switch("THREADS", 1)
+    _start_input(s, json.dumps({"proof": {"t3Db": str(threads_db), "alertedPath": str(proof_alerted)}}))
+    with s.server():
+        ordinary_before = s.alerted.read_bytes() if s.alerted.exists() else None
+        sends_before = s.send_log.stat().st_size
+        rows_before = len(read_rows(s.log))
+        # complete() makes the one start, waits for it and enforces its deadline. A question makes it ask for a signal, which is refused.
+        try:
+            s.complete("proof")
+        except SignalRefused as err:
+            chk.need(False, f"the proof start stopped: {err}")
+            return "proof stopped at a refused signal", len(s.runs), chk.bad, chk.missing
+        rows = read_rows(s.log)[rows_before:]
+        # Evidence is the run record and the scratch files on disk, not complete()'s return value.
+        run = read_json(s.work / "proof.run.json")
+        steps = {r.get("name"): r for r in run["steps"]}
+        # The run's final result is run["run"]["result"] (receipts.runout reads the same path). The scan step result carries proof: true.
+        final = run["run"].get("result") or {}
+        scan = (steps.get("scan-recent-logs") or {}).get("result") or {}
+        proof_rows = [r for r in rows if r.get("action") == "watchdog-scan-proof"]
+        scan_rows = [r for r in rows if r.get("action") == "watchdog-scan"]
+        stalled = int(proof_rows[0].get("stalledThreads") or 0) if len(proof_rows) == 1 else 0
+        threads = str(proof_rows[0].get("threads") or "")[:120] if len(proof_rows) == 1 else "no proof row"
+        saved = read_json(proof_alerted) if proof_alerted.is_file() else {}
+        dedupe = f"{TITLE_STALLED_THREAD}|{TITLE_STALLED_RUN}" in (saved.get("threads") or {})
+        ordinary_after = s.alerted.read_bytes() if s.alerted.exists() else None
+        sent = s.send_log.stat().st_size - sends_before
+        asked = (s.work / "proof.question.json").exists() or (s.work / "proof.ack.json").exists()
+        # The proof code is the same on both refs (main has the same proof branch), so any miss here is missing evidence on both.
+        chk.need(len(s.runs) == 1, f"manual starts {len(s.runs)}, want 1")
+        chk.need(run["run"].get("status") == "completed", f"run status {run['run'].get('status')!r}, want completed")
+        chk.need(scan.get("proof") is True, f"scan step result proof {scan.get('proof')!r}, want true")
+        chk.need(final.get("outcome") == "proof", f"run outcome {final.get('outcome')!r}, want proof")
+        chk.need(final.get("triage") == "skipped", f"triage {final.get('triage')!r}, want skipped")
+        chk.need(not [n for n in steps if n == "handle-watchdog-choice" or "triage" in str(n)], "a triage or question step ran")
+        chk.need(len(proof_rows) == 1, f"watchdog-scan-proof rows {len(proof_rows)}, want 1")
+        chk.need(not scan_rows, f"{len(scan_rows)} watchdog-scan rows on a proof start")
+        chk.need(stalled > 0, f"stalledThreads {stalled}, want a positive count")
+        chk.need(dedupe, "the proof dedupe file lacks the stalled thread")
+        chk.need(ordinary_after == ordinary_before, "the ordinary alerted file changed")
+        chk.need(not s.triage_input.exists(), "a triage input was written")
+        chk.need(sent == 0, f"{sent} bytes sent")
+        chk.need(not any(r.get("action") == "watchdog-delivery" for r in rows), "a delivery row was written")
+        chk.need(not asked, "a question or acknowledgement was made")
+        text = (f"proof outcome[{final.get('outcome')}] triage[{final.get('triage')}] proofRows[{len(proof_rows)}] "
+                f"scanRows[{len(scan_rows)}] stalled[{stalled}] threads[{threads}] dedupe[{'written' if dedupe else 'missing'}] "
+                f"ordinaryAlerted[{'unchanged' if ordinary_after == ordinary_before else 'changed'}] "
+                f"triageInput[{'written' if s.triage_input.exists() else 'none'}] sends[{sent}] starts[{len(s.runs)}]")
+    return text, len(s.runs), chk.bad, chk.missing
+
+
+def title_journeys(ref_root, ref, sha, main, strict):
+    """Case 3 card titles: the sent and faulted many-trigger scans, then the info/ack, crash and card read-back controls, then the
+    live proof start (_proof_home). Each home runs through _in_home. Returns (observed text, manual starts)."""
+    texts, starts, bad, missing = [], 0, [], []
+    for name, faulted in (("title-sent", False), ("title-faulted", True)):
+        text, count, found, gaps = _in_home(_title_home, ref_root, ref, main, strict, name, faulted)
+        texts.append(text)
+        starts += count
+        bad += found
+        missing += gaps
+    for spec, run in GUARD_CONTROLS:
+        text, count, found, gaps = _in_home(_control_home, ref_root, main, strict, spec, run)
+        texts.append(text)
+        starts += count
+        bad += found
+        missing += gaps
+    text, count, found, gaps = _in_home(_proof_home, ref_root, ref, main, strict)
+    texts.append("live " + text)
+    starts += count
+    bad += found
+    missing += gaps
+    if missing:
+        raise SystemExit(f"{ref}: missing evidence: " + "; ".join(missing))
+    if bad and strict:
+        raise SystemExit(f"{ref}: title journey mismatch: " + "; ".join(bad))
+    if bad:
+        print(f"{ref}: title differences recorded, not a HEAD failure: " + "; ".join(bad), file=sys.stderr, flush=True)
+    return "; ".join(texts), starts
+
+
+
+STEWARD = "steward-obligations"
+# The one agent turn the steward takes. Each scratch copy replaces it with a model-free reply (see _steward_edit).
+STEWARD_LINE = 'freshRes = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);'
+TIMER = b'    triggers: [every("10 minutes")],\n'
+SEAT_MODELS = "dot_config/private_agent-harness/create_seat-models.json"
+STEWARD_APPROVAL = ('  steward-obligations:\n    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n'
+                    '    approved_by: scratch-driver\n    approved_at: "2026-12-14"\n')
+LEDGER_COLS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref",
+               "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
+REPLY_HEAD = "Obligations needing attention:"
+HALF_HOUR = 30 * 60_000
+MINUTE = 60_000
+HOUR = 60 * MINUTE
+STEWARD_STEPS = ("log-flagged", "check-settled", "deliver-coordinator", "ack-coordinator")
+# Steward rows that must never appear in any case (a send fault may show deliver-failed, only in send-fail).
+NEVER_STEWARD = {"thread-saved", "turn-failed", "thread-reuse-failed", "config-failed", "ack-failed"}
+SENT_STEPS = ["log-flagged", "check-settled", "deliver-coordinator", "ack-coordinator"]
+# kind: steward outcome, its scratch rows in order, its steps in order, standing-settle rows it must log (all ok),
+# and standing-ack lines it must log right after the send.
+EXPECT = {
+    "direct": ("flagged", ["flagged", "delivered"], SENT_STEPS, 1, 1),
+    "retry": ("flagged", ["flagged", "delivered"], SENT_STEPS, 1, 1),
+    "second": ("flagged", ["flagged", "delivered"], SENT_STEPS, 1, 1),
+    "wrong": ("flagged", ["flagged", "delivered"], SENT_STEPS, 1, 1),
+    "send-fail": ("deliver-failed", ["flagged", "deliver-failed"], SENT_STEPS[:3], 1, 0),
+    # The missing-settle control: no standing.py settle runs, so check-settled stops the run before any send.
+    "control": ("incomplete", ["flagged", "incomplete"], SENT_STEPS[:2], 0, 0),
+    "oversize": ("flagged", ["flagged", "delivered"], SENT_STEPS, 1, 1),
+}
+DETAIL_UNIT = "constructed B1 detail."  # 22 characters; x 50,000 = 1.1 MB
+
+
+def _reply_text():
+    """A constructed steward reply: a first line that is not a healthy word, and over the 8,000-character cap."""
+    lines = [REPLY_HEAD]
+    while sum(len(x) + 1 for x in lines) <= 8_200:
+        lines.append(f"- constructed finding {len(lines)}: a delivery-journey control line, not a live ledger row.")
+    return "\n".join(lines) + "\n"
+
+
+def _steward_edit(reply_path, settle=True):
+    """The one edit to the staged steward. Its agent turn becomes a reply read from a scratch file. With settle, the real
+    `standing.py settle --empty` for this run's id runs first (its exit code is not read: check-settled decides from its log row).
+    The missing-settle control runs no settle at all."""
+    reply = json.dumps(str(reply_path))
+    if not settle:
+        return ("freshRes = (yield* Effect.promise(() => Promise.resolve({ outcome: 'done', value: fs.readFileSync("
+                + reply + ", 'utf8') }))) as typeof freshRes;")
+    return ("freshRes = (yield* Effect.promise(() => new Promise<any>((resolve) => {"
+            " const outDir = path.join(process.env.XDG_STATE_HOME ?? '', 'auditing-obligations', 'standing', 'runs',"
+            " String(runExtra.run_id ?? ''));"
+            " execFile(pythonBin(), ['-I', path.join(stewardSkillsDir(), 'auditing-obligations', 'scripts', 'standing.py'),"
+            " 'settle', '--empty', '--out', outDir], { env: { ...process.env, PATH: checkPath() } },"
+            " () => resolve({ outcome: 'done', value: fs.readFileSync(" + reply + ", 'utf8') }));"
+            " }))) as typeof freshRes;")
+
+
+def _steward_root(ref_root, sha, settle=True):
+    """Its own staged root, so the shared template is untouched. Only the timer removal and the one reply edit differ from the ref."""
+    root = ref_root / ("steward" if settle else "steward-control")
+    root.mkdir()
+    os.symlink(ref_root / "runtime", root / "runtime")
+    replay.stage(root, sha)
+    reply = root / "steward-reply.txt"
+    reply.write_text(_reply_text())
+    flow = root / "template/.t3/workflows/stewards.ts"
+    src = replay.git("show", sha + ":dot_t3/workflows/stewards.ts")
+    old, new = STEWARD_LINE.encode(), _steward_edit(reply, settle).encode()
+    staged = flow.read_bytes()
+    assert src.count(old) == 1 and staged.count(old) == 1, "steward reply line is not unique on this ref"
+    expected = src.replace(TIMER, b"", 1).replace(old, new, 1)
+    assert staged.replace(old, new, 1) == expected, "staged steward is not timer removal plus the reply edit"
+    flow.write_bytes(expected)
+    config = root / "template/.config/agent-harness"
+    (config / "seat-models.json").write_bytes(replay.git("show", sha + ":" + SEAT_MODELS))
+    with (config / "schedule-approvals.yaml").open("a") as f:
+        f.write(STEWARD_APPROVAL)
+    (root / "homes").mkdir()
+    return root
+
+
+def _backdate(s):
+    """Move the seeded Main message 36 hours back, so the steward's real window [now-48h, now-24h) holds it. Only created_at changes."""
+    old = (dt.datetime.now(UTC) - dt.timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    con = sqlite3.connect(s.base / "userdata/statev2.sqlite", timeout=30)
+    try:
+        cur = con.execute("UPDATE orchestration_v2_projection_messages SET created_at = ? WHERE thread_id = ? "
+                          "AND json_extract(payload_json, '$.text') = ?", (old, s.main_real, "scratch-prior-message"))
+        con.commit()
+        assert cur.rowcount == 1, f"backdate matched {cur.rowcount} rows, want 1"
+    finally:
+        con.close()
+
+
+def _steward_start(s, key, fault=""):
+    """A real manual steward-obligations start, polled to its end. The fault file exists only for this start."""
+    if fault:
+        s.fault.write_text(fault + "\n")
+    try:
+        started = s.cli("start", "--key", "steward-" + key, "--input", "{}", STEWARD)
+        rid = started["run"]["runId"]
+        assert isinstance(rid, str) and rid, "invalid steward run identity"
+        deadline = time.monotonic() + 300
+        while True:
+            shown = s.read("read", runId=rid)
+            run = shown["run"]
+            assert run["runId"] == rid, "different run returned"
+            if run["status"] == "completed":
+                break
+            assert run["status"] not in {"failed", "crashed", "cancelled", "stopped", "skipped"}, f"{key}: {run['status']}"
+            assert time.monotonic() < deadline, f"{key}: steward did not settle"
+            time.sleep(0.5)
+    finally:
+        s.fault.unlink(missing_ok=True)
+    write_json(s.work / (key + ".steward.json"), shown)
+    return shown
+
+
+def _runlog(s, rid, action):
+    """The skill's own log lines for this run id. standing.py writes run_id as a string."""
+    log = s.ops.parent / "auditing-obligations" / "log.jsonl"
+    rows = read_rows(log) if log.exists() else []
+    return [r for r in rows if r.get("action") == action and str(r.get("run_id")) == rid]
+
+
+def _coord_recs(saved):
+    """The watchdog's saved coordinator-reply sends (every attempt), from a saved alerted file."""
+    return [d for d in (saved or {}).get("deliveries", []) if d.get("kind") == "coordinator-reply"]
+
+
+def _sent_text(s, marker, dest):
+    """The text of the one send to dest that ends with the marker, read from the shim's send log for the whole home."""
+    found = []
+    for line in s.send_log.read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == dest and Path(parts[0]).read_text().endswith(f"[{marker}]"):
+            found.append(Path(parts[0]).read_text())
+    return found[0] if len(found) == 1 else None
+
+
+def _steward_rows(s):
+    """The steward's own workflow rows for this home. Each carries the precheck's run_id as a number."""
+    return [r for r in read_rows(s.log) if r.get("workflow") == STEWARD and "run_id" in r]
+
+
+def _precheck_problems(s, shown, srows):
+    """The one completed run-precheck step: status wake, non-empty text and a positive integer runId that every steward row
+    repeats. Its window file under that run's folder names the same run, and the run folder holds the files settle reads.
+    Returns the mismatch sentences (empty when the precheck matches)."""
+    out = []
+    pre = [st for st in shown["steps"] if st.get("name") == "run-precheck"]
+    if len(pre) != 1 or pre[0].get("status") != "completed":
+        return [f"run-precheck steps {[(st.get('name'), st.get('status')) for st in pre]}, want one completed"]
+    result = pre[0].get("result") or {}
+    text = result.get("text") if isinstance(result.get("text"), str) else ""
+    rid = result.get("runId")
+    if result.get("status") != "wake":
+        out.append(f"precheck status {result.get('status')!r}, want wake")
+    if not text.strip():
+        out.append("precheck text is empty")
+    if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0:
+        return out + [f"precheck runId {rid!r} is not a positive integer"]
+    row_ids = {r.get("run_id") for r in srows}
+    if row_ids != {rid}:
+        out.append(f"steward rows carry run_id {sorted(repr(x) for x in row_ids)}, want only {rid}")
+    folder = s.ops.parent / "auditing-obligations" / "standing" / "runs" / str(rid)
+    window = folder / "standing-window.json"
+    if not window.is_file():
+        return out + [f"no window file for run {rid}"]
+    win = read_json(window)
+    if win.get("run_id") != str(rid) or not win.get("start") or not win.get("end") or win["start"] >= win["end"]:
+        out.append(f"window file for run {rid} is {win}")
+    for name in ("OPEN-TARGETS.tsv", "THREADS.tsv", "ADAPT-ARGS.txt", "NOT-READ.txt"):
+        if not (folder / name).is_file():
+            out.append(f"run folder lacks {name}")
+    if f"OUT: {folder}" not in text:
+        out.append("precheck text does not name this run folder")
+    return out
+
+
+def _steward_threads(s):
+    """The steward's saved thread map, steward-threads.json (stewards.ts saveStewardThread). Absent or empty: no saved thread."""
+    path = s.ops / "steward-threads.json"
+    return read_json(path) if path.exists() else {}
+
+
+def _read_back(s, miss, name, thread, marker, label):
+    """A real CLI read-back of one marker. A failed read-back is missing evidence (it fails both refs), never a difference.
+    The error text is not recorded: it can carry the thread's own messages."""
+    try:
+        s.cli_read(thread, 50, marker)
+    except Exception as err:
+        miss.append(f"{name}: {label} is not in its real thread ({type(err).__name__})")
+
+
+def _steward_evidence(s, shown, name, kind):
+    """The evidence each steward start must show: outcome, completed steps in order, the run's own saved-thread reads, the steward
+    rows in order, one run id, the precheck, the settle and ack lines, and the delivered route. The steward runner and its delivery
+    code are the same on the original and on HEAD (no hunks in stewards.ts), so every mismatch is missing evidence and fails both
+    refs. Returns (missing, run id, whether a delivered route was logged)."""
+    miss = []
+
+    def need(ok, msg):
+        if not ok:
+            miss.append(f"{name}: {msg}")
+
+    want_outcome, want_rows, want_steps, want_settle, want_acks = EXPECT[kind]
+    outcome = (shown["run"].get("result") or {}).get("outcome")
+    need(outcome == want_outcome, f"steward outcome {outcome}, want {want_outcome}")
+    ordered = [st["name"] for st in shown["steps"] if st["name"] in STEWARD_STEPS]
+    need(ordered == want_steps, f"steps {ordered}, want {want_steps}")
+    steps = {st["name"]: st for st in shown["steps"]}
+    run_steps = STEWARD_STEPS + ("load-steward-thread", "save-steward-thread")
+    need(all(st.get("status") == "completed" for st in shown["steps"] if st["name"] in run_steps), "a steward step did not complete")
+    need(not [st["name"] for st in shown["steps"] if st["name"] in ("run-steward", "run-steward-new-thread")],
+         "a steward agent turn ran (run-steward or run-steward-new-thread); the reply must come from the scratch substitution")
+    need((steps.get("load-steward-thread", {}).get("result") or {}).get("threadId") == "", "the run did not start without a saved thread")
+    need((steps.get("save-steward-thread", {}).get("result") or {}).get("saved") is False, "the run saved a steward thread")
+    need(_steward_threads(s) == {}, "steward-threads.json holds a thread after the start")
+    srows = _steward_rows(s)
+    flow = [r.get("outcome") for r in srows]
+    need(flow == want_rows, f"steward rows {flow}, want {want_rows}")
+    outs = [r.get("outcome") for r in read_rows(s.log) if r.get("workflow") == STEWARD]
+    need(not (set(outs) & NEVER_STEWARD), f"steward rows {sorted(set(outs) & NEVER_STEWARD)} present")
+    need(kind == "send-fail" or "deliver-failed" not in outs, "a deliver-failed row without a send fault")
+    ids = sorted({str(r["run_id"]) for r in srows})
+    need(len(ids) == 1, f"steward rows carry {len(ids)} run ids, want one")
+    rid = ids[0] if len(ids) == 1 else ""
+    for problem in _precheck_problems(s, shown, srows):
+        need(False, problem)
+    settle = _runlog(s, rid, "standing-settle") if rid else []
+    need(len(settle) == want_settle and all(r.get("outcome") == "ok" for r in settle),
+         f"standing-settle rows {[r.get('outcome') for r in settle]}, want {want_settle} ok")
+    acks = _runlog(s, rid, "standing-ack") if rid else []
+    need(len(acks) == want_acks, f"standing-ack lines for this run: {len(acks)}, want {want_acks}")
+    for a in acks:
+        need(a.get("outcome") == "ok" and a.get("exit") == 0 and a.get("cleared") == 0 and str(a.get("run_id")) == rid,
+             "a standing-ack line is not outcome ok, exit 0, cleared 0 for this run")
+    need((s.ops.parent / "auditing-obligations" / "log.jsonl").is_file() or not (want_settle or want_acks), "the skill log is missing")
+    delivered = [r for r in srows if r.get("outcome") == "delivered"]
+    need(bool(delivered) == ("delivered" in want_rows), f"delivered rows {len(delivered)}")
+    route = str(delivered[0].get("route") or "") if delivered else ""
+    need(not delivered or (bool(route.strip()) and s.coord not in route), "the delivered row has no route")
+    return miss, rid, bool(route.strip())
+
+
+def _steward_after(s, name, kind, rid, want_acks):
+    """The checks after the ticks: still one ack per sent run, no forbidden row, no delivery-failed row unless a send was refused,
+    and no saved steward thread. Returns (missing, the run's standing-ack lines)."""
+    miss = []
+    acks = _runlog(s, rid, "standing-ack") if rid else []
+    if len(acks) != want_acks:
+        miss.append(f"{name}: standing-ack lines after the ticks: {len(acks)}, want {want_acks}")
+    outs = [r.get("outcome") for r in read_rows(s.log) if r.get("workflow") == STEWARD]
+    if set(outs) & NEVER_STEWARD:
+        miss.append(f"{name}: a forbidden steward row after the ticks")
+    if kind != "send-fail" and "deliver-failed" in outs:
+        miss.append(f"{name}: a deliver-failed row after the ticks")
+    if _steward_threads(s) != {}:
+        miss.append(f"{name}: steward-threads.json holds a thread after the ticks")
+    return miss, acks
+
+
+def _steward_case(root, ref, main, strict, name, kind):
+    """One fresh home and one real steward start, then its watchdog ticks. Returns (observed text, manual starts, missing evidence).
+    The steward and its delivery code are the same on both refs, so every check here is required on both: a mismatch fails both."""
+    s = Scratch(root, root / "homes" / name, replay.ports(1)[0], main, strict)
+    miss = []
+
+    def need(ok, msg):
+        if not ok:
+            miss.append(f"{name}: {msg}")
+
+    with s.server():
+        s.source("obl", {"ok": True, "items": []})
+        _ledger_stub(s, [], [], [], rows=[])
+        _threads(s)
+        s.seed_message(s.coord)
+        s.seed_message(s.main_real)
+        _backdate(s)
+        need(_steward_threads(s) == {}, "a steward thread exists before the start")
+        fault = {"wrong": f"wrong-thread {REPLY_HEAD}", "send-fail": f"send-fail {s.coord}"}.get(kind, "")
+        # The seeded messages are already in the shim's send log, so the check is that the steward start adds no bytes to it.
+        sends_before = s.send_log.read_bytes() if s.send_log.exists() else b""
+        shown = _steward_start(s, name, fault)
+        sends_after = s.send_log.read_bytes() if s.send_log.exists() else b""
+        found, rid, route = _steward_evidence(s, shown, name, kind)
+        miss += found
+        want_acks = EXPECT[kind][4]
+        recs = _coord_recs(read_json(s.alerted)) if s.alerted.exists() else []
+        need(len(recs) == (0 if kind == "control" else 1) and all(d.get("attempt") == 1 and d.get("dest") == s.coord for d in recs),
+             f"coordinator-reply records after the steward start: {len(recs)}, want one to the Coordinator")
+        if kind in ("control", "send-fail"):
+            need(sends_after == sends_before,
+                 f"the steward start added {len(sends_after) - len(sends_before)} bytes to the shim send log (no send may reach any destination)")
+        if kind == "send-fail":
+            need(s.send_log.with_name(s.send_log.name + ".faulted").is_file(), "the refused send left no faulted record")
+            need(any("send-fail" in ln for ln in s.events.read_text().splitlines()), "no send-fail event was logged")
+            need(not [r for r in read_rows(s.log) if r.get("action") == "watchdog-delivery" and r.get("kind") == "coordinator-reply"
+                      and r.get("outcome") == "sent"], "a sent row exists for the refused reply")
+
+        ticks, denied = [], []
+        gone_fault = f"thread-gone {s.coord}"
+
+        def tick(key, ms, fault_text=""):
+            t = s.tick(key, ms=ms, fault=fault_text)
+            ticks.append(t)
+            if fault_text:
+                denied.append(t)
+            return t
+
+        if kind == "direct" and recs:
+            m1, t0 = recs[0]["marker"], recs[0]["sentAt"]
+            t1 = tick(f"{name}-t1", t0 + MINUTE)
+            need(receipts.st_at(t1, m1) == "confirmed", f"read-back at sentAt+60s is {receipts.st_at(t1, m1)}, want confirmed")
+            _read_back(s, miss, name, s.coord, m1, "the confirmed reply")
+            recs = _coord_recs(t1.saved)
+            need(len(recs) == 1, f"coordinator-reply records after the confirm: {len(recs)}, want 1")
+        elif kind in ("retry", "second") and recs:
+            m1, t0 = recs[0]["marker"], recs[0]["sentAt"]
+            t1 = tick(f"{name}-t1", t0 + MINUTE, gone_fault)
+            need(receipts.drow(t1, m1).get("outcome") == "pending", "the first read-back was not pending at sentAt+60s")
+            need(receipts.hit(t1, "read-gone", s.coord), "no read-gone event at sentAt+60s")
+            t2 = tick(f"{name}-t2", t0 + HALF_HOUR + 1000, gone_fault)
+            need(receipts.drow(t2, m1).get("outcome") == "readback-failed", "the first reply was not readback-failed at +30min")
+            need(t2.scan.get("readbackFailures") == 1, f"readbackFailures {t2.scan.get('readbackFailures')} at +30min, want 1")
+            retry = [d for d in _coord_recs(t2.saved) if d.get("attempt") == 2]
+            need(len(retry) == 1 and retry[0].get("dest") == s.coord, f"want one attempt-2 retry to the saved Coordinator, got {len(retry)}")
+            m2, r_at = (retry[0]["marker"], retry[0]["sentAt"]) if len(retry) == 1 else ("", 0)
+            need(bool(m2) and m2 != m1, "the retry does not carry its own fresh marker")
+            if kind == "retry":
+                t3 = tick(f"{name}-t3", r_at + MINUTE)
+                need(receipts.st_at(t3, m2) == "confirmed", f"the retry at its sentAt+60s is {receipts.st_at(t3, m2)}, want confirmed")
+                _read_back(s, miss, name, s.coord, m2, "the confirmed retry")
+                need(receipts.drow(t3, m1).get("outcome") == "readback-failed", "the first reply changed after its failure")
+                recs = _coord_recs(t3.saved)
+                need(len(recs) == 2 and [d.get("attempt") for d in recs] == [1, 2], f"coordinator-reply attempts {len(recs)}, want 1 and 2")
+            else:
+                t3 = tick(f"{name}-t3", r_at + MINUTE, gone_fault)
+                need(receipts.drow(t3, m2).get("outcome") == "pending", "the retry was not pending at its sentAt+60s")
+                t4 = tick(f"{name}-t4", r_at + HALF_HOUR + 1000, gone_fault)
+                need(receipts.drow(t4, m2).get("outcome") == "readback-failed", "the retry was not readback-failed at its +30min")
+                need(receipts.drow(t4, m1).get("outcome") == "readback-failed", "the first reply changed after its failure")
+                recs = _coord_recs(t4.saved)
+                need(len(recs) == 2, f"coordinator-reply sends after the second failure: {len(recs)}, want 2")
+                # A later scan, still with the Coordinator unreadable: the scan must read (read-gone), and no third send or ack.
+                t5 = tick(f"{name}-t5", r_at + HALF_HOUR + HOUR, gone_fault)
+                need(receipts.hit(t5, "read-gone", s.coord), "the later scan made no read-back")
+                recs = _coord_recs(t5.saved)
+                need(len(recs) == 2, f"coordinator-reply sends on the later scan: {len(recs)}, want 2")
+                need(not receipts.rws(t5, "watchdog-delivery", outcome="sent", kind="coordinator-reply"),
+                     "a third coordinator-reply send on the later scan")
+                need(receipts.drow(t5, m2).get("outcome") == "readback-failed", "the retry changed after its second failure")
+        elif kind == "wrong" and recs:
+            m1, t0 = recs[0]["marker"], recs[0]["sentAt"]
+            # One marked send is rerouted to scratch Main, so the Coordinator read-back cannot confirm it.
+            t1 = tick(f"{name}-t1", t0 + HALF_HOUR + 1000)
+            need(receipts.drow(t1, m1).get("outcome") == "readback-failed", "the rerouted reply was not readback-failed at its deadline")
+            need(receipts.absent_from(s, s.coord, m1), "the rerouted reply is in the Coordinator")
+            need(not receipts.absent_from(s, s.main_real, m1), "the rerouted reply is not in scratch Main")
+            retry = [d for d in _coord_recs(t1.saved) if d.get("attempt") == 2]
+            need(len(retry) == 1 and retry[0].get("dest") == s.coord, "want one attempt-2 retry to the saved Coordinator")
+            m2, r_at = (retry[0]["marker"], retry[0]["sentAt"]) if len(retry) == 1 else ("", 0)
+            need(bool(m2) and m2 != m1, "the retry does not carry its own fresh marker")
+            t2 = tick(f"{name}-t2", r_at + MINUTE)
+            need(receipts.st_at(t2, m2) == "confirmed", f"the retry at its sentAt+60s is {receipts.st_at(t2, m2)}, want confirmed")
+            _read_back(s, miss, name, s.coord, m2, "the confirmed retry")
+            recs = _coord_recs(t2.saved)
+        elif kind == "send-fail" and recs:
+            m1, t0 = recs[0]["marker"], recs[0]["sentAt"]
+            notrows = [r for r in read_rows(s.log) if r.get("action") == "watchdog-delivery" and r.get("kind") == "coordinator-reply"]
+            need(len(notrows) == 1 and notrows[0].get("outcome") == "not-sent" and notrows[0].get("notifyFailures") == 1,
+                 "the failed send is not one not-sent row with notifyFailures 1")
+            t1 = tick(f"{name}-t1", t0 + MINUTE)
+            need(receipts.drow(t1, m1).get("outcome") == "not-sent", "the failed send is not still not-sent on the next scan")
+            recs = _coord_recs(t1.saved)
+            need(len(recs) == 1, f"coordinator-reply sends after the failed send: {len(recs)}, want 1")
+
+        # Acknowledgement after the ticks: still exactly one line per sent run, none for the control or the failed send.
+        after, acks_after = _steward_after(s, name, kind, rid, want_acks)
+        miss += after
+        trace = " ".join(f"a{d.get('attempt')}:{d.get('outcome')}" for d in recs) or "none"
+        ack_text = " ".join(f"outcome={a.get('outcome')} exit={a.get('exit')} cleared={a.get('cleared')} "
+                            f"runId={a.get('run_id')} sameRun={int(str(a.get('run_id')) == rid)}" for a in acks_after) or "none"
+        settle = _runlog(s, rid, "standing-settle") if rid else []
+        settle_text = ",".join(str(r.get("outcome")) for r in settle) or "none"
+        shown_rows = [r.get("outcome") for r in _steward_rows(s)]
+        shown_steps = [st["name"] for st in shown["steps"] if st["name"] in STEWARD_STEPS]
+        outcome = (shown["run"].get("result") or {}).get("outcome")
+        denied_text = str(sum(1 for t in denied if receipts.hit(t, "read-gone", s.coord)))
+        text = (f"{name} steward[{outcome}] rows[{' '.join(str(x) for x in shown_rows)}] steps[{' '.join(shown_steps)}] "
+                f"settle[{settle_text}] route[{'present' if route else 'none'}] ack[{ack_text}] coord[{trace}] "
+                f"readGone[{denied_text}] sendLog[before {len(sends_before)} after {len(sends_after)} bytes] ticks[{len(ticks)}]")
+    if miss:
+        print("delivery observed " + text, file=sys.stderr, flush=True)
+    return text, 1 + len(s.runs), miss
+
+
+@contextlib.contextmanager
+def _home_scope():
+    """Scratch replaces os.environ and the working directory for the life of one home. Restore both when the home ends, so the
+    git staging calls and the next home start from the checkout and the host environment, not from the last home's PATH."""
+    cwd, env = os.getcwd(), dict(os.environ)
+    try:
+        yield
+    finally:
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(env)
+
+
+def _in_home(fn, *args, **kwargs):
+    """Run one journey home inside its own scope. Every home, the title follow-up included, runs through here."""
+    with _home_scope():
+        return fn(*args, **kwargs)
+
+
+# Case 9 same-scan sizes. Each count puts one notice over 8,000 characters before the cut: the format strings are at
+# stewards.ts:3632 (liveness), 3726 (plan repeat) and 3753-3755 (Main escalation). The saved full texts are asserted too.
+OVERSIZE_LIVE = 100
+OVERSIZE_PLAN = 60
+OVERSIZE_AT = 70 * MINUTE  # the scan clock, measured from the real clock after the steward start
+
+
+def _oversize_names():
+    """Constructed names only: one threadless ledger row per liveness flag, one plan item per repeat flag."""
+    live = [f"oversize-workstream-without-thread-{n:03d}" for n in range(1, OVERSIZE_LIVE + 1)]
+    plans = [f"oversize-repeated-plan-item-{n:02d}-constructed" for n in range(1, OVERSIZE_PLAN + 1)]
+    return live, plans
+
+
+def _seed_plan_failures(s, plans, tick_ms):
+    """Two plan-failed runs per item, five and four minutes before the scan clock (the shape receipts.Home.seed uses)."""
+    rows = [dict(workflow="change", run=f"oversize-run-{n:02d}-{i}", item=item, stage="end",
+                 outcome="plan-failed", utc=iso(tick_ms - back * MINUTE))
+            for n, item in enumerate(plans, 1) for i, back in enumerate((5, 4), 1)]
+    append_rows(s.log, rows)
+    return len(rows)
+
+
+def _scan_notice(s, t, kind, dest, mapped, want_items, details):
+    """One notice of the same scan, checked on the route it took. `details` are strings the full text must hold, the last
+    one included. Returns (facts, marker, missing evidence). Every check is a requirement of the cap, the saved full text or
+    the route, which deliverNotice produces on both refs, so a failed check is missing evidence. Facts hold counts, lengths and
+    the route only."""
+    missing, facts = [], {"kind": kind}
+    sent = t.sent(kind)
+    if len(sent) != 1:
+        return facts, "", [f"{kind}: {len(sent)} sent rows in the scan, want one"]
+    row = sent[0]
+    marker = row.get("marker") or ""
+    facts.update(route=row.get("route"), cut=row.get("noticeCut"), items=len(want_items))
+    if row.get("destination") != dest:
+        missing.append(f"{kind}: sent to {row.get('destination')!r}, want {dest}")
+    if row.get("noticeCut") != 1:
+        missing.append(f"{kind}: noticeCut {row.get('noticeCut')!r}, want 1")
+    if sum(1 for r in t.rows if r.get("marker") == marker) != 1:
+        missing.append(f"{kind}: the marker is not unique in the scan")
+    text = receipts.captured(t, marker, dest, mapped)
+    if text is None:
+        missing.append(f"{kind}: no send to {dest}{'' if mapped is None else ' mapped to ' + mapped} ends with its marker")
+        return facts, marker, missing
+    facts["sentChars"] = len(text)
+    if len(text) > 8000:
+        missing.append(f"{kind}: the notice is {len(text)} characters, want at most 8000")
+    saved = [d for d in receipts.deliveries(t) if d.get("marker") == marker]
+    if len(saved) != 1:
+        missing.append(f"{kind}: {len(saved)} saved records for its marker, want one")
+        return facts, marker, missing
+    record = saved[0]
+    if record.get("dest") != dest or record.get("kind") != kind or record.get("outcome") != "pending" or record.get("noticeCut") != 1:
+        missing.append(f"{kind}: saved record is dest {record.get('dest')!r}, outcome {record.get('outcome')!r}, cut {record.get('noticeCut')!r}")
+    if sorted(record.get("items") or []) != sorted(want_items):
+        missing.append(f"{kind}: saved items are {len(record.get('items') or [])}, want the {len(want_items)} seeded ids")
+    path = Path(str(record.get("fullPath") or ""))
+    if not path.is_absolute() or not path.is_file():
+        missing.append(f"{kind}: the saved full text is missing")
+        return facts, marker, missing
+    full = path.read_text(encoding="utf8")
+    facts["fullChars"] = len(full)
+    if not path.resolve().is_relative_to(s.home.resolve()):
+        missing.append(f"{kind}: the full text is outside the scratch home")
+    if full != record.get("body"):
+        missing.append(f"{kind}: the saved body is not the full text")
+    if len(full) <= 8000:
+        missing.append(f"{kind}: the full text is {len(full)} characters, want over 8000 before the cut")
+    absent = [d for d in details if d not in full]
+    if absent:
+        missing.append(f"{kind}: the full text lacks {len(absent)} of {len(details)} seeded details")
+    tail = details[-1]
+    if not absent and kind in ("plan-repeat", "main-escalation"):
+        # Repeat flags follow the log scan order, which can differ from the seed order.
+        offset, tail = max((full.rindex(detail), detail) for detail in details)
+        if offset < 8000:
+            missing.append(f"{kind}: the last seeded detail starts at {offset}, want at least 8000")
+    if tail in text:
+        missing.append(f"{kind}: the tail detail is in the cut notice")
+    if not text.startswith(full[:200]):
+        missing.append(f"{kind}: the cut notice does not start with the full text")
+    note = re.search(r"\[cut: (\d+) characters; full text at (.+?)\]", text)
+    if note is None or int(note[1]) != len(full) or Path(note[2]).resolve() != path.resolve():
+        missing.append(f"{kind}: the cut note does not give the full length and the saved path")
+    return facts, marker, missing
+
+
+def _oversize_case(root, main, strict):
+    """Case 9, in one `obl-exit` home on the settle steward root. In the same scan as the quiet handoffs, the paused run and the
+    1.1 MB triage summary (existing handoffs helper), 100 threadless ledger rows and 60 items with two plan failures each make
+    the liveness, plan-repeat and Main escalation notices each more than 8,000 characters before the cut. A real steward start
+    with an over-cap reply comes first, then one watchdog tick. Returns (observed text, manual starts, mismatches, missing evidence)."""
+    s = Scratch(root, root / "homes" / "obl-exit", replay.ports(1)[0], main, strict)
+    bad, missing = [], []
+
+    def want(ok, msg):
+        if not ok:
+            bad.append(f"oversize: {msg}")
+
+    def need(ok, msg):
+        if not ok:
+            missing.append(f"oversize: {msg}")
+
+    with s.server():
+        # The obl source must be ok here: a failed source skips the liveness pass (stewards.ts:3543), which is measured below.
+        s.source("obl", {"ok": True, "items": []})
+        summary = DETAIL_UNIT * 50_000
+        write_json(s.triage_file, dict(severity="info", summary=summary, recommended_action="ack"))
+        ids = handoffs.seed(s)
+        _ledger_stub(s, [], [], [], rows=[])
+        _threads(s)
+        s.seed_message(s.coord)
+        s.seed_message(s.main_real)
+        _backdate(s)
+        need(_steward_threads(s) == {}, "a steward thread exists before the start")
+        shown = _steward_start(s, "oversize", "")
+        found, rid, _route = _steward_evidence(s, shown, "oversize", "oversize")
+        missing += found
+        outcome = (shown["run"].get("result") or {}).get("outcome")
+        steward_recs = _coord_recs(read_json(s.alerted)) if s.alerted.exists() else []
+        need(len(steward_recs) == 1 and all(d.get("dest") == s.coord and d.get("attempt") == 1 for d in steward_recs),
+             f"steward coordinator-reply records: {len(steward_recs)}, want one to the Coordinator")
+        # Same scan: liveness from the constructed threadless rows, plan repeat from the seeded failure pairs. The ledger stub is
+        # set just before the tick, so the steward's start read the empty ledger (rows=[]).
+        live_names, plan_items = _oversize_names()
+        tick_ms = now_ms() + OVERSIZE_AT
+        seeded = _seed_plan_failures(s, plan_items, tick_ms)
+        _ledger_stub(s, [], [], [], rows=[receipts.ledger_row(n) for n in live_names])
+        t = s.tick("oversize", tick_ms)
+        t.acked()
+        handoffs.check(s, t, ids)
+        card, = t.sent("watchdog-alert")
+        need(card["noticeCut"] == 1, "the watchdog-alert notice was not cut")
+        body, = [text for text in t.texts if f'[{card["marker"]}]' in text]
+        body_chars = len(body)
+        need(body_chars <= 8000, f"watchdog-alert body is {body_chars} characters, want at most 8000")
+        match = re.search(r"full text at (.+?)\]", body)
+        path = Path(match[1]).resolve() if match else None
+        need(path is not None and path.is_relative_to(s.work.resolve()) and summary in path.read_text(),
+             "the 1.1 MB detail is not in the saved full text")
+        alert_chars = len(path.read_text()) if path is not None and path.is_file() else 0
+        # The over-cap steward reply: cut at delivery, full text saved beside the notice, notice under the cap.
+        srec = steward_recs[0] if steward_recs else {}
+        need(srec.get("noticeCut") == 1, "the steward reply was not cut")
+        reply_full = Path(srec["fullPath"]).resolve() if srec.get("fullPath") else None
+        need(reply_full is not None and reply_full.is_file() and REPLY_HEAD in reply_full.read_text()
+             and len(reply_full.read_text()) > 8000, "the full steward reply is not saved")
+        reply_body = _sent_text(s, srec.get("marker", ""), s.coord) if srec else None
+        need(reply_body is not None and len(reply_body) <= 8000 and str(srec.get("fullPath", "")) in reply_body,
+             "the steward reply notice is not under the cap with its full-text path")
+        # The full alert is over 120,000 characters; its saved record names the same file and holds the same text as the file.
+        need(alert_chars > 120_000, f"the full alert is {alert_chars} characters, want over 120000")
+        alert_recs = [d for d in t.saved.get("deliveries", []) if d.get("marker") == card["marker"]]
+        need(len(alert_recs) == 1 and path is not None and Path(alert_recs[0].get("fullPath", "")).resolve() == path
+             and alert_recs[0].get("body") == path.read_text(), "the saved alert record does not match its full text")
+        # The steward reply: its full text is saved under the scratch work folder, and its marker is read back in the real Coordinator thread.
+        need(bool(srec.get("marker")), "the steward reply has no marker to read back")
+        if srec.get("marker"):
+            need(reply_full is not None and reply_full.is_relative_to(s.work.resolve()), "the steward reply full text is outside the scratch work folder")
+            _read_back(s, missing, "oversize", s.coord, srec["marker"], "the steward reply")
+        # The three notices of this scan, each on the route it took. Each is read back at its real thread: the Coordinator, or the
+        # mapped scratch Main for the escalation.
+        live_ids = [f"ledger:{n}" for n in live_names]
+        notices = []
+        for kind, dest, mapped, thread, want_items, details in (
+                ("liveness", s.coord, None, s.coord, live_ids, [f"- ledger:{n}: " for n in live_names]),
+                ("plan-repeat", s.coord, None, s.coord, plan_items, [f"- item {p}; " for p in plan_items]),
+                ("main-escalation", s.main, s.main_real, s.main_real, live_ids + plan_items,
+                 [f"ledger:{n} (liveness)" for n in live_names] + [f"{p} (repeated plan failures)" for p in plan_items])):
+            facts, marker, gaps = _scan_notice(s, t, kind, dest, mapped, want_items, details)
+            missing += [f"oversize: {x}" for x in gaps]
+            if marker:
+                _read_back(s, missing, "oversize", thread, marker, f"the {kind} notice")
+            notices.append(facts)
+        want(t.scan.get("livenessFlagged") == OVERSIZE_LIVE,
+             f"liveness flags in the scan: {t.scan.get('livenessFlagged')}, want {OVERSIZE_LIVE}")
+        want(t.scan.get("planRepeatNew") == OVERSIZE_PLAN and t.scan.get("planRepeatFlagged") == OVERSIZE_PLAN,
+             f"plan-repeat flags in the scan: new {t.scan.get('planRepeatNew')}, standing {t.scan.get('planRepeatFlagged')}, "
+             f"want {OVERSIZE_PLAN}")
+        sent_kinds = {}
+        for row in t.rows:
+            if row.get("action") == "watchdog-delivery" and row.get("outcome") == "sent":
+                sent_kinds[str(row.get("kind"))] = sent_kinds.get(str(row.get("kind")), 0) + 1
+        sends = ",".join(f"{k} {v}" for k, v in sorted(sent_kinds.items()))
+        notice_text = "; ".join(f"{f['kind']} items {f.get('items', 0)} sent {f.get('sentChars', 0)} full {f.get('fullChars', 0)} "
+                                f"cut {f.get('cut', 'none')} route {f.get('route', 'none')}" for f in notices)
+        # After the scan: still one standing-ack for the steward run, no forbidden row, and no saved steward thread.
+        after, acks_after = _steward_after(s, "oversize", "oversize", rid, EXPECT["oversize"][4])
+        missing += after
+        quiet = t.scan.get("quietToJudge")
+        pre_status = next((((st.get("result") or {}).get("status")) for st in shown["steps"] if st.get("name") == "run-precheck"), "none")
+        text = (f"oversize steward[{outcome}] precheck[{pre_status}] scan[seededRows {seeded} liveness {t.scan.get('livenessFlagged')} "
+                f"planRepeatNew {t.scan.get('planRepeatNew')}] sends[{sends}] notices[{notice_text}] "
+                f"alert[detail {len(summary)} chars cut {card['noticeCut']} body {body_chars} chars full {alert_chars} chars] "
+                f"quiet[judged {quiet}] "
+                f"reply[cut {srec.get('noticeCut', 'none')} full {len(reply_full.read_text()) if reply_full and reply_full.is_file() else 0} chars] "
+                f"ticks[{len(s.runs)}]")
+    if bad:
+        print("delivery observed " + text, file=sys.stderr, flush=True)
+    return text, 1 + len(s.runs), bad, missing
+
+
+class MissingEvidence(Exception):
+    """A CLI read-back the journey needs failed. receipts.Home.real catches AssertionError and records it as a difference, so the
+    read-back raises this instead, which is missing evidence on both refs."""
+
+
+def _group_case(root, ref, main, strict, name, fn):
+    """One fresh home for a receipts group (repeat, repeat-second or escalation: all mandatory on both refs). The group's own checks
+    raise AssertionError with every mismatch; that is missing evidence on both refs, never a difference that main could ignore.
+    A failed CLI read-back and any other failure are missing evidence too. Returns (manual starts, missing evidence)."""
+    s = Scratch(root, root / "homes" / name, replay.ports(1)[0], main, strict)
+    missing = []
+    read = s.cli_read
+
+    def required_read(*args, **kwargs):
+        try:
+            return read(*args, **kwargs)
+        except Exception as err:
+            raise MissingEvidence(type(err).__name__) from err
+
+    s.cli_read = required_read
+    try:
+        with s.server():
+            fn(s)
+    except MissingEvidence as err:
+        missing.append(f"{name}: a required read-back failed ({err})")
+    except AssertionError as err:
+        print((s.work / "server.log").read_text(errors="replace")[-1500:], file=sys.stderr)
+        missing.append(f"{name}: a receipt check failed ({err})")
+    except Exception as err:
+        missing.append(f"{name} did not finish ({type(err).__name__})")
+    return len(s.runs), missing
+
+
+def delivery_journeys(ref_root, ref, sha, main, strict):
+    """Case 8 and case 9. Case 8 runs six fresh homes on one staged steward: direct confirm, refused read-back with the retry
+    confirmed, refused retry with the second failure open, a reroute to the wrong destination, a refused send, and the missing-settle
+    control. Case 9 runs one more home on the settle root. The steward and its delivery code are the same on both refs, so the
+    steward checks report missing evidence (failing both refs). Returns (observed delivery text, manual starts)."""
+    root = _steward_root(ref_root, sha, settle=True)
+    control = _steward_root(ref_root, sha, settle=False)
+    texts, starts, bad, missing = [], 0, [], []
+    for name, kind, where in (("direct", "direct", root), ("retry", "retry", root), ("second", "second", root),
+                              ("wrong", "wrong", root), ("send-fail", "send-fail", root), ("control", "control", control)):
+        text, count, gaps = _in_home(_steward_case, where, ref, main, strict, name, kind)
+        texts.append(text)
+        starts += count
+        missing += gaps
+    text, count, found, gaps = _in_home(_oversize_case, root, main, strict)
+    texts.append(text)
+    starts += count
+    bad += found
+    missing += gaps
+    # Repeat, repeat with a second failure, and liveness with the Main escalation at two hours: each in its own home.
+    for group, fn in (("repeat", receipts.retry_first), ("repeat-second", receipts.retry_second),
+                      ("escalation", receipts.main_escalation)):
+        count, gaps = _in_home(_group_case, ref_root, ref, main, strict, group, fn)
+        texts.append(f"{group} starts[{count}] missing[{len(gaps)}]")
+        starts += count
+        missing += gaps
+    if missing:
+        raise SystemExit(f"{ref}: missing evidence: " + "; ".join(missing))
+    if bad and strict:
+        raise SystemExit(f"{ref}: delivery journey mismatch: " + "; ".join(bad))
+    if bad:
+        print(f"{ref}: delivery differences recorded, not a HEAD failure: " + "; ".join(bad), file=sys.stderr, flush=True)
+    return "; ".join(texts), starts
+
+
+STANDING_KEPT = ("ledger:ws-a", "ledger:ws-a#owed:2")
+# Steps with valid inputs. The original must show no owed ids, owed errors or repeated notices on these (see _standing_home).
+UNCHANGED_SCANS = ("repeat", "repeat-after")
+OWED_ERRORS = ("ledger-owed", "ledger-asks-all")
+
+
+def _tick(s, key, at):
+    """One manual tick at the fixed clock `at`. The triage file is removed first, so a read is this tick's input and no earlier file."""
+    s.triage_input.unlink(missing_ok=True)
+    return s.tick(key, at)
+
+
+def _standing_home(root, ref, main, strict, at):
+    """Standing owed flags through real ticks in one home. The warm-up flags the overdue sibling `#owed:2` and its item. Each later
+    tick changes one owed read: a malformed object, a malformed text, a nonzero exit, then a full-asks read that fails on a linked
+    trigger. The repeat ticks run the warm-up inputs unchanged. A failed tick names its error and opens its card. It keeps both
+    standing keys with the same saved values, clears neither and sends no notice for them. `ws-b` has a direct ask, and a failed owed
+    read blocks every ledger workstream (fail closed), so `ws-b` is flagged on the first failed tick and stays flagged after it.
+    Triage, a card, its question and acknowledgement and the run record are required wherever this tick actually observed them, on both
+    refs. Named errors come from the scan row on disk. On main, an unchanged scan (repeat, repeat-after) that shows an owed id, an owed
+    error or a notice or card is a production conflict and stops the run. Returns (observed text, manual starts, mismatches, missing
+    evidence). The other checks are HEAD expectations; main records differences."""
+    s = Scratch(root, root / "homes" / "standing", replay.ports(1)[0], main, strict)
+    chk = _Checks("standing")
+    valid = dict(owed=[_owed(1, "ws-a", ask_id=11, trigger=True), _owed(2, "ws-a", due_at=iso(at - 1440 * MINUTE))],
+                 open_asks=[_ask(11, workstream="ws-b", worker="t3:ws-b-other")],
+                 all_asks=[_ask(11, workstream="ws-b", worker="t3:ws-b-other")])
+    # key, minutes after the clock, the ledger replies, the flags this tick newly logs, the named errors, a card, a liveness notice.
+    steps = [
+        ("warm-up", 0, valid, ["ledger:ws-a", "ledger:ws-a#owed:2"], [], True, True),
+        ("repeat", 5, valid, [], [], False, False),
+        ("malformed-object", 10, dict(valid, owed_text=MALFORMED_REPLIES["owed-malformed-object"]), ["ledger:ws-b"], ["ledger-owed"], True, True),
+        ("malformed-text", 15, dict(valid, owed_text=MALFORMED_REPLIES["owed-malformed-text"]), [], ["ledger-owed"], True, False),
+        ("failed-owed", 20, dict(valid, owed_text="", owed_exit=1), [], ["ledger-owed"], True, False),
+        ("failed-full-asks", 25, dict(valid, open_asks=[_ask(12, workstream="ws-b", worker="t3:ws-b-other")], all_asks=[], all_exit=1),
+         [], ["ledger-asks-all"], True, False),
+        ("repeat-after", 30, valid, [], [], False, False),
+    ]
+    parts, first, conflicts = [], None, []
+    with s.server():
+        s.source("obl", {"ok": True, "items": []})
+        _threads(s)
+        s.seed_message(s.coord)
+        s.seed_message(s.main_real)
+        for key, minutes, ledger, fresh, named, card, notice in steps:
+            _ledger_stub(s, ledger["owed"], ledger["open_asks"], ledger["all_asks"], owed_text=ledger.get("owed_text"),
+                         owed_exit=ledger.get("owed_exit", 0), all_exit=ledger.get("all_exit", 0))
+            t = _tick(s, "standing-" + key, at + minutes * MINUTE)
+            # Named errors come from this start's scan row on disk (detail joined with "; ", capped at SCAN_DETAIL_MAX), not the return value.
+            detail = str(t.scan.get("detail") or "")
+            lines = detail.split("; ") if detail else []
+            # Flag rows are logged for fresh flags only, so a standing flag shows no row and no notice on a later tick.
+            rows = sorted(str(r.get("item")) for r in t.rows if r.get("action") == "watchdog-liveness" and r.get("outcome") in FLAG_OUTCOMES)
+            cleared = sorted(str(r.get("item")) for r in t.rows if r.get("action") == "watchdog-liveness" and r.get("outcome") == "cleared")
+            liveness = t.saved.get("liveness") or {}  # the saved state after this tick; its values are never printed
+            notices, cards = t.sent("liveness"), t.sent("watchdog-alert")
+            kept = [k for k in STANDING_KEPT if k in liveness]
+            chk.want(rows == sorted(fresh), f"{key}: fresh flag rows {rows}, want {sorted(fresh)}")
+            chk.want(not [i for i in cleared if i in STANDING_KEPT or "#owed:" in i], f"{key}: a standing owed flag was cleared")
+            chk.want(len(kept) == len(STANDING_KEPT), f"{key}: standing keys saved {len(kept)} of {len(STANDING_KEPT)}")
+            if first is None and len(kept) == len(STANDING_KEPT):
+                first = {k: liveness[k] for k in STANDING_KEPT}
+            elif first is not None:
+                chk.want(all(liveness.get(k) == first[k] for k in STANDING_KEPT), f"{key}: a standing key's saved value changed")
+            for needle in named:
+                chk.want(any(needle in line for line in lines), f"{key}: no error named {needle!r}")
+            if "ledger-owed" in named:
+                chk.want("ledger-owed=error" in str(t.scan.get("sourceStatus") or ""), f"{key}: sourceStatus lacks ledger-owed=error")
+            chk.want(bool(notices) == notice, f"{key}: liveness notices {len(notices)}, want {int(notice)}")
+            chk.want(len(cards) == int(card), f"{key}: watchdog-alert cards {len(cards)}, want {int(card)}")
+            chk.want(t.file("ack.json").is_file() == card, f"{key}: acknowledgement does not match the card")
+            # Triage is mandatory by what this tick observed (a fresh flag or candidates: _triage raises if it is missing), on both refs.
+            tri = _triage(s, key, rows, t.scan, strict)
+            chk.want(not tri["leaks"], f"{key}: triage input carries commitment text {tri['leaks']}")
+            chk.want(tri["keysOk"] is not False, f"{key}: triage input keys differ from triage.TRIAGE_FIELDS")
+            # A card this tick sent: its captured question, read-back, acknowledgement and run outcome, from the scratch files.
+            if cards:
+                card_seen = _card(s, t)
+                chk.need(card_seen["cards"] == 1, f"{key}: {card_seen['cards']} cards sent, want 1")
+                chk.need(card_seen["readback"] == "ok", f"{key}: card read-back {card_seen['readback']}")
+                chk.need(t.file("question.json").is_file(), f"{key}: a card with no captured question")
+                chk.need(t.file("ack.json").is_file(), f"{key}: a card with no acknowledgement")
+                chk.need(receipts.runout(t) == "alerted:ack", f"{key}: run outcome {receipts.runout(t)!r}, want alerted:ack")
+            chk.need(t.file("run.json").is_file(), f"{key}: no run record")
+            if not strict:
+                # The original has no owed reader: on every step it shows no owed id, owed error or owed source status.
+                owed = [str(r.get("item")) for r in t.rows if "#owed:" in str(r.get("item"))]
+                owed += [line for line in lines if "#owed:" in line or any(n in line for n in OWED_ERRORS)]
+                owed += [k for k in liveness if "#owed:" in k]
+                owed += [n for n in OWED_ERRORS if n in str(t.scan.get("sourceStatus") or "")]
+                if owed:
+                    conflicts.append(f"{key}: owed {owed}")
+                # An unchanged scan repeats no notice: no delivery of any kind is sent on it.
+                sent_all = [r for r in t.rows if r.get("action") == "watchdog-delivery" and r.get("outcome") == "sent"]
+                if key in UNCHANGED_SCANS and sent_all:
+                    conflicts.append(f"{key}: {len(sent_all)} sent deliveries")
+            if key == "warm-up" and len(notices) == 1:
+                note = _notice(s, t, key)  # real read-back at the saved destination
+                chk.want(f"owed #2 on ws-a is past due since {iso(at - 1440 * MINUTE)}" in note["text"],
+                         "the warm-up notice lacks the overdue sibling's due time")
+                chk.want(any("liveness overdue-owed ledger:ws-a#owed:2" in line for line in lines),
+                         "the warm-up scan detail lacks the overdue sibling")
+            named_lines = [line for line in lines if any(n in line for n in named)]
+            parts.append(f"{key} rows[{' '.join(rows) or 'none'}] cleared[{len(cleared)}] kept[{len(kept)}] "
+                         f"errors[{' | '.join(named_lines) or 'none'}] notices[{len(notices)}] cards[{len(cards)}]")
+        chk.need(len(s.runs) == len(steps), f"manual starts {len(s.runs)}, want {len(steps)}")
+    if conflicts:
+        # Not a mismatch: the original itself shows owed ids, owed errors or repeated notices on an unchanged scan. Stop and report.
+        raise SystemExit(f"{ref}: production conflict on unchanged scans: " + "; ".join(conflicts))
+    return "; ".join(parts), len(s.runs), chk.bad, chk.missing
+
+
+def run_ref(root, ref):
+    sha = replay.git("rev-parse", "--verify", ref + "^{commit}").decode().strip()
+    tree = replay.git("rev-parse", "--verify", ref + "^{tree}").decode().strip()
+    ref_root = root / ref
+    ref_root.mkdir(parents=True)
+    replay.runtime(ref_root, sha)
+    main, _source, _has_main = replay.stage(ref_root, sha)
+    strict = ref == "HEAD"
+    # One whole-second clock for every timed probe and the standing home (the WATCHDOG_NOW seam), so the rows and asks line up.
+    now = dt.datetime.now(UTC).replace(microsecond=0)
+    base = int(now.timestamp()) * 1000
+    results = {}
+    for name, kwargs in _specs(now) + _timed_specs(now):
+        results[name] = _in_home(_case, ref_root, ref, main, strict, name, **kwargs)
+    failures = []
+    if strict:
+        for name, exp in _expectations(base).items():
+            for problem in _problems(results[name], exp):
+                failures.append(f"{name}: {problem}")
+    else:
+        failures += _main_problems(results)
+    for problem in failures:
+        print("MISMATCH " + problem, file=sys.stderr, flush=True)
+    if failures:
+        # Stop before the standing, title and delivery journeys. main() sees the failures and prints no LEDGER line.
+        return {"failures": failures}
+    standing, standing_starts, standing_bad, standing_missing = _in_home(_standing_home, ref_root, ref, main, strict, base)
+    if standing_missing:
+        raise SystemExit(f"{ref}: missing evidence: " + "; ".join(standing_missing))
+    if standing_bad and strict:
+        raise SystemExit(f"{ref}: standing flag mismatch: " + "; ".join(standing_bad))
+    if standing_bad:
+        print(f"{ref}: standing differences recorded, not a HEAD failure: " + "; ".join(standing_bad), file=sys.stderr, flush=True)
+    print("STANDING " + ref + " " + _compact(standing), flush=True)
+    title, title_starts = title_journeys(ref_root, ref, sha, main, strict)
+    print("TITLE " + ref + " " + _compact(title), flush=True)
+    delivery, extra_starts = delivery_journeys(ref_root, ref, sha, main, strict)
+    print("DELIVERY " + ref + " " + _compact(delivery), flush=True)
+    if not standing.strip() or not title.strip() or not delivery.strip():
+        raise SystemExit(f"{ref}: empty standing, title or delivery observation")
+    starts = sum(obs["starts"] for obs in results.values()) + standing_starts + title_starts + extra_starts
+    return {"tree": tree, "sha": sha, "results": results, "failures": failures,
+            "runs": starts, "title": title, "delivery": delivery}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--ref", choices=["main", "HEAD"], default="HEAD")
+    args = parser.parse_args()
+    replay.fixtures()
+    fixture = json.loads((HERE / "fixtures" / "ledger-journey.json").read_text(encoding="utf-8"))
+    print(f"fixture loaded: {len(fixture['observed']['owed_rows'])} observed owed rows; controls labelled constructed")
+    _schema_check(fixture)
+    root = Path(tempfile.mkdtemp(prefix="ledger-journey-"))
+    try:
+        out = run_ref(root, args.ref)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    cleaned = not root.exists()
+    if out["failures"] or not cleaned:
+        # A failed ref prints no LEDGER line: the mismatches above are the report.
+        print(f"ref {args.ref}: {len(out['failures'])} mismatch(es), cleaned={cleaned}; no LEDGER line", file=sys.stderr)
+        return 1
+    strings = {k: _compact(v) for k, v in _observed_strings(out["results"]).items()}
+    strings["title"] = _compact(out["title"])
+    strings["delivery"] = _compact(out["delivery"])
+    empty = sorted(k for k, v in strings.items() if not v)
+    if empty:
+        raise SystemExit(f"{args.ref}: empty ledger observation: {', '.join(empty)}")
+    ledger = {"tree": out["tree"], "runs": out["runs"], "cleaned": cleaned, **strings}
+    print("LEDGER " + args.ref + " " + json.dumps(ledger, sort_keys=True), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

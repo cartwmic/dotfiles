@@ -1,0 +1,4 @@
+export type Compare = (a: number, b: number) => number;
+export function sorted(xs: number[], cmp: Compare): number[] {
+  return [...xs].sort(cmp);
+}

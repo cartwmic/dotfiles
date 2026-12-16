@@ -1,0 +1,7 @@
+import { test } from "node:test";
+import { type Options } from "./options.ts";
+
+test("options", () => {
+  const o: Options = { script: "x" };
+  if (!o.script) throw new Error("no");
+});

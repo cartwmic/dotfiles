@@ -1,0 +1,6 @@
+import { test } from "node:test";
+const re = /vi\.mock\(/;
+const doc = `call vi.mock("x") to stub, then ${ `nested ${ 1 + 1 }` }`;
+test("literals are not code", () => {
+  if (!re.test("vi.mock(") || doc.length < 1) throw new Error("literals");
+});
