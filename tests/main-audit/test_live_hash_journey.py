@@ -16,7 +16,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts", "main-audit.py")
 KEYS = {"ts", "ref", "checked", "drift", "exit", "duration_ms", "unreadable", "unreadable_paths",
-        "skipped", "skipped_paths", "error"}
+        "skipped_count", "skipped_paths", "error"}
 GIT = ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=test"]
 
 
@@ -130,7 +130,7 @@ class LiveHashJourney(unittest.TestCase):
         p, last = self.live("--ref", "main", "--no-fetch")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIsNone(last["error"])
-        self.assertEqual(last["skipped"], 0)
+        self.assertEqual(last["skipped_count"], 0)
         self.assertEqual(last["checked"], 5)
 
     def test_present_empty_target_is_type_changed(self):
@@ -210,7 +210,7 @@ class LiveHashJourney(unittest.TestCase):
         p, last = self.live("--ref", "origin/with-cmd")
         self.assertEqual(p.returncode, 2)
         self.assertIn("skipped\t" + os.path.join(self.home, ".cmd"), p.stdout)
-        self.assertEqual(last["skipped"], 1)
+        self.assertEqual(last["skipped_count"], 1)
         self.assertEqual(last["skipped_paths"], [os.path.join(self.home, ".cmd")])
         self.assertEqual(last["error"]["stage"], "skipped")
         self.assertFalse(os.path.exists(self.output_marker))
@@ -240,7 +240,7 @@ class LiveHashJourney(unittest.TestCase):
         expected_paths = sorted(os.path.join(self.home, rel) for rel in reviewed.values())
         for path in expected_paths:
             self.assertIn("skipped\t" + path, p.stdout)
-        self.assertEqual(last["skipped"], 3)
+        self.assertEqual(last["skipped_count"], 3)
         self.assertEqual(last["skipped_paths"], expected_paths)
         self.assertIsNone(last["error"])
         self.assertFalse(os.path.exists(self.output_marker))

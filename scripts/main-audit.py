@@ -1465,7 +1465,7 @@ def live_hash_exit(expected, findings, unreadable, skipped):
 # Exit: 0 no drift and every target read; 1 any drift; 2 could not finish or something skipped or unreadable (never a
 # clean 0); 3 usage error. One log line per run (on every path past argument parsing) to <log-root>/live-hash.jsonl.
 LIVE_HASH_KEYS = ["ts", "ref", "checked", "drift", "exit", "duration_ms", "unreadable", "unreadable_paths",
-                  "skipped", "skipped_paths", "error"]
+                  "skipped_count", "skipped_paths", "error"]
 PROXY = "http://127.0.0.1:9"   # a closed port: any network reach from chezmoi fails loudly
 XDG_KEYS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
@@ -1725,7 +1725,7 @@ def live_hash_run(a, home, repo, tmp, rec):
     print(f"checked {len(cmp_expected)}, drift {len(findings)}, ref {sha}")
     rec.update(checked=len(cmp_expected), drift=len(findings), unreadable=len(unreadable_paths),
                unreadable_paths=[{"path": p, "reason": unreadable[p]} for p in unreadable_paths],
-               skipped=len(skipped_paths), skipped_paths=skipped_paths, error=error)
+               skipped_count=len(skipped_paths), skipped_paths=skipped_paths, error=error)
     return code
 
 
@@ -1734,7 +1734,7 @@ def live_hash(a):
     repo = os.path.abspath(os.path.expanduser(a.repo))
     log_root = os.path.abspath(os.path.expanduser(a.log_root or os.path.join("~", ".local", "state", "main-audit")))
     rec = {"ts": stamp(), "ref": None, "checked": 0, "drift": 0, "exit": EXIT_INC, "duration_ms": 0,
-           "unreadable": 0, "unreadable_paths": [], "skipped": 0, "skipped_paths": [], "error": None}
+           "unreadable": 0, "unreadable_paths": [], "skipped_count": 0, "skipped_paths": [], "error": None}
     t0 = time.time()
     code, tmp = EXIT_INC, None
     try:

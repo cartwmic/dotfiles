@@ -74,9 +74,9 @@ tests and for another home; the timer uses the defaults.
 
 **Owner ruling #6299** (2026-12-16, design-principles §13), quoted in full on the exit rule:
 
-> live-hash exits 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json, codex-seat-manifest.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target exits 2; any drift exits 1; every run logs skipped_count and skipped_paths.
+> exit 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json, codex-seat-manifest.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target still exits 2, any drift still exits 1, and every run logs skipped_count and skipped_paths.
 
-The log's count key is `skipped` (the count) and `skipped_paths` (the paths). A clean omarchy home skips exactly the three reviewed templates, so it exits 0.
+The log's count key is `skipped_count` and the paths key is `skipped_paths`. A clean omarchy home skips exactly the three reviewed templates, so it exits 0.
 
 **What is not compared (skipped or left out):**
 
@@ -118,7 +118,7 @@ a future version changes it.
 **Log.** Every run that gets past the arguments appends one line to `<log-root>/live-hash.jsonl`
 (mode 0700 folder). The keys are `ts`, `ref` (the sha, or `null` when the ref did not resolve),
 `checked`, `drift`, `exit`, `duration_ms`, `unreadable` and `unreadable_paths` (`{path, reason}`),
-`skipped` and `skipped_paths`. `skipped` is the count of skipped templates, reviewed ones included, and
+`skipped_count` and `skipped_paths`. `skipped_count` is the count of skipped templates, reviewed ones included, and
 `skipped_paths` lists each one in full. `error` is `null` when the run finished, every target was read, and
 every skipped template is in the expected list above. Otherwise it is `{stage, detail}`, set on every exit 2
 and on any exit 1 that also had unreadable targets or a skipped template outside the expected list. Stages:
