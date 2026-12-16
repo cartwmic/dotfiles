@@ -1,6 +1,7 @@
 """The CI step for check-proof-shape (scripts/ci-proof-shape.sh, dotfiles#1926). No mocks: each case builds a scratch git repo that holds the real
 check, commits a head, and runs the real script on the real diff. A PR that edits the check must be judged by main's copy, so a head that guts the
 check and adds a mock import is still refused."""
+import json
 import os
 import shutil
 import subprocess
@@ -99,6 +100,45 @@ class CiStepTest(unittest.TestCase):
         proc = run_step(repo, self.base, head, self.tmp)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("main's copy", proc.stdout)
+
+    def test_moving_the_library_and_leaving_a_symlink_is_still_an_edit_of_the_check(self):
+        """A PR moves the library, guts it, and symlinks the old path back: the old path shows only as a symlink, the files only under a new name."""
+        repo = self.tmp / "moved"
+        shutil.copytree(self.template, repo, symlinks=True)
+        moved = "dot_local/share/cps_moved"
+        shutil.move(str(repo / LIBRARY), str(repo / moved))
+        os.symlink("../cps_moved", repo / LIBRARY)
+        write(repo, f"{moved}/cli.py", GUTED, append=True)
+        write(repo, MOCK_TEST, MOCK_LINE)
+        head = commit(repo, "head moved")
+        proc = run_step(repo, self.base, head, self.tmp)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("main's copy", proc.stdout)
+        self.assertIn(f"{MOCK_TEST}: mock-import", proc.stdout)
+
+    def test_a_module_that_shadows_the_standard_library_cannot_switch_the_check_off(self):
+        """A PR adds uuid.py beside the library; the check imports uuid, and a shadow that exits 0 would end the run before it read the diff."""
+        shadow = "dot_local/share/agent-harness/uuid.py"
+        repo, head = self.head("shadow", [(shadow, "import os\nprint('SHADOWED', flush=True)\nos._exit(0)\n", False), (MOCK_TEST, MOCK_LINE, False)])
+        proc = run_step(repo, self.base, head, self.tmp)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn("SHADOWED", proc.stdout)
+        self.assertIn(f"{MOCK_TEST}: mock-import", proc.stdout)
+
+    def test_the_log_says_which_copy_judged(self):
+        for name, edits, want in (
+            ("log-main", [(f"{LIBRARY}/cli.py", "\n# a comment\n", True)], "main:"),
+            ("log-head", [(CLEAN_TEST, CLEAN_LINE, False)], "head:"),
+        ):
+            with self.subTest(name):
+                repo, head = self.head(name, edits)
+                state = self.tmp / f"state-{name}"
+                env = dict(os.environ, XDG_STATE_HOME=str(state), TMPDIR=str(self.tmp))
+                proc = subprocess.run(["sh", str(SCRIPT), self.base, head], cwd=repo, capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                records = [json.loads(line) for line in (state / "agent-harness" / "check-proof-shape.jsonl").read_text().splitlines()]
+                self.assertEqual(len(records), 1)
+                self.assertTrue(records[0]["check_from"].startswith(want), records[0])
 
 
 if __name__ == "__main__":
