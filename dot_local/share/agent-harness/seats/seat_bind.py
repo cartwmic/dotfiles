@@ -116,6 +116,12 @@ def judge(env, state_arg):
     return lookup(state, bare)
 
 
+def role(env, state_arg):
+    """The verdict judge() gives for a caller with this environment: "bound" (refuse A), "error" (refuse B) or "allow". The gh wrapper's role gate
+    (scripts/gh-wrapper-lib/role_gate.py, AGENT-312 PR 2a) calls this one name; judge() itself is unchanged."""
+    return judge(env, state_arg)
+
+
 def _state_arg(argv):
     for index in range(len(argv) - 1):
         if argv[index] == "--state":
