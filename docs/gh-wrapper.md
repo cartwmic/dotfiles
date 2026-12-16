@@ -229,7 +229,7 @@ Use these instead:
 
 Other writes are not affected. `test-ledger` status posts, `triaging-automated-review` replies and resolutions, `reviewing-prs` review posts and `pr-open --edit` are ordinary calls. Ordinary calls never load the role check.
 
-Off everywhere else: the work Mac, termux, a copy not at `~/.local/share/gh-wrapper/bin/gh` (the wrapper tests' own temp layouts), and policy `off`. Those run exactly as before, with no new import, lookup, output or log. A temp home that installer 47 renders into is at the installed path, so the gate is on there too (the installer and container-mode tests run it).
+Off everywhere else: the work Mac, termux, a copy not at `~/.local/share/gh-wrapper/bin/gh` (the wrapper tests' own temp layouts), and policy `off`. Those run exactly as before, with no new import, lookup, output or log. A temp home that installer 47 renders is at the installed path, so the gate is on there only when its policy reads `on`. The installer's pr-create journey (`GhJourney` in `tests/leak-guard/test_gh_installer.py`) renders the work profile, so the gate is off there; that test is also `@pruned` and runs only with `CI_OLD_SUITE=1`. The container-mode tests render the personal profile, so the gate is on there. Their `sh` helper passes no identity variables. A personal temp home without `seat_bind.py` (installer 47 alone does not install it) is a fault: a call that runs with `T3CODE_THREAD_ID` set and `COORDINATOR_SEAT` unset, or with `COORDINATOR_SEAT` `lead`, gets refusal B.
 
 Which kind a call is (the classification; a leading flag is reattached in front of the group for this only, and the call runs as given):
 
