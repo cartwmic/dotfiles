@@ -63,6 +63,7 @@ class LiveHashJourney(unittest.TestCase):
         sh(GIT + ["-C", cls.src, "add", "-A"], cls.root)
         sh(GIT + ["-C", cls.src, "commit", "-qm", "init"], cls.root)
         sh(["git", "-C", cls.src, "remote", "add", "origin", cls.origin], cls.root)
+        sh(["git", "-C", cls.src, "push", "-q", "origin", "main"], cls.root)
         cls.write_clean_home()
 
     @classmethod
@@ -90,8 +91,10 @@ class LiveHashJourney(unittest.TestCase):
         p = sh(args, self.root, check=False)
         log = os.path.join(self.log_root, "live-hash.jsonl")
         with open(log) as fh:
-            last = json.loads(fh.read().splitlines()[-1])
-        self.assertEqual(set(last), KEYS)
+            lines = [json.loads(line) for line in fh.read().splitlines()]
+        for line in lines:
+            self.assertEqual(set(line), KEYS)
+        last = lines[-1]
         self.assertEqual(last["exit"], p.returncode)
         self.assertFalse(os.path.exists(self.marker), "the read-source-state hook ran")
         self.assertFalse(os.path.exists(self.output_marker), "a modify_ template or output() ran")
@@ -146,6 +149,7 @@ class LiveHashJourney(unittest.TestCase):
         findings = [line for line in p.stdout.splitlines() if line.startswith("differs\t")]
         self.assertEqual(findings, ["differs\t" + os.path.join(self.home, ".plain")])
         self.assertEqual(last["drift"], 1)
+        self.assertIsNone(last["error"])
 
     def test_create_target_is_not_drift(self):
         self.write_clean_home()
@@ -160,6 +164,16 @@ class LiveHashJourney(unittest.TestCase):
         p, _ = self.live("--ref", "main", "--no-fetch")
         self.assertEqual(p.returncode, 1)
         self.assertIn("missing\t" + os.path.join(self.home, ".run"), p.stdout)
+        self.assertIsNone(last["error"])
+
+    def test_fetch_recreates_the_remote_tracking_ref(self):
+        self.write_clean_home()
+        sha = sh(["git", "-C", self.src, "rev-parse", "main"], self.root).stdout.strip()
+        sh(["git", "-C", self.src, "update-ref", "-d", "refs/remotes/origin/main"], self.root)
+        p, last = self.live()   # no --no-fetch: the script fetches origin main itself
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(last["ref"], sha)
+        self.assertIsNone(last["error"])
 
     def test_unresolved_ref_exits_two_and_the_log_says_why(self):
         self.write_clean_home()
@@ -189,8 +203,9 @@ class LiveHashJourney(unittest.TestCase):
         sh(GIT + ["-C", self.src, "add", "-A"], self.root)
         sh(GIT + ["-C", self.src, "commit", "-qm", "cmd"], self.root)
         sh(["git", "-C", self.src, "checkout", "-q", "main"], self.root)
+        sh(["git", "-C", self.src, "push", "-q", "origin", "with-cmd"], self.root)
         self.write_clean_home()
-        p, last = self.live("--ref", "with-cmd", "--no-fetch")
+        p, last = self.live("--ref", "origin/with-cmd")
         self.assertEqual(p.returncode, 2)
         self.assertIn("skipped\t" + os.path.join(self.home, ".cmd"), p.stdout)
         self.assertEqual(last["skipped"], 1)

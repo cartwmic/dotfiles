@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only, model-free audit of first-parent updates on main.
+"""Read-only, model-free audit of main, with three commands.
 
-`collect` takes a raw snapshot: GitHub GETs, git reads, gate reads and byte copies of the
-journal and waiver source. `check` judges that snapshot offline. It contacts nothing and makes
-no model calls. Design: docs/main-audit.md.
+`collect` takes a raw snapshot of first-parent updates on main: GitHub GETs, git reads, gate reads and byte
+copies of the journal and waiver source. `check` judges that snapshot offline. It contacts nothing.
+`live-hash` compares the live files in the home folder with what chezmoi would write from origin/main. It
+fetches origin/main (unless --no-fetch) and reads files; it contacts nothing else and makes no model calls.
+Design: docs/main-audit.md.
 
 Exit: 0 clean and complete; 1 any discrepancy; 2 incomplete or unverified; 3 usage error, or a snapshot
 file missing, altered or unlisted (each one is logged before the exit).
@@ -1543,19 +1545,36 @@ def live_entry(path):
 
 
 def externals_standin(export, tmp):
-    """No network for externals: every archive url in the export's .chezmoiexternal.toml points at an empty local
-    .tar.gz in the temp dir. The file itself stays, so an `include ".chezmoiexternal.toml"` still renders."""
+    """No network for externals. Each archive table's url in the export's .chezmoiexternal.toml points at a local
+    .tar.gz in the temp dir, holding one empty file per `include` pattern (`**` -> f, `*` -> x) under
+    `stripComponents` top folders. The file itself stays, so an `include ".chezmoiexternal.toml"` still renders."""
     path = os.path.join(export, ".chezmoiexternal.toml")
     if not os.path.isfile(path):
         return
-    archive = os.path.join(tmp, "external-standin.tar.gz")
-    with tarfile.open(archive, "w:gz"):
-        pass
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
-    text = re.sub(r'(?m)^(\s*url\s*=\s*)"[^"]*"', lambda m: m.group(1) + json.dumps("file://" + archive), text)
+    blocks = re.split(r"(?m)^(?=\[)", text)
+    for n, block in enumerate(blocks):
+        url = re.search(r'(?m)^(\s*url\s*=\s*)"[^"]*"', block)
+        if not url:
+            continue
+        inc = re.search(r"(?m)^\s*include\s*=\s*(\[[^\]]*\])", block)
+        try:
+            patterns = json.loads(inc.group(1)) if inc else []
+        except ValueError:
+            patterns = []
+        strip = re.search(r"(?m)^\s*stripComponents\s*=\s*(\d+)", block)
+        top = ["top"] * (int(strip.group(1)) if strip else 0)
+        archive = os.path.join(tmp, f"external-standin-{n}.tar.gz")
+        with tarfile.open(archive, "w:gz") as tf:
+            for pat in patterns:
+                parts = [p.replace("**", "f").replace("*", "x") for p in pat.split("/") if p not in ("", "**")]
+                info = tarfile.TarInfo("/".join(top + parts))
+                tf.addfile(info, io.BytesIO(b""))
+        block = block[:url.start()] + url.group(1) + json.dumps("file://" + archive) + block[url.end():]
+        blocks[n] = block
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+        fh.write("".join(blocks))
 
 
 def dump_isolating(base, cenv, tmp, paths, out, unreadable):

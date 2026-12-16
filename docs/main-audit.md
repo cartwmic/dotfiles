@@ -2,7 +2,7 @@
 
 `scripts/main-audit.py` has three commands. `collect` and `check` check every first-parent update on
 `main` against the merge gate's records. `live-hash` reports when the files on this host drift from
-`origin/main`, and a systemd user timer runs it once a day (see [live-hash](#live-hash)). All three
+`origin/main`, and a systemd user timer runs `live-hash` once a day (see [live-hash](#live-hash)). All three
 are read-only and make no model calls. They write only private local evidence (and `live-hash`
 fetches the remote-tracking ref). Nothing else runs this script.
 
@@ -14,7 +14,7 @@ python3 scripts/main-audit.py check --snapshot <snapdir> --producer-id <github-u
 python3 scripts/main-audit.py live-hash [--ref origin/main] [--repo ~/.local/share/chezmoi] [--home ~] [--config FILE] [--no-fetch] [--log-root DIR]
 ```
 
-- `collect` is the only part that reads the network. It takes a bare clone, GitHub GETs,
+- `collect` is the only part that reads the GitHub API. It takes a bare clone, GitHub GETs,
   `t3 workflow list` and `show` reads, and byte copies of the journal and the waiver source.
   It writes `manifest.json` last. An interrupted collect leaves no manifest.
 - `check` reads only the snapshot and the local Git clone. It contacts nothing.
@@ -84,15 +84,16 @@ tests and for another home; the timer uses the defaults.
   also skips it (it fails closed). A skipped template is never rendered, so nothing runs.
 - A binary file: its contents are read with `chezmoi cat`, not from the JSON dump.
 
-**Expected skipped list** (checked against a scratch run of this file's `HEAD`, on 2026-12-16):
+**Expected skipped list**:
 
 | Target (on this host) | Why it is skipped |
 |---|---|
-| `~/.pi/agent/models.json` | Runs `output` (a command) for the Pi installed-package list. |
-| `~/.pi/agent/pi-sub-bar-settings.json` | Reads its settings through `output "cat"`. |
+| `~/.pi/agent/models.json` | Calls `env` and `output` (a command and an environment read). |
+| `~/.pi/agent/pi-sub-bar-settings.json` | Calls `output` (a command). |
 | `~/.local/share/agent-harness/codex-seat-manifest.json` | Calls `includeTemplate` with a variable name, so it fails closed. |
 
-Count: 3. A skipped run exits 2 when nothing drifted, and 1 when something did. A skipped target that is
+Count: 3. Checked by `tests/main-audit/test_live_hash_pure.py` over the repo's templates at this commit. It
+is not yet a full run on a scratch home; that is in the PR's proof. A skipped run exits 2 when nothing drifted, and 1 when something did. A skipped target that is
 not in this table means the skip rule is hiding more than expected: change course (see the measures).
 
 **Empty templates.** A template that renders nothing (and has no `empty_` in its name) is listed by
@@ -218,5 +219,7 @@ Incomplete reads, truncated output and unreadable sources are never a clean resu
 
 ## Undo
 
-Revert the commit that added the script and this page: `git revert <merge-sha>` through the
-merge gate. Nothing is scheduled, so nothing else needs disabling.
+Two ways back. To stop the daily timer, set `enabled: false` on the `main-audit` row in
+`dot_config/private_agent-harness/schedule-approvals.yaml` and run `dotfiles-apply` (the loader then
+disables the timer). To remove the change, revert the commit that added the script and this page:
+`git revert <merge-sha>` through the merge gate.

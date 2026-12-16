@@ -20,6 +20,25 @@ def h(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def repo_template_map():
+    """The repo's files by source path, and .chezmoitemplates files also by bare name (what includeTemplate may name)."""
+    tmpl = {}
+    for f in glob.glob(os.path.join(REPO, ".chezmoitemplates", "*")):
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            tmpl[os.path.basename(f)] = fh.read()
+    # includeTemplate also names source-tree paths (e.g. "dot_local/.../profile-work.md"): map every file by its path.
+    for root, dirs, files in os.walk(REPO):
+        dirs[:] = [d for d in dirs if d not in (".git", "tests")]
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, REPO).replace(os.sep, "/")
+            if rel.startswith(".chezmoitemplates/"):
+                continue
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                tmpl.setdefault(rel, fh.read())
+    return tmpl
+
+
 A, B = h("alpha\n"), h("beta\n")
 F = ("file", A, False)
 X = ("file", A, True)
@@ -71,6 +90,10 @@ class RunsCommand(unittest.TestCase):
         '{{ (secretJSON "k").v }}', '{{- output "a" -}}', '{{ outputList "a" }}', '{{ passFields "p" }}',
         '{{ passRaw "p" }}', '{{ keyring "s" "k" }}', '{{ protonPassJSON "p" }}', '{{ decrypt "x" }}',
         '{{ ioreg }}', '{{ gitHubLatestRelease "o" }}', '{{ newFunc "x" }}',
+        '{{ pass "p" }}', '{{ passhole "p" }}', '{{ onepassword "x" }}', '{{ secret "x" }}', '{{ bitwarden "x" }}',
+        '{{ keepassxc "x" }}', '{{ gopass "x" }}', '{{ vault "x" }}', '{{ lastpass "x" }}', '{{ doppler "x" }}',
+        '{{ ejsonDecrypt "x" }}', '{{ hcpVaultSecret "x" }}', '{{ keeper "x" }}', '{{ rbw "x" }}',
+        '{{ dashlanePassword "x" }}', '{{ azureKeyVaultSecret "x" }}', '{{ awsSecretsManager "x" }}',
         '{{ includeTemplate $name . }}', '{{ template $n . }}', '{{ includeTemplate (print "a" "b") . }}',
         '{{ includeTemplate .name . }}', '{{ includeTemplate "missing" . }}', '{{ template "missing" }}',
     ]
@@ -104,6 +127,14 @@ class RunsCommand(unittest.TestCase):
         self.assertFalse(ma.runs_command('{{ glob "*" }}', {}))
         self.assertFalse(ma.runs_command('{{ include "x" }}', {}))
 
+    def test_real_near_miss_templates_are_false(self):
+        # The two near misses the reviewers named: the real container and codex_seat_home text, with the repo's map
+        # so their includeTemplate names resolve as they do in a run.
+        tmpl = repo_template_map()
+        for name in ("container", "codex_seat_home"):
+            with self.subTest(name):
+                self.assertFalse(ma.runs_command(tmpl[name], tmpl), name)
+
     def test_safe_template_names_are_false(self):
         tmpl = {"a": "hello {{ .chezmoi.homeDir }}"}
         self.assertFalse(ma.runs_command('{{ includeTemplate "a" . }}', tmpl))
@@ -116,20 +147,7 @@ class RunsCommand(unittest.TestCase):
     def test_repo_templates_are_rendered_or_in_the_expected_skip_list(self):
         """Every template in the repo is rendered or in the expected skipped list, so SAFE cannot miss a
         read-only function a template uses, nor let a new command function through unnoticed."""
-        tmpl = {}
-        for f in glob.glob(os.path.join(REPO, ".chezmoitemplates", "*")):
-            with open(f, encoding="utf-8", errors="replace") as fh:
-                tmpl[os.path.basename(f)] = fh.read()
-        # includeTemplate also names source-tree paths (e.g. "dot_local/.../profile-work.md"): map every file by its path.
-        for root, dirs, files in os.walk(REPO):
-            dirs[:] = [d for d in dirs if d not in (".git", "tests")]
-            for name in files:
-                full = os.path.join(root, name)
-                rel = os.path.relpath(full, REPO).replace(os.sep, "/")
-                if rel.startswith(".chezmoitemplates/"):
-                    continue
-                with open(full, encoding="utf-8", errors="replace") as fh:
-                    tmpl.setdefault(rel, fh.read())
+        tmpl = repo_template_map()
         skipped = set()
         for rel, text in tmpl.items():
             if not rel.endswith(".tmpl") or rel.startswith(".chezmoitemplates/"):
