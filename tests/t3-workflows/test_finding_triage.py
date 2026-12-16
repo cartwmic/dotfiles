@@ -459,5 +459,42 @@ class AdoptRefusesAFailedReviewWithAFindingAndEditsNothing(unittest.TestCase):
         self.assertEqual(out["adoptReviews"], [[["opus", "pass"], ["neon", "fail"]]])
 
 
+# A review finding that the builder's fix does not settle: the review fails again, so the run asks the owner (repair-stop-review-r<n>).
+# With "continue" the fix runs again and a new review round clears it; with "abort" the run stops and writes no change record.
+UNFIXED_FINDING_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] };
+const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+const fixes = (name, o, ctx) => {
+  writes(name.replace(/[^a-z0-9]/gi, '_') + '.txt')(name, o, ctx);
+  const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+  return { dispositions: refs.map((ref) => ({ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the file is written' })) };
+};
+scripted({ implement: writes('a.txt'), 'diff-review-*': (n) => (n.includes('-f2') ? PASS : FAIL), 'fix-review-f*': fixes });
+script.answer = (name) => (name.startsWith('repair-stop') ? ANSWER : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+const recordFile = recordFileFor(r.result.name);
+const rec = fs.existsSync(recordFile) ? JSON.parse(fs.readFileSync(recordFile, 'utf8')) : null;
+console.log(JSON.stringify({ outcome: r.result.outcome, asks: asks.map((a) => a.name), hasRecord: rec !== null, hasTriage: rec ? Object.prototype.hasOwnProperty.call(rec, 'triage') : null, triageSchema: rec ? rec.triageSchema : null }));
+});
+"""
+
+
+class AnUnfixedFindingStopsAtAnOwnerCard(unittest.TestCase):
+    def test_abort_at_the_card_ends_review_failed_with_no_record(self):
+        out = run_harness("unfixed-finding-abort", UNFIXED_FINDING_JS.replace("ANSWER", "'abort'"))
+        self.assertEqual(out["asks"], ["repair-stop-review-r2"])
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertFalse(out["hasRecord"])
+
+    def test_continue_clears_only_through_a_new_review_round(self):
+        out = run_harness("unfixed-finding-continue", UNFIXED_FINDING_JS.replace("ANSWER", "'continue'"))
+        self.assertEqual(out["asks"], ["repair-stop-review-r2"])
+        self.assertEqual(out["outcome"], "completed")
+        self.assertFalse(out["hasTriage"])
+        self.assertEqual(out["triageSchema"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
