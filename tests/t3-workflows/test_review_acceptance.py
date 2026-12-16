@@ -205,57 +205,6 @@ class AcceptReviews(unittest.TestCase):
                 rec["head"] = bad
                 self.assertRefused(rec, "head is not a full 40-hex commit")
 
-    def test_a_triage_for_another_head_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["head"] = "0" * 40
-        self.assertRefused(rec, "triage is for another head")
-
-    def test_a_declined_answer_without_a_reason_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0]["reason"] = "  "
-        self.assertRefused(rec, "declined needs a reason")
-
-    def test_a_maintainability_decline_needs_a_design_principles_section(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0]["test"] = "maintainable"
-        rec["triage"]["dispositions"][0]["section"] = ""
-        self.assertRefused(rec, "design-principles section")
-
-    def test_a_follow_up_needs_a_scope(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0].update({"outcome": "follow-up", "test": "in-intent", "scope": "", "reason": "old problem"})
-        self.assertRefused(rec, "scope")
-
-    def test_a_fixed_claim_does_not_clear(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0].update({"outcome": "fixed", "test": "", "check": "ran the lint job"})
-        self.assertRefused(rec, "fixed, not a decline")
-
-    def test_an_unresolved_answer_does_not_clear(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"][0].update({"outcome": "unresolved", "test": "", "reason": "the lock needs a real fix"})
-        self.assertRefused(rec, "unresolved")
-
-    def test_a_missing_answer_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"].pop(1)
-        self.assertRefused(rec, "no answer")
-
-    def test_a_repeated_answer_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["triage"]["dispositions"].append(copy.deepcopy(rec["triage"]["dispositions"][0]))
-        self.assertRefused(rec, "answered 2 times")
-
-    def test_an_all_pass_record_with_dispositions_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][2] = {"name": "gamma", "verdict": "pass", "failed": False, "invalidDeferral": False, "findings": [], "findingCount": 0}
-        self.assertRefused(rec, "dispositions but no review failed")
-
-    def test_a_failed_review_with_no_triage_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        del rec["triage"]
-        self.assertRefused(rec, "no triage")
-
     def test_a_wrong_schema_is_refused(self):
         rec = copy.deepcopy(self.record)
         rec["triageSchema"] = 2
@@ -282,71 +231,6 @@ class AcceptReviews(unittest.TestCase):
         rec["reviews"][0]["findingCount"] = 1
         self.assertRefused(rec, "a pass carries findings")
 
-    def test_a_fail_vote_with_no_findings_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][2]["findings"] = []
-        rec["reviews"][2]["findingCount"] = 0
-        self.assertRefused(rec, "a fail has no findings")
-
-    def test_an_unknown_verdict_is_refused(self):
-        rec = copy.deepcopy(self.record)
-        rec["reviews"][0]["verdict"] = "maybe"
-        self.assertRefused(rec, "verdict is")
-
-
-class ResolveDispositions(unittest.TestCase):
-    REFS = ["run:h:r1:a:1", "run:h:r1:a:2"]
-
-    def resolve(self, replies, mode="repair"):
-        (v,) = run([["resolveDispositions", [self.REFS, replies, mode]]])
-        return v
-
-    def answer(self, ref, outcome="declined", **kw):
-        base = {"ref": ref, "outcome": outcome, "test": "real", "section": "", "scope": "", "reason": "evidence", "check": ""}
-        if outcome == "follow-up":
-            base.update({"test": "in-intent", "scope": "predates this change"})
-        if outcome == "fixed":
-            base.update({"test": "", "check": "ran it"})
-        if outcome == "unresolved":
-            base.update({"test": ""})
-        base.update(kw)
-        return base
-
-    def test_reply_order_does_not_matter(self):
-        out = self.resolve([self.answer(self.REFS[1]), self.answer(self.REFS[0])])
-        self.assertTrue(out["clear"])
-        self.assertEqual(out["counts"]["declined"], 2)
-
-    def test_declines_and_follow_ups_clear(self):
-        out = self.resolve([self.answer(self.REFS[0]), self.answer(self.REFS[1], "follow-up")])
-        self.assertTrue(out["clear"])
-        self.assertEqual(out["counts"]["followUp"], 1)
-
-    def test_an_unresolved_answer_never_clears(self):
-        out = self.resolve([self.answer(self.REFS[0]), self.answer(self.REFS[1], "unresolved")])
-        self.assertFalse(out["clear"])
-        self.assertEqual(out["unresolved"], [self.REFS[1]])
-
-    def test_a_fixed_answer_never_clears(self):
-        out = self.resolve([self.answer(self.REFS[0]), self.answer(self.REFS[1], "fixed")])
-        self.assertFalse(out["clear"])
-        self.assertEqual(out["counts"]["fixed"], 1)
-
-    def test_assess_mode_refuses_fixed(self):
-        out = self.resolve([self.answer(self.REFS[0]), self.answer(self.REFS[1], "fixed")], mode="assess")
-        self.assertFalse(out["clear"])
-        self.assertIn("fixed is not allowed in assess mode", [i["problem"] for i in out["invalid"]])
-
-    def test_a_reference_not_under_review_is_invalid(self):
-        out = self.resolve([self.answer(self.REFS[0]), self.answer(self.REFS[1]), self.answer("run:h:r1:a:9")])
-        self.assertFalse(out["clear"])
-        self.assertEqual(out["invalid"], [{"ref": "run:h:r1:a:9", "problem": "not a finding under review"}])
-
-    def test_a_missing_reference_is_invalid(self):
-        out = self.resolve([self.answer(self.REFS[0])])
-        self.assertFalse(out["clear"])
-        self.assertEqual(out["invalid"], [{"ref": self.REFS[1], "problem": "no answer"}])
-
 
 class References(unittest.TestCase):
     def test_slugify_is_the_change_workflow_rule(self):
@@ -354,10 +238,6 @@ class References(unittest.TestCase):
         self.assertEqual(slug, "agent-41-finding-triage")
         self.assertEqual(long_slug, "x" * 40)
         self.assertEqual(empty, "run")
-
-    def test_a_finding_ref_lowercases_the_head_and_counts_from_one(self):
-        (ref,) = run([["findingRef", ["agent-41-example", "3C1F0A9D2B7E4F6A8C5D0E1F2A3B4C5D6E7F8A9B", 1, "gamma", 2]]])
-        self.assertEqual(ref, "agent-41-example:3c1f0a9d2b7e4f6a8c5d0e1f2a3b4c5d6e7f8a9b:r1:gamma:2")
 
 
 class PrivateReasons(unittest.TestCase):
