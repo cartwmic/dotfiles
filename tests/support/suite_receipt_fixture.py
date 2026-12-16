@@ -28,8 +28,8 @@ KGATE_TEMPLATE = REPO / "dot_local/bin/executable_kgate.tmpl"
 
 FAKE_KGATE = """#!/bin/sh
 echo run >> "$FAKE_DIR/calls"
-: > "$FAKE_DIR/started"
 trap 'echo term > "$FAKE_DIR/term"; exit 143' TERM
+: > "$FAKE_DIR/started"
 if [ -n "$FAKE_HOLD" ]; then
   until [ -e "$FAKE_DIR/release" ]; do sleep 0.05; done
 fi

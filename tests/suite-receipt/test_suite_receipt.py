@@ -317,6 +317,7 @@ class Signals(Base):
         proc.communicate()
         self.assertEqual(proc.returncode, 129)
         self.assertTrue((self.f.fake / "term").exists())
+        self.assertEqual(self.f.receipts(), [])
 
     def test_the_environment_reaches_kgate(self):
         self.f.run(command=("sh", "-c", 'echo "$T3CODE_THREAD_ID $RUN_AND_WAKE_JOB $KGATE_X" > "$FAKE_DIR/env"'), T3CODE_THREAD_ID="th1", RUN_AND_WAKE_JOB="j1", KGATE_X="x")
