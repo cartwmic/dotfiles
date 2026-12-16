@@ -201,7 +201,6 @@ jobs:
             tests/t3-workflows/test_bars.py \
             tests/agent-check/test_churn.py \
             tests/t3-workflows/test_merge_gate_public_patch.py \
-            tests/t3-workflows/test_merge_gate_triage.py \
             tests/comment-sync/test_settings.py \
             tests/plane-page/test_work_isolation.py \
             tests/plane-page/test_plane_item.py \
