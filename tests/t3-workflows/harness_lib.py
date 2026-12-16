@@ -649,7 +649,7 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
   const rec = cleanGateInput({ schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS ok' }],
-    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12' }, over);
+    checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', liveRequirements: [] }, over);
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;
 }
@@ -2085,11 +2085,11 @@ function saveCleanRun(workflow, runName, journal, outcomes) {
 // source journal so a changed verdict or a missing pin cannot repair itself.
 function cleanGateInput(defaults, over) {
   const workflowId = 'fixture-' + recordedRuns.size;
-  const { head, baseSha, reviewSource, tree } = { reviewSource: { kind: 'full' }, tree: 'c'.repeat(40), ...defaults, ...over };
+  const { head, baseSha, reviewSource, tree, liveRequirements } = { reviewSource: { kind: 'full' }, tree: 'c'.repeat(40), liveRequirements: [], ...defaults, ...over };
   const adopted = reviewSource?.kind === 'adopt';
   const reviewers = defaults.expectedReviewers.map((name, i) => ({ name, instanceId: seatModels.reviewers[i % seatModels.reviewers.length].instanceId }));
   const journal = { 'load-seat-models': { ok: true, json: JSON.stringify({ reviewers }) },
-    'write-change-record': { ok: true, head, baseSha, tree, liveRequirements: [] } };
+    'write-change-record': { ok: true, path: '', detail: 'written', tree, head, baseSha, liveRequirements } };
   if (adopted) journal['check-adopt-preconditions'] = { ok: true, baseSha, pinnedHead: head };
   else {
     journal['check-worktree-preconditions'] = { ok: true, baseSha };
@@ -2323,7 +2323,7 @@ let planeItemSeq = 100;
 const changePayload = (repo, extra = {}) => {
   const { bar, ...rest } = extra;
   setBar(repo, bar || 'personal');
-  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', planeItem: `WORK-${++planeItemSeq}`, verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD', ...rest };
+  return { name: 'n' + Math.random().toString(36).slice(2, 8), project: '/registered/path', projectPath: repo, goal: 'goal', planeItem: `WORK-${++planeItemSeq}`, verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD', liveRequirements: [], ...rest };
 };
 """
 

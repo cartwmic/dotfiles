@@ -197,6 +197,34 @@ same([wrongHead.out.merged, wrongHead.ran, compareCalls(wrongHead.calls).length,
 """
 
 
+# Over the checker's input limit. A size stand-in (the journey sets SIZE_LIMIT, in bytes) answers `error` with no verdict for a delivered text over
+# that size, as the real checker does for an over-limit patch, and passes otherwise. Over: one call, no retry, blocked with the split-the-PR reason.
+OVER_LIMIT = r"""
+const sizeCalls = path.join(tmpRoot, 'size-check-calls.log');
+const sizeBin = fakeBin('size-check', [
+  `echo "$@" >> '${sizeCalls}'`,
+  `f=""; while [ $# -gt 0 ]; do case "$1" in --diff-stat) f="$2";; esac; shift; done`,
+  `if [ "$(wc -c < "$f")" -gt "$SIZE_LIMIT" ]; then echo "intent-preservation: error-let-through"; echo "error: openrouter HTTP 422: prompt over the model's input limit" >&2; exit 0; fi`,
+  `echo "intent-preservation: pass"; exit 0`,
+].join('\n'));
+const sizeCount = () => (fs.existsSync(sizeCalls) ? fs.readFileSync(sizeCalls, 'utf8').trim().split('\n').filter(Boolean).length : 0);
+const withLimit = async (limit) => {
+  const prev = process.env.MERGE_GATE_AGENT_CHECK_BIN;
+  process.env.MERGE_GATE_AGENT_CHECK_BIN = sizeBin;
+  process.env.SIZE_LIMIT = String(limit);
+  fs.rmSync(sizeCalls, { force: true });
+  try { return await runCase({}); } finally { process.env.MERGE_GATE_AGENT_CHECK_BIN = prev; }
+};
+const over = await withLimit(10);
+same(sizeCount(), 1, 'the over-limit patch went to the check once: no retry');
+same([over.out.merged, over.out.outcome], [false, 'blocked: plan-check-incomplete'], 'an over-limit patch blocks the PR');
+same([over.row.outcome, 'fallback' in over.row], ['incomplete', false], 'the check-plan row is incomplete and has no fallback field');
+if (!/split the PR/.test(over.row.detail)) fail(`the block does not tell the author to split the PR: ${JSON.stringify(over.row)}`);
+const under = await withLimit(100000000);
+same([sizeCount(), under.row.outcome, under.row.patch], [1, 'passed', 'sent'], 'a patch under the limit is judged once and passes');
+"""
+
+
 class PublicPatchEvidence(unittest.TestCase):
     def test_the_public_patch_of_pr_1847_reaches_the_check_byte_for_byte(self):
         self.assertEqual(hashlib.sha256(PATCH.encode("utf-8")).hexdigest(), PATCH_SHA256, "the fixture is not the pinned compare diff")
@@ -210,6 +238,9 @@ class PublicPatchEvidence(unittest.TestCase):
 
     def test_an_oversized_moved_mismatched_or_partial_patch_sends_the_file_stats_alone(self):
         scenario("public-patch-refusals", REFUSALS)
+
+    def test_an_over_limit_patch_blocks_once_with_the_split_the_pr_reason(self):
+        scenario("public-patch-over-limit", OVER_LIMIT)
 
 
 if __name__ == "__main__":

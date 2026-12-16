@@ -115,7 +115,7 @@ const tmpRepo = newRepo();
 const sentinelIntent = 'OWNER-INTENT-VERBATIM-SENTINEL-F1-0';
 const customBranch = 'feat/f1-test-branch';
 setBar(tmpRepo, 'shared'); // the bar comes from the repo's origin remote, not the payload
-const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent, planeItem: 'WORK-90', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
+const changeRun = await runAsync('change', { name: 'f1-test', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: customBranch, ownerIntent: sentinelIntent, planeItem: 'WORK-90', liveRequirements: [], verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 const changeRes = changeRun.result;
 if (changeRes.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRes)}`);
 if (!changeRes.worktreePath || path.resolve(changeRes.worktreePath) === path.resolve(tmpRepo) || !fs.existsSync(changeRes.worktreePath)) fail(`change workflow did not get an isolated worktree from T3: ${JSON.stringify(changeRes)}`);
@@ -161,7 +161,7 @@ else {
 
 // 5. Fail closed: an existing branch must NOT invoke implement or edit main
 const callsBefore = intentCalls().length;
-const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch, planeItem: 'WORK-91', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
+const existing = await runAsync('change', { name: 'f1-fail-closed', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'must fail closed on existing branch', branch: customBranch, planeItem: 'WORK-91', liveRequirements: [], verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 if (existing.result.outcome !== 'worktree-failed') fail(`expected worktree-failed on existing branch, got ${JSON.stringify(existing.result)}`);
 if (stepNames.filter((n) => n === 'check-plan').length !== 1 || intentCalls().length !== callsBefore) fail('a change with no ownerIntent ran agent-check intent');
 if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow invoked implement after prepare-worktree failed (fail-open onto main)!');
@@ -2606,6 +2606,19 @@ for (const extra of [{ planeItem: undefined }, { planeItem: '  ' }]) {
   same(planeRows(p.name, 'plane-guard').map((x) => x.outcome), ['missing'], 'the guard row');
 }
 
+// change: `liveRequirements` is required. Left out, or given as a string, the run ends bad-payload at the start: no worktree, no agent, no Plane call
+{
+  const { liveRequirements: _omitted, ...noList } = changePayload(repo);
+  for (const p of [noList, changePayload(repo, { liveRequirements: 'none' })]) {
+    const before = planeCalls().length;
+    const r = await runAsync('change', p);
+    same(r.result.outcome, 'bad-payload', `a start with liveRequirements ${JSON.stringify(p.liveRequirements)} is refused`);
+    if (!/liveRequirements is required/.test(r.result.summary) || !/\[\]/.test(r.result.summary)) fail(`the refusal does not name the fix: ${r.result.summary}`);
+    same([r.result.worktreePath, r.calls.length, planeCalls().length - before], ['', 0, 0], 'nothing started: no worktree, no agent, no Plane call');
+    same(logRows().filter((x) => x.workflow === 'change' && x.run === p.name && x.stage === 'end' && x.outcome === 'bad-payload').length, 1, 'the refusal is logged once');
+  }
+}
+
 // change: with a planeItem the item moves to In Progress once, before the builder starts, and the run goes on to complete; the item stays In Progress for merge-gate
 let planeCallsWhenBuilding = null;
 script.reply = (name) => { if (name === 'implement') planeCallsWhenBuilding = planeCalls().slice(); return passReply(name); };
@@ -2613,6 +2626,9 @@ const p1 = changePayload(repo, { planeItem: ITEM });
 const r1 = await runAsync('change', p1);
 dropWorktree(repo, r1.result);
 same(r1.result.outcome, 'completed', 'a run with a planeItem');
+// the real record step returns what merge-gate reads to release Plane: head, baseSha and the declared list
+const wcr = script.journal['write-change-record'];
+same([wcr.ok, typeof wcr.head, typeof wcr.baseSha, wcr.liveRequirements], [true, 'string', 'string', []], 'the record step returns head, baseSha and liveRequirements');
 same(planeCalls(), [IN_PROGRESS], 'plane-item moved the item once with the exact arguments');
 same(planeCallsWhenBuilding, [IN_PROGRESS], 'the item moved before the builder started');
 same(planeRows(p1.name, 'plane-guard').map((x) => x.outcome), ['ok'], 'the claim is logged');
@@ -2846,6 +2862,26 @@ script.answer = () => 'hold';
 same((await gate({ planeItem: ITEM, bar: 'shared' })).outcome, 'held:hold', 'the owner held the merge');
 same(mergeList(), [], 'nothing was merged');
 same(planeCalls().length, n, 'plane-item was not called when nothing merged');
+// the real chain: a completed `change` run writes its record, and the unmodified merge-gate reads that record and its journal. An empty list moves Plane to Done; a non-empty list keeps the item In Progress as live-pending
+script.answer = () => 'approve';
+for (const [liveRequirements, prNumber, outcome] of [[[], 42, 'moved'], [['x'], 43, 'live-pending']]) {
+  const p = changePayload(repo, { liveRequirements });
+  setIntentMode('pass');
+  const r = await runAsync('change', p);
+  dropWorktree(repo, r.result);
+  same(r.result.outcome, 'completed', `a real change run with liveRequirements ${JSON.stringify(liveRequirements)} completes`);
+  const recFile = path.join(tmpState, 'agent-ops', 'change-records', `${p.name}.json`);
+  const rec = JSON.parse(fs.readFileSync(recFile, 'utf8'));
+  const url = `https://github.com/cartwmic/scratch/pull/${prNumber}`;
+  setGh({ mergeCommit: squashCommit(rec.baseSha, execFileSync('git', ['-C', repo, 'rev-parse', rec.head + '^{tree}'], { encoding: 'utf8' }).trim()), pr: { headRefOid: rec.head, baseRefOid: rec.baseSha, body: `Plane: ${p.planeItem}\n` } });
+  clearMerges();
+  const before = planeCalls().length;
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: url, changeRecord: recFile })).result;
+  same([out.merged, out.outcome], [true, 'merged'], `liveRequirements ${JSON.stringify(liveRequirements)}: the real record merges`);
+  same(logRows().filter((x) => x.workflow === 'merge-gate' && x.prUrl === url && x.action === 'plane-done').map((x) => x.outcome), [outcome], `liveRequirements ${JSON.stringify(liveRequirements)}: the plane-done row`);
+  same(planeCalls().slice(before).filter((c) => c === `transition|${p.planeItem}|--state|Done`).length, outcome === 'moved' ? 1 : 0, `liveRequirements ${JSON.stringify(liveRequirements)}: Plane moved to Done only for an empty list`);
+  same(planeItemOf(p.planeItem).state, outcome === 'moved' ? 'Done' : 'In Progress', `liveRequirements ${JSON.stringify(liveRequirements)}: the item's state`);
+}
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -3843,7 +3879,7 @@ runScenario(async () => {
 reset();
 const tmpRepo = newRepo();
 setBar(tmpRepo, 'shared');
-const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
+const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91', liveRequirements: [], verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 if (changeRun.result.outcome !== 'completed') fail(`change workflow failed under strict mock: ${JSON.stringify(changeRun.result)}`);
 dropWorktree(tmpRepo, changeRun.result);
 console.log(JSON.stringify(changeRun.calls.map((c) => [c.name, c.opts.model ? c.opts.model.instanceId : null])));
@@ -3858,7 +3894,7 @@ runScenario(async () => {
 reset();
 const tmpRepo = newRepo();
 setBar(tmpRepo, 'shared');
-const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91', verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
+const changeRun = await runAsync('change', { name: 'dispatch-proof', project: '/registered/mac/path', projectPath: tmpRepo, goal: 'test goal', branch: 'feat/dispatch-proof', ownerIntent: 'OWNER-INTENT-DISPATCH-PROOF', planeItem: 'WORK-91', liveRequirements: [], verifyCommand: 'git diff --check HEAD && git show --check --format= HEAD' });
 console.log(JSON.stringify({ outcome: changeRun.result.outcome, summary: changeRun.result.summary, calls: changeRun.calls.map((c) => c.name) }));
 });
 """

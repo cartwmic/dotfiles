@@ -45,10 +45,6 @@ export interface IntentResult {
 
 const ERROR_TEXT_LIMIT = 300;
 
-/** The only model a merge-gate call names: the size-only fallback after a whole-patch input-limit refusal (`wholePatchOverLimit`). Nothing else selects it. */
-const WHOLE_PATCH_FALLBACK_MODEL = "nace-ai/drex-max-v2";
-export { WHOLE_PATCH_FALLBACK_MODEL };
-
 /** The cause of an `error` outcome, for the journal and the stage log: the CLI's `error:` line, else its trimmed stderr, else why it did not answer. */
 function errorTextOf(res: CommandResult, why: string): string {
   const cause = /^error:\s*(.+)$/m.exec(res.stderr)?.[1]?.trim() || res.stderr.trim() || why;
@@ -150,7 +146,7 @@ export function classifyIntentResult(res: CommandResult): IntentResult {
 /**
  * Asks `agent-check intent` whether any owner intent was dropped between `ownerIntent` and what was `delivered` (a plan, or a diff stat).
  * `turnKey` scopes refuse-once: pass something unique to the run (its name or the PR URL), or one refusal would silence every later run.
- * The model and timeout are the CLI's own, except that `wholePatchOverLimit` names WHOLE_PATCH_FALLBACK_MODEL. A plan check makes up to four calls (the gate, then up to three naming batches); the CLI's per-call timeout bounds the worst case at 22 s, inside this 30 s.
+ * The model and timeout are the CLI's own. A plan check makes up to four calls (the gate, then up to three naming batches); the CLI's per-call timeout bounds the worst case at 22 s, inside this 30 s.
  */
 export function runAgentCheckIntent(opts: {
   bin: string;
@@ -161,8 +157,6 @@ export function runAgentCheckIntent(opts: {
   timeoutMs?: number;
   /** "plan" when `delivered` is a plan (the change workflow): the check uses the plan question and names the requirement it refused. Left out (merge-gate), the call is the delivered check, its arguments unchanged. */
   kind?: "plan" | "delivered";
-  /** Merge-gate's one size-only fallback: the whole patch was refused as over the default model's input limit, so the call names WHOLE_PATCH_FALLBACK_MODEL. A plan call ignores it. Left out, the arguments are unchanged. */
-  wholePatchOverLimit?: boolean;
 }): Promise<IntentResult> {
   return (async () => {
     let dir: string | undefined;
@@ -174,7 +168,6 @@ export function runAgentCheckIntent(opts: {
       await fs.promises.writeFile(delivered, opts.delivered, "utf8");
       const args = ["intent", "--messages", messages, "--diff-stat", delivered, "--turn-key", opts.turnKey];
       if (opts.kind === "plan") args.push("--kind", "plan");
-      else if (opts.wholePatchOverLimit) args.push("--model", WHOLE_PATCH_FALLBACK_MODEL);
       if (opts.asks?.trim()) {
         const asks = path.join(dir, "asks.txt");
         await fs.promises.writeFile(asks, opts.asks, "utf8");
