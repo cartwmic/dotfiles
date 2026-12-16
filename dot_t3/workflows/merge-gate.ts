@@ -35,7 +35,7 @@ import type { ReviewJournal } from "../../.local/share/agent-harness/workflow_cl
 import { readReviewJobs } from "../../.local/share/agent-harness/workflow_clients/review-jobs.ts";
 import { acceptReviews, checkCleanJobs, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { vouchSignOff, waiveHint } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
-import { loadBars, remoteOfPrUrl, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
+import { recheckPrBar, resolvePrBar } from "../../.local/share/agent-harness/workflow_clients/resolve-bar.ts";
 
 const { workflow, step, pullRequests } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -1145,41 +1145,16 @@ workflow(
       return yield* finish({ merged: false, outcome: "notify-thread-failed", prUrl: payload.prUrl });
     }
 
-    // The bar comes from seats/bars.json by the PR's repo. `projectPath` is required and its origin must be the PR's repo; else end before posting, since the gate cannot place the repo.
+    // The bar comes from seats/bars.json by the PR's repo (`projectPath` origin must match).
     const barRes = yield* step(
       "resolve-bar",
-      { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, detail: Schema.String }) },
-      Effect.gen(function* () {
-        const fail = (kind: string, detail: string, repo = "") => {
-          appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: kind === "config" ? "config-failed" : "bar-unknown", detail: detail.slice(0, 240), repo });
-          return { kind, bar: "", repo, detail };
-        };
-        let bars;
-        try {
-          bars = loadBars();
-        } catch (err) {
-          return fail("config", String((err as Error).message ?? err));
-        }
-        const remote = remoteOfPrUrl(payload.prUrl);
-        if (!remote) return fail("unknown", "the PR url is not a github.com pull request url");
-        const repo = repoSlug(remote);
-        const local = payload.projectPath?.trim();
-        if (!local) return fail("unknown", "projectPath is required", repo);
-        const rem = yield* Effect.promise(() => remoteOfRepo(local, runCommand));
-        if (!rem.ok) return fail("unknown", `cannot read the origin remote of ${local} (${rem.detail})`, repo);
-        if (repoSlug(rem.remote).toLowerCase() !== repo.toLowerCase()) return fail("unknown", `${local} is ${repoSlug(rem.remote) || "another repo"}, not the PR's repo ${repo}`, repo);
-        const found = resolveBar(bars, remote);
-        if (!found) return fail("unknown", `no bar is known for ${repo}: add it to seats/bars.json`, repo);
-        appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: "bar-resolved", repo, bar: found });
-        const sent = (payload as unknown as { bar?: unknown }).bar;
-        if (sent !== undefined && sent !== found) appendWorkflowLog({ action: "resolve-bar", prUrl: payload.prUrl, outcome: "bar-payload-differs", repo, bar: found, payloadBar: String(sent).slice(0, 20) });
-        return { kind: "ok", bar: found, repo, detail: "" };
-      }),
+      { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, prRemote: Schema.String, localRemote: Schema.String, hasRules: Schema.Boolean, detail: Schema.String }) },
+      Effect.promise(() => resolvePrBar({ prUrl: payload.prUrl, projectPath: payload.projectPath, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (action, outcome, _d, extra) => appendWorkflowLog({ action, prUrl: payload.prUrl, outcome, ...extra }) })),
     );
     if (barRes.kind !== "ok") {
       return yield* finish({ merged: false, outcome: barRes.kind === "config" ? "config-failed" : "bar-unknown", prUrl: payload.prUrl });
     }
-    const bar = barRes.bar as "personal" | "shared";
+    let bar = barRes.bar as "personal" | "shared";
 
     // A definitive block: log it, post `merge-gate/passed` = failure on the PR's current head (when one can be read), return it. A timeout, a closed PR or a hold post nothing.
     // A refusal also says why on the Plane item when the gate knows which one (warn-and-continue): the item stays In Progress while the PR is open, and the comment is how anyone looking at it learns the merge was refused.
@@ -1563,6 +1538,15 @@ workflow(
     );
     const reviewTips = yield* checkTips("check-review-tips");
     if (reviewTips.kind) return yield* blockWith(reviewTips.kind, reviewTips.detail);
+    if (barRes.hasRules) {
+      const recheck = yield* step(
+        "recheck-bar",
+        { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, detail: Schema.String }) },
+        Effect.promise(() => recheckPrBar({ prUrl: payload.prUrl, projectPath: payload.projectPath!.trim(), prRemote: barRes.prRemote, localRemote: barRes.localRemote, repo: barRes.repo, baseSha: String(record.baseSha), headSha: String(record.head), recordBar: record.bar, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (action, outcome, _d, extra) => appendWorkflowLog({ action, prUrl: payload.prUrl, outcome, ...extra }) })),
+      );
+      if (recheck.kind !== "ok") return yield* blockWith(recheck.kind === "incomplete" ? "bar-incomplete" : recheck.kind, recheck.detail);
+      if (recheck.bar === "shared") bar = "shared";
+    }
 
     // The dual-reviewer summary on the PR, before the owner is asked. A comment that cannot be posted blocks. It is acked at once, so the next run's comment-sync check does not count it as unread.
     const posted = yield* step(

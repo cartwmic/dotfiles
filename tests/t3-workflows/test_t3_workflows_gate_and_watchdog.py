@@ -204,6 +204,144 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+GATE_SHARED_PATHS = r"""
+runScenario(async () => {
+""" + GATE_COMMON + r"""
+const PRH = 'https://github.com/cartwmic/cartwmic-homelab-v2/pull/9';
+const GH_URL = 'https://github.com/cartwmic/cartwmic-homelab-v2.git';
+const GT_URL = 'ssh://git@gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2.git';
+const mkHomelab = (url = GH_URL) => { const d = newRepo(); execFileSync('git', ['-C', d, 'remote', 'set-url', 'origin', url], { stdio: 'ignore' }); return d; };
+const ghHomelab = mkHomelab(GH_URL);
+const gtHomelab = mkHomelab(GT_URL);
+const runGate = async (what, files, recOver = {}, extra = {}, ghPatch = {}) => {
+  resetGh(); clearMerges(); asks.length = 0;
+  setGh({ pr: { files }, ...ghPatch });
+  const prUrl = extra.prUrl || PRH;
+  const projectPath = extra.projectPath || ghHomelab;
+  const res = (await runAsync('merge-gate', { project: '/tmp', prUrl, projectPath, changeRecord: writeRecord(recOver), ...extra })).result;
+  return res;
+};
+
+// 1. Protected addition, deletion, mixed, rename-out, rename-in -> all force approve-merge even when caller claims personal.
+script.answer = () => 'hold';
+same((await runGate('hold protected add', [{ filename: 'scripts/media-steward/chat/cmd.py', status: 'added' }], { bar: 'shared' }, { bar: 'personal' })).outcome, 'held:hold', 'protected add held without merge');
+same(asks.map((a) => a.name), ['approve-merge'], 'hold asked approve-merge');
+if (!logRows().some((r) => r.workflow === 'merge-gate' && r.prUrl === PRH && r.action === 'recheck-bar' && r.outcome === 'bar-payload-differs')) fail('missing recheck-bar bar-payload-differs');
+
+script.answer = () => 'merge';
+for (const [label, files] of [
+  ['addition', [{ filename: 'scripts/media-steward/chat/cmd.py', status: 'added' }]],
+  ['deletion', [{ filename: 'k8s/media-steward/bridge.py', status: 'removed' }]],
+  ['mixed', [{ filename: 'k8s/other/app.yaml', status: 'modified' }, { filename: 'k8s/media-steward/primer.txt', status: 'modified' }]],
+  ['rename-out', [{ filename: 'scripts/other/old.py', previous_filename: 'scripts/media-steward/chat/old.py', status: 'renamed' }]],
+  ['rename-in', [{ filename: 'scripts/media-steward/chat/new.py', previous_filename: 'scripts/other/new.py', status: 'renamed' }]],
+]) {
+  const out = await runGate(label, files, { bar: 'shared' }, { bar: 'personal' });
+  same([out.merged, out.outcome], [true, 'merged'], `${label} merges after owner approval`);
+  same(asks.map((a) => a.name), ['approve-merge'], `${label} required approve-merge`);
+}
+
+// 2. Both remotes: GitHub PR with Gitea-mirror origin + multi-page --paginate --slurp API fallback.
+{
+  const out = await runGate(
+    'gitea mirror paginated API',
+    [{ filename: 'k8s/other/app.yaml', status: 'modified' }, { filename: 'k8s/media-steward/primer.txt', status: 'modified' }],
+    { bar: 'shared' },
+    { projectPath: gtHomelab },
+    { filePageSize: 1 },
+  );
+  same([out.merged, out.outcome], [true, 'merged'], 'Gitea-mirror origin + paginated API merges after approve-merge');
+  same(asks.map((a) => a.name), ['approve-merge'], 'Gitea-mirror origin forced approve-merge');
+}
+
+// 2b. Local git diff path (both commits exist in Gitea-mirror repo; GitHub files API fails so local git proof is required).
+{
+  const gitRepo = mkHomelab(GT_URL);
+  const seed = path.join(gitRepo, 'scripts/media-steward/chat/a.py');
+  fs.mkdirSync(path.dirname(seed), { recursive: true });
+  fs.writeFileSync(seed, 'a\n');
+  execFileSync('git', ['-C', gitRepo, 'add', '-A'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', gitRepo, 'commit', '-m', 'seed'], { stdio: 'ignore' });
+  const baseSha = execFileSync('git', ['-C', gitRepo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  fs.mkdirSync(path.join(gitRepo, 'scripts/other'), { recursive: true });
+  execFileSync('git', ['-C', gitRepo, 'mv', 'scripts/media-steward/chat/a.py', 'scripts/other/a.py'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', gitRepo, 'commit', '-m', 'rename out'], { stdio: 'ignore' });
+  const headSha = execFileSync('git', ['-C', gitRepo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  resetGh(); clearMerges(); asks.length = 0;
+  setGh({ failFiles: true, mergeCommit: squashCommit(baseSha), pr: { headRefOid: headSha, baseRefOid: baseSha, body: 'Plane: WORK-12\n' } });
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRH, projectPath: gitRepo, changeRecord: writeRecord({ head: headSha, baseSha, checkin: { state: 'passed', head: headSha, reason: '' }, bar: 'shared' }) })).result;
+  same([out.merged, out.outcome], [true, 'merged'], 'local git path merges after approve-merge');
+  same(asks.map((a) => a.name), ['approve-merge'], 'local git rename-out forced approve-merge');
+  // Non-ancestor local commits fail closed as bar-incomplete.
+  resetGh(); clearMerges(); asks.length = 0;
+  setGh({ failFiles: true, mergeCommit: squashCommit(headSha), pr: { headRefOid: baseSha, baseRefOid: headSha, body: 'Plane: WORK-12\n' } });
+  const badGit = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRH, projectPath: gitRepo, changeRecord: writeRecord({ head: baseSha, baseSha: headSha, checkin: { state: 'passed', head: baseSha, reason: '' }, bar: 'personal' }) })).result;
+  same([badGit.merged, badGit.outcome, asks.length], [false, 'blocked: bar-incomplete', 0], 'non-ancestor local commits block bar-incomplete');
+}
+
+// 3. Routine homelab change -> stays personal, auto-merges without approve-merge.
+{
+  const out = await runGate('routine homelab', [{ filename: 'k8s/other/app.yaml', status: 'modified' }], { bar: 'personal' }, { bar: 'shared' });
+  same([out.merged, out.outcome, asks.length], [true, 'merged', 0], 'routine homelab auto-merges with no owner ask');
+}
+
+// 4. Incomplete evidence stops automatic approval (fail closed).
+for (const [label, want, patch] of [
+  ['changedFiles mismatch', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], changedFiles: 2 } }],
+  ['rename missing previous_filename', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'scripts/other/x.py', status: 'renamed' }] } }],
+  ['baseRefOid mismatch', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], baseRefOid: 'c'.repeat(40) } }],
+  ['files API failure', 'blocked: bar-incomplete', { failFiles: true, pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],
+  ['malformed files JSON', 'blocked: bar-incomplete', { prFilesRaw: '{bad', pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],
+  ['head moved mid-read', 'blocked: head-moved', { moveHeadOnFiles: 'd'.repeat(40), pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],
+]) {
+  resetGh(); clearMerges(); asks.length = 0;
+  setGh(patch);
+  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRH, projectPath: ghHomelab, changeRecord: writeRecord({ bar: 'personal' }) })).result;
+  same([out.merged, out.outcome, asks.length], [false, want, 0], `${label}: fails closed`);
+}
+
+// 5. Stale head (new commit pushed after review) invalidates earlier decision.
+{
+  const out = await runGate('stale head', [{ filename: 'k8s/other/app.yaml' }], { bar: 'personal' }, {}, { pr: { headRefOid: 'd'.repeat(40), files: [{ filename: 'k8s/other/app.yaml' }] } });
+  same([out.merged, out.outcome, asks.length], [false, 'blocked: change-record', 0], 'stale head blocks merge');
+}
+
+// 6. Scope escalation before merge (record.bar === "personal" and missing record.bar === undefined) -> both block scope-escalation.
+for (const [label, recBar] of [['personal record', 'personal'], ['missing record.bar', undefined]]) {
+  const out = await runGate(label, [{ filename: 'k8s/media-steward/primer.txt', status: 'modified' }], { bar: recBar });
+  same([out.merged, out.outcome, asks.length], [false, 'blocked: scope-escalation', 0], `${label} blocks unapproved scope escalation`);
+}
+
+// 7. Already-shared repo (cartwmic/dotfiles) -> stays shared and requires approve-merge.
+{
+  script.answer = () => 'merge';
+  const out = await runGate('dotfiles shared', [{ filename: 'README.md', status: 'modified' }], { bar: 'shared' }, { prUrl: PRXS, projectPath: sharedRepo, bar: 'personal' });
+  same([out.merged, out.outcome], [true, 'merged'], 'dotfiles merges after approve-merge');
+  same(asks.map((a) => a.name), ['approve-merge'], 'dotfiles asks approve-merge');
+}
+
+// 8. workflows.jsonl assertions on resolve-bar and recheck-bar rows.
+{
+  const rows = logRows().filter((r) => r.workflow === 'merge-gate');
+  const resolved = rows.filter((r) => r.action === 'resolve-bar' && r.outcome === 'bar-resolved');
+  if (!resolved.length) fail('no merge-gate resolve-bar rows');
+  for (const r of resolved) {
+    for (const k of ['repo', 'bar', 'base_bar', 'escalated', 'matched_paths', 'phase']) {
+      if (!(k in r)) fail(`resolve-bar row missing ${k}: ${JSON.stringify(r)}`);
+    }
+  }
+  const rechecked = rows.filter((r) => r.action === 'recheck-bar' && r.outcome === 'bar-resolved');
+  if (!rechecked.length) fail('no merge-gate recheck-bar rows');
+  for (const r of rechecked) {
+    for (const k of ['repo', 'bar', 'base_bar', 'escalated', 'matched_paths', 'base_sha', 'head_sha', 'phase', 'outcome']) {
+      if (!(k in r)) fail(`recheck-bar row missing ${k}: ${JSON.stringify(r)}`);
+    }
+  }
+}
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 GATE_STATUS = r"""
 runScenario(async () => {
 """ + GATE_COMMON + r"""
@@ -691,6 +829,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_merge_gate_takes_its_bar_from_the_prs_repo_and_tells_the_coordinator_thread_first(self):
         run_harness("gate-bar", GATE_BAR)
+
+    def test_merge_gate_shared_paths_rechecks_actual_files_both_remotes_incomplete_evidence_and_escalation(self):
+        run_harness("gate-shared-paths", GATE_SHARED_PATHS)
 
     def test_merge_gate_posts_one_status_context_and_a_summary_comment_and_never_deadlocks_a_rerun(self):
         run_harness("gate-status", GATE_STATUS)

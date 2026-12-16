@@ -11,9 +11,22 @@ export interface BarRow {
   remotes: string[];
   bar: "personal" | "shared";
 }
+export interface SharedPathRule {
+  remotes: string[];
+  paths: string[];
+}
 export interface Bars {
   version: number;
   rows: BarRow[];
+  shared_paths: SharedPathRule[];
+}
+export interface BarResolution {
+  bar: "personal" | "shared";
+  baseBar: "personal" | "shared";
+  escalated: boolean;
+  matchedPaths: string[];
+  hasRules: boolean;
+  invalidPath: string;
 }
 export interface BarRunner {
   (bin: string, args: string[], opts: { timeout: number }): Promise<{ code: number | null; stdout: string; stderr: string }>;
@@ -41,7 +54,19 @@ export function loadBars(): Bars {
     }
     if (row.bar !== "personal" && row.bar !== "shared") throw new Error(`rows[${i}].bar must be "personal" or "shared"`);
   });
-  return { version: raw.version, rows: raw.rows.map((r: any) => ({ remotes: r.remotes.map((x: string) => x.trim()), bar: r.bar })) };
+  const sharedPathsRaw = raw.shared_paths === undefined ? [] : raw.shared_paths;
+  if (!Array.isArray(sharedPathsRaw)) throw new Error("bars.json shared_paths must be an array");
+  const shared_paths: SharedPathRule[] = sharedPathsRaw.map((rule: any, i: number) => {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) throw new Error(`shared_paths[${i}] must be an object`);
+    if (!Array.isArray(rule.remotes) || rule.remotes.length === 0 || !rule.remotes.every((r: unknown) => typeof r === "string" && r.trim().length > 0)) {
+      throw new Error(`shared_paths[${i}].remotes must list at least one non-empty remote pattern`);
+    }
+    if (!Array.isArray(rule.paths) || rule.paths.length === 0 || !rule.paths.every((p: unknown) => typeof p === "string" && normalizeRepoPath(p) !== null)) {
+      throw new Error(`shared_paths[${i}].paths must list at least one valid repo path pattern`);
+    }
+    return { remotes: rule.remotes.map((x: string) => x.trim()), paths: rule.paths.map((p: string) => normalizeRepoPath(p)!) };
+  });
+  return { version: raw.version, rows: raw.rows.map((r: any) => ({ remotes: r.remotes.map((x: string) => x.trim()), bar: r.bar })), shared_paths };
 }
 
 // One spelling for every way git writes a remote, so a pattern matches however the clone was made. The same steps, in the same order, as scripts/render-bar-table.py.
@@ -83,10 +108,76 @@ export function repoSlug(remote: string): string {
   return parts.length >= 3 ? parts.slice(-2).join("/") : parts.slice(1).join("/") || parts.join("/");
 }
 
-/** The remote a PR URL (`https://github.com/<owner>/<repo>/pull/<n>`) belongs to, as `github.com/<owner>/<repo>`; "" when it is not one. */
+/** The remote a GitHub or Gitea PR URL belongs to, as `<host>/<owner>/<repo>`; "" when it is not one. */
 export function remoteOfPrUrl(url: string): string {
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/\d+/.exec(String(url ?? ""));
-  return m ? `github.com/${m[1]}/${m[2]}` : "";
+  const s = String(url ?? "").trim();
+  const gh = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/\d+(?:[/?#]|$)/.exec(s);
+  if (gh) return `github.com/${gh[1]}/${gh[2]}`;
+  const gt = /^https:\/\/gitea\.internal\.cartwmic\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pulls\/\d+(?:[/?#]|$)/.exec(s);
+  return gt ? `gitea.internal.cartwmic.com/${gt[1]}/${gt[2]}` : "";
+}
+
+/** Normalizes a repository-relative path; returns null on empty, NUL bytes, root, or `..` traversal. */
+export function normalizeRepoPath(p: string): string | null {
+  if (typeof p !== "string" || p.includes("\0")) return null;
+  const trimmed = p.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!trimmed) return null;
+  const norm = path.posix.normalize(trimmed).replace(/\/+$/, "");
+  if (!norm || norm === "." || norm === ".." || norm.startsWith("../") || norm.startsWith("/")) return null;
+  return norm;
+}
+
+/** Path patterns from `bars.shared_paths` that apply to `remote`. */
+export function sharedPathPatterns(bars: Bars, remote: string): string[] {
+  const norm = normalizeRemote(remote);
+  if (!norm) return [];
+  const out: string[] = [];
+  for (const rule of bars.shared_paths ?? []) {
+    if (rule.remotes.some((pat) => globToRegExp(normalizeRemote(pat)).test(norm))) {
+      for (const pat of rule.paths) {
+        const np = normalizeRepoPath(pat);
+        if (np && !out.includes(np)) out.push(np);
+      }
+    }
+  }
+  return out;
+}
+
+/** Matches a normalized candidate path against an exact path or `dir/**` / `*` glob pattern. */
+export function matchSharedPath(pattern: string, candidate: string): boolean {
+  const pat = normalizeRepoPath(pattern);
+  const cand = normalizeRepoPath(candidate);
+  if (!pat || !cand) return false;
+  if (pat === cand) return true;
+  const reSrc = pat.replace(/\/\*\*$|\/\*\*\/|\*\*|\*|[.+?^${}()|[\]\\]/g, (tok) => {
+    if (tok === "/**") return "(?:/.*)?";
+    if (tok === "/**/") return "/(?:.*/)?";
+    if (tok === "**") return ".*";
+    if (tok === "*") return "[^/]*";
+    return "\\" + tok;
+  });
+  return new RegExp(`^${reSrc}$`).test(cand);
+}
+
+/** Resolves a repo's bar taking `shared_paths` into account. An already-shared repo never escalates; an invalid path sets `invalidPath` so callers fail closed. */
+export function resolveBarWithPaths(bars: Bars, remote: string, paths: readonly string[]): BarResolution | null {
+  const baseBar = resolveBar(bars, remote);
+  if (!baseBar) return null;
+  const patterns = sharedPathPatterns(bars, remote);
+  const hasRules = patterns.length > 0;
+  const matchedPaths: string[] = [];
+  for (const rawPath of paths) {
+    const norm = normalizeRepoPath(rawPath);
+    if (!norm) {
+      return { bar: baseBar, baseBar, escalated: false, matchedPaths: [], hasRules, invalidPath: String(rawPath ?? "") };
+    }
+    if (patterns.some((pat) => matchSharedPath(pat, norm)) && !matchedPaths.includes(norm)) {
+      matchedPaths.push(norm);
+    }
+  }
+  const escalated = baseBar !== "shared" && matchedPaths.length > 0;
+  const bar: "personal" | "shared" = baseBar === "shared" || escalated ? "shared" : "personal";
+  return { bar, baseBar, escalated, matchedPaths, hasRules, invalidPath: "" };
 }
 
 /** `git -C <dir> remote get-url origin`, through the caller's runner. Never throws: a failure comes back as ok:false and a short reason. */

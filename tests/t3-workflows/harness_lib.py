@@ -573,7 +573,10 @@ const save = () => fs.writeFileSync(process.env.GH_FAKE_STATE, JSON.stringify(st
 if (a[0] === 'pr' && a[1] === 'view') {
   if (st.failView) process.exit(1);
   const out = {};
-  for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
+  for (const k of a[a.indexOf('--json') + 1].split(',')) {
+    if (k in st.pr) out[k] = st.pr[k];
+    else if (k === 'changedFiles') out[k] = Array.isArray(st.pr.files) ? st.pr.files.length : 0;
+  }
   // a test can queue the check lists successive reads return (rollupQueue), instead of waiting on a timer to change them
   if ('statusCheckRollup' in out && (st.rollupQueue || []).length) { out.statusCheckRollup = st.rollupQueue.shift(); save(); }
   // the head's check-runs route answers from the summary this read served (lastRollup), so the two views agree
@@ -592,6 +595,16 @@ if (a[0] === 'api') {
     const src = st.lastRollup ?? st.pr.statusCheckRollup;
     const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({ name: String(c.name ?? ''), head_sha: sha, status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null }));
     console.log(JSON.stringify([{ total_count: runs.length, check_runs: runs }])); process.exit(0);
+  }
+  if (!post && /\\/pulls\\/\\d+\\/files(\\?|$)/.test(route)) {
+    if (st.failFiles) process.exit(1);
+    if (st.moveHeadOnFiles) { st.pr.headRefOid = st.moveHeadOnFiles; save(); }
+    if (st.moveBaseOnFiles) { st.pr.baseRefOid = st.moveBaseOnFiles; save(); }
+    if (st.prFilesRaw !== undefined) { console.log(st.prFilesRaw); process.exit(0); }
+    const mapped = (Array.isArray(st.pr.files) ? st.pr.files : []).map((f) => ({ ...(f.filename !== undefined ? { filename: f.filename } : f.path !== undefined ? { filename: f.path } : {}), status: f.status ?? 'modified', ...(f.previous_filename !== undefined ? { previous_filename: f.previous_filename } : {}) }));
+    const ps = st.filePageSize > 0 ? st.filePageSize : 0;
+    const pages = ps ? Array.from({ length: Math.max(1, Math.ceil(mapped.length / ps)) }, (_, i) => mapped.slice(i * ps, (i + 1) * ps)) : [mapped];
+    console.log(JSON.stringify(a.includes('--slurp') ? pages : mapped)); process.exit(0);
   }
   const fields = {};
   a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });
@@ -1148,7 +1161,10 @@ function _runFakeGhInproc(a) {
   if (a[0] === 'pr' && a[1] === 'view') {
     if (st.failView) return { code: 1, stdout: '', stderr: '' };
     const out = {};
-    for (const k of a[a.indexOf('--json') + 1].split(',')) if (k in st.pr) out[k] = st.pr[k];
+    for (const k of a[a.indexOf('--json') + 1].split(',')) {
+      if (k in st.pr) out[k] = st.pr[k];
+      else if (k === 'changedFiles') out[k] = Array.isArray(st.pr.files) ? st.pr.files.length : 0;
+    }
     // same queue as the spawned stand-in above: keep the two in step
     if ('statusCheckRollup' in out && (st.rollupQueue || []).length) { out.statusCheckRollup = st.rollupQueue.shift(); save(); }
     // the head's check-runs route answers from the summary this read served (lastRollup), so the two views agree
@@ -1167,6 +1183,16 @@ function _runFakeGhInproc(a) {
       const src = st.lastRollup ?? st.pr.statusCheckRollup;
       const runs = (Array.isArray(src) ? src : []).filter((c) => c && typeof c === 'object' && !('state' in c) && !('context' in c)).map((c) => ({ name: String(c.name ?? ''), head_sha: sha, status: String(c.status ?? '').toLowerCase(), conclusion: c.conclusion ? String(c.conclusion).toLowerCase() : null, details_url: c.detailsUrl || null }));
       return { code: 0, stdout: JSON.stringify([{ total_count: runs.length, check_runs: runs }]) + '\n', stderr: '' };
+    }
+    if (!post && /\/pulls\/\d+\/files(\?|$)/.test(route)) {
+      if (st.failFiles) return { code: 1, stdout: '', stderr: '' };
+      if (st.moveHeadOnFiles) { st.pr.headRefOid = st.moveHeadOnFiles; save(); }
+      if (st.moveBaseOnFiles) { st.pr.baseRefOid = st.moveBaseOnFiles; save(); }
+      if (st.prFilesRaw !== undefined) return { code: 0, stdout: st.prFilesRaw + '\n', stderr: '' };
+      const mapped = (Array.isArray(st.pr.files) ? st.pr.files : []).map((f) => ({ ...(f.filename !== undefined ? { filename: f.filename } : f.path !== undefined ? { filename: f.path } : {}), status: f.status ?? 'modified', ...(f.previous_filename !== undefined ? { previous_filename: f.previous_filename } : {}) }));
+      const ps = st.filePageSize > 0 ? st.filePageSize : 0;
+      const pages = ps ? Array.from({ length: Math.max(1, Math.ceil(mapped.length / ps)) }, (_, i) => mapped.slice(i * ps, (i + 1) * ps)) : [mapped];
+      return { code: 0, stdout: JSON.stringify(a.includes('--slurp') ? pages : mapped) + '\n', stderr: '' };
     }
     const fields = {};
     a.forEach((x, i) => { if ((x === '-f' || x === '-F') && a[i + 1]) { const [k, ...v] = a[i + 1].split('='); fields[k] = v.join('='); } });

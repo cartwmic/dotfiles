@@ -36,6 +36,7 @@ function rewriteBindings(names) {
 function loadTs(filePath, globals = {}) {
   const js = strip(fs.readFileSync(filePath, 'utf8'))
     .replace(/^import \{([^}]+)\} from "[^"]*\.local\/share\/agent-harness\/([\w\/-]+\.ts)";$/gm, (_m, names, rel) => `const {${rewriteBindings(names)}} = __loadHarnessFile(${JSON.stringify(rel)});`)
+    .replace(/^import \{([^}]+)\} from "(\.\.?\/[^"]+\.ts)";$/gm, (_m, names, rel) => `const {${rewriteBindings(names)}} = __loadRelativeTs(${JSON.stringify(rel)});`)
     .replace(/^import \* as (\w+) from "([^"]+)";$/gm, 'const $1 = require("$2");')
     .replace(/^import \{([^}]+)\} from "([^"]+)";$/gm, (_m, names, mod) => `const {${rewriteBindings(names)}} = require("${mod}");`)
     .replace(/^export function (\w+)/gm, 'const $1 = exports.$1 = function $1')
@@ -47,6 +48,7 @@ function loadTs(filePath, globals = {}) {
   const sandbox = {
     require, module: mod, exports: mod.exports, process, console, Buffer, setTimeout, clearTimeout, Date, RegExp, JSON, Array, Object, String, Number, Boolean, Math,
     __loadHarnessFile: (rel) => loadTs(path.join(HARNESS_DIR, rel), globals),
+    __loadRelativeTs: (rel) => loadTs(path.resolve(path.dirname(filePath), rel), globals),
     ...globals,
   };
   compile(filePath, js).runInContext(vm.createContext(sandbox));

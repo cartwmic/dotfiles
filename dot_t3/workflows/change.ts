@@ -44,7 +44,7 @@ import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/
 import type { SeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, isIntentRefusal, runAgentCheckChurn, runAgentCheckIntent, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { loadBars, remoteOfRepo, repoSlug, resolveBar } from "../../.local/share/agent-harness/seats/load-bars.ts";
+import { checkPriorRunHistory, escalationPrompt, recheckRepoBar, resolveRepoBar } from "../../.local/share/agent-harness/workflow_clients/resolve-bar.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
 import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -1317,6 +1317,7 @@ workflow(
       planeItem: Schema.optionalKey(Schema.String),
       planeReclaim: Schema.optionalKey(Schema.Boolean), // true takes the item from a run that still holds it but is dead (see plane-lifecycle.ts, "Reclaim limits")
       branch: Schema.optionalKey(Schema.String),
+      intendedPaths: Schema.optionalKey(Schema.Array(Schema.String)),
       verifyCommand: Schema.optionalKey(Schema.String),
       verifyTimeoutMs: Schema.optionalKey(Schema.Number), // see resolveVerifyTimeout: default 120000, clamped to 900000, a non-positive or fractional value is `bad-payload`
       notifyThreadId: Schema.optionalKey(Schema.String),
@@ -1353,6 +1354,7 @@ workflow(
     planeItem?: string;
     planeReclaim?: boolean;
     branch?: string;
+    intendedPaths?: readonly string[];
     verifyCommand?: string;
     verifyTimeoutMs?: number;
     notifyThreadId?: string;
@@ -1623,44 +1625,24 @@ workflow(
         return yield* finish({ name: payload.name, outcome, worktreePath, branch, summary });
       });
 
-    // The repo's bar comes from seats/bars.json by the repo's `origin` remote, never from the caller. An unreadable remote or a repo no row names is `bar-unknown`; a missing or malformed
-    // bars.json is `config-failed`. Both end the run before any agent starts. A `bar` still in the payload (an old caller) is ignored; one that differs from the data is logged.
+    // The repo's bar comes from seats/bars.json by `origin` (plus `intendedPaths` when given), never from the caller.
     const barRes = yield* step(
       "resolve-bar",
-      { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, remote: Schema.String, detail: Schema.String }) },
-      Effect.gen(function* () {
-        const t0 = Date.now();
-        const none = (kind: string, detail: string, remote = "", repo = "") => ({ kind, bar: "", repo, remote, detail });
-        let bars;
-        try {
-          bars = loadBars();
-        } catch (err) {
-          appendStageLog(payload.name, "resolve-bar", "config-failed", Date.now() - t0);
-          return none("config", String((err as Error).message ?? err).slice(0, 240));
-        }
-        const rem = yield* Effect.promise(() => remoteOfRepo(repoPath, runCommand));
-        if (!rem.ok) {
-          appendStageLog(payload.name, "resolve-bar", "bar-unknown", Date.now() - t0, { detail: rem.detail });
-          return none("unknown", `cannot read the origin remote of ${repoPath} (${rem.detail})`);
-        }
-        const found = resolveBar(bars, rem.remote);
-        const repo = repoSlug(rem.remote);
-        // Logged without credentials: the slug and the normalised remote, never the URL as git printed it.
-        const remote = repo ? `${repo}` : "";
-        if (!found) {
-          appendStageLog(payload.name, "resolve-bar", "bar-unknown", Date.now() - t0, { repo });
-          return none("unknown", `no bar is known for ${repo || "this repo"}: add it to seats/bars.json`, remote, repo);
-        }
-        appendStageLog(payload.name, "resolve-bar", "bar-resolved", Date.now() - t0, { repo, bar: found });
-        const sent = (payload as unknown as { bar?: unknown }).bar;
-        if (sent !== undefined && sent !== found) appendStageLog(payload.name, "resolve-bar", "bar-payload-differs", undefined, { repo, bar: found, payloadBar: String(sent).slice(0, 20) });
-        return { kind: "ok", bar: found, repo, remote, detail: "" };
-      }),
+      { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, repo: Schema.String, remote: Schema.String, hasRules: Schema.Boolean, detail: Schema.String }) },
+      Effect.promise(() => resolveRepoBar({ repoPath, intendedPaths: payload.intendedPaths, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (s, o, d, e) => appendStageLog(payload.name, s, o, d, e) })),
     );
     if (barRes.kind === "config") return yield* endWith("config-failed", barRes.detail);
+    if (barRes.kind === "incomplete") return yield* endWith("bar-incomplete", barRes.detail);
     if (barRes.kind !== "ok") return yield* endWith("bar-unknown", barRes.detail);
-    const bar = barRes.bar as "personal" | "shared";
-    const barLine = `Bar: ${barRes.repo} = ${bar}`;
+    let bar = barRes.bar as "personal" | "shared";
+    let barLine = `Bar: ${barRes.repo} = ${bar}`;
+    let ownerIntentApproved = false;
+    const recheckBarStep = (stepName: string, shaBase: string, shaHead: string, dir: string) =>
+      step(
+        stepName,
+        { returns: Schema.Struct({ kind: Schema.String, bar: Schema.String, escalated: Schema.Boolean, matchedPaths: Schema.Array(Schema.String), detail: Schema.String }) },
+        Effect.promise(() => recheckRepoBar({ workDir: dir, baseSha: shaBase, headSha: shaHead, repo: barRes.repo, payloadBar: (payload as { bar?: unknown }).bar, run: runCommand, log: (s, o, d, e) => appendStageLog(payload.name, s, o, d, e) })),
+      );
     // One line in each builder brief: report a problem you can work around, then carry on. The run name and stage are filled in so the agent looks nothing up; the log is read later, nobody answers it.
     const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
     const reportLine = (stage: string) =>
@@ -1684,13 +1666,15 @@ workflow(
             intentSha: Schema.String,
             storedIntent: Schema.String,
             approved: Schema.Boolean,
+            priorBar: Schema.String,
+            priorApproved: Schema.Boolean,
             intentOverrideJson: Schema.String,
             intentShartifactId: Schema.String,
           }),
         },
         Effect.gen(function* () {
           const t0 = Date.now();
-          const empty = { ok: true, outcome: "none", detail: "", name: "", path: "", head: "", intentFile: "", intentSha: "", storedIntent: "", approved: false, intentOverrideJson: "", intentShartifactId: "" };
+          const empty = { ok: true, outcome: "none", detail: "", name: "", path: "", head: "", intentFile: "", intentSha: "", storedIntent: "", approved: false, priorBar: "", priorApproved: false, intentOverrideJson: "", intentShartifactId: "" };
           const fail = (outcome: string, detail: string) => {
             appendStageLog(payload.name, "load-prior-record", outcome, Date.now() - t0, { detail: detail.slice(0, 240) });
             return { ...empty, ok: false, outcome, detail };
@@ -1733,43 +1717,9 @@ workflow(
           if (pc.state !== "not-applicable" && s(pc.head).toLowerCase() !== head) return fail("adopt-failed", "priorRecord's check-in covered a different head than the record");
           if (pc.state === "signed-off" && !s(pc.reason).trim()) return fail("adopt-failed", "priorRecord's check-in was signed off with no reason");
           const storedIntent = intentFile ? "" : (s(prior.approvedIntentText) || s(prior.intentText)).trim();
-          // The run's own history, from workflows.jsonl (rows of this run only).
-          let rows: Array<Record<string, any>>;
-          try {
-            rows = fs.readFileSync(workflowLogPath(), "utf8").split("\n").flatMap((l) => {
-              try {
-                const row = JSON.parse(l);
-                return row && row.workflow === "change" && row.run === name ? [row] : [];
-              } catch {
-                return [];
-              }
-            });
-          } catch {
-            return fail("execution-failure", "could not read the prior run history from workflows.jsonl");
-          }
-          const samePath = (p: string) => {
-            try {
-              return fs.realpathSync(p) === priorReal;
-            } catch {
-              return false;
-            }
-          };
-          const resolved = rows.find((r) => r.stage === "resolve-bar" && r.outcome === "bar-resolved");
-          const wrote = rows.find((r) => r.stage === "change-record" && r.outcome === "written" && s(r.head).toLowerCase() === head && samePath(s(r.path)));
-          if (!resolved || resolved.repo !== barRes.repo) return fail("adopt-failed", `run ${name} is not in this repo's history (no resolve-bar row for ${barRes.repo})`);
-          if (bar === "shared" && resolved.bar !== "shared") return fail("adopt-failed", `run ${name} ran on the ${resolved.bar} bar: a shared-bar adopt run does not inherit it`);
-          if (!wrote) return fail("adopt-failed", `workflows.jsonl has no change-record row for run ${name} at head ${head.slice(0, 12)} that names priorRecord`);
-          if (!rows.some((r) => r.stage === "end" && r.outcome === "completed")) return fail("adopt-failed", `run ${name} has no end row with outcome completed`);
-          const approvedBefore = rows.some((r) => (r.stage === "plan-approval" || r.stage === "adopt-approval") && r.outcome === "approved") || wrote.intent_approved_by === "inherited-record";
-          if (bar === "shared" && !approvedBefore) return fail("adopt-failed", `workflows.jsonl has no owner approval for run ${name}`);
-          // Stored inline intent: the digest its run logged must be the digest of the text on the record, or the record was edited.
-          let approved = false;
-          if (intentFile) {
-            approved = true;
-          } else if (storedIntent) {
-            if (s(wrote.intent_sha) !== sha256Text(storedIntent)) return fail("adopt-failed", `the intent stored on priorRecord does not match the digest run ${name} logged (the record was edited)`);
-            approved = true;
-          }
+          const hist = checkPriorRunHistory({ logPath: workflowLogPath(), name, repo: barRes.repo, bar, head, priorReal, hasIntentFile: Boolean(intentFile), storedIntentSha: storedIntent ? sha256Text(storedIntent) : "" });
+          if (!hist.ok) return fail(hist.outcome, hist.detail);
+          const approved = hist.approved;
           const inlineIn = (payload.ownerIntent ?? "").trim();
           const fileIn = (payload.ownerIntentFile ?? "").trim();
           if (intentFile && fileIn && path.resolve(fileIn) !== path.resolve(intentFile)) return fail("plan-mismatch", "ownerIntentFile differs from the vouched file of priorRecord");
@@ -1802,6 +1752,8 @@ workflow(
             intentSha,
             storedIntent,
             approved,
+            priorBar: hist.priorBar,
+            priorApproved: hist.approvedBefore,
             intentOverrideJson: prior.intentOverride ? JSON.stringify(prior.intentOverride) : "",
             intentShartifactId: s(prior.intentShartifactId),
           };
@@ -1857,7 +1809,8 @@ workflow(
     const ownerIntentText: string = lock ? lock.text.trim() : inlineIntent;
     const intentSha: string = lock ? lock.sha : "";
     // #1580: an adopt run on the shared bar reviews a branch against an Owner Intent, so it needs one (inline, or vouched). Checked here, unconditionally, so no path reaches the gate with none.
-    if (isAdopt && bar === "shared" && !ownerIntentText) return yield* endWith("bad-payload", "An adopt run on the shared bar needs an Owner Intent: pass ownerIntent or a vouched ownerIntentFile, or an earlier record (priorRecord) that carries one.");
+    const ADOPT_SHARED_INTENT_ERR = "An adopt run on the shared bar needs an Owner Intent: pass ownerIntent or a vouched ownerIntentFile, or an earlier record (priorRecord) that carries one.";
+    if (isAdopt && bar === "shared" && !ownerIntentText) return yield* endWith("bad-payload", ADOPT_SHARED_INTENT_ERR);
     // Check the immutable command after inherited review and intent checks. A missing
     // command cannot be repaired by a builder, so refuse before claiming work or starting agents.
     const verifyCommand = payload.verifyCommand;
@@ -1969,6 +1922,16 @@ workflow(
       : null;
     if (adoptPre && !adoptPre.ok) return yield* endWith(adoptPre.outcome, adoptPre.detail);
     if (adoptPre) adoptHead = adoptPre.pinnedHead;
+    if (adoptPre && barRes.hasRules) {
+      const re = yield* recheckBarStep("recheck-bar", adoptPre.baseSha, adoptPre.pinnedHead, adoptPre.workDir);
+      if (re.kind !== "ok") return yield* endWith("bar-incomplete", re.detail, adoptPre.workDir, payload.adoptBranch?.trim() ?? "");
+      if (re.escalated) {
+        bar = "shared";
+        barLine = `Bar: ${barRes.repo} = shared`;
+        if (!ownerIntentText) return yield* endWith("bad-payload", ADOPT_SHARED_INTENT_ERR);
+        if (adoptInherited && (priorInh!.priorBar !== "shared" || !priorInh!.priorApproved)) return yield* endWith("adopt-failed", `run ${priorInh!.name} ran on the ${priorInh!.priorBar || "unknown"} bar without shared approval: a shared-bar adopt run does not inherit it`);
+      }
+    }
     // Every shartifact this run watches, in order: the caller's own, then the intent review and the closeout this run publishes (a caller's id is never overwritten). A run with no caller
     // `commentSync` still checks the artifacts it published. The array is rebuilt the same way on a replay, because the ids come back from journaled steps.
     const csPr = payload.commentSync?.pr?.trim() ?? "";
@@ -2672,6 +2635,7 @@ workflow(
             return { ok: true };
           }),
         );
+        ownerIntentApproved = true;
       }
       break;
     }
@@ -3207,6 +3171,28 @@ workflow(
         return yield* endWith("review-failed", "The repair changed only files that verify had already left in the worktree: there was no real change to commit.", workDir, wt.branch);
       }
       head = committed.head;
+      if (!isAdopt && barRes.hasRules) {
+        const re = yield* recheckBarStep(`recheck-bar${sfx}`, baseSha, head, workDir);
+        if (re.kind !== "ok") return yield* endWith("bar-incomplete", re.detail, workDir, wt.branch);
+        if (re.escalated) {
+          bar = "shared";
+          barLine = `Bar: ${barRes.repo} = shared`;
+          if (!ownerIntentApproved) {
+            const opt = yield* askOwner("approve-plan", escalationPrompt(payload.name, re.matchedPaths, artifact.url, artifact.path), owner);
+            const choice = Option.isSome(opt) ? String(opt.value.choice ?? "") : "timeout";
+            yield* step(`log-escalation-approval${sfx}`, { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {
+              appendStageLog(payload.name, "plan-approval", choice === "approve" ? "approved" : `rejected:${choice}`, undefined, { escalated: true, matched_paths: re.matchedPaths });
+              return { ok: true };
+            }));
+            if (choice !== "approve") return yield* endWith(`rejected:${choice}`, "Scope escalation to shared bar not approved by owner.", workDir, wt.branch);
+            if (vouchFile) {
+              const again = yield* vouchRecheck("vouch-recheck-escalation");
+              if (!again.ok) return yield* endWith("vouch-failed", again.detail, workDir, wt.branch);
+            }
+            ownerIntentApproved = true;
+          }
+        }
+      }
 
       // Capture once per check-in. The check-in reads the output and verify-change gates on the same result.
       const suiteInput = { workDir, head, base: baseSha, timeoutMs: verifyTimeoutMs, runId: t3RunId ?? "", stage: "capture-proof" + sfx + reSfx };
@@ -4002,6 +3988,7 @@ workflow(
             schema: 1,
             name: payload.name,
             outcome: "completed",
+            bar,
             head,
             workflowId: t3RunId,
             tree,
