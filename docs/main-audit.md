@@ -1,17 +1,20 @@
 # Main audit
 
-`scripts/main-audit.py` checks every first-parent update on `main` against the merge gate's
-records. It is read-only and makes no model calls. It writes only private local evidence. It is
-not scheduled and nothing runs it automatically.
+`scripts/main-audit.py` has three commands. `collect` and `check` check every first-parent update on
+`main` against the merge gate's records. `live-hash` reports when the files on this host drift from
+`origin/main`, and a systemd user timer runs `live-hash` once a day (see [live-hash](#live-hash)). All three
+are read-only and make no model calls. They write only private local evidence (and `live-hash`
+fetches the remote-tracking ref). Nothing else runs this script.
 
 ## Commands
 
 ```
 python3 scripts/main-audit.py collect --repo OWNER/NAME --base <sha> --tip <sha> --out <snapdir>
 python3 scripts/main-audit.py check --snapshot <snapdir> --producer-id <github-user-id> [--log-root <dir>]
+python3 scripts/main-audit.py live-hash [--ref origin/main] [--repo ~/.local/share/chezmoi] [--home ~] [--config FILE] [--no-fetch] [--log-root DIR]
 ```
 
-- `collect` is the only part that reads the network. It takes a bare clone, GitHub GETs,
+- `collect` is the only part that reads the GitHub API. It takes a bare clone, GitHub GETs,
   `t3 workflow list` and `show` reads, and byte copies of the journal and the waiver source.
   It writes `manifest.json` last. An interrupted collect leaves no manifest.
 - `check` reads only the snapshot and the local Git clone. It contacts nothing.
@@ -28,6 +31,129 @@ Environment for `collect`:
 | `MAIN_AUDIT_JOURNAL` | Gate journal path. Default `$XDG_STATE_HOME/agent-ops/workflows.jsonl`. |
 | `MAIN_AUDIT_RECORDS_DIR` | Colon-separated directories of local change records (`*.json`). When several directories are supplied, snapshot filenames include the directory index. |
 | `MAIN_AUDIT_WAIVER_SOURCE` | Waiver merge-audit file. Unset means the source is absent. |
+
+## live-hash
+
+`python3 scripts/main-audit.py live-hash` checks the files on this host against `origin/main`. A
+*target* is a file chezmoi installs into the home folder. The *live* copy is the file there now. The
+*expected* copy is what chezmoi would write from a clean export of `origin/main`.
+
+What it does, in order:
+
+1. Fetches `origin/main` (`git fetch origin main`, the remote-tracking ref only; `--no-fetch` skips
+   this). Its branches, index and working tree are never touched.
+2. Exports that commit into a temporary folder. Every archive external's URL is replaced by a local
+   `.tar.gz` that holds one empty file per `include` pattern (`**` becomes `f`, `*` becomes `x`), under the
+   table's `stripComponents`. So no network is used, and the file that names the externals still renders.
+   Externals are not compared (step 3 leaves them out).
+3. Asks chezmoi for every target (`managed`, then `dump`) with a copy of the chezmoi config whose
+   `hooks` block is removed. The config is converted by chezmoi itself. A read never runs a hook.
+   Every chezmoi call runs with `HOME` set to `--home`, the XDG folders unset and a closed proxy, so
+   `.chezmoi.homeDir`, `stat` and `glob` read the home under test and nothing reaches the network.
+4. Hashes each live target and compares it with the expected copy. A file is compared by the
+   sha256 of its bytes and its executable bit. A symlink is compared by the sha256 of its target.
+   A live file that is not a target gives no finding.
+
+Findings, one line each: `differs` (content or executable bit), `missing` (no live copy) and
+`type-changed` (a file where a link should be, a link where a file should be, or a folder). Then a
+line per unreadable target and per skipped template, then the summary `checked N, drift M, ref <sha>`.
+
+Flags: `--ref` (default `origin/main`), `--repo` (default `~/.local/share/chezmoi`), `--home`
+(default `~`), `--config` (default the first of `~/.config/chezmoi/chezmoi.{yaml,yml,toml,json}`),
+`--no-fetch`, `--log-root` (default `~/.local/state/main-audit`). `--home` and `--config` exist for
+tests and for another home; the timer uses the defaults.
+
+**Exit codes**, in the same order as `check`:
+
+| Exit | Meaning |
+|---|---|
+| 0 | No drift, every target was read, and every skipped template is in the expected skipped list below. |
+| 1 | Any drift. Drift takes precedence: a run that also skipped or could not read something still exits 1. |
+| 2 | Nothing drifted, but the run could not finish, a target was unreadable, or a skipped template is not in the expected list. Never a clean 0 when incomplete. |
+| 3 | Usage error. Nothing is logged. |
+
+**Owner ruling #6299** (2026-12-16, design-principles §13), quoted in full on the exit rule:
+
+> exit 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json, codex-seat-manifest.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target still exits 2, any drift still exits 1, and every run logs skipped_count and skipped_paths.
+
+The log's count key is `skipped_count` and the paths key is `skipped_paths`. A clean omarchy home skips exactly the three reviewed templates, so it exits 0.
+
+**What is not compared (skipped or left out):**
+
+- `modify_` and `create_` targets. Their content is computed from the live file at apply time, so the
+  live copy is not a fixed copy of `origin/main` by design.
+- Run scripts, externals and directories. They are outside the check.
+- Encrypted sources (`encrypted_`). Dumping them would run age or gpg.
+- Templates that could run a command, reach a secret store or read something other than local files.
+  The check renders a template only if every identifier in its actions is on a read-only list (`SAFE`
+  in the script: Go's keywords and builtins, plus the sprig and chezmoi functions the repo uses). Any
+  other name, such as `output`, `onepassword*`, `pass*`, `decrypt` or a new function, skips the
+  template. A `template` or `includeTemplate` whose name is not a literal, or names nothing readable,
+  also skips it (it fails closed). A skipped template is never rendered, so nothing runs.
+- A binary file: its contents are read with `chezmoi cat`, not from the JSON dump.
+
+**Expected skipped list**:
+
+| Target (on this host) | Why it is skipped |
+|---|---|
+| `~/.pi/agent/models.json` | Calls `env` and `output` (a command and an environment read). |
+| `~/.pi/agent/pi-sub-bar-settings.json` | Calls `output` (a command). |
+| `~/.local/share/agent-harness/codex-seat-manifest.json` | Calls `includeTemplate` with a variable name, so it fails closed. |
+
+Count: 3. These are the only skipped targets on a home built from this commit (a scratch run with `--home` on an
+empty folder lists exactly these three). The set is `EXPECTED_SKIPPED` in `scripts/main-audit.py`, and the
+script's keys are the home-relative names. Owner ruling #6299 (design-principles §13): a run
+whose only skipped targets are these three exits 0 when nothing drifted and nothing was unreadable. Any other
+skipped template exits 2 and logs `error.stage` `skipped`. A skipped target that is not in this table means
+the skip rule is hiding more than expected: change course (see the measures). `test_live_hash_pure.py` checks
+that the repo's skipped templates are exactly these three; `test_live_hash_journey.py` checks their destination
+names and that a run whose only skips are these three exits 0.
+
+**Empty templates.** A template that renders nothing (and has no `empty_` in its name) is listed by
+`managed` but omitted from `dump`. The check reads it with `chezmoi cat`: exit 0 and no bytes means the
+target is absent, because chezmoi would remove it. This was proven on chezmoi 2.74.1 (the version on
+the machine where it was built). The journey test checks it on the installed chezmoi and fails loudly if
+a future version changes it.
+
+**Log.** Every run that gets past the arguments appends one line to `<log-root>/live-hash.jsonl`
+(mode 0700 folder). The keys are `ts`, `ref` (the sha, or `null` when the ref did not resolve),
+`checked`, `drift`, `exit`, `duration_ms`, `unreadable` and `unreadable_paths` (`{path, reason}`),
+`skipped_count` and `skipped_paths`. `skipped_count` is the count of skipped templates, reviewed ones included, and
+`skipped_paths` lists each one in full. `error` is `null` when the run finished, every target was read, and
+every skipped template is in the expected list above. Otherwise it is `{stage, detail}`, set on every exit 2
+and on any exit 1 that also had unreadable targets or a skipped template outside the expected list. Stages:
+`fetch`, `ref` (the detail names the ref asked for), `export`,
+`config` (the detail names the path), `chezmoi-missing`, `managed`, `select-empty`, `dump`, and the
+pure stages `unreadable`, `skipped` (a template outside the expected list) and `empty-expected`. `internal` is an unexpected Python error: the
+run still exits 2 (never Python's 1, which reads as drift), logs `internal`, and prints the traceback to
+stderr, which the journal keeps. A command that runs longer than 240 s fails its stage, so the run logs
+it before systemd's 300 s start limit kills the unit. If the log folder cannot be written, the run prints
+`live-hash: log:` to stderr and exits 2.
+Details are capped at 200 characters and never hold file contents or rendered output. Paths only, no
+contents.
+
+**Reading a failed run.** Read the last line of `~/.local/state/main-audit/live-hash.jsonl`, or run
+`journalctl --user -u main-audit`. The `error.stage` names the step that failed.
+
+**Timer and host.** `main-audit.timer` runs `main-audit.service` daily at 09:00 UTC. The service runs
+`/usr/bin/python3 -I ~/.local/share/chezmoi/scripts/main-audit.py live-hash`. A failed run (exit 1 or 2)
+fails the unit, so `systemctl --user --failed` shows it. Nothing messages anyone: drift is read, not
+alerted. It is installed only on personal Linux (`mainAudit.enabled`, default on there). The loader
+(`run_onchange_after_97_main_audit_systemd.sh.tmpl`) enables the timer only when the `main-audit` row of
+`schedule-approvals.yaml` is enabled and lists this host. Applying the change does not run the check:
+the timer starts the first run.
+
+**Way back.** Set `enabled: false` on the `main-audit` row and run `dotfiles-apply` (the loader stops
+the timer), or revert the merge commit.
+
+**Measures.** Log line above. Change course on: a run over 60 s; a `drift` count that names a file
+chezmoi itself rewrites at apply time (a false alarm); exit 2 on two days in a row; a `skipped_paths`
+entry not in the expected table above.
+
+**Tests.** `tests/main-audit/test_live_hash_pure.py` runs the comparison, selection, skip rule,
+dump-entry and exit rules on fixed tables with no mocks. `tests/main-audit/test_live_hash_journey.py` runs
+the real command on a scratch git repo and a scratch home. It skips, and says so, where chezmoi is not
+installed.
 
 ## Exit codes
 
@@ -112,5 +238,7 @@ Incomplete reads, truncated output and unreadable sources are never a clean resu
 
 ## Undo
 
-Revert the commit that added the script and this page: `git revert <merge-sha>` through the
-merge gate. Nothing is scheduled, so nothing else needs disabling.
+Two ways back. To stop the daily timer, set `enabled: false` on the `main-audit` row in
+`dot_config/private_agent-harness/schedule-approvals.yaml` and run `dotfiles-apply` (the loader then
+disables the timer). To remove the change, revert the commit that added the script and this page:
+`git revert <merge-sha>` through the merge gate.

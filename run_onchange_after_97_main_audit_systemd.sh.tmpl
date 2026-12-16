@@ -1,0 +1,72 @@
+{{- /* main-audit on/off (the same logic is in .chezmoiignore; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
+Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
+{{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
+{{- $mainAudit := $mainAuditDefault -}}
+{{- $mainAuditSet := printf "%v" (dig "mainAudit" "enabled" "" .) -}}
+{{- if ne $mainAuditSet "" -}}
+{{-   if not (has $mainAuditSet (list "true" "false")) -}}
+{{-     fail (printf "mainAudit.enabled must be true or false, got %q" $mainAuditSet) -}}
+{{-   end -}}
+{{-   if and (eq $mainAuditSet "true") (not $mainAuditDefault) -}}
+{{-     fail "mainAudit.enabled can only be true on the personal profile on Linux: the timer runs the live-hash check on this host's own home" -}}
+{{-   end -}}
+{{-   $mainAudit = eq $mainAuditSet "true" -}}
+{{- end -}}
+{{- $run := false -}}
+{{- if $mainAudit -}}
+{{-   $rows := include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml -}}
+{{-   if not (hasKey $rows.schedules "main-audit") -}}
+{{-     fail "schedule-approvals.yaml has no main-audit row" -}}
+{{-   end -}}
+{{-   $row := index $rows.schedules "main-audit" -}}
+{{-   $run = and $row.enabled (has $.chezmoi.hostname $row.hosts) -}}
+{{- end -}}
+#!/bin/sh
+# Load, reload or unload the main-audit timer (main-audit.timer) when its units or its settings change. Linux only, and only while chezmoi data
+# mainAudit.enabled is true (default: personal profile on Linux) or the units are still installed (.chezmoiignore). The timer runs the read-only
+# live-hash drift check once a day; this script never runs the check itself, so apply does not wait on it.
+# service: {{ include "dot_config/systemd/user/main-audit.service.tmpl" | sha256sum }}
+# timer: {{ include "dot_config/systemd/user/main-audit.timer" | sha256sum }}
+# setting: {{ $mainAudit }}
+# run: {{ $run }}
+#
+# Fails (and so fails the apply) when systemd does not end up with the timer active: chezmoi records a run_onchange script only when it succeeds,
+# so the next apply tries again. A host with no systemd user manager has nothing to load into: a notice and a clean exit.
+set -eu
+log() { printf '[main_audit_systemd] %s: %s\n' "$1" "$2"; }
+
+[ "$(uname -s)" = Linux ] || exit 0
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  log INFO "no systemd user manager here; main-audit.timer not loaded"
+  exit 0
+fi
+dir="$HOME/.config/systemd/user"
+{{- if $mainAudit }}
+{{-   if $run }}
+if [ ! -f "$dir/main-audit.service" ] || [ ! -f "$dir/main-audit.timer" ]; then
+  log ERROR "$dir/main-audit.service or main-audit.timer is not installed; apply them too, then apply again"
+  exit 1
+fi
+mkdir -p "$HOME/.local/state/main-audit"
+systemctl --user daemon-reload
+systemctl --user enable main-audit.timer >/dev/null 2>&1 || { log ERROR "could not enable main-audit.timer"; exit 1; }
+systemctl --user restart main-audit.timer || { log ERROR "could not start main-audit.timer; see: journalctl --user -u main-audit.timer"; exit 1; }
+systemctl --user is-active --quiet main-audit.timer || { log ERROR "main-audit.timer is not active after the restart"; exit 1; }
+log INFO "loaded main-audit.timer (daily 09:00 UTC; journalctl --user -u main-audit)"
+{{-   else }}
+# The main-audit row is disabled or names another host: the timer stays stopped, its units stay inert.
+systemctl --user disable --now main-audit.timer >/dev/null 2>&1 || :
+log INFO "main-audit row is not enabled on this host: main-audit.timer is stopped"
+{{-   end }}
+{{- else }}
+# mainAudit.enabled is false: .chezmoiignore leaves the units alone, so this script stops the timer, then removes both units.
+# The log in ~/.local/state/main-audit is data and stays. A failed stop fails the apply and keeps the units, so the next apply runs this again.
+systemctl --user disable --now main-audit.timer >/dev/null 2>&1 || :
+if systemctl --user is-active --quiet main-audit.timer; then
+  log ERROR "could not stop main-audit.timer; try: systemctl --user disable --now main-audit.timer, then chezmoi apply again"
+  exit 1
+fi
+rm -f "$dir/main-audit.service" "$dir/main-audit.timer"
+systemctl --user daemon-reload
+log INFO "mainAudit.enabled is false: main-audit.timer is stopped and its units removed"
+{{- end }}
