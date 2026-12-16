@@ -67,16 +67,10 @@ tests and for another home; the timer uses the defaults.
 
 | Exit | Meaning |
 |---|---|
-| 0 | No drift, every target was read, and every skipped template is in the expected skipped list below. |
+| 0 | No drift, and every target was read and none was skipped. |
 | 1 | Any drift. Drift takes precedence: a run that also skipped or could not read something still exits 1. |
-| 2 | Nothing drifted, but the run could not finish, a target was unreadable, or a skipped template is not in the expected list. Never a clean 0 when incomplete. |
+| 2 | Nothing drifted, but the run could not finish, or a target was unreadable or skipped. Never a clean 0 when incomplete. |
 | 3 | Usage error. Nothing is logged. |
-
-**Owner ruling #6299** (2026-12-16, design-principles §13), quoted in full on the exit rule:
-
-> live-hash exits 0 when the findings are empty and every skipped target is in the reviewed set {models.json, pi-sub-bar-settings.json, codex-seat-manifest.json} (skipped <= EXPECTED_SKIPPED). Any other skipped target exits 2; any drift exits 1; every run logs skipped_count and skipped_paths.
-
-The log's count key is `skipped` (the count) and `skipped_paths` (the paths). A clean omarchy home skips exactly the three reviewed templates, so it exits 0.
 
 **What is not compared (skipped or left out):**
 
@@ -100,14 +94,9 @@ The log's count key is `skipped` (the count) and `skipped_paths` (the paths). A 
 | `~/.pi/agent/pi-sub-bar-settings.json` | Calls `output` (a command). |
 | `~/.local/share/agent-harness/codex-seat-manifest.json` | Calls `includeTemplate` with a variable name, so it fails closed. |
 
-Count: 3. These are the only skipped targets on a home built from this commit (a scratch run with `--home` on an
-empty folder lists exactly these three). The set is `EXPECTED_SKIPPED` in `scripts/main-audit.py`, and the
-script's keys are the home-relative names. Owner ruling #6299 (design-principles §13): a run
-whose only skipped targets are these three exits 0 when nothing drifted and nothing was unreadable. Any other
-skipped template exits 2 and logs `error.stage` `skipped`. A skipped target that is not in this table means
-the skip rule is hiding more than expected: change course (see the measures). `test_live_hash_pure.py` checks
-that the repo's skipped templates are exactly these three; `test_live_hash_journey.py` checks their destination
-names and that a run whose only skips are these three exits 0.
+Count: 3. Checked by `tests/main-audit/test_live_hash_pure.py` over the repo's templates at this commit. It
+is not yet a full run on a scratch home; that is in the PR's proof. A skipped run exits 2 when nothing drifted, and 1 when something did. A skipped target that is
+not in this table means the skip rule is hiding more than expected: change course (see the measures).
 
 **Empty templates.** A template that renders nothing (and has no `empty_` in its name) is listed by
 `managed` but omitted from `dump`. The check reads it with `chezmoi cat`: exit 0 and no bytes means the
@@ -118,13 +107,11 @@ a future version changes it.
 **Log.** Every run that gets past the arguments appends one line to `<log-root>/live-hash.jsonl`
 (mode 0700 folder). The keys are `ts`, `ref` (the sha, or `null` when the ref did not resolve),
 `checked`, `drift`, `exit`, `duration_ms`, `unreadable` and `unreadable_paths` (`{path, reason}`),
-`skipped` and `skipped_paths`. `skipped` is the count of skipped templates, reviewed ones included, and
-`skipped_paths` lists each one in full. `error` is `null` when the run finished, every target was read, and
-every skipped template is in the expected list above. Otherwise it is `{stage, detail}`, set on every exit 2
-and on any exit 1 that also had unreadable targets or a skipped template outside the expected list. Stages:
-`fetch`, `ref` (the detail names the ref asked for), `export`,
+`skipped` and `skipped_paths`, and `error`. `error` is `null` when every target was read and the
+run finished. Otherwise it is `{stage, detail}`, set on every exit 2 and on any exit 1 that also had
+unreadable or skipped targets. Stages: `fetch`, `ref` (the detail names the ref asked for), `export`,
 `config` (the detail names the path), `chezmoi-missing`, `managed`, `select-empty`, `dump`, and the
-pure stages `unreadable`, `skipped` (a template outside the expected list) and `empty-expected`. `internal` is an unexpected Python error: the
+pure stages `unreadable`, `skipped` and `empty-expected`. `internal` is an unexpected Python error: the
 run still exits 2 (never Python's 1, which reads as drift), logs `internal`, and prints the traceback to
 stderr, which the journal keeps. A command that runs longer than 240 s fails its stage, so the run logs
 it before systemd's 300 s start limit kills the unit. If the log folder cannot be written, the run prints
