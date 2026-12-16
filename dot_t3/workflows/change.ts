@@ -1336,6 +1336,7 @@ workflow(
       slices: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.String, goal: Schema.String }))),
       adoptBranch: Schema.optionalKey(Schema.String), // #1580: adopt this existing local branch (no plan, no build; the same reviews and record for its head)
       priorRecord: Schema.optionalKey(Schema.String), // an earlier completed change record whose approved intent an adopt run inherits
+      liveRequirements: Schema.optionalKey(Schema.Unknown), // required list of strings, checked at start; optional here so a missing value is refused with a readable message
     }),
     returns: Schema.Struct({
       name: Schema.String,
@@ -1370,6 +1371,7 @@ workflow(
     slices?: SliceSpec[];
     adoptBranch?: string;
     priorRecord?: string;
+    liveRequirements?: unknown;
   }, run?: { id: string }) {
     const repoPath = payload.projectPath || payload.project;
     // #1580: an adopt run starts from an existing branch and skips explore, plan, plan review and build. A payload without the adopt keys is a normal run, unchanged.
@@ -1549,6 +1551,15 @@ workflow(
       });
     }
 
+    // `liveRequirements` is required: a missing, null, non-list or non-string value is refused before any agent starts or Plane moves.
+    if (!Array.isArray(payload.liveRequirements) || !payload.liveRequirements.every((s: unknown) => typeof s === "string")) {
+      yield* step("log-bad-live-requirements", { returns: Schema.Struct({ ok: Schema.Boolean }) }, Effect.gen(function* () {
+        appendStageLog(payload.name, "end", "bad-payload", undefined, { detail: "liveRequirements is not a list of strings" });
+        return { ok: true };
+      }));
+      return yield* finish({ name: payload.name, outcome: "bad-payload", worktreePath: "", branch: "", summary: "liveRequirements is required: pass [] when nothing must be checked live after deploy, or a list of strings naming what must be" });
+    }
+    const liveRequirements = payload.liveRequirements as string[];
     // The verify timeout is checked before any agent starts. An invalid value fails closed: guessing a default would hide the caller's mistake.
     const adoptError = adoptPayloadError(payload);
     if (adoptError) {
@@ -4308,7 +4319,7 @@ workflow(
       }
       const written = yield* step(
         "write-change-record",
-        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
+        { returns: Schema.Struct({ ok: Schema.Boolean, path: Schema.String, detail: Schema.String, tree: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String), baseSha: Schema.optionalKey(Schema.String), liveRequirements: Schema.optionalKey(Schema.Array(Schema.String)), executionFailed: Schema.optionalKey(Schema.Boolean) }) },
         Effect.gen(function* () {
           const refusePins = (reason: string) => {
             appendStageLog(payload.name, "change-record", "refused", undefined, { reason: reason.slice(0, 300) });
@@ -4393,6 +4404,7 @@ workflow(
             closeoutOverride,
             intentShartifactId: artifact.id,
             planeItem: planeItem || null,
+            liveRequirements,
             usage: foldUsage([...usageLedger.values()]),
             utc: new Date().toISOString(),
           };
@@ -4422,7 +4434,7 @@ workflow(
               intent_sha: inlineIntentSha,
               ...(isAdopt ? { intent_approved_by: adoptIntentApprovedBy } : {}),
             });
-            return { ok: true, path: file, detail: "written", tree };
+            return { ok: true, path: file, detail: "written", tree, head, baseSha, liveRequirements };
           } catch (err) {
             appendStageLog(payload.name, "change-record", "failed");
             return { ok: false, path: "", detail: String(err).slice(0, 200) };
