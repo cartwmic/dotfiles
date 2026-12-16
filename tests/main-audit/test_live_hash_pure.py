@@ -194,23 +194,44 @@ class ResolveOmitted(unittest.TestCase):
 
 class LiveHashExit(unittest.TestCase):
     E = {".a": F}
+    REVIEWED = sorted(ma.EXPECTED_SKIPPED)   # home-relative names, as live_hash_run passes them
 
     def test_table(self):
         drift = [("differs", ".a")]
+        reviewed = self.REVIEWED
         cases = [
             ("empty expected", {}, [], [], [], (2, "empty-expected")),
             ("no drift plus unreadable", self.E, [], ["/h/.a"], [], (2, "unreadable")),
-            ("no drift, one skipped", self.E, [], [], ["/h/.cmd"], (2, "skipped")),
+            ("no drift, one unreviewed skipped", self.E, [], [], [".cmd"], (2, "skipped")),
             ("drift plus unreadable", self.E, drift, ["/h/.a"], [], (1, "unreadable")),
-            ("drift plus skipped", self.E, drift, [], ["/h/.cmd"], (1, "skipped")),
+            ("drift plus unreviewed skipped", self.E, drift, [], [".cmd"], (1, "skipped")),
             ("drift only", self.E, drift, [], [], (1, None)),
             ("nothing", self.E, [], [], [], (0, None)),
+            # The owner ruling: skipped <= EXPECTED_SKIPPED exits 0 when nothing drifted or failed.
+            ("exactly the expected set", self.E, [], [], reviewed, (0, None)),
+            ("a subset of the expected set", self.E, [], [], reviewed[:1], (0, None)),
+            ("expected set plus one extra", self.E, [], [], reviewed + [".cmd"], (2, "skipped")),
+            ("expected set plus drift", self.E, drift, [], reviewed, (1, None)),
+            ("expected set plus drift and an extra skip", self.E, drift, [], reviewed + [".cmd"], (1, "skipped")),
+            ("expected set plus unreadable", self.E, [], ["/h/.a"], reviewed, (2, "unreadable")),
         ]
         for name, expected, findings, unreadable, skipped, want in cases:
             with self.subTest(name):
                 code, error = ma.live_hash_exit(expected, findings, unreadable, skipped)
                 self.assertEqual(code, want[0])
                 self.assertEqual(None if error is None else error["stage"], want[1])
+
+    def test_expected_set_is_the_three_reviewed_targets(self):
+        self.assertEqual(ma.EXPECTED_SKIPPED, frozenset({
+            ".pi/agent/models.json", ".pi/agent/pi-sub-bar-settings.json",
+            ".local/share/agent-harness/codex-seat-manifest.json"}))
+
+
+class HomeKey(unittest.TestCase):
+    def test_table(self):
+        self.assertEqual(ma.home_key("/h/.pi/agent/models.json", "/h"), ".pi/agent/models.json")
+        self.assertEqual(ma.home_key("/h/.a", "/h/"), ".a")
+        self.assertEqual(ma.home_key("/elsewhere/.a", "/h"), "../elsewhere/.a")
 
 
 class AttrPrefixes(unittest.TestCase):

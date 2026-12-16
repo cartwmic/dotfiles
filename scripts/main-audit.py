@@ -1290,6 +1290,19 @@ dig uniq sortAlpha until untilStep seq mustHas add sub mul div mod max min round
 semver semverCompare kindIs kindOf typeOf typeIs deepEqual
 append prepend pick omit toPrettyJson regexFindAll
 """.split())
+# Templates the check does not render because each calls a command or a secret store, or fails closed
+# (docs/main-audit.md, "Expected skipped list"). Owner ruling #6299 (design-principles §13): a run
+# whose only skipped targets are these exits 0. Any other skipped target exits 2. Keys are home-relative paths.
+EXPECTED_SKIPPED = frozenset({
+    ".pi/agent/models.json",
+    ".pi/agent/pi-sub-bar-settings.json",
+    ".local/share/agent-harness/codex-seat-manifest.json",
+})
+
+
+def home_key(path, home):
+    """Home-relative, slash-separated name of a target path."""
+    return os.path.relpath(path, home).replace(os.sep, "/")
 
 
 def attr_prefixes(basename):
@@ -1430,14 +1443,16 @@ def compare_targets(expected, live):
 
 
 def live_hash_exit(expected, findings, unreadable, skipped):
-    """Same order as `check`: any drift is 1; otherwise 2 when nothing was expected or any target was
-    unreadable or skipped; otherwise 0. `error` is None only when every target was read."""
+    """Same order as `check`: any drift is 1; otherwise 2 when nothing was expected, any target was unreadable,
+    or a skipped template is outside EXPECTED_SKIPPED; otherwise 0. `skipped` holds home-relative names.
+    A skip inside EXPECTED_SKIPPED is reviewed and is not an error, so `error` is None for it."""
+    unreviewed = sorted(set(skipped) - EXPECTED_SKIPPED)
     if not expected:
         error = {"stage": "empty-expected", "detail": "chezmoi expected no targets"}
     elif unreadable:
         error = {"stage": "unreadable", "detail": f"{len(unreadable)} target(s) unreadable"}
-    elif skipped:
-        error = {"stage": "skipped", "detail": f"{len(skipped)} template(s) skipped"}
+    elif unreviewed:
+        error = {"stage": "skipped", "detail": f"{len(unreviewed)} template(s) skipped outside the expected list"}
     else:
         error = None
     if findings:
@@ -1668,7 +1683,7 @@ def live_hash_run(a, home, repo, tmp, rec):
     for path in dump_paths:
         if path in unreadable:
             continue
-        key = os.path.relpath(path, home).replace(os.sep, "/")
+        key = home_key(path, home)
         if key in dumped:
             entry = expected_entry(dumped[key])
             if entry == NEEDS_RAW:
@@ -1699,7 +1714,8 @@ def live_hash_run(a, home, repo, tmp, rec):
     cmp_expected = {p: e for p, e in expected.items() if p not in unreadable}
     findings = compare_targets(cmp_expected, {p: live[p] for p in cmp_expected if p in live})
     unreadable_paths, skipped_paths = sorted(unreadable), sorted(skipped)
-    code, error = live_hash_exit(expected, findings, unreadable_paths, skipped_paths)
+    code, error = live_hash_exit(expected, findings, unreadable_paths,
+                                 [home_key(p, home) for p in skipped_paths])
     for kind, path in findings:
         print(f"{kind}\t{path}")
     for path in unreadable_paths:
