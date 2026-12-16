@@ -1342,11 +1342,20 @@ const _oblReuse = (_inprocState.oblReuse ??= { seen: new Set(), seq: 0 });
 _inprocState.oblHelperSeq ??= 0;
 const OBL_REUSE_OPTS = new Set(['env', 'cwd', 'encoding', 'timeout', 'maxBuffer']);
 const OBL_WORKER = path.join(wfDir, '../..', 'tests', 't3-workflows', 'obl_worker.mjs');
+// Each record is written at settle. A record whose log is outside this scenario's scratch is counted as skipped-outside in scratch, in obl-skipped-outside.json
+// beside obl-reuse.jsonl (the cross-check skips it). The file is created at zero with the first record, so a run with no skips shows an explicit zero. Nothing goes to stdout, stderr or the step summary.
 function oblReuseRecord(r) {
-  const file = path.join(tmpState, 'agent-harness', 'obl-reuse.jsonl');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const dir = path.join(tmpState, 'agent-harness');
+  const file = path.join(dir, 'obl-reuse.jsonl');
+  fs.mkdirSync(dir, { recursive: true });
   _oblReuse.seq += 1;
   fs.appendFileSync(file, JSON.stringify(Object.assign({ worker: String(process.pid), seq: _oblReuse.seq }, r)) + '\n');
+  const countFile = path.join(dir, 'obl-skipped-outside.json');
+  const outside = !(typeof r.log === 'string' && r.log.startsWith(tmpRoot + path.sep));
+  if (outside || !fs.existsSync(countFile)) {
+    const n = fs.existsSync(countFile) ? JSON.parse(fs.readFileSync(countFile, 'utf8'))['skipped-outside'] : 0;
+    fs.writeFileSync(countFile, JSON.stringify({ 'skipped-outside': n + (outside ? 1 : 0) }) + '\n');
+  }
 }
 // The log a store call writes, resolved the way cli.ts resolves it: OBL_LOG against the call's cwd, else the state directory's obl.jsonl.
 function oblResolvedLog(env, cwd) {
@@ -1560,13 +1569,9 @@ function oblReuseExec(bin, args, opts, cb, issued) {
 // A breach writes OBL-CROSSCHECK-FAIL to stderr, and run_harness fails the test on that marker, so a hosted pass cannot hide a lost or duplicate action.
 function oblCrossCheck() {
   const file = path.join(tmpState, 'agent-harness', 'obl-reuse.jsonl');
-  const recs = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l)) : [];
-  const inScratch = (f) => typeof f === 'string' && f.startsWith(tmpRoot + path.sep);
-  // A record whose log is outside this scenario's scratch is skipped, not judged, and counted as skipped-outside. The count goes to a scratch file only
-  // (never stdout, stderr or the step summary). It is written on every run, zero included, before any check can return, and before the scratch is removed.
-  fs.writeFileSync(path.join(tmpRoot, 'obl-crosscheck.json'), JSON.stringify({ 'skipped-outside': recs.filter((r) => !inScratch(r.log)).length }) + '\n');
-  if (recs.length === 0) return;
+  if (!fs.existsSync(file)) return;
   const fail = (why) => console.error('OBL-CROSSCHECK-FAIL ' + why);
+  const recs = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l));
   const counts = new Map(); // action id -> records
   for (const r of recs) {
     counts.set(r.action, (counts.get(r.action) || 0) + 1);
@@ -1590,6 +1595,8 @@ function oblCrossCheck() {
     }
     return logs.get(log);
   };
+  // A record whose log is outside this scenario's scratch is skipped here. oblReuseRecord counts it as skipped-outside when it is written.
+  const inScratch = (f) => typeof f === 'string' && f.startsWith(tmpRoot + path.sep);
   for (const r of recs) {
     if (!inScratch(r.log)) continue;
     const n = rowsOf(r.log).get(r.action) || 0;
