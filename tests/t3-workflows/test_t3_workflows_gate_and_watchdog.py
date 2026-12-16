@@ -231,6 +231,8 @@ if (!logRows().some((r) => r.workflow === 'merge-gate' && r.prUrl === PRH && r.a
 script.answer = () => 'merge';
 for (const [label, files] of [
   ['addition', [{ filename: 'scripts/media-steward/chat/cmd.py', status: 'added' }]],
+  ['newline in name', [{ filename: 'scripts/media-steward/chat/messages\nnew.txt', status: 'added' }]],
+  ['literal backslash in name', [{ filename: 'scripts/media-steward/chat/..\\draft.py', status: 'added' }]],
   ['deletion', [{ filename: 'k8s/media-steward/bridge.py', status: 'removed' }]],
   ['mixed', [{ filename: 'k8s/other/app.yaml', status: 'modified' }, { filename: 'k8s/media-steward/primer.txt', status: 'modified' }]],
   ['rename-out', [{ filename: 'scripts/other/old.py', previous_filename: 'scripts/media-steward/chat/old.py', status: 'renamed' }]],
@@ -288,6 +290,8 @@ for (const [label, files] of [
 // 4. Incomplete evidence stops automatic approval (fail closed).
 for (const [label, want, patch] of [
   ['changedFiles mismatch', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], changedFiles: 2 } }],
+  ['missing status', 'blocked: bar-incomplete', { pr: { changedFiles: 1 }, prFilesRaw: '[[{"filename":"README.md"}]]' }],
+  ['repeated page', 'blocked: bar-incomplete', { filePageSize: 1, pr: { files: [{ filename: 'README.md' }, { filename: 'README.md' }] } }],
   ['rename missing previous_filename', 'blocked: bar-incomplete', { pr: { files: [{ filename: 'scripts/other/x.py', status: 'renamed' }] } }],
   ['baseRefOid mismatch', 'blocked: base-moved', { pr: { files: [{ filename: 'k8s/other/app.yaml' }], baseRefOid: 'c'.repeat(40) } }],
   ['base moved mid-read', 'blocked: bar-incomplete', { moveBaseOnFiles: 'c'.repeat(40), pr: { files: [{ filename: 'k8s/other/app.yaml' }] } }],

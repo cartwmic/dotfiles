@@ -194,13 +194,20 @@ export function readPrChangedPaths(
       return { ok: false, kind: "incomplete", paths: [], source: "github-api", detail: `PR file count mismatch (${entries.length} vs ${before.changedFiles})` };
     }
     const paths: string[] = [];
+    // Repeated pages can hide a missing file even when the total count is right.
+    const filenames = new Set<string>();
     for (const rawEntry of entries) {
       if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
         return { ok: false, kind: "incomplete", paths: [], source: "github-api", detail: "malformed PR file entry" };
       }
       const entry = rawEntry as Record<string, unknown>;
+      if (typeof entry.status !== "string" || !["added", "removed", "modified", "renamed", "copied", "changed", "unchanged"].includes(entry.status)) {
+        return { ok: false, kind: "incomplete", paths: [], source: "github-api", detail: "PR file status missing or unknown" };
+      }
       const filename = typeof entry.filename === "string" ? normalizeRepoPath(entry.filename) : null;
       if (!filename) return { ok: false, kind: "incomplete", paths: [], source: "github-api", detail: "PR file entry missing valid filename" };
+      if (filenames.has(filename)) return { ok: false, kind: "incomplete", paths: [], source: "github-api", detail: "duplicate PR filename" };
+      filenames.add(filename);
       pushUnique(paths, filename);
       if (entry.status === "renamed") {
         const prev = typeof entry.previous_filename === "string" ? normalizeRepoPath(entry.previous_filename) : null;

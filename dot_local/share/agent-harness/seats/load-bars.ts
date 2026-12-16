@@ -120,9 +120,9 @@ export function remoteOfPrUrl(url: string): string {
 /** Normalizes a repository-relative path; returns null on empty, NUL bytes, root, or `..` traversal. */
 export function normalizeRepoPath(p: string): string | null {
   if (typeof p !== "string" || p.includes("\0")) return null;
-  const trimmed = p.trim().replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!trimmed) return null;
-  const norm = path.posix.normalize(trimmed).replace(/\/+$/, "");
+  // Git uses slash separators. Backslashes and surrounding spaces belong to the filename.
+  if (!p.trim() || p.startsWith("/") || p.split("/").includes("..")) return null;
+  const norm = path.posix.normalize(p).replace(/\/+$/, "");
   if (!norm || norm === "." || norm === ".." || norm.startsWith("../") || norm.startsWith("/")) return null;
   return norm;
 }
@@ -156,7 +156,8 @@ export function matchSharedPath(pattern: string, candidate: string): boolean {
     if (tok === "*") return "[^/]*";
     return "\\" + tok;
   });
-  return new RegExp(`^${reSrc}$`).test(cand);
+  // Git paths can contain newlines. A recursive wildcard must cover them too.
+  return new RegExp(`^${reSrc}$`, "s").test(cand);
 }
 
 /** Resolves a repo's bar taking `shared_paths` into account. An already-shared repo never escalates; an invalid path sets `invalidPath` so callers fail closed. */
