@@ -5,8 +5,10 @@ ObligationGateJourney runs the merge-gate path with shims for `obl` and record.t
 rules and the workflow log are the real ones. Each case runs in its own process, so no mode, shim or merge state carries over.
 
 RealChain runs the kernel chain for real, without the merge-gate harness: record.ts, `obl evaluate`, owner-answers on a
-scratch T3-shaped store, and receipts from proof_run.py. Not yet covered: the merge-gate path itself with real binaries
-(the harness fakes the PR head, so record.ts cannot see the PR's commit there), the Plane refusal comment, and report exit codes.
+scratch T3-shaped store, and receipts from proof_run.py. MergeGateReal runs the merge-gate path itself with those real binaries
+on the shared-bar dotfiles repo (the bar comes from the PR's repo), so the owner row is required. It also checks the Plane
+refusal comment and report mode past a real record.ts exit 1 and exit 2. Not yet covered: a held record written by a real
+harness change run (the harness writes the change record itself).
 
     python3 tests/t3-workflows/test_obligation_gate_journey.py
 """
@@ -184,7 +186,7 @@ class ChainFixture(unittest.TestCase):
                 "OBL_T3_STORE": str(self.store), "OBL_LOG": str(self.tmp / "obl.jsonl"), "OBLIGATIONS_MODE": "enforce",
                 "HOME": str(self.home), "BARS_PATH": str(REPO / "dot_local" / "share" / "agent-harness" / "seats" / "bars.json")}
 
-    def set_store(self, session="mobile", message=None):
+    def set_store(self, session="mobile", message=None, run=WF):
         if self.store.exists():
             self.store.unlink()
         con = sqlite3.connect(self.store)
@@ -200,7 +202,7 @@ class ChainFixture(unittest.TestCase):
         if message is not None:
             con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)", message)
             result["ownerMessage"] = message[0]
-        con.execute("INSERT INTO workflow_steps VALUES (?, 'approve-plan', 'ask', '2026-12-16T10:00:00.000Z', ?)", (WF, json.dumps(result)))
+        con.execute("INSERT INTO workflow_steps VALUES (?, 'approve-plan', 'ask', '2026-12-16T10:00:00.000Z', ?)", (run, json.dumps(result)))
         con.commit()
         con.close()
 
@@ -285,36 +287,58 @@ class RealChain(ChainFixture):
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
 
 
-SCRATCH_ORIGIN = "https://github.com/cartwmic/scratch.git"  # merge-gate needs the PR's repo (cartwmic/scratch) to be the origin
+DOTFILES_PR = "https://github.com/cartwmic/dotfiles/pull/7"  # the shared bar: merge-gate reads the bar from the PR's repo
+# The harness's gh fake and review-jobs read the run that writeRecord saved, and that run is named fixture-<n>. The T3 store holds
+# the plan approval under the same id, so the owner row finds its card (a record with another workflowId has no saved run to read).
+GATE_RUN = "fixture-0"
+PLAN_ROUNDS = 9  # record.ts's cap on plan rounds (PLAN_ROUNDS there)
 
 
 class MergeGateReal(ChainFixture):
-    """merge-gate's obligations step with the real record.ts, obl and owner-answers. The harness's gh fake reports the real PR head
-    (HARNESS_HEAD), so the record names a commit that exists in the scratch repo."""
+    """merge-gate's obligations step with the real record.ts, obl and owner-answers, on the shared-bar dotfiles PR. The harness's gh fake
+    reports the real PR head (HARNESS_HEAD), so the record names a commit that exists in the scratch repo."""
 
     def setUp(self):
         super().setUp()
-        git(self.repo, "remote", "set-url", "origin", SCRATCH_ORIGIN)
         self.base = "b" * 40  # the harness's gh fake reports this base; the suite pair names it
         self.suite(SUITE_CMD)
 
-    def run_gate(self, *, suite, mode="enforce\n", obl=None, merged=None, rows=None):
+    def set_store(self, session="mobile", message=None, run=GATE_RUN):
+        super().set_store(session=session, message=message, run=run)
+
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None):
         merged = suite if merged is None else merged
         rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
-        over = {"worktreePath": str(self.repo)}
+        over = {"approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
+        if project:
+            over["worktreePath"] = str(self.repo)
         if suite:
             over["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
-        body = (
-            f"setMode({'null' if mode is None else json.dumps(mode)});\n"
-            f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(str(KERNEL / 'record.ts'))};\n"
-            f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};\n"
-            f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};\n"
-            f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;\n"
-            f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});\n"
-            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, prUrl: JPR, changeRecord: writeRecord({json.dumps(over)}) }})).result;\n"
-            f"same(out.merged, {'true' if merged else 'false'},'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().filter((r) => /record|review/.test(r.action)).slice(-3)).slice(0, 900));\n"
-            f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');\n"
-        )
+        over.update(extra or {})
+        lines = [
+            f"setMode({'null' if mode is None else json.dumps(mode)});",
+            f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(str(KERNEL / 'record.ts'))};",
+            f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};",
+            f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};",
+            f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;",
+            f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});",
+            f"const recPath = writeRecord({json.dumps(over)});",
+            # The change run's journal row for this record (the merge-gate reads it to bind an inline intent to its run and head).
+            f"fs.appendFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'workflows.jsonl'), JSON.stringify({{ utc: new Date().toISOString(), workflow: 'change', stage: 'change-record', outcome: 'written', run: JSON.parse(fs.readFileSync(recPath, 'utf8')).name, path: recPath, head: {json.dumps(self.head)}, intent_sha: {json.dumps(INTENT)} }}) + '\\n');",
+        ]
+        if diff_cut:  # the judge's review says its diff was cut: the same record, one field changed
+            lines.append("{ const r = JSON.parse(fs.readFileSync(recPath, 'utf8')); r.reviews = r.reviews.map((v) => ({ ...v, diffCut: true })); fs.writeFileSync(recPath, JSON.stringify(r)); }")
+        lines += [
+            "script.answer = () => 'merge';  // the shared bar asks the owner to approve the merge: he approves it here\n"
+            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo)) if project else 'null'}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})).result;",
+            f"same(out.merged, {'true' if merged else 'false'}, 'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().slice(-6)).slice(0, 1400));",
+            f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');",
+        ]
+        if blocked_by:
+            lines.append(f"same(out.outcome, {json.dumps('blocked: ' + blocked_by)}, 'the gate blocked for this cause');")
+        if plane:
+            lines.append(f"same(planeTexts('WORK-12').some((t) => t.includes({json.dumps(plane)})), true, 'the Plane refusal comment names the cause');")
+        body = "\n".join(lines) + "\n"
         os.environ["HARNESS_HEAD"] = self.head
         try:
             return scenario("gate-real-" + ("holds" if suite else "no-receipt"), body)
@@ -325,14 +349,38 @@ class MergeGateReal(ChainFixture):
         self.run_gate(suite=True)
 
     def test_merge_gate_blocks_on_no_suite_receipt(self):
-        self.run_gate(suite=False)
+        self.run_gate(suite=False, plane="refused the merge (obligations-unproven)", blocked_by="obligations-unproven")
 
     def test_merge_gate_blocks_on_a_bare_ok_receipt(self):
         self.suite(BARE_OK_CMD)  # the real proof_run.py refuses it (checked in RealChain); the gate sees no evidence
-        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]])
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_a_judge_with_diffcut_true(self):
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], diff_cut=True, blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_an_agent_answered_card(self):
+        self.set_store(session=None)
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_a_server_relay(self):
+        self.set_store(session=None, message=("m1", "2026-12-16T10:02:00.000Z", json.dumps({"createdBy": "user", "creationSource": "server", "text": "approve"})))
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
 
     def test_report_mode_lets_the_no_receipt_chain_merge(self):
         self.run_gate(suite=False, mode="report\n", merged=True, rows=[["evaluate", "unproven"]])
+
+    def test_report_mode_continues_past_record_exit_1(self):
+        # A plan approval past the round cap: record.ts exits 1 (plan-rounds-over-cap). merge-gate's own checks pass the record.
+        con = sqlite3.connect(self.store)
+        con.execute("INSERT INTO workflow_steps VALUES (?, ?, 'ask', '2026-12-16T10:00:00.000Z', ?)",
+                    (GATE_RUN, f"approve-plan-o{PLAN_ROUNDS}", json.dumps({"choice": "approve", "answeredAt": "2026-12-16T10:05:00.000Z", "answeredBy": "Michael", "answeredBySession": "s1"})))
+        con.commit()
+        con.close()
+        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]])
+
+    def test_report_mode_continues_past_record_exit_2(self):
+        # No worktree and no project: record.ts exits 2 (no-worktree). Report mode continues; the gate logs the refusal.
+        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]], project=False)
 
     def test_missing_mode_file_blocks_with_a_gate_row(self):
         self.run_gate(suite=True, mode=None, merged=False, rows=[["gate", "mode-invalid"]])
