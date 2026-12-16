@@ -309,14 +309,10 @@ function decide(argv: string[], t: Trace): Files {
   if (shared) {
     const hasWorkflowId = record.workflowId !== undefined && record.workflowId !== null;
     const hasIntent = record.approvedIntentSha !== undefined && record.approvedIntentSha !== null;
-    // Malformed inputs are refused whatever the record's kind; the workflowId check applies to full records only.
+    // Checks run in kernel order, one cause each. The workflowId check applies to full records only.
     if (isFull && hasWorkflowId && (typeof record.workflowId !== "string" || !WORKFLOW_ID.test(record.workflowId))) {
       stop(2, "bad-workflow-id");
     }
-    if (hasIntent && (typeof record.approvedIntentSha !== "string" || !DIGEST.test(record.approvedIntentSha))) {
-      stop(2, "bad-intent-sha");
-    }
-    if (hasIntent) intentSha = record.approvedIntentSha;
     if (!isFull) {
       noteRow(t, "owner-intent", "owner-ref-unresolved");
     } else if (!hasWorkflowId) {
@@ -324,6 +320,11 @@ function decide(argv: string[], t: Trace): Files {
     } else if (!hasIntent) {
       noteRow(t, "owner-intent", "missing-intent-sha");
     } else {
+      // The intent sha is read only for a full record with a workflowId, so a malformed sha elsewhere exits 0.
+      if (typeof record.approvedIntentSha !== "string" || !DIGEST.test(record.approvedIntentSha)) {
+        stop(2, "bad-intent-sha");
+      }
+      intentSha = record.approvedIntentSha;
       ownerReady = true;
     }
   }
