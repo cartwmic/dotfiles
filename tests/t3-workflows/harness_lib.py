@@ -3504,7 +3504,7 @@ fresh12();
   };
   await regFault('missing workload on own-pod row', (r) => { delete r.agents.find((a) => a.name === 'budget-steward').workload; }, 'agents[budget-steward].workload: missing');
   await regFault('missing workload on bridge row', (r) => { delete r.agents.find((a) => a.name === 'media-steward').workload; }, 'agents[media-steward].workload: missing');
-  await regFault('duplicate workload in register', (r) => { r.agents.find((a) => a.name === 'spotify-steward').workload = { ...r.agents.find((a) => a.name === 'budget-steward').workload }; }, 'duplicate namespace budget-steward');
+  await regFault('duplicate workload in register', (r) => { const b = r.agents.find((a) => a.name === 'budget-steward'); r.agents.push({ ...b, name: 'budget-steward-dup', brain: 'pod:budget-steward-dup', triggers: [], workload: { ...b.workload } }); }, 'duplicate namespace budget-steward');
   await regFault('bad workload kind in register', (r) => { r.agents.find((a) => a.name === 'budget-steward').workload.kind = 'daemonset'; }, 'agents[budget-steward].workload.kind: must be deployment or statefulset');
   await regFault('unreadable missing register', 'missing', 'agents.json: cannot read');
   await regFault('malformed JSON register', '{not-json', 'agents.json: invalid JSON');
