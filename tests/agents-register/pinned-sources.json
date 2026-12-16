@@ -2,8 +2,8 @@
   "note": "Pinned copies of the facts agents.json is checked against, so CI (which has no sibling repos) can run. AGENTS_REGISTER_LIVE=1 re-checks that every pin's needle is still in the real file and every k8s directory and lead type below against a git archive of origin/main of both repos. Re-pin this file when it fails.",
   "source_commits_note": "Informational: the origin/main commits this file was last pinned from. The live run reports when they differ; it does not fail.",
   "source_commits": {
-    "homelab": "f5e71bff14ad7a30f0945a9bc8c6ef7865aecd11",
-    "coordinator": "c71e9640a6fc97e8c9ba1dbc4723a8ad3d526323"
+    "homelab": "8b6ed134f934a4fbcda6343f0614fb2f9cb1c22a",
+    "coordinator": "1cf8ea6cdcac087b11b9cc0495c358340116c5a4"
   },
   "k8s_steward_dirs": [
     "budget-steward",
@@ -12,6 +12,28 @@
     "spotify-steward",
     "steward-shim"
   ],
+  "k8s_workloads": {
+    "budget-steward": {
+      "namespace": "budget-steward",
+      "kind": "deployment",
+      "name": "budget-steward"
+    },
+    "homelab-steward": {
+      "namespace": "homelab-steward",
+      "kind": "deployment",
+      "name": "homelab-steward"
+    },
+    "media-steward": {
+      "namespace": "media-steward",
+      "kind": "statefulset",
+      "name": "media-steward-bridge"
+    },
+    "spotify-steward": {
+      "namespace": "spotify-steward",
+      "kind": "deployment",
+      "name": "agent-pod"
+    }
+  },
   "lead_types": {
     "alert-steward": [
       "weekly"

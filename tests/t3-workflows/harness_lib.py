@@ -100,7 +100,10 @@ process.on('exit', () => {
 // Every scenario gets a scratch HOME (#1581): the planner's plan file is under os.homedir()/.claude/plans, so no run writes the real ~/.claude/plans.
 const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
 fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
+fs.mkdirSync(path.join(scratchHome, '.local', 'share', 'agent-harness'), { recursive: true });
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/agents.json'), path.join(scratchHome, '.local', 'share', 'agent-harness', 'agents.json'));
 process.env.HOME = scratchHome;
+delete process.env.WATCHDOG_AGENTS_REGISTER;
 // E2: merge-gate's obligations step reads the mode file under HOME and runs record.ts and `obl`. Defaults: a report-mode file, a record shim that exits 0
 // and an obl shim that holds, so every gate scenario keeps today's outcome. The real path is in the gate journey (test_obligation_gate_journey.py).
 fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
@@ -261,9 +264,9 @@ const opMode = path.join(tmpRoot, 'op-mode');
 const KUBECONFIG_SENTINEL = 'KUBECONFIG-SECRET-SENTINEL-9f3a';
 // `kubectl --kubeconfig F -n NS get KIND,pods -o json`: answers from k8s/NS.json, fails when k8s/NS.fail exists, and records the namespace, the kubeconfig's file mode and whether it holds the secret.
 function k8sDoc(kind, name, o = {}) {
-  const { desired = 1, ready = 1, ageMin = 600, podReady = true, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false } = o;
+  const { desired = 1, ready = 1, ageMin = 600, podReady = true, phase = 'Running', restarts = 0, lastTerminatedMinAgo = null, waiting = null, noWorkload = false, jobPod = false, matchLabels = { app: name } } = o;
   const items = [];
-  if (!noWorkload) items.push({ kind, metadata: { name }, spec: { replicas: desired, selector: { matchLabels: { app: name } } }, status: { readyReplicas: ready } });
+  if (!noWorkload) items.push({ kind, metadata: { name }, spec: { replicas: desired, selector: matchLabels === null ? {} : { matchLabels } }, status: { readyReplicas: ready } });
   items.push({
     kind: 'Pod', metadata: { name: `${name}-0`, labels: { app: name }, creationTimestamp: minsAgo(ageMin) },
     status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False' }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
@@ -3149,7 +3152,7 @@ const envFile = path.join(tmpCfg, 'agent-harness', 'watchdog.env');
 const fresh12 = () => {
   reset();
   fs.rmSync(envFile, { force: true });
-  for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'STEWARD_WATCHDOG_CHURN', 'STEWARD_WATCHDOG_QUIET', 'WATCHDOG_QUIET_MINUTES', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_CHURN_WINDOW_HOURS', 'WATCHDOG_CHURN_NOT_PASSED', 'WATCHDOG_CHURN_MAX_ROUNDS', 'WATCHDOG_SQLITE_TIMEOUT_MS']) delete process.env[k];
+  for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'STEWARD_WATCHDOG_CHURN', 'STEWARD_WATCHDOG_QUIET', 'WATCHDOG_QUIET_MINUTES', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_CHURN_WINDOW_HOURS', 'WATCHDOG_CHURN_NOT_PASSED', 'WATCHDOG_CHURN_MAX_ROUNDS', 'WATCHDOG_SQLITE_TIMEOUT_MS', 'WATCHDOG_AGENTS_REGISTER']) delete process.env[k];
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
   process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
@@ -3420,6 +3423,9 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   await k8sFault('a restart storm', 1, { restarts: 4, lastTerminatedMinAgo: 6 }, 'homelab-steward: restart storm');
   await k8sFault('a crash loop', 2, { restarts: 1, waiting: 'CrashLoopBackOff' }, 'budget-steward: restart storm');
   await k8sFault('a workload that is gone', 3, { noWorkload: true }, 'spotify-steward: deployment agent-pod is not in namespace spotify-steward');
+  await k8sFault('empty selector.matchLabels', 1, { matchLabels: {} }, 'homelab-steward: deployment homelab-steward has no selector.matchLabels');
+  await k8sFault('missing selector.matchLabels', 1, { matchLabels: null }, 'homelab-steward: deployment homelab-steward has no selector.matchLabels');
+  await k8sFault('misdirected selector matching zero pods', 1, { matchLabels: { app: 'wrong-pod' } }, 'homelab-steward: deployment homelab-steward selector matched 0 pods while 1/1 ready');
   fresh12();
   // old restarts are not a storm; a pod that has been up for a minute is a rollout, not a fault
   setK8s(0, { restarts: 9, lastTerminatedMinAgo: 3 * 60 });
@@ -3473,6 +3479,35 @@ fresh12();
   same(newestScan().stewards, 'skipped: no kubectl on this host', 'no kubectl is a quiet skip');
   process.env.WATCHDOG_KUBECTL_BIN = goodKubectl;
   same(calls(opCalls).length >= 2, true, 'op was called in the healthy scans');
+
+  const regBase = JSON.parse(fs.readFileSync(path.join(scratchHome, '.local', 'share', 'agent-harness', 'agents.json'), 'utf8'));
+  const regFault = async (what, mutate, expectDetail) => {
+    fresh12();
+    const badFile = path.join(tmpRoot, 'bad-agents.json');
+    if (typeof mutate === 'string') {
+      if (mutate === 'missing') fs.rmSync(badFile, { force: true });
+      else fs.writeFileSync(badFile, mutate);
+    } else {
+      const copy = JSON.parse(JSON.stringify(regBase));
+      mutate(copy);
+      fs.writeFileSync(badFile, JSON.stringify(copy));
+    }
+    process.env.WATCHDOG_AGENTS_REGISTER = badFile;
+    oneAlert(what, await runAsync(WD, {}), expectDetail);
+    const scanRow = newestScan();
+    same([scanRow.stewardFaults, scanRow.stewards.includes('register=unreadable')], [1, true], `${what}: scan row records register fault`);
+    same(Object.keys(alertedNow().stewards), ['cluster'], `${what}: remembered under cluster`);
+    await stillQuiet(`${what}: deduped on second scan`);
+    delete process.env.WATCHDOG_AGENTS_REGISTER;
+    await stillQuiet(`${what}: recovers when register is restored`);
+    same(alertedNow().stewards, {}, `${what}: cluster alert cleared`);
+  };
+  await regFault('missing workload on own-pod row', (r) => { delete r.agents.find((a) => a.name === 'budget-steward').workload; }, 'agents[budget-steward].workload: missing');
+  await regFault('missing workload on bridge row', (r) => { delete r.agents.find((a) => a.name === 'media-steward').workload; }, 'agents[media-steward].workload: missing');
+  await regFault('duplicate workload in register', (r) => { r.agents.find((a) => a.name === 'spotify-steward').workload = { ...r.agents.find((a) => a.name === 'budget-steward').workload }; }, 'duplicate namespace budget-steward');
+  await regFault('bad workload kind in register', (r) => { r.agents.find((a) => a.name === 'budget-steward').workload.kind = 'daemonset'; }, 'agents[budget-steward].workload.kind: must be deployment or statefulset');
+  await regFault('unreadable missing register', 'missing', 'agents.json: cannot read');
+  await regFault('malformed JSON register', '{not-json', 'agents.json: invalid JSON');
 }
 
 // 12h. A manual proof run: the thread check only, against a scratch database and its own dedupe file under the temp folder; the real alerted file and triage stay untouched.

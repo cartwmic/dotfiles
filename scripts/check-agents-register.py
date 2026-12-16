@@ -4,12 +4,13 @@
 The register has one row per durable agent (a T3 thread or a pod): host, brain, triggers (each with a schedule and an approval row), seat and owner repo.
 This script fails when a row is malformed, or when a steward the real sources name has no row. The sources:
 
-  - dot_t3/workflows/stewards.ts: every STEWARDS spec and every K8S_STEWARDS namespace;
+  - dot_t3/workflows/stewards.ts: every STEWARDS spec;
   - dot_config/private_agent-harness/schedule-approvals.yaml: every row is some trigger's approval row or a reasoned `not_agents` entry;
   - dot_local/share/agent-harness/seats/seats.json: every row's seat;
-  - the homelab repo's k8s steward directories and the coordinator repo's lead type files (pinned copies in tests/agents-register/pinned-sources.json,
+  - the homelab repo's k8s steward directories and Deployment/StatefulSet manifests, and the coordinator repo's lead type files (pinned copies in tests/agents-register/pinned-sources.json,
     or the real trees with --k8s-dir and --leads-dir, which CI cannot reach);
-  - the steward-threads.json state file (--threads-file): every thread key in it must be some row's brain, so an orphan thread fails.
+  - the steward-threads.json state file (--threads-file): every thread key in it must be some row's brain, so an orphan thread fails;
+  - optionally (--check-retired-hook [PATH]), the homelab-chat hook denies retired coordinator and ledger commands.
 
 The alert steward is folded into homelab-steward. The pins in pinned-sources.json record the old alert-steward names and paths. A `replaces` pin is an old alert-steward
 agent path: homelab-steward's `replaces` must list its label. A `related` pin is an old name in a separate thing (the CI runner set, a proxy key): its label goes in
@@ -26,7 +27,9 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -38,11 +41,22 @@ DEFAULTS = {
     "seats": REPO / "dot_local/share/agent-harness/seats/seats.json",
     "pinned": REPO / "tests/agents-register/pinned-sources.json",
 }
+DEFAULT_RETIRED_HOOK = REPO / "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py"
 HOMELAB_ROW = "homelab-steward"
 ALERT_RX = re.compile(r"alert[- ]steward", re.I)
+K8S_LABEL_RX = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+WORKLOAD_KINDS = ("deployment", "statefulset")
 TRIGGER_PREFIXES = ("workflow", "shim", "bridge", "keeper")
 NOT_AGENT_KINDS = ("k8s-dir", "lead-type", "approval-row")
 PIN_ROLES = {"replaces": "replaces", "related": "related_old_names"}  # pin role -> the homelab-steward row field that lists its label
+RETIRED_HOOK_CASES = (
+    ("coordinator lead post", 'coordinator lead post HomelabChat --key test --text hi'),
+    ("coordinator lead send", 'coordinator lead send "Coordinator lead" ping'),
+    ("coordinator jobs list", "coordinator jobs list"),
+    ("coordinator jobs wake", "coordinator jobs wake HomelabChat --at 2026-12-17T00:00:00Z --text ping --id wake-HomelabChat-test"),
+    ("coordinator jobs remove", "coordinator jobs remove wake-HomelabChat-test --words ping"),
+    ("pane-bin/ledger approve-schedule", '~/.local/share/coordinator/pane-bin/ledger approve-schedule wake-HomelabChat-test --cron "0 8 * * *" --zone America/Los_Angeles --grant 37 --why test'),
+)
 
 
 class InputError(Exception):
@@ -99,16 +113,217 @@ def parse_stewards(ts_text):
     return pairs
 
 
-def parse_k8s_stewards(ts_text):
-    """[(name, namespace)] for every K8S_STEWARDS entry."""
-    body = _slice(ts_text, r"const K8S_STEWARDS\b", "stewards.ts K8S_STEWARDS")
-    out = []
-    for line in body:
-        m = re.search(r'\{\s*name:\s*"([^"]+)",\s*namespace:\s*"([^"]+)"', line)
-        if m:
-            out.append((m.group(1), m.group(2)))
-    if not out:
-        raise InputError("stewards.ts K8S_STEWARDS: parsed no entries")
+def _strip_yaml_scalar(val):
+    val = val.split("#", 1)[0].strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def _parse_kustomize_resources(text):
+    """Extract top-level namespace (or None) and resources list from kustomization.yaml text."""
+    ns, resources, in_res = None, [], False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            in_res = bool(re.match(r"^resources:\s*$", line))
+            m = re.match(r"^namespace:\s*(\S+)\s*$", line)
+            if m:
+                ns = _strip_yaml_scalar(m.group(1))
+            continue
+        if in_res:
+            m = re.match(r"^\s*-\s*(\S+)\s*$", line)
+            if m:
+                resources.append(_strip_yaml_scalar(m.group(1)))
+    return ns, resources
+
+
+def _parse_kustomize_name_patches(text):
+    """Extract JSON-patch /metadata/name replacements targeting Deployment or StatefulSet from kustomization.yaml."""
+    patches = []
+    lines = text.splitlines()
+    in_patches = False
+    target_kind, target_name = None, None
+    in_target, in_patch = False, False
+    patch_indent = -1
+    op_cur, path_cur, val_cur = None, None, None
+
+    def flush_op():
+        nonlocal op_cur, path_cur, val_cur
+        if target_kind in WORKLOAD_KINDS and target_name and op_cur == "replace" and path_cur == "/metadata/name" and val_cur:
+            patches.append((target_kind, target_name, val_cur))
+        op_cur, path_cur, val_cur = None, None, None
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            flush_op()
+            in_patches = bool(re.match(r"^patches:\s*$", raw.split("#", 1)[0].strip()))
+            in_target = in_patch = False
+            target_kind = target_name = None
+            continue
+        if not in_patches:
+            continue
+        if in_patch:
+            if indent <= patch_indent:
+                flush_op()
+                in_patch = False
+            else:
+                m_inline = re.match(r"^-\s*\{(.*)\}\s*$", stripped)
+                if m_inline:
+                    kv = {}
+                    for part in m_inline.group(1).split(","):
+                        if ":" in part:
+                            k, v = part.split(":", 1)
+                            kv[k.strip()] = _strip_yaml_scalar(v.strip())
+                    op_cur, path_cur, val_cur = kv.get("op"), kv.get("path"), kv.get("value")
+                    flush_op()
+                    continue
+                if stripped.startswith("- "):
+                    flush_op()
+                    stripped_item = stripped[2:].strip()
+                    if ":" in stripped_item:
+                        k, v = stripped_item.split(":", 1)
+                        k, v = k.strip(), _strip_yaml_scalar(v)
+                        if k == "op":
+                            op_cur = v
+                        elif k == "path":
+                            path_cur = v
+                        elif k == "value":
+                            val_cur = v
+                    continue
+                if ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    k, v = k.strip(), _strip_yaml_scalar(v)
+                    if k == "op":
+                        op_cur = v
+                    elif k == "path":
+                        path_cur = v
+                    elif k == "value":
+                        val_cur = v
+                continue
+        if re.match(r"^-\s+", stripped):
+            flush_op()
+            target_kind = target_name = None
+            in_target = False
+            rest = re.sub(r"^-\s+", "", stripped)
+            m_t = re.match(r"^target:\s*\{(.*)\}\s*$", rest)
+            if m_t:
+                for part in m_t.group(1).split(","):
+                    if ":" in part:
+                        k, v = part.split(":", 1)
+                        if k.strip() == "kind":
+                            target_kind = _strip_yaml_scalar(v).lower()
+                        elif k.strip() == "name":
+                            target_name = _strip_yaml_scalar(v)
+            elif rest.startswith("target:"):
+                in_target = True
+            continue
+        if in_target:
+            if ":" in stripped and not stripped.startswith("patch:"):
+                k, v = stripped.split(":", 1)
+                if k.strip() == "kind":
+                    target_kind = _strip_yaml_scalar(v).lower()
+                elif k.strip() == "name":
+                    target_name = _strip_yaml_scalar(v)
+                continue
+            in_target = False
+        if stripped.startswith("patch:"):
+            in_patch = True
+            patch_indent = indent
+    flush_op()
+    return patches
+
+
+def _parse_k8s_docs(text):
+    """Extract [{kind, name, namespace}] from YAML documents in text (stdlib only)."""
+    docs = []
+    for chunk in re.split(r"(?m)^---\s*$", text):
+        kind, meta_name, meta_ns, in_meta, meta_indent = None, None, None, False, None
+        for raw in chunk.splitlines():
+            line = raw.split("#", 1)[0].rstrip()
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0:
+                in_meta = bool(re.match(r"^metadata:\s*$", line))
+                meta_indent = None
+                m = re.match(r"^kind:\s*(\S+)\s*$", line)
+                if m:
+                    kind = _strip_yaml_scalar(m.group(1))
+                continue
+            if in_meta:
+                if meta_indent is None:
+                    meta_indent = indent
+                if indent == meta_indent:
+                    m_n = re.match(r"^\s+name:\s*(\S+)\s*$", line)
+                    if m_n:
+                        meta_name = _strip_yaml_scalar(m_n.group(1))
+                    m_ns = re.match(r"^\s+namespace:\s*(\S+)\s*$", line)
+                    if m_ns:
+                        meta_ns = _strip_yaml_scalar(m_ns.group(1))
+        if kind and meta_name:
+            docs.append({"kind": kind.lower(), "name": meta_name, "namespace": meta_ns})
+    return docs
+
+
+def _collect_dir_manifests(folder, visited=None):
+    """Collect parsed k8s documents and kustomize namespace/patches for a directory."""
+    visited = visited if visited is not None else set()
+    real = folder.resolve()
+    if real in visited or not folder.is_dir():
+        return None, [], []
+    visited.add(real)
+    kust = folder / "kustomization.yaml"
+    if not kust.is_file():
+        docs = []
+        for f in sorted(list(folder.glob("*.yaml")) + list(folder.glob("*.yml"))):
+            if "patch" in f.name or f.name.endswith(".encrypted.yaml"):
+                continue
+            docs.extend(_parse_k8s_docs(f.read_text(encoding="utf-8", errors="replace")))
+        return None, docs, []
+    kust_text = kust.read_text(encoding="utf-8", errors="replace")
+    ns, resources = _parse_kustomize_resources(kust_text)
+    patches = _parse_kustomize_name_patches(kust_text)
+    docs = []
+    for res in resources:
+        target = (folder / res).resolve()
+        if target.is_dir():
+            _, sub_docs, sub_patches = _collect_dir_manifests(target, visited)
+            docs.extend(sub_docs)
+            patches = sub_patches + patches
+        elif target.is_file() and target.suffix in (".yaml", ".yml"):
+            docs.extend(_parse_k8s_docs(target.read_text(encoding="utf-8", errors="replace")))
+    return ns, docs, patches
+
+
+def tree_k8s_workloads(k8s_dir, excluded_dirs=()):
+    """Derive {dir_name: {namespace, kind, name} | None | str_error} from independent k8s manifests."""
+    out = {}
+    base = Path(k8s_dir)
+    for d in tree_k8s_dirs(k8s_dir):
+        if d in excluded_dirs:
+            continue
+        kust_ns, docs, patches = _collect_dir_manifests(base / d)
+        workloads = [doc for doc in docs if doc["kind"] in WORKLOAD_KINDS]
+        for p_kind, p_old, p_new in patches:
+            for w in workloads:
+                if w["kind"] == p_kind and w["name"] == p_old:
+                    w["name"] = p_new
+        if not workloads:
+            out[d] = None
+        elif len(workloads) > 1:
+            out[d] = f"found {len(workloads)} Deployment/StatefulSet workloads"
+        else:
+            w = workloads[0]
+            ns_docs = [doc["name"] for doc in docs if doc["kind"] == "namespace"]
+            ns = kust_ns or w["namespace"] or (ns_docs[0] if ns_docs else d)
+            out[d] = {"namespace": ns, "kind": w["kind"], "name": w["name"]}
     return out
 
 
@@ -177,12 +392,12 @@ def _str(v):
 
 
 def shape(reg, ctx):
-    """Required fields (non-blank strings), types, uniqueness, prefixes with a real suffix, pairing, seats, approval rows, ghost k8s namespaces."""
+    """Required fields (non-blank strings), types, uniqueness, prefixes with a real suffix, pairing, seats, approval rows, workloads."""
     p = []
     agents = reg.get("agents")
     if not isinstance(agents, list) or not agents:
         return ["agents: missing or empty"]
-    names, brains, trigs = {}, {}, {}
+    names, brains, trigs, wl_ns_seen, wl_seen = {}, {}, {}, {}, {}
     for i, a in enumerate(agents):
         if not isinstance(a, dict):
             p.append(f"agents[{i}]: not an object")
@@ -212,6 +427,7 @@ def shape(reg, ctx):
                 p.append(f"agents[{n}].brain: must start thread: or pod: (got {brain!r})")
             elif not _str(brain.split(":", 1)[1] if ":" in brain else ""):
                 p.append(f"agents[{n}].brain: {brain!r} has nothing after {kind}:")
+        own_pod_ns = None
         if host in ("agent-host", "omarchy"):
             if brain and not brain.startswith("thread:"):
                 p.append(f"agents[{n}].host: {host} needs a thread: brain")
@@ -219,8 +435,10 @@ def shape(reg, ctx):
             ns = host[len("own-pod:"):]
             if not ns.strip():
                 p.append(f"agents[{n}].host: {host!r} has nothing after own-pod:")
-            elif brain != "pod:" + ns:
-                p.append(f"agents[{n}].host: {host} needs brain pod:{ns}")
+            else:
+                own_pod_ns = ns
+                if brain != "pod:" + ns:
+                    p.append(f"agents[{n}].host: {host} needs brain pod:{ns}")
         elif host:
             p.append(f"agents[{n}].host: must be agent-host, omarchy or own-pod:<namespace> (got {host!r})")
         seat = a.get("seat")
@@ -229,42 +447,82 @@ def shape(reg, ctx):
                 p.append(f"agents[{n}].seat: none needs a row note")
         elif _str(seat) and seat not in ctx["seats"]:
             p.append(f"agents[{n}].seat: {seat!r} is not a key of seats.json")
+        trig_ns_list = []
         if not isinstance(a.get("triggers"), list) or not a.get("triggers"):
             if "triggers" in a:
                 p.append(f"agents[{n}].triggers: must be a non-empty list")
-            continue
-        for k, t in enumerate(a["triggers"]):
-            if not isinstance(t, dict):
-                p.append(f"agents[{n}].triggers[{k}]: not an object")
-                continue
-            tn = _str(t.get("trigger")) or f"#{k}"
-            for f in ("trigger", "schedule", "approval_row"):
-                if f not in t or t[f] in ("", None):
-                    p.append(f"agents[{n}].triggers[{tn}].{f}: missing")
-                elif not _str(t[f]):
-                    p.append(f"agents[{n}].triggers[{tn}].{f}: must be a non-blank string")
-            tr = _str(t.get("trigger")) or ""
-            if tr:
-                kind, sep, rest = tr.partition(":")
-                if kind not in TRIGGER_PREFIXES or not sep:
-                    p.append(f"agents[{n}].triggers[{tn}].trigger: prefix must be one of {', '.join(TRIGGER_PREFIXES)}")
-                elif not rest.strip():
-                    p.append(f"agents[{n}].triggers[{tn}].trigger: nothing after {kind}:")
-                elif kind == "keeper" and not re.match(r"^[^/\s]+/[^/\s]+$", rest):
-                    p.append(f"agents[{n}].triggers[{tn}].trigger: keeper triggers are keeper:<lead type>/<schedule id> (got {tr!r})")
-                elif kind in ("bridge", "shim") and rest not in ctx["k8s_dirs"]:
-                    p.append(f"agents[{n}].triggers[{tn}].trigger: {rest!r} is not a k8s steward directory")
-                if tr in trigs:
-                    p.append(f"agents[{n}].triggers[{tn}].trigger: duplicate of {trigs[tr]}")
-                trigs[tr] = n
-            if (t.get("schedule") == "none" or t.get("approval_row") == "none") and not _str(t.get("note")):
-                p.append(f"agents[{n}].triggers[{tn}].note: needed when schedule or approval_row is none")
-            ar = _str(t.get("approval_row"))
-            if ar and ar != "none":
-                if ar not in ctx["approvals"]:
-                    p.append(f"agents[{n}].triggers[{tn}].approval_row: {ar!r} is not a row in schedule-approvals.yaml")
-                elif tr.startswith("workflow:") and ctx["approvals"][ar] is not None and t.get("schedule") != ctx["approvals"][ar]:
-                    p.append(f"agents[{n}].triggers[{tn}].schedule: {t.get('schedule')!r} differs from the approval row's {ctx['approvals'][ar]!r}")
+        else:
+            for k, t in enumerate(a["triggers"]):
+                if not isinstance(t, dict):
+                    p.append(f"agents[{n}].triggers[{k}]: not an object")
+                    continue
+                tn = _str(t.get("trigger")) or f"#{k}"
+                for f in ("trigger", "schedule", "approval_row"):
+                    if f not in t or t[f] in ("", None):
+                        p.append(f"agents[{n}].triggers[{tn}].{f}: missing")
+                    elif not _str(t[f]):
+                        p.append(f"agents[{n}].triggers[{tn}].{f}: must be a non-blank string")
+                tr = _str(t.get("trigger")) or ""
+                if tr:
+                    kind, sep, rest = tr.partition(":")
+                    if kind not in TRIGGER_PREFIXES or not sep:
+                        p.append(f"agents[{n}].triggers[{tn}].trigger: prefix must be one of {', '.join(TRIGGER_PREFIXES)}")
+                    elif not rest.strip():
+                        p.append(f"agents[{n}].triggers[{tn}].trigger: nothing after {kind}:")
+                    elif kind == "keeper" and not re.match(r"^[^/\s]+/[^/\s]+$", rest):
+                        p.append(f"agents[{n}].triggers[{tn}].trigger: keeper triggers are keeper:<lead type>/<schedule id> (got {tr!r})")
+                    elif kind in ("bridge", "shim"):
+                        trig_ns_list.append(rest)
+                        if rest not in ctx["k8s_dirs"]:
+                            p.append(f"agents[{n}].triggers[{tn}].trigger: {rest!r} is not a k8s steward directory")
+                    if tr in trigs:
+                        p.append(f"agents[{n}].triggers[{tn}].trigger: duplicate of {trigs[tr]}")
+                    trigs[tr] = n
+                if (t.get("schedule") == "none" or t.get("approval_row") == "none") and not _str(t.get("note")):
+                    p.append(f"agents[{n}].triggers[{tn}].note: needed when schedule or approval_row is none")
+                ar = _str(t.get("approval_row"))
+                if ar and ar != "none":
+                    if ar not in ctx["approvals"]:
+                        p.append(f"agents[{n}].triggers[{tn}].approval_row: {ar!r} is not a row in schedule-approvals.yaml")
+                    elif tr.startswith("workflow:") and ctx["approvals"][ar] is not None and t.get("schedule") != ctx["approvals"][ar]:
+                        p.append(f"agents[{n}].triggers[{tn}].schedule: {t.get('schedule')!r} differs from the approval row's {ctx['approvals'][ar]!r}")
+        needs_wl = own_pod_ns is not None or bool(trig_ns_list)
+        if "workload" not in a or a["workload"] is None:
+            if needs_wl:
+                p.append(f"agents[{n}].workload: missing")
+        else:
+            wl = a["workload"]
+            if not isinstance(wl, dict):
+                p.append(f"agents[{n}].workload: must be an object")
+            else:
+                w_ns = _str(wl.get("namespace"))
+                w_kind = _str(wl.get("kind"))
+                w_name = _str(wl.get("name"))
+                for wf, wv in (("namespace", w_ns), ("kind", w_kind), ("name", w_name)):
+                    if wf not in wl or wl[wf] in ("", None):
+                        p.append(f"agents[{n}].workload.{wf}: missing")
+                    elif not wv:
+                        p.append(f"agents[{n}].workload.{wf}: must be a non-blank string")
+                if w_ns and not K8S_LABEL_RX.match(w_ns):
+                    p.append(f"agents[{n}].workload.namespace: {w_ns!r} is not a valid k8s DNS label")
+                if w_kind and w_kind not in WORKLOAD_KINDS:
+                    p.append(f"agents[{n}].workload.kind: must be one of {', '.join(WORKLOAD_KINDS)} (got {w_kind!r})")
+                if w_name and not K8S_LABEL_RX.match(w_name):
+                    p.append(f"agents[{n}].workload.name: {w_name!r} is not a valid k8s DNS label")
+                if w_ns:
+                    if own_pod_ns is not None and w_ns != own_pod_ns:
+                        p.append(f"agents[{n}].workload.namespace: {w_ns!r} differs from host own-pod:{own_pod_ns}")
+                    for tns in trig_ns_list:
+                        if w_ns != tns:
+                            p.append(f"agents[{n}].workload.namespace: {w_ns!r} differs from trigger namespace {tns!r}")
+                    if w_ns in wl_ns_seen:
+                        p.append(f"agents[{n}].workload.namespace: duplicate of {wl_ns_seen[w_ns]}")
+                    wl_ns_seen[w_ns] = n
+                if w_ns and w_kind and w_name:
+                    w_key = (w_ns, w_kind, w_name)
+                    if w_key in wl_seen:
+                        p.append(f"agents[{n}].workload: duplicate of {wl_seen[w_key]}")
+                    wl_seen[w_key] = n
     return p
 
 
@@ -299,11 +557,36 @@ def coverage(reg, ctx):
     for trig, row in by_trigger.items():
         if trig.startswith("workflow:") and trig[len("workflow:"):] not in spec_names:
             p.append(f"agents[{row.get('name')}].triggers: {trig} is not a spec in stewards.ts")
-    # K8S_STEWARDS namespaces
+    # k8s manifest workloads (bidirectional against agents.json)
     own = {a["host"] for a in agents if _str(a.get("host"))}
-    for name, ns in ctx["k8s_specs"]:
-        if not ("own-pod:" + ns in own or ("bridge:" + ns) in by_trigger or ("shim:" + ns) in by_trigger):
-            p.append(f"stewards.ts K8S_STEWARDS {name} (namespace {ns}): no row has host own-pod:{ns} or trigger bridge:{ns} / shim:{ns}")
+    expected_wl = ctx["k8s_workloads"]
+    by_wl_ns = {}
+    for a in agents:
+        wl = a.get("workload")
+        if isinstance(wl, dict) and _str(wl.get("namespace")):
+            by_wl_ns.setdefault(wl["namespace"], (a.get("name"), wl))
+    matched_wl_ns = set()
+    for d in ctx["k8s_dirs"]:
+        if d in na.get("k8s-dir", set()):
+            continue
+        exp = expected_wl.get(d)
+        if exp is None:
+            p.append(f"k8s/{d}: no Deployment or StatefulSet workload found in manifests")
+        elif isinstance(exp, str):
+            p.append(f"k8s/{d}: {exp}")
+        elif isinstance(exp, dict):
+            exp_ns = exp.get("namespace")
+            matched_wl_ns.add(exp_ns)
+            hit = by_wl_ns.get(exp_ns)
+            if hit is None:
+                p.append(f"k8s/{d} workload ({exp.get('kind')} {exp.get('name')} in {exp_ns}): no row in agents.json has this workload")
+            else:
+                rname, rwl = hit
+                if rwl.get("kind") != exp.get("kind") or rwl.get("name") != exp.get("name"):
+                    p.append(f"agents[{rname}].workload: expected {exp.get('kind')} {exp.get('name')} from k8s/{d}, got {rwl.get('kind')} {rwl.get('name')}")
+    for ns, (rname, _rwl) in sorted(by_wl_ns.items()):
+        if ns not in matched_wl_ns:
+            p.append(f"agents[{rname}].workload: namespace {ns!r} has no matching k8s manifest workload")
     # approval rows, both ways
     used = {t["approval_row"] for a in agents for t in _triggers(a) if _str(t.get("approval_row"))}
     for key in ctx["approvals"]:
@@ -437,16 +720,32 @@ def live_alert(ctx, repo, root, prefix):
     return p
 
 
+def retired_hook(hook_path):
+    """Run the homelab-chat hook against retired coordinator and pane-bin/ledger Bash commands; fail if any is not denied (exit 2)."""
+    path = Path(hook_path)
+    if not path.is_file():
+        raise InputError(f"retired hook: cannot read ({hook_path})")
+    p = []
+    with tempfile.TemporaryDirectory() as td:
+        log_file = Path(td) / "hook.jsonl"
+        env = {**os.environ, "HOMELAB_CHAT_HOOK_LOG": str(log_file)}
+        for label, cmd in RETIRED_HOOK_CASES:
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})
+            proc = subprocess.run([sys.executable, "-I", str(path)], input=payload, capture_output=True, text=True, env=env)
+            if proc.returncode != 2:
+                p.append(f"retired hook ({label}): expected exit 2 (denied), got {proc.returncode}")
+    return p
+
+
 # ---- main ----
 
-def build_ctx(args):
+def build_ctx(args, excluded_k8s=()):
     ts = read_text(args.stewards_ts, "stewards.ts")
     pinned = read_json(args.pinned, "pinned-sources.json")
     if not isinstance(pinned, dict):
         raise InputError("pinned-sources.json: not an object")
     ctx = {
         "steward_specs": parse_stewards(ts),
-        "k8s_specs": parse_k8s_stewards(ts),
         "approvals": parse_approvals(read_text(args.approvals, "schedule-approvals.yaml")),
         "pins": [x for x in pinned.get("alert_steward_pins", []) if isinstance(x, dict)] if isinstance(pinned.get("alert_steward_pins", []), list) else [],
     }
@@ -455,9 +754,10 @@ def build_ctx(args):
         raise InputError("seats.json: no `seats` object")
     ctx["seats"] = set(seats["seats"])
     ctx["k8s_dirs"] = tree_k8s_dirs(args.k8s_dir) if args.k8s_dir else list(pinned.get("k8s_steward_dirs", []))
+    ctx["k8s_workloads"] = tree_k8s_workloads(args.k8s_dir, excluded_k8s) if args.k8s_dir else dict(pinned.get("k8s_workloads", {}))
     ctx["lead_types"] = tree_lead_types(args.leads_dir) if args.leads_dir else dict(pinned.get("lead_types", {}))
-    if not ctx["k8s_dirs"] or not ctx["lead_types"]:
-        raise InputError("pinned-sources.json: no k8s_steward_dirs or lead_types")
+    if not ctx["k8s_dirs"] or not ctx["lead_types"] or (not args.k8s_dir and not ctx["k8s_workloads"]):
+        raise InputError("pinned-sources.json: no k8s_steward_dirs, k8s_workloads or lead_types")
     return ctx
 
 
@@ -484,7 +784,8 @@ def run(args):
     reg = read_json(args.register, "agents.json")
     if not isinstance(reg, dict):
         raise InputError("agents.json: not an object")
-    ctx = build_ctx(args)
+    excluded_k8s = {e["id"] for e in not_agents(reg) if isinstance(e, dict) and e.get("kind") == "k8s-dir" and _str(e.get("id"))}
+    ctx = build_ctx(args, excluded_k8s=excluded_k8s)
     problems = shape(reg, ctx) + coverage(reg, ctx) + alert_steward(reg, ctx)
     mode = "live" if (args.k8s_dir or args.leads_dir) else "pinned"
     if args.k8s_dir:
@@ -496,7 +797,9 @@ def run(args):
         if not isinstance(tj, dict):
             raise InputError("steward-threads.json: not an object")
         problems += threads(reg, sorted(tj))
-    fields = {"mode": mode, "agents": len(_agents(reg)), "threads_file": bool(args.threads_file), "problem_count": len(problems)}
+    if args.check_retired_hook:
+        problems += retired_hook(args.check_retired_hook)
+    fields = {"mode": mode, "agents": len(_agents(reg)), "threads_file": bool(args.threads_file), "retired_hook_checked": bool(args.check_retired_hook), "problem_count": len(problems)}
     if problems:
         for line in problems:
             print(line)
@@ -514,6 +817,7 @@ def main(argv=None):
     ap.add_argument("--k8s-dir", help="an extracted homelab repo's k8s folder (never a working tree)")
     ap.add_argument("--leads-dir", help="an extracted coordinator repo's leads folder (never a working tree)")
     ap.add_argument("--threads-file", help="steward-threads.json: every key must be some row's thread: brain")
+    ap.add_argument("--check-retired-hook", nargs="?", const=str(DEFAULT_RETIRED_HOOK), default=None, metavar="PATH", help="fail unless the homelab-chat hook denies retired coordinator and ledger commands")
     try:
         args = ap.parse_args(argv)
     except SystemExit as stop:  # a usage error (exit 2) or --help (exit 0): both leave a record
