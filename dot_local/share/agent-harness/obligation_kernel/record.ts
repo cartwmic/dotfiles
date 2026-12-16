@@ -218,7 +218,13 @@ function ownerEvidence(t: Trace, workflowId: string, stage: string): { item: Obj
     if ((err as NodeJS.ErrnoException).code === "ENOENT") stop(3, "owner-answers-missing");
     stop(3, "owner-answers-error");
   }
-  const raw = fs.readFileSync(outFile, "utf8");
+  // A zero exit that wrote no file is an exporter error, not a crash (approved plan: owner-answers-error).
+  let raw: string;
+  try {
+    raw = fs.readFileSync(outFile, "utf8");
+  } catch {
+    return stop(3, "owner-answers-error");
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
