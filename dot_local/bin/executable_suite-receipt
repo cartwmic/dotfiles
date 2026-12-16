@@ -74,19 +74,49 @@ def utc(t=None):
     return datetime.datetime.fromtimestamp(time.time() if t is None else t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def log(sub, outcome, code, **fields):
-    """One JSON line, one write. A log that cannot be written never changes the exit code."""
-    rec = {"utc": utc(), "sub": sub, "outcome": outcome, "exit": code, "thread": os.environ.get("T3CODE_THREAD_ID") or None,
-           "job": os.environ.get("RUN_AND_WAKE_JOB") or None, **fields}
+def receipt_line(sub, outcome, code, fields):
+    """The fields of one log row, without its time and thread. Every row has lane, wall_s, starts and cpu_util. Ordinary runs are the
+    `suite` lane: wall_s is the run's seconds, starts is 1 once kgate was asked to run, and cpu_util is null (not measured on this lane)."""
+    base = {"sub": sub, "outcome": outcome, "exit": code, "lane": "suite", "wall_s": fields.get("seconds"), "starts": 0, "cpu_util": None}
+    return {**base, **fields}
+
+
+def row(sub, outcome, code, fields):
+    """One complete log row: the fields plus when, and which thread and job wrote it."""
+    return {"utc": utc(), "thread": os.environ.get("T3CODE_THREAD_ID") or None, "job": os.environ.get("RUN_AND_WAKE_JOB") or None,
+            **receipt_line(sub, outcome, code, fields)}
+
+
+def write_line(path, rec):
+    """One JSON line, one append. True only when the whole line is written."""
     try:
-        os.makedirs(state_dir(), exist_ok=True)
-        fd = os.open(log_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, (json.dumps(rec) + "\n").encode())
+            data = (json.dumps(rec) + "\n").encode()
+            return os.write(fd, data) == len(data)
         finally:
             os.close(fd)
     except OSError:
-        pass
+        return False
+
+
+def settle(result, written, fresh_pass):
+    """What a run's result becomes when its log row could not be written. Pure: no I/O, no printing. Returns (result, unlink, note).
+    A row that was written leaves the result as it is. A row that was not fails the run with one reason, keeps every other key (so the
+    caller's suite and key checks still hold) and records what it was in `prior`. `unlink` is true only for a pass this run just remembered.
+    The caller prints `note` and does the unlink."""
+    if written:
+        return result, False, None
+    settled = dict(result, ok=False, exit=3, outcome="execution-failure", reasons=["log-write-failed"],
+                   prior={"outcome": result.get("outcome"), "exit": result.get("exit"), "reasons": result.get("reasons")})
+    note = "suite-receipt: cannot write suite-receipts.jsonl (run was %s: %s)" % (result.get("outcome"), ", ".join(result.get("reasons") or []) or "no reason")
+    return settled, bool(fresh_pass), note
+
+
+def log(sub, outcome, code, **fields):
+    """One JSON line, one write. A log that cannot be written never changes the exit code (refusals, status and report rows are not runs)."""
+    write_line(log_path(), row(sub, outcome, code, fields))
     return code
 
 
@@ -352,14 +382,25 @@ def cmd_run(args):
         return refuse("run", "SUITE_RECEIPT_LOCK_WAIT and SUITE_RECEIPT_LOCK_POLL must be numbers (seconds)", **base)
     sig = Signals()
 
-    def finish(code, outcome, **extra):
-        return log("run", outcome, code, seconds=round(time.monotonic() - t0, 3), **base, **extra)
+    def finish(code, outcome, receipt=None, **extra):
+        """Log the run's row. A row that cannot be written fails the run, and a pass this run just remembered is forgotten (settle decides)."""
+        fields = dict(seconds=round(time.monotonic() - t0, 3), deadline_off=False, **base, **extra)
+        result, unlink, note = settle({"ok": code == 0, "outcome": outcome, "exit": code, "reasons": []},
+                                      write_line(log_path(), row("run", outcome, code, fields)), receipt is not None and outcome == "pass")
+        if note:
+            print(note, file=sys.stderr)
+        if unlink:
+            try:
+                os.unlink(receipt)
+            except OSError:
+                pass
+        return result["exit"]
 
-    def ran(code, **extra):
+    def ran(code, receipt=None, **extra):
         stopped = sig.signum is not None
         if stopped:
-            return finish(128 + sig.signum, "interrupted", **extra)
-        return finish(code, "pass" if code == 0 else "fail", **extra)
+            return finish(128 + sig.signum, "interrupted", starts=1, **extra)
+        return finish(code, "pass" if code == 0 else "fail", receipt=receipt, starts=1, **extra)
 
     if os.environ.get("SUITE_RECEIPT_DISABLE") == "1":
         return ran(run_kgate(argv, sig), disabled=True)
@@ -403,7 +444,7 @@ def cmd_run(args):
         return ran(code, tree_changed=True, **flags)
     write_receipt(key, {"key": key, "utc": utc(), "suite": suite, "tree": tree, "rel_cwd": tr.rel_cwd, "argv": argv,
                         "seconds": round(time.monotonic() - t0, 3)})
-    return ran(code, **flags)
+    return ran(code, receipt=receipt_file(key), **flags)
 
 
 # ---------------------------------------------------------------- status, report

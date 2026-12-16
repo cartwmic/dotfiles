@@ -16,6 +16,7 @@ that cannot be parsed fails closed.
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -23,12 +24,22 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import re
 
 ENV_BASE = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 ISOLATED_ENV = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "OBL_LOG", "TMPDIR", "TEMP", "TMP")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# The hard cap on one run, the idle guard, and the one switch that turns both guards off (logged by the host, recorded here).
+DEADLINE_S = 300
+DEADLINE_OFF_ENV = "SUITE_RECEIPT_DEADLINE_OFF"
+SLOT_CPUS = 4
+IDLE_MIN_WALL_S = 30
+IDLE_MAX_UTIL = 0.15
+DRAIN_S = 5
+CPU_MAX = "/sys/fs/cgroup/cpu.max"
+CPU_STAT = "/sys/fs/cgroup/cpu.stat"
 
 
 class Stopped(Exception):
@@ -150,34 +161,152 @@ def cgroup_text():
         return ""
 
 
+def read_text(path):
+    """The file's text, or None when it cannot be read. The guards fail open on None; the deadline does not need it."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def deadline_for(off, asked):
+    """The run's cap in seconds, or None when the guards are off. `asked` can only lower the cap, and it must be a finite number above 0."""
+    if off:
+        return None
+    if asked is None:
+        return DEADLINE_S
+    if isinstance(asked, bool) or not isinstance(asked, (int, float)) or not math.isfinite(asked) or asked <= 0:
+        raise ValueError("--deadline-s must be a finite number above 0")
+    return min(asked, DEADLINE_S)
+
+
+def cpu_util(cpu_s, wall_s, cpus):
+    """CPU seconds used over the run, as a share of all its CPUs, to 3 places. None when any input is missing or unusable."""
+    if cpu_s is None or wall_s is None or cpus is None or wall_s <= 0 or cpus < 1:
+        return None
+    return round(cpu_s / (wall_s * cpus), 3)
+
+
+def idle_reason(off, wall_s, cpus, util):
+    """'idle-cpu' when a run on more than one 4-CPU slot, lasting IDLE_MIN_WALL_S or more, used under IDLE_MAX_UTIL of its CPUs. Otherwise None."""
+    if off or util is None or cpus is None:
+        return None
+    if cpus > SLOT_CPUS and wall_s >= IDLE_MIN_WALL_S and util < IDLE_MAX_UTIL:
+        return "idle-cpu"
+    return None
+
+
+def cpus_of(cpu_max_text, cpu_count):
+    """The CPUs the container may use, from cgroup v2 cpu.max ("quota period", or "max" for no limit). None when unknown."""
+    if cpu_max_text is None:
+        return None
+    parts = cpu_max_text.split()
+    if len(parts) != 2:
+        return None
+    if parts[0] == "max":
+        return cpu_count
+    try:
+        quota, period = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if quota <= 0 or period <= 0:
+        return None
+    return math.ceil(quota / period)
+
+
+def cpu_usage_s(cpu_stat_text):
+    """Seconds of CPU the cgroup has used (usage_usec from cpu.stat), or None."""
+    if cpu_stat_text is None:
+        return None
+    for line in cpu_stat_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "usage_usec":
+            try:
+                return int(parts[1]) / 1e6
+            except ValueError:
+                return None
+    return None
+
+
+def kill_group(proc):
+    """SIGKILL the child's process group. It may already be gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_bounded(proc, deadline, reasons):
+    """(exit code, output bytes, killed) for a started child. Past `deadline` its group is killed and what it wrote is kept.
+    Communicate returns the cumulative output each time, so the latest value is the whole output: never join two of them."""
+    if deadline is None:
+        out, _ = proc.communicate()
+        return proc.returncode, out or b"", False
+    try:
+        out, _ = proc.communicate(timeout=deadline)
+        return proc.returncode, out or b"", False
+    except subprocess.TimeoutExpired:
+        reasons.append("deadline")
+    kill_group(proc)
+    try:
+        out, _ = proc.communicate(timeout=DRAIN_S)
+    except subprocess.TimeoutExpired as drain:
+        reasons.append("drain-timeout")   # a process that left the group still holds the pipe: stop waiting for it
+        out = drain.stdout
+    return proc.returncode, out or b"", True
+
+
+def reap(proc):
+    """Kill what is left of the child's process group, close its pipe and wait for it. Runs on every exit path, before scratch is removed."""
+    if proc is None:
+        return
+    kill_group(proc)
+    if proc.stdout is not None:
+        proc.stdout.close()
+    proc.wait()
+
+
 def main():
+    t0 = time.monotonic()
     parser = argparse.ArgumentParser(description="Isolated proof runner for obligation receipts.")
     parser.add_argument("--skip-parser", required=True, choices=["unittest", "unittest-counted", "pytest", "obl-replay", "declared"])
     parser.add_argument("--watch", action="append", default=[], help="a path whose digest must not change")
     parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="a variable CMD may see; nothing else from the host")
     parser.add_argument("--nonce", required=True, help="the host's per-run token, echoed in the receipt")
+    parser.add_argument("--deadline-s", type=float, default=None, help="a lower cap than 300 s (tests only; hosts never send it)")
+    parser.add_argument("--deadline-off", action="store_true", help="turn off the deadline and idle guards (the host logs it)")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     allowed, reasons = parse_env(args.env)
+    off = args.deadline_off or os.environ.get(DEADLINE_OFF_ENV) == "1"
+    try:
+        deadline = deadline_for(off, args.deadline_s)
+    except ValueError as e:
+        parser.error(str(e))
+    cpu_before = cpu_usage_s(read_text(CPU_STAT))
+    cpus = cpus_of(read_text(CPU_MAX), os.cpu_count())
 
     # Cleanup runs on every path: a spawn error, a stop signal or a failed watch read all reach the finally block.
     scratch = tempfile.mkdtemp(prefix="obl-home-")
     previous = {s: signal.signal(s, stop_on_signal) for s in STOP_SIGNALS}
-    ran, output, watched_before = None, b"", {}
+    ran, output, watched_before, proc, killed = None, b"", {}, None, False
     try:
         watched_before = watch_digests(args.watch)
         if not cmd:
             reasons.append("no-command")
         else:
             try:
-                proc = subprocess.run(cmd, env=command_env(scratch, allowed), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                ran, output = proc.returncode, proc.stdout
+                proc = subprocess.Popen(cmd, env=command_env(scratch, allowed), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             except OSError:
                 reasons.append("spawn-failed")
+            else:
+                ran, output, killed = run_bounded(proc, deadline, reasons)
     except Stopped as stop:
         reasons.append("signal-%d" % stop.signum)
     finally:
+        reap(proc)
         shutil.rmtree(scratch, ignore_errors=True)
         teardown_clean = not os.path.exists(scratch)
         for s, handler in previous.items():
@@ -188,10 +317,19 @@ def main():
     if "unreadable" in watched_before.values() or watched_before != watched_after:
         reasons.append("watched-changed")
 
+    # The idle guard: CPU used over the whole run, as a share of the container's CPUs. Unmeasured (no child, or no cgroup file) means no guard.
+    wall_s = round(time.monotonic() - t0, 3)
+    cpu_after = cpu_usage_s(read_text(CPU_STAT)) if proc is not None else None
+    cpu_s = None if cpu_before is None or cpu_after is None else cpu_after - cpu_before
+    util = cpu_util(cpu_s, wall_s, cpus)
+    idle = idle_reason(off, wall_s, cpus, util)
+    if idle:
+        reasons.append(idle)
+
     text = output.decode("utf-8", errors="replace")
     skips = None
     if ran is not None:
-        if ran != 0:
+        if ran != 0 and not killed:   # a killed run's code is the kill, and the reason is `deadline`
             reasons.append("exit-" + str(ran))
         skips = count_skips(args.skip_parser, text, text if args.skip_parser == "declared" else "")
         if skips is None:
@@ -233,6 +371,11 @@ def main():
         "cgroup_sha256": digest_bytes(cgroup.encode("utf-8")),
         "watched_before": watched_before,
         "watched_after": watched_after,
+        "wall_s": wall_s,
+        "cpus": cpus,
+        "cpu_util": util,
+        "deadline_s": deadline,
+        "deadline_off": off,
     }
     print("OBL-RECEIPT " + json.dumps(receipt, sort_keys=True), flush=True)
     return 0 if receipt["ok"] else 1
