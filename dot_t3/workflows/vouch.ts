@@ -532,6 +532,7 @@ workflow(
         returns: Schema.Struct({
           ok: Schema.Boolean, outcome: Schema.String, detail: Schema.String, seatsJson: Schema.String, effort: Schema.NullOr(Schema.String),
           outDir: Schema.String, realFile: Schema.String, holder: Schema.String, lockPathsJson: Schema.String, lineageBase: Schema.Number, lineageLimit: Schema.Number,
+          journaledDiff: Schema.optionalKey(Schema.Boolean), // true from the journaled churn diff on: a start step journaled without it keeps its live diff on resume
         }),
       },
       Effect.gen(function* () {
@@ -616,7 +617,7 @@ workflow(
           limit = 2 * maxRounds;
         }
         appendLog(payload.name, "start", "recorded", Date.now() - t0, { level, file: base, parallel: payload.parallel !== false, max_rounds: maxRounds, fast, reader_effort: loggedEffort, gate, ...(scoped ? { repair_mode: "scoped", ...secondLog } : {}), out_dir: folder, lineage_base: base0, ...(reason ? { lineage_reset: reason.slice(0, 300) } : {}) });
-        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, effort: runEffort, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit };
+        return { ok: true, outcome: "recorded", detail: added.out.trim().slice(0, 200), seatsJson, effort: runEffort, outDir: folder, realFile: real, holder: startHolder, lockPathsJson: JSON.stringify(wanted), lineageBase: base0, lineageLimit: limit, journaledDiff: true };
       }),
     );
     if (!start.ok) {
@@ -1053,8 +1054,20 @@ workflow(
       // The churn judge: every round goes into its input, oldest first, with its findings and its diff from the round before (empty on round 1).
       // From round 2 on it judges: a reversal of an earlier repair stops the run on the first reversal. progress goes on; churn and uncertain stop.
       // The copies are the ones prepare-r${rd} archived in OUT/rN/, so the diff is between two real files.
+      // From `journaledDiff` on the diff is journaled (`churn-diff-rN`), so a replay reads the recorded diff and runs no second one.
       const prevCopy = rd > 1 ? path.join(outDir, `r${rd - 1}`, base) : "";
-      const diffText = prevCopy ? sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out : "";
+      let diffText = "";
+      if (prevCopy && start.journaledDiff) {
+        diffText = (yield* step(
+          `churn-diff-r${rd}`,
+          { returns: Schema.Struct({ diff: Schema.String }) },
+          Effect.gen(function* () {
+            return { diff: sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out };
+          }),
+        )).diff;
+      } else if (prevCopy) {
+        diffText = sh("diff", ["-u", prevCopy, path.join(prep.roundDir, base)]).out; // a run journaled before journaledDiff keeps its live diff
+      }
       const findings = JSON.parse(logged.findingsJson) as string[];
       churnRounds = [...churnRounds, { round: rd, findings, diff: diffText, diffStat: `${changedLines(diffText)} lines changed` }];
       if (rd >= 2) {
