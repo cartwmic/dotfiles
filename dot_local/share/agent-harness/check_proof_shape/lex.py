@@ -12,6 +12,8 @@ import re
 import tokenize
 from dataclasses import dataclass, field
 
+FSTRING_START = getattr(tokenize, "FSTRING_START", None)  # Python 3.12 and later
+FSTRING_END = getattr(tokenize, "FSTRING_END", None)
 KINDS = {"py": "py", "ts": "ts", "mts": "ts", "tsx": "ts", "js": "ts", "mjs": "ts", "cjs": "ts", "sh": "sh"}
 
 
@@ -61,9 +63,9 @@ def _lex_py(text):
     toks, fstart = [], None
     for tt in tokenize.generate_tokens(io.StringIO(text).readline):
         s, e = offset(tt.start), offset(tt.end)
-        if tt.type == tokenize.FSTRING_START:
+        if FSTRING_START is not None and tt.type == FSTRING_START:
             fstart = s
-        elif tt.type == tokenize.FSTRING_END and fstart is not None:
+        elif FSTRING_END is not None and tt.type == FSTRING_END and fstart is not None:
             toks.append(Tok("str", text[fstart:e], fstart, e))
             fstart = None
         elif fstart is not None:
