@@ -1595,7 +1595,7 @@
    "id": "DP-15",
    "file": "design-principles.md",
    "kind": "section",
-   "text_sha256": "3723bac43cb52f4beea169ead8399c3f6e3a5f989db214d120858af7c5840d33",
+   "text_sha256": "4739787ba9b6ce7d2cc8a87e95e4c0147b515854da2a1b80e9c8d3da808548d9",
    "actual": 4,
    "should_be": 3,
    "enforcer": null,
