@@ -343,17 +343,12 @@ function decide(argv: string[], t: Trace): Files {
       continue;
     }
     const r = matches[0];
-    // Causes are noted in the kernel's check order (author, status, complete, stale, verdict); the first one noted wins.
+    // Causes are noted in the kernel's check order (author, complete, stale, verdict); the first one noted wins.
     const item: Obj = { row, kind: "judge", producer: name, head: record.head, citations: [], legacy: true };
     if (name === AUTHOR) noteRow(t, row, "author-produced");
-    // failed:true means the reviewer invocation did not return a usable reply (change.ts reviewedFrom). It is not a
-    // review verdict: status error makes the kernel report unproven (errored), not violated.
+    // failed:true is a failing review. It reaches the kernel as a fail verdict, so the row is violated (approved plan, proof 4).
     const failed = r.failed === true;
-    if (failed) {
-      item.status = "error";
-      noteRow(t, row, "judge-errored");
-    }
-    const verdict = failed ? undefined : r.verdict === "pass" ? "pass" : r.verdict === "fail" ? "fail" : undefined;
+    const verdict = failed ? "fail" : r.verdict === "pass" ? "pass" : r.verdict === "fail" ? "fail" : undefined;
     if (verdict !== undefined) item.verdict = verdict;
     // A pass whose diff went through cutText is unproven. Only diffCut:false counts as an uncut diff.
     if (verdict === "pass" && r.diffCut !== false) {
@@ -361,6 +356,7 @@ function decide(argv: string[], t: Trace): Files {
       noteRow(t, row, "judge-diff-cut");
     }
     if (record.head !== prHead) noteRow(t, row, "judge-stale");
+    if (failed) noteRow(t, row, "judge-failed");
     if (verdict === undefined) noteRow(t, row, "no-verdict");
     judges.push(item);
   }
