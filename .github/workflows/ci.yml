@@ -144,6 +144,13 @@ jobs:
           MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           echo "proof shape: diff $MERGE_BASE..$HEAD_SHA (merge base of $BASE_SHA and the head)"
           python3 dot_local/bin/executable_check-proof-shape --base "$MERGE_BASE" --head "$HEAD_SHA"
+      - name: "Proof shape: save the check's log (check-proof-shape.jsonl) as a workflow artifact"
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-proof-shape-log
+          path: ${{ runner.temp }}/state/agent-harness/check-proof-shape.jsonl
+          if-no-files-found: warn
       # The refusal baseline (scripts/refusal-log-baseline.txt) only shrinks: scripts/ci-linux.sh checks each command against it, and this step checks the baseline
       # against its copy at the merge base, so a change cannot add an exit and raise the count together. PRs only: it needs the PR's base, and main has none.
       - name: "Refusal baseline: fail when it gains a line or raises a count since the base (scripts/check-refusal-log.py --base)"
