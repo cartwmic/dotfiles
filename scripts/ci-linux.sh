@@ -4,7 +4,8 @@
 # discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the timing-bound kgate tests of tests/kgate/timing-bound.txt, which only run
 # with CI_OLD_SUITE=1, each in a process of their own after it).
 #
-# Installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
+# The second workflow shard stops after the shared Python, Node and offline chezmoi setup and its tests.
+# The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
 # agent-scratch, zshenv and agent-docker tests), node, and python3 (3.14). tests/omarchy-remote-unlock also
 # needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi and the
 # apt packages first. On another Linux host, install them yourself, then run this from the repo.
@@ -32,7 +33,9 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
   export XDG_RUNTIME_DIR
 fi
 
-for tool in chezmoi zsh lsof rsync node python3; do
+tools="chezmoi node python3"
+if [ "$ci_shard" != 2/2 ]; then tools="$tools zsh lsof rsync"; fi
+for tool in $tools; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "[ci-linux] ERROR: $tool is not on PATH" >&2
     exit 1
@@ -55,6 +58,16 @@ pwsh_dir=
 DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 export DOTFILES_TEST_SOURCE_DIR
 trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+
+# Run the workflow shard alone before preparing the remaining Linux suites.
+# Leg 2 exits here. On leg 1 the pool reads the shard evidence and reports failures.
+# Invoke ci-par directly so suite readers find the pool call below.
+if [ -n "$ci_shard" ]; then
+  shard_rc=0
+  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" CI_MARKER_FILE="$ci_marker_file" ./scripts/ci-par.py || shard_rc=1
+  if [ "$ci_shard" != 1/2 ]; then exit "$shard_rc"; fi
+fi
+
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
 # download, the checksum and the unzip (about 2 CPU seconds). bun_cache is empty when there is no cache folder or bun is already on PATH.
 bun_cache=
@@ -109,7 +122,7 @@ node_compile_cache=
 [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 
 # A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-# In a sharded leg this starts after the shard run below, and only on leg 1.
+# An unsharded run starts it here. A sharded leg 1 starts it after its shard run, further down; leg 2 never gets that far.
 if [ -z "${ci_shard:-}" ]; then
   scripts/warm-chromium.sh &
   warm_pid=$!
@@ -219,13 +232,8 @@ node_tests() {
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]
 }
-# AGENT-323: a sharded leg runs its half of tests/t3-workflows first, here, alone on the runner. Leg 2 (shard 2/2) stops after it. Leg 1 (1/2) goes on to
-# the rest of the work and passes its shard's result to the pool call below through the evidence file. The shard names are set for that one command only,
-# and it runs the executable ci-par, so the suite readers see the pool call below as the first ci-par call.
+# A sharded leg 1 starts its Chromium warm-up here, after its shard run (an unsharded run starts it above). Leg 2 has exited by now.
 if [ -n "$ci_shard" ]; then
-  shard_rc=0
-  CI_WORKFLOW_SHARD="$ci_shard" CI_WORKFLOW_SHARD_FILE="$ci_shard_file" CI_LEG_START_FILE="$ci_leg_start_file" CI_MARKER_FILE="$ci_marker_file" ./scripts/ci-par.py || shard_rc=1
-  if [ "$ci_shard" != 1/2 ]; then exit "$shard_rc"; fi
   scripts/warm-chromium.sh &
   warm_pid=$!
 fi
