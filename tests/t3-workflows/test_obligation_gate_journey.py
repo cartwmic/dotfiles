@@ -128,6 +128,7 @@ same(oblRows().map((r) => [r.cmd, r.outcome, r.verdict, r.cause, r.gate]), [['ga
 # a scratch git repo whose origin is the shared-bar dotfiles remote, receipts from the real proof_run.py, and a store with the
 # three T3 tables the exporter reads. Nothing is copied from the live T3 store.
 REPO = Path(__file__).resolve().parents[2]
+FIXTURES = Path(__file__).parent / "fixtures" / "obligation-gate"  # synthetic seed SQL; the live store is never read or written
 KERNEL = REPO / "dot_local" / "share" / "agent-harness" / "obligation_kernel"
 WF = "wf-real-chain-1"
 INTENT = hashlib.sha256(b"approved intent").hexdigest()
@@ -193,18 +194,14 @@ class ChainFixture(unittest.TestCase):
         if self.store.exists():
             self.store.unlink()
         con = sqlite3.connect(self.store)
-        con.executescript("""
-          CREATE TABLE workflow_steps (run_id TEXT, name TEXT, kind TEXT, started_at TEXT, result_json TEXT);
-          CREATE TABLE auth_sessions (session_id TEXT, client_device_type TEXT);
-          CREATE TABLE orchestration_v2_projection_messages (message_id TEXT, created_at TEXT, payload_json TEXT);
-        """)
+        con.executescript((FIXTURES / "store-schema.sql").read_text())
         result = {"choice": "approve", "answeredAt": "2026-12-16T10:05:00.000Z", "answeredBy": "Michael"}
         if session is not None:
             con.execute("INSERT INTO auth_sessions VALUES ('s1', ?)", (session,))
             result["answeredBySession"] = "s1"
         if message is not None:
-            con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)", message)
-            result["ownerMessage"] = message[0]
+            con.executescript((FIXTURES / "projection-messages.sql").read_text())
+            result["ownerMessage"] = message
         con.execute("INSERT INTO workflow_steps VALUES (?, 'approve-plan', 'ask', '2026-12-16T10:00:00.000Z', ?)", (run, json.dumps(result)))
         con.commit()
         con.close()
@@ -280,13 +277,13 @@ class RealChain(ChainFixture):
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
 
     def test_owner_relay_from_mobile_holds(self):
-        self.set_store(session=None, message=("m2", "2026-12-16T10:02:00.000Z", json.dumps({"createdBy": "user", "creationSource": "mobile", "text": "approve"})))
+        self.set_store(session=None, message="m2")
         obl = self.chain(self.record())
         self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
         self.assertIn("VERDICT holds", obl.stdout)
 
     def test_server_relay_blocks(self):
-        self.set_store(session=None, message=("m1", "2026-12-16T10:02:00.000Z", json.dumps({"createdBy": "user", "creationSource": "server", "text": "approve"})))
+        self.set_store(session=None, message="m1")
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
 
 
@@ -380,7 +377,7 @@ class MergeGateReal(ChainFixture):
         self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
 
     def test_merge_gate_blocks_a_server_relay(self):
-        self.set_store(session=None, message=("m1", "2026-12-16T10:02:00.000Z", json.dumps({"createdBy": "user", "creationSource": "server", "text": "approve"})))
+        self.set_store(session=None, message="m1")
         self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
 
     def test_report_mode_lets_the_no_receipt_chain_merge(self):
