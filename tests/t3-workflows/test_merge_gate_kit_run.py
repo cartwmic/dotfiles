@@ -71,7 +71,7 @@ const setShow = (show) => fs.writeFileSync(showFile, JSON.stringify(show));
 const PR = 'https://github.com/cartwmic/scratch/pull/7';
 setGh({ mergeCommit: squashCommit(BASE), pr: { headRefOid: PRHEAD, baseRefOid: BASE } });
 const kitGate = async (show, extra = {}) => { delete process.env.KIT_FAKE_MODE; if (extra.mode) process.env.KIT_FAKE_MODE = extra.mode; if (show) setShow(show); clearMerges(); fs.writeFileSync(kitCalls, '');
-  const { mode, ...rest } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, kitRun: { id: 'run-1' }, ...rest })).result; };
+  const { mode, ...rest } = extra; return (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR, kitRun: { id: 'run-1' }, ...rest })).result; };
 const blockedDetail = () => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';
 const statuses = () => ghPosts('status');
 const refuses = async (what, show, want, extra = {}) => {
@@ -215,7 +215,7 @@ const both = await kitGate(kitShow(), { changeRecord: writeRecord() });
 same([both.merged, both.outcome], [false, 'blocked: change-record'], 'both a record and a run');
 if (!blockedDetail().includes('name one')) fail(blockedDetail());
 same(fs.readFileSync(kitCalls, 'utf8'), '', 'no kit call for an ambiguous payload');
-const none = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR })).result;
+const none = (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR })).result;
 same([none.merged, none.outcome], [false, 'blocked: change-record'], 'neither');
 same(blockedDetail(), 'change-record: no change record: the PR did not come through the change workflow', 'the refusal text is the old one');
 // a good run still merges after the refusals (the gate keeps no state)
@@ -229,7 +229,7 @@ class TheRecordPathIsUnchanged(unittest.TestCase):
     def test_a_t3_change_record_still_passes_and_a_failed_reviewer_is_named_as_before(self):
         scenario("kit-old-record", r"""
 fs.writeFileSync(kitCalls, '');
-const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord({ head: PRHEAD, baseSha: BASE, checkin: { state: 'passed', head: PRHEAD, reason: '' } }) })).result;
+const out = (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR, changeRecord: writeRecord({ head: PRHEAD, baseSha: BASE, checkin: { state: 'passed', head: PRHEAD, reason: '' } }) })).result;
 same([out.merged, out.outcome], [true, 'merged'], 'a T3 change record on the PR head merges');
 same(fs.readFileSync(kitCalls, 'utf8'), '', 'and no kit command ran');
 const bad = mergeGateMod.validateChangeRecord({ outcome: 'completed', head: PRHEAD, reviews: [{ name: 'neon', verdict: 'fail' }], checkin: { state: 'not-applicable' } }, PRHEAD);

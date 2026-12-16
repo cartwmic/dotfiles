@@ -32,6 +32,7 @@ HELPER = HERE / "public_gh.js"
 # The scenario's own helpers. They run after `head` (the PATCH and HELPER constants) and before each body.
 PRELUDE_JS = r"""
 const PR = 'https://github.com/cartwmic/dotfiles/pull/1847';
+const gateRepo = newRepo(); setBar(gateRepo, 'shared');  // origin cartwmic/dotfiles: the PR's repo, so the shared bar
 const HEAD_1847 = '311756c1acaeb2b3f9c09cf0495d078172511f09';
 const BASE_1847 = '75d3edaaac788af3b003700eeee2cd701cb3f96e';
 const BASE_MOVED = 'f'.repeat(40);
@@ -75,7 +76,7 @@ const runCase = async ({ cfg = {}, pr = {}, record = {} } = {}) => {
   asks.length = 0;
   const changeRecord = writeRecord({ head: HEAD_1847, baseSha: BASE_1847, checkin: { state: 'passed', head: HEAD_1847, reason: '' }, intentFile, intentSha: sha256(INTENT), ...record });
   const before = intentCalls().length;
-  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord, intentFile })).result;
+  const out = (await runAsync('merge-gate', { project: '/tmp', projectPath: gateRepo, prUrl: PR, changeRecord, intentFile })).result;
   const row = logRows().filter((r) => r.workflow === 'merge-gate' && r.action === 'check-plan' && r.prUrl === PR).pop();
   const ran = intentCalls().length > before;
   return { out, row, ran, delivered: ran ? intentCaptured('delivered') : null, calls: pubCalls() };

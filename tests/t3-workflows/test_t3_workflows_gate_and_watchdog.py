@@ -18,7 +18,9 @@ from harness_lib import CHANGE_COMMON, WATCHDOG, run_harness, workflow_source  #
 GATE_COMMON = r"""
 const PRX = 'https://github.com/cartwmic/scratch/pull/7';
 const PRXS = 'https://github.com/cartwmic/dotfiles/pull/7';
-const gate = async (extra = {}, rec = {}, rest = {}) => { clearMerges(); asks.length = 0; const { bar, ...ex } = extra; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? PRXS : PRX, changeRecord: writeRecord(rec), ...ex, ...rest })).result; };
+const personalRepo = newRepo();  // origin cartwmic/scratch: the personal PR's repo
+const sharedRepo = newRepo(); setBar(sharedRepo, 'shared');  // origin cartwmic/dotfiles: the shared PR's repo
+const gate = async (extra = {}, rec = {}, rest = {}) => { clearMerges(); asks.length = 0; const { bar, ...ex } = extra; const url = rest.prUrl || ex.prUrl || (bar === 'shared' ? PRXS : PRX); return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? PRXS : PRX, changeRecord: writeRecord(rec), projectPath: url === PRXS ? sharedRepo : personalRepo, ...ex, ...rest })).result; };
 const statusPosts = () => ghPosts('status');
 const lastStatus = () => statusPosts().slice(-1)[0];
 const blockedWith = async (what, outcome, extra = {}, rec = {}) => {
@@ -57,10 +59,10 @@ same(v({ closeoutOverride: { reason: ' ' } }).ok, false, 'closeout override with
 
 // no record at all: blocked on both bars, with a failure status on the PR head
 {
-  const out = await runAsync('merge-gate', { project: '/tmp', prUrl: PRX });
+  const out = await runAsync('merge-gate', { project: '/tmp', projectPath: personalRepo, prUrl: PRX });
   same([out.result.merged, out.result.outcome], [false, 'blocked: change-record'], 'no changeRecord');
   same(statusPosts().map((x) => [x.context, x.state, x.sha]), [['merge-gate/passed', 'failure', HEAD]], 'no changeRecord: one failure status');
-  const sh = await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS });
+  const sh = await runAsync('merge-gate', { project: '/tmp', projectPath: sharedRepo, prUrl: PRXS });
   same([sh.result.merged, sh.result.outcome], [false, 'blocked: change-record'], 'no changeRecord on the shared bar');
   same(asks.length, 0, 'the owner is not asked to merge a PR with no record');
 }
@@ -168,10 +170,13 @@ const stop = async (what, outcome, url, prep = () => {}, undo = () => {}, extra 
   same(mergeList(), [], `${what}: nothing merged`);
   same(endNotices(url, outcome).length >= 1, true, `${what}: the end was told to the Coordinator thread`);
 };
-await stop('an unknown repo', 'bar-unknown', 'https://github.com/someone-else/thing/pull/3');
+// a repo whose origin is another owner's: the origin check passes, and the bar is unknown for it
+const unknownRepo = newRepo();
+execFileSync('git', ['-C', unknownRepo, 'remote', 'set-url', 'origin', 'https://github.com/someone-else/thing.git'], { stdio: 'ignore' });
+await stop('an unknown repo', 'bar-unknown', 'https://github.com/someone-else/thing/pull/3', () => {}, () => {}, { projectPath: unknownRepo });
 await stop('not a pull request url', 'bar-unknown', 'https://example.com/o/r/pull/3');
 const goodBars = process.env.BARS_PATH;
-await stop('a missing bars file', 'config-failed', PRX, () => { process.env.BARS_PATH = '/nonexistent/bars.json'; }, () => { process.env.BARS_PATH = goodBars; });
+await stop('a missing bars file', 'config-failed', PRX, () => { process.env.BARS_PATH = '/nonexistent/bars.json'; }, () => { process.env.BARS_PATH = goodBars; }, { projectPath: personalRepo });
 // a local project path must be the PR's repo
 const local = newRepo();
 same((await gate({}, {}, { projectPath: local })).outcome, 'merged', 'a project path that is the PR repo');
@@ -183,7 +188,7 @@ const savedEnv = process.env.AGENT_COORDINATOR_THREAD_ID;
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
 resetGh(); script.answer = () => 'merge'; clearMerges(); asks.length = 0;
 const before = sends().length;
-const noThread = (await runAsync('merge-gate', { project: '/tmp', prUrl: PRXS, changeRecord: writeRecord() })).result;
+const noThread = (await runAsync('merge-gate', { project: '/tmp', projectPath: sharedRepo, prUrl: PRXS, changeRecord: writeRecord() })).result;
 process.env.AGENT_COORDINATOR_THREAD_ID = savedEnv;
 same(noThread, { merged: false, outcome: 'notify-thread-failed', prUrl: PRXS }, 'no thread id ends the run');
 same([posts(), mergeList().length, asks.length, sends().length - before], [0, 0, 0, 0], 'nothing posted, merged, asked or sent');

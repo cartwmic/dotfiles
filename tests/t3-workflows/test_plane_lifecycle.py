@@ -438,7 +438,7 @@ class MergeGateKeys(unittest.TestCase):
         run_harness("gate-keys", r"""
 runScenario(async () => {
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
-const gate = async (body, payload = {}, rec = {}) => { clearMerges(); fs.writeFileSync(planeCallsFile, ''); setGh({ pr: { body } }); return (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord(rec), ...payload })).result; };
+const gate = async (body, payload = {}, rec = {}) => { clearMerges(); fs.writeFileSync(planeCallsFile, ''); setGh({ pr: { body } }); return (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR, changeRecord: writeRecord(rec), ...payload })).result; };
 const blocked = (out) => (logRows().filter((r) => r.workflow === 'merge-gate' && r.outcome === 'blocked').pop() || {}).detail || '';
 // the cases that merge, and the key each moves to Done
 for (const [what, body, payload, rec, key] of [
@@ -477,7 +477,7 @@ console.log(JSON.stringify({ ok: true }));
         run_harness("gate-comments", r"""
 runScenario(async () => {
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
-const gate = async (rec = {}) => (await runAsync('merge-gate', { project: '/tmp', prUrl: PR, changeRecord: writeRecord(rec) })).result;
+const gate = async (rec = {}) => (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: PR, changeRecord: writeRecord(rec) })).result;
 setGh({ pr: { body: 'Plane: WORK-12\n' } });
 same((await gate()).outcome, 'merged', 'a merge');
 const t = planeTexts('WORK-12');

@@ -169,9 +169,9 @@ if (existing.calls.find((c) => c.name === 'implement')) fail('change workflow in
 // 6. merge-gate never merges on a timeout or failing checks (it polls the PR's checks itself: pending past the ceiling is a timeout, a failing check blocks)
 const GATE_URL = 'https://github.com/cartwmic/scratch/pull/1'; // a personal repo: merge-gate takes the bar from the PR's repo and seats/bars.json
 setGh({ pr: { statusCheckRollup: [{ status: 'IN_PROGRESS', name: 'ci' }] } });
-if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
+if ((await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged while a check was still pending past the ceiling!');
 setGh({ pr: { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE', name: 'ci' }] } });
-if ((await runAsync('merge-gate', { project: '/tmp', prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
+if ((await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: GATE_URL, changeRecord: writeRecord() })).result.merged !== false) fail('merge-gate merged when a check was failing!');
 resetGh();
 if (mergeGateMod.checksAreClean([{ state: 'FAILURE' }]).ok !== false) fail('checksAreClean failed open on StatusContext FAILURE!');
 if (mergeGateMod.checksAreClean([{ state: 'PENDING' }]).ok !== false) fail('checksAreClean failed open on StatusContext PENDING!');
@@ -682,7 +682,8 @@ const gate = async (extra, mode = 'pass') => {
   clearMerges();
   asks.length = 0;
   const { bar, ...rest } = extra; // a scenario's way to say which repo: the bar comes from the PR's repo, never from the payload
-  return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: recordFor(rest), ...rest })).result;
+  const gateRepo = newRepo(); if (bar === 'shared') setBar(gateRepo, 'shared');  // the PR's repo: origin is the PR's repo, so the bar matches it
+  return (await runAsync('merge-gate', { project: '/tmp', projectPath: gateRepo, prUrl: bar === 'shared' ? SPR : PR, changeRecord: recordFor(rest), ...rest })).result;
 };
 
 // no intentFile: no check, the merge goes ahead. An intentFile that is named and does not exist now blocks: it used to be skipped.
@@ -2812,7 +2813,7 @@ same(r3.result.outcome, 'plane-failed', 'a plane-item that answers nothing');
 const PR = 'https://github.com/cartwmic/scratch/pull/9';
 const SPR = 'https://github.com/cartwmic/dotfiles/pull/9';
 const doneRows = () => logRows().filter((r) => r.workflow === 'merge-gate' && r.prUrl === PR && r.action === 'plane-done');
-const gate = async (extra) => { clearMerges(); asks.length = 0; const { bar, ...ex } = extra || {}; return (await runAsync('merge-gate', { project: '/tmp', prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
+const gate = async (extra) => { clearMerges(); asks.length = 0; const { bar, ...ex } = extra || {}; const gateRepo = newRepo(); if (bar === 'shared') setBar(gateRepo, 'shared'); return (await runAsync('merge-gate', { project: '/tmp', projectPath: gateRepo, prUrl: bar === 'shared' ? SPR : PR, changeRecord: writeRecord(), ...ex })).result; };
 const DONE = 'transition|WORK-12|--state|Done';
 
 // no planeItem in the payload: the change record's key finishes the merge
@@ -2876,7 +2877,7 @@ for (const [liveRequirements, prNumber, outcome] of [[[], 42, 'moved'], [['x'], 
   setGh({ mergeCommit: squashCommit(rec.baseSha, execFileSync('git', ['-C', repo, 'rev-parse', rec.head + '^{tree}'], { encoding: 'utf8' }).trim()), pr: { headRefOid: rec.head, baseRefOid: rec.baseSha, body: `Plane: ${p.planeItem}\n` } });
   clearMerges();
   const before = planeCalls().length;
-  const out = (await runAsync('merge-gate', { project: '/tmp', prUrl: url, changeRecord: recFile })).result;
+  const out = (await runAsync('merge-gate', { project: '/tmp', projectPath: repo, prUrl: url, changeRecord: recFile })).result;
   same([out.merged, out.outcome], [true, 'merged'], `liveRequirements ${JSON.stringify(liveRequirements)}: the real record merges`);
   same(logRows().filter((x) => x.workflow === 'merge-gate' && x.prUrl === url && x.action === 'plane-done').map((x) => x.outcome), [outcome], `liveRequirements ${JSON.stringify(liveRequirements)}: the plane-done row`);
   same(planeCalls().slice(before).filter((c) => c === `transition|${p.planeItem}|--state|Done`).length, outcome === 'moved' ? 1 : 0, `liveRequirements ${JSON.stringify(liveRequirements)}: Plane moved to Done only for an empty list`);
@@ -3127,7 +3128,7 @@ if (!String(rec.reviewSource.inheritedRecord).endsWith(`${full.name}.json`)) fai
 const row = logRows().find((x) => x.run === p.name && x.stage === 'adopt');
 same([row.outcome, row.inherited_record, row.owner_wait_ms, row.head, row.reviews.length], ['completed', true, 0, head, 2], 'the adopt stage row');
 // the unmodified merge-gate accepts the adopt record for its head, and checks the inherited intent
-const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ mergeCommit: squashCommit(fullRec.baseSha, gitIn(fwt, 'rev-parse', headSha + '^{tree}').trim()), pr: { headRefOid: headSha, baseRefOid: fullRec.baseSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
+const mergeOn = async (recPath, headSha) => { setIntentMode('pass'); setGh({ mergeCommit: squashCommit(fullRec.baseSha, gitIn(fwt, 'rev-parse', headSha + '^{tree}').trim()), pr: { headRefOid: headSha, baseRefOid: fullRec.baseSha, body: `Plane: ${full.planeItem}\n` } }); clearMerges(); return (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recPath })).result; };
 const mg = await mergeOn(recordFileFor(p.name), head);
 same([mg.merged, mg.outcome], [true, 'merged'], 'the unmodified merge-gate merges the adopt record');
 same(intentCaptured('messages'), 'INHERIT-INTENT-SENTINEL', 'merge-gate checked the inherited intent');
@@ -3215,7 +3216,7 @@ const approvedRec = recordOf(x.r.result);
 same([approvedRec.reviewSource.intentApprovedBy, approvedRec.intentText], ['owner-gate', 'GATE-INTENT-SENTINEL'], 'the record carries the approved intent and who approved it');
 setIntentMode('pass');
 setGh({ mergeCommit: squashCommit(approvedRec.baseSha, gitIn(repo, 'rev-parse', approvedRec.head + '^{tree}').trim()), pr: { headRefOid: approvedRec.head, baseRefOid: approvedRec.baseSha, body: `Plane: ${x.p.planeItem}\n` } }); clearMerges();
-const gmg = (await runAsync('merge-gate', { project: '/tmp', prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recordFileFor(x.p.name) })).result;
+const gmg = (await runAsync('merge-gate', { project: '/tmp', projectPath: newRepo(), prUrl: 'https://github.com/cartwmic/scratch/pull/41', changeRecord: recordFileFor(x.p.name) })).result;
 same([gmg.merged, gmg.outcome, intentCaptured('messages')], [true, 'merged', 'GATE-INTENT-SENTINEL'], 'the unmodified merge-gate merges the owner-gated adopt record and checks its intent');
 // an intent longer than a question shows: the question names the file, and the file holds all of it
 const LONG = `LONG-INTENT ${'x'.repeat(1600)} TAIL-SENTINEL`;
