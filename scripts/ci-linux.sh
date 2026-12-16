@@ -258,7 +258,6 @@ if [ -z "${KGATE_SCRIPT:-}" ]; then
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
   trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
-sh scripts/check-vouch-pass-string.sh   # no code outside vouch compares the pass text: the sign-off answer is verify --json's sign_off
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")
 echo "[ci-linux] per-suite logs: $logs"
@@ -453,5 +452,9 @@ cat "$node_log"
 rm -f "$node_log"
 ci_wait lint-timing-waits "$lint_pid" "$lint_started"
 cat "$lint_log"
+# The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
+vps_started=$(date +%s)
+sh scripts/check-vouch-pass-string.sh &
+ci_wait vouch-pass-string $! "$vps_started"
 cat "$logs/kgate.log"
 exit "$status"

@@ -56,11 +56,12 @@ It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing writt
 - the owner's answer itself does not contain the file's full SHA-256: the option he picked (its title or consequence), his Other text, or his answer. The question, the summary or an option he did not pick naming it is not enough, so a "no" to a question that names the SHA-256 does not waive;
 - the owner's choice is a refusal: the picked option's title, his Other text or his answer starts with a negative key (`no`, `reject`, `deny`, `stop`, `hold` or `cancel`; the first word, lower-cased, punctuation removed), even when it names the SHA-256. The picked option's consequence is not read for this;
 - no choice of the owner's that names the SHA-256 starts with an affirmative key (`waive`, `yes`, `accept` or `approve`; the first word of the picked option's title, his Other text or his answer, read the same way). A picked "Do not waive <sha>" or "Keep the findings blocking on <sha>" fails closed;
+- the owner's Other text, when he typed any, does not itself start with an affirmative key (read the same way). "Actually, keep it blocked" and "I waive it" are refused, even with the picked option naming the SHA-256;
 - the ledger cannot be read.
 
 `answer_sha` is the SHA-256 of the answer words (the picked option, the Other text, the answer), each written as its UTF-8 byte length, a colon, the bytes and a newline.
 
-`verify` counts a `waive` record only when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every check the level needs has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice and gives the same `answer_sha`.
+`verify` counts a `waive` record only when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every check the level needs has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
 Otherwise the file is not signed off. A waived file lists its failed checks as before. Changing one byte makes the file `bytes-changed`.
 
 ### Ledger port
