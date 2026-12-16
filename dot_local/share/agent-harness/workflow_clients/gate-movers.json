@@ -14,7 +14,6 @@
     "watchdog-alert": { "suffix": "", "mover": "owner", "pageBacked": false },
     "repair-stop-gaps-r": { "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
     "repair-stop-review-r": { "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
-    "repair-stop-review-nochange-n": { "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
     "decision": { "suffix": "", "mover": "card", "pageBacked": false }
   }
 }

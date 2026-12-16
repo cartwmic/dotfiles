@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Journeys for merge-gate's obligations step.
+
+ObligationGateJourney runs the merge-gate path with shims for `obl` and record.ts (the harness shims). The mode file, the blocking
+rules and the workflow log are the real ones. Each case runs in its own process, so no mode, shim or merge state carries over.
+
+RealChain runs the kernel chain for real, without the merge-gate harness: record.ts, `obl evaluate`, owner-answers on a
+scratch T3-shaped store, and receipts from proof_run.py. MergeGateReal runs the merge-gate path itself with those real binaries
+on the shared-bar dotfiles repo (the bar comes from the PR's repo), so the owner row is required. It also checks the Plane
+refusal comment and report mode past a real record.ts exit 1 and exit 2.
+
+ChangeRunRecordsDiffCutFalse runs change.ts for real in the harness and reads back the change record it writes: every review in
+it carries diffCut false, after a first pass and after a fix round. That record is not run through the gate.
+
+    python3 tests/t3-workflows/test_obligation_gate_journey.py
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_lib import CHANGE_COMMON  # noqa: E402
+from test_t3_workflows import run_harness  # noqa: E402
+
+PRELUDE = r"""
+const modeFile = path.join(process.env.HOME, '.config', 'agent-harness', 'obligations-mode');
+const setMode = (m) => { if (m === null) fs.rmSync(modeFile, { force: true }); else fs.writeFileSync(modeFile, m); };
+const oblWith = (body) => { const f = path.join(tmpRoot, 'obl-' + Math.random().toString(36).slice(2)); fs.writeFileSync(f, '#!/bin/sh\n' + body + '\n', { mode: 0o755 }); return f; };
+const JPR = 'https://github.com/cartwmic/scratch/pull/7';
+const gate = async () => (await runAsync('merge-gate', { project: '/tmp', prUrl: JPR, changeRecord: writeRecord() })).result;
+const oblGateRows = () => logRows().filter((r) => r.action === 'obligations');
+const oblLog = path.join(tmpRoot, 'obl.jsonl');
+process.env.OBL_LOG = oblLog;
+const oblRows = () => (fs.existsSync(oblLog) ? fs.readFileSync(oblLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const recordJs = (body) => { const f = path.join(tmpRoot, 'record-' + Math.random().toString(36).slice(2) + '.js'); fs.writeFileSync(f, body); return f; };
+"""
+
+
+def scenario(name, body):
+    return run_harness(name, "runScenario(async () => {\n" + PRELUDE + body + "\nconsole.log(JSON.stringify({ ok: true }));\n});\n")
+
+
+class ObligationGateJourney(unittest.TestCase):
+    def test_enforce_with_holding_obl_merges(self):
+        scenario("obl-holds", r"""
+setMode('enforce\n');
+const out = await gate();
+same(out.merged, true, 'enforce with a holding verdict merges');
+same(oblGateRows().pop().verdict, 'holds', 'the gate logs the holding verdict');
+""")
+
+    def test_enforce_blocks_an_unmet_row(self):
+        scenario("obl-unmet-enforce", r"""
+setMode('enforce\n');
+process.env.MERGE_GATE_OBL_BIN = oblWith('echo "VERDICT unmet"\nexit 1');
+const out = await gate();
+same(out.merged, false, 'enforce blocks an unmet row');
+same([oblGateRows().pop().verdict, oblGateRows().pop().gate], ['unmet', 'blocked'], 'the gate logs the unmet verdict as blocked');
+""")
+
+    def test_report_lets_an_unmet_row_through(self):
+        scenario("obl-unmet-report", r"""
+setMode('report\n');
+process.env.MERGE_GATE_OBL_BIN = oblWith('echo "VERDICT unmet"\nexit 1');
+const out = await gate();
+same(out.merged, true, 'report continues on the current rules');
+""")
+
+    def test_a_missing_mode_file_blocks(self):
+        scenario("mode-missing", r"""
+setMode(null);
+const out = await gate();
+same(out.merged, false, 'a missing mode file blocks');
+same(oblGateRows().pop().cause, 'obligations-mode-invalid', 'the cause is obligations-mode-invalid');
+""")
+
+    def test_an_invalid_mode_value_blocks_in_report_too(self):
+        scenario("mode-bogus", r"""
+setMode('warn\n');
+const out = await gate();
+same(out.merged, false, 'a mode other than report or enforce blocks');
+""")
+
+    def test_a_missing_obl_is_an_execution_failure_in_both_modes(self):
+        scenario("obl-missing", r"""
+setMode('report\n');
+process.env.MERGE_GATE_OBL_BIN = path.join(tmpRoot, 'no-such-obl');
+const out = await gate();
+same([out.merged, oblGateRows().pop().cause], [false, 'obligations-exec-failure'], 'report: a missing obl blocks');
+same(oblRows().map((r) => [r.cmd, r.outcome, r.verdict, r.gate]), [['gate', 'execution-failure', 'exec-failure', 'blocked']], 'one gate row, cli names');
+""")
+
+    def test_a_missing_mode_file_writes_one_gate_row(self):
+        scenario("mode-row", r"""
+setMode(null);
+await gate();
+same(oblRows().map((r) => [r.cmd, r.outcome, r.verdict, r.cause]), [['gate', 'bad-input', 'mode-invalid', 'obligations-mode-invalid']], 'one row: bad-input');
+""")
+
+    def test_obl_bad_input_logs_one_row_not_two(self):
+        scenario("obl-bad-input", r"""
+setMode('enforce\n');
+const rowJs = recordJs("require('fs').appendFileSync(process.env.OBL_LOG, JSON.stringify({ utc: new Date().toISOString(), cmd: 'evaluate', outcome: 'bad-input' }) + '\\n');");
+process.env.MERGE_GATE_OBL_BIN = oblWith('"' + process.execPath + '" "' + rowJs + '"\necho "BAD-INPUT missing"\nexit 2');
+const out = await gate();
+same(out.merged, false, 'enforce blocks a bad-input obl run');
+same(oblRows().map((r) => [r.cmd, r.outcome]), [['evaluate', 'bad-input']], 'obl wrote its one row; the gate adds none');
+""")
+
+    def test_a_refused_record_continues_in_report_with_its_cause(self):
+        scenario("record-refused-report", r"""
+setMode('report\n');
+process.env.MERGE_GATE_RECORD_TS = recordJs("console.log('BLOCKED no-worktree'); process.exit(1);");
+const out = await gate();
+same(out.merged, true, 'report continues past a refused record');
+same(oblRows().map((r) => [r.cmd, r.outcome, r.verdict, r.cause, r.gate]), [['gate', 'refused', 'record-refused', 'obligations-record-no-worktree', 'continued']], 'one row, the record.ts cause kept');
+""")
+
+
+# RealChain: record.ts, obl, owner-answers and proof_run.py run for real. Only the PR, the store and the suite pair are built here:
+# a scratch git repo whose origin is the shared-bar dotfiles remote, receipts from the real proof_run.py, and a store with the
+# three T3 tables the exporter reads. Nothing is copied from the live T3 store.
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES = Path(__file__).parent / "fixtures" / "obligation-gate"  # synthetic seed SQL; the live store is never read or written
+KERNEL = REPO / "dot_local" / "share" / "agent-harness" / "obligation_kernel"
+WF = "wf-real-chain-1"
+INTENT = hashlib.sha256(b"approved intent").hexdigest()
+SUITE_CMD = ["sh", "-c", "echo 'Ran 3 tests'; echo; echo 'OK (skipped=0)'"]
+BARE_OK_CMD = ["sh", "-c", "echo 'Ran 3 tests'; echo; echo 'OK'"]
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env={**os.environ, **GIT_ENV}).stdout.strip()
+
+
+def proof_receipt(tmp, cmd, skip_parser="unittest-counted"):
+    # The real proof_run.py; returns whether it passed and the OBL-RECEIPT JSON it printed last.
+    nonce = "n" + hashlib.sha1(repr((cmd, os.getpid())).encode()).hexdigest()[:12]
+    out = subprocess.run([sys.executable, str(KERNEL / "proof_run.py"), "--nonce", nonce, "--skip-parser", skip_parser, "--", *cmd],
+                         capture_output=True, text=True, cwd=str(tmp))
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith("OBL-RECEIPT ")][-1]
+    return out.returncode == 0, json.loads(line[len("OBL-RECEIPT "):])
+
+
+class ChainFixture(unittest.TestCase):
+    # A scratch PR head in a real git repo, its suite receipts and pair, and a scratch store and bin dir. No tests here.
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q")
+        git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "f.txt").write_text("change\n")
+        git(self.repo, "add", "f.txt")
+        git(self.repo, "commit", "-q", "-m", "change")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.state = self.tmp / "state"
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        # The same Python that runs this test, so the exporter's imports (sqlite3) match on every host (the suite host failed on `python3` in the shebang).
+        (self.bin / "owner-answers").write_text(f"#!/bin/sh\nexec '{sys.executable}' '{REPO / 'dot_local' / 'bin' / 'executable_owner-answers'}' \"$@\"\n")
+        (self.bin / "owner-answers").chmod(0o755)
+        (self.bin / "obl").write_text(f"#!/bin/sh\nexec node --experimental-strip-types '{KERNEL / 'cli.ts'}' \"$@\"\n")
+        (self.bin / "obl").chmod(0o755)
+        # record.ts reads the mode file under HOME. A scratch HOME with an `enforce` file means the host's own file never decides.
+        self.home = self.tmp / "home"
+        (self.home / ".config" / "agent-harness").mkdir(parents=True)
+        (self.home / ".config" / "agent-harness" / "obligations-mode").write_text("enforce\n")
+        self.store = self.tmp / "statev2.sqlite"
+        self.set_store(session="mobile")
+        self.suite(SUITE_CMD)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def env(self):
+        return {**os.environ, "PATH": f"{self.bin}:{os.environ.get('PATH', '')}", "XDG_STATE_HOME": str(self.state),
+                "OBL_T3_STORE": str(self.store), "OBL_LOG": str(self.tmp / "obl.jsonl"), "OBLIGATIONS_MODE": "enforce",
+                "HOME": str(self.home), "BARS_PATH": str(REPO / "dot_local" / "share" / "agent-harness" / "seats" / "bars.json")}
+
+    def set_store(self, session="mobile", message=None, run=WF):
+        if self.store.exists():
+            self.store.unlink()
+        con = sqlite3.connect(self.store)
+        con.executescript((FIXTURES / "store-schema.sql").read_text())
+        result = {"choice": "approve", "answeredAt": "2026-12-16T10:05:00.000Z", "answeredBy": "Michael"}
+        if session is not None:
+            con.execute("INSERT INTO auth_sessions VALUES ('s1', ?)", (session,))
+            result["answeredBySession"] = "s1"
+        if message is not None:
+            con.executescript((FIXTURES / "projection-messages.sql").read_text())
+            result["ownerMessage"] = message
+        con.execute("INSERT INTO workflow_steps VALUES (?, 'approve-plan', 'ask', '2026-12-16T10:00:00.000Z', ?)", (run, json.dumps(result)))
+        con.commit()
+        con.close()
+
+    def suite(self, cmd):
+        # Two real proof_run.py receipts, wrapped the way suite-proof writes them, and the pair that names them.
+        sr = self.state / "agent-ops" / "suite-receipts"
+        sr.mkdir(parents=True, exist_ok=True)
+        legs = []
+        for i in range(2):
+            ok, receipt = proof_receipt(self.tmp, cmd)
+            key = hashlib.sha256(f"leg-{i}-{cmd}".encode()).hexdigest()
+            doc = {"ok": ok, "key": key, "suite": "tests/t3-workflows", "tree": self.tree,
+                   "obl": {"inputs": {"head": self.head, "tree": self.tree, "parser": "unittest-counted"}, "receipt": receipt}}
+            (sr / f"{key}.json").write_text(json.dumps(doc))
+            legs.append({"key": key})
+        pairs = self.state / "agent-ops" / "suite-pairs"
+        pairs.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps({"suite": "tests/t3-workflows", "head": self.head, "base": self.base, "tree": self.tree, "legs": legs}).encode()
+        self.pair_key = hashlib.sha256(raw).hexdigest()
+        (pairs / f"{self.pair_key}.json").write_bytes(raw)
+
+    def record(self, *, diff_cut=False, suite=True):
+        rec = {"head": self.head, "baseSha": self.base, "expectedReviewers": ["reviewer-a"], "reviewSource": {"kind": "full"},
+               "workflowId": WF, "approvedIntentSha": INTENT, "worktreePath": str(self.repo),
+               "reviews": [{"name": "reviewer-a", "verdict": "pass", "diffCut": diff_cut}]}
+        if suite:
+            rec["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
+        p = self.tmp / "record.json"
+        p.write_text(json.dumps(rec))
+        return p
+
+    def chain(self, record):
+        out = self.tmp / "out"
+        rec = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(record), "--pr-head", self.head,
+                              "--out", str(out), "--repo", str(self.repo)], capture_output=True, text=True, env=self.env())
+        self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+        return subprocess.run(["obl", "evaluate", "--contract", str(out / "contract.json"), "--evidence", str(out / "evidence.json"),
+                               "--target", str(out / "target.json"), "--owner-answers", str(out / "owner-answers.json")],
+                              capture_output=True, text=True, env=self.env())
+
+    def assert_blocked(self, obl, cause):
+        # The kernel's verdict is "unproven" for a refused row (not "holds"), and exit 1 says the evidence was refused.
+        self.assertNotEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+        self.assertNotIn("VERDICT holds", obl.stdout)
+        self.assertIn(f"causes={cause}", obl.stdout)
+
+class RealChain(ChainFixture):
+    def test_real_chain_holds(self):
+        obl = self.chain(self.record())
+        self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+        self.assertIn("VERDICT holds", obl.stdout)
+        # One row each: record.ts logs its own call to obl-record.jsonl, and `obl evaluate` logs its verdict to obl.jsonl.
+        record_rows = (self.state / "agent-harness" / "obl-record.jsonl").read_text().splitlines()
+        self.assertEqual(len(record_rows), 1)
+        rows = [json.loads(ln) for ln in (self.tmp / "obl.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["cmd"], r["verdict"]) for r in rows], [("evaluate", "holds")])
+
+    def test_no_suite_receipt_blocks(self):
+        self.assert_blocked(self.chain(self.record(suite=False)), "missing/no-evidence")
+
+    def test_bare_ok_workflow_receipt_blocks(self):
+        ok, _ = proof_receipt(self.tmp, BARE_OK_CMD)
+        self.assertFalse(ok, "the real proof_run.py must refuse a bare OK under unittest-counted")
+        self.suite(BARE_OK_CMD)
+        self.assert_blocked(self.chain(self.record()), "missing/no-evidence")
+
+    def test_judge_with_diffcut_true_blocks(self):
+        self.assert_blocked(self.chain(self.record(diff_cut=True)), "truncated")
+
+    def test_agent_answered_card_without_session_blocks(self):
+        self.set_store(session=None)
+        self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
+
+    def test_owner_relay_from_mobile_holds(self):
+        self.set_store(session=None, message="m2")
+        obl = self.chain(self.record())
+        self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+        self.assertIn("VERDICT holds", obl.stdout)
+
+    def test_server_relay_blocks(self):
+        self.set_store(session=None, message="m1")
+        self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
+
+
+DOTFILES_PR = "https://github.com/cartwmic/dotfiles/pull/7"  # the shared bar: merge-gate reads the bar from the PR's repo
+# The harness's gh fake and review-jobs read the run that writeRecord saved, and that run is named fixture-<n>. The T3 store holds
+# the plan approval under the same id, so the owner row finds its card (a record with another workflowId has no saved run to read).
+GATE_RUN = "fixture-0"
+PLAN_ROUNDS = 9  # record.ts's cap on plan rounds (PLAN_ROUNDS there)
+
+
+class MergeGateReal(ChainFixture):
+    """merge-gate's obligations step with the real record.ts, obl and owner-answers, on the shared-bar dotfiles PR. The harness's gh fake
+    reports the real PR head (HARNESS_HEAD), so the record names a commit that exists in the scratch repo."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = "b" * 40  # the harness's gh fake reports this base; the suite pair names it
+        self.suite(SUITE_CMD)
+
+    def set_store(self, session="mobile", message=None, run=GATE_RUN):
+        super().set_store(session=session, message=message, run=run)
+
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, record=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False):
+        merged = suite if merged is None else merged
+        rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
+        over = {"approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
+        if project:
+            over["worktreePath"] = str(self.repo)
+        if suite:
+            over["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
+        over.update(extra or {})
+        if inherit:
+            # An adopt record whose owner card is on an earlier full record in the same folder (change.ts writes these for adopt runs).
+            # The owner walk needs the real file beside its ancestor, so the gate must pass record.ts the record it read, not a copy.
+            write = (f"const anc = writeRecord({{ workflowId: 'wf-prior-1', approvedIntentSha: {json.dumps(INTENT)}, reviewSource: {{ kind: 'full' }} }});\n"
+                     f"const recPath = writeRecord({{ ...{json.dumps(over)}, reviewSource: {{ kind: 'adopt', intentApprovedBy: 'inherited-record', inheritedRecord: path.basename(anc), inheritedRun: 'wf-prior-1', inheritedHead: {json.dumps(self.head)} }} }});")
+        else:
+            write = f"const recPath = writeRecord({json.dumps(over)});"
+        lines = [
+            f"setMode({'null' if mode is None else json.dumps(mode)});",
+            f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(record or str(KERNEL / 'record.ts'))};",
+            f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};",
+            f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};",
+            f"process.env.PATH = {json.dumps(str(self.bin))} + ':' + process.env.PATH;",
+            f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});",
+            write,
+            # The change run's journal row for this record (the merge-gate reads it to bind an inline intent to its run and head).
+            f"fs.appendFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'workflows.jsonl'), JSON.stringify({{ utc: new Date().toISOString(), workflow: 'change', stage: 'change-record', outcome: 'written', run: JSON.parse(fs.readFileSync(recPath, 'utf8')).name, path: recPath, head: {json.dumps(self.head)}, intent_sha: {json.dumps(INTENT)} }}) + '\\n');",
+        ]
+        if diff_cut:  # the judge's review says its diff was cut: the same record, one field changed
+            lines.append("{ const r = JSON.parse(fs.readFileSync(recPath, 'utf8')); r.reviews = r.reviews.map((v) => ({ ...v, diffCut: true })); fs.writeFileSync(recPath, JSON.stringify(r)); }")
+        lines += [
+            "script.answer = () => 'merge';  // the shared bar asks the owner to approve the merge: he approves it here\n"
+            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo)) if project else 'null'}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})).result;",
+            f"same(out.merged, {'true' if merged else 'false'}, 'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().slice(-6)).slice(0, 1400));",
+            f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');",
+        ]
+        if inherit:  # record.ts logs the file it was given: the real name, not a copy's
+            lines.append("same(JSON.parse(fs.readFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-harness', 'obl-record.jsonl'), 'utf8').trim().split('\\n').pop()).record, path.basename(recPath), 'record.ts logs the real record file name');")
+        if blocked_by:
+            lines.append(f"same(out.outcome, {json.dumps('blocked: ' + blocked_by)}, 'the gate blocked for this cause');")
+        if plane:
+            lines.append(f"same(planeTexts('WORK-12').some((t) => t.includes({json.dumps(plane)})), true, 'the Plane refusal comment names the cause');")
+        body = "\n".join(lines) + "\n"
+        os.environ["HARNESS_HEAD"] = self.head
+        try:
+            return scenario("gate-real-" + ("holds" if suite else "no-receipt"), body)
+        finally:
+            os.environ.pop("HARNESS_HEAD", None)
+
+    def test_merge_gate_merges_a_holding_real_chain(self):
+        self.run_gate(suite=True)
+
+    def test_merge_gate_holds_an_inherited_record_adopt(self):
+        # The owner card is on the ancestor (run wf-prior-1), not on this record. The walk must reach it from the real folder.
+        self.set_store(run="wf-prior-1")
+        self.run_gate(suite=True, inherit=True)
+
+    def test_merge_gate_blocks_on_no_suite_receipt(self):
+        self.run_gate(suite=False, plane="refused the merge (obligations-unproven)", blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_on_a_bare_ok_receipt(self):
+        self.suite(BARE_OK_CMD)  # the real proof_run.py refuses it (checked in RealChain); the gate sees no evidence
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_a_judge_with_diffcut_true(self):
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], diff_cut=True, blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_an_agent_answered_card(self):
+        self.set_store(session=None)
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
+
+    def test_merge_gate_blocks_a_server_relay(self):
+        self.set_store(session=None, message="m1")
+        self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
+
+    def test_report_mode_lets_the_no_receipt_chain_merge(self):
+        self.run_gate(suite=False, mode="report\n", merged=True, rows=[["evaluate", "unproven"]])
+
+    def test_report_mode_continues_past_record_exit_1(self):
+        # A plan approval past the round cap: record.ts exits 1 (plan-rounds-over-cap). merge-gate's own checks pass the record.
+        con = sqlite3.connect(self.store)
+        con.execute("INSERT INTO workflow_steps VALUES (?, ?, 'ask', '2026-12-16T10:00:00.000Z', ?)",
+                    (GATE_RUN, f"approve-plan-o{PLAN_ROUNDS}", json.dumps({"choice": "approve", "answeredAt": "2026-12-16T10:05:00.000Z", "answeredBy": "Michael", "answeredBySession": "s1"})))
+        con.commit()
+        con.close()
+        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]])
+
+    def test_report_mode_continues_past_record_exit_2(self):
+        # No worktree and no project: record.ts exits 2 (no-worktree). Report mode continues; the gate logs the refusal.
+        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]], project=False)
+
+    def test_missing_mode_file_blocks_with_a_gate_row(self):
+        self.run_gate(suite=True, mode=None, merged=False, rows=[["gate", "mode-invalid"]])
+
+    def test_missing_obl_is_an_execution_failure_with_a_gate_row(self):
+        self.run_gate(suite=True, obl=str(self.tmp / "no-such-obl"), merged=False, rows=[["gate", "exec-failure"]])
+
+    def test_missing_record_ts_blocks_in_report_with_a_gate_row(self):
+        # record.ts is not there: node exits 1 with no BLOCKED/BAD-INPUT/FAILED line. That is an execution failure, which blocks in report too.
+        self.run_gate(suite=True, mode="report\n", record=str(self.tmp / "no-such-record.ts"), merged=False,
+                      rows=[["gate", "exec-failure"]], blocked_by="obligations-record-exec-failure")
+
+    def test_obl_launcher_without_its_cli_blocks_in_report_with_one_gate_row(self):
+        # The launcher runs, but its cli.ts is missing: obl exits with no VERDICT and no row, so the gate writes the one row.
+        launcher = self.tmp / "obl-no-cli"
+        launcher.write_text(f"#!/bin/sh\nexec node --experimental-strip-types {self.tmp / 'no-cli.ts'} \"$@\"\n")
+        launcher.chmod(0o755)
+        self.run_gate(suite=True, mode="report\n", obl=str(launcher), merged=False, rows=[["gate", "exec-failure"]],
+                      blocked_by="obligations-exec-failure")
+
+
+# A real change run: change.ts itself, with the harness's stand-in agents. The builder writes a file, every reviewer passes, and the run
+# writes its change record, which is read back here.
+REAL_CHANGE_RUN_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+  scripted({ implement: writes('a.txt') });
+  const r = await done(changePayload(repo, { name: 'diffcut-real-run', ownerIntent: 'Every review in the change record says whether its diff was cut' }));
+  const rec = JSON.parse(fs.readFileSync(recordFileFor(r.result.name), 'utf8'));
+  console.log(JSON.stringify({ outcome: r.result.outcome, expectedReviewers: rec.expectedReviewers, reviews: rec.reviews }));
+});
+"""
+
+
+# The same run, but the first diff round fails every reviewer on a finding the builder fixes; the second round passes. The record keeps that round's reviews.
+REAL_FIX_ROUND_RUN_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+  const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] };
+  const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+  const fixes = (name, o, ctx) => {
+    writes(name.replace(/[^a-z0-9]/gi, '_') + '.txt')(name, o, ctx);
+    const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+    return { dispositions: refs.map((ref) => ({ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the file is written' })) };
+  };
+  scripted({ implement: writes('a.txt'), 'diff-review-*': (n) => (n.includes('-f2') ? PASS : FAIL), 'fix-review-f*': fixes });
+  script.answer = (name) => (name.startsWith('repair-stop') ? 'continue' : 'approve');
+  const r = await done(changePayload(repo, { name: 'diffcut-fix-round-run', ownerIntent: 'Every review in the change record says whether its diff was cut' }));
+  const rec = JSON.parse(fs.readFileSync(recordFileFor(r.result.name), 'utf8'));
+  console.log(JSON.stringify({ outcome: r.result.outcome, expectedReviewers: rec.expectedReviewers, reviews: rec.reviews }));
+});
+"""
+
+
+class ChangeRunRecordsDiffCutFalse(unittest.TestCase):
+    def assert_every_review_not_cut(self, out):
+        self.assertEqual(out["outcome"], "completed")
+        self.assertTrue(out["reviews"], "the change record has reviews")
+        self.assertEqual(sorted(r["name"] for r in out["reviews"]), sorted(out["expectedReviewers"]))
+        for r in out["reviews"]:
+            # A missing field is not false: the kernel's adapter reads a missing diffCut as unproven.
+            self.assertIn("diffCut", r, r["name"])
+            self.assertIs(r["diffCut"], False, r["name"])
+
+    def test_every_review_in_a_real_change_record_says_its_diff_was_not_cut(self):
+        first = run_harness("diffcut-real-first-pass", REAL_CHANGE_RUN_JS)
+        self.assert_every_review_not_cut(first)
+        fixed = run_harness("diffcut-real-after-fix", REAL_FIX_ROUND_RUN_JS)
+        self.assert_every_review_not_cut(fixed)
+        # The fix-round record's reviews come from the second round (stage names end -f2), not the first pass.
+        self.assertEqual({r["voteSource"]["stage"] for r in fixed["reviews"]}, {f"diff-review-{r['name']}-f2" for r in fixed["reviews"]})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

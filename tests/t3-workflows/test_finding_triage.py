@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Finding triage in an ordinary diff review (writer side, main case).
+"""Diff-review and repair paths that do not depend on builder self-clearing.
 
-Three-reviewer shape from the plan, on the two reviewers the stand-in runtime configures: one passes, one fails with two findings.
-The builder answers both findings with a decline each and leaves the tree unchanged. The run must clear the reviewed commit with
-no second diff review and no assessment, and the change record must hold both original votes and both reasons, and pass
-acceptReviews (the record is written only when it does).
+The builder no longer answers review findings or clears them; the cases that tested that path are removed. What remains: the
+reviewer brief, the deferral and verify checks, the repair baseline, the all-pass text, the review round count, the final tree check
+and the adopt refusal.
 
 Uses the same stand-in T3 runtime as test_t3_workflows.py (run_harness) and CHANGE_COMMON from harness_lib.py.
 
@@ -38,7 +37,7 @@ scripted({
 });
 const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
 const r = await done(p);
-const rec = recordOf(r.result);
+const rec = r.result.outcome === 'completed' ? recordOf(r.result) : { head: '', triage: null, reviews: [] };
 console.log(JSON.stringify({
   outcome: r.result.outcome,
   calls: r.calls.map((c) => c.name),
@@ -458,6 +457,43 @@ class AdoptRefusesAFailedReviewWithAFindingAndEditsNothing(unittest.TestCase):
         self.assertEqual([c for c in out["calls"] if c.startswith(("fix-", "assess"))], [])
         self.assertEqual(sorted(c for c in out["calls"] if c.startswith("diff-review")), ["diff-review-neon", "diff-review-opus"])
         self.assertEqual(out["adoptReviews"], [[["opus", "pass"], ["neon", "fail"]]])
+
+
+# A review finding that the builder's fix does not settle: the review fails again, so the run asks the owner (repair-stop-review-r<n>).
+# With "continue" the fix runs again and a new review round clears it; with "abort" the run stops and writes no change record.
+UNFIXED_FINDING_JS = CHANGE_COMMON + r"""
+runScenario(async () => {
+const FAIL = { verdict: 'fail', findings: ['the duplicate check already runs in verify'], notes: '', deferrals: [] };
+const PASS = { verdict: 'pass', findings: [], notes: '', deferrals: [] };
+const fixes = (name, o, ctx) => {
+  writes(name.replace(/[^a-z0-9]/gi, '_') + '.txt')(name, o, ctx);
+  const refs = [...o.brief.matchAll(/- (\S+) \((\S+)\):/g)].map((m) => m[1]);
+  return { dispositions: refs.map((ref) => ({ ref, outcome: 'fixed', test: '', section: '', scope: '', reason: '', check: 'the file is written' })) };
+};
+scripted({ implement: writes('a.txt'), 'diff-review-*': (n) => (n.includes('-f2') ? PASS : FAIL), 'fix-review-f*': fixes });
+script.answer = (name) => (name.startsWith('repair-stop') ? ANSWER : 'approve');
+const p = changePayload(repo, { ownerIntent: 'TRIAGE-INTENT' });
+const r = await done(p);
+const recordFile = recordFileFor(r.result.name);
+const rec = fs.existsSync(recordFile) ? JSON.parse(fs.readFileSync(recordFile, 'utf8')) : null;
+console.log(JSON.stringify({ outcome: r.result.outcome, asks: asks.map((a) => a.name), hasRecord: rec !== null, hasTriage: rec ? Object.prototype.hasOwnProperty.call(rec, 'triage') : null, triageSchema: rec ? rec.triageSchema : null }));
+});
+"""
+
+
+class AnUnfixedFindingStopsAtAnOwnerCard(unittest.TestCase):
+    def test_abort_at_the_card_ends_review_failed_with_no_record(self):
+        out = run_harness("unfixed-finding-abort", UNFIXED_FINDING_JS.replace("ANSWER", "'abort'"))
+        self.assertEqual(out["asks"], ["repair-stop-review-r2"])
+        self.assertEqual(out["outcome"], "review-failed")
+        self.assertFalse(out["hasRecord"])
+
+    def test_continue_clears_only_through_a_new_review_round(self):
+        out = run_harness("unfixed-finding-continue", UNFIXED_FINDING_JS.replace("ANSWER", "'continue'"))
+        self.assertEqual(out["asks"], ["repair-stop-review-r2"])
+        self.assertEqual(out["outcome"], "completed")
+        self.assertFalse(out["hasTriage"])
+        self.assertEqual(out["triageSchema"], 1)
 
 
 if __name__ == "__main__":

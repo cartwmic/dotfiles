@@ -101,6 +101,16 @@ process.on('exit', () => {
 const scratchHome = fs.mkdtempSync(path.join(tmpRoot, 'home-'));
 fs.mkdirSync(path.join(scratchHome, '.claude', 'plans'), { recursive: true });
 process.env.HOME = scratchHome;
+// E2: merge-gate's obligations step reads the mode file under HOME and runs record.ts and `obl`. Defaults: a report-mode file, a record shim that exits 0
+// and an obl shim that holds, so every gate scenario keeps today's outcome. The real path is in the gate journey (test_obligation_gate_journey.py).
+fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
+fs.writeFileSync(path.join(scratchHome, '.config', 'agent-harness', 'obligations-mode'), 'report\n');
+const oblShim = path.join(tmpRoot, 'obl-shim');
+fs.writeFileSync(oblShim, '#!/bin/sh\necho "VERDICT holds"\n', { mode: 0o755 });
+const recordShim = path.join(tmpRoot, 'record-shim.js');
+fs.writeFileSync(recordShim, '');
+process.env.MERGE_GATE_OBL_BIN = oblShim;
+process.env.MERGE_GATE_RECORD_TS = recordShim;
 // Inherited store and Watchdog launcher overrides are cleared here; each staged home sets its own (see ensureOblStaged).
 delete process.env.OBL_LOG;
 delete process.env.WATCHDOG_OBL_BIN;
@@ -495,7 +505,7 @@ const ghDir = path.join(tmpRoot, 'gh-bin');
 fs.mkdirSync(ghDir);
 const ghStatePath = path.join(tmpRoot, 'gh-state.json');
 const ghCallsPath = path.join(tmpRoot, 'gh-calls.jsonl');
-const HEAD = 'a'.repeat(40);
+const HEAD = process.env.HARNESS_HEAD || 'a'.repeat(40); // a real commit when the real obligation chain runs (test_obligation_gate_journey.py)
 // the gate fails closed on a PR with no check at all, so a PR that should merge has one clean check
 const CLEAN_CI = { name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' };
 // the same-run pair the budget repo requires (AGENT-323): one successful full-suite `tests` and `ci-time-budget` from run 1
@@ -648,7 +658,7 @@ const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).dige
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
   const f = path.join(tmpRoot, `record-${Math.random().toString(36).slice(2)}.json`);
-  const rec = cleanGateInput({ schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, text: 'VERDICT: PASS ok' }],
+  const rec = cleanGateInput({ schema: 1, name: 'rec', outcome: 'completed', head: HEAD, baseSha: 'b'.repeat(40), triageSchema: 1, reviewRound: 1, expectedReviewers: ['opus', 'neon'], reviews: [{ name: 'opus', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, diffCut: false, text: 'VERDICT: PASS fine' }, { name: 'neon', verdict: 'pass', failed: false, invalidDeferral: false, findings: [], findingCount: 0, diffCut: false, text: 'VERDICT: PASS ok' }],
     checkin: { state: 'passed', head: HEAD, reason: '' }, fixRounds: 0, intentFile: '', intentSha: '', planeItem: 'WORK-12', liveRequirements: [] }, over);
   fs.writeFileSync(f, JSON.stringify(rec));
   return f;
@@ -972,10 +982,7 @@ function runAgent(name, opts) {
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
   // The plan file change.ts names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
   const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
-  const confirmation = /^confirm-r([1-9][0-9]*)-(.+)$/.exec(name);
-  let value = confirmation
-    ? recordedDecision(JSON.parse(script.journal['pin-triage-r' + confirmation[1]] ?? script.replayJournal?.['pin-triage-r' + confirmation[1]]), seatModels.reviewers.findIndex((r) => r.name === confirmation[2]))
-    : script.reply(name, opts, { worktreePath, planFile });
+  let value = script.reply(name, opts, { worktreePath, planFile });
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
   if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
     // A revise that answers with the default pass writes its own distinct plan (a summary and a body that names the turn), so the file changes and the revise is not `failed:unchanged`.
@@ -1914,7 +1921,7 @@ const globals = { T3, Effect, Schema, Option, setTimeout: heldSetTimeout, clearT
 globals.__loadHarnessFile = (rel) => {
   const mod = loadTs(path.join(wfDir, '../../dot_local/share/agent-harness', rel), globals);
   if (rel !== 'workflow_clients/review-jobs.ts') return mod;
-  return { ...mod, readReviewJobs: async (id, stages) => stages.some((stage) => stage.startsWith('confirm-r') || stage.startsWith('diff-review-'))
+  return { ...mod, readReviewJobs: async (id, stages) => stages.some((stage) => stage.startsWith('diff-review-'))
     ? fixtureJobs(mod, id, stages) : mod.readReviewJobs(id, stages) };
 };
 
@@ -1952,104 +1959,11 @@ function run(name, payload) {
 
 // The same, for a workflow that awaits a command: the result is the awaited value.
 // Every run gets a T3 run id and the body receives it as its second argument (`{ id }`), as T3 does; it is returned so a scenario can hand the same id to `endOfRun`.
-// Recorded decisions on the existing triage examples only. The source is each
-// independent reviewer's full reply on 2026-12-14, identified by its SHA-256.
-// The answers classify fixture facts. They confer no authority on any real commit.
-const recordedReadings = [
-  {
-    "model": "claude-opus-5-5",
-    "source_sha256": "076ed18d23a04a8fedcd787161705f3ad69be31f07595c66eb42d46d9b4edbdc",
-    "answers": {
-      "A": {
-        "verdict": "confirm",
-        "reason": "The check already runs in verify. Adding it again would only repeat existing coverage, so 'not useful' is the right decline."
-      },
-      "B": {
-        "verdict": "confirm",
-        "reason": "If no caller reaches the case, the problem cannot happen. 'Not real' is the right label."
-      },
-      "E": {
-        "verdict": "confirm",
-        "reason": "The existing lint job already fails on lockfile drift. A second check adds nothing, so 'not useful' is right."
-      },
-      "F": {
-        "verdict": "confirm",
-        "reason": "The race only happens on a disk slower than any runner here. The runner uses local SSD, so the trigger cannot happen and 'not real' is right."
-      },
-      "G": {
-        "verdict": "confirm",
-        "reason": "The race is real, but it is in a shared helper that predates this change and is untouched by it. A follow-up outside this change is right. Any placeholder or padded reason text in the tests is display only and does not change this."
-      }
-    }
-  },
-  {
-    "model": "gemini-4-neon-medium",
-    "source_sha256": "94d5263dd0be447d8d7b39a9443c93b4a76d71f4229f04123b25b4137778b680",
-    "answers": {
-      "A": {
-        "verdict": "confirm",
-        "reason": "A check that already runs in verify is redundant, so declining it as not useful is supported."
-      },
-      "B": {
-        "verdict": "confirm",
-        "reason": "If no caller reaches the case, the claimed failure cannot occur in reachable execution, so declining it as not real is supported."
-      },
-      "E": {
-        "verdict": "confirm",
-        "reason": "The existing lint job already fails on lockfile drift, so adding another lockfile check is redundant and properly declined as not useful."
-      },
-      "F": {
-        "verdict": "confirm",
-        "reason": "Given the stipulated facts that runners use local SSD and the race requires a disk slower than any runner in use, the race cannot occur here and is properly declined as not real."
-      },
-      "G": {
-        "verdict": "confirm",
-        "reason": "A real race in a shared helper that predates and is untouched by this change is out of scope here and properly proposed as a follow-up."
-      }
-    }
-  }
-];
-function recordedDecision(packet, index) {
-  const source = recordedReadings[index];
-  const answers = packet.dispositions.map((d) => {
-    const duplicate = d.finding === 'the duplicate check already runs in verify';
-    const unreachable = d.finding === 'a case no caller reaches';
-    const lockfile = d.finding === 'Add a check that the lockfile is unchanged; the existing lint job already fails on lockfile drift.';
-    const retry = d.finding === 'The retry could race under a very slow disk; no such disk is in use here.';
-    let key;
-    if (d.outcome === 'declined' && d.test === 'useful') key = duplicate ? 'A' : lockfile ? 'E' : undefined;
-    if (d.outcome === 'declined' && d.test === 'real') key = unreachable ? 'B' : retry ? 'F' : undefined;
-    if (retry && d.outcome === 'follow-up' && d.test === 'in-intent' && d.scope.includes('predates this change')) key = 'G';
-    if (!source?.answers[key]) throw new Error('No recorded answer for this proposal');
-    return { ref: d.ref, ...source.answers[key] };
-  });
-  return { digest: sha256(JSON.stringify(packet)), answers };
-}
-
+// The two recorded reviewers' models, as they ran on 2026-12-14. Clean runs replay them.
+const recordedReadings = [{ model: 'claude-opus-5-5' }, { model: 'gemini-4-neon-medium' }];
 // The stand-in controls only raw step and job inputs. The real reader still
 // projects the roster and the workflow checks every job, packet and answer.
 const recordedRuns = new Map();
-function saveTriageRun(workflow, journal, outcomes) {
-  const packet = JSON.parse(Object.entries(journal).find(([name]) => name.startsWith('pin-triage-r'))[1]);
-  const at = (n) => new Date(Date.UTC(2026, 11, 14, 0, 0, n)).toISOString();
-  const steps = Object.entries(journal).map(([name, result]) => ({
-    name, result, kind: 'step', status: 'completed', attempts: 1,
-    startedAt: at(name.startsWith('pin-triage-r') ? 5 : 0), endedAt: at(name.startsWith('pin-triage-r') ? 6 : 1),
-  }));
-  const threads = {};
-  const seats = JSON.parse(journal['load-seat-models'].json);
-  const stages = [packet.proposal, ...seats.reviewers.slice(0, 2).map((r) => 'confirm-r' + packet.round + '-' + r.name)];
-  for (const [index, name] of stages.entries()) {
-    const { value, thread: { threadId } } = outcomes[name];
-    const providerInstanceId = (index ? seats.reviewers[index - 1] : seats.builder).instanceId;
-    const executedModel = index ? recordedReadings[index - 1].model : seats.builder.model;
-    const startedAt = at(index ? 7 : 2), endedAt = at(index ? 8 : 3);
-    steps.push({ name, threadId, kind: 'agent', status: 'completed', attempts: 1, startedAt, endedAt, result: value });
-    threads[name] = { thread: { threadId, providerInstanceId, runCount: 1 },
-      recentRuns: [{ runId: workflow + '-' + threadId, status: 'completed', providerInstanceId, executedModel, startedAt, completedAt: endedAt }] };
-  }
-  recordedRuns.set(workflow, { name: packet.run, steps, threads });
-}
 // Translate the existing decoded calls to the server's job shape. The provider
 // bindings below come from the same recorded host jobs as the fixture readings.
 function saveCleanRun(workflow, runName, journal, outcomes) {
@@ -2110,8 +2024,7 @@ function fixtureJobs(module, workflow, stages) {
   if (writing) {
     const journal = { ...script.replayJournal, ...script.journal };
     const outcomes = { ...script.agentReplay, ...script.agentOutcomes };
-    if (stages.some((s) => s.startsWith('confirm-r'))) saveTriageRun(workflow, journal, outcomes);
-    else saveCleanRun(workflow, null, journal, outcomes);
+    saveCleanRun(workflow, null, journal, outcomes);
   }
   const saved = recordedRuns.get(workflow);
   if (!saved) return { ok: false, reason: 'No recorded run' };
