@@ -1,5 +1,7 @@
 # Plan: finding triage in ordinary diff reviews (cartwmic/dotfiles)
 
+> **Superseded:** Builder self-clearing was removed by kernel wiring E2 (#1951). The `repair-stop-review-nochange-n<k>` stop and `tests/t3-workflows/test_merge_gate_triage.py` named below no longer exist; the body below is kept as historical record.
+
 Bar: cartwmic/dotfiles = shared. Base: `56dfa7f8d` (main). Run: `agent-41-finding-triage-3`. Approved design: https://shartifacts.internal.cartwmic.com/view/cecb52b8bc48060aa12b055d. Intent card `finding-triage-intent-20261211-1` (owner answer yes, 2026-12-12 01:42:31 UTC).
 
 Status: plan for review. No implementation until Michael approves the intent and this plan. No live merge or deploy from workers.
