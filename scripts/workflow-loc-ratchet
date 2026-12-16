@@ -10,7 +10,7 @@ message never counts. CI runs this script from the base commit's copy (see .gith
   --base B --head H            a pull request: judge merge-base(B, H) against H
   --main SHA [--before B]      main: judge each first-parent commit of B..SHA against its own parent;
                                the tip alone when B is empty, all zeros, the tip, or not an ancestor
-  --audit-since REF [--to S]   re-judge every first-parent commit of REF..S (S defaults to HEAD)
+  --audit-since REF [--to S]   re-judge every first-parent commit of REF..S (S defaults to origin/main)
 
 Exit: 0 pass, 1 fail, 2 usage or git error (fail closed). Each run appends one JSON line to
 ${XDG_STATE_HOME:-~/.local/state}/workflow-loc-ratchet/log.jsonl and, with GITHUB_STEP_SUMMARY set,
@@ -284,24 +284,45 @@ def run(args, record):
     return 1 if failed else 0
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="Workflow line-count ratchet (see the module docstring).")
+class UsageError(Exception):
+    """A bad command line. The run exits 2 and is logged like a git error."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse calls error() for its own mistakes (unknown flag, missing value) too; raise instead of exiting
+        # so main() can write the run's log record. --help still exits 0 without a record.
+        self.print_usage(sys.stderr)
+        raise UsageError(message)
+
+
+def parser():
+    ap = Parser(description="Workflow line-count ratchet (see the module docstring).")
     ap.add_argument("--base")
     ap.add_argument("--head")
     ap.add_argument("--main", metavar="SHA")
     ap.add_argument("--before", default="")
     ap.add_argument("--audit-since", metavar="REF")
-    ap.add_argument("--to", default="HEAD")
-    args = ap.parse_args(argv)
-    modes = [bool(args.base or args.head), bool(args.main), bool(args.audit_since)]
-    if sum(modes) != 1 or bool(args.base) != bool(args.head):
-        ap.error("use exactly one of: --base B --head H | --main SHA [--before B] | --audit-since REF [--to S]")
+    ap.add_argument("--to", default="origin/main")
+    return ap
+
+
+def main(argv=None):
     started = time.monotonic()
     record = {"time": utc_now(), "source": os.environ.get("RATCHET_SOURCE", "local"), "mode": "",
               "range": "", "rows": [], "error": None, "exit": 2}
     try:
+        args = parser().parse_args(argv)
+        modes = [bool(args.base or args.head), bool(args.main), bool(args.audit_since)]
+        if sum(modes) != 1 or bool(args.base) != bool(args.head):
+            raise UsageError("use exactly one of: --base B --head H | --main SHA [--before B] | --audit-since REF [--to S]")
         record["exit"] = run(args, record)
-    except GitError as err:
+    except UsageError as err:
+        record["mode"] = record["mode"] or "usage"
+        record["error"] = f"usage: {err}"
+        record["exit"] = 2
+        print(f"workflow-loc-ratchet: usage error: {err}", file=sys.stderr)
+    except (GitError, OSError) as err:
         record["error"] = str(err)
         record["exit"] = 2
         print(f"workflow-loc-ratchet: error: {err}", file=sys.stderr)
