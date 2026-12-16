@@ -1011,6 +1011,10 @@ GATE_PROTECTED_FIELDS = frozenset(["createPullRequest", "mergePullRequest", "ena
 GATE_REST_CREATE = (re.compile(r"repos/[^/]+/[^/]+/pulls"), re.compile(r"repositories/[^/]+/pulls"))
 GATE_REST_MERGE = (re.compile(r"repos/[^/]+/[^/]+/pulls/[^/]+/merge"), re.compile(r"repositories/[^/]+/pulls/[^/]+/merge"))
 GATE_WORD = re.compile(r"\w+")
+GATE_VERDICTS = ("allow", "refuse_a", "refuse_b", "refuse_c", "fault")      # tuples, not sets: a bad return value of any type is only compared, never hashed
+GATE_ROLES = ("allow", "error", "bound", "fault")
+GATE_REASONS = ("identity", "pr_open", "head_missing", "head_multiple", "head_empty", "head_default", "head_repo", "head_lookup", "ancestry", "shell_env",
+                "unresolved", "fault")
 
 
 def gate_home():
@@ -1222,7 +1226,8 @@ def gate_role(home, kind, facts):
         return "fault", "fault", "fault", stage
     finally:
         sys.dont_write_bytecode = saved
-    if isinstance(result, tuple) and len(result) == 4 and result[0] in ("allow", "refuse_a", "refuse_b", "refuse_c", "fault"):
+    if isinstance(result, tuple) and len(result) == 4 and result[0] in GATE_VERDICTS and result[1] in GATE_ROLES and result[2] in GATE_REASONS \
+            and result[3] in (None, "lookup"):
         return result
     return "fault", "fault", "fault", "return"
 
