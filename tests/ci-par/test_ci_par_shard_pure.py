@@ -48,6 +48,7 @@ class ChangeRecordProblemTest(unittest.TestCase):
             ("id not in the list", rec(events=[["a", "ok"], ["c", "ok"]]), IDS, ONCE),
             ("id missing", rec(events=[["a", "ok"]]), IDS, ONCE),
             ("id repeated", rec(events=[["a", "ok"], ["a", "ok"]]), IDS, ONCE),
+            ("id repeated, every id present", rec(events=[["a", "ok"], ["a", "ok"], ["b", "ok"]]), IDS, ONCE),
             ("outcome FAIL", rec(events=[["a", "ok"], ["b", "FAIL"]]), IDS, "an outcome is not ok"),
             ("Ran count is 3", rec(out="Ran 3 tests in 0.1s\n\nOK\n"), IDS, RAN),
             ("one test skipped", rec(out="Ran 2 tests in 0.1s\n\nOK (skipped=1)\n"), IDS, RAN),
@@ -188,6 +189,12 @@ class ShardAssignTest(unittest.TestCase):
                 {CRASH_JOB: (10.0, []), "x": (8.0, []), "v": (6.0, []), "y": (3.0, []), "w": (3.0, [])},
                 {CRASH_JOB: 2, "x": 1, "v": 1, "w": 2, "y": 2},
                 {1: ["x", "v"], 2: [CRASH_JOB, "w", "y"]},
+            ),
+            (
+                "equal weights split across shards: the name decides placement",
+                {CRASH_JOB: (1.0, []), "b": (3.0, []), "a": (3.0, [])},
+                {CRASH_JOB: 2, "a": 1, "b": 2},
+                {1: ["a"], 2: [CRASH_JOB, "b"]},
             ),
         ]
         for name, jobs, want_where, want_order in cases:
