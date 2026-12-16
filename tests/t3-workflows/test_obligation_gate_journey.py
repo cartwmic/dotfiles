@@ -243,6 +243,11 @@ class RealChain(unittest.TestCase):
         obl = self.chain(self.record())
         self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
         self.assertIn("VERDICT holds", obl.stdout)
+        # One row each: record.ts logs its own call to obl-record.jsonl, and `obl evaluate` logs its verdict to obl.jsonl.
+        record_rows = (self.state / "agent-harness" / "obl-record.jsonl").read_text().splitlines()
+        self.assertEqual(len(record_rows), 1)
+        rows = [json.loads(ln) for ln in (self.tmp / "obl.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["cmd"], r["verdict"]) for r in rows], [("evaluate", "holds")])
 
     def test_no_suite_receipt_blocks(self):
         self.assert_blocked(self.chain(self.record(suite=False)), "missing/no-evidence")
