@@ -263,7 +263,25 @@ function recordHeadProblem(rec: unknown, prHead: string): RecordCheck | undefine
 // E2: the obligation gate. record.ts writes the kernel's inputs and `obl evaluate` decides. The mode file is the only source of the mode; a missing or
 // other value blocks in both modes. Until `obl` is on PATH the step fails closed as an execution failure, in both modes.
 const OBL_MODE_FILE = path.join(os.homedir(), ".config", "agent-harness", "obligations-mode");
-const OBL_LOG_FILE = process.env.OBL_LOG || path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-harness", "obl.jsonl");
+// The log cli.ts writes: OBL_LOG, else the state directory's obl.jsonl. Read per run, as cli.ts reads it.
+const oblLogFile = (): string => process.env.OBL_LOG
+  ? path.resolve(process.env.OBL_LOG)
+  : path.join(process.env.XDG_STATE_HOME ? path.resolve(process.env.XDG_STATE_HOME) : path.join(os.homedir(), ".local", "state"), "agent-harness", "obl.jsonl");
+
+// record.ts's refusal rows: the last obl-record.jsonl line for this head, written at or after `since`. Empty when there is none.
+function recordRefusalRows(head: string, since: number): string[] {
+  const file = path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "agent-harness", "obl-record.jsonl");
+  let lines: string[] = [];
+  try { lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean); } catch { return []; }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let line: { pr_head?: unknown; utc?: unknown; rows?: { row: string; cause: string | null }[] };
+    try { line = JSON.parse(lines[i]); } catch { continue; }
+    if (line.pr_head !== head) continue;
+    if (!(Date.parse(String(line.utc)) >= since)) return [];
+    return (line.rows ?? []).filter((r) => r.cause !== null).map((r) => `${r.row}:${r.cause}`);
+  }
+  return [];
+}
 // Read per run, so a test or an operator can point the step at other binaries.
 const recordTs = (): string => process.env.MERGE_GATE_RECORD_TS || path.join(os.homedir(), ".local", "share", "agent-harness", "obligation_kernel", "record.ts");
 const oblBin = (): string => process.env.MERGE_GATE_OBL_BIN || "obl";
@@ -287,15 +305,19 @@ async function runObligations(prUrl: string, head: string, record: Record<string
   const mode = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
   const modeName = mode === "report" || mode === "enforce" ? mode : "invalid";
   const enforce = mode === "enforce";
-  // One obl.jsonl row per gate run. `obl evaluate` writes its own row when it runs; every other path writes this one.
-  const decide = (verdict: string, cause: string, outcome: string, blocks: boolean) => {
+  // One obl.jsonl row per gate run. `obl evaluate` writes its own row whenever it runs (cli.ts logs every exit), so the gate
+  // writes one only when obl never ran. `outcome` uses cli.ts's names: pass, refused, bad-input, execution-failure.
+  const stop = (verdict: string, outcome: string, cause: string, blocks: boolean, unmet: string[] = [], ownRow = true) => {
     const gate = blocks ? "blocked" : "continued";
-    fs.mkdirSync(path.dirname(OBL_LOG_FILE), { recursive: true });
-    fs.appendFileSync(OBL_LOG_FILE, JSON.stringify({ utc: new Date().toISOString(), run_id: runId, stage: "merge-gate", cmd: "gate", mode: modeName, verdict, outcome, cause, unmet: [], duration_ms: Date.now() - started, gate }) + "\n");
+    if (ownRow) {
+      const file = oblLogFile();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, JSON.stringify({ utc: new Date().toISOString(), run_id: runId, stage: "merge-gate", cmd: "gate", mode: modeName, verdict, outcome, cause, unmet, duration_ms: Date.now() - started, gate }) + "\n");
+    }
     appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, cause, gate });
     return { ok: !blocks, block: blocks ? cause : "", detail: `obligations ${verdict}: ${cause}` };
   };
-  if (modeName === "invalid") return decide("mode-invalid", "obligations-mode-invalid", "mode-invalid", true);
+  if (modeName === "invalid") return stop("mode-invalid", "bad-input", "obligations-mode-invalid", true);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "merge-gate-obl-"));
   try {
     const out = path.join(dir, "out");
@@ -303,15 +325,23 @@ async function runObligations(prUrl: string, head: string, record: Record<string
     fs.writeFileSync(recFile, JSON.stringify(record));
     const env = { ...process.env, OBL_STAGE: "merge-gate", ...(runId ? { OBL_RUN_ID: runId } : {}) };
     const rec = await runBin(process.execPath, ["--experimental-strip-types", recordTs(), "--record", recFile, "--pr-head", head, "--out", out, ...(projectPath ? ["--repo", projectPath] : [])], env);
-    if (rec.code === null || rec.code >= 3) return decide("exec-failure", "obligations-record-exec-failure", "execution-failure", true);
-    if (rec.code !== 0) return decide("record-refused", `obligations-record-${rec.code === 2 ? "no-worktree" : "refused"}`, "record-refused", enforce);
+    if (rec.code === null || rec.code >= 3) return stop("exec-failure", "execution-failure", "obligations-record-exec-failure", true);
+    if (rec.code !== 0) {
+      // record.ts prints `BLOCKED <cause>` (1) or `BAD-INPUT <cause>` (2) on stdout; its causes and rows reach the gate unchanged.
+      const cause = /^(?:BLOCKED|BAD-INPUT|FAILED) (\S+)/m.exec(rec.out)?.[1] ?? "unknown";
+      return stop("record-refused", rec.code === 2 ? "bad-input" : "refused", `obligations-record-${cause}`, enforce, recordRefusalRows(head, started));
+    }
     const obl = await runBin(oblBin(), ["evaluate", "--contract", path.join(out, "contract.json"), "--evidence", path.join(out, "evidence.json"),
       "--target", path.join(out, "target.json"), "--owner-answers", path.join(out, "owner-answers.json")], { ...env, OBLIGATIONS_MODE: mode });
+    // obl never ran (ENOENT, spawn error, timeout): the gate writes the row. Otherwise obl already logged its own run.
+    if (obl.code === null) return stop("exec-failure", "execution-failure", "obligations-exec-failure", true);
     const verdict = /^VERDICT (\S+)/m.exec(obl.out)?.[1];
-    if (obl.code === null || !verdict) return decide("exec-failure", "obligations-exec-failure", "execution-failure", true);
-    appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, gate: enforce && verdict !== "holds" ? "blocked" : "continued" });
-    if (verdict === "holds" || !enforce) return { ok: true, block: "", detail: `obligations ${verdict}` };
-    return { ok: false, block: `obligations-${verdict}`, detail: `obligations ${verdict}: ${obl.out.trim().slice(-300)}` };
+    if (!verdict) return stop("exec-failure", "execution-failure", "obligations-exec-failure", true, [], false);
+    const blocks = enforce && verdict !== "holds";
+    appendWorkflowLog({ action: "obligations", prUrl, mode: modeName, verdict, gate: blocks ? "blocked" : "continued" });
+    return blocks
+      ? { ok: false, block: `obligations-${verdict}`, detail: `obligations ${verdict}: ${obl.out.trim().slice(-300)}` }
+      : { ok: true, block: "", detail: `obligations ${verdict}` };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
