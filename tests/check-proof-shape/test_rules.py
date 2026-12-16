@@ -56,6 +56,19 @@ class RuleTable(unittest.TestCase):
         text = 'def f():\n    """from unittest import mock"""\n'
         self.assertNotIn("mock", lex.lex("py", text).masked)
 
+    def test_a_nested_f_string_is_one_string_token(self):
+        # Python 3.12 emits the inner f-string's own start and end inside the outer one; the lexer counts them, so the outer stays one string.
+        text = "x = f\"a{f'b{c}'}d\" + y\n"
+        toks = [(t.kind, t.value) for t in lex.lex("py", text).toks]
+        self.assertEqual(toks, [("word", "x"), ("punct", "="), ("str", "f\"a{f'b{c}'}d\""), ("punct", "+"), ("word", "y")])
+
+    def test_text_around_a_nested_f_string_is_masked_and_code_after_it_is_still_read(self):
+        text = "NOTE = f\"from unittest import mock {f'{c}'} tail\"\n"
+        self.assertNotIn("mock", lex.lex("py", text).masked)
+        self.assertEqual(rules.refusals("py", lex.lex("py", text), all_lines(text), []), [])
+        after = text + "from unittest import mock\n"
+        self.assertEqual(rules.refusals("py", lex.lex("py", after), all_lines(after), [])[0][0], rules.MOCK)
+
     def test_nested_template_and_regex_end_where_they_should(self):
         # the old scanner ended the template at the quoted backtick, and read the regex quote as a string start
         for rel in ("seed/lex-template/tests/lex/lex_template.test.ts", "seed/lex-regex/tests/lex/lex_regex.test.ts"):

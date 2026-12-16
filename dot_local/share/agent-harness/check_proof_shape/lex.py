@@ -63,15 +63,19 @@ def _starts(text):
 def _lex_py(text):
     starts = _starts(text)
     offset = lambda rc: starts[rc[0] - 1] + rc[1]  # noqa: E731
-    toks, fstart = [], None
+    toks, fstart, depth = [], None, 0  # depth counts open f-strings: 3.12 emits a nested f-string's own start and end tokens inside the outer one
     for tt in tokenize.generate_tokens(io.StringIO(text).readline):
         s, e = offset(tt.start), offset(tt.end)
         if FSTRING_START is not None and tt.type == FSTRING_START:
-            fstart = s
-        elif FSTRING_END is not None and tt.type == FSTRING_END and fstart is not None:
-            toks.append(Tok("str", text[fstart:e], fstart, e))
-            fstart = None
-        elif fstart is not None:
+            if depth == 0:
+                fstart = s
+            depth += 1
+        elif FSTRING_END is not None and tt.type == FSTRING_END and depth:
+            depth -= 1
+            if depth == 0:
+                toks.append(Tok("str", text[fstart:e], fstart, e))
+                fstart = None
+        elif depth:
             continue
         elif tt.type == tokenize.NAME or tt.type == tokenize.NUMBER:
             toks.append(Tok("word", tt.string, s, e))
