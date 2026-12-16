@@ -165,6 +165,7 @@ jobs:
       # The one 35 s watchdog test (FAST_LANE_SKIP_WATCHDOG) is skipped here: the full lane runs it as before, and the next step runs it on a PR that changes the watchdog's files. Way back: delete the env line and that step.
       # Each file also prints its ten slowest tests (unittest --durations 10), so the step's 99-109 s can be split into per-test numbers (dotfiles#1941). Way back: delete the flag.
       # Every command runs even if an earlier one fails, and the step fails at the end naming each failed file, so one red does not hide another.
+      # The files below are listed heaviest first, by the seconds each printed in the fast job's log (the "Ran N tests in Xs" line in each file's group; run 49781906537), because FAST_JOBS files start in list order and a long file started late sets the job's wall time (dotfiles#1941). To refresh, sort the list by those lines in the latest fast job log. Way back: put the old list back.
       # FAST_JOBS files run at a time; each file's output prints as one group when it finishes. FAST_JOBS: "1" is the way back to one at a time.
       - name: "Fast suites: agent-check, T3 workflows, vouch, seat rules, profile coverage, PR-check shim and Plane gate, Plane item, Bash rules"
         env:
@@ -178,37 +179,37 @@ jobs:
             flock "$out/lock" cat "$log"
           }
           for t in \
-            tests/agent-check/test_agent_check.py \
-            tests/agent-check/test_churn.py \
-            tests/agent-check/test_quiet.py \
-            tests/agent-check/test_quiet_bench.py \
             tests/t3-workflows/test_t3_workflows.py \
-            tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py \
-            tests/t3-workflows/test_t3_workflows_stewards.py \
             tests/t3-workflows/test_vouch_workflow.py \
-            tests/t3-workflows/test_bars.py \
-            tests/t3-workflows/test_merge_gate_kit_run.py \
-            tests/t3-workflows/test_merge_gate_triage.py \
-            tests/t3-workflows/test_merge_gate_public_patch.py \
-            tests/t3-workflows/test_review_acceptance.py \
             tests/t3-workflows/test_finding_triage.py \
-            tests/t3-workflows/test_ask_owner.py \
+            tests/agent-check/test_agent_check.py \
             tests/t3-workflows/test_open_items.py \
-            tests/antigravity/test_parity.py \
-            tests/vouch/test_seat_rules.py \
-            tests/vouch/test_vouch_bench.py \
-            tests/profiles/test_coverage.py \
-            tests/profiles/test_gate_coverage.py \
-            tests/pr-body-check/test_pr_body_check.py \
             tests/pr-body-check/test_plane_gate.py \
-            tests/plane-page/test_plane_item.py \
-            tests/plane-page/test_work_isolation.py \
+            tests/agent-kill-guard/test_bash_rules.py \
+            tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py \
+            tests/t3-workflows/test_ask_owner.py \
+            tests/profiles/test_gate_coverage.py \
+            tests/t3-workflows/test_review_acceptance.py \
             tests/comment-sync/test_watch.py \
             tests/comment-sync/test_hooks.py \
+            tests/t3-workflows/test_t3_workflows_stewards.py \
             tests/comment-sync/test_adapter.py \
-            tests/comment-sync/test_settings.py \
+            tests/vouch/test_seat_rules.py \
+            tests/t3-workflows/test_merge_gate_kit_run.py \
+            tests/antigravity/test_parity.py \
             tests/shartifact-vouch/test_shartifact_vouch.py \
-            tests/agent-kill-guard/test_bash_rules.py; do
+            tests/t3-workflows/test_bars.py \
+            tests/agent-check/test_churn.py \
+            tests/t3-workflows/test_merge_gate_public_patch.py \
+            tests/t3-workflows/test_merge_gate_triage.py \
+            tests/comment-sync/test_settings.py \
+            tests/plane-page/test_work_isolation.py \
+            tests/plane-page/test_plane_item.py \
+            tests/agent-check/test_quiet_bench.py \
+            tests/agent-check/test_quiet.py \
+            tests/vouch/test_vouch_bench.py \
+            tests/profiles/test_coverage.py \
+            tests/pr-body-check/test_pr_body_check.py; do
             while [ "$(jobs -rp | wc -l)" -ge "$FAST_JOBS" ]; do wait -n; done
             run_one "$t" &
           done
