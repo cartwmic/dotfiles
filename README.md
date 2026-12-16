@@ -770,6 +770,7 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
     dotfiles-apply --contains <merge commit> --whole-commit           # everything pending in the tested commit
     dotfiles-apply                                                    # bring the machine to the newest tested commit
     dotfiles-apply --dry-run ...                                      # ask the gate, say what it would do, change nothing
+    dotfiles-apply --contains <merge commit> <path>... --allow-open-run <run id>   # a workflow-file change, with an open run named by its id
 
 - It asks `ci-main-status --tip dotfiles --contains <commit>` for a tested main commit that contains your merge (after a squash merge, the merge commit; with no `--contains`,
   the checkout's base). The gate says no until the main run that covers your merge has passed (a run cancelled by a newer push is covered by the next one). Then nothing is
@@ -814,9 +815,16 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
 - A Loop Engine bump and an agent-kit bump in one PR (`agent_kit_bump.py --pr N`) cannot each apply only their own files, because each leaves the other's pending: take the
   tested merge once with `--whole-commit`, then run both tools again.
 - It shows `chezmoi diff`, applies, then exits 1 unless nothing it applied is still pending.
+- A change to a workflow file (`~/.t3/workflows/*.ts`, from `dot_t3/workflows/` in the source) is refused while a `change`, `merge-gate` or `vouch` run is open on the host
+  (`running`, `waiting` or `paused`). The command reads them with `t3 workflow list --status <status> --json` (read only: nothing is started or changed in T3). The check runs before the
+  checkout moves, and a dry run checks the same way, from the files that differ between the checkout and the tested commit. A commit that changes no workflow file is not checked, and `t3` is not called.
+  It stops with outcome `open-runs` and exit 1, moving and applying nothing: it names each open run (run id, workflow, status, title) and prints the one command that goes ahead, with
+  `--allow-open-run <run id>` for every stopped run. The override is per run: `--allow-open-run` is repeatable and there is no blanket flag. An id that is not an open run in scope is ignored, with a note.
+  If `t3` cannot be read (missing, exits non-zero, or prints what is not a list of runs), the run stops with outcome `t3-error`, exit 1, and does not go ahead.
+  A direct `dotfiles-update` is not checked; it bypasses this command, as it bypasses its other checks.
 - A stop file, `~/.local/state/dotfiles-apply/stop`, holds a run before it moves or applies anything: create it to hold an apply a tool is about to make, remove it to let runs go on.
-- Every run, refused ones too, is one line in `~/.local/state/dotfiles-apply/log.jsonl`: the time, the sha it was given, the tested commit, the CI run that tested it, the paths applied, the paths asked for and the ones left to a later run, the caller (the T3, Codex or
-  Claude session id) and the outcome (`applied`, `nothing-to-do`, `dry-run`, `untested`, `other-pending`, `stopped`, `still-pending`, ...). `grep '"outcome": "applied"'` answers "was this applied from a tested commit", and
+- Every run, refused ones too, is one line in `~/.local/state/dotfiles-apply/log.jsonl`: the time, the sha it was given, the tested commit, the CI run that tested it, the paths applied, the paths asked for and the ones left to a later run, the open runs it stopped on (`open_runs`) and the ones overridden with `--allow-open-run` (`allowed_runs`), the caller (the T3, Codex or
+  Claude session id) and the outcome (`applied`, `nothing-to-do`, `dry-run`, `untested`, `other-pending`, `stopped`, `still-pending`, `open-runs`, `t3-error`, ...). `grep '"outcome": "applied"'` answers "was this applied from a tested commit", and
   `jq -s 'group_by(.outcome) | map({(.[0].outcome): length}) | add'` counts what ran and what was refused. If the command refuses with `untested` for more than two hours on a change whose own checks have
   been green, the wait on main's run is the problem to fix, not the gate.
 - The pod start script that applies at every container start does not call it yet (it lives in the homelab repository). The hook rule that refuses a bare `chezmoi apply` in an agent session is a separate change.

@@ -57,6 +57,34 @@ if [ "$sub" = diff ] && [ -n "${SHIM_STOP_ON_DIFF:-}" ]; then : > "$SHIM_STOP_ON
 exec "$CHEZMOI_REAL" "$@"
 """
 
+# A stub `t3` in the real shape of `t3 workflow list --status STATUS --json`: the runs in T3_RUNS (a JSON file) that have that status, as a JSON list of
+# objects with the real fields. T3_MODE=fail exits 1; T3_MODE=garbage prints what is not JSON. Every call is appended to T3_LOG.
+T3_STUB = """#!%(python)s
+import json
+import os
+import sys
+
+with open(os.environ["T3_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if len(args) != 5 or args[:2] != ["workflow", "list"] or args[2] != "--status" or args[3] not in ("running", "waiting", "paused") or args[4] != "--json":
+    sys.stderr.write("usage: t3 workflow list --status running|waiting|paused --json\\n")
+    sys.exit(2)
+if os.environ.get("T3_MODE") == "fail":
+    sys.stderr.write("t3: the daemon is not running\\n")
+    sys.exit(1)
+if os.environ.get("T3_MODE") == "garbage":
+    print("<html>not json</html>")
+    sys.exit(0)
+out = []
+for run in json.load(open(os.environ["T3_RUNS"])):
+    if run["status"] == args[3]:
+        out.append({"runId": run["runId"], "workflow": run["workflow"], "version": 1, "title": run["title"], "status": run["status"], "detail": None,
+                    "result": None, "pauses": [], "retired": False, "resumesAt": None, "parentRunId": None, "parentStep": None,
+                    "startedAt": "2026-12-16T09:00:00Z", "updatedAt": "2026-12-16T09:00:00Z", "endedAt": None})
+print(json.dumps(out, indent=2))
+"""
+
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "chezmoi and git needed")
 class DotfilesApply(unittest.TestCase):
@@ -774,6 +802,147 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0)
         self.assertIn("Exit 0: applied, or nothing to do. Exit 1: refused or failed", r.stdout)
         self.assertIn("~/.local/state/dotfiles-apply/stop", r.stdout)
+
+    # --- open runs: a workflow file is not changed while a change, merge-gate or vouch run is open ------------------------------------
+
+    WF = ".t3/workflows/change.ts"
+
+    def install_t3(self, runs, mode=""):
+        """A stub `t3` on PATH that answers the open-run reads in the real shape. `runs` is (runId, workflow, status, title) for each run."""
+        (self.tmp / "t3-runs.json").write_text(json.dumps([dict(zip(("runId", "workflow", "status", "title"), run)) for run in runs]))
+        self.install("t3", T3_STUB % {"python": sys.executable})
+        self.env.update(T3_RUNS=str(self.tmp / "t3-runs.json"), T3_LOG=str(self.tmp / "t3.log"), T3_MODE=mode)
+
+    def t3_calls(self):
+        path = self.tmp / "t3.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def workflow_commit(self, *names):
+        """Commits (and pushes to main) a change to each named workflow file in dot_t3/workflows; returns the commit."""
+        (self.author / "dot_t3/workflows").mkdir(parents=True, exist_ok=True)
+        for name in names:
+            self.write("dot_t3/workflows/" + name, "v2\n")
+        change = self.commit("workflow change")
+        self.set_green(change)
+        return change
+
+    def test_a_dry_apply_that_changes_a_workflow_file_stops_and_names_the_open_run(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run"), ("hourly-1", "watchdog-hourly", "running", "hourly")])
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, self.WF, "--dry-run")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("run scratch-1  workflow change  status running  title scratch run", r.stdout)
+        self.assertIn("  dotfiles-apply --allow-open-run scratch-1 --contains %s %s --dry-run" % (change, self.WF), r.stdout)
+        self.assertNotIn("hourly-1", r.stdout)   # a run outside change, merge-gate and vouch is not in scope
+        self.assertEqual(self.checkout(), self.base)
+        refused = self.log()[-1]
+        self.assertEqual((refused["outcome"], refused["exit"], refused["open_runs"], refused["allowed_runs"]), ("open-runs", 1, ["scratch-1"], []))
+
+    def test_a_dry_apply_with_no_change_merge_gate_or_vouch_run_open_goes_ahead(self):
+        self.install_t3([("hourly-1", "watchdog-hourly", "running", "hourly"), ("decision-1", "decision", "waiting", "decide"),
+                         ("stewards-1", "stewards", "paused", "stewards")])
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, self.WF, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would move the source checkout", r.stdout)
+        self.assertEqual((self.checkout(), self.log()[-1]["outcome"], self.log()[-1]["open_runs"]), (self.base, "dry-run", []))
+        self.assertEqual(len(self.t3_calls()), 3)   # read for each of running, waiting and paused
+
+    def test_a_named_override_goes_ahead_and_the_log_row_records_the_run_id(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run")])
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, self.WF, "--dry-run", "--allow-open-run", "scratch-1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would move the source checkout", r.stdout)
+        self.assertEqual((self.log()[-1]["open_runs"], self.log()[-1]["allowed_runs"]), ([], ["scratch-1"]))
+        r = self.apply("--contains", change, self.WF, "--allow-open-run", "scratch-1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(self.WF), self.checkout()), ("v2\n", change))
+        applied = self.log()[-1]
+        self.assertEqual((applied["outcome"], applied["open_runs"], applied["allowed_runs"]), ("applied", [], ["scratch-1"]))
+
+    def test_a_whole_commit_stops_without_an_override_and_goes_ahead_with_one(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run")])
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("open-runs", self.base, None))
+        r = self.apply("--contains", change, "--whole-commit", "--allow-open-run", "scratch-1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read(self.WF), "v2\n")
+        self.assertEqual(self.log()[-1]["allowed_runs"], ["scratch-1"])
+
+    def read_or_none(self, name):
+        return self.read(name) if (self.home / name).exists() else None
+
+    def test_a_commit_that_changes_no_workflow_file_is_not_stopped_while_runs_are_open(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run")])
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".a")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.log()[-1]["outcome"]), ("two\n", "applied"))
+        self.assertEqual(self.t3_calls(), [])   # t3 is not asked when no workflow file is in the commit
+
+    def test_a_commit_that_changes_no_workflow_file_applies_even_when_t3_is_broken(self):
+        self.install_t3([], mode="fail")
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".a")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read(".a"), "two\n")
+
+    def test_an_unreadable_t3_stops_the_workflow_apply_and_moves_and_applies_nothing(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        change = self.workflow_commit("change.ts")
+        cases = (("missing", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}))
+        for name, mode, env in cases:
+            with self.subTest(name):
+                if mode is None:
+                    (self.bin / "t3").unlink(missing_ok=True)
+                else:
+                    self.install_t3([("scratch-1", "change", "running", "scratch run")], mode=mode)
+                r = self.apply("--contains", change, self.WF, "--allow-open-run", "scratch-1", **env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
+
+    def test_a_partial_override_names_the_run_still_open_and_a_run_that_is_not_open_is_noted_not_allowed(self):
+        self.install_t3([("r1", "change", "running", "first"), ("r2", "merge-gate", "waiting", "second")])
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, self.WF, "--allow-open-run", "r1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("run r2  workflow merge-gate  status waiting  title second", r.stdout)
+        self.assertNotIn("run r1  workflow", r.stdout)   # r1 is overridden, so it is not named as a stop
+        self.assertIn("  dotfiles-apply --allow-open-run r2 --contains %s %s --allow-open-run r1" % (change, self.WF), r.stdout)
+        refused = self.log()[-1]
+        self.assertEqual((refused["outcome"], refused["open_runs"], refused["allowed_runs"]), ("open-runs", ["r2"], ["r1"]))
+        r = self.apply("--contains", change, self.WF, "--allow-open-run", "r1", "--allow-open-run", "r2", "--allow-open-run", "gone")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--allow-open-run gone: no open change, merge-gate or vouch run has that id, so it is ignored", r.stdout)
+        applied = self.log()[-1]
+        self.assertEqual((applied["outcome"], applied["open_runs"], applied["allowed_runs"]), ("applied", [], ["r1", "r2"]))
+        self.assertEqual(self.read(self.WF), "v2\n")
+
+    def test_a_pending_workflow_file_at_the_tested_commit_stops_on_open_runs_and_applies_nothing(self):
+        self.install_t3([("mg-1", "merge-gate", "running", "merge run")])
+        change = self.workflow_commit("merge-gate.ts")
+        subprocess.run(["git", "-C", str(self.src), "pull", "--ff-only", "-q"], check=True)   # the checkout is already at the tested commit
+        self.assertEqual(self.checkout(), change)
+        r = self.apply("--contains", change, ".t3/workflows/merge-gate.ts")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("run mg-1  workflow merge-gate  status running  title merge run", r.stdout)
+        self.assertIsNone(self.read_or_none(".t3/workflows/merge-gate.ts"))
+        self.assertEqual(self.log()[-1]["outcome"], "open-runs")
+
+    def test_an_empty_allow_open_run_is_wrong_usage(self):
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                r = self.apply("--contains", self.base, "--allow-open-run", value)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual((self.log()[-1]["outcome"], self.gate_calls()), ("usage", []))
 
 
 if __name__ == "__main__":

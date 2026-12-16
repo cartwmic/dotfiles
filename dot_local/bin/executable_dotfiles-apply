@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dotfiles-apply: put dotfiles on this machine from a commit the gate has approved, and from no other.
 
-    dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [PATH ...]
+    dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
 after a merge, the pin bump tools, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
@@ -29,6 +29,13 @@ after a merge, the pin bump tools, and (in a later change) the container start s
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
 
+Open runs. A change to a workflow file (~/.t3/workflows/*.ts, from dot_t3/workflows/ in the source) is refused while a change, merge-gate or vouch run is open
+on this host: running, waiting or paused, read with `t3 workflow list --status STATUS --json` (read only: nothing is started or changed in T3). The check runs
+before the checkout moves, so a refusal moves and applies nothing. A dry run checks the same, from the files that differ between the checkout and the tested
+commit. It stops with outcome open-runs (exit 1): it names each run (run id, workflow, status, title) and prints the command to go ahead anyway, with
+--allow-open-run RUN_ID for every stopped run. The override is per run and repeatable; there is no blanket flag. An id that is not an open run in scope is
+ignored, with a note. If t3 is missing, exits non-zero or prints what is not a list of runs, the run stops with outcome t3-error (exit 1) and does not go ahead.
+
 Exit 0: applied, or nothing to do. Exit 1: refused or failed (the line before it says why; the outcome below names it). Exit 2: wrong usage.
 It refuses on any profile but personal: no agent applies on the work Mac, and the owner takes the merged commit there with his own `chezmoi update`.
 A chezmoi config may carry one source-read step, the repository's own .install-password-manager.sh (it installs the 1Password command-line tool when that is missing),
@@ -40,9 +47,9 @@ Create it to hold an apply that a tool is about to make; remove it to let runs g
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), requested (the paths named),
-left (the paths --leave-pending named), whole, dry_run, caller
-(the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do, dry-run; wrong usage: usage (exit 2); refused: untested, source-not-main,
-profile, hooks, stopped, source-dirty, source-not-behind, other-pending; failed: gate-error, failed, held, still-pending. "Was this applied from a tested
+left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
+whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do, dry-run; wrong usage: usage (exit 2);
+refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
 
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
@@ -64,6 +71,9 @@ REFUSED_PR = re.compile(r"\bPR #(\d+)\b")
 OLD_MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"   # the file main-batch-run wrote before the personal profile left the coordinator
 GATE_LINE = re.compile(r"GREEN\s+(?P<run>.+?) passed on \S+, which contains \S+; commit (?P<commit>[0-9a-f]{40})")
 CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
+OPEN_RUN_WORKFLOWS = ("change", "merge-gate", "vouch")   # the runs a change to a workflow file must not break: their saved steps may not load under new workflow code
+OPEN_RUN_STATUSES = ("running", "waiting", "paused")
+WORKFLOW_SOURCE = "dot_t3/workflows/"   # where the workflow files sit in the source checkout
 
 
 class Stop(Exception):
@@ -188,8 +198,9 @@ def ask_gate(asked, record):
     raise Stop("gate-error", "ci-main-status exited %d: %s" % (gate.returncode, said[0]), code=2 if gate.returncode == 2 else 1)
 
 
-def move_checkout(source, commit, dry_run):
-    """Fast-forward the source checkout to the tested commit; say where it was. The checkout is left alone on a refusal."""
+def validate_checkout(source, commit):
+    """Where the source checkout is now, once the checks that let it move to the tested commit pass: the commit exists, the checkout is on main, clean, and at
+    the commit or behind it. Moves nothing; stops (leaving the checkout alone) when a check fails."""
     git(source, "cat-file", "-e", commit + "^{commit}")
     branch = git(source, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
     if branch != "main":
@@ -199,16 +210,126 @@ def move_checkout(source, commit, dry_run):
     if git(source, "status", "--porcelain").stdout.strip():  # at the tested commit or not: chezmoi applies an edited or new file of the source as it stands
         raise Stop("source-dirty", "the source checkout %s has uncommitted changes or files git does not track, so it was not moved and nothing was applied. "
                    "Commit or discard them (they are not tested)." % source)
-    if here == commit:
-        return
-    if git(source, "merge-base", "--is-ancestor", here, commit, check=False).returncode != 0:
+    if here != commit and git(source, "merge-base", "--is-ancestor", here, commit, check=False).returncode != 0:
         raise Stop("source-not-behind", "the source checkout %s is at %s, which is not behind the tested commit %s (it is ahead of it, or has its own commits), "
                    "so it was not moved and nothing was applied. Wait for a tested commit that contains it." % (source, here[:12], commit[:12]))
-    if dry_run:
-        print("dotfiles-apply: would move the source checkout from %s to %s" % (here[:12], commit[:12]))
-        return
+    return here
+
+
+def move_checkout(source, here, commit):
+    """Fast-forward the source checkout (at `here`, checked by validate_checkout) to the tested commit; say where it was."""
     git(source, "merge", "--ff-only", "--quiet", commit)
     print("dotfiles-apply: moved the source checkout from %s to %s" % (here[:12], commit[:12]))
+
+
+def workflow_paths_from_diff(diff_output, home):
+    """The destination paths of the workflow files in `git diff --name-only` output: the direct children of dot_t3/workflows/ that end in .ts, as ~/.t3/workflows/."""
+    folder = os.path.join(home, ".t3", "workflows")
+    paths = []
+    for line in diff_output.splitlines():
+        name = line.strip()
+        if name.startswith(WORKFLOW_SOURCE) and name.endswith(".ts") and "/" not in name[len(WORKFLOW_SOURCE):]:
+            paths.append(os.path.join(folder, name[len(WORKFLOW_SOURCE):]))
+    return paths
+
+
+def workflow_paths_from_pending(paths, home):
+    """The destination paths among `paths` that are workflow files: direct children of ~/.t3/workflows that end in .ts."""
+    folder = os.path.join(home, ".t3", "workflows")
+    return [path for path in paths if os.path.dirname(os.path.normpath(path)) == folder and path.endswith(".ts")]
+
+
+def targets_workflow_files(wf_paths, whole, named, leave):
+    """The workflow files this run would change: all of them for a whole-commit run; else those named, or under a named directory, and not left pending."""
+    if whole:
+        return list(wf_paths)
+    skip = set(leave)
+    return [path for path in wf_paths if path not in skip and any(path == name or path.startswith(name + os.sep) for name in named)]
+
+
+def parse_t3_runs(raw, status):
+    """The runs in the output of `t3 workflow list --status STATUS --json`: a JSON list of objects, each with a runId, workflow and status (text) and a title
+    (text, or null). Raises ValueError for anything else, so the caller stops rather than guesses."""
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("its output is not JSON (%s)" % error)
+    if not isinstance(data, list):
+        raise ValueError("its output is not a list of runs")
+    runs = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("a run in its output is not an object")
+        for key in ("runId", "workflow", "status"):
+            if not isinstance(item.get(key), str) or not item[key].strip():
+                raise ValueError("a run in its output has no %s" % key)
+        if item["status"] != status:
+            raise ValueError("a run in its output has status %r, not %r" % (item["status"], status))
+        title = item.get("title")
+        if title is None:
+            title = ""
+        if not isinstance(title, str):
+            raise ValueError("a run in its output has a title that is not text")
+        runs.append({"runId": item["runId"], "workflow": item["workflow"], "status": item["status"], "title": title})
+    return runs
+
+
+def evaluate_open_runs(runs, allow_ids, workflows=OPEN_RUN_WORKFLOWS):
+    """(blocked, allowed, ignored): the open runs in scope that no override names; the ids of the open runs in scope that one names; and the named ids that are
+    not open runs in scope. A run listed twice counts once."""
+    open_runs = {}
+    for run in runs:
+        if run["workflow"] in workflows:
+            open_runs.setdefault(run["runId"], run)
+    allow = list(dict.fromkeys(allow_ids))
+    blocked = [run for run_id, run in open_runs.items() if run_id not in allow]
+    allowed = [run_id for run_id in open_runs if run_id in allow]
+    ignored = [run_id for run_id in allow if run_id not in open_runs]
+    return blocked, allowed, ignored
+
+
+def format_open_runs_stop(blocked, argv):
+    """What to show when open runs block the apply: each run, then the one command that goes ahead with every stopped run allowed."""
+    lines = ["refused: a workflow file would change while these runs are open (a step a run saved in the old shape may then fail on resume):"]
+    for run in blocked:
+        lines.append("  run %s  workflow %s  status %s  title %s" % (run["runId"], run["workflow"], run["status"], run["title"] or "(none)"))
+    command = ["dotfiles-apply"]
+    for run in blocked:
+        command += ["--allow-open-run", run["runId"]]
+    command += list(argv)
+    lines.append("Nothing was moved or applied. To go ahead anyway, run:")
+    lines.append("  " + " ".join(shlex.quote(part) for part in command))
+    return "\n".join(lines)
+
+
+def read_open_runs():
+    """The runs in scope that are running, waiting or paused: `t3 workflow list --status STATUS --json` for each status (read only, no model). Stops with
+    t3-error when t3 cannot be run, exits non-zero, or prints what is not a list of runs."""
+    runs = []
+    for status in OPEN_RUN_STATUSES:
+        try:
+            result = subprocess.run(["t3", "workflow", "list", "--status", status, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    errors="replace")
+        except OSError as error:
+            raise Stop("t3-error", "cannot run t3 to read the open runs (%s), so nothing was moved or applied." % error)
+        if result.returncode != 0:
+            raise Stop("t3-error", "t3 workflow list --status %s --json exited %d, so the open runs cannot be read and nothing was moved or applied: %s"
+                       % (status, result.returncode, (result.stderr or result.stdout).strip()[:300]))
+        try:
+            runs += parse_t3_runs(result.stdout, status)
+        except ValueError as error:
+            raise Stop("t3-error", "t3 workflow list --status %s --json printed what this command cannot read, so nothing was moved or applied: %s" % (status, error))
+    return runs
+
+
+def check_open_runs(allow_ids, argv, record):
+    """Stops with open-runs when a change, merge-gate or vouch run is open and no --allow-open-run names it. Records the stopped and the overridden run ids."""
+    blocked, allowed, ignored = evaluate_open_runs(read_open_runs(), allow_ids)
+    for run_id in ignored:
+        print("dotfiles-apply: --allow-open-run %s: no open change, merge-gate or vouch run has that id, so it is ignored" % run_id)
+    record.update(open_runs=[run["runId"] for run in blocked], allowed_runs=allowed)
+    if blocked:
+        raise Stop("open-runs", format_open_runs_stop(blocked, argv))
 
 
 def always_runs(path):
@@ -231,9 +352,9 @@ def normalize(path, home):
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(home, path))
 
 
-def apply_paths(named, entries, leave=()):
+def apply_paths(named, entries, leave=(), guard=None):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
-    chezmoi so it records their run. Stops, applying nothing, when anything else is pending. Returns the paths applied (none: all were current)."""
+    chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied. Returns the paths applied (none: all were current)."""
     listed = {path: code for code, path in entries}
     todo = []
     for path in named:
@@ -248,6 +369,8 @@ def apply_paths(named, entries, leave=()):
                    "Name them too, or pass --whole-commit to take everything pending." % "\n  ".join(others))
     if not todo:
         return []
+    if guard:
+        guard(todo)
     scripts = [path for path in todo if listed[path][1] == "R"]
     files = parents + [path for path in todo if path not in scripts]
     if files:
@@ -260,10 +383,13 @@ def apply_paths(named, entries, leave=()):
     return parents + todo
 
 
-def apply_whole(entries):
-    """Everything pending, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited here."""
+def apply_whole(entries, guard=None):
+    """Everything pending, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited here. `guard` is
+    called with the pending paths before anything is shown or applied."""
     if not entries:
         return []
+    if guard:
+        guard([path for _, path in entries])
     print(chezmoi("diff", "--no-pager", "--exclude=scripts", check=False).stdout, end="")
     check_stop_file()
     env = dict(os.environ, DOTFILES_UPDATE_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
@@ -278,22 +404,38 @@ def apply_whole(entries):
     return [path for _, path in entries]
 
 
-def apply(args, record, home, source):
+def apply(args, record, home, source, argv):
     git(source, "fetch", "--quiet", "origin")
     asked = args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
     record["asked"] = asked
     commit, run = ask_gate(asked, record)
     record.update(commit=commit, run=run)
+    if not args.dry_run:
+        check_stop_file()
+    here = validate_checkout(source, commit)
+    named = [normalize(path, home) for path in args.paths]
+    leave = [normalize(path, home) for path in args.leave_pending]
+    checked = False   # whether the open runs were already read before the checkout moves (then a later check would ask the same question)
+    if here != commit:   # the checkout has not moved yet: the workflow files this run would change are the ones that differ from the tested commit
+        changed = git(source, "diff", "--name-only", "--no-renames", here, commit).stdout
+        if targets_workflow_files(workflow_paths_from_diff(changed, home), record["whole"], named, leave):
+            check_open_runs(args.allow_open_run, argv, record)
+            checked = True
     if args.dry_run:
-        move_checkout(source, commit, True)
+        if here != commit:
+            print("dotfiles-apply: would move the source checkout from %s to %s" % (here[:12], commit[:12]))
         record["outcome"] = "dry-run"
         print("dotfiles-apply: dry run, nothing moved or applied")
         return 0
-    check_stop_file()
-    move_checkout(source, commit, False)
+    if here != commit:
+        move_checkout(source, here, commit)
     entries = pending()
-    applied = apply_whole(entries) if record["whole"] else apply_paths([normalize(path, home) for path in args.paths], entries,
-                                                                                [normalize(path, home) for path in args.leave_pending])
+
+    def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
+        if not checked and workflow_paths_from_pending(dests, home):
+            check_open_runs(args.allow_open_run, argv, record)
+
+    applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, leave, guard)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     if not applied:
         record["outcome"] = "nothing-to-do"
@@ -374,10 +516,13 @@ def main(argv):
     parser.add_argument("--dry-run", action="store_true", help="ask the gate and say what it would do; move and apply nothing")
     parser.add_argument("--leave-pending", action="append", default=[], metavar="PATH",
                         help="a path that may stay pending in this run because a later run of this command applies it (repeatable); nothing else may")
+    parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
+                        help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
     started = time.time()
     record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "apply", "asked": None, "commit": None, "run": None,
-              "paths": [], "requested": [], "left": [], "whole": None, "dry_run": None, "caller": caller(), "outcome": "failed", "reason": None}
+              "paths": [], "requested": [], "left": [], "whole": None, "dry_run": None, "open_runs": [], "allowed_runs": [], "caller": caller(),
+              "outcome": "failed", "reason": None}
     try:
         try:
             args = parser.parse_args(argv)
@@ -388,8 +533,11 @@ def main(argv):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
         if args.leave_pending and record["whole"]:
             raise Usage("--leave-pending goes with named paths; a whole-commit run takes everything pending")
+        if any(not run_id.strip() for run_id in args.allow_open_run):
+            raise Usage("--allow-open-run takes a run id, not an empty value")
+        args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
         home, source = check_profile()
-        code = apply(args, record, home, source)
+        code = apply(args, record, home, source, argv)
     except Usage as usage:
         record.update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)
