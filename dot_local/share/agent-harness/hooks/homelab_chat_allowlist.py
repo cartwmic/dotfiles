@@ -43,11 +43,11 @@ SEND_TOOL = "mcp__t3-code__t3_thread_send"
 SIMPLE_TOOLS = ("WebSearch", "WebFetch", "ToolSearch", "mcp__hindsight__recall", "mcp__hindsight__reflect", "mcp__hindsight__retain")
 BOT_SCRIPT = "git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 BOT_PATHS = ("~/" + BOT_SCRIPT, os.path.join(os.path.expanduser("~"), BOT_SCRIPT))  # the absolute form under HOME, read when the hook runs
-# verb words -> the actions allowed after them (None: the verb has no action word). Anything not here is refused (discord: history only): board add, tracker, files, kube (this seat is media only; the scouts keep read-only kube), sonarr rolling, arr preferences.
+# verb words -> the actions allowed after them (None: the verb has no action word). `replace` swaps one broken file of one episode, movie or book (the bot takes one id and refuses any other argument; the hook checks only the verb). Anything not here is refused (discord: history only): board add, tracker, files, kube (this seat is media only; the scouts keep read-only kube), sonarr rolling, arr preferences.
 BOT_VERBS = {
-    "sonarr": ("lookup", "add", "monitor", "episodes", "episode-search"),
-    "radarr": ("lookup", "add", "monitor"),
-    "readarr": ("lookup", "add", "kindle"),
+    "sonarr": ("lookup", "add", "monitor", "episodes", "episode-search", "replace"),
+    "radarr": ("lookup", "add", "monitor", "replace"),
+    "readarr": ("lookup", "add", "kindle", "replace"),
     "queue": None,
     "download": ("status",),
     "jellyfin": ("search",),
