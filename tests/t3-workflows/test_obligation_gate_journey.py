@@ -35,7 +35,8 @@ const modeFile = path.join(process.env.HOME, '.config', 'agent-harness', 'obliga
 const setMode = (m) => { if (m === null) fs.rmSync(modeFile, { force: true }); else fs.writeFileSync(modeFile, m); };
 const oblWith = (body) => { const f = path.join(tmpRoot, 'obl-' + Math.random().toString(36).slice(2)); fs.writeFileSync(f, '#!/bin/sh\n' + body + '\n', { mode: 0o755 }); return f; };
 const JPR = 'https://github.com/cartwmic/scratch/pull/7';
-const gate = async () => (await runAsync('merge-gate', { project: '/tmp', prUrl: JPR, changeRecord: writeRecord() })).result;
+const jRepo = newRepo();  // origin cartwmic/scratch: the PR's repo, so the personal bar
+const gate = async () => (await runAsync('merge-gate', { project: '/tmp', projectPath: jRepo, prUrl: JPR, changeRecord: writeRecord() })).result;
 const oblGateRows = () => logRows().filter((r) => r.action === 'obligations');
 const oblLog = path.join(tmpRoot, 'obl.jsonl');
 process.env.OBL_LOG = oblLog;
@@ -122,6 +123,18 @@ process.env.MERGE_GATE_RECORD_TS = recordJs("console.log('BLOCKED no-worktree');
 const out = await gate();
 same(out.merged, true, 'report continues past a refused record');
 same(oblRows().map((r) => [r.cmd, r.outcome, r.verdict, r.cause, r.gate]), [['gate', 'refused', 'record-refused', 'obligations-record-no-worktree', 'continued']], 'one row, the record.ts cause kept');
+""")
+
+    def test_no_project_path_refuses_before_any_post(self):
+        # projectPath is required: omitted or blank, the gate ends as bar-unknown before any post or merge, and workflows.jsonl names it.
+        scenario("no-project-path", r"""
+setMode('report\n');
+for (const pp of [undefined, '   ']) {
+  const out = (await runAsync('merge-gate', { project: '/tmp', projectPath: pp, prUrl: JPR, changeRecord: writeRecord() })).result;
+  same([out.merged, out.outcome], [false, 'bar-unknown'], 'no usable projectPath ends the run as bar-unknown');
+  same(logRows().some((r) => r.action === 'resolve-bar' && r.outcome === 'bar-unknown' && String(r.detail).includes('projectPath')), true, 'the refusal names projectPath in workflows.jsonl');
+  same([mergeList().length, ghState().posts.length], [0, 0], 'nothing posted or merged');
+}
 """)
 
 
@@ -307,9 +320,11 @@ class MergeGateReal(ChainFixture):
     def set_store(self, session="mobile", message=None, run=GATE_RUN):
         super().set_store(session=session, message=message, run=run)
 
-    def run_gate(self, *, suite, mode="enforce\n", obl=None, record=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False):
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, record=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False, exec_path=None):
         merged = suite if merged is None else merged
         rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
+        # The PR's repo, passed as projectPath: the gate's bar check and record.ts's --repo both read it. project=False omits it.
+        pp_js = "{ projectPath: " + json.dumps(str(self.repo)) + " }" if project else "{}"
         over = {"approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
         if project:
             over["worktreePath"] = str(self.repo)
@@ -336,9 +351,11 @@ class MergeGateReal(ChainFixture):
         ]
         if diff_cut:  # the judge's review says its diff was cut: the same record, one field changed
             lines.append("{ const r = JSON.parse(fs.readFileSync(recPath, 'utf8')); r.reviews = r.reviews.map((v) => ({ ...v, diffCut: true })); fs.writeFileSync(recPath, JSON.stringify(r)); }")
+        if exec_path:  # inside T3 process.execPath is the t3 binary; the gate must still run record.ts under node on PATH
+            lines.append(f"process.execPath = {json.dumps(exec_path)};")
         lines += [
             "script.answer = () => 'merge';  // the shared bar asks the owner to approve the merge: he approves it here\n"
-            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo)) if project else 'null'}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})).result;",
+            f"const out = (await runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, ...{pp_js}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})).result;",
             f"same(out.merged, {'true' if merged else 'false'}, 'merge-gate on the real chain: ' + JSON.stringify(out).slice(0, 300) + ' ' + JSON.stringify(logRows().slice(-6)).slice(0, 1400));",
             f"same(oblRows().map((r) => [r.cmd, r.verdict]), {json.dumps(rows)}, 'the obl.jsonl rows for this run');",
         ]
@@ -394,8 +411,8 @@ class MergeGateReal(ChainFixture):
         self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]])
 
     def test_report_mode_continues_past_record_exit_2(self):
-        # No worktree and no project: record.ts exits 2 (no-worktree). Report mode continues; the gate logs the refusal.
-        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]], project=False)
+        # The suite key is not a digest: record.ts exits 2 (bad-suite-key). Report mode continues; the gate logs the refusal.
+        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]], extra={"suiteProof": {"outcome": "pass", "key": "not-a-sha"}})
 
     def test_missing_mode_file_blocks_with_a_gate_row(self):
         self.run_gate(suite=True, mode=None, merged=False, rows=[["gate", "mode-invalid"]])
@@ -415,6 +432,14 @@ class MergeGateReal(ChainFixture):
         launcher.chmod(0o755)
         self.run_gate(suite=True, mode="report\n", obl=str(launcher), merged=False, rows=[["gate", "exec-failure"]],
                       blocked_by="obligations-exec-failure")
+
+    def test_non_node_exec_path_uses_path_node_and_reaches_obl_evaluate(self):
+        # process.execPath is a stub that prints help and exits 1 (the t3 binary inside T3). record.ts must still run under node
+        # from PATH, so the obligations step reaches `obl evaluate` and holds, not an execution failure.
+        stub = self.tmp / "fake-t3"
+        stub.write_text("#!/bin/sh\necho 'Usage: t3 [options]'\nexit 1\n")
+        stub.chmod(0o755)
+        self.run_gate(suite=True, merged=True, rows=[["evaluate", "holds"]], exec_path=str(stub))
 
 
 # A real change run: change.ts itself, with the harness's stand-in agents. The builder writes a file, every reviewer passes, and the run
