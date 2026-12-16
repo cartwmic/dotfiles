@@ -3287,9 +3287,12 @@ class HomeSearchRealHook(unittest.TestCase):
     """The real hook script, fed a tool call the way Claude Code sends it."""
     HOME = HOME_FOR_SEARCH
 
-    def run_hook(self, payload, log=os.devnull, home=None):
+    def run_hook(self, payload, log=os.devnull, home=None, real=False):
         env = {**os.environ, "HOME": home or self.HOME, "AGENT_HARNESS_GUARD_LOG": str(log)}
-        return subprocess.run([sys.executable, str(HOOKS / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        script = HOOKS / "refuse_pattern_kill.py"
+        if real:
+            return subprocess.run([sys.executable, str(script)], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        return _run_hook_proc(script, input=json.dumps(payload), env=env)
 
     def test_glob_and_grep_over_the_home_directory_exit_2_and_a_repository_search_exits_0(self):
         for tool, params in [("Glob", {"pattern": "**/*.py"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "x", "path": self.HOME}), ("Grep", {"pattern": "x", "path": "/home"})]:
@@ -3357,8 +3360,8 @@ class HomeSearchRealHook(unittest.TestCase):
     def test_bash_find_over_the_home_directory_exits_2_and_the_refusal_is_one_log_line(self):
         log = Path(SCRATCH_HOME) / "guard.jsonl"
         log.unlink(missing_ok=True)
-        self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": "/work", "tool_input": {"command": "find ~ -name secret-name"}}, log).returncode, 2)
-        self.assertEqual(self.run_hook({"tool_name": "Glob", "cwd": self.HOME, "tool_input": {"pattern": "secret-name"}}, log).returncode, 2)
+        self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": "/work", "tool_input": {"command": "find ~ -name secret-name"}}, log, real=True).returncode, 2)
+        self.assertEqual(self.run_hook({"tool_name": "Glob", "cwd": self.HOME, "tool_input": {"pattern": "secret-name"}}, log, real=True).returncode, 2)
         records = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual([(r["rule"], r["tool"], r["matched"]) for r in records], [("home_search", "Bash", "find"), ("home_search", "Glob", "Glob")])
         self.assertNotIn("secret-name", log.read_text())

@@ -18,14 +18,17 @@ REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO / "dot_local/share/agent-harness/hooks"
 TEMPLATE = "bash_rules.py.tmpl"
 _made = {}
+_rendered = {}
 
 
 def render(profile):
     """The text of bash_rules.py for a profile (a chezmoi `.profile` value)."""
-    r = subprocess.run(["chezmoi", "execute-template", "--override-data", '{"profile": "%s"}' % profile],
-                       input=(SOURCE / TEMPLATE).read_text(), capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, r.stderr
-    return r.stdout
+    if profile not in _rendered:
+        r = subprocess.run(["chezmoi", "execute-template", "--override-data", '{"profile": "%s"}' % profile],
+                           input=(SOURCE / TEMPLATE).read_text(), capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        _rendered[profile] = r.stdout
+    return _rendered[profile]
 
 
 def hooks_dir(profile=None):

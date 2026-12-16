@@ -17,6 +17,7 @@ from pathlib import Path
 
 import test_bash_rules as base
 import hooks_render
+import inproc
 from test_gh_surface import HOLES, ROWS, STAY_ALLOWED, Skills
 
 HOOKS = hooks_render.hooks_dir("personal")  # the personal render: the profile this file tests
@@ -67,11 +68,14 @@ class Runs:
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run(self, command):
+    def run(self, command, real=False):
         env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
         env.update(AGENT_HARNESS_GUARD_LOG=str(self.guard_log), AGENT_HARNESS_COORDINATOR_REPO=str(self.coordinator), PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}")
         payload = {"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": command}}
-        return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        script = self.hooks / "refuse_pattern_kill.py"
+        if real:
+            return subprocess.run([sys.executable, str(script)], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+        return inproc.run_script(script, input=json.dumps(payload), env=env, isolated=False)
 
 
 class Hook(unittest.TestCase):
@@ -97,7 +101,7 @@ class Hook(unittest.TestCase):
                 self.assertTrue(done.stderr.strip(), "a refusal with no text")
 
     def test_the_rest_api_merge_is_refused_and_names_the_gated_ways(self):
-        done = self.hook.run("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=merge")
+        done = self.hook.run("gh api -X PUT repos/o/r/pulls/5/merge -f merge_method=merge", real=True)
         self.assertEqual(done.returncode, 2)
         self.assertIn("gh pr merge", done.stderr)
         self.assertIn("merge-pr.sh", done.stderr)
@@ -213,11 +217,11 @@ class LogAndFixText(unittest.TestCase):
         command = "gh pr comment 5 --body hi"
         try:
             self.hook.set_visibility("public")
-            done = self.hook.run(command)
+            done = self.hook.run(command, real=True)
             self.assertEqual(done.returncode, 2, done.stderr)
             self.assertIn("public-text-check --repo", done.stderr)
             self.hook.set_visibility("private")
-            done = self.hook.run(command)
+            done = self.hook.run(command, real=True)
             self.assertEqual(done.returncode, 0, done.stderr)
         finally:
             self.hook.set_visibility("private")
@@ -257,10 +261,10 @@ class GhSurfaceIsInstalledWithTheRules(unittest.TestCase):
         hook = Runs()
         try:
             (hook.hooks / "gh_surface.py").unlink()
-            for command in ("gh api -X PUT repos/o/r/pulls/5/merge", "gh pr merge 5", "gh pr view 5", "cd /tmp && gh issue list", "env gh pr list", "/usr/bin/gh pr list",
-                            'bash -c "gh pr merge 5"', "sh -c 'gh pr view 5'", "echo $(gh pr list)", 'g""h pr merge 5', "g\\h pr merge 5", '"gh" pr list', "xargs -n1 gh pr view"):
+            for i, command in enumerate(("gh api -X PUT repos/o/r/pulls/5/merge", "gh pr merge 5", "gh pr view 5", "cd /tmp && gh issue list", "env gh pr list", "/usr/bin/gh pr list",
+                            'bash -c "gh pr merge 5"', "sh -c 'gh pr view 5'", "echo $(gh pr list)", 'g""h pr merge 5', "g\\h pr merge 5", '"gh" pr list', "xargs -n1 gh pr view")):
                 with self.subTest(command=command):
-                    done = hook.run(command)
+                    done = hook.run(command, real=(i == 0))
                     self.assertEqual(done.returncode, 2, command)
                     self.assertIn("refused in agent sessions", done.stderr)
                     self.assertIn("gh_surface.py", done.stderr)

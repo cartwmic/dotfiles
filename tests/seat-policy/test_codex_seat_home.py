@@ -46,8 +46,14 @@ SHARED_INSTRUCTIONS = "dot_local/share/agent-harness/canonical/instructions/AGEN
 CONFIG = "data:\n  profile: personal\n  hub:\n    enabled: false\n"
 
 
+_RENDER_CACHE = {}
+
+
 def render_bytes(template_text, home):
     """The bytes chezmoi renders for template_text, as the personal profile on Linux, with the hub off."""
+    key = (template_text, str(home))
+    if key in _RENDER_CACHE:
+        return _RENDER_CACHE[key]
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, "c.yaml")
         with open(cfg, "w", encoding="utf-8") as fh:
@@ -58,6 +64,7 @@ def render_bytes(template_text, home):
             input=template_text.encode("utf-8"), capture_output=True, timeout=180, env=dict(os.environ, HOME=home))
     if done.returncode != 0:
         raise AssertionError(done.stderr.decode("utf-8", "replace"))
+    _RENDER_CACHE[key] = done.stdout
     return done.stdout
 
 
@@ -134,16 +141,22 @@ class RenderedSeatHomeTests(unittest.TestCase):
     def test_the_four_existing_personal_hook_commands_are_each_installed_once(self):
         # Test-edit: Slices 4 and the seat guard add commands. Each frozen command still appears exactly once in each seat's hooks file. The
         # file holds those four, the two Slice 4 wrappers and the seat guard (lead: 7 in all). The builder also has the seat stop (8 in all).
-        frozen = sorted(render_bytes('{{ includeTemplate "%s" . }}' % name, self.home).decode("utf-8") for name in FROZEN_COMMANDS)
-        wrappers = sorted(render_bytes('{{ includeTemplate "%s" . }}' % name, self.home).decode("utf-8") for name in SLICE4_COMMANDS)
+        parts = [
+            *('%s: {{ includeTemplate %s . | toJson }}' % (json.dumps(name), json.dumps(name)) for name in FROZEN_COMMANDS + SLICE4_COMMANDS),
+            *('"guard:%s": {{ includeTemplate "codex_seat_guard_command" (dict "seat" %s) | toJson }}' % (seat, json.dumps(seat)) for seat in SEATS),
+            '"stop": {{ includeTemplate "codex_seat_stop_command" . | toJson }}',
+        ]
+        rendered = json.loads(render_bytes("{" + ", ".join(parts) + "}", self.home).decode("utf-8"))
+        frozen = sorted(rendered[name] for name in FROZEN_COMMANDS)
+        wrappers = sorted(rendered[name] for name in SLICE4_COMMANDS)
         for seat in SEATS:
             with self.subTest(seat=seat):
                 doc = json.loads(self.files[(seat, "hooks.json")].decode("utf-8"))
                 installed = sorted(h["command"] for event in doc["hooks"] for g in doc["hooks"][event] for h in g["hooks"])
-                guard = render_bytes('{{ includeTemplate "codex_seat_guard_command" (dict "seat" "%s") }}' % seat, self.home).decode("utf-8")
+                guard = rendered["guard:%s" % seat]
                 expected = frozen + wrappers + [guard]
                 if seat == "builder":
-                    expected.append(render_bytes('{{ includeTemplate "codex_seat_stop_command" . }}', self.home).decode("utf-8"))
+                    expected.append(rendered["stop"])
                 for command in frozen:
                     self.assertEqual(installed.count(command), 1)
                 self.assertEqual(installed, sorted(expected))
