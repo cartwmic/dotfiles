@@ -1399,12 +1399,12 @@ def expected_entry(rec):
         contents = rec.get("contents")
         if not isinstance(contents, str) or not isinstance(rec.get("perm"), int):
             return UNKNOWN
-        if "�" in contents:
+        if "\ufffd" in contents:
             return NEEDS_RAW                          # JSON replaced invalid UTF-8: read the raw bytes instead
         return ("file", sha_digest(contents), bool(rec["perm"] & 0o100))
     if kind == "symlink":
         link = rec.get("linkname")
-        if not isinstance(link, str) or "�" in link:
+        if not isinstance(link, str) or "\ufffd" in link:
             return UNKNOWN
         return ("symlink", sha_digest(link), False)
     if kind == "remove":

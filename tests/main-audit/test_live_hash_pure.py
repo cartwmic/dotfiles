@@ -177,7 +177,7 @@ class ExpectedEntry(unittest.TestCase):
         self.assertEqual(ma.expected_entry({"type": "dir", "name": "d"}), ma.UNKNOWN)
         self.assertEqual(ma.expected_entry({"type": "script", "name": "s"}), ma.UNKNOWN)
         self.assertEqual(ma.expected_entry({"type": "new-thing"}), ma.UNKNOWN)
-        self.assertEqual(ma.expected_entry({"type": "file", "contents": "bad�", "perm": 0o644}), ma.NEEDS_RAW)
+        self.assertEqual(ma.expected_entry({"type": "file", "contents": "bad\ufffd", "perm": 0o644}), ma.NEEDS_RAW)
 
 
 class ResolveOmitted(unittest.TestCase):
