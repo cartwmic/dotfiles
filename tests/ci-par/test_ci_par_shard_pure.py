@@ -173,7 +173,7 @@ class ShardAssignTest(unittest.TestCase):
             ),
             (
                 "equal weights launch by name",
-                {CRASH_JOB: (10.0, []), "x": (8.0, []), "v": (6.0, []), "w": (3.0, []), "y": (3.0, [])},
+                {CRASH_JOB: (10.0, []), "x": (8.0, []), "v": (6.0, []), "y": (3.0, []), "w": (3.0, [])},
                 {CRASH_JOB: 2, "x": 1, "v": 1, "w": 2, "y": 2},
                 {1: ["x", "v"], 2: [CRASH_JOB, "w", "y"]},
             ),
@@ -194,7 +194,7 @@ class PackClassGroupsTest(unittest.TestCase):
             ("an exact fill of the cap is allowed", [(6, 0), (4, 1)], 10, [[0, 1]]),
             ("uneven weights pack first-fit decreasing", [(5, 0), (4, 1), (3, 2), (2, 3), (1, 4)], 6, [[0, 4], [1, 3], [2]]),
             ("a class over the cap has a group of its own", [(12, 0), (3, 1), (4, 2)], 10, [[0], [1, 2]]),
-            ("equal weights: the earlier listing goes first", [(4, 0), (4, 1), (4, 2)], 8, [[0, 1], [2]]),
+            ("equal weights: the lower listing index goes first", [(4, 2), (4, 0), (4, 1)], 8, [[0, 1], [2]]),
         ]
         for name, weights, cap, want in cases:
             with self.subTest(name):
