@@ -25,10 +25,22 @@ export type Proof = {
   allowed_skips?: string[];
 };
 export type Row = { id: string; text_sha256: string; source: string; scope: Scope; proof: Proof };
+// A ruling is an operational decision Main records. It is text only: it adds no row and never weakens one.
+export type Ruling = {
+  id: string;
+  text: string;
+  text_sha256: string;
+  scope: "decision";
+  by: string;
+  created_at: string;
+  reason?: string;
+  ref?: string;
+};
 export type Contract = {
   schema: 1;
   rows: Row[];
   not_rows: { text_sha256: string; source: string; reason: string }[];
+  rulings?: Ruling[];
 };
 export type Citation = { file: string; line: number };
 export type Evidence = {
@@ -68,8 +80,16 @@ export type ItemResult = { producer: string; status: Verdict; cause?: Cause; det
 export type RowResult = { row: string; status: Verdict; causes: string[]; items: ItemResult[] };
 export type EvalResult = { verdict: Verdict; rows: RowResult[] };
 export type FreezeResult = { ok: true; sha256: string } | { ok: false; uncovered: string[] };
-export type Delta = { op: string; author?: string; row?: unknown; owner_ref?: string; proof?: Proof };
-export type AmendReason = "untyped-rewrite" | "not-owner" | "proof-downgrade";
+export type Delta = {
+  op: string;
+  author?: string;
+  row?: unknown;
+  owner_ref?: string;
+  proof?: Proof;
+  scope?: Scope;
+  ruling?: unknown;
+};
+export type AmendReason = "untyped-rewrite" | "not-owner" | "proof-downgrade" | "decision-scope" | "duplicate-ruling";
 export type AmendResult =
   | { ok: true; contract: Contract }
   | { ok: false; reason: AmendReason; detail: string };
@@ -92,6 +112,7 @@ const ROW_FIELDS = ["id", "text_sha256", "source", "scope", "proof"];
 const PROOF_FIELDS = [
   "kind", "covers", "watched", "min_producers", "legacy_review_ok", "allowed_skips",
 ];
+const RULING_FIELDS = ["id", "text", "text_sha256", "scope", "by", "created_at", "reason", "ref"];
 
 export function ownerNone(): OwnerSource {
   return { verify: () => "unavailable" };
@@ -297,7 +318,7 @@ export function freeze(c: Contract, sentences: string[]): FreezeResult {
 
 function asDelta(v: unknown): Delta | undefined {
   const d = v as Delta | null;
-  if (!["add", "remove", "edit"].includes(d?.op ?? "")) return undefined;
+  if (!["add", "remove", "edit", "ruling"].includes(d?.op ?? "")) return undefined;
   return d ?? undefined;
 }
 
@@ -331,28 +352,93 @@ function droppedDetail(frozen: Contract, delta: unknown): string {
   return dropped === "" ? "not a typed delta" : "drops rows:" + dropped;
 }
 
+function nonEmpty(v: unknown): boolean {
+  return typeof v === "string" && v !== "";
+}
+
+// Adds one ruling to contract.rulings. A ruling adds no row, so it cannot weaken one. Every existing entry is
+// checked for shape before its id is read, because validateContract does not inspect rulings.
+export function addRuling(frozen: Contract, ruling: unknown): AmendResult {
+  if (!uniqueRowIds(frozen)) return refuse("untyped-rewrite", "duplicate row id");
+  if (frozen.rulings !== undefined) {
+    if (!Array.isArray(frozen.rulings)) return refuse("untyped-rewrite", "rulings must be an array");
+    for (const x of frozen.rulings) {
+      if (typeof x !== "object" || x === null || Array.isArray(x) || !nonEmpty((x as { id?: unknown }).id)) {
+        return refuse("untyped-rewrite", "malformed existing ruling");
+      }
+    }
+  }
+  if (typeof ruling !== "object" || ruling === null || Array.isArray(ruling)) {
+    return refuse("untyped-rewrite", "ruling must be an object");
+  }
+  const r = ruling as Record<string, unknown>;
+  if (hasUnknown(Object.keys(r), RULING_FIELDS)) return refuse("untyped-rewrite", "ruling has an unknown field");
+  if (!nonEmpty(r.id) || !nonEmpty(r.text) || !nonEmpty(r.by) || !nonEmpty(r.created_at)) {
+    return refuse("untyped-rewrite", "ruling needs nonempty id, text, by and created_at");
+  }
+  if (r.scope !== "decision") return refuse("untyped-rewrite", "ruling scope must be decision");
+  if (r.reason !== undefined && !nonEmpty(r.reason)) return refuse("untyped-rewrite", "ruling reason must be a nonempty string");
+  if (r.ref !== undefined && !nonEmpty(r.ref)) return refuse("untyped-rewrite", "ruling ref must be a nonempty string");
+  const text = r.text as string;
+  if (r.text_sha256 !== createHash("sha256").update(text).digest("hex")) {
+    return refuse("untyped-rewrite", "text_sha256 does not match text");
+  }
+  const id = r.id as string;
+  if (frozen.rows.some((x) => x.id === id && (x.scope === "owner" || x.scope === "standing"))) {
+    return refuse("decision-scope", "a ruling cannot use the id of an owner or standing row");
+  }
+  const existing = frozen.rulings ?? [];
+  if (existing.some((x) => x.id === id)) return refuse("duplicate-ruling", "ruling id already recorded");
+  const clean: Ruling = {
+    id,
+    text,
+    text_sha256: r.text_sha256 as string,
+    scope: "decision",
+    by: r.by as string,
+    created_at: r.created_at as string,
+    ...(r.reason === undefined ? {} : { reason: r.reason as string }),
+    ...(r.ref === undefined ? {} : { ref: r.ref as string }),
+  };
+  return { ok: true, contract: { ...frozen, rulings: [...existing, clean] } };
+}
+
 export function amend(frozen: Contract, delta: unknown, author: string, owner: OwnerSource): AmendResult {
   if (!uniqueRowIds(frozen)) return refuse("untyped-rewrite", "duplicate row id");
   const d = asDelta(delta);
   if (d === undefined) return refuse("untyped-rewrite", droppedDetail(frozen, delta));
+  if (d.op === "ruling") return addRuling(frozen, d.ruling);
   if (d.op === "add") {
+    if (typeof d.row !== "object" || d.row === null || Array.isArray(d.row)) {
+      return refuse("untyped-rewrite", "add needs a row object");
+    }
     const r = d.row as Row;
-    if (typeof r?.id !== "string" || typeof r.proof !== "object" || r.proof === null) {
+    if (typeof r.id !== "string" || typeof r.proof !== "object" || r.proof === null) {
       return refuse("untyped-rewrite", "add needs a row object with a proof");
+    }
+    if (hasUnknown(Object.keys(r), ROW_FIELDS)) return refuse("untyped-rewrite", "add has an unknown row field");
+    if (r.scope === "decision" && frozen.rows.some((x) => x.id === r.id && (x.scope === "owner" || x.scope === "standing"))) {
+      return refuse("decision-scope", "decision row cannot replace an owner or standing row");
     }
     if (frozen.rows.some((x) => x.id === r.id)) {
       return refuse("untyped-rewrite", "add needs a new row id");
     }
-    return { ok: true, contract: { schema: frozen.schema, rows: [...frozen.rows, r], not_rows: frozen.not_rows } };
+    const rulings = frozen.rulings === undefined ? {} : { rulings: frozen.rulings };
+    return { ok: true, contract: { schema: frozen.schema, rows: [...frozen.rows, r], not_rows: frozen.not_rows, ...rulings } };
   }
   const old = frozen.rows.find((r) => r.id === d.row);
   if (old === undefined) return refuse("untyped-rewrite", "unknown row");
   const verified = owner.verify(d.owner_ref ?? "") === "verified";
   if (d.op === "remove") {
+    if (d.scope === "decision" && (old.scope === "owner" || old.scope === "standing")) {
+      return refuse("decision-scope", "decision cannot remove an owner or standing row");
+    }
     if (!verified) return refuse("not-owner", "remove needs a verified owner, asked by " + author);
     return { ok: true, contract: { ...frozen, rows: frozen.rows.filter((r) => r.id !== old.id) } };
   }
   if (typeof d.proof !== "object" || d.proof === null) return refuse("untyped-rewrite", "edit needs a proof");
+  if (d.scope === "decision" && (old.scope === "owner" || (old.scope === "standing" && weakensProof(old.proof, d.proof)))) {
+    return refuse("decision-scope", "decision cannot weaken or replace an owner or standing row");
+  }
   const ownerScope = old.scope === "owner" || old.scope === "decision";
   if (ownerScope && !verified) return refuse("not-owner", "edit of an owner or decision row by " + author);
   if (weakensProof(old.proof, d.proof) && !verified) {

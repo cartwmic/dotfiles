@@ -7,6 +7,11 @@ import { amend, contractDigest, evaluate, freeze, ownerNone, render, verifyAmend
 import type { Contract, Delta, Evidence, OwnerSource, Target } from "./kernel.ts";
 import { foldItems, parseStore, validateAmendRecord, validateContract, validateDeltas, validateEvidence, validateTarget } from "./validate.ts";
 import type { Check } from "./validate.ts";
+// R1 (rulings) imports: kept on their own lines so the parallel R2 change rebases cleanly.
+import { createHash } from "node:crypto";
+import { renameSync, unlinkSync } from "node:fs";
+import { addRuling } from "./kernel.ts";
+import type { Ruling } from "./kernel.ts";
 
 // The owner adapter, owner-answers.ts. cli.ts never imports it at the top: it is loaded only when a command is
 // given --owner-answers (attachOwnerAdapter). A failed load is "import-failed" and the command says so.
@@ -168,6 +173,117 @@ function doChain(ctx: Ctx, f: Flags): Outcome {
   return { code: 1, lines, verdict: "refused", contractSha: sha, unmet: [] };
 }
 
+// --- R1: rulings ---
+// `obl ruling add`: Main records an operational decision once. Tier 2 authority: the pinned Main thread, or Michael
+// at a direct terminal with no agent-session marker set. It never uses the createdBy=user proof, so owner-answers.ts
+// is not loaded for this command.
+const CANONICAL_MAIN_THREAD_ID = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf";
+const AGENT_SESSION_MARKERS = [
+  "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_AGENT_SDK_VERSION", "CODEX_THREAD_ID",
+  "CODEX_SANDBOX", "PI_SESSION_FILE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID",
+  "COORDINATOR_SEAT", "T3_SEAT",
+];
+const RULING_FLAGS = ["--contract", "--id", "--text", "--reason", "--ref", "--out"];
+const RULING_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+function stateOpsDir(ctx: Ctx): string {
+  if (ctx.env.XDG_STATE_HOME) return resolve(ctx.cwd, ctx.env.XDG_STATE_HOME, "agent-ops");
+  return join(ctx.home, ".local", "state", "agent-ops");
+}
+
+// The pinned Main thread: the override file when it exists, else the canonical id. An unreadable or empty
+// override returns "", which matches nothing (fail closed).
+function pinnedMainThreadId(ctx: Ctx): string {
+  const file = join(stateOpsDir(ctx), "main-thread-id");
+  if (!existsSync(file)) return CANONICAL_MAIN_THREAD_ID;
+  try {
+    return readFileSync(file, "utf8").trim().replace(/^t3:/, "");
+  } catch {
+    return "";
+  }
+}
+
+function authorizeRuling(ctx: Ctx): { ok: true; by: string } | { ok: false } {
+  const seat = (ctx.env.COORDINATOR_SEAT || "").trim();
+  const t3Seat = (ctx.env.T3_SEAT || "").trim();
+  if ((seat !== "" && seat !== "main") || (t3Seat !== "" && t3Seat !== "main")) return { ok: false };
+  const thread = (ctx.env.T3CODE_THREAD_ID || "").trim().replace(/^t3:/, "");
+  if (thread !== "") {
+    const pinned = pinnedMainThreadId(ctx);
+    return pinned !== "" && thread === pinned ? { ok: true, by: "main:" + thread } : { ok: false };
+  }
+  for (const name of AGENT_SESSION_MARKERS) {
+    if ((ctx.env[name] || "").trim() !== "") return { ok: false };
+  }
+  return { ok: true, by: "michael" };
+}
+
+// Writes next to the destination, then renames over it, so a reader never sees half a contract.
+function writeAtomic(dest: string, text: string): void {
+  const tmp = dest + "." + process.pid + ".tmp";
+  try {
+    writeFileSync(tmp, text, { flag: "wx" });
+  } catch {
+    throw new StoreFailure("ruling-write");
+  }
+  try {
+    renameSync(tmp, dest);
+  } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Already gone.
+    }
+    throw new StoreFailure("ruling-write");
+  }
+}
+
+function doRuling(ctx: Ctx, rest: string[]): Outcome {
+  if (rest[0] !== "add") throw new BadInput("bad-args");
+  const f = flags(rest.slice(1));
+  for (const key of Object.keys(f)) if (!RULING_FLAGS.includes(key)) throw new BadInput("bad-args");
+  const id = need(f, "id");
+  if (!RULING_ID.test(id)) throw new BadInput("field=id reason=bad-id");
+  const text = need(f, "text");
+  if (text.trim() === "") throw new BadInput("field=text reason=empty");
+  const contractPath = resolve(ctx.cwd, need(f, "contract"));
+  const outPath = f["--out"] === undefined ? contractPath : resolve(ctx.cwd, f["--out"]);
+  const contract = load(contractPath);
+  must(validateContract(contract));
+  const sha = contractDigest(contract as Contract);
+  const auth = authorizeRuling(ctx);
+  if (!auth.ok) {
+    return {
+      code: 1, lines: ["REFUSED ruling=" + id + " reason=not-authorized"], verdict: "refused", contractSha: sha, unmet: [],
+      meta: { subcmd: "add", ruling_id: id, reason: "not-authorized" },
+    };
+  }
+  const ruling: Ruling = {
+    id,
+    text,
+    text_sha256: createHash("sha256").update(text).digest("hex"),
+    scope: "decision",
+    by: auth.by,
+    created_at: new Date().toISOString(),
+    ...(f["--reason"] === undefined ? {} : { reason: f["--reason"] }),
+    ...(f["--ref"] === undefined ? {} : { ref: f["--ref"] }),
+  };
+  const res = addRuling(contract as Contract, ruling);
+  if (!res.ok) {
+    return {
+      code: 1, lines: ["REFUSED ruling=" + id + " reason=" + res.reason], verdict: "refused", contractSha: sha, unmet: [],
+      meta: { subcmd: "add", ruling_id: id, ruling_by: auth.by, reason: res.reason },
+    };
+  }
+  const newSha = contractDigest(res.contract);
+  writeAtomic(outPath, JSON.stringify(res.contract, null, 2) + "\n");
+  return {
+    code: 0, lines: ["ACCEPTED ruling=" + id + " digest=" + newSha], verdict: "accepted", contractSha: newSha, unmet: [],
+    meta: { subcmd: "add", ruling_id: id, ruling_by: auth.by },
+  };
+}
+// --- end R1 ---
+
 // Open items. The CLI owns this store: $XDG_STATE_HOME/agent-harness/obl-items.jsonl, one JSON record per
 // line, append-only. The record rules and the fold live in validate.ts, shared with `store append`.
 // `store init` is the only action that creates it, with a marker beside it. Readers never create or repair
@@ -302,6 +418,7 @@ function run(ctx: Ctx, cmd: string, rest: string[]): Outcome {
     if (rest.length !== 1 || rest[0] !== "init") throw new BadInput("bad-args");
     return storeInit(ctx);
   }
+  if (cmd === "ruling") return doRuling(ctx, rest);
   const f = flags(rest);
   if (cmd === "evaluate") return doEvaluate(ctx, f);
   if (cmd === "freeze") return doFreeze(f);

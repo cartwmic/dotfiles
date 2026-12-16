@@ -69,6 +69,18 @@ The exporter (`owner-answers --store <statev2.sqlite> --out <file> [--since <utc
 
 Guard-log rows hold no session id. The r6 replay shows that a denial happened in a window, not which session caused it. Session attribution is a later step.
 
+## Rulings
+
+A ruling is an operational decision recorded once, for example "the #6299 revert is final". It is stored in the contract's `rulings` list (`Ruling` in `kernel.ts`: `id`, `text`, `text_sha256`, `scope: "decision"`, `by`, `created_at`, optional `reason` and `ref`). A ruling adds no row, so it cannot change a verdict on its own. `record.ts` always writes `rulings: []` to `contract.json`, and copies any `rulings` from the change record through `addRuling()`. A bad entry or a `decision-scope` collision stops the record before anything is written.
+
+Authority (`cli.ts`, `authorizeRuling`), checked from the environment of the call:
+
+- **Pinned Main thread:** `T3CODE_THREAD_ID` equals the id in `$XDG_STATE_HOME/agent-ops/main-thread-id`, or the canonical Main id when that file does not exist. The recorded `by` is `main:<id>`.
+- **Michael, direct shell:** no `T3CODE_THREAD_ID` and no agent-session marker (Claude Code, Codex, Pi, Antigravity, T3 or seat variables). The recorded `by` is `michael`.
+- **Always refused:** worker seats (`COORDINATOR_SEAT` or `T3_SEAT` not `main`), any other T3 thread, and any non-T3 agent session. A ruling never uses the `createdBy=user` owner proof, so `owner-answers.ts` is not loaded for it.
+
+`kernel.ts` refuses, with `reason=decision-scope`, any `scope: "decision"` row, delta or ruling that would remove or weaken an `owner` or `standing` row, or reuse one's id. The check runs before the owner check, so a verified owner does not lift it.
+
 ## Command line
 
 ```
@@ -76,10 +88,13 @@ cli.ts evaluate --contract C.json --evidence E.json --target T.json [--owner-ans
 cli.ts freeze   --contract C.json --sentences S.json
 cli.ts amend    --contract C.json --deltas D.json [--owner-answers A.json]
 cli.ts chain    --contract C.json --digest <freeze sha256> --records R.json [--owner-answers A.json]
+cli.ts ruling add --contract C.json --id <id> --text <text> [--reason <text>] [--ref <ref>] [--out <file>]
 cli.ts store init                  # first install only: creates the open-item store
 cli.ts store append < event.json   # one workflow transition on stdin
 cli.ts open --json                 # lists open items from the store
 ```
+
+`ruling add` rewrites the contract in place (or to `--out`) with the new ruling appended. It exits 0 with `ACCEPTED ruling=<id> digest=<sha>`, 1 with `REFUSED ruling=<id> reason=<reason>` (not authorized, decision-scope, duplicate-ruling, untyped-rewrite), or 2 for bad input. Every call writes one `obl.jsonl` row with `cmd: "ruling"`.
 
 ## Open items and first install
 
