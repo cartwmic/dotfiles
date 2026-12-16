@@ -215,6 +215,29 @@ class LiveHashJourney(unittest.TestCase):
         self.assertEqual(last["error"]["stage"], "skipped")
         self.assertFalse(os.path.exists(self.output_marker))
 
+    def test_unexpected_error_exits_two_and_is_logged_as_internal(self):
+        """A config that converts to a JSON list is an error the run does not expect. It must exit 2 and be logged,
+        not end as a Python traceback (exit 1, which the unit and the journal read as drift)."""
+        self.write_clean_home()
+        bad = os.path.join(self.root, "config-is-a-list.json")
+        with open(bad, "w") as fh:
+            fh.write("[1]\n")
+        p, last = self.live("--config", bad, "--ref", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(last["error"]["stage"], "internal")
+        self.assertIn("Traceback", p.stderr)   # the traceback is printed for the journal, not used as the exit
+
+    def test_log_that_cannot_be_written_exits_two_without_a_traceback(self):
+        self.write_clean_home()
+        blocked = os.path.join(self.root, "log-is-a-file")
+        with open(blocked, "w") as fh:
+            fh.write("not a folder\n")
+        p = sh(["python3", "-I", SCRIPT, "live-hash", "--repo", self.src, "--home", self.home, "--config", self.config,
+                "--log-root", blocked, "--ref", "main", "--no-fetch"], self.root, check=False)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("live-hash: log:", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

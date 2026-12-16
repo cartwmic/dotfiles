@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 import urllib.parse
 import uuid
 
@@ -1465,11 +1466,20 @@ def first_line(data):
     return (text[0] if text else "")[:200]
 
 
+# Under the unit's TimeoutStartSec (300 s), so a hung command fails here and writes its log line; systemd would
+# otherwise kill the run first, with no line.
+RUN_TIMEOUT_S = 240
+
+
 def run_cmd(args, env, cwd, stage):
     try:
-        p = subprocess.run(args, capture_output=True, env=env, cwd=cwd, timeout=600)
+        p = subprocess.run(args, capture_output=True, env=env, cwd=cwd, timeout=RUN_TIMEOUT_S)
     except FileNotFoundError:
         raise LiveHashFail(stage, f"{args[0]} not found")
+    except subprocess.TimeoutExpired:
+        raise LiveHashFail(stage, f"{args[0]} timed out after {RUN_TIMEOUT_S} s")
+    except OSError as e:
+        raise LiveHashFail(stage, f"{args[0]}: {type(e).__name__}")
     return p.returncode, p.stdout, p.stderr
 
 
@@ -1710,24 +1720,33 @@ def live_hash(a):
     rec = {"ts": stamp(), "ref": None, "checked": 0, "drift": 0, "exit": EXIT_INC, "duration_ms": 0,
            "unreadable": 0, "unreadable_paths": [], "skipped": 0, "skipped_paths": [], "error": None}
     t0 = time.time()
-    tmp = tempfile.mkdtemp(prefix="main-audit-live-hash-")
-    code = EXIT_INC
+    code, tmp = EXIT_INC, None
     try:
+        tmp = tempfile.mkdtemp(prefix="main-audit-live-hash-")
         code = live_hash_run(a, home, repo, tmp, rec)
     except LiveHashFail as e:
         rec["error"] = {"stage": e.stage, "detail": e.detail}
         print(f"live-hash: {e.stage}: {e.detail}", file=sys.stderr)
         code = EXIT_INC
     except Exception as e:
+        # An error the run did not expect is still "could not finish": exit 2 and logged as internal. Python's own
+        # exit 1 would read as drift to the unit and the journal, so the traceback goes to stderr and the code is 2.
         rec["error"] = {"stage": "internal", "detail": f"{type(e).__name__}: {e}"[:200]}
-        raise
+        traceback.print_exc()
+        code = EXIT_INC
     finally:
-        rec["exit"] = code
-        rec["duration_ms"] = int((time.time() - t0) * 1000)
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+    rec["exit"] = code
+    rec["duration_ms"] = int((time.time() - t0) * 1000)
+    try:
         os.makedirs(log_root, mode=0o700, exist_ok=True)
         with open(os.path.join(log_root, "live-hash.jsonl"), "a") as fh:
             fh.write(json.dumps({k: rec[k] for k in LIVE_HASH_KEYS}, sort_keys=True) + "\n")
-        shutil.rmtree(tmp, ignore_errors=True)
+    except OSError as e:
+        # No log line means the run did not finish its own record: exit 2, never a traceback's 1.
+        print(f"live-hash: log: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_INC
     return code
 
 

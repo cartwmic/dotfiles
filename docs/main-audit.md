@@ -111,7 +111,11 @@ a future version changes it.
 run finished. Otherwise it is `{stage, detail}`, set on every exit 2 and on any exit 1 that also had
 unreadable or skipped targets. Stages: `fetch`, `ref` (the detail names the ref asked for), `export`,
 `config` (the detail names the path), `chezmoi-missing`, `managed`, `select-empty`, `dump`, and the
-pure stages `unreadable`, `skipped` and `empty-expected`. `internal` is an unexpected Python error.
+pure stages `unreadable`, `skipped` and `empty-expected`. `internal` is an unexpected Python error: the
+run still exits 2 (never Python's 1, which reads as drift), logs `internal`, and prints the traceback to
+stderr, which the journal keeps. A command that runs longer than 240 s fails its stage, so the run logs
+it before systemd's 300 s start limit kills the unit. If the log folder cannot be written, the run prints
+`live-hash: log:` to stderr and exits 2.
 Details are capped at 200 characters and never hold file contents or rendered output. Paths only, no
 contents.
 
