@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 FSTRING_START = getattr(tokenize, "FSTRING_START", None)  # Python 3.12 and later
 FSTRING_END = getattr(tokenize, "FSTRING_END", None)
 KINDS = {"py": "py", "ts": "ts", "mts": "ts", "tsx": "ts", "js": "ts", "mjs": "ts", "cjs": "ts", "sh": "sh"}
+# A slash after one of these starts a regex literal, not a division.
+KEYWORDS_BEFORE_EXPR = {"return", "typeof", "case", "in", "of", "new", "throw", "void", "delete", "yield", "await",
+                        "instanceof", "do", "else"}
 
 
 @dataclass(frozen=True)
@@ -81,12 +84,104 @@ def _lex_py(text):
     return toks
 
 
+def _quoted_end(text, i, ts):
+    """i is at an opening ' or ". Returns the index just past the closing quote (or the line end in TS, where a quote cannot span lines)."""
+    q, j, n = text[i], i + 1, len(text)
+    while j < n and text[j] != q:
+        if text[j] == "\\" and ts:
+            j += 1
+        elif text[j] == "\n" and ts:
+            break
+        j += 1
+    return min(j + 1, n)
+
+
+def _template_end(text, i, ts):
+    """i is just past an opening backtick. Returns the index just past the closing backtick. In TS/JS, the code inside each
+    ${ } is skipped with its own quotes, nested templates and comments, so a backtick or brace there does not end the template."""
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+        elif ch == "`":
+            return i + 1
+        elif ts and text.startswith("${", i):
+            i = _expr_end(text, i + 2)
+        else:
+            i += 1
+    return n
+
+
+def _expr_end(text, i):
+    """i is just past a ${. Returns the index just past the matching }."""
+    n, depth = len(text), 0
+    while i < n:
+        ch = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif ch in "'\"":
+            i = _quoted_end(text, i, True)
+        elif ch == "`":
+            i = _template_end(text, i + 1, True)
+        elif ch == "{":
+            depth += 1
+            i += 1
+        elif ch == "}":
+            if depth == 0:
+                return i + 1
+            depth -= 1
+            i += 1
+        else:
+            i += 1
+    return n
+
+
+def _regex_allowed(prev):
+    """A slash starts a regex literal when no token, punctuation other than ) ] }, or a keyword that takes an expression came before it."""
+    if prev is None:
+        return True
+    if prev.kind == "punct":
+        return prev.value not in (")", "]", "}")
+    return prev.kind == "word" and prev.value in KEYWORDS_BEFORE_EXPR
+
+
+def _regex_end(text, i):
+    """i is at a slash that may start a regex literal. Returns the index just past its flags, or None when no closing slash
+    comes on the same line (then the slash is an ordinary operator)."""
+    n, j, in_class = len(text), i + 1, False
+    while j < n and text[j] != "\n":
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "/":
+            j += 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            return j
+        j += 1
+    return None
+
+
 def _lex_generic(text, kind):
-    """TS/JS/sh scanner: // and /* */ comments (TS/JS), # comments (sh), quoted strings, template literals, words, punct.
-    Regex literals are not recognised; a regex holding a quote can mis-lex (a known limit)."""
+    """TS/JS/sh scanner: // and /* */ comments (TS/JS), # comments (sh), quoted strings, template literals (with ${ } nesting in
+    TS/JS), regex literals (TS/JS, after an operator or keyword), words, punct."""
     toks, i, n = [], 0, len(text)
     ts = kind == "ts"
+    prev = None  # the last token that is not a comment
     while i < n:
+        if toks and toks[-1].kind != "comment":
+            prev = toks[-1]
         ch = text[i]
         if ch.isspace():
             i += 1
@@ -107,21 +202,14 @@ def _lex_generic(text, kind):
             toks.append(Tok("comment", text[i:j], i, j))
             i = j
         elif ch in "'\"":
-            j = i + 1
-            while j < n and text[j] != ch:
-                if text[j] == "\\" and kind == "ts":
-                    j += 1
-                elif text[j] == "\n" and ts:
-                    break
-                j += 1
-            j = min(j + 1, n)
+            j = _quoted_end(text, i, ts)
             toks.append(Tok("str", text[i:j], i, j))
             i = j
         elif ch == "`":
-            j = i + 1
-            while j < n and text[j] != "`":
-                j += 2 if text[j] == "\\" else 1
-            j = min(j + 1, n)
+            j = _template_end(text, i + 1, ts)
+            toks.append(Tok("str", text[i:j], i, j))
+            i = j
+        elif ts and ch == "/" and _regex_allowed(prev) and (j := _regex_end(text, i)):
             toks.append(Tok("str", text[i:j], i, j))
             i = j
         elif ch.isalnum() or ch in "_$":

@@ -1,0 +1,7 @@
+import { statSync } from "node:fs";
+
+export type Format = (x: number) => string;
+
+export function render(x: number, fmt: Format): string {
+  return fmt(x) + String(statSync(".").size);
+}

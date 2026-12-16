@@ -43,6 +43,11 @@ CASES = [
     ("accept-production-store-write", None, "accept/production", ACCEPT, ["ACCEPTED"]),
     ("accept-grandfathered-mock", "accept/grandfathered/base", "accept/grandfathered/head", ACCEPT, ["ACCEPTED"]),
     ("accept-self-new-files", None, "SELF", ACCEPT, ["ACCEPTED"]),
+    ("seed-port-object-type", None, "seed/port-obj", REFUSE, ["src/store/handle.test.ts: port-stand-in"]),
+    ("accept-format-parameter-type", None, "accept/format", ACCEPT, ["ACCEPTED"]),
+    ("seed-lex-template-mock", None, "seed/lex-template", REFUSE, ["tests/lex/lex_template.test.ts: mock-import"]),
+    ("seed-lex-regex-mock", None, "seed/lex-regex", REFUSE, ["tests/lex/lex_regex.test.ts: mock-import"]),
+    ("accept-lex-literals", None, "accept/lex", ACCEPT, ["ACCEPTED"]),
 ]
 
 

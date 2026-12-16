@@ -31,6 +31,7 @@ TS_NODE_TEST_MOCK = r"import\s*\{[^}]*\bmock\b[^}]*\}\s*from\s*[\"']node:test[\"
 
 IO_TS = re.compile(r"(from|require\(|import\()\s*[\"'](node:)?(child_process|fs|fs/promises|net|http|https|better-sqlite3|sqlite3)[\"']"
                    r"|\bfetch\(|\bspawnSync\(|\bexecFileSync\(")
+FN_MEMBER = re.compile(r"\w+\??\s*(\(|:\s*\()")  # a method, or a property holding a function
 IO_PY = re.compile(r"^[ \t]*(import|from)[ \t]+(subprocess|socket|sqlite3|urllib|requests|http)\b|(?<![\w.])open\(", re.M)
 
 STORE_RE = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+orchestration_v2_\w+", re.I)
@@ -70,44 +71,73 @@ def local_imports(kind, lx):
     return specs
 
 
+def _py_classes(lx):
+    """(name, bases, method names) for each class in a Python module, read from its masked text."""
+    lines = lx.masked.split("\n")
+    out = []
+    for k, line in enumerate(lines):
+        m = re.match(r"^(\s*)class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:", line)
+        if not m:
+            continue
+        indent, methods = len(m.group(1)), []
+        for body in lines[k + 1:]:
+            if not body.strip():
+                continue
+            if len(body) - len(body.lstrip()) <= indent:
+                break
+            d = re.match(r"\s*(?:async\s+)?def\s+(\w+)", body)
+            if d:
+                methods.append(d.group(1))
+        out.append((m.group(2), m.group(3) or "", methods))
+    return out
+
+
 def ports_in(kind, lx):
-    """Names of exported I/O port types in a module: function types, or interfaces and Protocols whose members are all functions,
-    in a module that does I/O. A data type with an optional function field is not a port."""
-    names = set()
+    """Exported I/O port types in a module, as {name: Python method names, or None}. A port is a function type, or an interface,
+    object type or Protocol whose members are all functions. It counts only in a module that does I/O and holds a value of it."""
+    ports = {}
     if not has_io(kind, lx):
-        return names
+        return ports
     if kind == "py":
         for m in re.finditer(r"^(\w+)\s*=\s*Callable\[", lx.masked, re.M):
-            names.add(m.group(1))
-        for m in re.finditer(r"^([ \t]*)class\s+(\w+)\(\s*Protocol\s*\)\s*:", lx.masked, re.M):
-            indent, name = m.group(1), m.group(2)
-            body = lx.masked[m.end():].split("\n")[1:]
-            members = []
-            for line in body:
-                if not line.strip():
-                    continue
-                cur = len(line) - len(line.lstrip())
-                if cur <= len(indent):
-                    break
-                members.append((cur, line.strip()))
-            if members and any(s.startswith("def ") for _, s in members):
-                body_indent = min(c for c, _ in members)
-                if all(s.startswith(("def ", "async def ", "@", '"""', "...")) or c != body_indent for c, s in members):
-                    names.add(name)
-        return names
+            ports[m.group(1)] = None
+        for name, bases, methods in _py_classes(lx):
+            if re.search(r"\bProtocol\b", bases) and methods:
+                ports[name] = methods
+        return ports
     for m in re.finditer(r"export\s+type\s+(\w+)\s*=\s*\(", lx.masked):
-        names.add(m.group(1))
-    for m in re.finditer(r"export\s+interface\s+(\w+)\s*\{([^}]*)\}", lx.masked):
+        ports[m.group(1)] = None
+    for m in re.finditer(r"export\s+(?:interface|type)\s+(\w+)\s*(?:=\s*)?\{([^}]*)\}", lx.masked):
         members = [s.strip() for s in re.split(r"[;\n]", m.group(2)) if s.strip()]
-        if members and all(re.match(r"\w+\s*\(", s) for s in members):
-            names.add(m.group(1))
-    return names
+        if members and all(FN_MEMBER.match(s) for s in members):
+            ports[m.group(1)] = None
+    return ports
+
+
+def has_value(kind, lx, name, methods):
+    """The module holds a value of the port type: an annotated binding or return (`x: P =`, `): P {`), a class that implements it
+    (named, or with all of a Protocol's method names), or an `as`, `satisfies` or `implements` use. A parameter type alone is not one."""
+    n = re.escape(name)
+    if kind == "py":
+        if re.search(rf":\s*{n}\b|->\s*{n}\b", lx.masked):
+            return True
+        for cname, bases, cmethods in _py_classes(lx):
+            if cname == name:
+                continue
+            if re.search(rf"\b{n}\b", bases) or (methods and set(methods) <= set(cmethods)):
+                return True
+        return False
+    pats = [rf":\s*{n}\s*=(?!=)", rf"\bimplements\s+{n}\b", rf"\bas\s+{n}\b", rf"\bsatisfies\s+{n}\b",
+            rf"\)\s*:\s*{n}\s*(=>|[{{=])"]
+    return any(re.search(p, lx.masked) for p in pats)
 
 
 def _port_refusals(kind, lx, added, modules):
     names = set()
     for mod_lx, mod_kind in modules:
-        names |= ports_in(mod_kind, mod_lx)
+        for name, methods in ports_in(mod_kind, mod_lx).items():
+            if has_value(mod_kind, mod_lx, name, methods):
+                names.add(name)
     lines = []
     for name in sorted(names):
         n = re.escape(name)

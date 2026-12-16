@@ -1,0 +1,7 @@
+import { test } from "node:test";
+import type { Handle } from "./handle.ts";
+
+test("handle reads", () => {
+  const fake: Handle = { read: () => "x", close: () => {} };
+  if (fake.read() !== "x") throw new Error("read");
+});

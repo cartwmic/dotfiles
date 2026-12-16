@@ -1,0 +1,8 @@
+import { openSync } from "node:fs";
+
+export type Handle = { read(): string; close(): void };
+
+export function openHandle(path: string): Handle {
+  openSync(path, "r");
+  return { read: () => "", close: () => {} };
+}

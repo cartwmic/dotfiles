@@ -56,6 +56,24 @@ class RuleTable(unittest.TestCase):
         text = 'def f():\n    """from unittest import mock"""\n'
         self.assertNotIn("mock", lex.lex("py", text).masked)
 
+    def test_nested_template_and_regex_end_where_they_should(self):
+        # the old scanner ended the template at the quoted backtick, and read the regex quote as a string start
+        for rel in ("seed/lex-template/tests/lex/lex_template.test.ts", "seed/lex-regex/tests/lex/lex_regex.test.ts"):
+            text = fixture(rel)
+            self.assertIn("vi.mock(", lex.lex("ts", text).masked, rel)
+
+    def test_format_parameter_type_is_not_a_port(self):
+        mod = fixture("accept/format/src/render/render.ts")
+        test_text = fixture("accept/format/src/render/render.test.ts")
+        found = rules.refusals("ts", lex.lex("ts", test_text), all_lines(test_text), [(lex.lex("ts", mod), "ts")])
+        self.assertEqual(found, [])
+
+    def test_object_type_with_a_value_in_an_io_module_is_a_port(self):
+        mod = fixture("seed/port-obj/src/store/handle.ts")
+        test_text = fixture("seed/port-obj/src/store/handle.test.ts")
+        found = rules.refusals("ts", lex.lex("ts", test_text), all_lines(test_text), [(lex.lex("ts", mod), "ts")])
+        self.assertIn(rules.PORT, [rule for rule, _ in found])
+
 
 if __name__ == "__main__":
     unittest.main()
