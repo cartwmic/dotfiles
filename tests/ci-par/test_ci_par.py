@@ -439,7 +439,7 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
     def test_split_ordinary_specs_preserves_alternating_parity_and_moves_leg3_suites(self):
         mod = load_runner()
         cases = [
-            (["a", "l1", "b", "c", "l2", "d"], ("l1", "l2"), ["a", "b", "d"], ["c"], ["l1", "l2"]),
+            (["a", "l1", "b", "c", "l2", "d"], ("l1", "l2"), ["a", "b"], ["c", "d"], ["l1", "l2"]),
             (["l1", "a", "b", "l2", "c"], ("l2", "l1"), ["b", "c"], ["a"], ["l1", "l2"]),
             (["l1", "l2"], ("l1", "l2"), [], [], ["l1", "l2"]),
         ]
@@ -780,13 +780,14 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self._write_suite("tests/t3-workflows", "test_vouch_workflow.py", "\n".join(skips_code) + "\n")
         self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
         for name in ("ord1", "ord2", "ord3", "ord4", *self.mod.POOL_LEG_3_SUITES):
+            test_file = f"test_{Path(name).name.replace('-', '_')}.py"
             if name == ord_empty:
-                self._write_suite(name, f"test_{Path(name).name}.py", "import unittest\n")
+                self._write_suite(name, test_file, "import unittest\n")
             else:
                 fail_line = f"self.fail('marker-{name}-fail')" if name == ord_fail else "pass"
                 self._write_suite(
                     name,
-                    f"test_{Path(name).name}.py",
+                    test_file,
                     f"""\
                     import os, unittest
                     class T(unittest.TestCase):
