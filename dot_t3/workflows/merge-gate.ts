@@ -411,7 +411,8 @@ async function publicPatchEvidence(prUrl: string, record: Record<string, any>, f
   if (before.changedFiles !== files.length) return incomplete("the file stats are not the whole PR");
   const pinned = `repos/${repo}/compare/${before.base}...${reviewedHead}`;
   const compare = await ghJson(runCommand, ["api", "--hostname", "github.com", pinned]);
-  const mergeBase = String(compare?.merge_base_commit?.sha ?? "").toLowerCase();
+  let mergeBase: string;
+  try { mergeBase = String(compare?.merge_base_commit?.sha ?? "").toLowerCase(); } catch { mergeBase = ""; }
   if (mergeBase !== reviewedBase) return incomplete("the reviewed base is not the merge base of the reviewed head");
   // A code other than 0 refuses. That covers a failed read, a timeout, and stdout over runCommand's 4 MiB buffer (which comes back with no code): a cut patch is never read as whole.
   const diff = await runCommand("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", pinned], { timeout: 30_000 });
@@ -907,7 +908,7 @@ workflow(
           const res = yield* Effect.promise(async (): Promise<{ outcome: string; detail: string; error?: string }> => {
             try {
               // What the PR delivered: its changed files with their line counts. A read that fails or does not parse gives no list, and publicPatchEvidence decides what that means.
-              const parsed = await ghJson(runCommand, ["pr", "view", payload.prUrl, "--json", "files"], 15_000);
+              const parsed = await ghJson(runCommand, ["pr", "view", payload.prUrl, "--json", "files"], 15_000).catch(() => null);
               const files = Array.isArray(parsed?.files) ? parsed.files as Array<{ path: string; additions: number; deletions: number }> : null;
               const stats = files ? files.map((f) => `${f.path} | +${f.additions} -${f.deletions}`).join("\n") : "";
               // The whole verified patch rides along as untrusted evidence when publicPatchEvidence says `sent`. A confirmed ineligible source gets the file stats alone, as before.

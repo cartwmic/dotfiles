@@ -10,7 +10,6 @@ export type PinSnapshot = { ok: boolean; branch: string; merge: string; head: st
 
 const TARGET_BRANCH = "main";
 const STATUS_CONTEXT = "merge-gate/passed";
-const sleep = (ms: number) => timers.setTimeout(ms);
 const envMs = (name: string, fallback: number): number => {
   const n = Number(process.env[name]);
   return process.env[name] !== undefined && Number.isFinite(n) && n >= 0 ? n : fallback;
@@ -53,7 +52,7 @@ function baseProblem(current: string, reviewed: string | undefined) {
 }
 
 /** Validates a fresh pin snapshot against the expected target branch, head, state, and reviewed base tip. */
-export function pinProblem(now: PinSnapshot, head: string, base: string | undefined, unreadable: string, headMsg: string, closedMsg: string, allowMerged = false) {
+function pinProblem(now: PinSnapshot, head: string, base: string | undefined, unreadable: string, headMsg: string, closedMsg: string, allowMerged = false) {
   if (!now.ok) return { kind: "execution-failure", detail: unreadable };
   const target = targetProblem(now.branch);
   if (target) return target;
@@ -164,26 +163,28 @@ export function makeMergeClient(deps: MergeDeps) {
   /** The PR's head and live base tips, source kind, source repository and changed-file count; null when GitHub fails. */
   async function readPrSources(prUrl: string): Promise<{ head: string; base: string; cross: boolean | null; headRepo: string; changedFiles: number } | null> {
     const j = await ghJson(deps.run, ["pr", "view", prUrl, "--json", "headRefOid,baseRefName,isCrossRepository,headRepository,headRepositoryOwner,changedFiles"], 15_000);
-    if (!j || typeof j !== "object") return null;
-    const owner = j.headRepositoryOwner?.login;
-    const name = j.headRepository?.name;
-    return {
-      head: String(j.headRefOid ?? "").toLowerCase(),
-      base: await readBaseTip(prUrl, String(j.baseRefName ?? "")),
-      cross: typeof j.isCrossRepository === "boolean" ? j.isCrossRepository : null,
-      headRepo: typeof owner === "string" && typeof name === "string" ? `${owner}/${name}`.toLowerCase() : "",
-      changedFiles: Number.isInteger(j.changedFiles) ? j.changedFiles : -1,
-    };
+    try {
+      const owner = j.headRepositoryOwner?.login;
+      const name = j.headRepository?.name;
+      return {
+        head: String(j.headRefOid ?? "").toLowerCase(),
+        base: await readBaseTip(prUrl, String(j.baseRefName ?? "")),
+        cross: typeof j.isCrossRepository === "boolean" ? j.isCrossRepository : null,
+        headRepo: typeof owner === "string" && typeof name === "string" ? `${owner}/${name}`.toLowerCase() : "",
+        changedFiles: Number.isInteger(j.changedFiles) ? j.changedFiles : -1,
+      };
+    } catch { return null; }
   }
 
   /** Read head, state, and live base tip. Failure statuses can still post on a known head if base is unavailable. */
   async function readPins(prUrl: string): Promise<PinSnapshot> {
     const j = await ghJson(deps.run, ["pr", "view", prUrl, "--json", "headRefOid,baseRefName,state,mergeCommit"]);
-    if (!j || typeof j !== "object") return { ok: false, branch: "", merge: "", head: "", base: "", state: "" };
-    const ok = typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()) && ["OPEN", "CLOSED", "MERGED"].includes(j.state);
-    const branch = typeof j.baseRefName === "string" ? j.baseRefName : "";
-    return { ok, branch, merge: typeof j.mergeCommit?.oid === "string" ? j.mergeCommit.oid.toLowerCase() : "", head: String(j.headRefOid ?? ""),
-      base: ok && j.state === "OPEN" ? await readBaseTip(prUrl, branch) : "", state: String(j.state ?? "") };
+    try {
+      const ok = typeof j.headRefOid === "string" && isSha40(j.headRefOid.toLowerCase()) && ["OPEN", "CLOSED", "MERGED"].includes(j.state);
+      const branch = typeof j.baseRefName === "string" ? j.baseRefName : "";
+      return { ok, branch, merge: typeof j.mergeCommit?.oid === "string" ? j.mergeCommit.oid.toLowerCase() : "", head: String(j.headRefOid ?? ""),
+        base: ok && j.state === "OPEN" ? await readBaseTip(prUrl, branch) : "", state: String(j.state ?? "") };
+    } catch { return { ok: false, branch: "", merge: "", head: "", base: "", state: "" }; }
   }
 
   /** Posts `merge-gate/passed` on the PR's current head after re-reading head and state, logging any foreign `merge-gate/*` statuses. */
@@ -207,14 +208,14 @@ export function makeMergeClient(deps: MergeDeps) {
     }
     const base = `repos/${pr.owner}/${pr.repo}`;
     const statuses = await ghJson(deps.run, ["api", `${base}/commits/${now.head}/statuses?per_page=100`]);
-    if (Array.isArray(statuses)) {
+    try {
       const own = deps.loggedStatusIds();
       for (const s of statuses as Array<Record<string, any>>) {
         if (String(s?.context ?? "").startsWith("merge-gate/") && !own.has(String(s.id))) {
           deps.log({ action: "foreign-status", prUrl, sha: now.head, id: s.id, context: s.context, state: s.state, creator: s.creator?.login ?? "?" });
         }
       }
-    } else {
+    } catch {
       deps.log({ action: "status-list-failed", prUrl, sha: now.head });
     }
     // GitHub rejects a description over 140 characters or with a line break.
@@ -277,7 +278,7 @@ export function makeMergeClient(deps: MergeDeps) {
       if (got.kind !== "base-moved") break;
       if (i < attempts) {
         deps.log({ action: "merge-retry", prUrl, attempt: i, of: attempts, detail: got.detail });
-        await sleep(pause);
+        await timers.setTimeout(pause);
       }
     }
     if (last.kind === "base-moved") return { ok: false, kind: "merge-race-exhausted", detail: `the base branch moved on every one of ${attempts} tries: ${last.detail}` };
