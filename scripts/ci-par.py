@@ -370,13 +370,21 @@ def _load_artifacts(env):
 
 def shard_jobs(files):
     """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
-    the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job, and every other file one job."""
+    the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
+    test_obligation_gate_journey.py alternates its discovery-ordered ids across up to two nonempty jobs (#1, #2) each weighted at the unlisted-file mean,
+    and every other file is one job."""
     seconds = MEASURED_SECONDS[SHARD_DIR]
     mean = sum(seconds.values()) / len(seconds)
     class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
     jobs = {SHARD_CRASH_JOB: (CRASH_SECONDS, [CRASH_ID])}
     for f in sorted(files):
         ids = [t for t in files[f] if t != CRASH_ID]
+        if f == "test_obligation_gate_journey.py":
+            for k in range(2):
+                part = ids[k::2]
+                if part:
+                    jobs[f"{SHARD_DIR}:{f}#{k + 1}"] = (mean, part)
+            continue
         classes = {}
         for t in ids:
             classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
