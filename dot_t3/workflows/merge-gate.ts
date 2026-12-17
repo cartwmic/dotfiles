@@ -36,6 +36,9 @@ import { readReviewJobs } from "../../.local/share/agent-harness/workflow_client
 import { acceptReviews, checkCleanJobs, reviewJobStatus } from "../../.local/share/agent-harness/workflow_clients/review-acceptance.ts";
 import { vouchSignOff, waiveHint } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 import { recheckPrBar, resolvePrBar } from "../../.local/share/agent-harness/workflow_clients/resolve-bar.ts";
+import { budgetFromChecks, checksAreClean, checksPending, isAdvisoryCheck, isGateCheck, parsePr, readPrChecks, requiredBudget, targetProblem, waitForChecks } from "../../.local/share/agent-harness/workflow_clients/github-checks.ts";
+
+export { isGateCheck, isAdvisoryCheck, requiredBudget, budgetFromChecks, checksPending, checksAreClean };
 
 const { workflow, step, pullRequests } = T3;
 // The one way this workflow asks the owner: a notice to the Coordinator thread first, then the ask card (workflow_clients/ask-owner.ts). A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
@@ -46,206 +49,8 @@ const STATUS_CONTEXT = "merge-gate/passed";
 // branch can have the same tip, so the commit alone cannot identify it.
 const TARGET_BRANCH = "main";
 
-function targetProblem(branch: unknown) {
-  if (typeof branch !== "string" || !branch.trim()) return { kind: "execution-failure", detail: "PR target unreadable" };
-  if (branch !== TARGET_BRANCH) return { kind: "wrong-target", detail: `The gate handles main only. This PR targets ${branch}.` };
-  return null;
-}
-
 function appendWorkflowLog(entry: Record<string, unknown>): void {
   appendWorkflowRow({ workflow: "merge-gate", ...entry });
-}
-
-/** A check that the gate itself posted: its own status must never count for or against it. */
-export function isGateCheck(c: unknown): boolean {
-  const x = (c ?? {}) as Record<string, unknown>;
-  return String(x.context ?? x.name ?? "").startsWith("merge-gate/");
-}
-
-/** Advisory checks reported for visibility that must never block merges (neither in branch protection nor in the merge gate). */
-const ADVISORY_CHECKS = new Set(["ci-time-budget", "reached-lines"]);
-/** On the budget repo (AGENT-323) the PR timer is `fast-time-budget`, advisory; `ci-time-budget` there is the required full-suite check. */
-const BUDGET_REPO_ADVISORY_CHECKS = new Set(["fast-time-budget", "reached-lines"]);
-/** The budget repo's own names: the full suite's `tests` and `ci-time-budget`. They never count as ordinary checks there; requiredBudget reads them. */
-const RESERVED_CHECKS = new Set(["ci-time-budget", "tests"]);
-const BUDGET_REPO = "cartwmic/dotfiles";
-const RUN_URL = /^https:\/\/github\.com\/cartwmic\/dotfiles\/actions\/runs\/(\d+)\/job\/\d+/i;
-const BUDGET_REMEDY = "gh run list -w ci.yml -e workflow_dispatch -c <sha>. Active? gh run watch <id> --exit-status --interval 60. Old head? git fetch origin && git merge origin/main && git push. Undispatched: gh workflow run ci.yml --ref <branch> once. Dispatched? Fix, new SHA, no repeat.";
-/** The refusal and wait texts for the budget repo. `<run-id>` is replaced only with a run id the reader parsed from a detailsUrl. Byte-identical to pr_plane_key.py. */
-const BUDGET_TEXT = {
-  missing: `No full CI. ${BUDGET_REMEDY}`,
-  ambiguous: `Ambiguous. ${BUDGET_REMEDY}`,
-  "budget-absent": `No budget. ${BUDGET_REMEDY}`,
-  running: "full CI is still running (run <run-id>). Do not dispatch again. gh run watch <run-id> --exit-status --interval 60, then retry the merge.",
-  queued: "full CI is queued. Do not dispatch again. gh run list -w ci.yml -e workflow_dispatch -c <sha>, then gh run watch <id> --exit-status --interval 60, then retry the merge.",
-  failed: "full CI failed in run <run-id>; never dispatch on this head again. Why: gh run view <run-id> --log-failed. Fix (overrun = speed defect), commit, git fetch origin && git merge origin/main && git push, then gh workflow run ci.yml --ref <branch> once.",
-  "failed-no-run": "full CI failed; never dispatch on this head again. Find the run: gh run list -w ci.yml -e workflow_dispatch -c <sha>. Why: gh run view <id> --log-failed. Fix, commit, git fetch origin && git merge origin/main && git push, then gh workflow run ci.yml --ref <branch> once.",
-};
-
-export function isAdvisoryCheck(c: unknown, repo?: string): boolean {
-  const x = (c ?? {}) as Record<string, unknown>;
-  const names = (repo ?? "").toLowerCase() === BUDGET_REPO ? BUDGET_REPO_ADVISORY_CHECKS : ADVISORY_CHECKS;
-  return names.has(String(x.context ?? x.name ?? ""));
-}
-
-function checkName(c: Record<string, unknown>): string {
-  return String(c.context ?? c.name ?? "");
-}
-
-function isStatusContext(c: Record<string, unknown>): boolean {
-  return "state" in c || "context" in c || c.__typename === "StatusContext";
-}
-
-function isReservedEntry(c: unknown): c is Record<string, unknown> {
-  return !!c && typeof c === "object" && RESERVED_CHECKS.has(checkName(c as Record<string, unknown>));
-}
-
-function runIdOf(c: Record<string, unknown>): string | null {
-  const m = RUN_URL.exec(String(c.detailsUrl ?? ""));
-  return m ? m[1] : null;
-}
-
-function textFor(key: keyof typeof BUDGET_TEXT, runId?: string): string {
-  return BUDGET_TEXT[key].split("<run-id>").join(runId ?? "");
-}
-
-type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
-
-/** The budget repo's same-run pair (AGENT-323): exactly one successful `tests` and one successful `ci-time-budget` CheckRun, from the same Actions run. The first matching cause wins. Pure; the readers only read the rollup. */
-export function requiredBudget(rollup: unknown): BudgetVerdict {
-  const list = Array.isArray(rollup) ? rollup : [];
-  const reserved = list.filter(isReservedEntry);
-  const verdict = (state: BudgetVerdict["state"], kind: string, runId: string | null, detail: string): BudgetVerdict => ({ state, kind, runId, detail });
-  const ambiguous = () => verdict("refuse", "ambiguous", null, textFor("ambiguous"));
-  const missing = () => verdict("refuse", "missing", null, textFor("missing"));
-  const failed = (run: string) => verdict("refuse", "failed", run, textFor("failed", run));
-  const concl = (c: Record<string, unknown>) => String(c.conclusion ?? "").toUpperCase();
-  if (reserved.some(isStatusContext)) return ambiguous();
-  const open = reserved.find((c) => String(c.status ?? "").toUpperCase() !== "COMPLETED");
-  if (open) {
-    const run = runIdOf(open);
-    return run ? verdict("pending", "running", run, textFor("running", run)) : verdict("pending", "queued", null, textFor("queued"));
-  }
-  const budgets = reserved.filter((c) => checkName(c) === "ci-time-budget");
-  const tests = reserved.filter((c) => checkName(c) === "tests");
-  if (budgets.length > 1 || tests.length > 1) return ambiguous();
-  if (budgets.length === 0) {
-    if (tests.length === 0) return missing();
-    const only = tests[0];
-    if (concl(only) === "SUCCESS") return verdict("pending", "budget-absent", runIdOf(only), textFor("budget-absent"));
-    if (concl(only) === "SKIPPED") return missing();
-    const run = runIdOf(only);
-    return run ? failed(run) : verdict("refuse", "failed-no-run", null, textFor("failed-no-run"));
-  }
-  const budget = budgets[0];
-  const budgetRun = runIdOf(budget);
-  if (!budgetRun) return ambiguous();
-  if (tests.length === 0) return missing();
-  const testsRun = runIdOf(tests[0]);
-  if (!testsRun || testsRun !== budgetRun) return ambiguous();
-  if (concl(tests[0]) === "SKIPPED") return missing();
-  if (concl(tests[0]) !== "SUCCESS") return failed(budgetRun);
-  if (concl(budget) === "SKIPPED") return missing();
-  if (concl(budget) !== "SUCCESS") return failed(budgetRun);
-  return verdict("ok", "ok", budgetRun, `full CI passed in run ${budgetRun}`);
-}
-
-const HEX_HEAD = /^[0-9a-f]+$/;
-const ambiguousBudget = (): BudgetVerdict => ({ state: "refuse", kind: "ambiguous", runId: null, detail: textFor("ambiguous") });
-
-/** AGENT-323, dotfiles only: the same-run pair from the PR head's own full check list (every page of `gh api --paginate --slurp .../commits/<head>/check-runs?filter=all&per_page=100`). The summary keeps its reserved StatusContexts only, so no result counts twice. A bad head, page, run or field refuses as ambiguous. Pure; the rows then go through requiredBudget unchanged. */
-export function budgetFromChecks(rollup: unknown, pages: unknown, head: string): BudgetVerdict {
-  if (!HEX_HEAD.test(head)) return ambiguousBudget();
-  if (!Array.isArray(pages) || pages.length === 0) return ambiguousBudget();
-  const runs: unknown[] = [];
-  let total: number | null = null;
-  for (const page of pages) {
-    if (!page || typeof page !== "object" || Array.isArray(page)) return ambiguousBudget();
-    const p = page as Record<string, unknown>;
-    const count = p.total_count;
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return ambiguousBudget();
-    if (total === null) total = count;
-    else if (count !== total) return ambiguousBudget();
-    if (!Array.isArray(p.check_runs)) return ambiguousBudget();
-    for (const run of p.check_runs) runs.push(run);
-  }
-  if (runs.length !== total) return ambiguousBudget();
-  const mapped: Record<string, unknown>[] = [];
-  for (const run of runs) {
-    if (!run || typeof run !== "object" || Array.isArray(run)) return ambiguousBudget();
-    const r = run as Record<string, unknown>;
-    if (typeof r.name !== "string" || r.head_sha !== head) return ambiguousBudget();
-    if (!RESERVED_CHECKS.has(r.name)) continue;
-    const status = r.status;
-    const conclusion = r.conclusion;
-    const url = r.details_url;
-    if (typeof status !== "string" || (conclusion != null && typeof conclusion !== "string") || (url != null && typeof url !== "string")) return ambiguousBudget();
-    mapped.push({ name: r.name, status: status.toUpperCase(), conclusion: String(conclusion ?? "").toUpperCase(), detailsUrl: String(url ?? "") });
-  }
-  const summary = Array.isArray(rollup) ? rollup.filter((c) => isReservedEntry(c) && isStatusContext(c)) : [];
-  return requiredBudget([...mapped, ...summary]);
-}
-
-/** AGENT-323: reads the head's check list (every page) and returns its same-run pair. "unreadable" when gh fails or answers no JSON. A head that is not hex never reaches gh, and nothing falls back to the summary or another head. */
-async function headBudget(head: string, rollup: unknown): Promise<BudgetVerdict | "unreadable"> {
-  if (!HEX_HEAD.test(head)) return ambiguousBudget();
-  const res = await runCommand("gh", ["api", "--paginate", "--slurp", `repos/${BUDGET_REPO}/commits/${head}/check-runs?filter=all&per_page=100`], { timeout: 30_000 });
-  if (res.code !== 0) return "unreadable";
-  let pages: unknown;
-  try {
-    pages = JSON.parse(res.stdout);
-  } catch {
-    return "unreadable";
-  }
-  return budgetFromChecks(rollup, pages, head);
-}
-
-function repoOf(prUrl: string): string {
-  const pr = parsePr(prUrl);
-  return pr ? `${pr.owner}/${pr.repo}`.toLowerCase() : "";
-}
-
-function isPending(c: Record<string, unknown>): boolean {
-  if ("state" in c && c.state !== undefined) return ["PENDING", "EXPECTED"].includes(String(c.state).toUpperCase());
-  return String(c.status ?? "").toUpperCase() !== "COMPLETED";
-}
-
-/** True when any non-advisory check other than the gate's own is still running; on the budget repo, also while its same-run pair is pending. */
-export function checksPending(rollup: unknown, repo?: string, budget?: BudgetVerdict): boolean {
-  if (!Array.isArray(rollup)) return false;
-  const budgetRepo = (repo ?? "").toLowerCase() === BUDGET_REPO;
-  const ordinaryPending = rollup
-    .filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c, repo) && !(budgetRepo && isReservedEntry(c)))
-    .some((c: Record<string, unknown>) => !c || typeof c !== "object" || isPending(c));
-  return ordinaryPending || (budgetRepo && (budget ?? requiredBudget(rollup)).state === "pending");
-}
-
-/** Fails closed: an unreadable rollup, or one with no check but the gate's own or advisory checks, is not clean. A repo with no CI cannot pass the gate by having nothing to run. On the budget repo the same-run pair is checked first, then the ordinary checks. */
-export function checksAreClean(rollup: unknown, repo?: string, budget?: BudgetVerdict): { ok: boolean; detail: string } {
-  if (!Array.isArray(rollup)) return { ok: false, detail: "check list unreadable" };
-  if (rollup.length === 0) return { ok: false, detail: "no-checks" };
-  if ((repo ?? "").toLowerCase() === BUDGET_REPO) {
-    const pair = budget ?? requiredBudget(rollup);
-    if (pair.state !== "ok") return { ok: false, detail: pair.detail };
-  }
-  const others = rollup.filter((c) => !isGateCheck(c) && !isAdvisoryCheck(c, repo) && !((repo ?? "").toLowerCase() === BUDGET_REPO && isReservedEntry(c)));
-  if (others.length === 0) return { ok: false, detail: "no-checks" };
-  const bad = others.filter((c: Record<string, unknown>) => {
-    if (!c || typeof c !== "object") return true;
-    // GitHub StatusContext uses `state` (SUCCESS | FAILURE | ERROR | PENDING | EXPECTED)
-    if ("state" in c && c.state !== undefined) {
-      return String(c.state).toUpperCase() !== "SUCCESS";
-    }
-    // GitHub CheckRun uses `status` + `conclusion` (fail closed on missing/non-passing conclusion)
-    const status = String(c.status ?? "").toUpperCase();
-    const conclusion = String(c.conclusion ?? "").toUpperCase();
-    if (status !== "COMPLETED") return true;
-    return !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(conclusion);
-  });
-  if (bad.length > 0) {
-    return { ok: false, detail: `${bad.length} failing/pending check(s)` };
-  }
-  return { ok: true, detail: `${others.length} check(s) passed` };
 }
 
 type RecordCheck = { ok: boolean; reason: string; jobEvidenceIssue?: true };
@@ -484,11 +289,6 @@ async function readKitRun(kit: { id: string; database?: string; config?: string 
   } finally {
     if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
-}
-
-function parsePr(url: string): { owner: string; repo: string; number: string } | null {
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/.exec(url);
-  return m ? { owner: m[1], repo: m[2], number: m[3] } : null;
 }
 
 /** A commit id: 40 lower-case hex digits. */
@@ -846,48 +646,6 @@ async function postGateStatus(prUrl: string, state: "success" | "failure", descr
   return { posted: true, detail: "posted", head: now.head };
 }
 
-/** Waits for every check except the gate's own to finish. An empty list counts as pending for the settle window, because CI registers a moment after a push; still empty after it, the state is `no-checks`, which the caller blocks on. An unreadable list is a failed read. */
-async function waitForChecks(prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error" | "no-checks" | "wrong-target"; detail: string }> {
-  const poll = envMs("MERGE_GATE_POLL_MS", 30_000);
-  const settle = envMs("MERGE_GATE_SETTLE_MS", 60_000);
-  const max = envMs("MERGE_GATE_WAIT_MS", 30 * 60_000);
-  const t0 = Date.now();
-  const repo = repoOf(prUrl);
-  let lastPending = "";
-  let failures = 0;
-  for (;;) {
-    const res = await runCommand("gh", ["pr", "view", prUrl, "--json", repo === BUDGET_REPO ? "state,statusCheckRollup,baseRefName,headRefOid" : "state,statusCheckRollup,baseRefName"], { timeout: 30_000 });
-    let parsed: Record<string, any> | null = null;
-    try {
-      parsed = res.code === 0 ? JSON.parse(res.stdout) : null;
-    } catch {
-      parsed = null;
-    }
-    if (!parsed || (parsed.state === "OPEN" && !Array.isArray(parsed.statusCheckRollup))) {
-      if (++failures >= 3) return { state: "error", detail: parsed ? "check list unreadable 3 times" : "gh pr view failed 3 times" };
-    } else {
-      // On the budget repo the same-run pair is read from the head's own check list (AGENT-323). A list that cannot be read is an unread poll, like a PR read that failed: the counter resets only when both reads succeed.
-      const budget = parsed.state === "OPEN" && repo === BUDGET_REPO ? await headBudget(String(parsed.headRefOid ?? ""), parsed.statusCheckRollup) : null;
-      if (budget === "unreadable") {
-        if (++failures >= 3) return { state: "error", detail: "check list unreadable 3 times" };
-      } else {
-        failures = 0;
-        if (parsed.state !== "OPEN") return { state: "closed", detail: `state=${parsed.state}` };
-        const target = targetProblem(parsed.baseRefName);
-        if (target) return { state: target.kind === "wrong-target" ? "wrong-target" : "error", detail: target.detail };
-        const others = parsed.statusCheckRollup.filter((c: unknown) => !isGateCheck(c) && !isAdvisoryCheck(c, repo));
-        const settling = others.length === 0 && Date.now() - t0 < settle;
-        if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
-        if (!checksPending(parsed.statusCheckRollup, repo, budget ?? undefined) && !settling) return { state: "ready", detail: `${others.length} check(s)` };
-        // On the budget repo a timeout keeps the same-run pair's own reason (budget absent, running or queued), so the person is not told a finished run is still running. The reason is the exact-head verdict, never the summary's.
-        lastPending = budget && budget.state === "pending" ? budget.detail : "";
-      }
-    }
-    if (Date.now() - t0 >= max) return { state: "timeout", detail: lastPending || "checks did not finish" };
-    await sleep(poll);
-  }
-}
-
 // The completed change journal is the authority, never a PR field or a gate option.
 // Until a verified deployment reader exists, only an explicit empty declaration
 // on the writer's exact revision can release the Plane transition.
@@ -1186,9 +944,7 @@ workflow(
     const waited = yield* step(
       "wait-checks",
       { returns: Schema.Struct({ state: Schema.String, detail: Schema.String }) },
-      Effect.gen(function* () {
-        return yield* Effect.promise(() => waitForChecks(payload.prUrl));
-      }),
+      Effect.promise(() => waitForChecks(runCommand, payload.prUrl)),
     );
     if (waited.state === "wrong-target") return yield* blockWith("wrong-target", waited.detail);
     if (waited.state === "no-checks") {
@@ -1225,28 +981,8 @@ workflow(
       Effect.gen(function* () {
         const prRead = yield* pullRequests.read(prRef);
         const title = String(prRead?.title ?? payload.prUrl);
-        const fail = (detail: string) => ({ ok: false, title, detail, head: "", body: "" });
-        const res = yield* Effect.promise(() => runCommand("gh", ["pr", "view", payload.prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefName,body"], { timeout: 30_000 }));
-        try {
-          if (res.code !== 0) return fail("gh pr view failed");
-          const parsed = JSON.parse(res.stdout);
-          const head = String(parsed.headRefOid ?? "");
-          const body = String(parsed.body ?? "");
-          if (parsed.state !== "OPEN") return fail(`state=${parsed.state}`);
-          const target = targetProblem(parsed.baseRefName);
-          if (target) return fail(target.detail);
-          if (parsed.mergeable !== "MERGEABLE") return fail(`mergeable=${parsed.mergeable}`);
-          // On the budget repo the same-run pair is read from this head's own check list (AGENT-323). An unreadable list refuses as ambiguous, never as green.
-          let budget: BudgetVerdict | undefined;
-          if (repoOf(payload.prUrl) === BUDGET_REPO) {
-            const got = yield* Effect.promise(() => headBudget(head, parsed.statusCheckRollup));
-            budget = got === "unreadable" ? ambiguousBudget() : got;
-          }
-          const chk = checksAreClean(parsed.statusCheckRollup, repoOf(payload.prUrl), budget);
-          return chk.ok ? { ok: true, title, detail: `mergeable; ${chk.detail}`, head, body } : fail(chk.detail);
-        } catch (err) {
-          return fail(String(err).slice(0, 200));
-        }
+        const got = yield* Effect.promise(() => readPrChecks(runCommand, payload.prUrl));
+        return { ...got, title };
       }),
     );
 
