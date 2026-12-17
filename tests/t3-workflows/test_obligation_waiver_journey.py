@@ -365,20 +365,7 @@ class WaiverJourney(unittest.TestCase):
         db = self.tmp / "statev2.sqlite"
         con = sqlite3.connect(db)
         con.executescript((FIXTURES / "store-schema.sql").read_text())
-        con.execute(
-            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)",
-            ("m-db-1", "2026-12-16T10:02:00.000Z", json.dumps({
-                "createdBy": "user", "creationSource": "web", "text": f"override judge-reviewer-a on {HEAD_A}.",
-            })),
-        )
-        con.execute(
-            "INSERT INTO workflow_steps VALUES (?, ?, 'ask', ?, ?)",
-            ("wf-db", "waive-step", "2026-12-16T10:00:00.000Z", json.dumps({
-                "choice": "override", "answeredAt": "2026-12-16T10:05:00.000Z",
-                "answeredBy": "Michael", "ownerMessage": "m-db-1",
-            })),
-        )
-        con.commit()
+        con.executescript((FIXTURES / "waiver.sql").read_text())
         con.close()
         exported = self.tmp / "exported.json"
         exp = subprocess.run(
