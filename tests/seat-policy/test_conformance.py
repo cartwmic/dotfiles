@@ -72,6 +72,7 @@ def chezmoi_render(text, profile, extra_data=None):
 
 
 _CACHE = {}
+_SEAT_BATCH_CACHE = {}
 
 
 def cached(key, text, profile, extra_data=None):
@@ -82,8 +83,14 @@ def cached(key, text, profile, extra_data=None):
 
 
 def seat_file(seat, profile="personal"):
-    text = '{{ includeTemplate "fleet_seat" (dict "seat" "%s" "ctx" .) }}' % seat
-    return json.loads(cached(("seat", seat, profile), text, profile))
+    seats = claude_seats()
+    if seat not in seats:
+        text = '{{ includeTemplate "fleet_seat" (dict "seat" "%s" "ctx" .) }}' % seat
+        return json.loads(cached(("seat", seat, profile), text, profile))
+    if profile not in _SEAT_BATCH_CACHE:
+        body = ", ".join('"%s": {{ includeTemplate "fleet_seat" (dict "seat" "%s" "ctx" .) }}' % (s, s) for s in seats)
+        _SEAT_BATCH_CACHE[profile] = json.loads(chezmoi_render("{" + body + "}", profile))
+    return copy.deepcopy(_SEAT_BATCH_CACHE[profile][seat])
 
 
 def pi_settings(profile):
@@ -656,36 +663,42 @@ class DeployedCopyTest(unittest.TestCase):
 class RealDeployTest(unittest.TestCase):
     """chezmoi puts the kernel beside seats.json on personal and does not manage it on work. A throwaway config, HOME and destination; only the seats folder is applied."""
 
-    def chezmoi(self, config, home, *args):
+    @classmethod
+    def _chezmoi(cls, config, home, *args):
         return subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(config), "--config-format", "yaml", "--destination", str(home), *args],
                               capture_output=True, text=True, timeout=600, env=source_tree.chezmoi_env(home))
 
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cls.personal_home = root / "personal"
+        cls.personal_home.mkdir()
+        personal_config = root / "personal.yaml"
+        personal_config.write_text("data:\n  profile: personal\n", encoding="utf-8")
+        cls.personal_seats = cls.personal_home / ".local/share/agent-harness/seats"
+        cls.personal_seats.mkdir(parents=True)  # chezmoi apply of a target needs its parent folders to exist
+        cls.personal_managed = cls._chezmoi(personal_config, cls.personal_home, "managed").stdout.split()
+        cls.personal_applied = cls._chezmoi(personal_config, cls.personal_home, "apply", "--exclude=scripts,externals", str(cls.personal_seats))
+
+        cls.work_home = root / "work"
+        cls.work_home.mkdir()
+        work_config = root / "work.yaml"
+        work_config.write_text("data: " + json.dumps({"profile": "axon-work-computer", **WORK_DATA}) + "\n", encoding="utf-8")
+        cls.work_managed = cls._chezmoi(work_config, cls.work_home, "managed").stdout.split()
+
     def test_personal_deploys_the_kernel_and_the_deployed_copy_runs(self):
+        self.assertEqual(self.personal_applied.returncode, 0, self.personal_applied.stderr)
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            home = tmp / "home"
-            home.mkdir()
-            config = tmp / "chezmoi.yaml"
-            config.write_text("data:\n  profile: personal\n", encoding="utf-8")
-            seats = home / ".local/share/agent-harness/seats"
-            seats.mkdir(parents=True)  # chezmoi apply of a target needs its parent folders to exist
-            applied = self.chezmoi(config, home, "apply", "--exclude=scripts,externals", str(seats))
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-            log = tmp / "seat-policy.jsonl"
-            r = subprocess.run([sys.executable, str(seats / "seat_policy.py")], capture_output=True, text=True, env={**os.environ, "SEAT_POLICY_LOG": str(log)})
+            log = Path(tmp) / "seat-policy.jsonl"
+            r = subprocess.run([sys.executable, str(self.personal_seats / "seat_policy.py")], capture_output=True, text=True, env={**os.environ, "SEAT_POLICY_LOG": str(log)})
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "ok")
 
     def test_work_does_not_manage_the_kernel(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            home = tmp / "home"
-            home.mkdir()
-            config = tmp / "chezmoi.yaml"
-            config.write_text("data: " + json.dumps({"profile": "axon-work-computer", **WORK_DATA}) + "\n", encoding="utf-8")
-            managed = self.chezmoi(config, home, "managed").stdout.split()
-            self.assertTrue(managed, "chezmoi managed listed nothing on the work profile")
-            self.assertNotIn(".local/share/agent-harness/seats/seat_policy.py", managed)
+        self.assertTrue(self.work_managed, "chezmoi managed listed nothing on the work profile")
+        self.assertNotIn(".local/share/agent-harness/seats/seat_policy.py", self.work_managed)
 
     # AGENT-41 run 2: the seat guard, the seat stop and the two payload mappers are the scout hook's files (plan check 1). Personal deploys them;
     # work does not manage the seats folder, so none of them lands there.
@@ -693,28 +706,15 @@ class RealDeployTest(unittest.TestCase):
                    ".local/share/agent-harness/seats/mappers/claude.py", ".local/share/agent-harness/seats/mappers/cursor.py")
 
     def test_personal_deploys_the_guard_stop_and_mapper_files_and_work_does_not(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            personal_home = tmp / "personal"
-            personal_home.mkdir()
-            personal_config = tmp / "personal.yaml"
-            personal_config.write_text("data:\n  profile: personal\n", encoding="utf-8")
-            managed = self.chezmoi(personal_config, personal_home, "managed").stdout.split()
-            for rel in self.GUARD_FILES:
-                self.assertIn(rel, managed, "personal does not manage %s" % rel)
-            (personal_home / ".local/share/agent-harness/seats").mkdir(parents=True)  # chezmoi apply of a target needs its parent folders
-            applied = self.chezmoi(personal_config, personal_home, "apply", "--exclude=scripts,externals",
-                                   str(personal_home / ".local/share/agent-harness/seats"))
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-            for rel in self.GUARD_FILES:
-                self.assertTrue((personal_home / rel).is_file(), "personal apply did not write %s" % rel)
-            work_home = tmp / "work"
-            work_home.mkdir()
-            work_config = tmp / "work.yaml"
-            work_config.write_text("data: " + json.dumps({"profile": "axon-work-computer", **WORK_DATA}) + "\n", encoding="utf-8")
-            work_managed = self.chezmoi(work_config, work_home, "managed").stdout.split()
-            for rel in self.GUARD_FILES:
-                self.assertNotIn(rel, work_managed, "work manages %s" % rel)
+        self.assertTrue(self.personal_managed, "chezmoi managed listed nothing on the personal profile")
+        for rel in self.GUARD_FILES:
+            self.assertIn(rel, self.personal_managed, "personal does not manage %s" % rel)
+        self.assertEqual(self.personal_applied.returncode, 0, self.personal_applied.stderr)
+        for rel in self.GUARD_FILES:
+            self.assertTrue((self.personal_home / rel).is_file(), "personal apply did not write %s" % rel)
+        self.assertTrue(self.work_managed, "chezmoi managed listed nothing on the work profile")
+        for rel in self.GUARD_FILES:
+            self.assertNotIn(rel, self.work_managed, "work manages %s" % rel)
 
 
 if __name__ == "__main__":

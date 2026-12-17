@@ -17,6 +17,10 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+SUPPORT = REPO / "tests/support"
+if str(SUPPORT) not in sys.path:
+    sys.path.insert(0, str(SUPPORT))
+import inproc  # noqa: E402
 ADAPTER = REPO / "dot_local/bin/executable_codex-hook-adapter"
 MAPPER_SRC = REPO / "dot_local/share/agent-harness/seats/mappers/codex.py"
 REAL_HOOKS = REPO / "dot_local/share/agent-harness/hooks"
@@ -223,31 +227,40 @@ class InstalledLayoutAgainstTheRealGate(unittest.TestCase):
     publishes: a Plane page is only read or refused by its action name (no Plane call), and a sign-off create with no vouch marker is
     refused before any vouch binary runs (no shartifacts call)."""
 
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        shared = Path(tmp.name).resolve()
+        cls.home = shared / "home"
+        local = cls.home / ".local"
+        (local / "bin").mkdir(parents=True)
+        (local / "share/agent-harness/seats/mappers").mkdir(parents=True)
+        cls.adapter = local / "bin/codex-hook-adapter"
+        cls.mapper = local / "share/agent-harness/seats/mappers/codex.py"
+        cls.hooks = local / "share/agent-harness/hooks"
+        shutil.copyfile(ADAPTER, cls.adapter)
+        shutil.copyfile(MAPPER_SRC, cls.mapper)
+        shutil.copytree(REAL_HOOKS, cls.hooks, ignore=shutil.ignore_patterns("__pycache__"))
+        cls.kill_switch = cls.home / ".config/agent-harness/disable-shartifact-vouch"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.home = self.root / "home"
-        local = self.home / ".local"
-        (local / "bin").mkdir(parents=True)
-        (local / "share/agent-harness/seats/mappers").mkdir(parents=True)
-        self.adapter = local / "bin/codex-hook-adapter"
-        self.mapper = local / "share/agent-harness/seats/mappers/codex.py"
-        self.hooks = local / "share/agent-harness/hooks"
-        shutil.copyfile(ADAPTER, self.adapter)
-        shutil.copyfile(MAPPER_SRC, self.mapper)
-        shutil.copytree(REAL_HOOKS, self.hooks, ignore=shutil.ignore_patterns("__pycache__"))
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
-        self.kill_switch = self.home / ".config/agent-harness/disable-shartifact-vouch"
         self.log = self.root / "guard.jsonl"
 
-    def call(self, tool_name, tool_input):
+    def call(self, tool_name, tool_input, real=False):
         """The installed adapter's stdout for one Codex PreToolUse call on the real gate. Exit must be 0."""
         body = json.dumps({"hook_event_name": PRE, "tool_name": tool_name, "tool_input": tool_input, "cwd": str(self.workspace)})
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home), "AGENT_HARNESS_GUARD_LOG": str(self.log)}
-        proc = subprocess.run([sys.executable, "-I", str(self.adapter), GATE, PRE], input=body, capture_output=True, text=True, timeout=120,
-                              env=env)
+        if real:
+            proc = subprocess.run([sys.executable, "-I", str(self.adapter), GATE, PRE], input=body, capture_output=True, text=True, timeout=120,
+                                  env=env)
+        else:
+            proc = inproc.run_script(self.adapter, GATE, PRE, input=body, env=env, isolated=False, bytecode=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
@@ -268,12 +281,12 @@ class InstalledLayoutAgainstTheRealGate(unittest.TestCase):
         self.assertTrue(filecmp.cmp(REAL_HOOKS / (GATE + ".py"), self.hooks / (GATE + ".py"), shallow=False))
 
     def test_a_permitted_workspace_edit_is_allowed_silently(self):
-        self.assertEqual(self.call("Edit", {"file_path": str(self.workspace / "notes.txt")}), "")
+        self.assertEqual(self.call("Edit", {"file_path": str(self.workspace / "notes.txt")}, real=True), "")
         self.assertEqual(self.logged(), [])
 
     def test_a_multi_target_patch_with_a_protected_target_is_denied(self):
         patch = self.patch("*** Update File: %s" % (self.workspace / "a.txt"), "@@", "-a", "+b", "*** Add File: %s" % self.kill_switch, "+x")
-        stdout = self.call("apply_patch", {"command": patch})
+        stdout = self.call("apply_patch", {"command": patch}, real=True)
         self.assertIn("the vouch kill switch is the operator's", self.reason(stdout))
         self.assertEqual([(r["action"], r["rule"], r["matched"]) for r in self.logged()], [("deny", "shartifact-vouch", "kill-switch write")])
 
@@ -293,7 +306,7 @@ class InstalledLayoutAgainstTheRealGate(unittest.TestCase):
         self.assertIn("Plane is Work Items & Boards only", self.reason(self.call("mcp__plane__page", {"action": "create", "name": "Harmless"})))
 
     def test_a_sign_off_create_with_no_vouch_marker_is_refused_before_anything_is_published(self):
-        stdout = self.call("mcp__shartifacts__create_artifact", {"title": "Closeout report", "kind": "markdown", "content": "no marker here"})
+        stdout = self.call("mcp__shartifacts__create_artifact", {"title": "Closeout report", "kind": "markdown", "content": "no marker here"}, real=True)
         self.assertIn("first line must be", self.reason(stdout))
         self.assertEqual(self.logged()[-1]["rule"], "shartifact-vouch")
 

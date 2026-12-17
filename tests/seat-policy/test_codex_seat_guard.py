@@ -9,11 +9,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+SUPPORT = REPO / "tests/support"
+if str(SUPPORT) not in sys.path:
+    sys.path.insert(0, str(SUPPORT))
+import inproc  # noqa: E402
 SHARE = REPO / "dot_local/share/agent-harness"
 GUARD_CMD = (REPO / ".chezmoitemplates/codex_seat_guard_command").read_text(encoding="utf-8")
 GUARD_DENY = "the seat guard could not run, so the call is refused"
@@ -25,17 +30,35 @@ def payload(tool_name, tool_input=None):
 
 
 class Installed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        shared_root = Path(tmp.name).resolve()
+        cls.shared_home = shared_root / "home"
+        share = cls.shared_home / ".local/share/agent-harness"
+        for part in ("seats", "hooks"):
+            shutil.copytree(SHARE / part, share / part, ignore=shutil.ignore_patterns("__pycache__"))
+        cls.shared_seats = share / "seats"
+        cls.shared_hooks = share / "hooks"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        self.home = self.shared_home
+        self.seats = self.shared_seats
+        self.hooks = self.shared_hooks
+        self.log = self.root / "guard.jsonl"
+        self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SEAT_GUARD_LOG": str(self.log)}
+
+    def _private_install(self):
         self.home = self.root / "home"
         share = self.home / ".local/share/agent-harness"
         for part in ("seats", "hooks"):
             shutil.copytree(SHARE / part, share / part, ignore=shutil.ignore_patterns("__pycache__"))
         self.seats = share / "seats"
         self.hooks = share / "hooks"
-        self.log = self.root / "guard.jsonl"
         self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SEAT_GUARD_LOG": str(self.log)}
 
     def env_with(self, env_seat, t3_seat="same"):
@@ -62,12 +85,17 @@ class Installed(unittest.TestCase):
 
 class GuardCalls(Installed):
     """Runs the installed guard for one Codex call. It has no tests of its own; the classes below inherit it."""
-    def run_guard(self, seat_flag, env_seat, tool_name, t3_seat="same"):
-        args = ["python3", "-I", "-X", "pycache_prefix=/var/empty", str(self.seats / "seat_guard.py"), "--harness", "codex"]
+    def run_guard(self, seat_flag, env_seat, tool_name, t3_seat="same", real=False):
+        args = ["--harness", "codex"]
         if seat_flag is not None:
             args += ["--seat", seat_flag]
-        proc = subprocess.run(args, input=payload(tool_name), capture_output=True, text=True, timeout=120,
-                              env=self.env_with(env_seat, t3_seat))
+        script = self.seats / "seat_guard.py"
+        env = self.env_with(env_seat, t3_seat)
+        if real:
+            proc = subprocess.run(["python3", "-I", "-X", "pycache_prefix=/var/empty", str(script), *args],
+                                  input=payload(tool_name), capture_output=True, text=True, timeout=120, env=env)
+        else:
+            proc = inproc.run_script(script, *args, input=payload(tool_name), env=env, isolated=False, bytecode=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return self.protocol(proc.stdout)
 
@@ -105,7 +133,7 @@ class SeatGuardForCodex(GuardCalls):
         self.assertEqual((decision, reason.split(":")[0]), ("deny", "crash"))
 
     def test_a_read_is_allowed_for_the_literal_seat(self):
-        self.assertEqual(self.run_guard("lead", "lead", "Read"), ("allow", None))
+        self.assertEqual(self.run_guard("lead", "lead", "Read", real=True), ("allow", None))
 
     def test_an_unclassified_tool_is_refused_and_logged(self):
         decision, reason = self.run_guard("lead", "lead", "mystery_tool_zz")
@@ -117,6 +145,7 @@ class SeatGuardForCodex(GuardCalls):
 
     def test_an_empty_mapper_result_with_a_deny_decision_is_still_a_refusal(self):
         # The mapper's own output never sets the answer. A mapper that returns no name gives a deny, never an empty (allow) answer.
+        self._private_install()
         (self.seats / "mappers" / "codex.py").write_text("def read(payload):\n    return '', ''\n", encoding="utf-8")
         decision, _ = self.run_guard("lead", "lead", "Read")
         self.assertEqual(decision, "deny")
@@ -149,7 +178,7 @@ class SeatGuardForCodex(GuardCalls):
         self.assertTrue(reason.startswith("codex_unknown_tool"), reason)
 
     def test_a_logged_refusal_replays_to_the_same_decision(self):
-        self.run_guard("lead", "lead", "mystery_tool_zz")
+        self.run_guard("lead", "lead", "mystery_tool_zz", real=True)
         rid = self.log_lines()[-1]["id"]
         replay = subprocess.run(["python3", "-I", str(self.seats / "seat_guard.py"), "--replay", rid], capture_output=True, text=True,
                                 timeout=120, env=self.env)
@@ -158,6 +187,10 @@ class SeatGuardForCodex(GuardCalls):
 
 
 class SeatGuardWrapper(Installed):
+    def setUp(self):
+        super().setUp()
+        self._private_install()
+
     def run_wrapper(self, seat, env_seat, tool_name, t3_seat="same", timeout=120):
         command = GUARD_CMD.replace("{{ .seat }}", seat)
         proc = subprocess.run(["/bin/sh", "-c", command], input=payload(tool_name), capture_output=True, text=True, timeout=timeout,
@@ -282,7 +315,7 @@ class CodexConformanceCells(GuardCalls):
                         self.assertTrue(reason.startswith(rule), reason)
 
     def test_a_logged_decision_is_well_inside_the_hook_budget(self):
-        self.run_guard("lead", "lead", "Read")
+        self.run_guard("lead", "lead", "Read", real=True)
         self.assertLess(self.log_lines()[-1]["duration_ms"], HOOK_BUDGET_SECONDS * 1000)
 
 

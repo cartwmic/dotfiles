@@ -911,6 +911,16 @@ def run_change_shard(n):
     return 0
 
 
+def format_task_timings(results, wall):
+    """Lines showing every timed task slowest first, plus summed overlapping task seconds vs elapsed time."""
+    serial = sum(r[3] for r in results)
+    diff = serial - wall
+    ordered = sorted(results, key=lambda r: (-r[3], r[0]))
+    lines = [f"task timings (slowest first; summed overlapping task seconds {serial:.1f}s vs elapsed {wall:.1f}s, diff {diff:+.1f}s):"]
+    lines.extend(f"  {r[0]}: {r[3]:.1f}s" for r in ordered)
+    return lines
+
+
 def main():
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     shard_env = {k: os.environ.pop(k, "") for k in SHARD_ENV}
@@ -1177,6 +1187,8 @@ def main():
     for job, secs, holders in HELD:
         print(f"HELD {job}: its output pipe stayed open {secs:.1f}s after it exited, held by: " + ("; ".join(holders) or "none found"))
     print("slowest: " + ", ".join(f"{name} {secs:.0f}s" for name, _, _, secs, _ in slowest))
+    for line in format_task_timings(results, wall):
+        print(line)
     for path in full_idfiles.values():
         os.unlink(path)
     if full_idir:

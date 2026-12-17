@@ -30,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
 
 HOOKS = hooks_render.hooks_dir()  # the work render: bash_rules.py is a template, and the work render holds every rule
 sys.path.insert(0, str(HOOKS))
@@ -360,9 +361,13 @@ class SearchToolHook(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def hook(self, payload, hooks=HOOKS, cwd=None):
-        return subprocess.run([sys.executable, "-I", os.path.join(hooks, "refuse_pattern_kill.py")], input=json.dumps(payload), capture_output=True, text=True,
-                              env=self.env, cwd=cwd or self.cwd_default(), timeout=60)
+    def hook(self, payload, hooks=HOOKS, cwd=None, real=False):
+        script = os.path.join(hooks, "refuse_pattern_kill.py")
+        target_cwd = cwd or self.cwd_default()
+        if real:
+            return subprocess.run([sys.executable, "-I", script], input=json.dumps(payload), capture_output=True, text=True,
+                                  env=self.env, cwd=target_cwd, timeout=60)
+        return inproc.run_script(script, input=json.dumps(payload), env=self.env, cwd=target_cwd, isolated=False)
 
     def cwd_default(self):
         return self.tmp
@@ -418,9 +423,9 @@ class SearchToolHook(unittest.TestCase):
         if os.path.exists(self.log):
             os.remove(self.log)
         proj = os.path.join(self.home, "proj")
-        self.assertEqual(self.hook(self.glob(proj, pattern="*.py", path=self.home)).returncode, 2)
-        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="..")).returncode, 2)
-        self.assertEqual(self.hook(self.grep(proj, pattern="x", path=".")).returncode, 0)
+        self.assertEqual(self.hook(self.glob(proj, pattern="*.py", path=self.home), real=True).returncode, 2)
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path=".."), real=True).returncode, 2)
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), real=True).returncode, 0)
         lines = self.logged()
         self.assertEqual(len(lines), 2, lines)
         for line in lines:
@@ -454,9 +459,9 @@ class SearchToolHook(unittest.TestCase):
     def test_fallback_joins_a_relative_path_to_the_session_directory_not_the_hook_process(self):
         proj = os.path.join(self.home, "proj")
         # the hook runs from proj, but the session is in home: `.` is home, so it is refused
-        self.assertEqual(self.hook(self.grep(self.home, pattern="x", path="."), hooks=self.broken, cwd=proj).returncode, 2)
+        self.assertEqual(self.hook(self.grep(self.home, pattern="x", path="."), hooks=self.broken, cwd=proj, real=True).returncode, 2)
         # the hook runs from home, but the session is in proj: `.` is proj, so it passes
-        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), hooks=self.broken, cwd=self.home).returncode, 0)
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), hooks=self.broken, cwd=self.home, real=True).returncode, 0)
 
     def test_fallback_judges_a_glob_pattern_by_the_directory_its_walk_starts_in(self):
         proj = os.path.join(self.home, "proj")
@@ -494,9 +499,9 @@ class SearchToolHook(unittest.TestCase):
         if os.path.exists(self.log):
             os.remove(self.log)
         proj = os.path.join(self.home, "proj")
-        self.assertEqual(self.hook(self.glob(proj, pattern="~/**/*.py"), hooks=self.broken).returncode, 2)  # a pattern
-        self.assertEqual(self.hook(self.grep(proj, pattern="x", path=".."), hooks=self.broken).returncode, 2)  # a relative path
-        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), hooks=self.broken).returncode, 0)  # passes: no line
+        self.assertEqual(self.hook(self.glob(proj, pattern="~/**/*.py"), hooks=self.broken, real=True).returncode, 2)  # a pattern
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path=".."), hooks=self.broken, real=True).returncode, 2)  # a relative path
+        self.assertEqual(self.hook(self.grep(proj, pattern="x", path="."), hooks=self.broken, real=True).returncode, 0)  # passes: no line
         lines = self.logged()
         self.assertEqual([(line["rule"], line["action"], line["tool"], line["cwd"], line["matched"]) for line in lines],
                          [("home_search", "refuse", "Glob", proj, "Glob"), ("home_search", "refuse", "Grep", proj, "Grep")])

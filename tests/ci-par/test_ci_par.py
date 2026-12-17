@@ -241,6 +241,33 @@ class CiParTest(unittest.TestCase):
                 rc, out = self.run_runner(*args)
                 self.assertEqual(rc, 2, out)
 
+    def test_all_task_timings_are_printed_beyond_slowest_three_and_existing_summaries_stay(self):
+        names = ["s1", "s2", "s3", "s4", "s5"]
+        for name in names:
+            (self.root / name).mkdir()
+            (self.root / name / f"test_{name}.py").write_text(PASS)
+        rc, out = self.run_runner(*names)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("suite counts (ran, skipped):", out)
+        self.assertIn("ci-par: 5 suites", out)
+        self.assertIn("wall ", out)
+        self.assertIn("serial sum ", out)
+        self.assertIn("0 failed", out)
+        slowest_line = next((line for line in out.splitlines() if line.startswith("slowest: ")), "")
+        self.assertTrue(slowest_line, out)
+        self.assertEqual(len(slowest_line[len("slowest: "):].split(", ")), 3, slowest_line)
+        lines = out.splitlines()
+        idx = next((i for i, line in enumerate(lines) if line.startswith("task timings (")), None)
+        self.assertIsNotNone(idx, out)
+        header = lines[idx]
+        self.assertIn("summed overlapping task seconds", header)
+        self.assertIn("vs elapsed", header)
+        self.assertIn("diff ", header)
+        block = lines[idx + 1:idx + 1 + len(names)]
+        self.assertEqual(len(block), len(names), out)
+        for name in names:
+            self.assertTrue(any(line.startswith(f"  {name}: ") and line.endswith("s") for line in block), (name, block))
+
 
 
 def load_runner():
@@ -305,6 +332,30 @@ class AvailableCpusTest(unittest.TestCase):
 
     def test_the_pool_uses_it(self):
         self.assertEqual(self.mod.SUITE_PROCESSES, self.mod.available_cpus())
+
+
+class FormatTaskTimingsTest(unittest.TestCase):
+    def test_format_task_timings_orders_every_task_and_shows_sum_vs_elapsed(self):
+        mod = load_runner()
+        results = [
+            ("alpha", 0, "", 1.2, "alpha"),
+            ("beta", 0, "", 4.5, "beta"),
+            ("delta", 0, "", 2.0, "delta"),
+            ("charlie", 0, "", 2.0, "charlie"),
+            ("echo", 0, "", 0.4, "echo"),
+        ]
+        lines = mod.format_task_timings(results, 5.0)
+        self.assertEqual(lines, [
+            "task timings (slowest first; summed overlapping task seconds 10.1s vs elapsed 5.0s, diff +5.1s):",
+            "  beta: 4.5s",
+            "  charlie: 2.0s",
+            "  delta: 2.0s",
+            "  alpha: 1.2s",
+            "  echo: 0.4s",
+        ])
+        self.assertEqual(mod.format_task_timings([], 1.5), [
+            "task timings (slowest first; summed overlapping task seconds 0.0s vs elapsed 1.5s, diff -1.5s):",
+        ])
 
 if __name__ == "__main__":
     unittest.main()

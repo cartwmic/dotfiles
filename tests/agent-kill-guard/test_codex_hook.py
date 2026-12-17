@@ -61,7 +61,13 @@ def adapter_prompt(profile):
     return {"UserPromptSubmit": [INJECT_GROUP]} if profile == "personal" else {}
 
 
+_RENDER_CACHE = {}
+
+
 def render(template, data):
+    key = (str(template), json.dumps(data, sort_keys=True))
+    if key in _RENDER_CACHE:
+        return _RENDER_CACHE[key]
     text = template.read_text()
     source = source_slice.source_for(text) if source_slice.closure(text) is not None else ROOT   # .chezmoiignore walks the source: the whole tree
     with tempfile.TemporaryDirectory() as tmp:
@@ -70,6 +76,7 @@ def render(template, data):
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
                            input=text, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
+    _RENDER_CACHE[key] = r.stdout
     return r.stdout
 
 

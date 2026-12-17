@@ -21,6 +21,10 @@ from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+SUPPORT = REPO / "tests/support"
+if str(SUPPORT) not in sys.path:
+    sys.path.insert(0, str(SUPPORT))
+import inproc  # noqa: E402
 HOOK = REPO / "dot_local/share/agent-harness/hooks/codex_seat_protect.py"
 INVENTORY = REPO / "dot_local/share/agent-harness/seats/codex-seat-dependencies.json"
 
@@ -612,26 +616,47 @@ class InstalledEntry(unittest.TestCase):
     """The unmodified installed hook, run the way a seat runs it, from a scratch layout that mirrors an account home. Its home is that
     layout, whatever HOME says, and a broken or missing layout is a native refusal."""
 
+    @classmethod
+    def _build_layout(cls, home):
+        share = home / ".local/share/agent-harness"
+        (share / "hooks").mkdir(parents=True)
+        shutil.copytree(REPO / "dot_local/share/agent-harness/seats", share / "seats", ignore=shutil.ignore_patterns("__pycache__"))
+        hook_path = share / "hooks/codex_seat_protect.py"
+        shutil.copy(HOOK, hook_path)
+        shutil.copy(HOOK.with_name("browse_only.py"), share / "hooks")
+        return hook_path
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.shared_home = Path(tmp.name).resolve() / "home"
+        cls.shared_hook_path = cls._build_layout(cls.shared_home)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name).resolve()
+        self.root = Path(tmp.name).resolve()
         other = tempfile.TemporaryDirectory()
         self.addCleanup(other.cleanup)
         self.other = Path(other.name).resolve()
-        share = self.home / ".local/share/agent-harness"
-        (share / "hooks").mkdir(parents=True)
-        shutil.copytree(REPO / "dot_local/share/agent-harness/seats", share / "seats")
-        self.hook_path = share / "hooks/codex_seat_protect.py"
-        shutil.copy(HOOK, self.hook_path)
-        shutil.copy(HOOK.with_name("browse_only.py"), share / "hooks")
-        self.workspace = self.home / "project"
+        self.home = self.shared_home
+        self.hook_path = self.shared_hook_path
+        self.workspace = self.root / "project"
         self.workspace.mkdir()
 
-    def run_hook(self, payload, hook_path=None):
+    def _private_layout(self):
+        self.home = self.root / "home"
+        self.hook_path = self._build_layout(self.home)
+
+    def run_hook(self, payload, hook_path=None, real=False):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.other)}
-        proc = subprocess.run([sys.executable, "-I", str(hook_path or self.hook_path)], input=json.dumps(payload), capture_output=True,
-                              text=True, env=env, timeout=120)
+        target = hook_path or self.hook_path
+        if real:
+            proc = subprocess.run([sys.executable, "-I", str(target)], input=json.dumps(payload), capture_output=True,
+                                  text=True, env=env, timeout=120)
+        else:
+            proc = inproc.run_script(target, input=json.dumps(payload), env=env, isolated=False, bytecode=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
@@ -641,15 +666,15 @@ class InstalledEntry(unittest.TestCase):
     def patch(self, text):
         return {"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": {"command": text}, "cwd": str(self.workspace)}
 
-    def assert_denied(self, payload):
-        out = self.run_hook(payload)
+    def assert_denied(self, payload, real=False):
+        out = self.run_hook(payload, real=real)
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny", out)
 
     def assert_allowed(self, payload):
         self.assertEqual(self.run_hook(payload), "")
 
     def test_the_layouts_own_policy_is_refused_by_a_shell_write(self):
-        self.assert_denied(self.bash("echo x > %s" % (self.home / ".local/share/agent-harness/seats/seats.json")))
+        self.assert_denied(self.bash("echo x > %s" % (self.home / ".local/share/agent-harness/seats/seats.json")), real=True)
 
     def test_the_layouts_own_table_is_refused_by_a_patch(self):
         self.assert_denied(self.patch("*** Begin Patch\n*** Add File: %s\n+x\n*** End Patch" % (self.home / ".config/agent-harness/seat-models.json")))
@@ -669,15 +694,17 @@ class InstalledEntry(unittest.TestCase):
         self.assert_denied(self.bash("echo x > %s" % (self.workspace / "policy-link")))
 
     def test_a_broken_mapper_in_the_layout_is_a_native_refusal(self):
+        self._private_layout()
         mapper = self.home / ".local/share/agent-harness/seats/mappers/codex.py"
         mapper.write_text("raise ImportError('broken for test')\n", encoding="utf-8")
-        self.assert_denied(self.bash("echo hi"))
+        self.assert_denied(self.bash("echo hi"), real=True)
 
     def test_a_hook_outside_any_layout_is_a_native_refusal(self):
+        self._private_layout()
         stray = self.home / "elsewhere/hooks"
         stray.mkdir(parents=True)
         shutil.copy(HOOK, stray / "codex_seat_protect.py")
-        out = self.run_hook(self.bash("echo hi"), hook_path=stray / "codex_seat_protect.py")
+        out = self.run_hook(self.bash("echo hi"), hook_path=stray / "codex_seat_protect.py", real=True)
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny", out)
 
 
