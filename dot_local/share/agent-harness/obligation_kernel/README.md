@@ -45,7 +45,7 @@ Owner rows go through one interface, `OwnerSource.verify`. Without `--owner-answ
 
 ## Owner answers (`--owner-answers`)
 
-`evaluate`, `amend` and `chain` take `--owner-answers <file>`. The file is written by `owner-answers` (`dot_local/bin/executable_owner-answers`, personal profile only), which copies fields from T3's store read-only and decides nothing. `owner-answers.ts` is the adapter and the only place that decides. `cli.ts` loads it lazily, only when the flag is passed. Without the flag nothing changes.
+`evaluate`, `amend`, `chain` and `waive` take `--owner-answers <file>`. The file is written by `owner-answers` (`dot_local/bin/executable_owner-answers`, personal profile only), which copies fields from T3's store read-only and decides nothing. `owner-answers.ts` is the adapter and the only place that decides. `cli.ts` loads it lazily, only when the flag is passed. Without the flag nothing changes.
 
 File schema 1, exactly as the intent gives it:
 
@@ -61,6 +61,13 @@ An owner row holds if and only if `choice` is `approve` and one of these is true
 2. **He typed it in chat and Main relayed it.** `ownerMessage` is present, `createdBy` is `user`, `creationSource` is `mobile` or `web`, `createdAt` is after `openedAt` and before `answeredAt`, and the text contains "approve" (any case).
 
 Any other row is unverified, and the kernel reports `missing/owner-unverified`. Also unverified: an answer with `answeredBy` null (a pending-request answer records no actor and never counts, whatever else it carries); a row with a missing, wrong-typed or invalid time (only that row; the file still loads); and a repeated `ref`. Times compare as UTC instants, so `...18.123Z` sorts before `...18.5Z`. A file that is missing, not JSON, not schema 1, or has no `answers` list is a bad input (exit 2, `BAD-INPUT owner-answers-<reason>`). If the adapter cannot be loaded, the command exits 3 `EXECUTION-FAILURE owner-adapter-load`. An agent answer carries no session (0 of 1,200 in the store, 2026-12-16), and `createdBy=user` alone is not enough: 18 agent-written questions carry it with `creationSource=server`.
+
+Waiver answers (verified only when a `(row, head)` binding is supplied) follow stricter rules while preserving ordinary `approve` behavior (including direct mobile/desktop session approval and multiple `approve` cards sharing one `ownerMessage.id`):
+
+- `choice` must be `waive` or `override`.
+- `ownerMessage` must be present (session-only waivers are always unverified) with `createdBy: "user"`, `creationSource` in `mobile|web`, `createdAt` strictly between `openedAt` and `answeredAt`, and its exact `ownerMessage.id` passed via `--owner-message` (card-reference-only lookups fail).
+- `ownerMessage.text` (trimmed outer whitespace, optional single trailing period) must be the exact whole-message command `waive <row> on <head>` or `override <row> on <head>` with case-sensitive `row` and `head` (rejecting extra prose, questions, negations, and extra targets). Optional explicit `row`/`head` fields on the answer row must match when present.
+- Any duplicate `ref` or `ownerMessage.id` across `answers` (including malformed rows) poisons waiver verification for that entry.
 
 The exporter (`owner-answers --store <statev2.sqlite> --out <file> [--since <utc>] [--ref <ref> ...]`) opens the store with `mode=ro` only. Exit 0 written, 1 store unreadable or its tables missing, 64 usage. Each call appends one JSON line to `OWNER_ANSWERS_LOG` (default `~/.local/state/agent-harness/owner-answers.jsonl`): `id`, `utc`, `action`, `duration_ms`, `outcome`, `rows`. Set `OWNER_ANSWERS_LOG` to a scratch path for hand proofs.
 
@@ -82,6 +89,18 @@ Authority (`cli.ts`, `authorizeRuling`), checked from the environment of the cal
 
 `kernel.ts` refuses, with `reason=decision-scope`, any `scope: "decision"` row, delta or ruling that would remove or weaken an `owner` or `standing` row, or reuse one's id. The check runs before the owner check, so a verified owner does not lift it.
 
+## Waivers
+
+A waiver (`Waiver` in `kernel.ts`: `row`, `head`, `reason`, `followup`, `owner_ref`, `author`, `utc`) is a Tier 1 (Michael-only) override pinned to one named row and one commit `head`. `obl waive` requires `--reason` (nonempty) and `--followup` (checked purely by shape in `kernel.ts`: a GitHub issue URL `https://github.com/<owner>/<repo>/issues/<n>` or Plane key `<KEY>-<n>`, with no network call) as separate CLI fields, plus a verified Michael `ownerMessage` named by `--owner-message` inside `--owner-answers`.
+
+Off-limits rails are always refused with `reason=off-limits` in `addWaiver()`/`obl waive` and never waived in `evaluate()`:
+
+- Leaked secret rails (`leaked-secret`, `secret-leak`, `secret`/`secrets` rail patterns)
+- Store corruption (`store-corrupt` / `store_corrupt`)
+- Signed/watched-file immutability rails (`signed-file`, `signed-input`, `signed-mutation`, `in-place-mutation`, `mutate-signed` rail patterns, plus structurally any `observe` row with non-empty `proof.watched` or any `watched-path-changed` item)
+
+During `evaluate()`, a valid waiver holds only that one named `(row, head)` when re-verified against the `owner` source; other rows and other heads remain enforced.
+
 ## Command line
 
 ```
@@ -90,6 +109,7 @@ cli.ts freeze   --contract C.json --sentences S.json
 cli.ts amend    --contract C.json --deltas D.json [--owner-answers A.json]
 cli.ts chain    --contract C.json --digest <freeze sha256> --records R.json [--owner-answers A.json]
 cli.ts ruling add --contract C.json --id <id> --text <text> [--reason <text>] [--ref <ref>] [--out <file>]
+cli.ts waive    --contract C.json --row <row> --head <sha> --reason <text> --followup <ref> [--owner-answers A.json] [--owner-message <id>] [--out <file>]
 cli.ts store init                  # first install only: creates the open-item store
 cli.ts store append < event.json   # one workflow transition on stdin
 cli.ts open --json                 # lists open items from the store
@@ -97,6 +117,8 @@ cli.ts render-context --intent I.md [--intent-label <text>] [--rulings R.json] [
 ```
 
 `ruling add` rewrites the contract in place (or to `--out`) with the new ruling appended. It exits 0 with `ACCEPTED ruling=<id> digest=<sha>`, 1 with `REFUSED ruling=<id> reason=<reason>` (not authorized, decision-scope, duplicate-ruling, untyped-rewrite), or 2 for bad input. Every call writes one `obl.jsonl` row with `cmd: "ruling"`.
+
+`waive` rewrites the contract in place (or to `--out`) with the new waiver appended. It exits 0 with `ACCEPTED waive row=<row> head=<head> digest=<sha>`, 1 with `REFUSED waive row=<row> reason=<reason>` (`not-owner`, `off-limits`, `bad-followup`, `duplicate-waiver`, `untyped-rewrite`), or 2 for bad input. Every call writes one `obl.jsonl` row with `cmd: "waive"`.
 
 ## Context renderer (`render-context`)
 
