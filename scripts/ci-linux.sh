@@ -4,7 +4,7 @@
 # discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the timing-bound kgate tests of tests/kgate/timing-bound.txt, which only run
 # with CI_OLD_SUITE=1, each in a process of their own after it).
 #
-# Both workflow shards continue after their workflow shard to alternate the ordinary Linux pool suites; leg 1 also runs Node/Bun, special parts, held tests and one-off checks.
+# Both workflow shards continue after their workflow shard to alternate the remaining ordinary Linux pool suites; leg 1 also runs Node/Bun, special parts, held tests and one-off checks, while leg 3 (`CI_POOL_SHARD=3/3`) runs its assigned whole ordinary suites with no workflow shard.
 # The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
 # agent-scratch, zshenv and agent-docker tests), node, and python3 (3.14). tests/omarchy-remote-unlock also
 # needs sshd (openssh-server) and skips without it; tests/le-verify-clean needs bwrap (bubblewrap) and skips without it. CI installs chezmoi and the
@@ -12,14 +12,20 @@
 #
 # Usage: scripts/ci-linux.sh   (from any directory; it cd's to the repo root). Exit 1 if any step fails.
 set -eu
-# The shard names and the marker file (set only by ci.yml's matrix and its Linux checks step) stay in this shell, unexported: only the two ci-par calls below
+# The shard names and the marker file (set only by ci.yml's matrix/pool jobs and their Linux checks steps) stay in this shell, unexported: only the two ci-par calls below
 # see them, each for that one call. The marker file is the leg's artifact clock record (AGENT-323): only the shard call gets it.
 ci_shard=${CI_WORKFLOW_SHARD:-}
 ci_shard_file=${CI_WORKFLOW_SHARD_FILE:-}
+ci_pool_shard=${CI_POOL_SHARD:-}
 ci_leg_start_file=${CI_LEG_START_FILE:-}
 ci_marker_file=${CI_MARKER_FILE:-}
 ci_pool_evidence_file=${CI_POOL_EVIDENCE_FILE:-}
-unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_LEG_START_FILE CI_MARKER_FILE CI_POOL_EVIDENCE_FILE
+unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_POOL_SHARD CI_LEG_START_FILE CI_MARKER_FILE CI_POOL_EVIDENCE_FILE
+
+is_secondary_pool=0
+if [ "$ci_pool_shard" = 2/3 ] || [ "$ci_pool_shard" = 3/3 ]; then
+  is_secondary_pool=1
+fi
 
 cd "$(dirname "$0")/.."
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
@@ -70,7 +76,7 @@ fi
 
 # bun is kept in the same cache folder as the Pi SDK, in a folder named for its pinned version and the machine, and reused: a run with the cache skips the 99 MB
 # download, the checksum and the unzip (about 2 CPU seconds). bun_cache is empty when there is no cache folder or bun is already on PATH.
-if [ "${ci_shard:-}" != 2/2 ]; then
+if [ "$is_secondary_pool" -eq 0 ]; then
   bun_cache=
   if ! command -v bun >/dev/null 2>&1; then
     bun_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-bun.XXXXXX")   # filled by node_tests below, in the background
@@ -98,7 +104,7 @@ pi_sdk_version=1.6.0
 # The installed prefix is kept between runs where a cache folder lasts (a kgate pod's HOME/.cache; GitHub's actions/cache step restores the same folder),
 # in a folder named for the SDK version and node's version, so a bump of either installs fresh. A reused prefix is only read by the tests. A run with no
 # cache hit installs into a throwaway prefix (sdk_dir, removed at the end) and then copies it to the cache folder, by a rename, so no run sees half a copy.
-if [ "${ci_shard:-}" != 2/2 ]; then
+if [ "$is_secondary_pool" -eq 0 ]; then
   sdk_cache=
   if [ -n "${XDG_CACHE_HOME:-${HOME:-}}" ]; then
     sdk_cache="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles-ci/pi-sdk-$pi_sdk_version-node$(node --version)"
@@ -241,7 +247,7 @@ if [ -n "$ci_shard" ]; then
   scripts/warm-chromium.sh &
   warm_pid=$!
 fi
-if [ "${ci_shard:-}" != 2/2 ]; then
+if [ "$is_secondary_pool" -eq 0 ]; then
   node_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node.XXXXXX")
   node_started=$(date +%s)
   node_tests >"$node_log" 2>&1 &
@@ -256,7 +262,7 @@ if [ "${ci_shard:-}" != 2/2 ]; then
   fi
 fi
 wait "$warm_pid"
-if [ "${ci_shard:-}" != 2/2 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
+if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
@@ -277,7 +283,7 @@ else
 fi
 
 status=0
-if [ "${ci_shard:-}" != 2/2 ]; then
+if [ "${is_secondary_pool:-0}" -eq 0 ]; then
   # The timing-waits ratchet: a test file may not gain a wait that depends on the clock, and when it loses one its entry in scripts/lint-timing-waits.baseline is lowered.
   # It runs beside the pool (about a second) and ci_wait below reports its failure like a suite's.
   lint_log=$logs/lint-timing-waits.log
@@ -290,7 +296,7 @@ fi
 # suites and the run does not end with a tail of a few of them alone. pi-mcp-lazy's lifecycle tests move the stand-in's idle clock themselves and
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
-if [ -n "${ci_shard:-}" ]; then export CI_WORKFLOW_SHARD="${ci_shard:-}" CI_WORKFLOW_SHARD_FILE="${ci_shard_file:-}" CI_LEG_START_FILE="${ci_leg_start_file:-}" CI_POOL_EVIDENCE_FILE="${ci_pool_evidence_file:-}"; fi
+if [ -n "${ci_shard:-}" ] || [ -n "${ci_pool_shard:-}" ]; then export CI_WORKFLOW_SHARD="${ci_shard:-}" CI_WORKFLOW_SHARD_FILE="${ci_shard_file:-}" CI_POOL_SHARD="${ci_pool_shard:-}" CI_LEG_START_FILE="${ci_leg_start_file:-}" CI_POOL_EVIDENCE_FILE="${ci_pool_evidence_file:-}"; fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -445,8 +451,8 @@ python3 scripts/ci-par.py \
   tests/omarchy-remote-unlock \
   tests/reading-review \
   tests/reviewing-prs || status=1
-unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_LEG_START_FILE CI_POOL_EVIDENCE_FILE
-if [ "${ci_shard:-}" = 2/2 ]; then exit "$status"; fi
+unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_POOL_SHARD CI_LEG_START_FILE CI_POOL_EVIDENCE_FILE
+if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today every line of it is a pruned test,
 # which is defined (and held out of the shards) only with CI_OLD_SUITE=1; with none held this block starts nothing. They run here, after the pool, each in a process of their

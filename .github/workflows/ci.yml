@@ -514,6 +514,7 @@ jobs:
         env:
           CI_WORKFLOW_SHARD: ${{ matrix.shard }}/2
           CI_WORKFLOW_SHARD_FILE: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
+          CI_POOL_SHARD: ${{ matrix.shard }}/3
           CI_POOL_EVIDENCE_FILE: ${{ runner.temp }}/pool-shard-${{ matrix.shard }}.json
           CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
           CI_MARKER_FILE: ${{ runner.temp }}/marker.json
@@ -605,21 +606,62 @@ jobs:
           path: ${{ runner.temp }}/pool-shard-${{ matrix.shard }}.json
           if-no-files-found: error
 
-  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless both legs of job `tests` succeeded, the two shards of
-  # tests/t3-workflows ran every test once with the seven known skips and span < 120 s across both runners, and both legs' Linux pool evidence reconciles
-  # fail-closed against the shared manifest (logs assignments, outcomes, setup, waits, pool and leg times). The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the
-  # same pinned Python 3.14 as the tests. On a pull request it is skipped and named `suite-time-budget (main and manual runs)`. Branch protection requires
-  # only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires this check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts
-  # and dot_local/share/agent-harness/hooks/pr_plane_key.py).
+  # Third standard Ubuntu runner (full runs only): runs pool leg 3 of 3 beside `tests` after `plan`, with equivalent prerequisites and isolation.
+  tests-pool-3:
+    name: ${{ github.event_name == 'pull_request' && 'tests-pool-3 (main and manual runs)' || 'tests-pool-3' }}
+    runs-on: ubuntu-latest
+    needs: [plan]
+    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.plan.outputs.run == '' }}
+    steps:
+      - name: Record the leg start (monotonic seconds)
+        run: python3 -c 'import time; print(repr(time.monotonic()))' > "$RUNNER_TEMP/leg-start-mono"
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Install chezmoi (render test uses it)
+        run: |
+          set -euo pipefail
+          scripts/ci-install-tool.sh chezmoi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/chezmoi" --version
+      - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
+        run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
+      - name: "Linux checks: scripts/ci-linux.sh (pool leg 3 of 3 via scripts/ci-par.py)"
+        env:
+          CI_POOL_SHARD: 3/3
+          CI_POOL_EVIDENCE_FILE: ${{ runner.temp }}/pool-shard-3.json
+          CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
+        run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
+      - name: "Keep the pool evidence (artifact pool-shard-3-attempt-<attempt>)"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pool-shard-3-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pool-shard-3.json
+          if-no-files-found: error
+
+  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless both `tests` and `tests-pool-3` succeeded, the two shards of
+  # tests/t3-workflows ran every test once with the seven known skips and span < 120 s across both runners, and all three legs' Linux pool evidence reconciles
+  # fail-closed against the shared manifest (logs assignments, outcomes, setup, waits, pool, leg and suite times, plus Actions job/queue/runner minutes).
+  # The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the same pinned Python 3.14 as the tests. On a pull request it is skipped and named
+  # `suite-time-budget (main and manual runs)`. Branch protection requires only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires
+  # this check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts and dot_local/share/agent-harness/hooks/pr_plane_key.py).
   # The way back: delete this job, drop both names from those two readers, or `git revert` the merge commit.
   suite-time-budget:
     name: ${{ github.event_name == 'pull_request' && 'suite-time-budget (main and manual runs)' || 'ci-time-budget' }}
     runs-on: ubuntu-latest
-    needs: tests
-    if: ${{ !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'failure') }}
+    needs: [tests, tests-pool-3]
+    if: ${{ !cancelled() && (needs.tests.result == 'success' || needs.tests.result == 'failure' || needs.tests-pool-3.result == 'success' || needs.tests-pool-3.result == 'failure') }}
     timeout-minutes: 5
     permissions:
-      actions: read # to download the two shards' evidence artifacts
+      actions: read # to download the shards' evidence artifacts and run jobs/artifacts metadata
       contents: read
     steps:
       - uses: actions/checkout@v6
@@ -629,29 +671,36 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - name: "Download the two shards' evidence and this run's artifact listing (this run and attempt; a missing file fails the budget)"
+      - name: "Download the shards' evidence and this run's artifact and job listings (this run and attempt; a missing file fails the budget)"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p "$RUNNER_TEMP/ev/1" "$RUNNER_TEMP/ev/2"
+          mkdir -p "$RUNNER_TEMP/ev/1" "$RUNNER_TEMP/ev/2" "$RUNNER_TEMP/ev/3"
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-3-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/3" || true
           # The listing gives each marker artifact's id, expiry, created_at and run: one JSON object a line. It moves into place only when every page was read,
           # so a failed or partial listing leaves no file, and the budget fails closed. `|| true` keeps this step going so the budget can say why.
           rm -f "$RUNNER_TEMP/ev/artifacts.jsonl" "$RUNNER_TEMP/ev/artifacts.jsonl.tmp"
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | tojson' > "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" \
             && mv "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" "$RUNNER_TEMP/ev/artifacts.jsonl" || true
-      - name: "ci-time-budget: tests/t3-workflows under 120 s and both pool legs reconciled (blocking on cartwmic/dotfiles)"
+          rm -f "$RUNNER_TEMP/ev/jobs.jsonl" "$RUNNER_TEMP/ev/jobs.jsonl.tmp"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | tojson' > "$RUNNER_TEMP/ev/jobs.jsonl.tmp" \
+            && mv "$RUNNER_TEMP/ev/jobs.jsonl.tmp" "$RUNNER_TEMP/ev/jobs.jsonl" || true
+      - name: "ci-time-budget: tests/t3-workflows under 120 s and all three pool legs reconciled (blocking on cartwmic/dotfiles)"
         env:
           CI_RECONCILE_SHARDS: "1"
           TESTS_RESULT: ${{ needs.tests.result }}
+          TESTS_POOL_3_RESULT: ${{ needs.tests-pool-3.result }}
           CI_SHARD_EVIDENCE_1: ${{ runner.temp }}/ev/1/workflow-shard-1.json
           CI_SHARD_EVIDENCE_2: ${{ runner.temp }}/ev/2/workflow-shard-2.json
           CI_POOL_EVIDENCE_1: ${{ runner.temp }}/ev/1/pool-shard-1.json
           CI_POOL_EVIDENCE_2: ${{ runner.temp }}/ev/2/pool-shard-2.json
+          CI_POOL_EVIDENCE_3: ${{ runner.temp }}/ev/3/pool-shard-3.json
           CI_ARTIFACTS_FILE: ${{ runner.temp }}/ev/artifacts.jsonl
+          CI_JOBS_FILE: ${{ runner.temp }}/ev/jobs.jsonl
         run: python3 scripts/ci-par.py
 
   # Its own job, so a pin problem never stops `tests` from running and reporting on its own merits.
