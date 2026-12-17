@@ -870,19 +870,19 @@ def _validate_pool_manifest(m1, m2):
         raise ShardFail("pool manifests are missing, malformed, or differ between legs")
     want_ord_1, want_ord_2 = split_ordinary_specs(m1["ordinary"])
     per_test = m1["per_test"]
-    if type(per_test) is not list or len(set(per_test)) != len(per_test) or any(type(d) is not str or not d for d in per_test):
+    if type(per_test) is not list or any(type(d) is not str or not d for d in per_test):
         raise ShardFail("pool manifest per_test list is malformed")
     split = m1["split"]
     if (type(split) is not list or any(type(item) is not list or len(item) != 2 or type(item[0]) is not int or item[0] < 1
                                        or type(item[1]) is not str or not item[1] for item in split)):
         raise ShardFail("pool manifest split list is malformed")
-    split_specs = [item[1] for item in split]
-    if len(set(split_specs)) != len(split_specs):
-        raise ShardFail("pool manifest split list has duplicate specs")
     shards = m1["shards"]
     if shards is not None and (type(shards) is not list or len(shards) != 2 or type(shards[0]) is not int or shards[0] < 1
                               or type(shards[1]) is not str or not shards[1]):
         raise ShardFail("pool manifest shards entry is malformed")
+    specs = m1["ordinary"] + per_test + [spec for _, spec in split] + ([shards[1]] if shards else [])
+    if len(set(specs)) != len(specs):
+        raise ShardFail("pool manifest assigns a suite more than once")
     return want_ord_1, want_ord_2, per_test, split, shards
 
 
@@ -916,7 +916,7 @@ def _validate_ordinary_leg(n, pev, want_ord):
         raise ShardFail(f"pool shard {n} ordinary_results is missing or malformed")
     for r in ord_res:
         if (type(r) is not dict or type(r.get("suite")) is not str or not r["suite"] or type(r.get("rc")) is not int
-                or type(r.get("ran")) is not int or type(r.get("skipped")) is not int or r["skipped"] < 0
+                or type(r.get("ran")) is not int or type(r.get("skipped")) is not int or not 0 <= r["skipped"] <= r["ran"]
                 or not _is_finite_num(r.get("seconds")) or r["seconds"] < 0):
             raise ShardFail(f"pool shard {n} has a malformed ordinary result record")
         if r["rc"] != 0:
@@ -948,17 +948,17 @@ def _validate_special_leg1(pev1, per_test, split, shards):
         kind, group, expected_ran, parts = sp.get("kind"), sp.get("group"), sp.get("expected_ran"), sp.get("parts")
         if (kind not in ("per_test", "split", "shards") or type(group) is not str or not group
                 or type(expected_ran) is not int or expected_ran < 1
-                or type(parts) is not list or not parts or len(set(parts)) != len(parts) or any(type(p) is not str or not p for p in parts)):
+                or type(parts) is not list or not parts or any(type(p) is not str or not p for p in parts) or len(set(parts)) != len(parts)):
             raise ShardFail("pool shard 1 has a malformed special group assignment")
         if (kind, group) in by_assigned:
             raise ShardFail(f"pool shard 1 has duplicate special assignment {kind}:{group}")
-        if kind == "split" and group in split_counts:
-            want_parts_n = min(split_counts[group], expected_ran)
-            if parts != [f"{group} [part {k + 1} of {want_parts_n}]" for k in range(want_parts_n)]:
-                raise ShardFail(f"pool shard 1 split parts for {group} do not match --split {split_counts[group]}")
-        elif kind == "shards" and shards is not None:
-            if len(parts) > shards[0] or any(not p.startswith(f"{group} [part ") for p in parts):
-                raise ShardFail(f"pool shard 1 shard parts for {group} do not match --shards {shards[0]}")
+        if (kind == "split" and group in split_counts) or (kind == "shards" and shards is not None):
+            count = split_counts[group] if kind == "split" else shards[0]
+            active = min(count, expected_ran)
+            # Both runners omit empty parts, but only --split renumbers the denominator.
+            total = active if kind == "split" else count
+            if len(parts) != active or any(p != f"{group} [part {i} of {total}]" for i, p in enumerate(parts, 1)):
+                raise ShardFail(f"pool shard 1 parts for {group} do not match --{kind} {count}")
         elif kind == "per_test" and len(parts) != expected_ran:
             raise ShardFail(f"pool shard 1 per_test parts for {group} do not match expected count {expected_ran}")
         by_assigned[(kind, group)] = sp
@@ -975,7 +975,7 @@ def _validate_special_leg1(pev1, per_test, split, shards):
     for r in sp_res:
         if (type(r) is not dict or r.get("kind") not in ("per_test", "split", "shards") or type(r.get("group")) is not str
                 or not r["group"] or type(r.get("name")) is not str or not r["name"] or type(r.get("rc")) is not int
-                or type(r.get("ran")) is not int or type(r.get("skipped")) is not int or r["skipped"] < 0
+                or type(r.get("ran")) is not int or type(r.get("skipped")) is not int or not 0 <= r["skipped"] <= r["ran"]
                 or not _is_finite_num(r.get("seconds")) or r["seconds"] < 0):
             raise ShardFail("pool shard 1 has a malformed special result record")
         if r["rc"] != 0:
@@ -988,13 +988,16 @@ def _validate_special_leg1(pev1, per_test, split, shards):
         res_by_group.setdefault(key, []).append(r)
     for key, sp in by_assigned.items():
         group_res = res_by_group.get(key, [])
-        got_parts = [r["name"] for r in group_res]
-        if len(set(got_parts)) != len(got_parts):
+        runs = {r["name"]: r["ran"] for r in group_res}
+        if len(runs) != len(group_res):
             raise ShardFail(f"pool shard 1 has duplicate special part results for {key[0]}:{key[1]}")
-        if set(got_parts) != set(sp["parts"]):
+        if runs.keys() != set(sp["parts"]):
             raise ShardFail(f"pool shard 1 special parts for {key[0]}:{key[1]} do not match assigned parts")
-        if sum(r["ran"] for r in group_res) != sp["expected_ran"]:
-            raise ShardFail(f"pool shard 1 ran {sum(r['ran'] for r in group_res)} tests for {key[0]}:{key[1]}, expected {sp['expected_ran']}")
+        base, extra = divmod(sp["expected_ran"], len(sp["parts"]))
+        for i, name in enumerate(sp["parts"]):
+            expected = base + (i < extra)
+            if runs[name] != expected:
+                raise ShardFail(f"pool shard 1 ran {runs[name]} tests for {name}, expected {expected}")
     return assigned_sp
 
 

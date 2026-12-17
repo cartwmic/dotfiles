@@ -503,6 +503,7 @@ class ReconcilePoolPureTest(unittest.TestCase):
             ("inconsistent pool_seconds", lambda e, p, w: p[1].__setitem__("pool_seconds", 29.0)),
             ("inconsistent leg_seconds", lambda e, p, w: p[1].__setitem__("leg_seconds", 80.0)),
             ("manifest mismatch", lambda e, p, w: p[2]["manifest"]["ordinary"].append("tests/z")),
+            ("invalid part name", lambda e, p, w: p[1]["assigned_special"][0]["parts"].append([])),
             ("wrong parity assigned", lambda e, p, w: p[1].__setitem__("assigned_ordinary", ["tests/a", "tests/b"])),
             ("omitted ordinary result", lambda e, p, w: p[2]["ordinary_results"].pop()),
             ("duplicate ordinary result", lambda e, p, w: p[1]["ordinary_results"].append(dict(p[1]["ordinary_results"][0]))),
@@ -520,6 +521,58 @@ class ReconcilePoolPureTest(unittest.TestCase):
         for label, fn in faults:
             with self.subTest(label=label):
                 mutate(fn)
+
+    def test_empty_parts_are_omitted_and_results_can_arrive_out_of_order(self):
+        mod = load_runner()
+        env, legs, workflow = _sample_pool_inputs()
+        first = legs[1]
+        first["special_results"] = first["special_results"][:2]
+        for group in first["assigned_special"][1:]:
+            denominator = 1 if group["kind"] == "split" else 2
+            name = f"{group['group']} [part 1 of {denominator}]"
+            group.update(expected_ran=1, parts=[name])
+            first["special_results"].append(dict(kind=group["kind"], group=group["group"], name=name,
+                                                 rc=0, ran=1, skipped=1, seconds=0.2))
+        first["special_results"].reverse()
+        summary = mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
+        self.assertIn("pool 33 ran, 5 skipped", summary)
+
+    def test_matching_assignment_and_results_cannot_override_the_manifest(self):
+        mod = load_runner()
+        for fault in ("out-of-range part", "folded part", "wrong distribution", "invalid per-test spec", "ordinary and special"):
+            with self.subTest(fault=fault):
+                env, legs, workflow = _sample_pool_inputs()
+                first = legs[1]
+                parts = first["assigned_special"][-1]["parts"]
+                results = first["special_results"]
+                if fault == "out-of-range part":
+                    parts[-1] = results[-1]["name"] = "tests/kg [part 7 of 2]"
+                elif fault == "folded part":
+                    parts.pop()
+                    removed = results.pop()
+                    results[-1]["ran"] += removed["ran"]
+                    results[-1]["skipped"] += removed["skipped"]
+                elif fault == "wrong distribution":
+                    results[-2]["ran"], results[-1]["ran"] = 4, 1
+                elif fault == "invalid per-test spec":
+                    for leg in legs.values():
+                        leg["manifest"]["per_test"].append([])
+                else:
+                    for leg in legs.values():
+                        leg["manifest"]["ordinary"][0] = "tests/kg"
+                    first["assigned_ordinary"][0] = first["ordinary_results"][0]["suite"] = "tests/kg"
+                with self.assertRaises(mod.ShardFail):
+                    mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
+
+    def test_skips_cannot_exceed_runs_in_any_pool_result(self):
+        mod = load_runner()
+        for leg, field in ((1, "ordinary_results"), (2, "ordinary_results"), (1, "special_results")):
+            with self.subTest(leg=leg, field=field):
+                env, legs, workflow = _sample_pool_inputs()
+                result = legs[leg][field][0]
+                result["skipped"] = result["ran"] + 1
+                with self.assertRaises(mod.ShardFail):
+                    mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
 
     def test_describe_pool_and_failed_pool_items_never_raise_on_partial_or_malformed(self):
         mod = load_runner()
