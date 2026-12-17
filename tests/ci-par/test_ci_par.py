@@ -1384,6 +1384,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_DFL),
         )
         try:
             ready = proc.stdout.readline().strip()
@@ -1560,6 +1561,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    preexec_fn=lambda s=sig: signal.signal(s, signal.SIG_DFL),
                 )
                 try:
                     line = ""
