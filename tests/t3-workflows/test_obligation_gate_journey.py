@@ -22,9 +22,11 @@ the fail-closed input checks and the mode check. Each call appends one row to a 
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -41,8 +43,8 @@ const modeFile = path.join(process.env.HOME, '.config', 'agent-harness', 'obliga
 const setMode = (m) => { if (m === null) fs.rmSync(modeFile, { force: true }); else fs.writeFileSync(modeFile, m); };
 const oblWith = (body) => { const f = path.join(tmpRoot, 'obl-' + Math.random().toString(36).slice(2)); fs.writeFileSync(f, '#!/bin/sh\n' + body + '\n', { mode: 0o755 }); return f; };
 const JPR = 'https://github.com/cartwmic/scratch/pull/7';
-const jRepo = newRepo();  // origin cartwmic/scratch: the PR's repo, so the personal bar
-const gate = async () => (await runAsync('merge-gate', { project: '/tmp', projectPath: jRepo, prUrl: JPR, changeRecord: writeRecord() })).result;
+let _jRepo;  // origin cartwmic/scratch: the PR's repo, so the personal bar (lazy: scenarios that skip gate() need no repo)
+const gate = async () => (await runAsync('merge-gate', { project: '/tmp', projectPath: (_jRepo ??= newRepo()), prUrl: JPR, changeRecord: writeRecord() })).result;
 const oblGateRows = () => logRows().filter((r) => r.action === 'obligations');
 const oblLog = path.join(tmpRoot, 'obl.jsonl');
 process.env.OBL_LOG = oblLog;
@@ -170,24 +172,41 @@ def proof_receipt(tmp, cmd, skip_parser="unittest-counted"):
     return out.returncode == 0, json.loads(line[len("OBL-RECEIPT "):])
 
 
+_GIT_SEED = None
+
+
+def _git_seed():
+    """Create a process-local immutable two-commit Git seed once and return (repo, base, head, tree)."""
+    global _GIT_SEED
+    if _GIT_SEED is None:
+        base_dir = Path(tempfile.mkdtemp(prefix="obl-gate-git-seed-"))
+        atexit.register(shutil.rmtree, base_dir, True)
+        repo = base_dir / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        git(repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+        base = git(repo, "rev-parse", "HEAD")
+        (repo / "dot_t3" / "workflows").mkdir(parents=True)
+        (repo / "dot_t3" / "workflows" / "sample.ts").write_text("change\n")
+        git(repo, "add", "dot_t3/workflows/sample.ts")
+        git(repo, "commit", "-q", "-m", "change")
+        head = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        _GIT_SEED = (repo, base, head, tree)
+    return _GIT_SEED
+
+
 class ChainFixture(unittest.TestCase):
-    # A scratch PR head in a real git repo, its suite receipts and pair, and a scratch store and bin dir. No tests here.
+    # A scratch PR head in a private copy of the immutable git seed, optional suite receipts/pair, and a scratch store and bin dir. No tests here.
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
+        seed_repo, self.base, self.head, self.tree = _git_seed()
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q")
-        git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
-        git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
-        self.base = git(self.repo, "rev-parse", "HEAD")
-        (self.repo / "dot_t3" / "workflows").mkdir(parents=True)
-        (self.repo / "dot_t3" / "workflows" / "sample.ts").write_text("change\n")
-        git(self.repo, "add", "dot_t3/workflows/sample.ts")
-        git(self.repo, "commit", "-q", "-m", "change")
-        self.head = git(self.repo, "rev-parse", "HEAD")
-        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        shutil.copytree(seed_repo, self.repo)
         self.state = self.tmp / "state"
+        (self.state / "agent-ops").mkdir(parents=True, exist_ok=True)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         # The same Python that runs this test, so the exporter's imports (sqlite3) match on every host (the suite host failed on `python3` in the shebang).
@@ -201,7 +220,7 @@ class ChainFixture(unittest.TestCase):
         (self.home / ".config" / "agent-harness" / "obligations-mode").write_text("enforce\n")
         self.store = self.tmp / "statev2.sqlite"
         self.set_store(session="mobile")
-        self.suite(SUITE_CMD)
+        self.pair_key = None
 
     def tearDown(self):
         self._td.cleanup()
@@ -270,6 +289,8 @@ class ChainFixture(unittest.TestCase):
         if suite_proof is not None:
             rec["suiteProof"] = suite_proof
         elif suite:
+            if self.pair_key is None:
+                raise AssertionError("suite=True requires self.suite(...) first")
             rec["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
         if extra:
             rec.update(extra)
@@ -320,9 +341,9 @@ class RulingJourney(ChainFixture):
         env["T3CODE_THREAD_ID"] = MAIN_THREAD
         return env
 
-    def contract(self, name):
+    def contract(self, name, *, suite=False):
         out = self.tmp / ("out-" + name)
-        rec = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(self.record()),
+        rec = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(self.record(suite=suite)),
                               "--pr-head", self.head, "--out", str(out), "--repo", str(self.repo)], capture_output=True, text=True, env=self.env())
         self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
         return out
@@ -339,7 +360,8 @@ class RulingJourney(ChainFixture):
         return [json.loads(line) for line in (self.tmp / "obl.jsonl").read_text().splitlines() if line.strip()]
 
     def test_main_thread_adds_ruling_and_contract_still_holds(self):
-        out = self.contract("main")
+        self.suite(SUITE_CMD)
+        out = self.contract("main", suite=True)
         contract = out / "contract.json"
         self.assertEqual(json.loads(contract.read_text())["rulings"], [])
         added = self.ruling(contract, self.main_env(), "--id", "R1", "--text", "The revert is final.")
@@ -453,7 +475,7 @@ class RulingJourney(ChainFixture):
         self.assertEqual(json.loads(contract.read_text())["rulings"], [None])
 
     def test_record_carries_valid_rulings_and_refuses_bad_ones(self):
-        base = json.loads(self.record().read_text())
+        base = json.loads(self.record(suite=False).read_text())
         text = "The #6299 revert is final."
         good = {"id": "R6", "text": text, "text_sha256": hashlib.sha256(text.encode()).hexdigest(), "scope": "decision",
                 "by": "main:" + MAIN_THREAD, "created_at": "2026-12-16T10:00:00.000Z"}
@@ -482,6 +504,7 @@ class RulingJourney(ChainFixture):
 
 class RealChain(ChainFixture):
     def test_real_chain_holds(self):
+        self.suite(SUITE_CMD)
         obl = self.chain(self.record())
         self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
         self.assertIn("VERDICT holds", obl.stdout)
@@ -492,7 +515,14 @@ class RealChain(ChainFixture):
         self.assertEqual([(r["cmd"], r["verdict"]) for r in rows], [("evaluate", "holds")])
 
     def test_no_suite_receipt_blocks(self):
-        self.assert_blocked(self.chain(self.record(suite=False)), "missing/no-evidence")
+        self.assertFalse((self.state / "agent-ops" / "suite-pairs").exists())
+        self.assertFalse((self.state / "agent-ops" / "suite-receipts").exists())
+        self.assert_blocked(self.chain(self.record(suite=False), out_name="out-absent"), "missing/no-evidence")
+        self.assertEqual(self.record_rows()[-1]["rows"][0], {"row": "suite", "cause": "no-suite-proof"})
+        self.suite(SUITE_CMD)
+        self.assertTrue((self.state / "agent-ops" / "suite-pairs" / f"{self.pair_key}.json").is_file())
+        self.assert_blocked(self.chain(self.record(suite=False), out_name="out-unclaimed"), "missing/no-evidence")
+        self.assertEqual(self.record_rows()[-1]["rows"][0], {"row": "suite", "cause": "no-suite-proof"})
 
     def test_bare_ok_workflow_receipt_blocks(self):
         ok, _ = proof_receipt(self.tmp, BARE_OK_CMD)
@@ -501,19 +531,23 @@ class RealChain(ChainFixture):
         self.assert_blocked(self.chain(self.record()), "missing/no-evidence")
 
     def test_judge_with_diffcut_true_blocks(self):
+        self.suite(SUITE_CMD)
         self.assert_blocked(self.chain(self.record(diff_cut=True)), "truncated")
 
     def test_agent_answered_card_without_session_blocks(self):
+        self.suite(SUITE_CMD)
         self.set_store(session=None)
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
 
     def test_owner_relay_from_mobile_holds(self):
+        self.suite(SUITE_CMD)
         self.set_store(session=None, message="m2")
         obl = self.chain(self.record())
         self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
         self.assertIn("VERDICT holds", obl.stdout)
 
     def test_server_relay_blocks(self):
+        self.suite(SUITE_CMD)
         self.set_store(session=None, message="m1")
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
 
@@ -615,6 +649,7 @@ class RealChain(ChainFixture):
             self.assertNotIn("suite", [r["id"] for r in contract["rows"]])
 
     def test_rebase_requires_fresh_suite_receipt(self):
+        self.suite(SUITE_CMD)
         old_pair = self.pair_key
         self.commit_on(self.base, {"other.txt": "upstream\n"}, "upstream main")
         new_base = self.head
@@ -654,6 +689,8 @@ class MergeGateReal(ChainFixture):
         if project:
             over["worktreePath"] = str(self.repo)
         if suite:
+            if self.pair_key is None:
+                raise AssertionError("suite=True requires self.suite(...) first")
             over["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
         over.update(extra or {})
         if inherit:
@@ -705,14 +742,17 @@ class MergeGateReal(ChainFixture):
             os.environ.pop("HARNESS_HEAD", None)
 
     def test_merge_gate_merges_a_holding_real_chain(self):
+        self.suite(SUITE_CMD)
         self.run_gate(suite=True)
 
     def test_merge_gate_holds_an_inherited_record_adopt(self):
         # The owner card is on the ancestor (run wf-prior-1), not on this record. The walk must reach it from the real folder.
+        self.suite(SUITE_CMD)
         self.set_store(run="wf-prior-1")
         self.run_gate(suite=True, inherit=True)
 
     def test_merge_gate_blocks_on_no_suite_receipt(self):
+        self.suite(SUITE_CMD)
         self.run_gate(suite=False, plane="refused the merge (obligations-unproven)", blocked_by="obligations-unproven")
 
     def test_merge_gate_blocks_on_a_bare_ok_receipt(self):
@@ -720,13 +760,16 @@ class MergeGateReal(ChainFixture):
         self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
 
     def test_merge_gate_blocks_a_judge_with_diffcut_true(self):
+        self.suite(SUITE_CMD)
         self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], diff_cut=True, blocked_by="obligations-unproven")
 
     def test_merge_gate_blocks_an_agent_answered_card(self):
+        self.suite(SUITE_CMD)
         self.set_store(session=None)
         self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
 
     def test_merge_gate_blocks_a_server_relay(self):
+        self.suite(SUITE_CMD)
         self.set_store(session=None, message="m1")
         self.run_gate(suite=True, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven")
 
@@ -735,6 +778,7 @@ class MergeGateReal(ChainFixture):
 
     def test_report_mode_continues_past_record_exit_1(self):
         # A plan approval past the round cap: record.ts exits 1 (plan-rounds-over-cap). merge-gate's own checks pass the record.
+        self.suite(SUITE_CMD)
         con = sqlite3.connect(self.store)
         con.execute("INSERT INTO workflow_steps VALUES (?, ?, 'ask', '2026-12-16T10:00:00.000Z', ?)",
                     (GATE_RUN, f"approve-plan-o{PLAN_ROUNDS}", json.dumps({"choice": "approve", "answeredAt": "2026-12-16T10:05:00.000Z", "answeredBy": "Michael", "answeredBySession": "s1"})))
@@ -744,17 +788,17 @@ class MergeGateReal(ChainFixture):
 
     def test_report_mode_continues_past_record_exit_2(self):
         # The suite key is not a digest: record.ts exits 2 (bad-suite-key). Report mode continues; the gate logs the refusal.
-        self.run_gate(suite=True, mode="report\n", merged=True, rows=[["gate", "record-refused"]], extra={"suiteProof": {"outcome": "pass", "key": "not-a-sha"}})
+        self.run_gate(suite=False, mode="report\n", merged=True, rows=[["gate", "record-refused"]], extra={"suiteProof": {"outcome": "pass", "key": "not-a-sha"}})
 
     def test_missing_mode_file_blocks_with_a_gate_row(self):
-        self.run_gate(suite=True, mode=None, merged=False, rows=[["gate", "mode-invalid"]])
+        self.run_gate(suite=False, mode=None, merged=False, rows=[["gate", "mode-invalid"]])
 
     def test_missing_obl_is_an_execution_failure_with_a_gate_row(self):
-        self.run_gate(suite=True, obl=str(self.tmp / "no-such-obl"), merged=False, rows=[["gate", "exec-failure"]])
+        self.run_gate(suite=False, obl=str(self.tmp / "no-such-obl"), merged=False, rows=[["gate", "exec-failure"]])
 
     def test_missing_record_ts_blocks_in_report_with_a_gate_row(self):
         # record.ts is not there: node exits 1 with no BLOCKED/BAD-INPUT/FAILED line. That is an execution failure, which blocks in report too.
-        self.run_gate(suite=True, mode="report\n", record=str(self.tmp / "no-such-record.ts"), merged=False,
+        self.run_gate(suite=False, mode="report\n", record=str(self.tmp / "no-such-record.ts"), merged=False,
                       rows=[["gate", "exec-failure"]], blocked_by="obligations-record-exec-failure")
 
     def test_obl_launcher_without_its_cli_blocks_in_report_with_one_gate_row(self):
@@ -762,12 +806,13 @@ class MergeGateReal(ChainFixture):
         launcher = self.tmp / "obl-no-cli"
         launcher.write_text(f"#!/bin/sh\nexec node --experimental-strip-types {self.tmp / 'no-cli.ts'} \"$@\"\n")
         launcher.chmod(0o755)
-        self.run_gate(suite=True, mode="report\n", obl=str(launcher), merged=False, rows=[["gate", "exec-failure"]],
+        self.run_gate(suite=False, mode="report\n", obl=str(launcher), merged=False, rows=[["gate", "exec-failure"]],
                       blocked_by="obligations-exec-failure")
 
     def test_non_node_exec_path_uses_path_node_and_reaches_obl_evaluate(self):
         # process.execPath is a stub that prints help and exits 1 (the t3 binary inside T3). record.ts must still run under node
         # from PATH, so the obligations step reaches `obl evaluate` and holds, not an execution failure.
+        self.suite(SUITE_CMD)
         stub = self.tmp / "fake-t3"
         stub.write_text("#!/bin/sh\necho 'Usage: t3 [options]'\nexit 1\n")
         stub.chmod(0o755)
@@ -803,6 +848,7 @@ class MergeGateReal(ChainFixture):
         )
 
     def test_merge_gate_blocks_stale_receipt_after_rebase_then_merges_fresh(self):
+        self.suite(SUITE_CMD)
         old_pair = self.pair_key
         self.commit_on(self.base, {"other.txt": "upstream\n"}, "upstream main")
         new_base = self.head
