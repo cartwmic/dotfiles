@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import inproc  # noqa: E402
 SCRIPT = REPO / "dot_local/bin/executable_qmd-search-check"
 REAL_QUERIES = REPO / "tests/qmd/search-check/queries.json"
 
@@ -104,10 +106,13 @@ class SearchCheckTest(unittest.TestCase):
         f = Path(folder) / "calls.jsonl"
         return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
 
-    def run_check(self, args=(), path_dirs=(), script=SCRIPT, **env):
+    def run_check(self, args=(), path_dirs=(), script=SCRIPT, inproc_ok=False, **env):
         e = {"PATH": os.pathsep.join(str(d) for d in path_dirs), "HOME": str(self.home), "XDG_STATE_HOME": str(self.state)}
         e.update({k: str(v) for k, v in env.items()})
-        r = subprocess.run([sys.executable, str(script)] + list(args), env=e, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if inproc_ok:
+            r = inproc.run(script, *args, env=e, timeout=60, isolated=False, bytecode=False)
+        else:
+            r = subprocess.run([sys.executable, str(script)] + list(args), env=e, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
@@ -166,12 +171,12 @@ class SearchCheckTest(unittest.TestCase):
         q.write_text(json.dumps({"queries": [gold]}))
         seven = ["qmd://notes/%d.md" % i for i in range(5)] + ["qmd://notes/g.md", "qmd://notes/h.md"]
         stub = self.stub(self.tmp / "bin", results={"seven": {"default": seven, "all": seven}})
-        r = self.run_check(["--queries", q], [stub])
+        r = self.run_check(["--queries", q], [stub], inproc_ok=True)
         self.assertIn("hit@5 0 of 1", r.stdout)
         self.assertIn("missed: Q09", r.stdout)
         seven[4], seven[5] = seven[5], seven[4]  # gold now fifth
         stub = self.stub(self.tmp / "bin", results={"seven": {"default": seven, "all": seven}})
-        self.assertIn("hit@5 1 of 1", self.run_check(["--queries", q], [stub]).stdout)
+        self.assertIn("hit@5 1 of 1", self.run_check(["--queries", q], [stub], inproc_ok=True).stdout)
 
     # --- the run log ----------------------------------------------------------------------------------------------------------------
 
@@ -181,8 +186,8 @@ class SearchCheckTest(unittest.TestCase):
 
     def test_a_run_appends_one_structured_record(self):
         stub = self.stub(self.tmp / "bin")
-        self.run_check(["--queries", self.qfile], [stub])
-        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         recs = self.log()
         self.assertEqual(len(recs), 2)  # appended, not overwritten
         r = recs[0]
@@ -201,7 +206,7 @@ class SearchCheckTest(unittest.TestCase):
 
     def test_failed_searches_are_counted_in_the_log(self):
         stub = self.stub(self.tmp / "bin", exit_terms=["gamma"])
-        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         (r,) = self.log()
         self.assertEqual(r["arms"]["default"]["search_errors"], 1)
         self.assertEqual(r["arms"]["all"]["search_errors"], 1)
@@ -212,28 +217,28 @@ class SearchCheckTest(unittest.TestCase):
 
     def test_every_search_failing_is_an_error_record(self):
         stub = self.stub(self.tmp / "bin", exit_terms=["alpha beta", "gamma", "delta epsilon"])
-        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         (r,) = self.log()
         self.assertEqual(r["outcome"], "error")
         self.assertEqual([f["id"] for f in r["arms"]["all"]["failures"]], ["Q01", "Q03", "Q04"])
 
     def test_a_search_that_prints_no_json_list_is_logged_with_its_reason(self):
         stub = self.stub(self.tmp / "bin", raw="not json")
-        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         (r,) = self.log()
         self.assertEqual(r["outcome"], "error")
         self.assertEqual(r["arms"]["default"]["failures"][0], {"id": "Q01", "why": "did not print a JSON list of files"})
 
     def test_an_empty_collection_list_names_why_arm_all_was_skipped(self):
         stub = self.stub(self.tmp / "bin", list="empty")
-        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         (r,) = self.log()
         self.assertEqual(r["outcome"], "partial")
         self.assertIn("showed no collections", r["error"])
 
     def test_a_skipped_arm_all_is_a_partial_record(self):
         stub = self.stub(self.tmp / "bin", list="fail")
-        self.run_check(["--queries", self.qfile], [stub])
+        self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         (r,) = self.log()
         self.assertEqual(r["outcome"], "partial")
         self.assertIn("arm all skipped", r["error"])
@@ -326,7 +331,7 @@ class SearchCheckTest(unittest.TestCase):
 
     def test_a_search_that_exits_non_zero_is_a_miss_and_the_rest_still_score(self):
         stub = self.stub(self.tmp / "bin", exit_terms=["gamma"])
-        r = self.run_check(["--queries", self.qfile], [stub])
+        r = self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         self.assertRegex(r.stdout, LINE % ("default", 1, 3))
         self.assertIn("missed: Q03 Q04", r.stdout)
         self.assertRegex(r.stdout, LINE % ("all", 2, 3))
@@ -338,14 +343,14 @@ class SearchCheckTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 shutil.rmtree(self.tmp / "bin", ignore_errors=True)
                 stub = self.stub(self.tmp / "bin", raw=raw)
-                r = self.run_check(["--queries", self.qfile], [stub])
+                r = self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
                 self.assertRegex(r.stdout, LINE % ("default", 0, 3))
                 self.assertRegex(r.stdout, LINE % ("all", 0, 3))
                 self.assertIn("did not print a JSON list of files", r.stderr)
 
     def test_an_empty_reply_is_a_clean_miss(self):
         stub = self.stub(self.tmp / "bin", raw="[]")
-        r = self.run_check(["--queries", self.qfile], [stub])
+        r = self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
         self.assertRegex(r.stdout, LINE % ("default", 0, 3))
         self.assertEqual(r.stderr, "")
 
@@ -354,7 +359,7 @@ class SearchCheckTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 shutil.rmtree(self.tmp / "bin", ignore_errors=True)
                 stub = self.stub(self.tmp / "bin", list=mode)
-                r = self.run_check(["--queries", self.qfile], [stub])
+                r = self.run_check(["--queries", self.qfile], [stub], inproc_ok=True)
                 self.assertRegex(r.stdout, LINE % ("default", 2, 3))
                 self.assertIn("arm all: skipped (no collection list)", r.stdout)
                 self.assertNotIn("hit@5 3 of 3", r.stdout)
@@ -394,7 +399,7 @@ class SearchCheckTest(unittest.TestCase):
             with self.subTest(name):
                 q = self.tmp / "bad.json"
                 q.write_text(text)
-                r = self.run_check(["--queries", q], [stub])
+                r = self.run_check(["--queries", q], [stub], inproc_ok=True)
                 self.assertIn(str(q), r.stderr)
                 self.assertEqual(r.stdout, "")
         self.assertEqual(self.calls(stub), [])
