@@ -2292,6 +2292,191 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+CHANGE_SHARED_PATHS = r"""
+runScenario(async () => {
+""" + CHANGE_COMMON + r"""
+const HOMELAB_GH = 'https://github.com/cartwmic/cartwmic-homelab-v2.git';
+const HOMELAB_GT = 'ssh://git@gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2.git';
+const setOrigin = (dir, url) => execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', url], { stdio: 'ignore' });
+const homelab = (remoteUrl, extra = {}) => {
+  const p = changePayload(repo, { ownerIntent: 'FAMILY-CHAT-INTENT', ...extra });
+  setOrigin(repo, remoteUrl);
+  return p;
+};
+const writeAt = (rel, text = 'x\n') => (n, o, ctx) => {
+  const f = path.join(ctx.worktreePath, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, text);
+  gitIn(ctx.worktreePath, 'add', '-A');
+  gitIn(ctx.worktreePath, 'commit', '-m', `write ${rel}`);
+  return `built ${rel}`;
+};
+const rowsFor = (runName, stage) => logRows().filter((x) => x.workflow === 'change' && x.run === runName && x.stage === stage);
+
+// 1. Protected intendedPaths on GitHub homelab with caller bar: "personal" -> escalates before building, ignores caller bar, logs payload diff + base/head SHAs.
+reset();
+scripted({ implement: writeAt('scripts/media-steward/chat/cmd.py') });
+script.answer = () => 'approve';
+let p = { ...homelab(HOMELAB_GH, { intendedPaths: ['scripts/media-steward/chat/cmd.py'] }), bar: 'personal' };
+let r = await done(p);
+same(r.result.outcome, 'completed', 'protected intendedPaths on GitHub completes after approval');
+same(asks.map((a) => a.name), ['approve-plan'], 'owner approves before building (and not asked twice)');
+same(recordOf(r.result).bar, 'shared', 'record carries shared bar');
+{
+  const rb = rowsFor(p.name, 'resolve-bar').find((x) => x.outcome === 'bar-resolved');
+  same([rb.repo, rb.bar, rb.base_bar, rb.escalated, rb.matched_paths, rb.phase], ['cartwmic/cartwmic-homelab-v2', 'shared', 'personal', true, ['scripts/media-steward/chat/cmd.py'], 'intended'], 'resolve-bar row');
+  if (!rowsFor(p.name, 'resolve-bar').some((x) => x.outcome === 'bar-payload-differs')) fail('missing bar-payload-differs');
+  const rc = rowsFor(p.name, 'recheck-bar').find((x) => x.outcome === 'bar-resolved');
+  same([rc.repo, rc.bar, rc.base_bar, rc.escalated, rc.phase, /^[0-9a-f]{40}$/.test(rc.base_sha), /^[0-9a-f]{40}$/.test(rc.head_sha)], ['cartwmic/cartwmic-homelab-v2', 'shared', 'personal', true, 'actual', true, true], 'recheck-bar row');
+}
+
+// 2. Protected intendedPaths on Gitea mirror -> escalates to shared.
+reset();
+scripted({ implement: writeAt('k8s/media-steward/bridge.py') });
+script.answer = () => 'approve';
+p = homelab(HOMELAB_GT, { intendedPaths: ['k8s/media-steward/bridge.py'] });
+r = await done(p);
+same([r.result.outcome, recordOf(r.result).bar], ['completed', 'shared'], 'Gitea mirror escalates');
+same(asks.map((a) => a.name), ['approve-plan'], 'Gitea mirror asks owner');
+
+// 3. Routine unrelated change on homelab -> stays personal even when caller claims shared; recheck-bar logs base_sha/head_sha.
+reset();
+scripted({ implement: writeAt('k8s/other/app.yaml') });
+p = { ...homelab(HOMELAB_GH, { intendedPaths: ['k8s/other/app.yaml'] }), bar: 'shared' };
+r = await done(p);
+same([r.result.outcome, asks.length, recordOf(r.result).bar], ['completed', 0, 'personal'], 'routine homelab stays personal with no ask');
+{
+  const rc = rowsFor(p.name, 'recheck-bar').find((x) => x.outcome === 'bar-resolved');
+  same([rc.bar, rc.escalated, rc.matched_paths, /^[0-9a-f]{40}$/.test(rc.base_sha), /^[0-9a-f]{40}$/.test(rc.head_sha)], ['personal', false, [], true, true], 'routine recheck-bar logs SHAs');
+}
+
+// 4a. Normal-flow scope escalation on initial build: ordinary intendedPaths, builder late-adds primer.txt -> approve-plan before diff review.
+reset();
+scripted({ implement: writeAt('k8s/media-steward/primer.txt') });
+script.answer = () => 'approve';
+p = homelab(HOMELAB_GH, { intendedPaths: ['k8s/other/app.yaml'] });
+r = await done(p);
+same([r.result.outcome, recordOf(r.result).bar], ['completed', 'shared'], 'late-added primer escalates to shared');
+same(asks.map((a) => a.name), ['approve-plan'], 'asks approve-plan on escalation');
+if (!r.calls.filter((c) => c.name.startsWith('diff-review-')).every((c) => String(c.opts.brief).includes('Bar: cartwmic/cartwmic-homelab-v2 = shared'))) fail('diff reviewers did not receive shared bar after escalation');
+if (!logRows().some((x) => x.run === p.name && x.stage === 'plan-approval' && x.outcome === 'approved' && x.escalated === true)) fail('missing escalated plan-approval log row');
+
+// 4b. Normal-flow rename out of chat folder + owner declines -> stops rejected:stop with no record and no diff review.
+{
+  const renRepo = newRepo();
+  setOrigin(renRepo, HOMELAB_GH);
+  const seed = path.join(renRepo, 'scripts/media-steward/chat/old.py');
+  fs.mkdirSync(path.dirname(seed), { recursive: true });
+  fs.writeFileSync(seed, 'old\n');
+  gitIn(renRepo, 'add', '-A'); gitIn(renRepo, 'commit', '-m', 'seed chat file');
+  reset();
+  scripted({ implement: (n, o, ctx) => {
+    fs.mkdirSync(path.join(ctx.worktreePath, 'scripts/other'), { recursive: true });
+    gitIn(ctx.worktreePath, 'mv', 'scripts/media-steward/chat/old.py', 'scripts/other/old.py');
+    gitIn(ctx.worktreePath, 'commit', '-m', 'rename out');
+    return 'renamed out';
+  } });
+  script.answer = () => 'stop';
+  const rp = changePayload(renRepo, { ownerIntent: 'RENAME-OUT', intendedPaths: ['scripts/other/old.py'] });
+  setOrigin(renRepo, HOMELAB_GH);
+  const rr = await runAsync('change', rp);
+  dropWorktree(renRepo, rr.result);
+  same([rr.result.outcome, fs.existsSync(recordFileFor(rp.name))], ['rejected:stop', false], 'declined rename-out stops with no record');
+  same(asks.map((a) => a.name), ['approve-plan'], 'asked approve-plan');
+  same(rr.calls.filter((c) => c.name.startsWith('diff-review-')).length, 0, 'declined escalation never reaches diff review');
+}
+
+// 4c. Builder repair round (fixRounds > 0) late-adds primer.txt -> recheck-bar-f1 escalates and asks approve-plan before diff-review-f1.
+reset();
+let revCalls = 0;
+scripted({
+  implement: writeAt('k8s/other/app.yaml'),
+  'diff-review-opus': () => (++revCalls === 1 ? 'VERDICT: FAIL\nadd primer' : 'VERDICT: PASS'),
+  'fix-review-f1': writeAt('k8s/media-steward/primer.txt'),
+});
+script.answer = () => 'approve';
+p = homelab(HOMELAB_GH, { intendedPaths: ['k8s/other/app.yaml'] });
+r = await done(p);
+same([r.result.outcome, recordOf(r.result).bar], ['completed', 'shared'], 'repair-round escalation completes under shared bar');
+same(asks.map((a) => a.name), ['approve-plan'], 'repair-round asks approve-plan once');
+same(rowsFor(p.name, 'recheck-bar').map((x) => x.escalated), [false, true], 'recheck-bar ran on pass 0 and repair pass 1');
+
+// 5. Adopt-flow scope escalation: no intent fails bad-payload; unapproved personal priorRecord fails adopt-failed; owner intent requires approve-adopt-intent.
+{
+  const adoptRepo = newRepo();
+  setOrigin(adoptRepo, HOMELAB_GH);
+  const adoptBare = path.join(tmpRoot, 'adopt-homelab-remote.git');
+  execFileSync('git', ['init', '--bare', '-q', '-b', 'main', adoptBare]);
+  gitIn(adoptRepo, 'push', '-q', adoptBare, 'main');
+  process.env.CHANGE_ADOPT_REMOTE = adoptBare;
+  const branchOn = (b, rel) => {
+    const wt = path.join(tmpRoot, `wt-adopt-${b}`);
+    execFileSync('git', ['-C', adoptRepo, 'worktree', 'add', '-q', '-b', b, wt, 'main']);
+    const f = path.join(wt, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, 'x\n');
+    gitIn(wt, 'add', '-A'); gitIn(wt, 'commit', '-q', '-m', `add ${rel}`);
+    return wt;
+  };
+  const wtChat = branchOn('feat-chat', 'scripts/media-steward/chat/cmd.py');
+  reset();
+  const apNoIntent = changePayload(adoptRepo, { adoptBranch: 'feat-chat' });
+  setOrigin(adoptRepo, HOMELAB_GH);
+  const rNoIntent = await runAsync('change', apNoIntent);
+  same([rNoIntent.result.outcome, rNoIntent.calls.length], ['bad-payload', 0], 'adopt touching protected path with no intent fails bad-payload before agents');
+
+  // Unapproved personal priorRecord on routine branch, then branch adds protected file -> adopt rejects inheriting personal record.
+  reset();
+  scripted({ implement: writeAt('k8s/other/ok.yaml') });
+  const priorP = changePayload(adoptRepo, { ownerIntent: 'ROUTINE-PRIOR' });
+  setOrigin(adoptRepo, HOMELAB_GH);
+  const priorR = await runAsync('change', priorP);
+  same(priorR.result.outcome, 'completed', 'routine personal run completes');
+  const pf = path.join(priorR.result.worktreePath, 'scripts/media-steward/chat/late.py');
+  fs.mkdirSync(path.dirname(pf), { recursive: true });
+  fs.writeFileSync(pf, 'late\n');
+  gitIn(priorR.result.worktreePath, 'add', '-A'); gitIn(priorR.result.worktreePath, 'commit', '-q', '-m', 'add protected file after personal run');
+  const apPrior = changePayload(adoptRepo, { adoptBranch: priorR.result.branch, priorRecord: recordFileFor(priorP.name), planeItem: priorP.planeItem });
+  setOrigin(adoptRepo, HOMELAB_GH);
+  const rPrior = await runAsync('change', apPrior);
+  same([rPrior.result.outcome, rPrior.calls.length], ['adopt-failed', 0], 'adopt refuses inheriting unapproved personal priorRecord when branch touches protected path');
+  dropWorktree(adoptRepo, priorR.result);
+
+  // Adopt with ownerIntent and no priorRecord -> asks approve-adopt-intent and writes shared record.
+  reset();
+  script.answer = () => 'approve';
+  const apOk = changePayload(adoptRepo, { adoptBranch: 'feat-chat', ownerIntent: 'ADOPT-CHAT-INTENT' });
+  setOrigin(adoptRepo, HOMELAB_GH);
+  const rOk = await runAsync('change', apOk);
+  same([rOk.result.outcome, recordOf(rOk.result).bar], ['completed', 'shared'], 'adopt with owner approval completes under shared bar');
+  if (!asks.some((a) => a.name === 'approve-adopt-intent')) fail('adopt escalation did not ask approve-adopt-intent');
+  execFileSync('git', ['-C', adoptRepo, 'worktree', 'remove', '--force', wtChat], { stdio: 'ignore' });
+  delete process.env.CHANGE_ADOPT_REMOTE;
+}
+
+// 6. Already-shared repo (cartwmic/dotfiles) with ordinary files and caller bar: "personal" -> stays shared.
+reset();
+scripted({ implement: writeAt('README.md', 'updated\n') });
+script.answer = () => 'approve';
+p = { ...changePayload(repo, { bar: 'shared', ownerIntent: 'DOTFILES-SHARED' }), bar: 'personal' };
+r = await done(p);
+same([r.result.outcome, recordOf(r.result).bar], ['completed', 'shared'], 'dotfiles stays shared');
+same(asks.map((a) => a.name), ['approve-plan'], 'dotfiles asks approve-plan');
+same(rowsFor(p.name, 'resolve-bar').find((x) => x.outcome === 'bar-resolved').escalated, false, 'already-shared repo does not mark escalated');
+
+// 7. Empty-string intendedPaths fails closed as bar-incomplete before building even when followed by a protected path.
+for (const badPaths of [[''], ['', 'scripts/media-steward/chat/cmd.py'], ['   '], ['../escape']]) {
+  reset();
+  p = { ...homelab(HOMELAB_GH, { intendedPaths: badPaths }), bar: 'personal' };
+  r = await runAsync('change', p);
+  same([r.result.outcome, r.calls.length], ['bar-incomplete', 0], `invalid intendedPaths ${JSON.stringify(badPaths)} fails closed before agents`);
+  if (r.result.worktreePath) fail(`invalid intendedPaths ${JSON.stringify(badPaths)} created a worktree`);
+  if (!rowsFor(p.name, 'resolve-bar').some((x) => x.outcome === 'bar-incomplete')) fail('missing resolve-bar bar-incomplete row');
+}
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 CHANGE_VERDICT_ROWS = r"""
 runScenario(async () => {
 """ + CHANGE_COMMON + r"""
@@ -3772,6 +3957,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_change_takes_its_bar_from_the_repo_and_the_bars_file_and_ends_before_any_agent_when_it_cannot(self):
         run_harness("change-bar", CHANGE_BAR)
+
+    def test_change_shared_paths_escalates_homelab_family_chat_before_build_during_proof_loop_and_on_adopt(self):
+        run_harness("change-shared-paths", CHANGE_SHARED_PATHS)
 
     def test_change_fails_closed_on_vouch_and_unread_owner_comments(self):
         run_harness("change-locks", CHANGE_LOCKS)

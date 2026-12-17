@@ -130,8 +130,42 @@ class Resolver(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout), [render_mod.normalize_remote(s) for s in spellings])
 
     def test_a_pr_url_names_its_repo(self):
-        r = node("console.log(JSON.stringify([lb.remoteOfPrUrl('https://github.com/cartwmic/dotfiles/pull/12'), lb.remoteOfPrUrl('https://example.com/o/r/pull/1'), lb.remoteOfPrUrl('')]));")
-        self.assertEqual(json.loads(r.stdout), ["github.com/cartwmic/dotfiles", "", ""])
+        r = node("console.log(JSON.stringify([lb.remoteOfPrUrl('https://github.com/cartwmic/dotfiles/pull/12'), lb.remoteOfPrUrl('https://gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2/pulls/12'), lb.remoteOfPrUrl('https://example.com/o/r/pull/1'), lb.remoteOfPrUrl('')]));")
+        self.assertEqual(json.loads(r.stdout), ["github.com/cartwmic/dotfiles", "gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2", "", ""])
+
+    def test_shared_paths_escalate_homelab_family_chat_only_and_preserve_other_repos(self):
+        script = (
+            f"process.env.BARS_PATH = {json.dumps(str(BARS))}; const bars = lb.loadBars();"
+            "const gh = 'https://github.com/cartwmic/cartwmic-homelab-v2.git';"
+            "const gt = 'ssh://git@gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2.git';"
+            "const dot = 'https://github.com/cartwmic/dotfiles.git';"
+            "console.log(JSON.stringify({"
+            "  ghChat: lb.resolveBarWithPaths(bars, gh, ['scripts/media-steward/chat/cmd.py']),"
+            "  gtPrimer: lb.resolveBarWithPaths(bars, gt, ['k8s/other.yaml', 'k8s/media-steward/primer.txt']),"
+            "  ghBridge: lb.resolveBarWithPaths(bars, gh, ['k8s/media-steward/bridge.py']),"
+            "  ghRoutine: lb.resolveBarWithPaths(bars, gh, ['scripts/media-steward/chat2/cmd.py', 'k8s/other/app.yaml']),"
+            "  dotShared: lb.resolveBarWithPaths(bars, dot, ['README.md']),"
+            "  badPath: lb.resolveBarWithPaths(bars, gh, ['../escape']),"
+            "  emptyPath: lb.resolveBarWithPaths(bars, gh, ['', 'scripts/media-steward/chat/cmd.py'])"
+            "}));"
+        )
+        r = node(script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)
+        self.assertEqual(res["ghChat"]["bar"], "shared")
+        self.assertTrue(res["ghChat"]["escalated"])
+        self.assertEqual(res["ghChat"]["matchedPaths"], ["scripts/media-steward/chat/cmd.py"])
+        self.assertEqual(res["gtPrimer"]["bar"], "shared")
+        self.assertTrue(res["gtPrimer"]["escalated"])
+        self.assertEqual(res["gtPrimer"]["matchedPaths"], ["k8s/media-steward/primer.txt"])
+        self.assertEqual(res["ghBridge"]["bar"], "shared")
+        self.assertEqual(res["ghRoutine"]["bar"], "personal")
+        self.assertFalse(res["ghRoutine"]["escalated"])
+        self.assertEqual(res["dotShared"]["bar"], "shared")
+        self.assertFalse(res["dotShared"]["escalated"])
+        self.assertIsNone(res["ghChat"]["invalidPath"])
+        self.assertEqual(res["badPath"]["invalidPath"], "../escape")
+        self.assertEqual(res["emptyPath"]["invalidPath"], "")
 
 
 class Loader(unittest.TestCase):
@@ -154,6 +188,9 @@ class Loader(unittest.TestCase):
         self.assertIn("bar", self._load(json.dumps({"version": 1, "rows": [{"remotes": ["x"], "bar": "maybe"}]})))
         self.assertIn("remotes", self._load(json.dumps({"version": 1, "rows": [{"remotes": [], "bar": "shared"}]})))
         self.assertIn("version", self._load(json.dumps({"rows": [{"remotes": ["x"], "bar": "shared"}]})))
+        self.assertIn("shared_paths", self._load(json.dumps({"version": 1, "rows": [{"remotes": ["x"], "bar": "personal"}], "shared_paths": "nope"})))
+        self.assertIn("paths", self._load(json.dumps({"version": 1, "rows": [{"remotes": ["x"], "bar": "personal"}], "shared_paths": [{"remotes": ["x"], "paths": ["../bad"]}]})))
+        self.assertIn("paths", self._load(json.dumps({"version": 1, "rows": [{"remotes": ["x"], "bar": "personal"}], "shared_paths": [{"remotes": ["x"], "paths": []}]})))
 
     def test_remote_of_repo_reads_origin_through_the_injected_runner(self):
         script = (

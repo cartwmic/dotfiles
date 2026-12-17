@@ -6,5 +6,18 @@
   { "remotes": ["github.com/cartwmic/dotfiles", "gitea.internal.cartwmic.com/cartwmic/dotfiles"], "bar": "shared" },
   { "remotes": ["github.com/cartwmic/pi-response-visibility", "gitea.internal.cartwmic.com/cartwmic/pi-response-visibility"], "bar": "shared" },
   { "remotes": ["github.com/cartwmic/*", "gitea.internal.cartwmic.com/cartwmic/*"], "bar": "personal" }
+ ],
+ "shared_paths": [
+  {
+   "remotes": [
+    "github.com/cartwmic/cartwmic-homelab-v2",
+    "gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2"
+   ],
+   "paths": [
+    "scripts/media-steward/chat/**",
+    "k8s/media-steward/primer.txt",
+    "k8s/media-steward/bridge.py"
+   ]
+  }
  ]
 }
