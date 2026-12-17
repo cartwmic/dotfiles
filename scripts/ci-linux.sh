@@ -103,7 +103,8 @@ for mod in sys.argv[1:]:
 ci_linux_configure_pycache_env() {
   if ci_linux_is_full_hosted_linux "${1:-}"; then
     ci_linux_prepare_stdlib_pycache
-    export PYTHONPYCACHEPREFIX="$stdlib_pycache_dir"
+    PYTHONPYCACHEPREFIX="$stdlib_pycache_dir"
+    export PYTHONPYCACHEPREFIX
     export PYTHONDONTWRITEBYTECODE=1
   else
     export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
