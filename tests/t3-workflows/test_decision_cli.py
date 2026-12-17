@@ -19,6 +19,11 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+SUPPORT = REPO / "tests/support"
+if str(SUPPORT) not in sys.path:
+    sys.path.insert(0, str(SUPPORT))
+import inproc  # noqa: E402
+
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
 DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
@@ -70,7 +75,7 @@ class Base(unittest.TestCase):
         self.env["DECISION_T3_BIN"] = str(self.t3)
         # open-items --match stands in as "no open gate" (decision-open checks for a duplicate before it starts a card); nothing reaches host state.
         self.open_items = self.tmp / "open-items-stub"
-        self.open_items.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+        self.open_items.write_text(f"#!{sys.executable}\n" + 'import sys\nsys.stdout.write("{}\\n")\n', encoding="utf-8")
         self.open_items.chmod(0o755)
         self.env["OPEN_ITEMS_BIN"] = str(self.open_items)
 
@@ -80,14 +85,16 @@ class Base(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def run_cmd(self, script, args=(), stdin="", env=None):
+    def run_cmd(self, script, args=(), stdin="", env=None, real=False):
         e = dict(self.env)
         for key, value in (env or {}).items():
             if value is None:
                 e.pop(key, None)
             else:
                 e[key] = value
-        return subprocess.run([sys.executable, str(script), *args], input=stdin, capture_output=True, text=True, env=e, timeout=120)
+        if real:
+            return subprocess.run([sys.executable, str(script), *args], input=stdin, capture_output=True, text=True, env=e, timeout=120)
+        return inproc.run(script, *args, input=stdin, env=e, timeout=120, isolated=False, bytecode=False)
 
     def records(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
@@ -103,8 +110,9 @@ class Base(unittest.TestCase):
 
 
 class Answer(Base):
-    def send(self, *extra, stdin="", env=None):
-        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "pick", *extra], stdin=stdin, env=env)
+    def send(self, *extra, stdin="", env=None, real=False):
+        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "pick", *extra],
+                            stdin=stdin, env=env, real=real)
 
     def test_list_prints_each_card_with_its_choices_descriptions_reasons_other_and_links(self):
         r = self.run_cmd(ANSWER, ["list"], env=self.replies(json.dumps([CARD, {"runId": "r9", "name": "n9"}])))
@@ -193,7 +201,7 @@ class Answer(Base):
     def test_the_reason_comes_from_stdin_only_and_reaches_t3_byte_for_byte(self):
         marker = self.tmp / "injected"
         note = "it's \"quoted\" $(touch %s) `touch %s`\\slash\nsecond line\n" % (marker, marker)
-        r = self.send("--reason-stdin", stdin=note, env=self.replies("Delivered.\n"))
+        r = self.send("--reason-stdin", stdin=note, env=self.replies("Delivered.\n"), real=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(marker.exists(), "the reason is data, never run")
         argv = self.t3_calls()[0]["argv"]
@@ -201,7 +209,7 @@ class Answer(Base):
         self.assertEqual(json.loads(argv[8]), {"choice": "pick", "reason": note[:-1]}, "one trailing newline is dropped, the rest kept")
         self.assertTrue(self.last()["has_reason"])
         self.assertNotIn("quoted", self.log.read_text(encoding="utf-8"), "the log never holds the reason")
-        self.send("--reason-stdin", stdin="a\n\n", env=self.replies("Delivered.\n"))
+        self.send("--reason-stdin", stdin="a\n\n", env=self.replies("Delivered.\n"), real=True)
         self.assertEqual(json.loads(self.t3_calls()[1]["argv"][8])["reason"], "a\n")
 
     def test_without_reason_stdin_no_reason_is_sent(self):
@@ -217,9 +225,9 @@ class Answer(Base):
 
     def test_t3_can_be_found_by_t3code_cli_path_or_on_path(self):
         env = {"DECISION_T3_BIN": None, "T3CODE_CLI_PATH": str(self.t3), "FAKE_REPLY": "[]"}
-        self.assertEqual(self.run_cmd(ANSWER, ["list"], env=env).stdout.strip(), "Nothing is open.")
+        self.assertEqual(self.run_cmd(ANSWER, ["list"], env=env, real=True).stdout.strip(), "Nothing is open.")
         env = {"DECISION_T3_BIN": None, "T3CODE_CLI_PATH": None, "PATH": str(self.tmp), "FAKE_REPLY": "[]"}
-        self.assertEqual(self.run_cmd(ANSWER, ["list"], env=env).stdout.strip(), "Nothing is open.")
+        self.assertEqual(self.run_cmd(ANSWER, ["list"], env=env, real=True).stdout.strip(), "Nothing is open.")
 
     def test_an_unwritable_log_warns_once_and_keeps_the_exit_code(self):
         r = self.run_cmd(ANSWER, ["list"], env={"DECISION_CLI_LOG": "/dev/null/decision-cli.jsonl", "FAKE_REPLY": "[]"})
@@ -240,17 +248,17 @@ class Answer(Base):
 
 
 class Open(Base):
-    def open(self, stdin=json.dumps(PAYLOAD), env=None):
-        return self.run_cmd(OPEN, stdin=stdin, env=env)
+    def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
+        return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
     def test_the_envelope_and_the_flat_run_both_open_and_the_start_is_the_documented_command(self):
         envelope = json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}, "steps": []})
-        r = self.open(env=self.replies(envelope))
+        r = self.open(env=self.replies(envelope), real=True)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "Card open: run run-1."))
         argv = self.t3_calls()[0]["argv"]
         self.assertEqual(argv[:6], ["workflow", "start", "decision", "--key", "k1", "--json"])
         self.assertEqual(json.loads(argv[7]), PAYLOAD)
-        r = self.open(env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})))
+        r = self.open(env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), real=True)
         self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"))
 
     def test_with_no_log_path_set_the_log_goes_under_the_state_dir(self):
@@ -363,15 +371,15 @@ class Open(Base):
 
 
 class Digest(Base):
-    def digest(self, *args, env=None):
-        return self.run_cmd(DIGEST, list(args), env=env)
+    def digest(self, *args, env=None, real=False):
+        return self.run_cmd(DIGEST, list(args), env=env, real=real)
 
     def setUp(self):
         super().setUp()
         self.env["AGENT_COORDINATOR_THREAD_ID"] = "coord-1"
 
     def test_it_sends_the_digest_request_to_the_coordinator_and_prints_the_reply(self):
-        r = self.digest(env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\nFYI two\n"})))
+        r = self.digest(env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\nFYI two\n"})), real=True)
         self.assertEqual((r.returncode, r.stdout), (0, "FYI one\nFYI two\n"))
         call = self.t3_calls()[0]
         self.assertEqual(call["argv"], ["thread", "send", "--wait", "--json", "coord-1", "-"])
@@ -393,7 +401,7 @@ class Digest(Base):
         self.assertEqual([c["argv"][4] for c in self.t3_calls()], ["coord-file", "coord-file"])
 
     def test_a_t3_that_cannot_start_exits_1(self):
-        r = self.digest(env={"DECISION_T3_BIN": str(self.tmp / "missing-t3")})
+        r = self.digest(env={"DECISION_T3_BIN": str(self.tmp / "missing-t3")}, real=True)
         self.assertEqual((r.returncode, self.last()["outcome"]), (1, "cli-error"))
 
     def test_no_thread_id_at_all_exits_1_without_calling_t3(self):
@@ -433,7 +441,7 @@ class Digest(Base):
         try:
             child_code = "open(%r).read()" % str(fifo)
             self.fake_t3("import subprocess\nsubprocess.Popen([sys.executable, '-c', %r])\nopen(%r).read()\n" % (child_code, str(fifo)))
-            r = self.digest("--timeout", "0.5")
+            r = self.digest("--timeout", "0.5", real=True)
         finally:
             fifo.unlink()
         self.assertEqual(r.returncode, 124, r.stderr)
@@ -477,7 +485,7 @@ class Digest(Base):
         ])
         try:
             self.fake_t3(fake_body)
-            r = self.digest("--timeout", "5")
+            r = self.digest("--timeout", "5", real=True)
             pid_present = pid_file.exists()
             if pid_present:
                 grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
@@ -575,9 +583,9 @@ class SupersedeBase(Base):
     def withdraws(self):
         return [argv for argv in self.argv_calls() if argv[:2] == ["workflow", "withdraw"]]
 
-    def open_card(self, payload, extra=None):
+    def open_card(self, payload, extra=None, real=False):
         env = {"FAKE_QUESTIONS": json.dumps(self.cards), **(extra or {})}
-        return self.run_cmd(OPEN, [], stdin=json.dumps(payload), env=env)
+        return self.run_cmd(OPEN, [], stdin=json.dumps(payload), env=env, real=real)
 
 
 class Supersede(SupersedeBase):
@@ -638,13 +646,13 @@ class Supersede(SupersedeBase):
 
 
 class Close(SupersedeBase):
-    def close(self, args, extra=None):
+    def close(self, args, extra=None, real=False):
         env = {"FAKE_QUESTIONS": json.dumps(self.cards), **(extra or {})}
-        return self.run_cmd(CLOSE, args, env=env)
+        return self.run_cmd(CLOSE, args, env=env, real=real)
 
     def test_closes_each_open_card_with_the_item_after_trimming_and_writes_a_row_each(self):
         self.cards = [listed_card("a", item="pr-12"), listed_card("b", item=" pr-12 "), listed_card("c", item="pr-13"), listed_card("d")]
-        proc = self.close(["pr-12", "--reason", "merged"])
+        proc = self.close(["pr-12", "--reason", "merged"], real=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.withdraws(), [
             ["workflow", "withdraw", "--run", "a", "--wait", "decision", "--reason", "merged", "--json"],

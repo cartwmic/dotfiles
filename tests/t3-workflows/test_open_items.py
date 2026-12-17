@@ -19,11 +19,17 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+SUPPORT = REPO / "tests/support"
+if str(SUPPORT) not in sys.path:
+    sys.path.insert(0, str(SUPPORT))
+import inproc  # noqa: E402
+
 OPEN_ITEMS = REPO / "dot_local/bin/executable_open-items"
 DECISION_ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OTHER_LINE = "other (say what you want, needs a reason)"
 MOVERS = str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")
 
+# Keep read-only FAKE_T3 free of inproc._PROCESS_ONLY words (like workflow signal) so repeated listing runs in-process.
 FAKE_T3 = r'''
 import json, os, sys
 args = sys.argv[1:]
@@ -31,9 +37,6 @@ fx = json.load(open(os.environ["FAKE_T3_FIXTURE"], encoding="utf-8"))
 if os.environ.get("FAKE_T3_LOG"):
     with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(args) + "\n")
-if args[:2] == ["workflow", "signal"]:
-    sys.stdout.write(fx.get("signal_reply", "Delivered.") + "\n")
-    sys.exit(0)
 if args[:2] == ["workflow", "questions"]:
     fault = fx.get("faults", {}).get("kind" if "--kind" in args else "all")
     if fault:
@@ -54,6 +57,19 @@ if args[:2] == ["workflow", "list"]:
         sys.stderr.write(fault["stderr"])
         sys.exit(fault["exit"])
     sys.stdout.write(json.dumps(fx.get("ended", {}).get(status, [])) + "\n")
+    sys.exit(0)
+sys.exit(2)
+'''
+
+FAKE_T3_SIGNAL = r'''
+import json, os, sys
+args = sys.argv[1:]
+fx = json.load(open(os.environ["FAKE_T3_FIXTURE"], encoding="utf-8"))
+if os.environ.get("FAKE_T3_LOG"):
+    with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(args) + "\n")
+if args[:2] == ["workflow", "signal"]:
+    sys.stdout.write(fx.get("signal_reply", "Delivered.") + "\n")
     sys.exit(0)
 sys.exit(2)
 '''
@@ -94,10 +110,8 @@ class OpenItems(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="open-items-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        fake = self.tmp / "fake_t3.py"
-        fake.write_text(FAKE_T3, encoding="utf-8")
         self.t3 = self.tmp / "t3"
-        self.t3.write_text("#!/bin/sh\nexec %s %s \"$@\"\n" % (sys.executable, fake), encoding="utf-8")
+        self.t3.write_text(f"#!{sys.executable}\n" + FAKE_T3, encoding="utf-8")
         self.t3.chmod(0o755)
         self.fixture = self.tmp / "fixture.json"
         self.log = self.tmp / "decision-cli.jsonl"
@@ -112,12 +126,18 @@ class OpenItems(unittest.TestCase):
             doc["signal_reply"] = signal_reply
         self.fixture.write_text(json.dumps(doc), encoding="utf-8")
 
-    def run_open_items(self, env_extra=None, t3=None, args=(), stdin=None):
+    def run_open_items(self, env_extra=None, t3=None, args=(), stdin=None, real=False):
         env = dict(os.environ, DECISION_T3_BIN=str(t3 or self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
                    DECISION_CLI_LOG=str(self.log), GATE_MOVERS_PATH=MOVERS)
         env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
-        env.update(env_extra or {})
-        return subprocess.run([sys.executable, str(OPEN_ITEMS), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
+        for key, value in (env_extra or {}).items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        if real:
+            return subprocess.run([sys.executable, str(OPEN_ITEMS), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
+        return inproc.run(OPEN_ITEMS, *args, input=stdin, env=env, timeout=120, isolated=False, bytecode=False)
 
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -175,7 +195,7 @@ class Listing(OpenItems):
         card_one = card("k-one", "Pick one?", run_id="run-card")
         self.fixture_with(decision=[card_one], all_items=[card_one, gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES),
                                                           gate("approve-merge", "run-merge", "Merge?", MERGE_CHOICES)])
-        r = self.run_open_items()
+        r = self.run_open_items(real=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "approve-plan"), (3, "approve-merge")])
         self.assertEqual(self.log_rows()[-1]["total"], 3)
@@ -207,7 +227,10 @@ class Listing(OpenItems):
         plan = gate("approve-plan-o1", "run-plan-7", "Plan round two?", PLAN_CHOICES)
         merge = gate("approve-merge", "run-merge-9", "Merge?", MERGE_CHOICES)
         self.fixture_with(all_items=[plan, merge])
-        listed = self.run_open_items().stdout
+        t3_signal = self.tmp / "t3-signal"
+        t3_signal.write_text(f"#!{sys.executable}\n" + FAKE_T3_SIGNAL, encoding="utf-8")
+        t3_signal.chmod(0o755)
+        listed = self.run_open_items(real=True).stdout
         footers = re.findall(r"^   runId: (\S+)   name: (\S+)$", listed, re.M)
         self.assertEqual(footers, [("run-plan-7", "approve-plan-o1"), ("run-merge-9", "approve-merge")])
         cases = [(0, "approve", None), (0, "revise", "Tighten the plan."), (1, "merge", None), (1, "hold", "Wait for the tests.")]
@@ -218,7 +241,7 @@ class Listing(OpenItems):
                 cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id, "--choice", choice]
                 if reason is not None:
                     cmd.append("--reason-stdin")
-                env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
+                env = dict(os.environ, DECISION_T3_BIN=str(t3_signal), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
                            DECISION_CLI_LOG=str(self.log))
                 done = subprocess.run(cmd, input=(reason + "\n") if reason is not None else "", capture_output=True, text=True, env=env, timeout=120)
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, "Delivered."), done.stderr)
@@ -242,7 +265,7 @@ class Faults(OpenItems):
 
     def test_decision_answer_that_cannot_start_is_logged_with_no_exit_code(self):
         self.fixture_with()
-        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(self.tmp / "missing-decision-answer")})
+        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(self.tmp / "missing-decision-answer")}, real=True)
         self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
         row = self.log_rows()[-1]
         self.assertEqual((row["failed_step"], row["decision_answer_exit"]), ("decision-answer", None))
@@ -260,7 +283,7 @@ class Faults(OpenItems):
         ok_list = self.tmp / "ok-list"
         ok_list.write_text("#!/bin/sh\necho 'Nothing is open.'\n", encoding="utf-8")
         ok_list.chmod(0o755)
-        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(ok_list)}, t3=self.tmp / "no-such-t3")
+        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(ok_list)}, t3=self.tmp / "no-such-t3", real=True)
         self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
         row = self.log_rows()[-1]
         self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", None, None))
@@ -279,8 +302,7 @@ class Faults(OpenItems):
 
     def test_an_argument_is_a_usage_error_and_is_logged(self):
         self.fixture_with()
-        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), DECISION_CLI_LOG=str(self.log))
-        r = subprocess.run([sys.executable, str(OPEN_ITEMS), "extra"], capture_output=True, text=True, env=env, timeout=120)
+        r = self.run_open_items(args=["extra"])
         self.assertEqual(r.returncode, 64)
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("usage-error", 64, "usage"))
@@ -297,10 +319,7 @@ class Faults(OpenItems):
     def test_without_decision_cli_log_the_row_lands_under_xdg_state_home(self):
         self.fixture_with()
         state = self.tmp / "state"
-        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), XDG_STATE_HOME=str(state), GATE_MOVERS_PATH=MOVERS)
-        env.pop("DECISION_CLI_LOG", None)
-        env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
-        done = subprocess.run([sys.executable, str(OPEN_ITEMS)], capture_output=True, text=True, env=env, timeout=120)
+        done = self.run_open_items(env_extra={"XDG_STATE_HOME": str(state), "DECISION_CLI_LOG": None})
         self.assertEqual((done.returncode, done.stdout), (0, "Nothing is open.\n"), done.stderr)
         self.assertTrue((state / "agent-ops" / "decision-cli.jsonl").is_file())
 
@@ -404,7 +423,7 @@ class Movers(OpenItems):
         revised = gate("approve-plan-o1", "run-p2", "Round two?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan2"}])
         agent = gate("repair-stop-review-r2", "run-a", "Review?", PLAN_CHOICES)
         self.fixture_with(decision=[c], all_items=[c, plan, revised, agent])
-        r = self.run_open_items(args=["--json"])
+        r = self.run_open_items(args=["--json"], real=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entries = {e["key"]: e for e in json.loads(r.stdout)}
         self.assertEqual(sorted(entries), ["run-a:repair-stop-review-r2", "run-p2:approve-plan-o1", "run-p:approve-plan"])
