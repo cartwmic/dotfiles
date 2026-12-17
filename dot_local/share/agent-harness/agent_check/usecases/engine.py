@@ -214,9 +214,13 @@ class BatchUsage:
 
         if count_retries:
             r = getattr(obj, "retries", None)
-            if r is None and classifier is not None:
-                r = getattr(classifier, "last_retries", 0)
-            if isinstance(r, int) and not isinstance(r, bool) and r > 0:
+            valid_r = isinstance(r, int) and not isinstance(r, bool)
+            if (not valid_r or r == 0) and classifier is not None:
+                last_r = getattr(classifier, "last_retries", 0)
+                if isinstance(last_r, int) and not isinstance(last_r, bool):
+                    r = last_r
+                    valid_r = True
+            if valid_r and r > 0:
                 self.retries += r
 
     def identity_kwargs(self) -> Dict[str, object]:

@@ -305,7 +305,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(len(rows), 4, rows)
         self.assertEqual(sum(1 for v in rows.values() if v == "skipped-workflow"), 1, rows)
         self.assertEqual(len(_StubHandler.requests_seen) - before, 1)
-        self.assertEqual(sorted(_StubHandler.requests_seen[-1]["questions"]), ["quantitative-show-work", "unvouched-artifact", "unverified-assertion"])
+        self.assertEqual(sorted(_StubHandler.requests_seen[-1]["questions"]), ["quantitative-show-work", "unverified-assertion", "unvouched-artifact"])
 
     def test_fail_open_on_missing_key_http500_badjson_and_timeout(self):
         msg = self.root / "s201.txt"

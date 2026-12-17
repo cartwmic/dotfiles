@@ -608,6 +608,34 @@ class Stage1CliTests(unittest.TestCase):
         self.assertEqual(invocations[0], ["quiet"])
         self.assertEqual(invocations[1], ["quiet", "--model", "liquid/d1.3-20261210"])
 
+    def test_retried_then_succeeded_stop_and_bench_log_retries_once(self):
+        # stop: 1 transient 503 then 200 OK -> 2 HTTP requests, 4 stop rows, retries=1 on first eligible row only
+        _Stage1StubHandler.mode = "http503_once"
+        _Stage1StubHandler.requests_seen = []
+        msg = self.root / "retry-stop.txt"
+        msg.write_text("Clean verified message.")
+        r_stop = self._run("stop", "--message-file", str(msg), "--turn-key", "tk-retry-ok")
+        self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+        self.assertEqual(len(_Stage1StubHandler.requests_seen), 2)
+        stop_rows = [r for r in self._logs() if r["action"] == "stop"]
+        self.assertEqual(len(stop_rows), 4)
+        self.assertEqual([r.get("retries") for r in stop_rows], [1, None, None, None])
+        self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0, 0, 0])
+
+        # bench: 1 transient 503 on first sample then all 80 succeed -> 81 HTTP requests, retries=1 on bench row
+        _Stage1StubHandler.mode = "http503_once"
+        _Stage1StubHandler.requests_seen = []
+        gold = self.root / "retry-bench.jsonl"
+        rows = [json.dumps({"text": f"FLAG_ALL pos {i}", "expected": True}) for i in range(40)]
+        rows += [json.dumps({"text": f"clean neg {i}", "expected": False}) for i in range(40)]
+        gold.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        r_bench = self._run("bench", "--rule", "unverified-assertion", "--gold", str(gold))
+        self.assertEqual(r_bench.returncode, 0, r_bench.stdout + r_bench.stderr)
+        self.assertEqual(len(_Stage1StubHandler.requests_seen), 81)
+        bench_rows = [r for r in self._logs() if r["action"] == "bench"]
+        self.assertEqual(len(bench_rows), 1)
+        self.assertEqual(bench_rows[0]["retries"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
