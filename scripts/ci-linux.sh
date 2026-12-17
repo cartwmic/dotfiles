@@ -391,6 +391,7 @@ python3 scripts/ci-par.py \
   tests/initramfs-ssh-unlock \
   tests/homelab-chat \
   tests/ci-coverage \
+  tests/obligation-replays \
   tests/test-ledger \
   tests/lint-timing-waits \
   tests/issue-open \

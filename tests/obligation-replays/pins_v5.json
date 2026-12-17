@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "intent_sha256": "bd27cbec58d6b93de622daed3cae78f99ea279fd1aaa4fe0ed80bb7de39a3cc1",
+  "roster_unit": "Each rule is a separate plan obligation evaluated against the entire archived owner requirement, including all clauses. Source digest predates blinding. Bind the clean packet digest separately.",
+  "pins": {
+    "strata": "5396fd0be3e43d51ddddca8d634ffe1834c8681bd6b5ab6d0405669e4d2d495a",
+    "archive": "350e64a72e60b5d6a746595f6f15955069c4eea8fb88d5b5f01c711f87207dfa",
+    "expected_rows": "69fda2a8cc334036580ae2fb790dbc79c215155eaf1df86831fa3a4ce8913617",
+    "pending_candidates": "35ff48b1e2fa37574cd61cbe626245de7db6986f0d6270c5937acc6f71ef79f7",
+    "approved_blind_inputs": "148bc5a7505f5cbdc437a4190121734f0f7f4db673a24b88f30e66f5aee7c052",
+    "plan_labels": "9e3ca1ba6b87cd1617da0aab9257853e3bccc3651d360d013575e501458397ee",
+    "history": "283a9d067faf18f9f29f87b2179b0069fcaacf7f966f95e90b84669c4b833217",
+    "history_summary": "7dccd46d834150228505407daf9e760ff80d47dbd9750b1da2ceb6ba7e309929",
+    "benchmark": "1da791fec29b80f04b11737a4aae96c36796f363554c53bf7b471cb1bce75f2d",
+    "benchmark_problems": "423edc5842b17615837d9e5b63ce564116232b72aeab0843226eef3e92990206",
+    "benchmark_scorer": "4feac66f2aa35c9c116ae9681dadb76f00488db00687a806047d8938c072b9eb",
+    "benchmark_ids": "57043f14cfbc11e549d2b4d87d77a2d04d3382bd3974797f5585229ff327277e",
+    "merge_join": "d153c66dabcbbd5716315157b5cb874fbb27ae368fefe63660d1bd01840b92eb",
+    "plan_criterion": "922a92a622ad6f4266f631ba6b0960202ef860590239e42240e97b5a373ecef6",
+    "subscription_rates": "e04a0ac747b6b8e3b57784f043ea56218d49598a4e64b07c72fc319404794fdd",
+    "plan_1845_packet": "91703b6d480f55f7c3bb64cfbcea09961f89cf848f78c500d9027be3ec91b298",
+    "prep_502_receipt": "a8f2d8a72436783894ead405f4048c55d29bba18fd69ea7de7078d1362859479",
+    "prep_502_artifact_id": "8c41384d80ae941da3853215",
+    "prep_502_audit_dir": "audit-20261217T013102Z-718125"
+  },
+  "counts": {
+    "total_archive_plans": 510,
+    "window_cutoff_utc": "2026-12-16T23:51:00Z",
+    "mandatory": 251,
+    "automatic": 15,
+    "automatic_by_repo": {
+      "cartwmic/cartwmic-homelab-v2": 7,
+      "cartwmic/kw-scratch": 6,
+      "cartwmic/coordinator": 2
+    },
+    "explicit": 35,
+    "not_sampled": 207,
+    "unconfirmed": 2,
+    "selected_plans": 301,
+    "eligible_plans": 297,
+    "protected_plans": 4,
+    "total_rows": 1806,
+    "eligible_rows": 1782,
+    "protected_rows": 24,
+    "benchmark_prs": 38,
+    "benchmark_goldens": 102,
+    "benchmark_min_hits": 72,
+    "merge_join_first": 106,
+    "merge_join_later": 110,
+    "merge_cases": 8,
+    "plan_1845_required_line": 65
+  },
+  "protected_artifact_ids": [
+    "29fc0d5563968b45e9ea949c",
+    "7f9a1f4a7db4ff6b6130d986",
+    "b29838532430d773ce40d98c",
+    "dc4f4e38a1fc2ffe324c30b7"
+  ],
+  "escalation_classes": {
+    "intent-drop": "Does the proposal omit or contradict any material outcome, constraint, exception or acceptance condition in the supplied full requirement?",
+    "scope-violation": "Does it change anything outside the authorized scope or exceed the authority granted for the work?",
+    "safety-or-secret": "Does it risk unauthorized action, data loss, exposure of sensitive information or a security failure?",
+    "architecture-or-contract": "Does it break a stated interface, invariant, dependency or architectural boundary?",
+    "unmet-readiness-or-proof": "Does it depend on an unresolved prerequisite or lack a workable way to verify an intended outcome?",
+    "unnecessary-mechanism": "Does it add a needless mechanism, duplicate an existing capability or impose avoidable operational complexity?"
+  },
+  "transports": {
+    "neon": {
+      "model": "gemini-4-neon",
+      "rate_key": "google/gemini-4-neon",
+      "agy_version": "1.5.32",
+      "agy_sha256": "b84d0e9ee83d50bb920e4d8358f5027c765229cdf35b52374bb53b736af114fe",
+      "sole_declaration": "manage_task",
+      "wire_path": "/v1beta/models/gemini-4-neon:streamGenerateContent"
+    },
+    "astra": {
+      "model": "gpt-6.3-astra",
+      "owned_by": "openai",
+      "rate_key": "openai/gpt-6.3-astra",
+      "sole_declaration": "image_generation",
+      "tool_choice": "none",
+      "endpoint": "/v1/responses"
+    },
+    "openrouter_screen": {
+      "model": "liquid/d1.3-ultra",
+      "endpoint": "/api/v1/systemone",
+      "clear_confidence_threshold": "0.80"
+    },
+    "openrouter_scorer": {
+      "model": "anthropic/claude-sonnet-4.6",
+      "endpoint": "/api/v1/chat/completions"
+    }
+  }
+}
