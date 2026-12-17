@@ -455,10 +455,13 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
                 {"suite": "tests/extra", "rc": 0, "ran": 1, "seconds": 0.1},
             ],
         )
-        msgs = {suite: msg for suite, _, msg in bad}
-        self.assertIn("ran 0 tests", msgs["tests/a"])
-        self.assertIn("expected once", msgs["tests/b"])
-        self.assertIn("unexpected", msgs["tests/extra"])
+        msgs = {}
+        for suite, _, msg in bad:
+            msgs.setdefault(suite, []).append(msg)
+        self.assertTrue(any("ran 0 tests" in m for m in msgs["tests/a"]), msgs["tests/a"])
+        self.assertTrue(any("ran 2 times, expected once" in m for m in msgs["tests/a"]), msgs["tests/a"])
+        self.assertTrue(any("ran 0 times, expected once" in m for m in msgs["tests/b"]), msgs["tests/b"])
+        self.assertTrue(any("unexpected" in m for m in msgs["tests/extra"]), msgs["tests/extra"])
 
 
 class ReconcilePoolPureTest(unittest.TestCase):
@@ -591,6 +594,8 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             class T3WorkflowsTests(unittest.TestCase):
                 def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
                     {wf_body_crash}
+                def test_gate_other(self):
+                    pass
             """,
         )
         skips_code = [
@@ -844,7 +849,9 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             self.assertIn("ci-time-budget: FAIL -", out, label)
 
         check_tamper("omitted ordinary leg 2", mutate2=lambda d: d["ordinary_results"].pop())
+        check_tamper("omitted special leg 1", mutate1=lambda d: d["special_results"].pop())
         check_tamper("duplicate ordinary leg 1", mutate1=lambda d: d["ordinary_results"].append(dict(d["ordinary_results"][0])))
+        check_tamper("duplicate special leg 1", mutate1=lambda d: d["special_results"].append(dict(d["special_results"][0])))
         check_tamper("unexpected ordinary leg 2", mutate2=lambda d: d["ordinary_results"].append({"suite": "ordX", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1}))
         check_tamper("unexpected special leg 2", mutate2=lambda d: d["special_results"].append({"kind": "split", "group": "sp_split", "name": "sp_split [part 1 of 2]", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1}))
         check_tamper("wrong shard id leg 2", mutate2=lambda d: d.__setitem__("shard", 1))

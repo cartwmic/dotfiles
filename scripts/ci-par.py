@@ -393,7 +393,7 @@ def shard_jobs(files):
         if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
             jobs[f"{SHARD_DIR}:{f}"] = (shard_seconds.get(f, mean), ids)
             continue
-        per_method = (seconds[f] - CRASH_SECONDS) / len(ids) if split_file else None   # the file's weight less the crash case, spread evenly
+        per_method = (seconds[f] - CRASH_SECONDS) / len(ids) if split_file and ids else None   # the file's weight less the crash case, spread evenly
         for cls, members in classes.items():
             short = cls.split(".", 1)[1]
             if split_file or cls == "test_t3_workflows.T3WorkflowsTests":
