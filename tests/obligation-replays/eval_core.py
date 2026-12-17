@@ -1029,7 +1029,15 @@ def _receipt_usd(rec: dict[str, Any], astra_pricing: dict[str, Any] | None = Non
     if est is not None:
         return Decimal(str(est))
     need(astra_pricing is not None, "missing Astra list-rate pricing")
-    return bill_astra_list_rate(rec["usage"], astra_pricing)
+    usage = rec.get("usage")
+    need(
+        isinstance(usage, dict)
+        and {"input_tokens", "output_tokens", "cached_tokens"} <= set(usage)
+        and all(type(usage[k]) is int for k in ("input_tokens", "output_tokens", "cached_tokens"))
+        and type(usage.get("cache_write_tokens", 0)) is int,
+        "subscription receipt missing usage for billing",
+    )
+    return bill_astra_list_rate(usage, astra_pricing)
 
 
 def evaluate_matched_cost(

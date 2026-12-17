@@ -32,6 +32,7 @@ from eval_core import (  # noqa: E402
     canonical_json_bytes,
     canonical_sha256,
     check_openrouter_eligibility,
+    evaluate_matched_cost,
     filter_verified_citations,
     loads_strict_json,
     need,
@@ -781,7 +782,22 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
                 repair_dir=rbase / "astra", repair_out=astra_repairs, host="127.0.0.1", port=srv.port, use_tls=False,
             )
             need(a_ok["accepted"] is True and len(astra_repairs) == 1, "astra repair path failed")
-            need(len(astra_repairs[0]["response_sha256"]) == 64 and astra_repairs[0]["provider_cost_usd"] is None, "astra repair receipt fields invalid")
+            need(
+                len(astra_repairs[0]["response_sha256"]) == 64
+                and astra_repairs[0]["provider_cost_usd"] is None
+                and astra_repairs[0]["estimated_usd_at_list_rates"] is None
+                and astra_repairs[0]["usage"] == {},
+                "astra repair receipt fields invalid",
+            )
+            _expect_refusal(
+                lambda: evaluate_matched_cost(
+                    [{"artifact_id": "art-rep"}],
+                    {"prep": [], "system2": [], "repair": [astra_repairs[0]]},
+                    {"prep": [], "screen": [], "system2": [], "repair": []},
+                    rates,
+                ),
+                "astra 502 repair missing usage/cost",
+            )
 
             or_repairs: list[dict[str, Any]] = []
             srv.queue_mode("systemone", "http_502")
@@ -793,7 +809,21 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
                 repair_dir=rbase / "or", repair_out=or_repairs, host="127.0.0.1", port=srv.port, use_tls=False,
             )
             need(so_ok["accepted"] is True and len(or_repairs) == 1, "openrouter repair path failed")
-            need(len(or_repairs[0]["response_sha256"]) == 64 and or_repairs[0]["provider_cost_usd"] == "0" and or_repairs[0]["estimated_usd_at_list_rates"] is None, "openrouter repair receipt fields invalid")
+            need(
+                len(or_repairs[0]["response_sha256"]) == 64
+                and or_repairs[0]["provider_cost_usd"] is None
+                and or_repairs[0]["estimated_usd_at_list_rates"] is None,
+                "openrouter repair receipt fields invalid",
+            )
+            _expect_refusal(
+                lambda: evaluate_matched_cost(
+                    [{"artifact_id": "art-rep"}],
+                    {"prep": [], "system2": [], "repair": []},
+                    {"prep": [], "screen": [], "system2": [], "repair": [or_repairs[0]]},
+                    rates,
+                ),
+                "openrouter 502 repair missing cost",
+            )
 
             fc_aid, unc_aid = "fc-loop", "unc-loop"
             b_reqs: dict[str, bytes] = {}
@@ -950,22 +980,25 @@ def _run_with_single_repair(
     raise AssertionError("unreachable")
 
 
-def _extract_astra_error_usage(raw: bytes, astra_pricing: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _extract_astra_error_usage(raw: bytes, astra_pricing: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     try:
         doc = loads_strict_json(raw)
         u = doc.get("usage") if isinstance(doc, dict) else None
         if isinstance(u, dict):
-            details = u.get("input_tokens_details") or {}
-            in_tok = u.get("input_tokens")
-            out_tok = u.get("output_tokens")
-            cached = details.get("cached_tokens", 0)
-            cache_write = details.get("cache_write_tokens", 0)
-            if all(type(n) is int and n >= 0 for n in (in_tok, out_tok, cached, cache_write)) and in_tok > 0 and out_tok > 0 and (cached + cache_write) <= in_tok:
-                norm = {"input_tokens": in_tok, "output_tokens": out_tok, "cached_tokens": cached, "cache_write_tokens": cache_write}
-                return norm, str(bill_astra_list_rate(norm, astra_pricing))
+            details = u.get("input_tokens_details")
+            if details is None:
+                details = {}
+            if isinstance(details, dict):
+                in_tok = u.get("input_tokens")
+                out_tok = u.get("output_tokens")
+                cached = details.get("cached_tokens", 0)
+                cache_write = details.get("cache_write_tokens", 0)
+                if all(type(n) is int and n >= 0 for n in (in_tok, out_tok, cached, cache_write)) and in_tok > 0 and out_tok > 0 and (cached + cache_write) <= in_tok:
+                    norm = {"input_tokens": in_tok, "output_tokens": out_tok, "cached_tokens": cached, "cache_write_tokens": cache_write}
+                    return norm, str(bill_astra_list_rate(norm, astra_pricing))
     except EvalError:
         pass
-    return {}, "0"
+    return {}, None
 
 
 def _attempt_astra_call(
@@ -1006,7 +1039,7 @@ def _attempt_astra_call(
             "response_sha256": canonical_sha256({"arm": arm, "stage": stage, "artifact_id": artifact_id, "ended_at": ended_at, "error": err_msg}),
             "packet_sha256": packet_sha256, "prompt_sha256": prompt_sha256, "schema_sha256": schema_sha, "rate_sha256": rate_sha256,
             "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "usage": {},
-            "provider_cost_usd": None, "estimated_usd_at_list_rates": "0", "error": err_msg,
+            "provider_cost_usd": None, "estimated_usd_at_list_rates": None, "error": err_msg,
         }
         return None, rep
 
@@ -1019,7 +1052,7 @@ def _attempt_astra_call(
         est = str(bill_astra_list_rate(parsed["usage"], astra_pricing))
     except EvalError as exc:
         err_msg = str(exc)
-        norm_usage, est_err = _extract_astra_error_usage(raw, astra_pricing) if status == 200 else ({}, "0")
+        norm_usage, est_err = _extract_astra_error_usage(raw, astra_pricing)
         rep = {
             "accepted": False, "synthetic": False, "artifact_id": artifact_id, "arm": arm,
             "stage": "repair", "failed_stage": stage, "seat": seat, "application": application,
@@ -1166,7 +1199,7 @@ def _call_neon_live(
     }
 
 
-def _extract_openrouter_error_usage(raw: bytes) -> tuple[int, int, str]:
+def _extract_openrouter_error_usage(raw: bytes) -> tuple[int, int, str | None]:
     try:
         doc = loads_strict_json(raw)
         u = doc.get("usage") if isinstance(doc, dict) else None
@@ -1178,9 +1211,9 @@ def _extract_openrouter_error_usage(raw: bytes) -> tuple[int, int, str]:
                 dec = Decimal(str(cost))
                 if dec.is_finite() and dec >= Decimal("0"):
                     return in_tok, out_tok, str(dec)
-    except (EvalError, ValueError):
+    except (EvalError, ValueError, ArithmeticError):
         pass
-    return 0, 0, "0"
+    return 0, 0, None
 
 
 def _attempt_openrouter_systemone_call(
@@ -1216,7 +1249,7 @@ def _attempt_openrouter_systemone_call(
             "response_sha256": canonical_sha256({"arm": "arm-screened", "stage": "screen", "judgment_id": row["judgment_id"], "ended_at": ended_at, "error": err_msg}),
             "packet_sha256": pkt_sha, "prompt_sha256": prompt_sha, "schema_sha256": schema_sha,
             "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "turns": 1,
-            "provider_cost_usd": "0", "estimated_usd_at_list_rates": None, "error": err_msg,
+            "provider_cost_usd": None, "estimated_usd_at_list_rates": None, "error": err_msg,
         }
         return None, rep
 

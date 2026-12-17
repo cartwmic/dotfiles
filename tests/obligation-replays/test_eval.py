@@ -545,6 +545,10 @@ class EvalCoreTests(unittest.TestCase):
         self.assertRaises(EvalError, evaluate_matched_cost, expected_rows, b_arms, bad_or_rep, self.rates)
         bad_sub_rep = dict(b_arms, repair=[dict(b_arms["repair"][0], provider_cost_usd="0.01")])
         self.assertRaises(EvalError, evaluate_matched_cost, expected_rows, bad_sub_rep, s_arms, self.rates)
+        bad_sub_empty = dict(b_arms, repair=[dict(b_arms["repair"][0], estimated_usd_at_list_rates=None, usage={})])
+        self.assertRaises(EvalError, evaluate_matched_cost, expected_rows, bad_sub_empty, s_arms, self.rates)
+        bad_sub_missing = dict(b_arms, repair=[{k: v for k, v in b_arms["repair"][0].items() if k != "estimated_usd_at_list_rates"}])
+        self.assertRaises(EvalError, evaluate_matched_cost, expected_rows, bad_sub_missing, s_arms, self.rates)
 
         tel = summarize_arm_telemetry(b_arms, s_arms)
         self.assertEqual(tel["added_turns"], 1782)
