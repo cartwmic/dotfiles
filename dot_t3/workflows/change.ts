@@ -46,8 +46,11 @@ import { agentCheckBin, isIntentRefusal, runAgentCheckChurn, runAgentCheckIntent
 import type { ChurnRoundInput } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { checkPriorRunHistory, escalationPrompt, recheckRepoBar, resolveRepoBar } from "../../.local/share/agent-harness/workflow_clients/resolve-bar.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
-import { checkDeferrals, endRun, progress, rollback, startRun, unmatchedStarts } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
-import { appendWorkflowRow, makeAskOwner, privateReasonsMarker, readThreadId, sendRunEndNotice, stripPrivateReasons, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { checkDeferrals, closePlaneClaim, progress, startRun } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
+import type { PlaneClaim } from "../../.local/share/agent-harness/workflow_clients/plane-lifecycle.ts";
+import { appendWorkflowRow, cancelRunEnd, endNoticeOnce, ensureRunState, makeAskOwner, planeRunEnded, removeRunState, safeWorkflowRow, stripPrivateReasons, workflowLogPath, writeRunState } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { foldUsage, readStageUsage } from "../../.local/share/agent-harness/workflow_clients/stage-usage.ts";
+import type { StageUsage } from "../../.local/share/agent-harness/workflow_clients/stage-usage.ts";
 import type { SuiteReference } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { checkSuiteProof, runSuiteProof, suiteBudgetMs, suiteOverrun, suiteRoute } from "../../.local/share/agent-harness/workflow_clients/suite-proof.ts";
 import { stageLimit, suiteStopMinutes } from "../../.local/share/agent-harness/workflow_clients/stage-limits.ts";
@@ -164,88 +167,6 @@ function logCheckinVerdicts(runName: string, replies: Array<{ name: string; pass
   for (const r of replies) logStageVerdict(runName, "checkin", r.name, r.pass ? "pass" : "gaps", r.pass ? 0 : r.gaps > 0 ? r.gaps : 1, prior);
 }
 
-/** One agent stage's usage as the run keeps it (and journals it): every number is null when the reader could not say, with `usage_reason` naming why. Null is never shown as 0. */
-type StageUsage = {
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cache_read_tokens: number | null;
-  cache_write_5m_tokens: number | null;
-  cache_write_1h_tokens: number | null;
-  cost_usd: number | null;
-  advisor_cost_usd: number | null;
-  cost_total_usd: number | null;
-  usage_reason: string | null;
-  incomplete: boolean;
-};
-const USAGE_NUMBER_KEYS = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "cost_usd", "advisor_cost_usd", "cost_total_usd"] as const;
-const finiteOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
-
-/** What `session-cost thread <id> --json` gave: its JSON, or why there is none (`no-thread`, `timeout`, `reader-missing`, `reader-failed`, `reader-bad-json`). Never throws. */
-async function readThreadUsage(threadId: string | undefined): Promise<{ json?: Record<string, unknown>; reason?: string; reader_ms: number }> {
-  if (!threadId) return { reason: "no-thread", reader_ms: 0 };
-  const started = Date.now();
-  const done = (x: { json?: Record<string, unknown>; reason?: string }) => ({ ...x, reader_ms: Date.now() - started });
-  try {
-    const res = await runCommand(threadUsageBin(), ["thread", threadId, "--json"], { timeout: threadUsageTimeoutMs() });
-    if (res.timedOut) return done({ reason: "timeout" });
-    if (res.code === null) return done({ reason: "reader-missing" });
-    if (res.code !== 0) return done({ reason: "reader-failed" });
-    try {
-      const j = JSON.parse(res.stdout) as unknown;
-      if (j && typeof j === "object" && !Array.isArray(j)) return done({ json: j as Record<string, unknown> });
-    } catch {
-      // not JSON
-    }
-    return done({ reason: "reader-bad-json" });
-  } catch {
-    return done({ reason: "reader-failed" });
-  }
-}
-
-/** The stage's usage from what the reader gave. `compact` is what the run keeps and journals; `row` is the whole `usage` row of workflows.jsonl (compact plus the working: requests, models, by_rate, advisor, skipped...). A reader reply of `{usage: null, reason}` keeps its reason. */
-function stageUsageFrom(read: { json?: Record<string, unknown>; reason?: string; reader_ms: number }): { compact: StageUsage; row: Record<string, unknown> } {
-  const j = read.json;
-  const advisor = (j?.advisor ?? null) as Record<string, unknown> | null;
-  const numbers = j && j.usage !== null
-    ? [j.input_tokens, j.output_tokens, j.cache_read_tokens, j.cache_write_5m_tokens, j.cache_write_1h_tokens, j.cost_usd, advisor?.cost_usd, j.cost_total_usd].map(finiteOrNull)
-    : null;
-  let reason: string | null = null;
-  if (!j) reason = read.reason ?? "reader-failed";
-  else if (j.usage === null) reason = typeof j.reason === "string" ? j.reason : "reader-bad-json";
-  else if (!numbers || numbers.some((n) => n === null)) reason = "reader-bad-json";
-  const ok = reason === null && numbers !== null;
-  const compact = { usage_reason: reason, incomplete: ok && j?.incomplete === true } as StageUsage;
-  USAGE_NUMBER_KEYS.forEach((k, i) => {
-    compact[k] = ok ? (numbers as number[])[i] : null;
-  });
-  const row: Record<string, unknown> = {
-    ...compact,
-    requests: ok ? finiteOrNull(j?.requests) : null,
-    models: ok ? (j?.models ?? null) : null,
-    by_rate: ok ? (j?.by_rate ?? null) : null,
-    advisor: ok ? advisor : null,
-    child_threads: ok ? finiteOrNull(j?.child_threads) : null,
-    skipped: j && Array.isArray(j.skipped) ? j.skipped : [],
-    last_write_age_s: ok ? finiteOrNull(j?.last_write_age_s) : null,
-    reader_ms: read.reader_ms,
-  };
-  return { compact, row };
-}
-
-/** The run's total: a plain fold over the stages. A null stage adds nothing to the sums and is counted in `stages_null` and named in `null_reasons`; an incomplete stage adds its numbers and is counted in `stages_incomplete`, so the total never reads as complete when it is not. */
-function foldUsage(stages: StageUsage[]): Record<string, unknown> {
-  const sum = (k: (typeof USAGE_NUMBER_KEYS)[number]) => Math.round(stages.reduce((a, s) => a + (s[k] ?? 0), 0) * 1e6) / 1e6;
-  const nullReasons: Record<string, number> = {};
-  for (const s of stages) if (s.cost_total_usd === null) nullReasons[s.usage_reason ?? "unknown"] = (nullReasons[s.usage_reason ?? "unknown"] ?? 0) + 1;
-  return {
-    stages: stages.length,
-    stages_null: stages.filter((s) => s.cost_total_usd === null).length,
-    stages_incomplete: stages.filter((s) => s.incomplete).length,
-    null_reasons: nullReasons,
-    ...Object.fromEntries(USAGE_NUMBER_KEYS.map((k) => [k, sum(k)])),
-  };
-}
-
 interface WritePlanFileResult { ok: boolean; outcome: string; path: string; bytes: number; sha256: string }
 interface ReadPlanFileResult { outcome: string; text: string; path: string; replyChars: number; fileChars: number }
 const WritePlanFileReturns = Schema.Struct({ ok: Schema.Boolean, outcome: Schema.String, path: Schema.String, bytes: Schema.Number, sha256: Schema.String });
@@ -337,24 +258,8 @@ function resolveVerifyTimeout(v: unknown): { ok: true; ms: number; clamped: bool
 
 /** The Plane client for this run: `plane-item` through the async runner (CHANGE_PLANE_ITEM_BIN overrides the binary). */
 const planeClient = () => makePlaneClient(runCommand, planeItemBin(process.env.CHANGE_PLANE_ITEM_BIN));
-
-/** True when workflows.jsonl holds a `plane-run-end` row for this run id: the run is over, so an item that still names it as holder can be reclaimed. A run on another host or one that died without a row is not found. */
-function planeRunEnded(runId: string): boolean {
-  try {
-    for (const line of fs.readFileSync(workflowLogPath(), "utf8").split("\n")) {
-      if (!line.includes("plane-run-end")) continue;
-      try {
-        const row = JSON.parse(line) as Record<string, unknown>;
-        if (row.workflow === "change" && row.stage === "plane-run-end" && row.run_id === runId) return true;
-      } catch {
-        // a half-written line
-      }
-    }
-  } catch {
-    // no log yet
-  }
-  return false;
-}
+const planeLog = (runName: string) => (stage: string, outcome: string, extra: Record<string, unknown>) =>
+  safeWorkflowRow({ workflow: "change", run: runName, stage, outcome, ...extra });
 
 /** The entries of `git worktree list --porcelain`: each worktree's folder and its branch (empty for a detached one). */
 function parseWorktreeList(stdout: string): { path: string; branch: string }[] {
@@ -644,11 +549,6 @@ export function renderIntentReview(input: IntentReviewInput): IntentReviewRender
 }
 
 const vouchBin = () =>process.env.CHANGE_VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
-const threadUsageBin = () => process.env.CHANGE_THREAD_USAGE_BIN || path.join(os.homedir(), ".local/bin/session-cost");
-const threadUsageTimeoutMs = () => {
-  const n = Number(process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS);
-  return Number.isFinite(n) && n > 0 ? n : 30_000;
-};
 const commentSyncBin = () => process.env.CHANGE_COMMENT_SYNC_BIN || path.join(os.homedir(), ".local/bin/comment-sync");
 // A repair loop has no round cap: the churn judge decides after each round. This is the backstop for a judge that never says churn: past it the next round asks the owner (continue, or stop).
 const repairBudgetMs = () => {
@@ -741,330 +641,6 @@ function readAgentReports(run: string): { count: number; lines: Array<{ ts: stri
     lines.push({ ts: String(row.ts ?? ""), stage: String(row.stage ?? ""), seat: String(row.seat ?? ""), message: String(row.message ?? "") });
   }
   return { count: lines.length, lines };
-}
-
-/** A log write that can never throw: a log file that cannot be written must not make `onEnd` reject, because T3 retries a rejected `onEnd` (END_TRIES) and the notice would go out again. */
-function safeLog(runName: string, stage: string, outcome: string, durationMs?: number, extra?: Record<string, unknown>): void {
-  try {
-    appendStageLog(runName, stage, outcome, durationMs, extra);
-  } catch {
-    // nowhere left to say it
-  }
-}
-
-/** The Plane claim of a run, as `onEnd` needs it. */
-interface PlaneClaim {
-  key: string;
-  runId: string;
-  owns: boolean;
-}
-/**
- * The per-run state file, keyed by T3's run id (`run.id` in the body, `end.id` in `onEnd`): T3 runs `onEnd` in a fresh call with no closure, so everything it needs is here. The id, never the run name or the item,
- * is the key: two runs with one name, or one that reclaims an item from another, cannot touch each other's file, and a run id with no file (a historical run, a call after `finish`) is a no-op for `onEnd`. The run-end notice has its own record (`noticeRecordPath`), kept after this file is removed, so a notice is never sent twice.
- */
-interface RunState {
-  claim: PlaneClaim | null;
-}
-/** The file name for a run id: its safe characters, plus a short hash of the whole id when any were changed. Shared by the state file and the notice record. */
-function runKeyName(t3RunId: string): string {
-  const safe = t3RunId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
-  return safe === t3RunId ? safe : `${safe}-${crypto.createHash("sha256").update(t3RunId).digest("hex").slice(0, 8)}`;
-}
-function runStatePath(t3RunId: string): string {
-  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-runs", `${runKeyName(t3RunId)}.json`);
-}
-function writeRunState(t3RunId: string | undefined, state: RunState, runName: string): void {
-  if (!t3RunId) return;
-  try {
-    const file = runStatePath(t3RunId);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(state), "utf8");
-  } catch (err) {
-    safeLog(runName, "run-state-file", "write-failed", undefined, { run_id: t3RunId, detail: String(err).slice(0, 120) });
-  }
-}
-/** Writes `{claim: null}` only when no file is there: a replayed body must not wipe the claim a first pass wrote. */
-function ensureRunState(t3RunId: string | undefined, runName: string): void {
-  if (!t3RunId || fs.existsSync(runStatePath(t3RunId))) return;
-  writeRunState(t3RunId, { claim: null }, runName);
-}
-/** null when there is no file (an unknown run); a file that is there but unreadable counts as `{claim: null}`, so it still gets removed. */
-function readRunState(t3RunId: string): RunState | null {
-  let text: string;
-  try {
-    text = fs.readFileSync(runStatePath(t3RunId), "utf8");
-  } catch {
-    return null;
-  }
-  try {
-    const c = (JSON.parse(text) as { claim?: Partial<PlaneClaim> | null }).claim;
-    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns } } : { claim: null };
-  } catch {
-    return { claim: null };
-  }
-}
-function removeRunState(t3RunId: string | undefined): void {
-  if (!t3RunId) return;
-  try {
-    fs.rmSync(runStatePath(t3RunId), { force: true });
-  } catch {
-    // a file that cannot be removed stays; it holds no claim after plane-close, and a second cancel finds the notice record and sends nothing
-  }
-}
-
-/**
- * The run-end notice record: one file per T3 run id, kept after the run's state file is removed. `reserved` is written durably before the sender runs. It becomes `notified` only after a positive
- * delivery, `send-not-ok` when the sender says not ok (an unknown outcome: a timeout can follow an accepted send), and `refused` when there is no thread (nothing dispatched). A record left at
- * `reserved` or `send-not-ok` is never retried: every later caller reports it as `notify-uncertain` for reconciliation.
- */
-const NOTICE_STATES = ["reserved", "refused", "notified", "send-not-ok"] as const;
-type NoticeState = (typeof NOTICE_STATES)[number];
-interface NoticeRecord {
-  v: 1;
-  run_id: string;
-  run: string;
-  thread_id: string;
-  thread_source: string;
-  run_outcome: string;
-  state: NoticeState;
-  reserved_at: string;
-  pid: number;
-}
-function noticeRecordPath(t3RunId: string): string {
-  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops", "change-notices", `${runKeyName(t3RunId)}.json`);
-}
-/** The error code of a failed file call (`EEXIST`, `ENOSPC`...). Never the message, which can carry a path or a reason. */
-function errorCode(err: unknown): string {
-  const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? code : "unknown";
-}
-/** Makes a new or renamed file in `dir` durable. */
-function syncDir(dir: string): void {
-  const fd = fs.openSync(dir, "r");
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // the fsync result decides
-    }
-  }
-}
-/**
- * Creates the record exclusively (`wx`) and makes it durable before anything is sent. `exists`: some call (this process, a replay, another process) already reserved this run id, so nothing is sent.
- * Once the file exists it is never unlinked, even when a later write or sync fails: an unlink would reopen the slot for a second reservation.
- */
-function reserveNotice(file: string, text: string): { kind: "reserved" } | { kind: "exists" } | { kind: "failed"; created: boolean; code: string } {
-  let fd: number;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fd = fs.openSync(file, "wx", 0o600);
-  } catch (err) {
-    const code = errorCode(err);
-    return code === "EEXIST" ? { kind: "exists" } : { kind: "failed", created: false, code };
-  }
-  let open = true;
-  try {
-    fs.writeFileSync(fd, text, "utf8");
-    fs.fsyncSync(fd);
-    open = false;
-    fs.closeSync(fd);
-    syncDir(path.dirname(file));
-    return { kind: "reserved" };
-  } catch (err) {
-    return { kind: "failed", created: true, code: errorCode(err) };
-  } finally {
-    if (open) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // the reservation is the file, not the descriptor
-      }
-    }
-  }
-}
-/** What an existing record says. `unreadable` and `invalid` (a partial or foreign file) are unknown outcomes: nothing is ever sent over them. */
-function readNotice(file: string, t3RunId: string): { kind: "valid"; state: NoticeState; threadId: string } | { kind: "unreadable" } | { kind: "invalid" } {
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    return { kind: "unreadable" };
-  }
-  try {
-    const r = JSON.parse(text) as Partial<NoticeRecord> | null;
-    if (r && r.v === 1 && r.run_id === t3RunId && (NOTICE_STATES as readonly string[]).includes(String(r.state)) && typeof r.thread_id === "string") {
-      return { kind: "valid", state: r.state as NoticeState, threadId: r.thread_id };
-    }
-    return { kind: "invalid" };
-  } catch {
-    return { kind: "invalid" };
-  }
-}
-/**
- * Replaces the record with its final state: a temp file (never `.json`), fsynced, renamed over the record, the directory synced. A failure removes the temp file and throws. If only the directory sync failed, the rename already holds the final state.
- */
-function replaceNotice(file: string, record: NoticeRecord): void {
-  const tmp = path.join(path.dirname(file), `${path.basename(file, ".json")}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
-  try {
-    const fd = fs.openSync(tmp, "wx", 0o600);
-    try {
-      fs.writeFileSync(fd, JSON.stringify(record), "utf8");
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, file);
-    syncDir(path.dirname(file));
-  } catch (err) {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // a stray temp file never ends in .json, so it is not a record
-    }
-    throw err;
-  }
-}
-/**
- * The run-end notice, at most once per T3 run id. `finish` and a cancel both come here. It never rejects: `finish` runs it in a journaled step and `onEnd` must not throw.
- * Order: identity, then an exclusive durable reservation, then the existing sender, then the confirmation. An existing reservation is never sent over; it is reported. `{ ok: true }` only after a positive delivery.
- * The rows are `end-notice` rows in workflows.jsonl. The sender's own rows (`run-end-notified`, `notify-failed`, `notify-skipped`) are unchanged.
- */
-async function endNoticeOnce(t3RunId: string | undefined, ctx: OwnerCtx, result: ChangeResult): Promise<{ ok: boolean }> {
-  const row = (outcome: string, extra: Record<string, unknown>) => safeLog(ctx.run, "end-notice", outcome, undefined, { run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });
-  try {
-    if (!t3RunId || !t3RunId.trim() || t3RunId !== t3RunId.trim()) {
-      row("notify-blocked", { reason: "no-run-id" });
-      return { ok: false };
-    }
-    const file = noticeRecordPath(t3RunId);
-    const record: NoticeRecord = {
-      v: 1,
-      run_id: t3RunId,
-      run: ctx.run,
-      thread_id: ctx.threadId,
-      thread_source: ctx.threadSource,
-      run_outcome: result.outcome,
-      state: ctx.threadId ? "reserved" : "refused",
-      reserved_at: new Date().toISOString(),
-      pid: process.pid,
-    };
-    const reserve = reserveNotice(file, JSON.stringify(record));
-    if (reserve.kind === "failed") {
-      row("notify-reserve-failed", { reason: reserve.code, created: reserve.created });
-      return { ok: false };
-    }
-    if (reserve.kind === "exists") {
-      const existing = readNotice(file, t3RunId);
-      if (existing.kind !== "valid") {
-        row("notify-uncertain", { reason: existing.kind });
-        return { ok: false };
-      }
-      const changed = existing.threadId !== ctx.threadId ? { destination_changed: true } : {};
-      if (existing.state === "notified") {
-        row("notify-suppressed", { state: "notified", ...changed });
-        return { ok: true };
-      }
-      if (existing.state === "refused") {
-        row("notify-suppressed", { state: "refused", ...changed });
-        return { ok: false };
-      }
-      row("notify-uncertain", { state: existing.state, reason: existing.state, ...changed });
-      return { ok: false };
-    }
-    // reserved by this call
-    if (record.state === "refused") {
-      await sendRunEndNotice(runCommand, "change", ctx, result);
-      row("notify-confirmed", { state: "refused" });
-      return { ok: false };
-    }
-    row("notify-reserved", { state: "reserved" });
-    let sent: { ok: boolean } | undefined;
-    try {
-      sent = await sendRunEndNotice(runCommand, "change", ctx, result);
-    } catch {
-      sent = undefined;
-    }
-    if (typeof sent?.ok !== "boolean") {
-      row("notify-uncertain", { state: "reserved", reason: "send-unknown" });
-      return { ok: false };
-    }
-    const finalState: NoticeState = sent.ok ? "notified" : "send-not-ok";
-    try {
-      replaceNotice(file, { ...record, state: finalState });
-    } catch (err) {
-      row("notify-confirm-failed", { state: "reserved", reason: errorCode(err) });
-      return { ok: sent.ok };
-    }
-    row("notify-confirmed", { state: finalState });
-    if (!sent.ok) row("notify-uncertain", { state: finalState, reason: "send-not-ok" });
-    return { ok: sent.ok };
-  } catch {
-    row("notify-uncertain", { reason: "internal" });
-    return { ok: false };
-  }
-}
-
-/**
- * Closes a Plane claim with no T3 step in it: the `plane-run-end` row, the rollback to Todo when the run did not complete and moved the item, the `ended` marker.
- * `plane-close` calls it inside its journaled step, and `onEnd` calls it directly when a run is cancelled (`checkReclaimed`). Warn-and-continue: it never throws and never masks the outcome.
- * `checkReclaimed`: a cancel arrives long after the run last looked at Plane, and another run may have reclaimed the item since. When Plane shows this run's `started` marker already matched by an `ended`
- * (the reclaimer posts it), or the item closed, the item is not ours any more: no rollback and no `ended` marker, which would take it from the live run.
- */
-async function closePlaneClaim(name: string, claim: PlaneClaim, result: { outcome: string; summary?: string }, checkReclaimed = false): Promise<void> {
-  try {
-    safeLog(name, "plane-run-end", result.outcome, undefined, { item: claim.key, run_id: claim.runId });
-    const client = planeClient();
-    if (checkReclaimed) {
-      const read = await client.show(claim.key);
-      if (read.status === "ok" && (!unmatchedStarts(read.item.comments).some((h) => h.runId === claim.runId) || ["completed", "cancelled"].includes(read.item.group))) {
-        safeLog(name, "plane-rollback", "skipped", undefined, { item: claim.key, run_id: claim.runId, detail: "reclaimed or already ended", reason: result.outcome });
-        return;
-      }
-    }
-    if (result.outcome !== "completed") {
-      const reason = `${result.outcome}${result.summary ? `: ${result.summary.replace(/\s+/g, " ").trim().slice(0, 160)}` : ""}`;
-      const back = await rollback(client, { key: claim.key, runId: claim.runId, owns: claim.owns, reason });
-      safeLog(name, "plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
-    }
-    const ended = await endRun(client, { key: claim.key, runId: claim.runId, outcome: result.outcome });
-    if (!ended.ok) safeLog(name, "plane-end", "plane-degraded", undefined, { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
-  } catch (err) {
-    safeLog(name, "plane-close", "failed", undefined, { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
-  }
-}
-
-/**
- * A cancelled run (T3's `onEnd` with outcome "cancelled"). Suspending on `agent` or `ask` interrupts the fiber, so an `Effect.ensuring` here would fire on every suspend; `onEnd` fires only on a real cancel.
- * T3 runs it as its own reserved "onEnd" step outside the run's context: no `T3.step`, no `agent`, no `ask`. It reads this run's state file by `end.id`; with no file it returns at once (0 notices, 0 Plane calls,
- * 0 log rows: T3's sweep also calls it for every historical cancelled run, and a repeat call after `finish` or a first cancel lands here). Otherwise it closes the claim, sends the notice through `endNoticeOnce` (at most once per run id) and removes the file.
- * It never rejects: T3 retries a rejected `onEnd`, which would send the notice twice.
- */
-async function endCancelled(payload: { name: string; planeItem?: string; notifyThreadId?: string }, end: { id?: string; outcome?: string; reason?: string }): Promise<void> {
-  if (end.outcome !== "cancelled") return;
-  // The same identity test as the notice itself: a cancel with no usable id is logged, never silent, and reads no state.
-  if (!end.id?.trim() || end.id !== end.id.trim()) {
-    safeLog(payload.name, "end-notice", "notify-blocked", undefined, { run_id: end.id ?? null, reason: "no-run-id" });
-    return;
-  }
-  const t3RunId = end.id;
-  try {
-    const state = readRunState(t3RunId);
-    if (!state) return;
-    const cancelled: ChangeResult = { name: payload.name, outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${end.reason ? `: ${end.reason}` : ""}` };
-    try {
-      if (state.claim) await closePlaneClaim(payload.name, state.claim, cancelled, true);
-      const thread = readThreadId(payload.notifyThreadId);
-      await endNoticeOnce(t3RunId, { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
-    } catch (err) {
-      safeLog(payload.name, "end", "cancel-cleanup-failed", undefined, { detail: String(err).slice(0, 160) });
-    } finally {
-      removeRunState(t3RunId);
-    }
-  } catch {
-    // never reject
-  }
 }
 
 /** Signed off at sign-off: `vouch verify --json` exits 0 and its `sign_off` is true (a passed file, or one the owner waived). A lowered file is not signed off. */
@@ -1338,8 +914,7 @@ workflow(
     // T3 calls this when the run ends (completed, stopped, skipped) and when it is cancelled; only a cancel needs work, because every other end already went through `finish`.
     onEnd: (payload: { name: string; planeItem?: string; notifyThreadId?: string }, end: { id: string; outcome: string; reason?: string }) =>
       Effect.gen(function* () {
-        if (end.outcome !== "cancelled") return;
-        yield* Effect.promise(() => endCancelled(payload, end));
+        yield* Effect.promise(() => cancelRunEnd(runCommand, "change", payload, end, (claim, cancelled) => closePlaneClaim(planeClient(), claim, cancelled, planeLog(payload.name), true)));
       }),
   },
   Effect.fn(function* (payload: {
@@ -1390,7 +965,7 @@ workflow(
     // Every way the run can end goes through here. The notice goes out at most once per run id (`endNoticeOnce`): a blocked, repeated or uncertain attempt is logged and never sent again. A notice that cannot be delivered is logged and the real result is still returned.
     // The Plane claim of this run, set by the `plane-start` step (a replay sets it again from the journaled result). Every way out passes `finish`, which closes the claim: a run that does not complete puts
     // the item back to Todo when it moved it, and every claimed run posts its `ended` marker and writes the `plane-run-end` row that lets the next start reclaim it. Warn-and-continue: it never masks the outcome.
-    let planeClaim: { key: string; runId: string; owns: boolean } | null = null;
+    let planeClaim: PlaneClaim | null = null;
     let planeClosed = false;
     const closePlane = (result: ChangeResult) =>
       Effect.gen(function* () {
@@ -1401,7 +976,7 @@ workflow(
           "plane-close",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            yield* Effect.promise(() => closePlaneClaim(payload.name, claim, result));
+            yield* Effect.promise(() => closePlaneClaim(planeClient(), claim, result, planeLog(payload.name)));
             return { ok: true };
           }),
         );
@@ -1419,8 +994,7 @@ workflow(
           `usage-${stage}`,
           { returns: Schema.Struct({ ok: Schema.Boolean, json: Schema.String }) },
           Effect.gen(function* () {
-            const read = yield* Effect.promise(() => readThreadUsage(threadId));
-            const u = stageUsageFrom(read);
+            const u = yield* Effect.promise(() => readStageUsage(runCommand, threadId));
             appendStageLog(payload.name, stage, "usage", undefined, { t3_run: t3RunId ?? null, thread: threadId ?? null, ...u.row });
             return { ok: true, json: JSON.stringify(u.compact) };
           }),
@@ -1478,7 +1052,7 @@ workflow(
           "notify-run-end",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            return yield* Effect.promise(() => endNoticeOnce(t3RunId, owner, shareable));
+            return yield* Effect.promise(() => endNoticeOnce(runCommand, "change", t3RunId, owner, shareable));
           }),
         );
         removeRunState(t3RunId);
@@ -1977,7 +1551,7 @@ workflow(
         const t0 = Date.now();
         const runId = `${slugify(payload.name)}-${crypto.randomBytes(4).toString("hex")}`;
         const res = planeItem
-          ? yield* Effect.promise(() => startRun(planeClient(), { key: planeItem, runId, runName: payload.name, reclaim: payload.planeReclaim === true, runEnded: planeRunEnded }))
+          ? yield* Effect.promise(() => startRun(planeClient(), { key: planeItem, runId, runName: payload.name, reclaim: payload.planeReclaim === true, runEnded: (id) => planeRunEnded("change", id) }))
           : { outcome: "missing", runId, owns: false, reclaimed: false, holders: [] as string[], markerPosted: false, detail: "the payload names no planeItem: `change` needs a live, open Plane work item (planeItem: \"PROJ-N\")" };
         const outcome = res.outcome === "ok" ? (res.reclaimed ? "reclaimed" : "ok") : res.outcome;
         appendStageLog(payload.name, "plane-guard", outcome, Date.now() - t0, { item: planeItem || null, run_id: runId, detail: res.detail.slice(0, 200), ...(res.holders.length ? { holders: res.holders } : {}) });
