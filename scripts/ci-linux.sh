@@ -27,6 +27,13 @@ if [ "$ci_pool_shard" = 2/3 ] || [ "$ci_pool_shard" = 3/3 ]; then
   is_secondary_pool=1
 fi
 
+needs_leg3_tools=0
+if [ -z "$ci_shard" ]; then
+  if [ -z "$ci_pool_shard" ] || [ "$ci_pool_shard" = 3/3 ]; then
+    needs_leg3_tools=1
+  fi
+fi
+
 cd "$(dirname "$0")/.."
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
 
@@ -59,11 +66,12 @@ export CI_OFFLINE_REAL_CHEZMOI PATH
 bun_dir=
 sdk_dir=
 pwsh_dir=
+warm_pid=
 # One copy of the source tree, and one of each slice, for the whole run: every suite that renders with chezmoi builds them in the shared folder (built once,
 # under a lock, by the first that needs it; tests/support/source_tree.py) instead of once per suite process. Off switch: delete these two lines.
 DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
 export DOTFILES_TEST_SOURCE_DIR
-trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+trap 'if [ -n "${warm_pid:-}" ]; then kill "$warm_pid" 2>/dev/null || :; fi; rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 
 # Run the workflow shard alone before preparing the remaining Linux suites.
 # Both legs continue to the pool; an invalid shard exits immediately.
@@ -87,14 +95,48 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   fi
 fi
 
-# The Windows-bridge tests (tests/agent-desktop) run PowerShell 7.7 or newer: they compile and load a .NET client, which the 7.4.6 in the kgate image failed to load in a pod. A pwsh that is
-# already on PATH and is 7.7.0 or newer is used as it is (GitHub's runner); otherwise the pinned 7.7.0 goes into a folder this script removes when it ends.
-pwsh_have=$(pwsh --version 2>/dev/null | sed 's/^PowerShell //')
-if [ "$(printf '%s\n%s\n' 7.7.0 "$pwsh_have" | sort -V | head -n 1)" != 7.7.0 ]; then
-  pwsh_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pwsh.XXXXXX")
-  scripts/ci-install-tool.sh pwsh "$pwsh_dir"
-  PATH="$pwsh_dir:$PATH"
-  export PATH
+# Only runner 3 (3/3) and unsharded runs prepare Chromium warm-up (tests/shx) and PowerShell 7.7+ (tests/agent-desktop).
+# Validate the resolved Chromium executable explicitly because scripts/warm-chromium.sh exits 0 when none is found.
+if [ "$needs_leg3_tools" -eq 1 ]; then
+  if [ ! -x scripts/warm-chromium.sh ]; then
+    echo "[ci-linux] ERROR: scripts/warm-chromium.sh is missing or not executable" >&2
+    exit 1
+  fi
+  chromium_bin=${SHX_CHROMIUM:-$(command -v chromium 2>/dev/null || true)}
+  chromium_real=
+  if [ -n "$chromium_bin" ]; then
+    chromium_real=$(readlink -f "$chromium_bin" 2>/dev/null || true)
+  fi
+  if [ -z "$chromium_real" ] || [ ! -f "$chromium_real" ] || [ ! -x "$chromium_real" ] || [ ! -r "$chromium_real" ]; then
+    echo "[ci-linux] ERROR: Chromium executable not found or not executable (set SHX_CHROMIUM or put chromium on PATH)" >&2
+    exit 1
+  fi
+  warm_started=$(date +%s)
+  scripts/warm-chromium.sh &
+  warm_pid=$!
+
+  pwsh_started=$(date +%s)
+  pwsh_have=$(pwsh --version 2>/dev/null | sed 's/^PowerShell //')
+  if [ -n "$pwsh_have" ] && [ "$(printf '%s\n%s\n' 7.7.0 "$pwsh_have" | sort -V | head -n 1)" = 7.7.0 ]; then
+    echo "[ci-linux] pwsh: reusing $pwsh_have (0s)"
+  else
+    if [ ! -x scripts/ci-install-tool.sh ]; then
+      echo "[ci-linux] ERROR: scripts/ci-install-tool.sh is missing or not executable" >&2
+      exit 1
+    fi
+    pwsh_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pwsh.XXXXXX")
+    scripts/ci-install-tool.sh pwsh "$pwsh_dir"
+    PATH="$pwsh_dir:$PATH"
+    export PATH
+    pwsh_have=$(pwsh --version 2>/dev/null | sed 's/^PowerShell //')
+    if [ -z "$pwsh_have" ] || [ "$(printf '%s\n%s\n' 7.7.0 "$pwsh_have" | sort -V | head -n 1)" != 7.7.0 ]; then
+      echo "[ci-linux] ERROR: installed pwsh ($pwsh_have) is missing or older than 7.7.0" >&2
+      exit 1
+    fi
+    echo "[ci-linux] pwsh: installed $pwsh_have in $(($(date +%s) - pwsh_started))s"
+  fi
+else
+  echo "[ci-linux] tool setup skipped for shard ${ci_pool_shard:-${ci_shard:-unknown}} (pwsh and Chromium warm-up owned by 3/3)"
 fi
 
 # The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
@@ -129,13 +171,6 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   # Off switch: delete the two assignments below and the NODE_COMPILE_CACHE line in node_tests.
   node_compile_cache=
   [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
-fi
-
-# A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-# An unsharded run starts it here. Sharded legs start it after their shard run, further down.
-if [ -z "${ci_shard:-}" ]; then
-  scripts/warm-chromium.sh &
-  warm_pid=$!
 fi
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
@@ -242,11 +277,6 @@ node_tests() {
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]
 }
-# Sharded legs start Chromium warm-up here, after their workflow shard (an unsharded run starts it above).
-if [ -n "$ci_shard" ]; then
-  scripts/warm-chromium.sh &
-  warm_pid=$!
-fi
 if [ "$is_secondary_pool" -eq 0 ]; then
   node_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node.XXXXXX")
   node_started=$(date +%s)
@@ -261,14 +291,18 @@ if [ "$is_secondary_pool" -eq 0 ]; then
     kgate_render_pid=$!
   fi
 fi
-wait "$warm_pid"
+if [ -n "${warm_pid:-}" ]; then
+  wait "$warm_pid"
+  warm_pid=
+  echo "[ci-linux] warm-chromium: warmed $chromium_real in $(($(date +%s) - warm_started))s"
+fi
 if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
+  trap 'if [ -n "${warm_pid:-}" ]; then kill "$warm_pid" 2>/dev/null || :; fi; rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")

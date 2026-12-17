@@ -330,7 +330,13 @@ POOL_LEG_3_SUITES = (
     "tests/agent-desktop",
     "tests/run-and-wake",
     "tests/release-skills",
+    "tests/ci-main-status",
+    "tests/auditing-obligations",
+    "tests/agent-kill-guard",
+    "tests/shx",
 )
+POOL_LEG_3_TOOL_SUITES = ("tests/agent-desktop", "tests/shx")
+POOL_LEG_3_FIRST_WAVE = ("tests/running-a-design-trial",)
 EXPECTED_SKIPS = frozenset((EXCLUDED_LIVE, *PUBLIC_FIXTURE_IDS))
 # The names only the ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
 SHARD_ENV = (
@@ -850,7 +856,7 @@ def _reconcile(env, report, evs, reached, rows, artifact_problems):
     return f"span {span!r} s, worst case {span_hi!r} s (budget 120 s)"
 
 
-def split_ordinary_specs(ordinary_specs, leg3_suites=POOL_LEG_3_SUITES):
+def split_ordinary_specs(ordinary_specs, leg3_suites=POOL_LEG_3_SUITES, required_leg3=POOL_LEG_3_TOOL_SUITES):
     """Three-way split of ordinary specs: preserve alternating 1/2 ownership first, then move `leg3_suites` as whole suites to leg 3."""
     if not isinstance(ordinary_specs, list) or not ordinary_specs or any(type(s) is not str or not s for s in ordinary_specs):
         raise ShardFail("ordinary suite list is empty or malformed")
@@ -868,11 +874,37 @@ def split_ordinary_specs(ordinary_specs, leg3_suites=POOL_LEG_3_SUITES):
     if missing:
         raise ShardFail(f"leg 3 suites missing from ordinary manifest: {', '.join(missing)}")
     leg3_set = set(leg3_list)
+    if required_leg3 is not None:
+        if isinstance(required_leg3, (str, bytes)) or not required_leg3:
+            raise ShardFail("required leg 3 tool suite list is empty or malformed")
+        req_list = list(required_leg3)
+        if any(type(s) is not str or not s for s in req_list):
+            raise ShardFail("required leg 3 tool suite list is malformed")
+        misplaced = [s for s in req_list if s in spec_set and s not in leg3_set]
+        if misplaced:
+            raise ShardFail(f"tool-dependent suites must run on leg 3: {', '.join(misplaced)}")
     raw1, raw2 = ordinary_specs[0::2], ordinary_specs[1::2]
     leg1 = [s for s in raw1 if s not in leg3_set]
     leg2 = [s for s in raw2 if s not in leg3_set]
     leg3 = [s for s in ordinary_specs if s in leg3_set]
     return leg1, leg2, leg3
+
+
+def pool_launch_order(pool_n, assigned_ordinary, first_wave=POOL_LEG_3_FIRST_WAVE):
+    """Execution order for pool leg `pool_n`, keeping canonical assignment order untouched."""
+    if pool_n != 3:
+        return list(assigned_ordinary)
+    if isinstance(first_wave, (str, bytes)) or not first_wave:
+        raise ShardFail("leg 3 first-wave suite list is empty or malformed")
+    promoted = list(first_wave)
+    if any(type(s) is not str or not s for s in promoted) or len(set(promoted)) != len(promoted):
+        raise ShardFail("leg 3 first-wave suite list is duplicated or malformed")
+    assigned_set = set(assigned_ordinary)
+    missing = [s for s in promoted if s not in assigned_set]
+    if missing:
+        raise ShardFail(f"leg 3 first-wave suites missing from leg 3 assignment: {', '.join(missing)}")
+    promoted_set = set(promoted)
+    return promoted + [s for s in assigned_ordinary if s not in promoted_set]
 
 
 def _pool_manifest(ordinary_all, per_test, split_args, shards_arg):
@@ -1373,7 +1405,7 @@ def main():
     pool_ev = None
     pool_ev_file = shard_env["CI_POOL_EVIDENCE_FILE"]
     pool_mode = bool(shard or pool_shard)
-    if pool_mode:   # sharded pool call (ci-linux.sh): 3 pool legs (legs 1 & 2 alternate remaining ordinary specs; leg 3 takes its 8 suites; leg 1 also runs special work)
+    if pool_mode:   # sharded pool call (ci-linux.sh): 3 pool legs (legs 1 & 2 alternate remaining ordinary specs; leg 3 takes its 12 suites; leg 1 also runs special work)
         if (pool_shard not in ("1/3", "2/3", "3/3") or change or not shard_env["CI_LEG_START_FILE"]
                 or not pool_ev_file or SHARD_DIR not in args.suites):
             print(f"FAILED (pool shard {pool_shard!r}: needs 1/3, 2/3 or 3/3, CI_LEG_START_FILE, CI_POOL_EVIDENCE_FILE, and {SHARD_DIR} in suites)")
@@ -1404,6 +1436,8 @@ def main():
         }
         try:
             leg1_ord, leg2_ord, leg3_ord = split_ordinary_specs(ordinary_all)
+            assigned_ordinary = (leg1_ord, leg2_ord, leg3_ord)[pool_n - 1]
+            launch_ordinary = pool_launch_order(pool_n, assigned_ordinary)
         except Exception as e:
             pool_ev["pool_end_mono"] = time.monotonic()
             pool_ev["pool_seconds"] = pool_ev["pool_end_mono"] - pool_start
@@ -1411,9 +1445,8 @@ def main():
             write_json(pool_ev_file, pool_ev)
             print(f"FAILED (pool shard {pool_shard}: {e})")
             return 1
-        assigned_ordinary = (leg1_ord, leg2_ord, leg3_ord)[pool_n - 1]
         pool_ev["assigned_ordinary"] = list(assigned_ordinary)
-        args.suites = list(assigned_ordinary)
+        args.suites = launch_ordinary
         if pool_n in (2, 3):
             args.per_test = []
             args.split = []
@@ -1423,7 +1456,8 @@ def main():
             shard_problem = shard_leg_problem(shard_env["CI_WORKFLOW_SHARD_FILE"], expected_shard=pool_n)
             print(f"{SHARD_DIR}: shard {pool_n} of 2 ran first in its own step; pool leg {pool_n} of 3 runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs", flush=True)
         else:
-            print(f"pool leg 3 of 3 runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs (no workflow shard)", flush=True)
+            first_wave = ", ".join(POOL_LEG_3_FIRST_WAVE)
+            print(f"pool leg 3 of 3 runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs (no workflow shard; first wave: {first_wave})", flush=True)
 
     try:
         return _run_pool(args, change, shard_env, pool_shard if pool_mode else "", assigned_ordinary if pool_mode else [], shard_problem, pool_ev, pool_start if pool_mode else 0.0)

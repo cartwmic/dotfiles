@@ -1,13 +1,20 @@
 """scripts/ci-par.py: passing suites exit 0; a failing suite or per-test id exits 1 and prints its output; empty dirs fail."""
+import hashlib
+import http.server
 import importlib.util
+import io
 import json
 import os
+import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from unittest import mock
@@ -435,6 +442,50 @@ def _sample_pool_inputs():
     return {"TESTS_RESULT": "success", "TESTS_POOL_3_RESULT": "success"}, pevs, workflow_evs
 
 
+def _ci_linux_words(repo):
+    """Extract the positional and flagged tokens passed to `python3 scripts/ci-par.py` in `scripts/ci-linux.sh`."""
+    spec = importlib.util.spec_from_file_location("runlist", repo / "dot_local" / "share" / "test-ledger" / "runlist.py")
+    runlist = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runlist)
+    text = (repo / "scripts" / "ci-linux.sh").read_text(encoding="utf-8")
+    block = re.search(r"python3 scripts/ci-par\.py(.*?)\|\| status=1", runlist.uncommented(text).replace("\\\n", " "), re.S).group(1)
+    return [w.strip("'\"") for w in block.split()]
+
+
+def _write_workflow_fixture_files(root, public_fixture_ids, crash_fails=False):
+    """Write minimal `tests/t3-workflows` fixture files matching `ci-par.py`'s shard expectations."""
+    d = root / "tests" / "t3-workflows"
+    d.mkdir(parents=True, exist_ok=True)
+    wf_body_crash = "self.fail('crash-shard2-fail')" if crash_fails else "pass"
+    (d / "test_t3_workflows_gate_and_watchdog.py").write_text(
+        textwrap.dedent(f"""\
+            import unittest
+            class T3WorkflowsTests(unittest.TestCase):
+                def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
+                    {wf_body_crash}
+                def test_gate_other(self):
+                    pass
+            """),
+        encoding="utf-8",
+    )
+    skips_code = [
+        "import unittest",
+        "class VouchConverges(unittest.TestCase):",
+        "    @unittest.skip('fixture')",
+        "    def test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread(self): pass",
+        "    @unittest.skip('fixture')",
+        "    def test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow(self): pass",
+        "    def test_vouch_ok(self): pass",
+        "class VouchRecordedRepair(unittest.TestCase):",
+    ]
+    for tid in public_fixture_ids:
+        if ".VouchRecordedRepair." in tid:
+            skips_code.append("    @unittest.skip('fixture')")
+            skips_code.append(f"    def {tid.rsplit('.', 1)[1]}(self): pass")
+    (d / "test_vouch_workflow.py").write_text("\n".join(skips_code) + "\n", encoding="utf-8")
+    (d / "test_bars.py").write_text("import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n", encoding="utf-8")
+
+
 class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
     def test_split_ordinary_specs_preserves_alternating_parity_and_moves_leg3_suites(self):
         mod = load_runner()
@@ -455,13 +506,7 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
     def test_split_ordinary_specs_on_real_ci_linux_manifest(self):
         mod = load_runner()
         repo = Path(__file__).resolve().parents[2]
-        spec = importlib.util.spec_from_file_location("runlist", repo / "dot_local" / "share" / "test-ledger" / "runlist.py")
-        runlist = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runlist)
-        text = (repo / "scripts" / "ci-linux.sh").read_text(encoding="utf-8")
-        # Extract the exact positional ordinary suites passed to python3 scripts/ci-par.py (excluding SHARD_DIR and flagged special suites).
-        block = re.search(r"python3 scripts/ci-par\.py(.*?)\|\| status=1", runlist.uncommented(text).replace("\\\n", " "), re.S).group(1)
-        words = [w.strip("'\"") for w in block.split()]
+        words = _ci_linux_words(repo)
         ordinary, i = [], 0
         while i < len(words):
             w = words[i]
@@ -475,11 +520,44 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
             else:
                 i += 1
         l1, l2, l3 = mod.split_ordinary_specs(ordinary)
-        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 71, 69, 8))
+        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 69, 67, 12))
         self.assertEqual(set(l3), set(mod.POOL_LEG_3_SUITES))
+        for moved in ("tests/ci-main-status", "tests/auditing-obligations", "tests/agent-kill-guard", "tests/shx"):
+            self.assertIn(moved, l3)
+            self.assertNotIn(moved, l1)
+            self.assertNotIn(moved, l2)
+        for tool_owner in ("tests/agent-desktop", "tests/shx"):
+            self.assertIn(tool_owner, l3)
         leg3_set = set(mod.POOL_LEG_3_SUITES)
         self.assertEqual(l1, [s for s in ordinary[0::2] if s not in leg3_set])
         self.assertEqual(l2, [s for s in ordinary[1::2] if s not in leg3_set])
+
+    def test_split_ordinary_specs_rejects_misplaced_tool_owners(self):
+        mod = load_runner()
+        for owner in mod.POOL_LEG_3_TOOL_SUITES:
+            with self.subTest(owner=owner):
+                with self.assertRaises(mod.ShardFail):
+                    mod.split_ordinary_specs(["tests/a", owner, "tests/b"], leg3_suites=("tests/b",))
+        for bad_req in ([], "", (1,)):
+            with self.subTest(bad_req=bad_req):
+                with self.assertRaises(mod.ShardFail):
+                    mod.split_ordinary_specs(["tests/a", "tests/b"], leg3_suites=("tests/b",), required_leg3=bad_req)
+        l1, l2, l3 = mod.split_ordinary_specs(["tests/a", "tests/agent-desktop", "tests/b", "tests/shx"], leg3_suites=("tests/agent-desktop", "tests/shx"))
+        self.assertEqual((l1, l2, l3), (["tests/a", "tests/b"], [], ["tests/agent-desktop", "tests/shx"]))
+
+    def test_pool_launch_order_promotes_first_wave_only_on_leg3_and_fails_closed(self):
+        mod = load_runner()
+        assigned = ["tests/seat-models", "tests/running-a-design-trial", "tests/shx"]
+        self.assertEqual(
+            mod.pool_launch_order(3, assigned),
+            ["tests/running-a-design-trial", "tests/seat-models", "tests/shx"],
+        )
+        self.assertEqual(mod.pool_launch_order(1, ["tests/a", "tests/b"]), ["tests/a", "tests/b"])
+        self.assertEqual(mod.pool_launch_order(2, ["tests/c", "tests/d"]), ["tests/c", "tests/d"])
+        for bad_wave in ([], "", ("tests/a", "tests/a"), (1,), ("tests/missing",)):
+            with self.subTest(bad_wave=bad_wave):
+                with self.assertRaises(mod.ShardFail):
+                    mod.pool_launch_order(3, assigned, first_wave=bad_wave)
 
     def test_split_ordinary_specs_rejects_empty_malformed_duplicates_and_missing_leg3(self):
         mod = load_runner()
@@ -527,12 +605,12 @@ class ReconcilePoolPureTest(unittest.TestCase):
         env, pevs, workflow_evs = _sample_pool_inputs()
         report = []
         summary = mod._reconcile_pool(env, report, pevs, workflow_evs, "42", "1", "abc123")
-        self.assertIn("pool 55 ran, 4 skipped", summary)
+        self.assertIn("pool 63 ran, 4 skipped", summary)
         joined = "\n".join(report)
-        self.assertIn("pool manifest: 12 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 8), 3 special groups (6 parts on leg 1)", joined)
+        self.assertIn("pool manifest: 16 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 12), 3 special groups (6 parts on leg 1)", joined)
         self.assertIn("pool leg 1: slots 4, assigned 2 ordinary + 3 special groups, ran 25 (ok 23, skipped 2), setup 10.000s, workflow 40.000s, wait 2.000s, pool 30.000s, leg 82.000s, pool_start 152.000, pool_end 182.000, ordinary_cpu 4.000s", joined)
         self.assertIn("pool leg 2: slots 4, assigned 2 ordinary + 0 special groups, ran 14 (ok 12, skipped 2), setup 12.000s, workflow 48.000s, wait 1.000s, pool 40.000s, leg 101.000s, pool_start 261.000, pool_end 301.000, ordinary_cpu 5.300s", joined)
-        self.assertIn("pool leg 3: slots 4, assigned 8 ordinary + 0 special groups, ran 16 (ok 16, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 4.000s", joined)
+        self.assertIn("pool leg 3: slots 4, assigned 12 ordinary + 0 special groups, ran 24 (ok 24, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 6.000s", joined)
         self.assertIn("pool leg 1 ordinary specs: tests/a, tests/c", joined)
         self.assertIn("pool leg 2 ordinary specs: tests/b, tests/d", joined)
         self.assertIn("pool leg 3 suite tests/seat-models: ran 2, skipped 0, seconds 1.000s, cpu 0.500s, start 311.000, end 312.000", joined)
@@ -631,7 +709,7 @@ class ReconcilePoolPureTest(unittest.TestCase):
                                                  rc=0, ran=1, skipped=1, seconds=0.2))
         first["special_results"].reverse()
         summary = mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
-        self.assertIn("pool 49 ran, 5 skipped", summary)
+        self.assertIn("pool 57 ran, 5 skipped", summary)
 
     def test_matching_assignment_and_results_cannot_override_the_manifest(self):
         mod = load_runner()
@@ -681,6 +759,41 @@ class ReconcilePoolPureTest(unittest.TestCase):
         self.assertIn("pool shard 2: failed, slots 4, 2 ordinary + 0 special parts, 14 ran (2 skipped)", lines[1])
         self.assertIn("pool shard 3: status not recorded, slots not recorded, pool results not recorded", lines[2])
         self.assertEqual(lines[-1], "failed pool items: pool shard 2: tests/b")
+
+    def test_reconcile_pool_separates_execution_order_and_rejects_misplaced_tool_owners(self):
+        mod = load_runner()
+        env, legs, workflow = _sample_pool_inputs()
+        # First-wave execution order in ordinary_results passes while assigned_ordinary keeps canonical manifest order.
+        legs[3]["ordinary_results"].sort(key=lambda r: (0 if r["suite"] == "tests/running-a-design-trial" else 1, r["suite"]))
+        summary = mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
+        self.assertIn("pool 63 ran, 4 skipped", summary)
+
+        # Tampering assigned_ordinary to launch order must fail closed.
+        env, legs, workflow = _sample_pool_inputs()
+        legs[3]["assigned_ordinary"] = mod.pool_launch_order(3, legs[3]["assigned_ordinary"])
+        with self.assertRaises(mod.ShardFail):
+            mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
+
+        # Misplacing tool owners onto leg 1 or leg 2 or omitting them from manifest must fail closed.
+        for owner in mod.POOL_LEG_3_TOOL_SUITES:
+            for target_leg in (1, 2):
+                with self.subTest(owner=owner, target_leg=target_leg):
+                    env, legs, workflow = _sample_pool_inputs()
+                    legs[3]["ordinary_results"] = [r for r in legs[3]["ordinary_results"] if r["suite"] != owner]
+                    legs[target_leg]["ordinary_results"].append({
+                        "suite": owner, "rc": 0, "ran": 2, "skipped": 0, "seconds": 1.0,
+                        "start_mono": legs[target_leg]["pool_start_mono"] + 1.0,
+                        "end_mono": legs[target_leg]["pool_start_mono"] + 2.0,
+                        "cpu": 0.5,
+                    })
+                    with self.assertRaises(mod.ShardFail):
+                        mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
+            with self.subTest(omit_manifest=owner):
+                env, legs, workflow = _sample_pool_inputs()
+                for leg in legs.values():
+                    leg["manifest"]["ordinary"] = [s for s in leg["manifest"]["ordinary"] if s != owner]
+                with self.assertRaises(mod.ShardFail):
+                    mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
 
 
 class WorkflowTimerHygieneTest(unittest.TestCase):
@@ -748,38 +861,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         (d / filename).write_text(textwrap.dedent(body), encoding="utf-8")
 
     def _build_fixture_repo(self, crash_fails=False, ord_fail=None, ord_empty=None, split_fail=False):
-        wf_body_crash = (
-            "self.fail('crash-shard2-fail')" if crash_fails else "pass"
-        )
-        self._write_suite(
-            "tests/t3-workflows",
-            "test_t3_workflows_gate_and_watchdog.py",
-            f"""\
-            import unittest
-            class T3WorkflowsTests(unittest.TestCase):
-                def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
-                    {wf_body_crash}
-                def test_gate_other(self):
-                    pass
-            """,
-        )
-        skips_code = [
-            "import unittest",
-            "class VouchConverges(unittest.TestCase):",
-            "    @unittest.skip('fixture')",
-            "    def test_live_a_non_converging_stop_sends_a_real_notice_to_the_coordinator_thread(self): pass",
-            "    @unittest.skip('fixture')",
-            "    def test_the_recorded_ci_speed_and_pr_triage_reports_through_the_workflow(self): pass",
-            "    def test_vouch_ok(self): pass",
-            "class VouchRecordedRepair(unittest.TestCase):",
-        ]
-        for tid in self.mod.PUBLIC_FIXTURE_IDS:
-            if ".VouchRecordedRepair." in tid:
-                method = tid.rsplit(".", 1)[1]
-                skips_code.append("    @unittest.skip('fixture')")
-                skips_code.append(f"    def {method}(self): pass")
-        self._write_suite("tests/t3-workflows", "test_vouch_workflow.py", "\n".join(skips_code) + "\n")
-        self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
+        _write_workflow_fixture_files(self.root, self.mod.PUBLIC_FIXTURE_IDS, crash_fails=crash_fails)
         for name in ("ord1", "ord2", "ord3", "ord4", *self.mod.POOL_LEG_3_SUITES):
             test_file = f"test_{Path(name).name.replace('-', '_')}.py"
             if name == ord_empty:
@@ -951,6 +1033,8 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertEqual(sorted(m for m in marks if m.startswith("leg3:")), sorted(f"leg3:{s}" for s in self.mod.POOL_LEG_3_SUITES))
         ev3 = json.loads((self.ev_dir / "pool-shard-3.json").read_text(encoding="utf-8"))
         self.assertEqual((ev3["shard"], ev3["of"]), (3, 3))
+        self.assertEqual(ev3["assigned_ordinary"], list(self.mod.POOL_LEG_3_SUITES))
+        self.assertEqual(ev3["ordinary_results"][0]["suite"], "tests/running-a-design-trial")
         for rec in ev3["ordinary_results"]:
             self.assertIn("start_mono", rec)
             self.assertIn("end_mono", rec)
@@ -1119,6 +1203,9 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         leg_rcs, art_file, jobs_file = self._run_three_legs(omit_leg3_suite="tests/seat-models")
         self.assertEqual(leg_rcs[3][2], 1, leg_rcs[3][3])
         self.assertIn("missing from ordinary manifest", leg_rcs[3][3])
+        leg_rcs, art_file, jobs_file = self._run_three_legs(omit_leg3_suite="tests/shx")
+        self.assertEqual(leg_rcs[3][2], 1, leg_rcs[3][3])
+        self.assertIn("missing from ordinary manifest", leg_rcs[3][3])
 
         leg_rcs, art_file, jobs_file = self._run_three_legs(omit_leg_start=2)
         self.assertEqual(leg_rcs[2][2], 1, leg_rcs[2][3])
@@ -1144,6 +1231,549 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         ]))
         self.assertFalse((self.ev_dir / "pool-shard-1.json").exists())
         self.assertFalse((self.ev_dir / "pool-shard-3.json").exists())
+
+    def test_leg3_launches_running_a_design_trial_first_while_keeping_canonical_assignment(self):
+        leg_start = self.ev_dir / "leg-start-3"
+        leg_start.write_text(repr(time.monotonic()), encoding="utf-8")
+        pool3_file = self.ev_dir / "pool-shard-3.json"
+        pool_args = [
+            "--per-test", "sp_pt", "--split", "2", "sp_split", "--shards", "2", "sp_shards",
+            "tests/t3-workflows", "ord1", "ord2", "ord3", "ord4", *self.mod.POOL_LEG_3_SUITES,
+        ]
+        rc, out = self._run_ci_par(pool_args, {
+            "CI_POOL_SHARD": "3/3",
+            "CI_LEG_START_FILE": str(leg_start),
+            "CI_POOL_EVIDENCE_FILE": str(pool3_file),
+            "CI_PAR_JOBS": "1",
+            "LEG_TAG": "leg3",
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertIn("first wave: tests/running-a-design-trial", out)
+        ev3 = json.loads(pool3_file.read_text(encoding="utf-8"))
+        self.assertEqual(ev3["assigned_ordinary"], list(self.mod.POOL_LEG_3_SUITES))
+        self.assertNotEqual(ev3["assigned_ordinary"][0], "tests/running-a-design-trial")
+        self.assertEqual(ev3["ordinary_results"][0]["suite"], "tests/running-a-design-trial")
+        earliest = min(ev3["ordinary_results"], key=lambda r: r["start_mono"])
+        self.assertEqual(earliest["suite"], "tests/running-a-design-trial")
+        leg3_marks = [m for m in self.marks.read_text(encoding="utf-8").splitlines() if m.startswith("leg3:")]
+        self.assertEqual(leg3_marks[0], "leg3:tests/running-a-design-trial")
+
+
+def _host_platform():
+    os_name = {"Linux": "linux", "Darwin": "darwin"}[platform.system()]
+    cpu = {"x86_64": "amd64", "AMD64": "amd64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine()]
+    return f"{os_name}-{cpu}"
+
+
+def _pwsh_tar_gz(version_text):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        pwsh_script = f"#!/bin/sh\necho 'PowerShell {version_text}'\n".encode("utf-8")
+        info = tarfile.TarInfo("pwsh")
+        info.size = len(pwsh_script)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(pwsh_script))
+        lib_data = b"pwsh-runtime\n"
+        lib_info = tarfile.TarInfo("lib.txt")
+        lib_info.size = len(lib_data)
+        lib_info.mode = 0o644
+        tar.addfile(lib_info, io.BytesIO(lib_data))
+    return buf.getvalue()
+
+
+class _ToolArchiveServer:
+    """In-process HTTP server serving +pwsh tar.gz archives for real scripts/ci-install-tool.sh."""
+
+    def __init__(self, body, status=200, path="/PowerShell/PowerShell/releases/download/v7.7.0/powershell-7.7.0-linux-x64.tar.gz"):
+        self.hits = 0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.hits += 1
+                if status != 200 or self.path != path:
+                    self.send_response(status if status != 200 else 404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class CiLinuxToolPrepTest(unittest.TestCase):
+    """Real scripts/ci-linux.sh + real repo helpers in an isolated workspace (no mock repo scripts)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.repo = Path(__file__).resolve().parents[2]
+        self.mod = load_runner()
+        self.ev_dir = self.root / "ev"
+        self.ev_dir.mkdir()
+        self.xdg_cache = self.root / "xdg-cache"
+        self.xdg_runtime = self.root / "xdg-runtime"
+        self.xdg_runtime.mkdir(mode=0o700)
+        self.event_log = self.root / "events.log"
+        self.pwsh_log = self.root / "pwsh.log"
+        self.toolbin = self.root / "toolbin"
+        self.toolbin.mkdir()
+        self.chr_install = self.root / "chromium-install"
+        self.chr_install.mkdir()
+        self._populate_workspace()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _populate_workspace(self):
+        scripts_dst = self.ws / "scripts"
+        scripts_dst.mkdir()
+        (scripts_dst / "ci-offline").mkdir()
+        for rel in (
+            "scripts/ci-linux.sh",
+            "scripts/warm-chromium.sh",
+            "scripts/ci-install-tool.sh",
+            "scripts/ci-wait.sh",
+            "scripts/ci-par.py",
+            "scripts/ci-par-suites.py",
+            "scripts/ci-par-fork.py",
+            "scripts/ci-tool-pins.txt",
+            "scripts/ci-offline/chezmoi",
+            "scripts/lint-timing-waits",
+            "scripts/check-vouch-pass-string.sh",
+        ):
+            shutil.copy2(self.repo / rel, self.ws / rel)
+        (scripts_dst / "lint-timing-waits.baseline").write_text("# empty baseline for isolated ci-linux test\n", encoding="utf-8")
+
+        real_cat = shutil.which("cat")
+        self.assertIsNotNone(real_cat)
+        cat_wrapper = self.toolbin / "cat"
+        cat_wrapper.write_text(
+            textwrap.dedent(f"""\
+                #!/bin/sh
+                case "${{1:-}}" in
+                  "${{WARM_CHROME_PREFIX:-/nonexistent}}"/*)
+                    if [ -n "${{CAT_GATE_ONCE:-}}" ] && mkdir "$CAT_GATE_ONCE" 2>/dev/null; then
+                      printf 'ready\\n' > "$CAT_READY_FIFO"
+                      IFS= read -r _ < "$CAT_RELEASE_FIFO"
+                    fi
+                    if [ -n "${{EVENT_LOG:-}}" ]; then
+                      for arg in "$@"; do
+                        printf 'warm:%s\\n' "$arg" >> "$EVENT_LOG"
+                      done
+                    fi
+                    ;;
+                esac
+                exec {real_cat} "$@"
+                """),
+            encoding="utf-8",
+        )
+        cat_wrapper.chmod(0o755)
+
+        for name in (
+            "sh", "python3", "curl", "tar", "gzip", "gunzip", "sha256sum", "shasum", "readlink", "find",
+            "dirname", "id", "mkdir", "chmod", "mktemp", "rm", "awk", "uname",
+            "sed", "sort", "head", "date", "cp", "mv", "ln", "grep", "cut", "env",
+            "zsh", "lsof", "rsync", "chezmoi",
+        ):
+            found = shutil.which(name)
+            if found:
+                (self.toolbin / name).symlink_to(found)
+        for name, body in (
+            ("node", "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'v22.12.0'; fi\nexit 0\n"),
+            ("bun", "#!/bin/sh\nexit 0\n"),
+        ):
+            p = self.toolbin / name
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+
+        # Pre-populate Pi SDK marker so unsharded and runner-1 runs reuse it offline.
+        sdk_pkgs = self.xdg_cache / "dotfiles-ci" / "pi-sdk-1.6.0-nodev22.12.0" / "lib" / "node_modules" / "@earendil-works"
+        for pkg in ("pi-coding-agent", "pi-tui"):
+            (sdk_pkgs / pkg).mkdir(parents=True, exist_ok=True)
+            (sdk_pkgs / pkg / "package.json").write_text('{"version": "1.6.0"}\n', encoding="utf-8")
+
+        # Dummy KGATE_SCRIPT avoids running real tests/kgate chezmoi render.
+        (self.root / "kgate-dummy.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        # Build minimal suites for every spec in real scripts/ci-linux.sh.
+        words = _ci_linux_words(self.repo)
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if w in ("--split", "--shards"):
+                count, d = int(words[i + 1]), words[i + 2]
+                suite_dir = self.ws / d
+                suite_dir.mkdir(parents=True, exist_ok=True)
+                methods = "".join(f"    def test_{k}(self): pass\n" for k in range(count))
+                (suite_dir / "test_part.py").write_text(f"import unittest\nclass P(unittest.TestCase):\n{methods}", encoding="utf-8")
+                if d == "tests/kgate":
+                    (suite_dir / "timing-bound.txt").write_text("# empty\n", encoding="utf-8")
+                i += 3
+            elif w in ("--per-test", "--hold", "--hold-file"):
+                i += 2
+            elif w == self.mod.SHARD_DIR:
+                _write_workflow_fixture_files(self.ws, self.mod.PUBLIC_FIXTURE_IDS)
+                i += 1
+            elif ":" in w:
+                folder, _, pat = w.partition(":")
+                d = self.ws / folder
+                d.mkdir(parents=True, exist_ok=True)
+                fname = "test_item.py" if "*" in pat else pat
+                (d / fname).write_text("import unittest\nclass C(unittest.TestCase):\n    def test_ok(self): pass\n", encoding="utf-8")
+                i += 1
+            else:
+                d = self.ws / w
+                d.mkdir(parents=True, exist_ok=True)
+                if w == "tests/shx":
+                    (d / "test_shx_mark.py").write_text(
+                        textwrap.dedent("""\
+                            import os, unittest
+                            class S(unittest.TestCase):
+                                def test_mark(self):
+                                    log = os.environ.get("EVENT_LOG")
+                                    if log:
+                                        with open(log, "a", encoding="utf-8") as fh:
+                                            fh.write("shx:ran\\n")
+                            """),
+                        encoding="utf-8",
+                    )
+                elif w == "tests/agent-desktop":
+                    (d / "test_pwsh_check.py").write_text(
+                        textwrap.dedent("""\
+                            import os, shutil, subprocess, unittest
+                            class D(unittest.TestCase):
+                                def test_pwsh(self):
+                                    p = shutil.which("pwsh")
+                                    self.assertIsNotNone(p)
+                                    out = subprocess.check_output([p, "--version"], text=True).strip()
+                                    log = os.environ.get("PWSH_LOG")
+                                    if log:
+                                        with open(log, "a", encoding="utf-8") as fh:
+                                            fh.write(f"{p}|{out}\\n")
+                            """),
+                        encoding="utf-8",
+                    )
+                else:
+                    (d / "test_ok.py").write_text("import unittest\nclass O(unittest.TestCase):\n    def test_ok(self): pass\n", encoding="utf-8")
+                i += 1
+
+        # Chromium binary and sibling data files for real scripts/warm-chromium.sh.
+        (self.chr_install / "chrome").write_bytes(b"#!/bin/sh\nexit 0\n")
+        (self.chr_install / "chrome").chmod(0o755)
+        for data_name in ("resources.pak", "icudtl.dat", "v8_context_snapshot.bin"):
+            (self.chr_install / data_name).write_bytes(b"data")
+
+    def _write_pins(self, body):
+        sha = hashlib.sha256(body).hexdigest()
+        pins = self.root / "pwsh-pins.txt"
+        pins.write_text(
+            f"pwsh v7.7.0 {_host_platform()} PowerShell/PowerShell powershell-7.7.0-linux-x64.tar.gz {sha} +pwsh\n",
+            encoding="utf-8",
+        )
+        return pins
+
+    def _base_env(self, extra_path=(), extra_env=None):
+        env = {
+            "PATH": ":".join([str(p) for p in (*extra_path, self.toolbin)]),
+            "HOME": str(self.root / "home"),
+            "TMPDIR": str(self.root),
+            "XDG_CACHE_HOME": str(self.xdg_cache),
+            "XDG_RUNTIME_DIR": str(self.xdg_runtime),
+            "KGATE_SCRIPT": str(self.root / "kgate-dummy.sh"),
+            "CI_PAR_JOBS": "4",
+            "CI_TOOL_RETRY_DELAY": "0",
+            "EVENT_LOG": str(self.event_log),
+            "PWSH_LOG": str(self.pwsh_log),
+            "WARM_CHROME_PREFIX": str(self.chr_install),
+        }
+        (self.root / "home").mkdir(exist_ok=True)
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    def _run_ci_linux(self, extra_path=(), extra_env=None):
+        env = self._base_env(extra_path=extra_path, extra_env=extra_env)
+        r = subprocess.run(["sh", str(self.ws / "scripts" / "ci-linux.sh")], env=env, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout, r.stderr
+
+    def _make_pwsh_bin(self, name, version_text):
+        d = self.root / name
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "pwsh"
+        p.write_text(f"#!/bin/sh\necho 'PowerShell {version_text}'\n", encoding="utf-8")
+        p.chmod(0o755)
+        return d
+
+    def _run_gated_warmup(self, tag, extra_path=(), extra_env=None, on_ready=None):
+        ready_fifo = self.root / f"{tag}-ready.fifo"
+        release_fifo = self.root / f"{tag}-release.fifo"
+        os.mkfifo(ready_fifo)
+        os.mkfifo(release_fifo)
+        gate_once = self.root / f"{tag}-gate-once"
+        env = self._base_env(
+            extra_path=extra_path,
+            extra_env={
+                "CAT_READY_FIFO": str(ready_fifo),
+                "CAT_RELEASE_FIFO": str(release_fifo),
+                "CAT_GATE_ONCE": str(gate_once),
+                **(extra_env or {}),
+            },
+        )
+        proc = subprocess.Popen(["sh", str(self.ws / "scripts" / "ci-linux.sh")], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        prev_alarm = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(RuntimeError("warm-chromium gate did not open")))
+        signal.alarm(30)
+        try:
+            with open(ready_fifo, "r", encoding="utf-8") as rfh:
+                self.assertEqual(rfh.read().strip(), "ready")
+            if on_ready is not None:
+                on_ready()
+            with open(release_fifo, "w", encoding="utf-8") as wfh:
+                wfh.write("go\n")
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, prev_alarm)
+        stdout, stderr = proc.communicate(timeout=120)
+        return proc.returncode, stdout, stderr
+
+    def test_runner3_installs_pwsh_warms_chromium_before_ci_par_and_reuses_pwsh_when_ready(self):
+        body = _pwsh_tar_gz("7.7.0")
+        pins = self._write_pins(body)
+        server = _ToolArchiveServer(body)
+        self.addCleanup(server.close)
+
+        old_pwsh = self._make_pwsh_bin("pwsh-old", "7.4.6")
+        leg3_start = self.ev_dir / "leg-start-3"
+        leg3_start.write_text(repr(time.monotonic()), encoding="utf-8")
+        pool3_file = self.ev_dir / "pool-shard-3.json"
+
+        def verify_before_release():
+            self.assertFalse(pool3_file.exists(), "ci-par.py must not start before warm-chromium completes")
+            events_so_far = self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else ""
+            self.assertNotIn("shx:ran", events_so_far)
+
+        rc, stdout, stderr = self._run_gated_warmup(
+            "runner3",
+            extra_path=(old_pwsh,),
+            extra_env={
+                "CI_POOL_SHARD": "3/3",
+                "CI_LEG_START_FILE": str(leg3_start),
+                "CI_POOL_EVIDENCE_FILE": str(pool3_file),
+                "CI_TOOL_BASE_URL": server.url,
+                "CI_TOOL_PINS": str(pins),
+                "SHX_CHROMIUM": str(self.chr_install / "chrome"),
+            },
+            on_ready=verify_before_release,
+        )
+        self.assertEqual(rc, 0, stdout + stderr)
+        self.assertEqual(server.hits, 1)
+        self.assertIn("[ci-linux] pwsh: installed 7.7.0 in", stdout)
+        self.assertIn(f"[ci-linux] warm-chromium: warmed {self.chr_install / 'chrome'} in", stdout)
+        self.assertIn("PowerShell 7.7.0", self.pwsh_log.read_text(encoding="utf-8"))
+        events = self.event_log.read_text(encoding="utf-8").splitlines()
+        shx_idx = events.index("shx:ran")
+        warm_indices = [idx for idx, line in enumerate(events) if line.startswith("warm:")]
+        self.assertTrue(warm_indices)
+        self.assertTrue(all(idx < shx_idx for idx in warm_indices), events)
+        warmed_files = {line.split(":", 1)[1] for line in events if line.startswith("warm:")}
+        self.assertEqual(
+            warmed_files,
+            {str(self.chr_install / n) for n in ("chrome", "resources.pak", "icudtl.dat", "v8_context_snapshot.bin")},
+        )
+
+        # Reuse existing pwsh >= 7.7.0 and chromium on PATH with zero HTTP downloads.
+        self.event_log.unlink(missing_ok=True)
+        self.pwsh_log.unlink(missing_ok=True)
+        pool3_file.unlink(missing_ok=True)
+        ready_pwsh = self._make_pwsh_bin("pwsh-ready", "7.7.0")
+        chr_bin = self.root / "chr-bin"
+        chr_bin.mkdir()
+        (chr_bin / "chromium").symlink_to(self.chr_install / "chrome")
+        rc, out, err = self._run_ci_linux(
+            extra_path=(ready_pwsh, chr_bin),
+            extra_env={
+                "CI_POOL_SHARD": "3/3",
+                "CI_LEG_START_FILE": str(leg3_start),
+                "CI_POOL_EVIDENCE_FILE": str(pool3_file),
+                "CI_TOOL_BASE_URL": server.url,
+                "CI_TOOL_PINS": str(pins),
+            },
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(server.hits, 1, "reuse must not hit ci-install-tool server")
+        self.assertIn("[ci-linux] pwsh: reusing 7.7.0 (0s)", out)
+        self.assertIn(f"[ci-linux] warm-chromium: warmed {self.chr_install / 'chrome'} in", out)
+        self.assertIn("PowerShell 7.7.0", self.pwsh_log.read_text(encoding="utf-8"))
+
+    def test_unsharded_prepares_pwsh_and_warms_chromium_before_ci_par(self):
+        body = _pwsh_tar_gz("7.7.0")
+        pins = self._write_pins(body)
+        server = _ToolArchiveServer(body)
+        self.addCleanup(server.close)
+
+        def verify_before_release():
+            events_so_far = self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else ""
+            self.assertNotIn("shx:ran", events_so_far)
+
+        rc, stdout, stderr = self._run_gated_warmup(
+            "unsharded",
+            extra_env={
+                "CI_TOOL_BASE_URL": server.url,
+                "CI_TOOL_PINS": str(pins),
+                "SHX_CHROMIUM": str(self.chr_install / "chrome"),
+            },
+            on_ready=verify_before_release,
+        )
+        self.assertEqual(rc, 0, stdout + stderr)
+        self.assertEqual(server.hits, 1)
+        self.assertIn("[ci-linux] pwsh: installed 7.7.0 in", stdout)
+        self.assertIn(f"[ci-linux] warm-chromium: warmed {self.chr_install / 'chrome'} in", stdout)
+        self.assertIn("check-vouch-pass-string: no code outside vouch names the pass text", stdout)
+        self.assertIn("PowerShell 7.7.0", self.pwsh_log.read_text(encoding="utf-8"))
+        events = self.event_log.read_text(encoding="utf-8").splitlines()
+        shx_idx = events.index("shx:ran")
+        warm_indices = [idx for idx, line in enumerate(events) if line.startswith("warm:")]
+        self.assertTrue(warm_indices)
+        self.assertTrue(all(idx < shx_idx for idx in warm_indices), events)
+
+    def test_runners_1_and_2_skip_pwsh_and_chromium_warmup(self):
+        body = _pwsh_tar_gz("7.7.0")
+        pins = self._write_pins(body)
+        server = _ToolArchiveServer(body)
+        self.addCleanup(server.close)
+        old_pwsh = self._make_pwsh_bin("pwsh-746", "7.4.6")
+        chr_bin = self.root / "chr-bin-skip"
+        chr_bin.mkdir()
+        (chr_bin / "chromium").symlink_to(self.chr_install / "chrome")
+
+        for n in (1, 2):
+            with self.subTest(runner=n):
+                self.event_log.unlink(missing_ok=True)
+                leg_start = self.ev_dir / f"leg-start-{n}"
+                leg_start.write_text(repr(time.monotonic()), encoding="utf-8")
+                marker_file = self.ev_dir / f"marker-{n}.json"
+                marker_file.write_text(
+                    json.dumps({"name": f"workflow-shard-{n}-marker-attempt-1", "artifact_id": 100 + n, "before_mono": time.monotonic(), "after_mono": time.monotonic()}),
+                    encoding="utf-8",
+                )
+                wf_file = self.ev_dir / f"workflow-shard-{n}.json"
+                pool_file = self.ev_dir / f"pool-shard-{n}.json"
+                rc, out, err = self._run_ci_linux(
+                    extra_path=(old_pwsh, chr_bin),
+                    extra_env={
+                        "CI_WORKFLOW_SHARD": f"{n}/2",
+                        "CI_WORKFLOW_SHARD_FILE": str(wf_file),
+                        "CI_POOL_SHARD": f"{n}/3",
+                        "CI_LEG_START_FILE": str(leg_start),
+                        "CI_MARKER_FILE": str(marker_file),
+                        "CI_POOL_EVIDENCE_FILE": str(pool_file),
+                        "CI_TOOL_BASE_URL": server.url,
+                        "CI_TOOL_PINS": str(pins),
+                        "SHX_CHROMIUM": str(self.chr_install / "chrome"),
+                    },
+                )
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(server.hits, 0, "runners 1 and 2 must never install pwsh")
+                self.assertNotIn("warm:", self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else "")
+                self.assertIn(f"[ci-linux] tool setup skipped for shard {n}/3", out)
+                self.assertFalse(json.loads(wf_file.read_text(encoding="utf-8"))["failed"])
+                self.assertFalse(json.loads(pool_file.read_text(encoding="utf-8"))["failed"])
+                if n == 1:
+                    self.assertIn("check-vouch-pass-string:", out)
+                else:
+                    self.assertNotIn("check-vouch-pass-string:", out)
+
+    def test_missing_or_failed_tool_prep_fails_before_ci_par_on_runner3_and_unsharded(self):
+        good_body = _pwsh_tar_gz("7.7.0")
+        good_pins = self._write_pins(good_body)
+        good_server = _ToolArchiveServer(good_body)
+        self.addCleanup(good_server.close)
+        old_archive = _pwsh_tar_gz("7.4.6")
+        old_pins = self.root / "pwsh-old-pins.txt"
+        old_pins.write_text(
+            f"pwsh v7.7.0 {_host_platform()} PowerShell/PowerShell powershell-7.7.0-linux-x64.tar.gz {hashlib.sha256(old_archive).hexdigest()} +pwsh\n",
+            encoding="utf-8",
+        )
+        old_server = _ToolArchiveServer(old_archive)
+        self.addCleanup(old_server.close)
+        bad_sha_pins = self.root / "pwsh-bad-sha-pins.txt"
+        bad_sha_pins.write_text(
+            f"pwsh v7.7.0 {_host_platform()} PowerShell/PowerShell powershell-7.7.0-linux-x64.tar.gz {'0' * 64} +pwsh\n",
+            encoding="utf-8",
+        )
+
+        broken_link = self.root / "broken-chromium"
+        broken_link.symlink_to(self.root / "missing-target")
+        chr_dir = self.root / "chr-dir"
+        chr_dir.mkdir()
+        nonexec_chr = self.root / "nonexec-chrome"
+        nonexec_chr.write_bytes(b"#!/bin/sh\nexit 0\n")
+        nonexec_chr.chmod(0o644)
+
+        cases = [
+            ("missing chromium", {}, "Chromium executable not found"),
+            ("nonexistent SHX_CHROMIUM", {"SHX_CHROMIUM": str(self.root / "no-such-chrome")}, "Chromium executable not found"),
+            ("broken symlink SHX_CHROMIUM", {"SHX_CHROMIUM": str(broken_link)}, "Chromium executable not found"),
+            ("directory SHX_CHROMIUM", {"SHX_CHROMIUM": str(chr_dir)}, "Chromium executable not found"),
+            ("non-executable SHX_CHROMIUM", {"SHX_CHROMIUM": str(nonexec_chr)}, "Chromium executable not found"),
+            ("ci-install-tool bad sha256", {"SHX_CHROMIUM": str(self.chr_install / "chrome"), "CI_TOOL_PINS": str(bad_sha_pins)}, "checksum mismatch"),
+            ("installed pwsh older than 7.7.0", {"SHX_CHROMIUM": str(self.chr_install / "chrome"), "CI_TOOL_BASE_URL": old_server.url, "CI_TOOL_PINS": str(old_pins)}, "older than 7.7.0"),
+        ]
+        leg3_start = self.ev_dir / "leg-start-3-fail"
+        leg3_start.write_text(repr(time.monotonic()), encoding="utf-8")
+        pool3_file = self.ev_dir / "pool-shard-3-fail.json"
+        for mode_name, mode_env in (
+            ("runner3", {"CI_POOL_SHARD": "3/3", "CI_LEG_START_FILE": str(leg3_start), "CI_POOL_EVIDENCE_FILE": str(pool3_file)}),
+            ("unsharded", {}),
+        ):
+            for label, case_env, err_substr in cases:
+                with self.subTest(mode=mode_name, label=label):
+                    self.event_log.unlink(missing_ok=True)
+                    pool3_file.unlink(missing_ok=True)
+                    merged = {"CI_TOOL_BASE_URL": good_server.url, "CI_TOOL_PINS": str(good_pins), **mode_env, **case_env}
+                    rc, out, err = self._run_ci_linux(extra_env=merged)
+                    self.assertNotEqual(rc, 0, out + err)
+                    self.assertIn(err_substr, out + err)
+                    self.assertFalse(pool3_file.exists(), "ci-par.py must not run when tool prep fails")
+                    events = self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else ""
+                    self.assertNotIn("shx:ran", events)
+
+            with self.subTest(mode=mode_name, label="warm-chromium read failure after resolution"):
+                self.event_log.unlink(missing_ok=True)
+                pool3_file.unlink(missing_ok=True)
+                temp_chr_dir = self.root / f"temp-chr-{mode_name}"
+                temp_chr_dir.mkdir()
+                temp_chr = temp_chr_dir / "chrome"
+                temp_chr.write_bytes(b"#!/bin/sh\nexit 0\n")
+                temp_chr.chmod(0o755)
+                rc, out, err = self._run_gated_warmup(
+                    f"fail-{mode_name}",
+                    extra_env={
+                        "CI_TOOL_BASE_URL": good_server.url,
+                        "CI_TOOL_PINS": str(good_pins),
+                        "WARM_CHROME_PREFIX": str(temp_chr_dir),
+                        "SHX_CHROMIUM": str(temp_chr),
+                        **mode_env,
+                    },
+                    on_ready=temp_chr.unlink,
+                )
+                self.assertNotEqual(rc, 0, out + err)
+                self.assertFalse(pool3_file.exists(), "ci-par.py must not run when warm-chromium fails")
+                events = self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else ""
+                self.assertNotIn("shx:ran", events)
 
 
 if __name__ == "__main__":
