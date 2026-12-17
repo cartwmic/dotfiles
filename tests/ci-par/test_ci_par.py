@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1237,8 +1238,8 @@ def _host_platform():
     return f"{os_name}-{cpu}"
 
 
-def _real_tool_tarball():
-    real_bin = Path(shutil.which("true")).read_bytes()
+def _real_tool_tarball(program_bytes=None):
+    real_bin = Path(shutil.which("true")).read_bytes() if program_bytes is None else program_bytes
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         info = tarfile.TarInfo("pwsh")
@@ -1602,6 +1603,8 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             ("PowerShell 7.4.6", False),
             ("PowerShell 7.6.9", False),
             ("PowerShell 7.7.0-rc.1", False),
+            ("PowerShell 7.7.0-preview.1", False),
+            ("PowerShell 7.7.0.1", False),
             ("PowerShell 7.7", False),
             ("7.7.0", False),
             ("PowerShell invalid", False),
@@ -1617,12 +1620,26 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 )
                 self.assertEqual(r.returncode == 0, want_ok, r.stdout + r.stderr)
 
-        tar_body = _real_tool_tarball()
-        sha = hashlib.sha256(tar_body).hexdigest()
-        pins = self.root / "pins.txt"
-        pins.write_text(f"pwsh v7.7.0 {_host_platform()} example/pwsh pwsh-7.7.0.tar.gz {sha} +pwsh\n", encoding="utf-8")
-        server = _ToolServer(tar_body, "/example/pwsh/releases/download/v7.7.0/pwsh-7.7.0.tar.gz")
-        self.addCleanup(server.close)
+        def make_pwsh_server(tag, program_bytes=None):
+            body = _real_tool_tarball(program_bytes)
+            digest = hashlib.sha256(body).hexdigest()
+            pin_file = self.root / f"pins_{tag}.txt"
+            tar_name = f"pwsh-{tag}.tar.gz"
+            url_path = f"/example/pwsh/releases/download/v7.7.0/{tar_name}"
+            pin_file.write_text(f"pwsh v7.7.0 {_host_platform()} example/pwsh {tar_name} {digest} +pwsh\n", encoding="utf-8")
+            srv = _ToolServer(body, url_path)
+            self.addCleanup(srv.close)
+            return pin_file, srv
+
+        bad_pins, bad_server = make_pwsh_server("bad")
+        rc_pins, rc_server = make_pwsh_server(
+            "rc1",
+            b"#!/bin/sh\nif [ \"${1:-}\" = --version ]; then echo 'PowerShell 7.7.0-rc.1'; fi\n",
+        )
+        valid_pins, valid_server = make_pwsh_server(
+            "770",
+            b"#!/bin/sh\nif [ \"${1:-}\" = --version ]; then echo 'PowerShell 7.7.0'; fi\n",
+        )
 
         ext_tmp = self.root / "ext_tools_tmp"
         ext_tmp.mkdir()
@@ -1630,42 +1647,16 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         xdg.mkdir()
         bindir = self._restricted_bin(name="bin_tools")
 
-        for pool_shard, ci_shard in (("1/3", "1/2"), ("2/3", "2/2")):
-            with self.subTest(skip_leg=(pool_shard, ci_shard)):
-                before = server.hits
-                r = self._run_header_sh(
-                    f"ci_linux_register_traps\nci_linux_prepare_leg3_tools {pool_shard!r} {ci_shard!r}\n",
-                    cwd=REPO,
-                    env={
-                        "PATH": str(bindir),
-                        "TMPDIR": str(ext_tmp),
-                        "CI_TOOL_BASE_URL": server.url,
-                        "CI_TOOL_PINS": str(pins),
-                        "CI_TOOL_RETRY_DELAY": "0",
-                    },
-                )
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(server.hits, before)
-                self.assertIn("pwsh and chromium warm skipped", r.stdout)
-
-        install_dest = self.root / "pwsh_install"
-        r_inst = subprocess.run(
-            [SH, str(REPO / "scripts" / "ci-install-tool.sh"), "pwsh", str(install_dest)],
-            cwd=REPO,
-            env={
-                "PATH": str(bindir),
-                "TMPDIR": str(ext_tmp),
-                "CI_TOOL_BASE_URL": server.url,
-                "CI_TOOL_PINS": str(pins),
-                "CI_TOOL_RETRY_DELAY": "0",
-            },
-            capture_output=True,
-            text=True,
-            timeout=60,
+        cat_wrap_dir = self.root / "cat_wrap_bin"
+        cat_wrap_dir.mkdir()
+        cat_log = self.root / "cat.log"
+        real_cat = shutil.which("cat")
+        cat_wrapper = cat_wrap_dir / "cat"
+        cat_wrapper.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$CAT_LOG"\nexec {shlex.quote(real_cat)} "$@"\n',
+            encoding="utf-8",
         )
-        self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
-        self.assertTrue((install_dest / "pwsh").is_symlink())
-        self.assertTrue(os.access(install_dest / "pwsh", os.X_OK))
+        cat_wrapper.chmod(0o755)
 
         chromium_dir = self.root / "chromium"
         chromium_dir.mkdir()
@@ -1675,78 +1666,214 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         (chromium_dir / "resources.pak").write_bytes(b"pak")
         (chromium_dir / "icudtl.dat").write_bytes(b"dat")
 
-        r_warm = self._run_header_sh(
-            "ci_linux_register_traps\nci_linux_warm_and_verify_chromium\n",
-            cwd=REPO,
-            env={"PATH": str(bindir), "TMPDIR": str(ext_tmp), "SHX_CHROMIUM": str(chrome)},
-        )
-        self.assertEqual(r_warm.returncode, 0, r_warm.stdout + r_warm.stderr)
-        self.assertIn(f"[ci-linux] chromium ready: {chrome}", r_warm.stdout)
+        for pool_shard, ci_shard in (("1/3", "1/2"), ("2/3", "2/2")):
+            for with_shx_env in (False, True):
+                with self.subTest(skip_leg=(pool_shard, ci_shard), with_shx_env=with_shx_env):
+                    cat_log.unlink(missing_ok=True)
+                    before = valid_server.hits
+                    env = {
+                        "PATH": f"{cat_wrap_dir}:{bindir}",
+                        "TMPDIR": str(ext_tmp),
+                        "CI_TOOL_BASE_URL": valid_server.url,
+                        "CI_TOOL_PINS": str(valid_pins),
+                        "CI_TOOL_RETRY_DELAY": "0",
+                        "CAT_LOG": str(cat_log),
+                    }
+                    if with_shx_env:
+                        env["SHX_CHROMIUM"] = str(chrome)
+                    r = self._run_header_sh(
+                        "ci_linux_register_traps\n"
+                        f"ci_linux_start_leg3_tools {pool_shard!r} {ci_shard!r}\n"
+                        "printf 'WARM_PID=%s\\n' \"$warm_pid\"\n"
+                        f"ci_linux_finish_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                        cwd=REPO,
+                        env=env,
+                    )
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(valid_server.hits, before)
+                    self.assertIn("WARM_PID=\n", r.stdout)
+                    self.assertIn("pwsh and chromium warm skipped", r.stdout)
+                    self.assertFalse(cat_log.exists(), "legs 1 and 2 must perform 0 warm-chromium reads")
+
+        for pool_shard, ci_shard in (("3/3", ""), ("", "")):
+            with self.subTest(owner_leg=(pool_shard, ci_shard), source="SHX_CHROMIUM"):
+                cat_log.unlink(missing_ok=True)
+                before = valid_server.hits
+                r = self._run_header_sh(
+                    "ci_linux_register_traps\n"
+                    f"ci_linux_start_leg3_tools {pool_shard!r} {ci_shard!r}\n"
+                    "printf 'PWSH_DIR=%s\\n' \"$pwsh_dir\"\n"
+                    "printf 'WARM_PID=%s\\n' \"$warm_pid\"\n"
+                    f"ci_linux_finish_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                    cwd=REPO,
+                    env={
+                        "PATH": f"{cat_wrap_dir}:{bindir}",
+                        "TMPDIR": str(ext_tmp),
+                        "CI_TOOL_BASE_URL": valid_server.url,
+                        "CI_TOOL_PINS": str(valid_pins),
+                        "CI_TOOL_RETRY_DELAY": "0",
+                        "SHX_CHROMIUM": str(chrome),
+                        "CAT_LOG": str(cat_log),
+                    },
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(valid_server.hits, before + 1)
+                pwsh_dir_line = next(line for line in r.stdout.splitlines() if line.startswith("PWSH_DIR="))
+                pwsh_dir_val = pwsh_dir_line.split("=", 1)[1]
+                self.assertTrue(pwsh_dir_val)
+                self.assertFalse(Path(pwsh_dir_val).exists(), "trap must clean up pwsh_dir")
+                warm_pid_line = next(line for line in r.stdout.splitlines() if line.startswith("WARM_PID="))
+                self.assertTrue(warm_pid_line.split("=", 1)[1], "warm-chromium.sh must launch in background")
+                self.assertIn("[ci-linux] pwsh ready: 7.7.0", r.stdout)
+                self.assertIn(f"[ci-linux] chromium ready: {chrome}", r.stdout)
+                self.assertEqual(
+                    sorted(cat_log.read_text(encoding="utf-8").splitlines()),
+                    sorted([str(chrome), str(chromium_dir / "icudtl.dat"), str(chromium_dir / "resources.pak")]),
+                )
 
         chrome_link_dir = self.root / "chrome_link_bin"
         chrome_link_dir.mkdir()
         (chrome_link_dir / "chromium").symlink_to(chrome)
+        cat_log.unlink(missing_ok=True)
+        before = valid_server.hits
         r_warm_path = self._run_header_sh(
-            "ci_linux_register_traps\nci_linux_warm_and_verify_chromium\n",
+            "ci_linux_register_traps\n"
+            "ci_linux_start_leg3_tools '3/3' ''\n"
+            "ci_linux_finish_leg3_tools '3/3' ''\n",
             cwd=REPO,
-            env={"PATH": f"{chrome_link_dir}:{bindir}", "TMPDIR": str(ext_tmp)},
+            env={
+                "PATH": f"{chrome_link_dir}:{cat_wrap_dir}:{bindir}",
+                "TMPDIR": str(ext_tmp),
+                "CI_TOOL_BASE_URL": valid_server.url,
+                "CI_TOOL_PINS": str(valid_pins),
+                "CI_TOOL_RETRY_DELAY": "0",
+                "CAT_LOG": str(cat_log),
+            },
         )
         self.assertEqual(r_warm_path.returncode, 0, r_warm_path.stdout + r_warm_path.stderr)
+        self.assertEqual(valid_server.hits, before + 1)
         self.assertIn(f"[ci-linux] chromium ready: {chrome}", r_warm_path.stdout)
+        self.assertEqual(
+            sorted(cat_log.read_text(encoding="utf-8").splitlines()),
+            sorted([str(chrome), str(chromium_dir / "icudtl.dat"), str(chromium_dir / "resources.pak")]),
+        )
+
+        for label, pwsh_ver, want_hits in (("preinstalled-7.7.0", "7.7.0", 0), ("preinstalled-7.7.0-rc.1", "7.7.0-rc.1", 1)):
+            with self.subTest(case=label):
+                pre_dir = self.root / f"pre_{label}"
+                pre_dir.mkdir()
+                pre_pwsh = pre_dir / "pwsh"
+                pre_pwsh.write_text(f"#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then echo 'PowerShell {pwsh_ver}'; fi\n", encoding="utf-8")
+                pre_pwsh.chmod(0o755)
+                before = valid_server.hits
+                r = self._run_header_sh(
+                    "ci_linux_register_traps\n"
+                    "ci_linux_start_leg3_tools '3/3' ''\n"
+                    "printf 'PWSH_DIR=%s\\n' \"$pwsh_dir\"\n"
+                    "ci_linux_finish_leg3_tools '3/3' ''\n",
+                    cwd=REPO,
+                    env={
+                        "PATH": f"{pre_dir}:{bindir}",
+                        "TMPDIR": str(ext_tmp),
+                        "CI_TOOL_BASE_URL": valid_server.url,
+                        "CI_TOOL_PINS": str(valid_pins),
+                        "CI_TOOL_RETRY_DELAY": "0",
+                        "SHX_CHROMIUM": str(chrome),
+                    },
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(valid_server.hits - before, want_hits)
+                self.assertIn("[ci-linux] pwsh ready: 7.7.0", r.stdout)
 
         empty_pins = self.root / "empty_pins.txt"
         empty_pins.write_text("# empty\n", encoding="utf-8")
-        for runner in ("helper", "direct"):
-            with self.subTest(case="install-tool-fails", runner=runner):
+        for target_mode, pool_val, wf_val in (("helper-3/3", "3/3", ""), ("helper-unsharded", "", ""), ("direct-3/3", "3/3", ""), ("direct-unsharded", "", "")):
+            with self.subTest(case="install-tool-fails", target=target_mode):
                 env = {
                     "PATH": str(bindir),
                     "TMPDIR": str(ext_tmp),
                     "XDG_RUNTIME_DIR": str(xdg),
                     "CI_TOOL_PINS": str(empty_pins),
-                    "CI_POOL_SHARD": "3/3",
                 }
-                if runner == "helper":
-                    r = self._run_header_sh("ci_linux_register_traps\nci_linux_prepare_leg3_tools '3/3' ''\n", cwd=REPO, env=env)
+                if target_mode.startswith("helper-"):
+                    r = self._run_header_sh(
+                        "ci_linux_register_traps\n"
+                        f"ci_linux_start_leg3_tools {pool_val!r} {wf_val!r}\n"
+                        f"ci_linux_finish_leg3_tools {pool_val!r} {wf_val!r}\n",
+                        cwd=REPO,
+                        env=env,
+                    )
                 else:
+                    if pool_val:
+                        env["CI_POOL_SHARD"] = pool_val
                     r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("[ci-linux] ERROR:", r.stderr)
+                self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
 
-        for runner in ("helper", "direct"):
-            with self.subTest(case="installed-binary-not-pwsh-7.7", runner=runner):
-                before = server.hits
-                env = {
-                    "PATH": str(bindir),
-                    "TMPDIR": str(ext_tmp),
-                    "XDG_RUNTIME_DIR": str(xdg),
-                    "CI_TOOL_BASE_URL": server.url,
-                    "CI_TOOL_PINS": str(pins),
-                    "CI_TOOL_RETRY_DELAY": "0",
-                    "CI_POOL_SHARD": "3/3",
-                }
-                if runner == "helper":
-                    r = self._run_header_sh("ci_linux_register_traps\nci_linux_prepare_leg3_tools '3/3' ''\n", cwd=REPO, env=env)
-                else:
-                    r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
-                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertGreaterEqual(server.hits - before, 1)
-                self.assertIn("[ci-linux] ERROR: pwsh", r.stderr)
+        for ver_label, pin_file, srv in (("true-binary", bad_pins, bad_server), ("rc1-binary", rc_pins, rc_server)):
+            for target_mode, pool_val, wf_val in (("helper-3/3", "3/3", ""), ("helper-unsharded", "", ""), ("direct-3/3", "3/3", ""), ("direct-unsharded", "", "")):
+                with self.subTest(case=f"installed-binary-not-pwsh-7.7-{ver_label}", target=target_mode):
+                    before = srv.hits
+                    env = {
+                        "PATH": str(bindir),
+                        "TMPDIR": str(ext_tmp),
+                        "XDG_RUNTIME_DIR": str(xdg),
+                        "CI_TOOL_BASE_URL": srv.url,
+                        "CI_TOOL_PINS": str(pin_file),
+                        "CI_TOOL_RETRY_DELAY": "0",
+                    }
+                    if target_mode.startswith("helper-"):
+                        r = self._run_header_sh(
+                            "ci_linux_register_traps\n"
+                            f"ci_linux_start_leg3_tools {pool_val!r} {wf_val!r}\n"
+                            f"ci_linux_finish_leg3_tools {pool_val!r} {wf_val!r}\n",
+                            cwd=REPO,
+                            env=env,
+                        )
+                    else:
+                        if pool_val:
+                            env["CI_POOL_SHARD"] = pool_val
+                        r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertGreaterEqual(srv.hits - before, 1)
+                    self.assertIn("[ci-linux] ERROR: pwsh", r.stderr)
+                    self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
 
         nonexec_chrome = self.root / "nonexec_chrome"
         nonexec_chrome.write_bytes(b"not-exec\n")
         nonexec_chrome.chmod(0o644)
-        for label, extra_env in (
-            ("missing-chromium", {}),
-            ("nonexec-chromium", {"SHX_CHROMIUM": str(nonexec_chrome)}),
+        missing_chrome = self.root / "does_not_exist_chrome"
+        for label, extra_env, want_err in (
+            ("missing-chromium", {}, "[ci-linux] ERROR: no Chromium executable resolved"),
+            ("nonexec-chromium", {"SHX_CHROMIUM": str(nonexec_chrome)}, "[ci-linux] ERROR: resolved Chromium executable is missing or not executable"),
+            ("warm-chromium-fails", {"SHX_CHROMIUM": str(missing_chrome)}, "[ci-linux] ERROR: warm-chromium.sh failed"),
         ):
-            with self.subTest(case=label):
-                r = self._run_header_sh(
-                    "ci_linux_register_traps\nci_linux_warm_and_verify_chromium\n",
-                    cwd=REPO,
-                    env={"PATH": str(bindir), "TMPDIR": str(ext_tmp), **extra_env},
-                )
-                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn("[ci-linux] ERROR:", r.stderr)
+            for target_mode, pool_val, wf_val in (("helper-3/3", "3/3", ""), ("helper-unsharded", "", ""), ("direct-3/3", "3/3", "")):
+                with self.subTest(case=label, target=target_mode):
+                    env = {
+                        "PATH": str(bindir),
+                        "TMPDIR": str(ext_tmp),
+                        "XDG_RUNTIME_DIR": str(xdg),
+                        "CI_TOOL_BASE_URL": valid_server.url,
+                        "CI_TOOL_PINS": str(valid_pins),
+                        "CI_TOOL_RETRY_DELAY": "0",
+                        **extra_env,
+                    }
+                    if target_mode.startswith("helper-"):
+                        r = self._run_header_sh(
+                            "ci_linux_register_traps\n"
+                            f"ci_linux_start_leg3_tools {pool_val!r} {wf_val!r}\n"
+                            f"ci_linux_finish_leg3_tools {pool_val!r} {wf_val!r}\n",
+                            cwd=REPO,
+                            env=env,
+                        )
+                    else:
+                        env["CI_POOL_SHARD"] = pool_val
+                        r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn(want_err, r.stderr)
+                    self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
 
 
 if __name__ == "__main__":

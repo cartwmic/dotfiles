@@ -115,6 +115,7 @@ ci_linux_pwsh_version_ok() {
   _ci_ver=${1:-}
   _ci_core=${_ci_ver%%-*}
   case "$_ci_core" in
+    *.*.*.*) return 1 ;;
     *.*.*) ;;
     *) return 1 ;;
   esac
@@ -128,7 +129,20 @@ ci_linux_pwsh_version_ok() {
       esac
       ;;
   esac
-  [ "$(printf '%s\n%s\n' 7.7.0 "$_ci_ver" | sort -V | head -n 1)" = 7.7.0 ]
+  _ci_major=${_ci_core%%.*}
+  _ci_rest=${_ci_core#*.}
+  _ci_minor=${_ci_rest%%.*}
+  _ci_patch=${_ci_rest#*.}
+  [ "$_ci_major" -gt 7 ] && return 0
+  [ "$_ci_major" -lt 7 ] && return 1
+  [ "$_ci_minor" -gt 7 ] && return 0
+  [ "$_ci_minor" -lt 7 ] && return 1
+  if [ "$_ci_patch" -eq 0 ]; then
+    case "$_ci_ver" in
+      *-*) return 1 ;;
+    esac
+  fi
+  return 0
 }
 
 # The Windows-bridge tests (tests/agent-desktop) run PowerShell 7.7 or newer: they compile and load a .NET client, which the 7.4.6 in the kgate image failed to load in a pod. A pwsh that is
@@ -167,19 +181,41 @@ ci_linux_ensure_pwsh() {
   echo "[ci-linux] pwsh ready: $_ci_pwsh_have at $_ci_pwsh_bin in $(( _ci_pwsh_end - _ci_pwsh_start ))s"
 }
 
-ci_linux_start_warm_chromium() {
+ci_linux_needs_leg3_tools() {
+  _ci_pool=${1:-}
+  _ci_wf=${2:-}
+  [ "$_ci_pool" = 3/3 ] && return 0
+  [ -z "$_ci_pool" ] && [ -z "$_ci_wf" ] && return 0
+  return 1
+}
+
+ci_linux_start_leg3_tools() {
+  _ci_pool=${1:-}
+  _ci_wf=${2:-}
+  if ! ci_linux_needs_leg3_tools "$_ci_pool" "$_ci_wf"; then
+    echo "[ci-linux] pwsh and chromium warm skipped (pool shard ${_ci_pool:-unsharded})"
+    return 0
+  fi
+  ci_linux_ensure_pwsh
+  # A fresh runner's disk is cold: read Chromium's files on leg 3 and unsharded runs before shx tests start (dotfiles#702).
   warm_started=$(date +%s)
   scripts/warm-chromium.sh &
   warm_pid=$!
 }
 
-ci_linux_verify_warm_chromium() {
+ci_linux_finish_leg3_tools() {
+  _ci_pool=${1:-}
+  _ci_wf=${2:-}
+  if ! ci_linux_needs_leg3_tools "$_ci_pool" "$_ci_wf"; then
+    return 0
+  fi
   _ci_warm_wait_start=$(date +%s)
-  if [ -n "${1:-}" ]; then
-    if ! wait "$1"; then
+  if [ -n "${warm_pid:-}" ]; then
+    if ! wait "$warm_pid"; then
       echo "[ci-linux] ERROR: warm-chromium.sh failed" >&2
       exit 1
     fi
+    warm_pid=
   fi
   _ci_warm_wait_end=$(date +%s)
   _ci_chromium=${SHX_CHROMIUM:-$(command -v chromium || true)}
@@ -197,32 +233,6 @@ ci_linux_verify_warm_chromium() {
   echo "[ci-linux] chromium ready: $_ci_chromium_real (warm ${_ci_warm_total}s, wait ${_ci_warm_waited}s)"
 }
 
-ci_linux_warm_and_verify_chromium() {
-  warm_started=$(date +%s)
-  scripts/warm-chromium.sh &
-  _ci_warm_pid=$!
-  ci_linux_verify_warm_chromium "$_ci_warm_pid"
-}
-
-ci_linux_needs_leg3_tools() {
-  _ci_pool=${1:-}
-  _ci_wf=${2:-}
-  [ "$_ci_pool" = 3/3 ] && return 0
-  [ -z "$_ci_pool" ] && [ -z "$_ci_wf" ] && return 0
-  return 1
-}
-
-ci_linux_prepare_leg3_tools() {
-  _ci_pool=${1:-}
-  _ci_wf=${2:-}
-  if ci_linux_needs_leg3_tools "$_ci_pool" "$_ci_wf"; then
-    ci_linux_ensure_pwsh
-    ci_linux_warm_and_verify_chromium
-  else
-    echo "[ci-linux] pwsh and chromium warm skipped (pool shard ${_ci_pool:-unsharded})"
-  fi
-}
-
 # --- ci-linux main ---
 # The shard names and the marker file (set only by ci.yml's matrix/pool jobs and their Linux checks steps) stay in this shell, unexported: only the two ci-par calls below
 # see them, each for that one call. The marker file is the leg's artifact clock record (AGENT-323): only the shard call gets it.
@@ -237,11 +247,6 @@ unset CI_WORKFLOW_SHARD CI_WORKFLOW_SHARD_FILE CI_POOL_SHARD CI_LEG_START_FILE C
 is_secondary_pool=0
 if [ "$ci_pool_shard" = 2/3 ] || [ "$ci_pool_shard" = 3/3 ]; then
   is_secondary_pool=1
-fi
-
-needs_leg3_tools=0
-if ci_linux_needs_leg3_tools "$ci_pool_shard" "$ci_shard"; then
-  needs_leg3_tools=1
 fi
 
 bun_dir=
@@ -312,11 +317,7 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   fi
 fi
 
-if [ "$needs_leg3_tools" -eq 1 ]; then
-  ci_linux_ensure_pwsh
-else
-  echo "[ci-linux] pwsh and chromium warm skipped (pool shard ${ci_pool_shard:-unsharded})"
-fi
+ci_linux_start_leg3_tools "$ci_pool_shard" "$ci_shard"
 
 # The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
 # npm_config_prefix point at it (the tests find the SDK by `require` and by `npm root -g`). 1.6.0 is the version tests/pi-patches/btw_pi_160.test.mjs installs.
@@ -350,11 +351,6 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   # Off switch: delete the two assignments below and the NODE_COMPILE_CACHE line in node_tests.
   node_compile_cache=
   [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
-fi
-
-# A fresh runner's disk is cold: read Chromium's files on leg 3 and unsharded runs before shx tests start (dotfiles#702).
-if [ "$needs_leg3_tools" -eq 1 ]; then
-  ci_linux_start_warm_chromium
 fi
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
@@ -475,9 +471,7 @@ if [ "$is_secondary_pool" -eq 0 ]; then
     kgate_render_pid=$!
   fi
 fi
-if [ "$needs_leg3_tools" -eq 1 ]; then
-  ci_linux_verify_warm_chromium "$warm_pid"
-fi
+ci_linux_finish_leg3_tools "$ci_pool_shard" "$ci_shard"
 if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
