@@ -12,6 +12,218 @@
 #
 # Usage: scripts/ci-linux.sh   (from any directory; it cd's to the repo root). Exit 1 if any step fails.
 set -eu
+
+# Remove only directories owned by this run; caller caches (PYTHONPYCACHEPREFIX, bun_cache, sdk_cache) are never touched.
+ci_linux_cleanup() {
+  for _ci_path in \
+    "${kgate_script_dir:-}" \
+    "${bun_dir:-}" \
+    "${sdk_dir:-}" \
+    "${pwsh_dir:-}" \
+    "${ci_owned_source_dir:-}" \
+    "${stdlib_pycache_dir:-}"; do
+    if [ -n "$_ci_path" ]; then
+      rm -rf "$_ci_path"
+    fi
+  done
+}
+
+ci_linux_on_signal() {
+  _ci_sig=$1
+  trap - EXIT INT TERM HUP
+  ci_linux_cleanup
+  kill -s "$_ci_sig" "$$"
+}
+
+ci_linux_register_traps() {
+  trap ci_linux_cleanup EXIT
+  trap 'ci_linux_on_signal INT' INT
+  trap 'ci_linux_on_signal TERM' TERM
+  trap 'ci_linux_on_signal HUP' HUP
+}
+
+ci_linux_is_full_hosted_linux() {
+  [ "${GITHUB_ACTIONS:-}" = true ] || return 1
+  case "${1:-}" in
+    1/3|2/3|3/3) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ci_linux_verify_stdlib_pycache() {
+  _ci_pyc_count=$(find "$1" -type f -name '*.pyc' | wc -l | tr -d ' ')
+  if [ "${_ci_pyc_count:-0}" -eq 0 ]; then
+    echo "[ci-linux] ERROR: stdlib bytecode preparation produced 0 .pyc files in $1" >&2
+    exit 1
+  fi
+}
+
+ci_linux_prepare_stdlib_pycache() {
+  _ci_repo_real=$(pwd -P)
+  _ci_tmp_base=${TMPDIR:-/tmp}
+  if [ ! -d "$_ci_tmp_base" ]; then
+    echo "[ci-linux] ERROR: TMPDIR ($_ci_tmp_base) is not an existing directory" >&2
+    exit 1
+  fi
+  _ci_tmp_real=$(cd "$_ci_tmp_base" 2>/dev/null && pwd -P || true)
+  if [ -z "$_ci_tmp_real" ] || [ ! -d "$_ci_tmp_real" ]; then
+    echo "[ci-linux] ERROR: cannot resolve TMPDIR ($_ci_tmp_base) outside checkout" >&2
+    exit 1
+  fi
+  case "$_ci_tmp_real" in
+    "$_ci_repo_real"|"$_ci_repo_real"/*)
+      echo "[ci-linux] ERROR: TMPDIR ($_ci_tmp_base -> $_ci_tmp_real) must be outside checkout ($_ci_repo_real)" >&2
+      exit 1
+      ;;
+  esac
+  stdlib_pycache_dir=$(mktemp -d "$_ci_tmp_real/ci-linux-stdlib-pycache.XXXXXX")
+  chmod 0700 "$stdlib_pycache_dir"
+  _ci_scratch_real=$(cd "$stdlib_pycache_dir" 2>/dev/null && pwd -P || true)
+  case "$_ci_scratch_real" in
+    ""|"$_ci_repo_real"|"$_ci_repo_real"/*)
+      echo "[ci-linux] ERROR: stdlib pycache scratch ($_ci_scratch_real) resolved inside checkout ($_ci_repo_real)" >&2
+      exit 1
+      ;;
+  esac
+  stdlib_modules="argparse calendar concurrent.futures contextlib copy csv dataclasses datetime difflib email enum fnmatch functools glob gzip hashlib http.client http.server importlib.machinery importlib.util inspect io json logging math os pathlib pprint queue random re secrets select shlex shutil signal socket sqlite3 ssl stat string struct subprocess tarfile tempfile textwrap threading time tomllib typing unittest unittest.mock urllib.error urllib.parse urllib.request uuid xml.etree.ElementTree zipfile"
+  _ci_prep_start=$(date +%s)
+  if ! (cd "$stdlib_pycache_dir" && python3 -I -S -X "pycache_prefix=$stdlib_pycache_dir" -c '
+import importlib, sys
+for mod in sys.argv[1:]:
+    importlib.import_module(mod)
+' $stdlib_modules); then
+    echo "[ci-linux] ERROR: stdlib bytecode preparation failed" >&2
+    exit 1
+  fi
+  _ci_prep_end=$(date +%s)
+  ci_linux_verify_stdlib_pycache "$stdlib_pycache_dir"
+  echo "[ci-linux] stdlib pycache ready: $_ci_pyc_count .pyc files in $(( _ci_prep_end - _ci_prep_start ))s ($stdlib_pycache_dir)"
+}
+
+ci_linux_configure_pycache_env() {
+  if ci_linux_is_full_hosted_linux "${1:-}"; then
+    ci_linux_prepare_stdlib_pycache
+    export PYTHONPYCACHEPREFIX="$stdlib_pycache_dir"
+    export PYTHONDONTWRITEBYTECODE=1
+  else
+    export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
+    echo "[ci-linux] stdlib pycache skipped (non-hosted or unsharded)"
+  fi
+}
+
+ci_linux_pwsh_version_ok() {
+  _ci_ver=${1:-}
+  _ci_core=${_ci_ver%%-*}
+  case "$_ci_core" in
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+  case "$_ci_core" in
+    *[!0-9.]*|.*|*.|*..*) return 1 ;;
+  esac
+  case "$_ci_ver" in
+    *-*)
+      case "${_ci_ver#*-}" in
+        ""|*[!0-9A-Za-z.-]*) return 1 ;;
+      esac
+      ;;
+  esac
+  [ "$(printf '%s\n%s\n' 7.7.0 "$_ci_ver" | sort -V | head -n 1)" = 7.7.0 ]
+}
+
+# The Windows-bridge tests (tests/agent-desktop) run PowerShell 7.7 or newer: they compile and load a .NET client, which the 7.4.6 in the kgate image failed to load in a pod. A pwsh that is
+# already on PATH and is 7.7.0 or newer is used as it is (GitHub's runner); otherwise the pinned 7.7.0 goes into a folder this script removes when it ends.
+ci_linux_ensure_pwsh() {
+  _ci_pwsh_start=$(date +%s)
+  if ! _ci_pwsh_out=$(pwsh --version 2>/dev/null); then
+    _ci_pwsh_have=
+  else
+    _ci_pwsh_have=$(printf '%s\n' "$_ci_pwsh_out" | sed -n 's/^PowerShell //p' | head -n 1)
+  fi
+  if ! ci_linux_pwsh_version_ok "$_ci_pwsh_have"; then
+    pwsh_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pwsh.XXXXXX")
+    if ! scripts/ci-install-tool.sh pwsh "$pwsh_dir"; then
+      echo "[ci-linux] ERROR: failed to install pwsh" >&2
+      exit 1
+    fi
+    PATH="$pwsh_dir:$PATH"
+    export PATH
+  fi
+  _ci_pwsh_bin=$(command -v pwsh || true)
+  if [ -z "$_ci_pwsh_bin" ] || [ ! -f "$_ci_pwsh_bin" ] || [ ! -x "$_ci_pwsh_bin" ]; then
+    echo "[ci-linux] ERROR: pwsh is missing or not executable after setup" >&2
+    exit 1
+  fi
+  if ! _ci_pwsh_out=$(pwsh --version 2>/dev/null); then
+    echo "[ci-linux] ERROR: pwsh --version failed after setup" >&2
+    exit 1
+  fi
+  _ci_pwsh_have=$(printf '%s\n' "$_ci_pwsh_out" | sed -n 's/^PowerShell //p' | head -n 1)
+  if ! ci_linux_pwsh_version_ok "$_ci_pwsh_have"; then
+    echo "[ci-linux] ERROR: pwsh version must be >= 7.7.0 (got: ${_ci_pwsh_out:-none})" >&2
+    exit 1
+  fi
+  _ci_pwsh_end=$(date +%s)
+  echo "[ci-linux] pwsh ready: $_ci_pwsh_have at $_ci_pwsh_bin in $(( _ci_pwsh_end - _ci_pwsh_start ))s"
+}
+
+ci_linux_start_warm_chromium() {
+  warm_started=$(date +%s)
+  scripts/warm-chromium.sh &
+  warm_pid=$!
+}
+
+ci_linux_verify_warm_chromium() {
+  _ci_warm_wait_start=$(date +%s)
+  if [ -n "${1:-}" ]; then
+    if ! wait "$1"; then
+      echo "[ci-linux] ERROR: warm-chromium.sh failed" >&2
+      exit 1
+    fi
+  fi
+  _ci_warm_wait_end=$(date +%s)
+  _ci_chromium=${SHX_CHROMIUM:-$(command -v chromium || true)}
+  if [ -z "$_ci_chromium" ]; then
+    echo "[ci-linux] ERROR: no Chromium executable resolved (SHX_CHROMIUM unset and chromium not on PATH)" >&2
+    exit 1
+  fi
+  _ci_chromium_real=$(readlink -f "$_ci_chromium" 2>/dev/null || true)
+  if [ -z "$_ci_chromium_real" ] || [ ! -f "$_ci_chromium_real" ] || [ ! -x "$_ci_chromium_real" ]; then
+    echo "[ci-linux] ERROR: resolved Chromium executable is missing or not executable: $_ci_chromium (${_ci_chromium_real:-unresolved})" >&2
+    exit 1
+  fi
+  _ci_warm_total=$(( _ci_warm_wait_end - ${warm_started:-$_ci_warm_wait_start} ))
+  _ci_warm_waited=$(( _ci_warm_wait_end - _ci_warm_wait_start ))
+  echo "[ci-linux] chromium ready: $_ci_chromium_real (warm ${_ci_warm_total}s, wait ${_ci_warm_waited}s)"
+}
+
+ci_linux_warm_and_verify_chromium() {
+  warm_started=$(date +%s)
+  scripts/warm-chromium.sh &
+  _ci_warm_pid=$!
+  ci_linux_verify_warm_chromium "$_ci_warm_pid"
+}
+
+ci_linux_needs_leg3_tools() {
+  _ci_pool=${1:-}
+  _ci_wf=${2:-}
+  [ "$_ci_pool" = 3/3 ] && return 0
+  [ -z "$_ci_pool" ] && [ -z "$_ci_wf" ] && return 0
+  return 1
+}
+
+ci_linux_prepare_leg3_tools() {
+  _ci_pool=${1:-}
+  _ci_wf=${2:-}
+  if ci_linux_needs_leg3_tools "$_ci_pool" "$_ci_wf"; then
+    ci_linux_ensure_pwsh
+    ci_linux_warm_and_verify_chromium
+  else
+    echo "[ci-linux] pwsh and chromium warm skipped (pool shard ${_ci_pool:-unsharded})"
+  fi
+}
+
+# --- ci-linux main ---
 # The shard names and the marker file (set only by ci.yml's matrix/pool jobs and their Linux checks steps) stay in this shell, unexported: only the two ci-par calls below
 # see them, each for that one call. The marker file is the leg's artifact clock record (AGENT-323): only the shard call gets it.
 ci_shard=${CI_WORKFLOW_SHARD:-}
@@ -27,8 +239,32 @@ if [ "$ci_pool_shard" = 2/3 ] || [ "$ci_pool_shard" = 3/3 ]; then
   is_secondary_pool=1
 fi
 
+needs_leg3_tools=0
+if ci_linux_needs_leg3_tools "$ci_pool_shard" "$ci_shard"; then
+  needs_leg3_tools=1
+fi
+
+bun_dir=
+sdk_dir=
+pwsh_dir=
+kgate_script_dir=
+stdlib_pycache_dir=
+ci_owned_source_dir=
+warm_pid=
+warm_started=
+ci_linux_register_traps
+
 cd "$(dirname "$0")/.."
-export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"   # bytecode goes here, not into the checkout (kgate sets it already)
+
+tools="chezmoi node python3 zsh lsof rsync"
+for tool in $tools; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "[ci-linux] ERROR: $tool is not on PATH" >&2
+    exit 1
+  fi
+done
+
+ci_linux_configure_pycache_env "$ci_pool_shard"
 
 # systemd-analyze --user needs XDG_RUNTIME_DIR, or it exits 1 ("Failed to initialize manager") before it reads the unit, and the
 # unit tests that only look at its stderr pass without checking anything. A login session sets it (GitHub's runner has one); a kgate
@@ -40,14 +276,6 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
   export XDG_RUNTIME_DIR
 fi
 
-tools="chezmoi node python3 zsh lsof rsync"
-for tool in $tools; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "[ci-linux] ERROR: $tool is not on PATH" >&2
-    exit 1
-  fi
-done
-
 # Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi). chezmoi downloads the archives in .chezmoiexternal.toml whenever it reads the
 # source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails on every run and not when GitHub answers 503.
 CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
@@ -56,14 +284,11 @@ export CI_OFFLINE_REAL_CHEZMOI PATH
 
 # The Pi extension tests written for bun's test runner (bun:test). One pinned download, about two CPU seconds, so every runner of this script (GitHub, a kgate pod,
 # another Linux host) runs them. A bun already on PATH is used as it is; one installed is kept in the cache folder below and reused.
-bun_dir=
-sdk_dir=
-pwsh_dir=
 # One copy of the source tree, and one of each slice, for the whole run: every suite that renders with chezmoi builds them in the shared folder (built once,
 # under a lock, by the first that needs it; tests/support/source_tree.py) instead of once per suite process. Off switch: delete these two lines.
 DOTFILES_TEST_SOURCE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-source.XXXXXX")
+ci_owned_source_dir=$DOTFILES_TEST_SOURCE_DIR
 export DOTFILES_TEST_SOURCE_DIR
-trap 'rm -rf "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 
 # Run the workflow shard alone before preparing the remaining Linux suites.
 # Both legs continue to the pool; an invalid shard exits immediately.
@@ -87,14 +312,10 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   fi
 fi
 
-# The Windows-bridge tests (tests/agent-desktop) run PowerShell 7.7 or newer: they compile and load a .NET client, which the 7.4.6 in the kgate image failed to load in a pod. A pwsh that is
-# already on PATH and is 7.7.0 or newer is used as it is (GitHub's runner); otherwise the pinned 7.7.0 goes into a folder this script removes when it ends.
-pwsh_have=$(pwsh --version 2>/dev/null | sed 's/^PowerShell //')
-if [ "$(printf '%s\n%s\n' 7.7.0 "$pwsh_have" | sort -V | head -n 1)" != 7.7.0 ]; then
-  pwsh_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pwsh.XXXXXX")
-  scripts/ci-install-tool.sh pwsh "$pwsh_dir"
-  PATH="$pwsh_dir:$PATH"
-  export PATH
+if [ "$needs_leg3_tools" -eq 1 ]; then
+  ci_linux_ensure_pwsh
+else
+  echo "[ci-linux] pwsh and chromium warm skipped (pool shard ${ci_pool_shard:-unsharded})"
 fi
 
 # The Pi extension tests that load the Pi SDK from the global node_modules. The two packages go into a throwaway prefix at one version, and NODE_PATH and
@@ -131,11 +352,9 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 fi
 
-# A fresh runner's disk is cold: read Chromium's files while the node tests and the pool start, so the shx tests do not wait on it (dotfiles#702).
-# An unsharded run starts it here. Sharded legs start it after their shard run, further down.
-if [ -z "${ci_shard:-}" ]; then
-  scripts/warm-chromium.sh &
-  warm_pid=$!
+# A fresh runner's disk is cold: read Chromium's files on leg 3 and unsharded runs before shx tests start (dotfiles#702).
+if [ "$needs_leg3_tools" -eq 1 ]; then
+  ci_linux_start_warm_chromium
 fi
 
 # The node and bun tests, with the Pi SDK and bun installs they need, run in the background beside the Python pool below: on their own they keep
@@ -242,11 +461,6 @@ node_tests() {
   rm -f "$iso_log"
   [ "$node_rc" -eq 0 ]
 }
-# Sharded legs start Chromium warm-up here, after their workflow shard (an unsharded run starts it above).
-if [ -n "$ci_shard" ]; then
-  scripts/warm-chromium.sh &
-  warm_pid=$!
-fi
 if [ "$is_secondary_pool" -eq 0 ]; then
   node_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node.XXXXXX")
   node_started=$(date +%s)
@@ -261,14 +475,15 @@ if [ "$is_secondary_pool" -eq 0 ]; then
     kgate_render_pid=$!
   fi
 fi
-wait "$warm_pid"
+if [ "$needs_leg3_tools" -eq 1 ]; then
+  ci_linux_verify_warm_chromium "$warm_pid"
+fi
 if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
   wait "$kgate_render_pid"
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
   export KGATE_SCRIPT
   kgate_script_dir=$(dirname "$KGATE_SCRIPT")
-  trap 'rm -rf "$kgate_script_dir" "$bun_dir" "$sdk_dir" "$pwsh_dir" "$DOTFILES_TEST_SOURCE_DIR"' EXIT
 fi
 . scripts/ci-wait.sh   # ci_wait: a run outside ci-par prints ci-par's FAIL line when it fails, so the merge gate sees it
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-logs.XXXXXX")

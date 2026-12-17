@@ -1,13 +1,20 @@
 """scripts/ci-par.py: passing suites exit 0; a failing suite or per-test id exits 1 and prints its output; empty dirs fail."""
+import hashlib
+import http.server
 import importlib.util
+import io
 import json
 import os
+import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from unittest import mock
@@ -17,7 +24,11 @@ from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 
-RUNNER = Path(__file__).resolve().parents[2] / "scripts" / "ci-par.py"
+REPO = Path(__file__).resolve().parents[2]
+RUNNER = REPO / "scripts" / "ci-par.py"
+CI_LINUX = REPO / "scripts" / "ci-linux.sh"
+CI_LINUX_MAIN_MARKER = "# --- ci-linux main ---"
+SH = shutil.which("dash") or "/bin/sh"
 
 PASS = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"
 MIXED = textwrap.dedent("""\
@@ -388,6 +399,7 @@ def _sample_pool_inputs():
             "shard": 1, "of": 3, "run_id": "42", "run_attempt": "1", "sha": "abc123", "slots": 4,
             "manifest": manifest,
             "assigned_ordinary": ["tests/a", "tests/c"],
+            "launch_order": mod.pool_launch_order(1, ["tests/a", "tests/c"]),
             "assigned_special": [
                 {"kind": "per_test", "group": "tests/pt", "expected_ran": 2, "parts": ["test_pt.T.test_1", "test_pt.T.test_2"]},
                 {"kind": "split", "group": "tests/sp", "expected_ran": 3, "parts": ["tests/sp [part 1 of 2]", "tests/sp [part 2 of 2]"]},
@@ -412,6 +424,7 @@ def _sample_pool_inputs():
             "shard": 2, "of": 3, "run_id": "42", "run_attempt": "1", "sha": "abc123", "slots": 4,
             "manifest": json.loads(json.dumps(manifest)),
             "assigned_ordinary": ["tests/b", "tests/d"],
+            "launch_order": mod.pool_launch_order(2, ["tests/b", "tests/d"]),
             "assigned_special": [],
             "ordinary_results": [
                 {"suite": "tests/b", "rc": 0, "ran": 8, "skipped": 2, "seconds": 4.0, "start_mono": 262.0, "end_mono": 266.0, "cpu": 3.2},
@@ -425,6 +438,7 @@ def _sample_pool_inputs():
             "shard": 3, "of": 3, "run_id": "42", "run_attempt": "1", "sha": "abc123", "slots": 4,
             "manifest": json.loads(json.dumps(manifest)),
             "assigned_ordinary": list(mod.POOL_LEG_3_SUITES),
+            "launch_order": mod.pool_launch_order(3, list(mod.POOL_LEG_3_SUITES)),
             "assigned_special": [],
             "ordinary_results": leg3_results,
             "special_results": [],
@@ -475,11 +489,63 @@ class SplitOrdinarySpecsAndHelpersTest(unittest.TestCase):
             else:
                 i += 1
         l1, l2, l3 = mod.split_ordinary_specs(ordinary)
-        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 71, 69, 8))
+        self.assertEqual((len(ordinary), len(l1), len(l2), len(l3)), (148, 71, 68, 9))
         self.assertEqual(set(l3), set(mod.POOL_LEG_3_SUITES))
+        self.assertIn("tests/shx", l3)
+        self.assertNotIn("tests/shx", l1)
+        self.assertNotIn("tests/shx", l2)
         leg3_set = set(mod.POOL_LEG_3_SUITES)
         self.assertEqual(l1, [s for s in ordinary[0::2] if s not in leg3_set])
         self.assertEqual(l2, [s for s in ordinary[1::2] if s not in leg3_set])
+
+    def test_pool_launch_order_and_misplaced_tool_owners_pure(self):
+        mod = load_runner()
+        leg3_assigned = [
+            "tests/agent-desktop", "tests/release-skills", "tests/run-and-wake",
+            "tests/ci-par", "tests/seat-policy", "tests/seat-guard",
+            "tests/seat-models", "tests/shx", "tests/running-a-design-trial",
+        ]
+        self.assertEqual(mod.pool_launch_order(1, leg3_assigned), leg3_assigned)
+        self.assertEqual(mod.pool_launch_order(2, leg3_assigned), leg3_assigned)
+        launched = mod.pool_launch_order(3, leg3_assigned)
+        self.assertEqual(launched[:2], ["tests/ci-par", "tests/running-a-design-trial"])
+        self.assertIn("tests/ci-par", launched[:4])
+        self.assertIn("tests/running-a-design-trial", launched[:4])
+        self.assertEqual(
+            launched[2:],
+            [s for s in leg3_assigned if s not in ("tests/ci-par", "tests/running-a-design-trial")],
+        )
+        for tool_suite in mod.POOL_LEG_3_TOOL_SUITES:
+            with self.subTest(tool_suite=tool_suite):
+                with self.assertRaises(mod.ShardFail):
+                    mod.split_ordinary_specs([tool_suite, "tests/other"], leg3_suites=("tests/other",))
+
+    def test_final_solo_time_pure(self):
+        mod = load_runner()
+        self.assertEqual(mod._final_solo_time([]), (0.0, None))
+        self.assertEqual(
+            mod._final_solo_time([{"suite": "tests/a", "start_mono": 10.0, "end_mono": 14.5}]),
+            (4.5, "tests/a"),
+        )
+        self.assertEqual(
+            mod._final_solo_time([
+                {"suite": "tests/a", "start_mono": 10.0, "end_mono": 14.0},
+                {"suite": "tests/b", "start_mono": 12.0, "end_mono": 18.0},
+            ]),
+            (4.0, "tests/b"),
+        )
+        self.assertEqual(
+            mod._final_solo_time([
+                {"suite": "tests/a", "start_mono": 10.0, "end_mono": 12.0},
+                {"suite": "tests/b", "start_mono": 15.0, "end_mono": 18.0},
+            ]),
+            (3.0, "tests/b"),
+        )
+        solo, _ = mod._final_solo_time([
+            {"suite": "tests/a", "start_mono": 10.0, "end_mono": 18.0},
+            {"suite": "tests/b", "start_mono": 12.0, "end_mono": 18.0},
+        ])
+        self.assertEqual(solo, 0.0)
 
     def test_split_ordinary_specs_rejects_empty_malformed_duplicates_and_missing_leg3(self):
         mod = load_runner()
@@ -527,14 +593,15 @@ class ReconcilePoolPureTest(unittest.TestCase):
         env, pevs, workflow_evs = _sample_pool_inputs()
         report = []
         summary = mod._reconcile_pool(env, report, pevs, workflow_evs, "42", "1", "abc123")
-        self.assertIn("pool 55 ran, 4 skipped", summary)
+        self.assertIn("pool 57 ran, 4 skipped", summary)
         joined = "\n".join(report)
-        self.assertIn("pool manifest: 12 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 8), 3 special groups (6 parts on leg 1)", joined)
-        self.assertIn("pool leg 1: slots 4, assigned 2 ordinary + 3 special groups, ran 25 (ok 23, skipped 2), setup 10.000s, workflow 40.000s, wait 2.000s, pool 30.000s, leg 82.000s, pool_start 152.000, pool_end 182.000, ordinary_cpu 4.000s", joined)
-        self.assertIn("pool leg 2: slots 4, assigned 2 ordinary + 0 special groups, ran 14 (ok 12, skipped 2), setup 12.000s, workflow 48.000s, wait 1.000s, pool 40.000s, leg 101.000s, pool_start 261.000, pool_end 301.000, ordinary_cpu 5.300s", joined)
-        self.assertIn("pool leg 3: slots 4, assigned 8 ordinary + 0 special groups, ran 16 (ok 16, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 4.000s", joined)
+        self.assertIn("pool manifest: 13 ordinary specs (leg 1: 2, leg 2: 2, leg 3: 9), 3 special groups (6 parts on leg 1)", joined)
+        self.assertIn("pool leg 1: slots 4, assigned 2 ordinary + 3 special groups, ran 25 (ok 23, skipped 2), setup 10.000s, workflow 40.000s, wait 2.000s, pool 30.000s, leg 82.000s, pool_start 152.000, pool_end 182.000, ordinary_cpu 4.000s, final_solo 2.000s (tests/c)", joined)
+        self.assertIn("pool leg 2: slots 4, assigned 2 ordinary + 0 special groups, ran 14 (ok 12, skipped 2), setup 12.000s, workflow 48.000s, wait 1.000s, pool 40.000s, leg 101.000s, pool_start 261.000, pool_end 301.000, ordinary_cpu 5.300s, final_solo 3.000s (tests/d)", joined)
+        self.assertIn("pool leg 3: slots 4, assigned 9 ordinary + 0 special groups, ran 18 (ok 18, skipped 0), setup 10.000s, workflow 0.000s, wait 0.000s, pool 25.000s, leg 35.000s, pool_start 310.000, pool_end 335.000, ordinary_cpu 4.500s, final_solo 1.000s (tests/shx)", joined)
         self.assertIn("pool leg 1 ordinary specs: tests/a, tests/c", joined)
         self.assertIn("pool leg 2 ordinary specs: tests/b, tests/d", joined)
+        self.assertIn(f"pool leg 3 launch order: {', '.join(mod.pool_launch_order(3, list(mod.POOL_LEG_3_SUITES)))}", joined)
         self.assertIn("pool leg 3 suite tests/seat-models: ran 2, skipped 0, seconds 1.000s, cpu 0.500s, start 311.000, end 312.000", joined)
         self.assertIn("slower pool leg 2 (40.000s), slower full leg 2 (101.000s)", joined)
 
@@ -595,6 +662,10 @@ class ReconcilePoolPureTest(unittest.TestCase):
             ("manifest mismatch", lambda e, p, w: p[3]["manifest"]["ordinary"].append("tests/z")),
             ("invalid part name", lambda e, p, w: p[1]["assigned_special"][0]["parts"].append([])),
             ("wrong parity assigned", lambda e, p, w: p[1].__setitem__("assigned_ordinary", ["tests/a", "tests/b"])),
+            ("missing launch_order leg 3", lambda e, p, w: p[3].pop("launch_order")),
+            ("wrong launch_order leg 3", lambda e, p, w: p[3].__setitem__("launch_order", list(mod.POOL_LEG_3_SUITES))),
+            ("misplaced shx on leg 1", lambda e, p, w: p[1]["ordinary_results"].append({"suite": "tests/shx", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 153.0, "end_mono": 153.1, "cpu": 0.1})),
+            ("misplaced agent-desktop on leg 2", lambda e, p, w: p[2]["ordinary_results"].append({"suite": "tests/agent-desktop", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 262.0, "end_mono": 262.1, "cpu": 0.1})),
             ("omitted ordinary result", lambda e, p, w: p[3]["ordinary_results"].pop()),
             ("duplicate ordinary result", lambda e, p, w: p[1]["ordinary_results"].append(dict(p[1]["ordinary_results"][0]))),
             ("unexpected ordinary result", lambda e, p, w: p[3]["ordinary_results"].append({"suite": "tests/z", "rc": 0, "ran": 1, "skipped": 0, "seconds": 0.1, "start_mono": 320.0, "end_mono": 320.1, "cpu": 0.1})),
@@ -631,7 +702,7 @@ class ReconcilePoolPureTest(unittest.TestCase):
                                                  rc=0, ran=1, skipped=1, seconds=0.2))
         first["special_results"].reverse()
         summary = mod._reconcile_pool(env, [], legs, workflow, "42", "1", "abc123")
-        self.assertIn("pool 49 ran, 5 skipped", summary)
+        self.assertIn("pool 51 ran, 5 skipped", summary)
 
     def test_matching_assignment_and_results_cannot_override_the_manifest(self):
         mod = load_runner()
@@ -951,6 +1022,11 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertEqual(sorted(m for m in marks if m.startswith("leg3:")), sorted(f"leg3:{s}" for s in self.mod.POOL_LEG_3_SUITES))
         ev3 = json.loads((self.ev_dir / "pool-shard-3.json").read_text(encoding="utf-8"))
         self.assertEqual((ev3["shard"], ev3["of"]), (3, 3))
+        self.assertEqual(ev3["assigned_ordinary"], list(self.mod.POOL_LEG_3_SUITES))
+        expected_launch = self.mod.pool_launch_order(3, list(self.mod.POOL_LEG_3_SUITES))
+        self.assertEqual(ev3["launch_order"], expected_launch)
+        self.assertEqual(ev3["launch_order"][:2], ["tests/ci-par", "tests/running-a-design-trial"])
+        self.assertEqual([r["suite"] for r in ev3["ordinary_results"]], expected_launch)
         for rec in ev3["ordinary_results"]:
             self.assertIn("start_mono", rec)
             self.assertIn("end_mono", rec)
@@ -964,6 +1040,8 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             "pool manifest:", "pool leg 1:", "pool leg 2:", "pool leg 3:",
             "pool leg 1 ordinary specs: ord1, ord3", "pool leg 2 ordinary specs: ord2, ord4",
             f"pool leg 3 ordinary specs: {', '.join(self.mod.POOL_LEG_3_SUITES)}",
+            f"pool leg 3 launch order: {', '.join(expected_launch)}",
+            "final_solo ",
             "pool leg 3 suite tests/seat-models:", "pool leg 1 special groups:", "pool totals:",
             "actions snapshot (2 jobs): queue 12s, job 110s, runner 1.83m (rounded per job 2m)",
         ):
@@ -1144,6 +1222,531 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         ]))
         self.assertFalse((self.ev_dir / "pool-shard-1.json").exists())
         self.assertFalse((self.ev_dir / "pool-shard-3.json").exists())
+
+
+def _ci_linux_setup_header():
+    text = CI_LINUX.read_text(encoding="utf-8")
+    if CI_LINUX_MAIN_MARKER not in text:
+        raise AssertionError(f"missing {CI_LINUX_MAIN_MARKER!r} in {CI_LINUX}")
+    return text.split(CI_LINUX_MAIN_MARKER, 1)[0]
+
+
+def _host_platform():
+    os_name = {"Linux": "linux", "Darwin": "darwin"}[platform.system()]
+    cpu = {"x86_64": "amd64", "AMD64": "amd64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine()]
+    return f"{os_name}-{cpu}"
+
+
+def _real_tool_tarball():
+    real_bin = Path(shutil.which("true")).read_bytes()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("pwsh")
+        info.size = len(real_bin)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(real_bin))
+        lib_bytes = b"ok\n"
+        lib_info = tarfile.TarInfo("libpsl.txt")
+        lib_info.size = len(lib_bytes)
+        lib_info.mode = 0o644
+        tf.addfile(lib_info, io.BytesIO(lib_bytes))
+    return buf.getvalue()
+
+
+class _ToolServer:
+    def __init__(self, body, url_path):
+        self.hits = 0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.hits += 1
+                if self.path != url_path:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.header = self.root / "ci_linux_header.sh"
+        self.header.write_text(_ci_linux_setup_header(), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _restricted_bin(self, name="restricted-bin", exclude=()):
+        bindir = self.root / name
+        bindir.mkdir(parents=True, exist_ok=True)
+        excluded = set(exclude)
+        for cmd in (
+            "sh", "dash", "env", "chezmoi", "node", "zsh", "lsof", "rsync",
+            "mktemp", "chmod", "rm", "cat", "find", "readlink", "dirname", "sed",
+            "sort", "head", "awk", "curl", "sha256sum", "shasum", "tar",
+            "gzip", "gunzip", "ln", "mkdir", "cp", "mv", "uname", "date", "wc",
+            "tr", "id", "sleep", "kill", "printf", "grep", "cut",
+        ):
+            if cmd in excluded:
+                continue
+            target = shutil.which(cmd)
+            if target:
+                (bindir / cmd).symlink_to(target)
+        if "python3" not in excluded:
+            (bindir / "python3").symlink_to(sys.executable)
+        return bindir
+
+    def _run_header_sh(self, body, cwd, env, timeout=60, header_path=None):
+        script = self.root / f"run_{time.monotonic_ns()}.sh"
+        hdr = header_path or self.header
+        script.write_text(
+            f". {hdr}\n"
+            "bun_dir=\nsdk_dir=\npwsh_dir=\nkgate_script_dir=\nstdlib_pycache_dir=\nci_owned_source_dir=\nwarm_pid=\nwarm_started=\n"
+            + body,
+            encoding="utf-8",
+        )
+        return subprocess.run([SH, str(script)], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+
+    def _checkout_bytecode(self, checkout):
+        found = []
+        for cur, dirs, files in os.walk(checkout):
+            for d in dirs:
+                if d == "__pycache__":
+                    found.append(os.path.join(cur, d))
+            for f in files:
+                if f.endswith(".pyc"):
+                    found.append(os.path.join(cur, f))
+        return found
+
+    def test_unconditional_execution_ignores_ci_linux_lib_only_and_rejects_checkout_tmpdir_directly(self):
+        ext_dir = self.root / "ext"
+        ext_dir.mkdir()
+        symlink_tmp = self.root / "link-into-repo"
+        symlink_tmp.symlink_to(REPO / "tests")
+        for bad_tmp in (REPO / "tests", symlink_tmp):
+            with self.subTest(bad_tmp=str(bad_tmp)):
+                env = {
+                    k: v for k, v in os.environ.items()
+                    if k not in ("CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_POOL_SHARD", "CI_LEG_START_FILE", "CI_MARKER_FILE", "CI_POOL_EVIDENCE_FILE")
+                }
+                env.update({
+                    "CI_LINUX_LIB_ONLY": "1",
+                    "GITHUB_ACTIONS": "true",
+                    "CI_POOL_SHARD": "1/3",
+                    "TMPDIR": str(bad_tmp),
+                    "XDG_RUNTIME_DIR": str(ext_dir),
+                })
+                r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("must be outside checkout", r.stderr)
+                self.assertEqual(self._checkout_bytecode(REPO / "tests" / "ci-par"), [])
+
+    def test_non_hosted_cleanup_trap_preserves_exact_exit_codes_and_signal_status(self):
+        for code in (0, 42):
+            with self.subTest(exit_code=code):
+                r = self._run_header_sh(
+                    f"ci_linux_register_traps\nexit {code}\n",
+                    cwd=self.root,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                )
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        script = self.root / "sig_non_hosted.sh"
+        script.write_text(
+            f". {self.header}\n"
+            "bun_dir=\nsdk_dir=\npwsh_dir=\nkgate_script_dir=\nstdlib_pycache_dir=\nci_owned_source_dir=\nwarm_pid=\nwarm_started=\n"
+            "ci_linux_register_traps\n"
+            "printf 'READY\\n'\n"
+            "sleep 5 >/dev/null 2>&1 &\n"
+            "wait $!\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [SH, str(script)],
+            cwd=self.root,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = proc.stdout.readline().strip()
+            self.assertEqual(ready, "READY")
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=10)
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(rc, -signal.SIGTERM)
+
+    def test_full_hosted_stdlib_pycache_prep_and_non_hosted_preservation(self):
+        ext_tmp = self.root / "ext_tmp"
+        ext_tmp.mkdir()
+        caller_cache = self.root / "caller_cache"
+        caller_cache.mkdir()
+        (caller_cache / "keep.txt").write_text("caller", encoding="utf-8")
+
+        for pool_shard in ("1/3", "2/3", "3/3"):
+            with self.subTest(pool_shard=pool_shard):
+                checkout = self.root / f"checkout_{pool_shard.replace('/', '_')}"
+                checkout.mkdir()
+                (checkout / ".gitignore").write_text("ignored_dir/\n", encoding="utf-8")
+                (checkout / "ignored_dir").mkdir()
+                (checkout / "ignored_dir" / "__init__.py").write_text("", encoding="utf-8")
+                (checkout / "ignored_dir" / "ignored_mod.py").write_text("X = 7\n", encoding="utf-8")
+                (checkout / "calendar.py").write_text("raise RuntimeError('prep must not import checkout')\n", encoding="utf-8")
+                (checkout / "proj_mod.py").write_text("VALUE = 'v1'\n", encoding="utf-8")
+                body = textwrap.dedent(f"""\
+                    ci_linux_register_traps
+                    ci_linux_configure_pycache_env "{pool_shard}"
+                    printf 'SCRATCH=%s\\n' "$stdlib_pycache_dir"
+                    printf 'PREFIX=%s\\n' "$PYTHONPYCACHEPREFIX"
+                    printf 'DONTWRITE=%s\\n' "${{PYTHONDONTWRITEBYTECODE:-__UNSET__}}"
+                    python3 -v -c 'import json, unittest' >out_v.txt 2>&1
+                    python3 -c 'import proj_mod, ignored_dir.ignored_mod; print(proj_mod.VALUE, ignored_dir.ignored_mod.X)'
+                    printf "VALUE = 'v2'\\n" > proj_mod.py
+                    python3 -c 'import proj_mod; print(proj_mod.VALUE)'
+                """)
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "TMPDIR": str(ext_tmp),
+                    "GITHUB_ACTIONS": "true",
+                    "PYTHONPYCACHEPREFIX": str(caller_cache),
+                    "PYTHONDONTWRITEBYTECODE": "0",
+                }
+                r = self._run_header_sh(body, cwd=checkout, env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = r.stdout.splitlines()
+                scratch = next(line.split("=", 1)[1] for line in lines if line.startswith("SCRATCH="))
+                prefix = next(line.split("=", 1)[1] for line in lines if line.startswith("PREFIX="))
+                dontwrite = next(line.split("=", 1)[1] for line in lines if line.startswith("DONTWRITE="))
+                self.assertEqual(prefix, scratch)
+                self.assertNotEqual(scratch, str(caller_cache))
+                self.assertEqual(dontwrite, "1")
+                self.assertIn("v1 7", lines)
+                self.assertIn("v2", lines)
+                self.assertIn(f"# code object from '{scratch}/", (checkout / "out_v.txt").read_text(encoding="utf-8"))
+                self.assertFalse(Path(scratch).exists(), "scratch must be cleaned on exit")
+                self.assertEqual((caller_cache / "keep.txt").read_text(encoding="utf-8"), "caller")
+                self.assertEqual(self._checkout_bytecode(checkout), [])
+
+        non_hosted_checkout = self.root / "non_hosted"
+        non_hosted_checkout.mkdir()
+        for gha, pool_shard in ((None, ""), (None, "1/3"), ("true", ""), ("false", "1/3")):
+            for caller_val in (None, "", "0", "1"):
+                with self.subTest(gha=gha, pool_shard=pool_shard, caller_val=caller_val):
+                    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "PYTHONPYCACHEPREFIX": str(caller_cache)}
+                    if gha is not None:
+                        env["GITHUB_ACTIONS"] = gha
+                    if caller_val is not None:
+                        env["PYTHONDONTWRITEBYTECODE"] = caller_val
+                    body = textwrap.dedent(f"""\
+                        ci_linux_register_traps
+                        ci_linux_configure_pycache_env "{pool_shard}"
+                        python3 -c 'import os; print("SET=" + str("PYTHONDONTWRITEBYTECODE" in os.environ) + " VAL=" + repr(os.environ.get("PYTHONDONTWRITEBYTECODE")) + " PREFIX=" + os.environ.get("PYTHONPYCACHEPREFIX", ""))'
+                    """)
+                    r = self._run_header_sh(body, cwd=non_hosted_checkout, env=env)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("stdlib pycache skipped", r.stdout)
+                    if caller_val is None:
+                        self.assertIn("SET=False VAL=None", r.stdout)
+                    else:
+                        self.assertIn(f"SET=True VAL={caller_val!r}", r.stdout)
+                    self.assertIn(f"PREFIX={caller_cache}", r.stdout)
+                    self.assertEqual((caller_cache / "keep.txt").read_text(encoding="utf-8"), "caller")
+
+    def test_stdlib_pycache_prep_failures_and_cleanup_on_success_failure_and_signals(self):
+        checkout = self.root / "prep_fail_checkout"
+        (checkout / "sub").mkdir(parents=True)
+        link_in = self.root / "tmp_link_in"
+        link_in.symlink_to(checkout / "sub")
+        missing_tmp = self.root / "does_not_exist"
+
+        for bad_tmp in (checkout / "sub", link_in, missing_tmp):
+            with self.subTest(bad_tmp=str(bad_tmp)):
+                r = self._run_header_sh(
+                    "ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\n",
+                    cwd=checkout,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(bad_tmp), "GITHUB_ACTIONS": "true"},
+                )
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(list((checkout / "sub").iterdir()), [])
+                self.assertEqual(self._checkout_bytecode(checkout), [])
+
+        ext_tmp = self.root / "ext_tmp_prep"
+        ext_tmp.mkdir()
+        bindir_no_py = self._restricted_bin(name="bin_no_py", exclude=("python3",))
+        with self.subTest(label="missing python3"):
+            r = self._run_header_sh(
+                "ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\n",
+                cwd=checkout,
+                env={"PATH": str(bindir_no_py), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
+            )
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("[ci-linux] ERROR: stdlib bytecode preparation failed", r.stderr)
+            self.assertEqual(list(ext_tmp.iterdir()), [], "scratch must be cleaned when python3 is missing")
+
+        bad_mod_header = self.root / "ci_linux_bad_mod_header.sh"
+        bad_mod_header.write_text(
+            _ci_linux_setup_header().replace(" zipfile\"", " nonexistent_stdlib_module_xyz\""),
+            encoding="utf-8",
+        )
+        with self.subTest(label="real python3 bad stdlib import"):
+            r = self._run_header_sh(
+                "ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\n",
+                cwd=checkout,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
+                header_path=bad_mod_header,
+            )
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("[ci-linux] ERROR: stdlib bytecode preparation failed", r.stderr)
+            self.assertEqual(list(ext_tmp.iterdir()), [], "scratch must be cleaned on bad import")
+
+        empty_scratch = self.root / "empty_scratch"
+        empty_scratch.mkdir()
+        with self.subTest(label="zero pyc count rejected by production validator"):
+            r = self._run_header_sh(
+                f"ci_linux_verify_stdlib_pycache {empty_scratch}\n",
+                cwd=checkout,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            )
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("produced 0 .pyc files", r.stderr)
+
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code):
+                r = self._run_header_sh(
+                    f"ci_linux_register_traps\nci_linux_configure_pycache_env '1/3'\nprintf 'SCRATCH=%s\\n' \"$stdlib_pycache_dir\"\nexit {exit_code}\n",
+                    cwd=checkout,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
+                )
+                self.assertEqual(r.returncode, exit_code, r.stdout + r.stderr)
+                scratch = next(line.split("=", 1)[1] for line in r.stdout.splitlines() if line.startswith("SCRATCH="))
+                self.assertFalse(Path(scratch).exists())
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                script = self.root / f"sig_{sig.name}.sh"
+                script.write_text(
+                    f". {self.header}\n"
+                    "bun_dir=\nsdk_dir=\npwsh_dir=\nkgate_script_dir=\nstdlib_pycache_dir=\nci_owned_source_dir=\nwarm_pid=\nwarm_started=\n"
+                    "ci_linux_register_traps\n"
+                    "ci_linux_configure_pycache_env '1/3'\n"
+                    "printf 'SCRATCH=%s\\n' \"$stdlib_pycache_dir\"\n"
+                    "sleep 5 >/dev/null 2>&1 &\n"
+                    "wait $!\n",
+                    encoding="utf-8",
+                )
+                proc = subprocess.Popen(
+                    [SH, str(script)],
+                    cwd=checkout,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    line = ""
+                    for raw in proc.stdout:
+                        if raw.startswith("SCRATCH="):
+                            line = raw.strip()
+                            break
+                    self.assertTrue(line, "missing SCRATCH line")
+                    scratch = line.split("=", 1)[1]
+                    self.assertTrue(Path(scratch).is_dir())
+                    proc.send_signal(sig)
+                    rc = proc.wait(timeout=10)
+                finally:
+                    proc.stdout.close()
+                    proc.stderr.close()
+                self.assertEqual(rc, -sig)
+                self.assertFalse(Path(scratch).exists(), f"{sig.name} trap must clean up {scratch}")
+
+    def test_leg3_selector_pwsh_version_parser_and_real_helpers(self):
+        for pool_shard, ci_shard, want_rc in (
+            ("3/3", "", 0),
+            ("", "", 0),
+            ("1/3", "1/2", 1),
+            ("2/3", "2/2", 1),
+            ("1/3", "", 1),
+            ("2/3", "", 1),
+        ):
+            with self.subTest(selector=(pool_shard, ci_shard)):
+                r = self._run_header_sh(
+                    f"ci_linux_needs_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                    cwd=REPO,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                )
+                self.assertEqual(r.returncode, want_rc, r.stdout + r.stderr)
+
+        for raw_out, want_ok in (
+            ("PowerShell 7.7.0", True),
+            ("PowerShell 7.7.1", True),
+            ("PowerShell 7.10.0", True),
+            ("PowerShell 8.0.0", True),
+            ("PowerShell 7.4.6", False),
+            ("PowerShell 7.6.9", False),
+            ("PowerShell 7.7.0-rc.1", False),
+            ("PowerShell 7.7", False),
+            ("7.7.0", False),
+            ("PowerShell invalid", False),
+            ("PowerShell 7.7.0garbage", False),
+            ("PowerShell 7.7.0 extra", False),
+            ("", False),
+        ):
+            with self.subTest(raw_out=raw_out):
+                r = self._run_header_sh(
+                    f"_v=$(printf '%s\\n' {raw_out!r} | sed -n 's/^PowerShell //p' | head -n 1)\nci_linux_pwsh_version_ok \"$_v\"\n",
+                    cwd=REPO,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                )
+                self.assertEqual(r.returncode == 0, want_ok, r.stdout + r.stderr)
+
+        tar_body = _real_tool_tarball()
+        sha = hashlib.sha256(tar_body).hexdigest()
+        pins = self.root / "pins.txt"
+        pins.write_text(f"pwsh v7.7.0 {_host_platform()} example/pwsh pwsh-7.7.0.tar.gz {sha} +pwsh\n", encoding="utf-8")
+        server = _ToolServer(tar_body, "/example/pwsh/releases/download/v7.7.0/pwsh-7.7.0.tar.gz")
+        self.addCleanup(server.close)
+
+        ext_tmp = self.root / "ext_tools_tmp"
+        ext_tmp.mkdir()
+        xdg = self.root / "xdg"
+        xdg.mkdir()
+        bindir = self._restricted_bin(name="bin_tools")
+
+        for pool_shard, ci_shard in (("1/3", "1/2"), ("2/3", "2/2")):
+            with self.subTest(skip_leg=(pool_shard, ci_shard)):
+                before = server.hits
+                r = self._run_header_sh(
+                    f"ci_linux_register_traps\nci_linux_prepare_leg3_tools {pool_shard!r} {ci_shard!r}\n",
+                    cwd=REPO,
+                    env={
+                        "PATH": str(bindir),
+                        "TMPDIR": str(ext_tmp),
+                        "CI_TOOL_BASE_URL": server.url,
+                        "CI_TOOL_PINS": str(pins),
+                        "CI_TOOL_RETRY_DELAY": "0",
+                    },
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(server.hits, before)
+                self.assertIn("pwsh and chromium warm skipped", r.stdout)
+
+        install_dest = self.root / "pwsh_install"
+        r_inst = subprocess.run(
+            [SH, str(REPO / "scripts" / "ci-install-tool.sh"), "pwsh", str(install_dest)],
+            cwd=REPO,
+            env={
+                "PATH": str(bindir),
+                "TMPDIR": str(ext_tmp),
+                "CI_TOOL_BASE_URL": server.url,
+                "CI_TOOL_PINS": str(pins),
+                "CI_TOOL_RETRY_DELAY": "0",
+            },
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+        self.assertTrue((install_dest / "pwsh").is_symlink())
+        self.assertTrue(os.access(install_dest / "pwsh", os.X_OK))
+
+        chromium_dir = self.root / "chromium"
+        chromium_dir.mkdir()
+        chrome = chromium_dir / "chrome"
+        shutil.copy2(shutil.which("true"), chrome)
+        chrome.chmod(0o755)
+        (chromium_dir / "resources.pak").write_bytes(b"pak")
+        (chromium_dir / "icudtl.dat").write_bytes(b"dat")
+
+        r_warm = self._run_header_sh(
+            "ci_linux_register_traps\nci_linux_warm_and_verify_chromium\n",
+            cwd=REPO,
+            env={"PATH": str(bindir), "TMPDIR": str(ext_tmp), "SHX_CHROMIUM": str(chrome)},
+        )
+        self.assertEqual(r_warm.returncode, 0, r_warm.stdout + r_warm.stderr)
+        self.assertIn(f"[ci-linux] chromium ready: {chrome}", r_warm.stdout)
+
+        chrome_link_dir = self.root / "chrome_link_bin"
+        chrome_link_dir.mkdir()
+        (chrome_link_dir / "chromium").symlink_to(chrome)
+        r_warm_path = self._run_header_sh(
+            "ci_linux_register_traps\nci_linux_warm_and_verify_chromium\n",
+            cwd=REPO,
+            env={"PATH": f"{chrome_link_dir}:{bindir}", "TMPDIR": str(ext_tmp)},
+        )
+        self.assertEqual(r_warm_path.returncode, 0, r_warm_path.stdout + r_warm_path.stderr)
+        self.assertIn(f"[ci-linux] chromium ready: {chrome}", r_warm_path.stdout)
+
+        empty_pins = self.root / "empty_pins.txt"
+        empty_pins.write_text("# empty\n", encoding="utf-8")
+        for runner in ("helper", "direct"):
+            with self.subTest(case="install-tool-fails", runner=runner):
+                env = {
+                    "PATH": str(bindir),
+                    "TMPDIR": str(ext_tmp),
+                    "XDG_RUNTIME_DIR": str(xdg),
+                    "CI_TOOL_PINS": str(empty_pins),
+                    "CI_POOL_SHARD": "3/3",
+                }
+                if runner == "helper":
+                    r = self._run_header_sh("ci_linux_register_traps\nci_linux_prepare_leg3_tools '3/3' ''\n", cwd=REPO, env=env)
+                else:
+                    r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("[ci-linux] ERROR:", r.stderr)
+
+        for runner in ("helper", "direct"):
+            with self.subTest(case="installed-binary-not-pwsh-7.7", runner=runner):
+                before = server.hits
+                env = {
+                    "PATH": str(bindir),
+                    "TMPDIR": str(ext_tmp),
+                    "XDG_RUNTIME_DIR": str(xdg),
+                    "CI_TOOL_BASE_URL": server.url,
+                    "CI_TOOL_PINS": str(pins),
+                    "CI_TOOL_RETRY_DELAY": "0",
+                    "CI_POOL_SHARD": "3/3",
+                }
+                if runner == "helper":
+                    r = self._run_header_sh("ci_linux_register_traps\nci_linux_prepare_leg3_tools '3/3' ''\n", cwd=REPO, env=env)
+                else:
+                    r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertGreaterEqual(server.hits - before, 1)
+                self.assertIn("[ci-linux] ERROR: pwsh", r.stderr)
+
+        nonexec_chrome = self.root / "nonexec_chrome"
+        nonexec_chrome.write_bytes(b"not-exec\n")
+        nonexec_chrome.chmod(0o644)
+        for label, extra_env in (
+            ("missing-chromium", {}),
+            ("nonexec-chromium", {"SHX_CHROMIUM": str(nonexec_chrome)}),
+        ):
+            with self.subTest(case=label):
+                r = self._run_header_sh(
+                    "ci_linux_register_traps\nci_linux_warm_and_verify_chromium\n",
+                    cwd=REPO,
+                    env={"PATH": str(bindir), "TMPDIR": str(ext_tmp), **extra_env},
+                )
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("[ci-linux] ERROR:", r.stderr)
 
 
 if __name__ == "__main__":

@@ -330,7 +330,10 @@ POOL_LEG_3_SUITES = (
     "tests/agent-desktop",
     "tests/run-and-wake",
     "tests/release-skills",
+    "tests/shx",
 )
+POOL_LEG_3_TOOL_SUITES = ("tests/agent-desktop", "tests/shx")
+POOL_LEG_3_EARLY_LAUNCH = ("tests/ci-par", "tests/running-a-design-trial")
 EXPECTED_SKIPS = frozenset((EXCLUDED_LIVE, *PUBLIC_FIXTURE_IDS))
 # The names only the ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
 SHARD_ENV = (
@@ -868,11 +871,36 @@ def split_ordinary_specs(ordinary_specs, leg3_suites=POOL_LEG_3_SUITES):
     if missing:
         raise ShardFail(f"leg 3 suites missing from ordinary manifest: {', '.join(missing)}")
     leg3_set = set(leg3_list)
+    misplaced_tools = [s for s in POOL_LEG_3_TOOL_SUITES if s in spec_set and s not in leg3_set]
+    if misplaced_tools:
+        raise ShardFail(f"tool-owned suites must be assigned to leg 3: {', '.join(misplaced_tools)}")
     raw1, raw2 = ordinary_specs[0::2], ordinary_specs[1::2]
     leg1 = [s for s in raw1 if s not in leg3_set]
     leg2 = [s for s in raw2 if s not in leg3_set]
     leg3 = [s for s in ordinary_specs if s in leg3_set]
     return leg1, leg2, leg3
+
+
+def pool_launch_order(pool_n, assigned_ordinary, early_launch=POOL_LEG_3_EARLY_LAUNCH):
+    """Return launch order for pool leg `pool_n` while keeping canonical `assigned_ordinary` receipt separate."""
+    if pool_n != 3:
+        return list(assigned_ordinary)
+    assigned_set = set(assigned_ordinary)
+    early = [s for s in early_launch if s in assigned_set]
+    early_set = set(early)
+    return early + [s for s in assigned_ordinary if s not in early_set]
+
+
+def _final_solo_time(ordinary_results):
+    """Return `(solo_seconds, tail_suite)` for the last-finishing ordinary suite in a pool leg."""
+    if not ordinary_results:
+        return 0.0, None
+    by_end = sorted(ordinary_results, key=lambda r: (r["end_mono"], r["start_mono"], r["suite"]))
+    last = by_end[-1]
+    if len(by_end) == 1:
+        return max(0.0, last["end_mono"] - last["start_mono"]), last["suite"]
+    second_end = by_end[-2]["end_mono"]
+    return max(0.0, last["end_mono"] - max(last["start_mono"], second_end)), last["suite"]
 
 
 def _pool_manifest(ordinary_all, per_test, split_args, shards_arg):
@@ -955,9 +983,12 @@ def _validate_pool_leg_times(n, pev, wev=None):
 
 
 def _validate_ordinary_leg(n, pev, want_ord):
-    """Verify ordinary assignments, outcomes, and per-suite start/end/CPU observations on leg `n`."""
+    """Verify ordinary assignments, launch order, outcomes, and per-suite start/end/CPU observations on leg `n`."""
     if pev.get("assigned_ordinary") != want_ord:
         raise ShardFail(f"pool shard {n} assigned_ordinary does not match manifest split")
+    want_launch = pool_launch_order(n, want_ord)
+    if pev.get("launch_order") != want_launch:
+        raise ShardFail(f"pool shard {n} launch_order does not match expected launch order")
     ord_res = pev.get("ordinary_results")
     if type(ord_res) is not list:
         raise ShardFail(f"pool shard {n} ordinary_results is missing or malformed")
@@ -1143,15 +1174,19 @@ def _reconcile_pool(env, report, pevs, workflow_evs, run_id, attempt, sha):
         ran_n = sum(r["ran"] for r in all_res)
         skip_n = sum(r["skipped"] for r in all_res)
         ord_cpu = sum(r["cpu"] for r in pev["ordinary_results"])
+        solo_s, tail_suite = _final_solo_time(pev["ordinary_results"])
         setup_s, wf_s, wait_s, pool_s, leg_s = leg_timings[n]
         sp_groups_n = len(assigned_sp) if n == 1 else 0
         report.append(
             f"pool leg {n}: slots {pev['slots']}, assigned {len(pev['assigned_ordinary'])} ordinary + {sp_groups_n} special groups, "
             f"ran {ran_n} (ok {ran_n - skip_n}, skipped {skip_n}), "
             f"setup {setup_s:.3f}s, workflow {wf_s:.3f}s, wait {wait_s:.3f}s, pool {pool_s:.3f}s, leg {leg_s:.3f}s, "
-            f"pool_start {pev['pool_start_mono']:.3f}, pool_end {pev['pool_end_mono']:.3f}, ordinary_cpu {ord_cpu:.3f}s"
+            f"pool_start {pev['pool_start_mono']:.3f}, pool_end {pev['pool_end_mono']:.3f}, ordinary_cpu {ord_cpu:.3f}s, "
+            f"final_solo {solo_s:.3f}s ({tail_suite or 'none'})"
         )
         report.append(f"pool leg {n} ordinary specs: {', '.join(pev['assigned_ordinary'])}")
+        if pev["launch_order"] != pev["assigned_ordinary"]:
+            report.append(f"pool leg {n} launch order: {', '.join(pev['launch_order'])}")
         for r in sorted(pev["ordinary_results"], key=lambda item: (-item["seconds"], item["suite"])):
             report.append(
                 f"pool leg {n} suite {r['suite']}: ran {r['ran']}, skipped {r['skipped']}, "
@@ -1373,7 +1408,7 @@ def main():
     pool_ev = None
     pool_ev_file = shard_env["CI_POOL_EVIDENCE_FILE"]
     pool_mode = bool(shard or pool_shard)
-    if pool_mode:   # sharded pool call (ci-linux.sh): 3 pool legs (legs 1 & 2 alternate remaining ordinary specs; leg 3 takes its 8 suites; leg 1 also runs special work)
+    if pool_mode:   # sharded pool call (ci-linux.sh): 3 pool legs (legs 1 & 2 alternate remaining ordinary specs; leg 3 takes its 9 suites; leg 1 also runs special work)
         if (pool_shard not in ("1/3", "2/3", "3/3") or change or not shard_env["CI_LEG_START_FILE"]
                 or not pool_ev_file or SHARD_DIR not in args.suites):
             print(f"FAILED (pool shard {pool_shard!r}: needs 1/3, 2/3 or 3/3, CI_LEG_START_FILE, CI_POOL_EVIDENCE_FILE, and {SHARD_DIR} in suites)")
@@ -1396,7 +1431,7 @@ def main():
             "sha": os.environ.get("GITHUB_SHA", ""),
             "slots": SUITE_PROCESSES,
             "manifest": manifest,
-            "assigned_ordinary": [], "assigned_special": [],
+            "assigned_ordinary": [], "launch_order": [], "assigned_special": [],
             "ordinary_results": [], "special_results": [],
             "leg_start_mono": None, "pool_start_mono": pool_start,
             "pool_end_mono": None, "pool_seconds": None, "leg_seconds": None,
@@ -1412,8 +1447,10 @@ def main():
             print(f"FAILED (pool shard {pool_shard}: {e})")
             return 1
         assigned_ordinary = (leg1_ord, leg2_ord, leg3_ord)[pool_n - 1]
+        launch_ordinary = pool_launch_order(pool_n, assigned_ordinary)
         pool_ev["assigned_ordinary"] = list(assigned_ordinary)
-        args.suites = list(assigned_ordinary)
+        pool_ev["launch_order"] = list(launch_ordinary)
+        args.suites = list(launch_ordinary)
         if pool_n in (2, 3):
             args.per_test = []
             args.split = []
@@ -1423,7 +1460,7 @@ def main():
             shard_problem = shard_leg_problem(shard_env["CI_WORKFLOW_SHARD_FILE"], expected_shard=pool_n)
             print(f"{SHARD_DIR}: shard {pool_n} of 2 ran first in its own step; pool leg {pool_n} of 3 runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs", flush=True)
         else:
-            print(f"pool leg 3 of 3 runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs (no workflow shard)", flush=True)
+            print(f"pool leg 3 of 3 runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs (no workflow shard); launch order: {', '.join(launch_ordinary)}", flush=True)
 
     try:
         return _run_pool(args, change, shard_env, pool_shard if pool_mode else "", assigned_ordinary if pool_mode else [], shard_problem, pool_ev, pool_start if pool_mode else 0.0)
