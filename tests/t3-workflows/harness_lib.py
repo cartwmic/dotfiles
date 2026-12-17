@@ -79,8 +79,26 @@ const approvalsPath = process.argv[2];
 const modelsPath = process.argv[4];
 const scenario = process.argv[5];
 
+function resolveExecutableOnPath(name, pathEnv) {
+  if (typeof pathEnv !== 'string' || !pathEnv) return null;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (dir === '') return null;
+    const cand = path.join(dir, name);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      const st = fs.statSync(cand);
+      if (!st.isFile()) continue;
+      return fs.realpathSync(cand);
+    } catch {}
+  }
+  return null;
+}
+const isWatchdogScenario = scenario === 'watchdog' || (typeof scenario === 'string' && scenario.startsWith('watchdog-'));
+const canonicalSqlite3 = resolveExecutableOnPath('sqlite3', process.env.PATH || '');
+
 // Isolate XDG config & state so workflow executions never touch the real ~/.local/state and always see an enabled schedule-approvals.yaml.
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3-wf-contract-'));
+const tmpRootReal = fs.realpathSync(tmpRoot);
 const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
@@ -92,8 +110,10 @@ process.env.XDG_STATE_HOME = tmpState;
 process.env.STEWARD_HOSTNAME = 'agent-host'; // the shipped approvals pin the stewards to hosts: [agent-host]; the real hostname must not decide the tests
 process.env.SEAT_MODELS_PATH = modelsPath;
 process.env.STEWARD_THREADS_PATH = path.join(tmpRoot, 'steward-threads.json');
-// The store cross-check runs before the scratch goes (see oblCrossCheck). The scratch is removed in any case.
+// The sqlite worker and store cross-check finish before the scratch goes (see closeSqliteWorker, writeSqliteStats, oblCrossCheck). The scratch is removed in any case.
 process.on('exit', () => {
+  try { closeSqliteWorker(); } catch {}
+  try { writeSqliteStats(); } catch {}
   try { oblCrossCheck(); } catch (e) { console.error('OBL-CROSSCHECK-FAIL check threw: ' + String((e && e.message) || e)); }
   finally { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {} }
 });
@@ -1670,6 +1690,461 @@ function oblCrossCheck() {
   }
 }
 
+// Per-scenario warm sqlite3 CLI reuse for watchdog scenarios only: keeps one real `sqlite3 -batch -noinit -bail :memory:` process
+// per scenario for repeated ordinary read-only SELECT queries on private scratch databases under tmpRoot. Zero state is stored on _inprocState.
+const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'utf8');
+const SQLITE_OPTS = new Set(['timeout', 'encoding', 'maxBuffer', 'cwd', 'env']);
+const sqliteSeen = new Set();
+let sqliteWorker = null;
+const sqliteStatsFile = process.env.T3_WF_SQLITE_STATS_FILE || '';
+const sqliteStats = sqliteStatsFile ? {
+  scenario,
+  realLaunches: 0,
+  warmCalls: 0,
+  workerStarts: 0,
+  workerPids: [],
+  outcomes: {},
+  skippedByReason: {},
+} : null;
+function recordSqliteOutcome(outcome) {
+  if (!sqliteStats) return;
+  sqliteStats.outcomes[outcome] = (sqliteStats.outcomes[outcome] || 0) + 1;
+}
+function recordSqliteSkip(reason) {
+  if (!sqliteStats) return;
+  sqliteStats.skippedByReason[reason] = (sqliteStats.skippedByReason[reason] || 0) + 1;
+}
+function sqliteOutcomeOf(err) {
+  if (!err) return 'ok';
+  if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'maxbuffer';
+  if (err.killed) return 'timeout';
+  return 'failed';
+}
+function writeSqliteStats() {
+  if (!sqliteStats || !sqliteStatsFile) return;
+  fs.mkdirSync(path.dirname(sqliteStatsFile), { recursive: true });
+  fs.appendFileSync(sqliteStatsFile, JSON.stringify({ ...sqliteStats, familiesSeen: [...sqliteSeen] }) + '\n');
+}
+function isSqliteCallName(bin) {
+  return typeof bin === 'string' && path.basename(bin).includes('sqlite3');
+}
+function sqliteDbPathEligible(dbPath) {
+  if (typeof dbPath !== 'string' || !path.isAbsolute(dbPath) || !/^\/[A-Za-z0-9_./:@+-]+$/.test(dbPath)) return false;
+  try {
+    const realDb = fs.realpathSync(dbPath);
+    if (!realDb.startsWith(tmpRootReal + path.sep)) return false;
+    const st = fs.statSync(realDb);
+    if (!st.isFile() || st.size < 100) return false;
+    const fd = fs.openSync(realDb, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(16);
+      const n = fs.readSync(fd, buf, 0, 16, 0);
+      return n === 16 && buf.equals(SQLITE_HEADER);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+function sqliteEligibilityReason(bin, args, opts) {
+  if (!isWatchdogScenario) return 'non-watchdog-scenario';
+  if (!canonicalSqlite3 || typeof bin !== 'string' || path.basename(bin) !== 'sqlite3') return 'non-canonical-bin';
+  if (!Array.isArray(args) || args.length !== 3 || args[0] !== '-readonly' || args[1] !== '-json' || typeof args[2] !== 'string') return 'unsupported-args';
+  if (!opts || typeof opts !== 'object') return 'unsupported-opts';
+  if (!Object.keys(opts).every((k) => SQLITE_OPTS.has(k))) return 'unsupported-opts';
+  if (opts.encoding !== 'utf8') return 'unsupported-opts';
+  if (opts.cwd !== undefined && (typeof opts.cwd !== 'string' || !path.isAbsolute(opts.cwd))) return 'unsupported-opts';
+  if (opts.timeout !== undefined && !(Number.isFinite(opts.timeout) && opts.timeout >= 1000)) return 'short-timeout';
+  if (opts.maxBuffer !== undefined && !(Number.isFinite(opts.maxBuffer) && opts.maxBuffer >= 65536)) return 'unsupported-opts';
+  const callEnv = opts.env !== undefined ? opts.env : process.env;
+  if (!callEnv || typeof callEnv !== 'object' || Array.isArray(callEnv)) return 'unsupported-env';
+  if (typeof callEnv.PATH !== 'string') return 'unsupported-env';
+  if (!Object.values(callEnv).every((v) => typeof v === 'string')) return 'unsupported-env';
+  if (Object.keys(callEnv).some((k) => k.startsWith('SQLITE_'))) return 'sqlite-env';
+  const homeDir = callEnv.HOME || os.homedir();
+  try { if (!homeDir || fs.existsSync(path.join(homeDir, '.sqliterc'))) return 'sqliterc'; } catch { return 'sqliterc'; }
+  let resolvedBin = null;
+  if (bin === 'sqlite3') {
+    resolvedBin = resolveExecutableOnPath('sqlite3', callEnv.PATH);
+  } else if (bin.includes(path.sep)) {
+    try {
+      fs.accessSync(bin, fs.constants.X_OK);
+      if (!fs.statSync(bin).isFile()) return 'non-canonical-bin';
+      resolvedBin = fs.realpathSync(bin);
+    } catch {
+      return 'non-canonical-bin';
+    }
+  } else {
+    return 'non-canonical-bin';
+  }
+  const pathSqlite3 = resolveExecutableOnPath('sqlite3', callEnv.PATH);
+  if (resolvedBin !== canonicalSqlite3 || pathSqlite3 !== canonicalSqlite3) return 'non-canonical-bin';
+  if (!sqliteDbPathEligible(args[2])) return 'bad-db';
+  return null;
+}
+function sqliteQueryFamily(input) {
+  if (typeof input !== 'string' || input.includes('\0')) return null;
+  const m = /^\.timeout (0|[1-9]\d*)\n([\s\S]+)$/.exec(input);
+  if (!m) return null;
+  const timeoutCmdMs = Number(m[1]);
+  if (!Number.isInteger(timeoutCmdMs) || timeoutCmdMs < 1 || timeoutCmdMs > 60000) return null;
+  const sql = m[2].trim();
+  if (!sql || !sql.startsWith('SELECT ')) return null;
+  if (!sql.endsWith(';') || sql.indexOf(';') !== sql.length - 1) return null;
+  if (sql.includes('--') || sql.includes('/*')) return null;
+  if (/^\s*\./m.test(sql)) return null;
+  let outside = '';
+  let norm = '';
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'") {
+      i += 1;
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (i + 1 < sql.length && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) return null;
+      outside += ' ';
+      norm += "'?'";
+    } else {
+      outside += ch;
+      norm += ch;
+      i += 1;
+    }
+  }
+  if (/\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|EXPLAIN|LOAD_EXTENSION)\b/i.test(outside)) return null;
+  if (/\bREPLACE\b(?!\s*\()/i.test(outside)) return null;
+  return norm
+    .replace(/\s+/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\b/g, '#')
+    .replace(/\bIN\s*\(\s*(?:'\?'|#)(?:\s*,\s*(?:'\?'|#))*\s*\)/gi, 'IN (?)')
+    .trim();
+}
+function normalizeWarmSqliteStderr(stderr, reqLineOffset, reqMaxLine) {
+  let text = String(stderr || '');
+  let substituted = false;
+  if (text.includes('Error: unable to open database ')) {
+    const lines = text.split('\n');
+    const noticeIdx = lines.findIndex((l) => l.startsWith('Notice: using substitute in-memory database instead of '));
+    if (noticeIdx !== -1) {
+      substituted = true;
+      text = noticeIdx > 0 ? lines.slice(0, noticeIdx).join('\n') + '\n' : '';
+    }
+  }
+  text = text.replace(/^((?:Parse |Runtime )?[Ee]rror:? near line )(\d+)(:)/gm, (m, prefix, numStr, colon) => {
+    const n = Number(numStr);
+    if (reqLineOffset < n && n <= reqMaxLine) return `${prefix}${n - reqLineOffset}${colon}`;
+    return m;
+  });
+  return { stderr: text, substituted };
+}
+function hasBufSentinelAtEnd(chunks, totalBytes, markerBuf) {
+  const mLen = markerBuf.length;
+  if (totalBytes < mLen) return false;
+  const need = totalBytes > mLen ? mLen + 1 : mLen;
+  const tail = Buffer.allocUnsafe(need);
+  let pos = need;
+  for (let i = chunks.length - 1; i >= 0 && pos > 0; i -= 1) {
+    const c = chunks[i];
+    const take = Math.min(c.length, pos);
+    c.copy(tail, pos - take, c.length - take, c.length);
+    pos -= take;
+  }
+  if (totalBytes > mLen && tail[0] !== 10) return false;
+  const start = totalBytes > mLen ? 1 : 0;
+  return tail.compare(markerBuf, 0, mLen, start, start + mLen) === 0;
+}
+function parkSqliteWorker(w) {
+  for (const s of [w.child, w.child.stdin, w.child.stdout, w.child.stderr]) {
+    if (s && typeof s.unref === 'function') s.unref();
+  }
+}
+function unparkSqliteWorker(w) {
+  for (const s of [w.child, w.child.stdin, w.child.stdout, w.child.stderr]) {
+    if (s && typeof s.ref === 'function') s.ref();
+  }
+}
+function closeSqliteWorker() {
+  const w = sqliteWorker;
+  sqliteWorker = null;
+  if (!w || w.dead) return;
+  w.dead = true;
+  w.pending = null;
+  try { w.child.stdin.end(); } catch {}
+  try { w.child.kill('SIGKILL'); } catch {}
+  parkSqliteWorker(w);
+}
+function startSqliteWorker(pathEnv) {
+  if (sqliteWorker && !sqliteWorker.dead) return sqliteWorker;
+  const child = _realChildProcess.spawn(canonicalSqlite3, ['-batch', '-noinit', '-bail', ':memory:'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { PATH: pathEnv },
+    cwd: path.parse(process.execPath).root,
+  });
+  if (sqliteStats) {
+    sqliteStats.workerStarts += 1;
+    if (typeof child.pid === 'number') sqliteStats.workerPids.push(child.pid);
+  }
+  const w = { child, stdinLines: 0, pending: null, dead: false, drop: null };
+  sqliteWorker = w;
+  w.drop = (reason) => {
+    if (w.dead) return;
+    w.dead = true;
+    const p = w.pending;
+    w.pending = null;
+    if (sqliteWorker === w) sqliteWorker = null;
+    try { child.stdin.end(); } catch {}
+    try { child.kill('SIGKILL'); } catch {}
+    parkSqliteWorker(w);
+    if (p && !p.settled) p.onDrop(reason);
+  };
+  child.stdout.on('data', (chunk) => {
+    const p = w.pending;
+    if (!p || p.settled) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    p.outChunks.push(buf);
+    p.outBytes += buf.length;
+    if (p.outBytes > p.maxBuffer + p.outMarkerBuf.length) {
+      w.drop('maxbuffer-stdout');
+      return;
+    }
+    if (!p.outDone && hasBufSentinelAtEnd(p.outChunks, p.outBytes, p.outMarkerBuf)) {
+      p.outDone = true;
+      p.maybeFinish();
+    }
+  });
+  child.stderr.on('data', (chunk) => {
+    const p = w.pending;
+    if (!p || p.settled) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    p.errChunks.push(buf);
+    p.errBytes += buf.length;
+    if (p.errBytes > p.maxBuffer + p.errMarkerBuf.length) {
+      w.drop('maxbuffer-stderr');
+      return;
+    }
+    if (!p.errDone && hasBufSentinelAtEnd(p.errChunks, p.errBytes, p.errMarkerBuf)) {
+      p.errDone = true;
+      p.maybeFinish();
+    }
+  });
+  child.stdin.on('error', () => w.drop('pipe'));
+  child.on('error', () => w.drop('worker-error'));
+  child.on('close', (code, signal) => {
+    if (w.dead) return;
+    w.dead = true;
+    const p = w.pending;
+    w.pending = null;
+    if (sqliteWorker === w) sqliteWorker = null;
+    parkSqliteWorker(w);
+    if (p && !p.settled) p.onClose(code, signal);
+  });
+  parkSqliteWorker(w);
+  return w;
+}
+function sqliteRealExec(bin, args, opts, cb, reason) {
+  if (sqliteStats) {
+    sqliteStats.realLaunches += 1;
+    if (reason) recordSqliteSkip(reason);
+  }
+  if (typeof cb !== 'function') return _realChildProcess.execFile(bin, args, opts, cb);
+  return _realChildProcess.execFile(bin, args, opts, (err, so, se) => {
+    recordSqliteOutcome(sqliteOutcomeOf(err));
+    cb(err, so, se);
+  });
+}
+function sqliteReuseExec(bin, args, opts, cb) {
+  const dbPath = args[2];
+  const callEnv = opts.env !== undefined ? opts.env : process.env;
+  const maxBuffer = opts.maxBuffer === undefined ? 1048576 : opts.maxBuffer;
+  const t0 = Date.now();
+  const EventEmitter = require('node:events');
+  const child = new EventEmitter();
+  const stdinEmitter = new EventEmitter();
+  const killedErr = () => Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n`), { killed: true, code: null, signal: 'SIGTERM' });
+  const maxBufErr = (stream) => Object.assign(new RangeError(`${stream} maxBuffer length exceeded`), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+  let finished = false;
+  let cancelled = false;
+  let ended = false;
+  let mine = null;
+  let realChild = null;
+  let callTimer = null;
+  const chunks = [];
+  const settle = (err, so, se, outcome) => {
+    if (finished) return;
+    finished = true;
+    if (callTimer) { clearTimeout(callTimer); callTimer = null; }
+    recordSqliteOutcome(outcome);
+    const code = err ? (typeof err.code === 'number' ? err.code : null) : 0;
+    const signal = err && err.signal ? err.signal : null;
+    try { cb(err, so, se); } finally {
+      child.emit('exit', code, signal);
+      child.emit('close', code, signal);
+    }
+  };
+  if (opts.timeout > 0) {
+    callTimer = realSetTimeout(() => {
+      callTimer = null;
+      cancelled = true;
+      if (mine && !finished) { mine.w.drop('timeout'); return; }
+      if (realChild) { realChild.kill('SIGTERM'); return settle(killedErr(), '', '', 'timeout'); }
+      return settle(killedErr(), '', '', 'timeout');
+    }, opts.timeout);
+  }
+  const realWith = (inputBuf, reason, family) => {
+    if (finished || cancelled) return;
+    if (callTimer) { clearTimeout(callTimer); callTimer = null; }
+    if (sqliteStats) {
+      sqliteStats.realLaunches += 1;
+      recordSqliteSkip(reason);
+    }
+    const left = opts.timeout > 0 ? Math.max(1, opts.timeout - (Date.now() - t0)) : opts.timeout;
+    const nextOpts = opts.timeout > 0 ? Object.assign({}, opts, { timeout: left }) : opts;
+    realChild = _realChildProcess.execFile(bin, args, nextOpts, (err, so, se) => {
+      if (!err && se === '' && family !== null) sqliteSeen.add(family);
+      settle(err, so, se, sqliteOutcomeOf(err));
+    });
+    realChild.stdin.on('error', () => {});
+    realChild.stdin.end(inputBuf);
+  };
+  const dispatch = (inputBuf) => {
+    if (finished || cancelled) return;
+    const inputStr = inputBuf.toString('utf8');
+    const family = sqliteQueryFamily(inputStr);
+    if (!family) return realWith(inputBuf, 'uncertain-sql', null);
+    if (!sqliteSeen.has(family)) return realWith(inputBuf, 'first-call-family', family);
+    if (sqliteWorker && sqliteWorker.pending) return realWith(inputBuf, 'worker-busy', family);
+    if (!sqliteDbPathEligible(dbPath)) return realWith(inputBuf, 'bad-db', family);
+    let w;
+    try {
+      w = startSqliteWorker(callEnv.PATH);
+    } catch {
+      return realWith(inputBuf, 'spawn-error', family);
+    }
+    if (sqliteStats) sqliteStats.warmCalls += 1;
+    const outSentinel = '__T3_SQLITE_OUT_' + _oblCrypto.randomUUID() + '__';
+    const errSentinel = '__T3_SQLITE_ERR_' + _oblCrypto.randomUUID() + '__';
+    const outMarkerBuf = Buffer.from(outSentinel + '\n', 'utf8');
+    const errMarkerBuf = Buffer.from(errSentinel + '\n', 'utf8');
+    const bodyLines = inputStr.endsWith('\n') ? inputStr : inputStr + '\n';
+    const payload = `.mode json\n.open --readonly ${dbPath}\n${bodyLines}.open :memory:\n.once stderr\n.print ${errSentinel}\n.print ${outSentinel}\n`;
+    const reqLineOffset = w.stdinLines + 2;
+    const bodyLineCount = (bodyLines.match(/\n/g) || []).length;
+    const reqMaxLine = reqLineOffset + bodyLineCount;
+    w.stdinLines += (payload.match(/\n/g) || []).length;
+    const p = {
+      w,
+      bin,
+      args,
+      maxBuffer,
+      outMarkerBuf,
+      errMarkerBuf,
+      reqLineOffset,
+      reqMaxLine,
+      outChunks: [],
+      errChunks: [],
+      outBytes: 0,
+      errBytes: 0,
+      outDone: false,
+      errDone: false,
+      settled: false,
+      maybeFinish: null,
+      onDrop: null,
+      onClose: null,
+    };
+    p.maybeFinish = () => {
+      if (p.settled || !p.outDone || !p.errDone) return;
+      const outLen = p.outBytes - p.outMarkerBuf.length;
+      const errLen = p.errBytes - p.errMarkerBuf.length;
+      if (outLen > p.maxBuffer) { w.drop('maxbuffer-stdout'); return; }
+      if (errLen > p.maxBuffer) { w.drop('maxbuffer-stderr'); return; }
+      p.settled = true;
+      w.pending = null;
+      mine = null;
+      const outText = Buffer.concat(p.outChunks, p.outBytes).subarray(0, outLen).toString('utf8');
+      const errText = Buffer.concat(p.errChunks, p.errBytes).subarray(0, errLen).toString('utf8');
+      if (errText === '') {
+        parkSqliteWorker(w);
+        return settle(null, outText, '', 'ok');
+      }
+      // Fail closed on any non-empty stderr (e.g. .open fallback to substitute :memory:): kill worker, discard stdout, normalize stderr, never replay.
+      w.drop('nonempty-stderr');
+      const norm = normalizeWarmSqliteStderr(errText, p.reqLineOffset, p.reqMaxLine);
+      return settle(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${norm.stderr}`), { code: 1, killed: false, signal: null }), '', norm.stderr, 'failed');
+    };
+    p.onDrop = (reason) => {
+      if (p.settled) return;
+      p.settled = true;
+      mine = null;
+      if (reason === 'maxbuffer-stdout') return settle(maxBufErr('stdout'), '', '', 'maxbuffer');
+      if (reason === 'maxbuffer-stderr') return settle(maxBufErr('stderr'), '', '', 'maxbuffer');
+      if (reason === 'timeout' || reason === 'cancelled') return settle(killedErr(), '', '', reason);
+      return settle(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n`), { code: 1, killed: false, signal: null }), '', '', 'failed');
+    };
+    p.onClose = (code, signal) => {
+      if (p.settled) return;
+      p.settled = true;
+      mine = null;
+      let outLen = p.outBytes;
+      let errLen = p.errBytes;
+      if (hasBufSentinelAtEnd(p.outChunks, p.outBytes, p.outMarkerBuf)) outLen -= p.outMarkerBuf.length;
+      if (hasBufSentinelAtEnd(p.errChunks, p.errBytes, p.errMarkerBuf)) errLen -= p.errMarkerBuf.length;
+      if (outLen > p.maxBuffer) return settle(maxBufErr('stdout'), '', '', 'maxbuffer');
+      if (errLen > p.maxBuffer) return settle(maxBufErr('stderr'), '', '', 'maxbuffer');
+      const rawOut = Buffer.concat(p.outChunks, p.outBytes).subarray(0, outLen).toString('utf8');
+      const rawErr = Buffer.concat(p.errChunks, p.errBytes).subarray(0, errLen).toString('utf8');
+      const norm = normalizeWarmSqliteStderr(rawErr, p.reqLineOffset, p.reqMaxLine);
+      const finalOut = norm.substituted ? '' : rawOut;
+      const exitCode = (typeof code === 'number' && code !== 0) ? code : 1;
+      return settle(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${norm.stderr}`), { code: exitCode, killed: false, signal: signal || null }), finalOut, norm.stderr, 'failed');
+    };
+    w.pending = p;
+    mine = p;
+    unparkSqliteWorker(w);
+    try {
+      w.child.stdin.write(payload);
+    } catch {
+      w.drop('pipe');
+    }
+  };
+  stdinEmitter.write = (c, enc, wcb) => {
+    if (typeof enc === 'function') { wcb = enc; enc = undefined; }
+    if (c !== undefined) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c), enc || 'utf8'));
+    if (typeof wcb === 'function') wcb();
+    return true;
+  };
+  stdinEmitter.end = (c, enc, ecb) => {
+    if (typeof c === 'function') { ecb = c; c = undefined; enc = undefined; }
+    else if (typeof enc === 'function') { ecb = enc; enc = undefined; }
+    if (ended) { if (typeof ecb === 'function') ecb(); return stdinEmitter; }
+    ended = true;
+    if (c !== undefined) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c), enc || 'utf8'));
+    if (typeof ecb === 'function') ecb();
+    dispatch(Buffer.concat(chunks));
+    return stdinEmitter;
+  };
+  child.stdin = stdinEmitter;
+  child.kill = () => {
+    cancelled = true;
+    if (realChild) return realChild.kill();
+    if (mine && !finished) { mine.w.drop('cancelled'); return true; }
+    if (!finished) setImmediate(() => settle(killedErr(), '', '', 'cancelled'));
+    return true;
+  };
+  return child;
+}
+
 // Calls of the staged launcher get an action id here. Each one is reused or launched for real, and is recorded once. Every other call is unchanged.
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
@@ -1683,6 +2158,16 @@ function _wrappedExecFile(bin, args, opts, cb) {
     const callOpts = Object.assign({}, opts, { env });
     if (useInproc && typeof cb === 'function' && oblReuseEligible(bin, args, callOpts)) return oblReuseExec(bin, args, callOpts, cb, !keepsId);
     return oblRealExec(bin, args, callOpts, cb, !keepsId);
+  }
+  const isSqliteCall = isSqliteCallName(bin);
+  if (!useInproc || typeof cb !== 'function') {
+    if (isSqliteCall && sqliteStats) return sqliteRealExec(bin, args, opts, cb, !useInproc ? 'isolated' : 'no-callback');
+    return _realChildProcess.execFile(bin, args, opts, cb);
+  }
+  if (isSqliteCall || (canonicalSqlite3 && bin === canonicalSqlite3)) {
+    const sqliteSkip = sqliteEligibilityReason(bin, args, opts);
+    if (sqliteSkip !== null) return sqliteRealExec(bin, args, opts, cb, sqliteSkip);
+    return sqliteReuseExec(bin, args, opts, cb);
   }
   if (useInproc && typeof cb === 'function') {
     // The public stand-in gh (test_merge_gate_public_patch.py, PUB_GH_CFG set): its PATH wrapper is first on PATH, so the ghDir check below misses it. The first
