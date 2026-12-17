@@ -16,7 +16,7 @@ from typing import Any, Sequence
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
 
-from extract import sha256_file, sha256_text  # noqa: E402
+from extract import sha256_text  # noqa: E402
 
 _UTC_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|\+00:00)$")
 _DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
@@ -104,12 +104,18 @@ def check_private_stat(mode: int, is_symlink: bool) -> None:
     need(not is_symlink and stat.S_ISREG(mode) and (mode & 0o077) == 0, "private regular files only")
 
 
-def read_pinned_private_bytes(path: Path, expected_sha256: str) -> bytes:
-    """Read a private regular file after verifying permissions and SHA-256 pin."""
+def read_private_bytes(path: Path) -> bytes:
+    """Read a private regular file after verifying regular-file and 0600 permissions."""
     st = path.lstat()
     check_private_stat(st.st_mode, path.is_symlink())
-    need(sha256_file(str(path)) == expected_sha256, f"pin drift: {path.name}")
     return path.read_bytes()
+
+
+def read_pinned_private_bytes(path: Path, expected_sha256: str) -> bytes:
+    """Read a private regular file after verifying permissions and SHA-256 pin."""
+    raw = read_private_bytes(path)
+    need(hashlib.sha256(raw).hexdigest() == expected_sha256, f"pin drift: {path.name}")
+    return raw
 
 
 def load_pins(pins_path: Path | None = None) -> dict[str, Any]:
@@ -260,13 +266,13 @@ def partition_privacy(
 
 def check_openrouter_eligibility(
     artifact_id: str | None,
-    payload_bytes: bytes,
+    payload: bytes | str,
     protected_ids: set[str],
     forbidden_markers: Sequence[str] = (),
 ) -> None:
     """Refuse before serialization or dispatch if protected #1845 material could reach OpenRouter."""
     need(artifact_id not in protected_ids, "private-ineligible-for-openrouter artifact blocked from OpenRouter")
-    text = payload_bytes.decode("utf-8", errors="strict")
+    text = payload.decode("utf-8", errors="strict") if isinstance(payload, bytes) else payload
     for pid in protected_ids:
         need(pid not in text, "protected artifact ID blocked from OpenRouter payload")
     for marker in forbidden_markers:
@@ -409,14 +415,18 @@ def validate_neon_stream_result(events: list[dict[str, Any]], expected_model: st
     }
 
 
-def parse_neon_json_response(text: str, schema_kind: str) -> dict[str, Any]:
-    """Fail-closed parser for judge JSON output (benchmark, plan_1845, plan_1845_score, merge_1810)."""
+def _strip_optional_json_fence(text: str) -> str:
     s = text.strip()
     if s.startswith("```"):
         lines = s.splitlines()
-        need(len(lines) >= 3 and lines[0] in ("```json", "```") and lines[-1] == "```", "malformed code fence")
+        need(len(lines) >= 3 and lines[0].strip() in ("```json", "```") and lines[-1].strip() == "```", "malformed code fence")
         s = "\n".join(lines[1:-1]).strip()
-    data = loads_strict_json(s)
+    return s
+
+
+def parse_neon_json_response(text: str, schema_kind: str) -> dict[str, Any]:
+    """Fail-closed parser for judge JSON output (benchmark, plan_1845, plan_1845_score, merge_1810)."""
+    data = loads_strict_json(_strip_optional_json_fence(text))
     need(isinstance(data, dict), "judge output must be a JSON object")
 
     if schema_kind == "benchmark":
@@ -515,7 +525,7 @@ def validate_astra_response(data: dict[str, Any], expected_model: str = "gpt-6.3
     cached = details.get("cached_tokens")
     cache_write = details.get("cache_write_tokens", 0)
     need(all(type(n) is int and n >= 0 for n in (in_tok, out_tok, cached, cache_write)), "incomplete Astra usage")
-    need(in_tok > 0 and out_tok > 0 and cached <= in_tok, "invalid Astra token counts")
+    need(in_tok > 0 and out_tok > 0 and (cached + cache_write) <= in_tok, "invalid Astra token counts")
 
     return {
         "text": text,
@@ -596,7 +606,7 @@ def validate_benchmark_scorer_response(raw: bytes | str, n_goldens: int, expecte
     msg = choices[0].get("message")
     need(isinstance(msg, dict) and isinstance(msg.get("content"), str), "missing scorer message content")
 
-    parsed = loads_strict_json(msg["content"])
+    parsed = loads_strict_json(_strip_optional_json_fence(msg["content"]))
     need(isinstance(parsed, dict) and isinstance(parsed.get("matches"), list), "scorer output missing matches")
     matches = parsed["matches"]
     need(len(matches) == n_goldens, "scorer match count differs from n_goldens")
@@ -646,16 +656,25 @@ def bill_astra_list_rate(usage: dict[str, int], astra_pricing: dict[str, Any]) -
     out_tok = usage["output_tokens"]
     cached = usage["cached_tokens"]
     cache_write = usage.get("cache_write_tokens", 0)
-    need(in_tok > 0 and out_tok > 0 and 0 <= cached <= in_tok and cache_write == 0, "invalid Astra billing usage")
+    need(
+        in_tok > 0 and out_tok > 0 and cached >= 0 and cache_write >= 0 and (cached + cache_write) <= in_tok,
+        "invalid Astra billing usage",
+    )
     tier = astra_pricing
     for ov in astra_pricing.get("overrides", []):
         if in_tok >= ov["min_prompt_tokens"]:
             tier = ov
-    return (
-        Decimal(in_tok - cached) * Decimal(tier["prompt"])
+    if cache_write > 0:
+        need("input_cache_write" in tier, "missing Astra input_cache_write rate")
+    uncached = in_tok - cached - cache_write
+    total = (
+        Decimal(uncached) * Decimal(tier["prompt"])
         + Decimal(cached) * Decimal(tier["input_cache_read"])
         + Decimal(out_tok) * Decimal(tier["completion"])
     )
+    if cache_write > 0:
+        total += Decimal(cache_write) * Decimal(tier["input_cache_write"])
+    return total
 
 
 def parse_diff_hunks(diff_text: str) -> dict[str, dict[str, list[tuple[int, int]]]]:
@@ -890,6 +909,7 @@ def verify_failure_controls(
     baseline_requests: dict[str, bytes],
     control_requests: dict[str, bytes],
     control_sys2_responses: dict[str, dict[str, Any]],
+    baseline_sys2_receipts: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Verify seeded false_clear and uncertainty route to System 2 with byte-identical baseline inputs."""
     need(false_clear_art != uncertainty_art, "failure control artifacts must be distinct")
@@ -900,11 +920,19 @@ def verify_failure_controls(
 
     results: dict[str, dict[str, Any]] = {}
     for kind, aid in (("false_clear", false_clear_art), ("uncertainty", uncertainty_art)):
-        b_sha = hashlib.sha256(baseline_requests[aid]).hexdigest()
-        c_sha = hashlib.sha256(control_requests[aid]).hexdigest()
-        need(b_sha == c_sha, f"control request bytes differ from baseline on {kind}")
+        need(aid in baseline_requests and aid in control_requests, f"missing failure control request bytes for {kind}")
+        b_bytes = baseline_requests[aid]
+        c_bytes = control_requests[aid]
+        need(b_bytes == c_bytes, f"control request bytes differ from baseline on {kind}")
+        b_sha = hashlib.sha256(b_bytes).hexdigest()
+        c_sha = hashlib.sha256(c_bytes).hexdigest()
+        b_rec = baseline_sys2_receipts.get(aid)
+        need(isinstance(b_rec, dict) and b_rec.get("accepted") is True, f"missing baseline System 2 receipt for {kind}")
         resp = control_sys2_responses.get(aid)
         need(isinstance(resp, dict) and resp.get("accepted") is True, f"missing System 2 response for {kind}")
+        need(b_rec.get("request_sha256") == b_sha, f"baseline receipt request_sha256 mismatch on {kind}")
+        need(resp.get("request_sha256") == c_sha, f"control receipt request_sha256 mismatch on {kind}")
+        need(resp.get("request_sha256") == b_rec.get("request_sha256"), f"dispatched control request_sha256 differs from baseline on {kind}")
         results[kind] = {"artifact_id": aid, "request_sha256": c_sha, "routes_to_system2": True}
     return {"controls": results, "passed": True}
 
@@ -936,9 +964,11 @@ def verify_matched_arms(
                 need(rec.get("arm") == arm_name, f"arm mismatch in {arm_name}/{stage}")
                 need(rec.get("stage") == stage, f"stage mismatch in {arm_name}/{stage}")
                 need(rec.get("application") == app_by_art[aid], f"application mismatch on {aid}")
-                rhash = rec["response_sha256"]
-                need(rhash not in seen_resp_hashes, f"shared or duplicate response_sha256 across arms/stages: {rhash}")
-                seen_resp_hashes.add(rhash)
+                rhash = rec.get("response_sha256")
+                need(isinstance(rhash, str) and bool(rhash), f"missing response_sha256 in {arm_name}/{stage}")
+                if stage in ("prep", "system2", "repair"):
+                    need(rhash not in seen_resp_hashes, f"shared or duplicate response_sha256 across arms/stages: {rhash}")
+                    seen_resp_hashes.add(rhash)
                 if stage == "prep":
                     need(rhash not in historical_prep_hashes, "historical 348-v4 prep receipt reused")
                     need(rec.get("seat") == "prep-extractor", "invalid prep seat")
@@ -1110,3 +1140,59 @@ def summarize_arm_telemetry(
             "wall_latency_s": round(sum(float(r.get("wall_latency_s", 0.0)) for r in or_recs), 6),
         },
     }
+
+
+def build_synthetic_arms(
+    expected_rows: list[dict[str, Any]],
+    *,
+    synthetic: bool,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Build matched baseline and screened receipt fixtures for Stage 1 and unit tests."""
+    app_by_art = {r["artifact_id"]: r["application"] for r in expected_rows}
+    arts = sorted(app_by_art)
+    eligible = [r for r in expected_rows if r["privacy"] == "openrouter-eligible"]
+    b_arms: dict[str, list[dict[str, Any]]] = {"prep": [], "system2": [], "repair": []}
+    s_arms: dict[str, list[dict[str, Any]]] = {"prep": [], "screen": [], "system2": [], "repair": []}
+    for i, aid in enumerate(arts):
+        app = app_by_art[aid]
+        for arm_name, dst in (("arm-baseline", b_arms), ("arm-screened", s_arms)):
+            dst["prep"].append({
+                "artifact_id": aid, "arm": arm_name, "stage": "prep", "seat": "prep-extractor",
+                "application": app, "packet_sha256": f"p-{aid}", "prompt_sha256": "pp", "schema_sha256": "sp",
+                "response_sha256": f"r-{arm_name}-prep-{aid}", "synthetic": synthetic,
+                "input_tokens": 100, "output_tokens": 20, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.1,
+                "provider_cost_usd": None,
+                "estimated_usd_at_list_rates": "0.500000" if (i == 0 and arm_name == "arm-baseline") else "0.010000",
+            })
+            dst["system2"].append({
+                "artifact_id": aid, "arm": arm_name, "stage": "system2", "seat": "system2-blind-judge",
+                "application": app, "packet_sha256": f"s-{aid}", "prompt_sha256": "ps", "schema_sha256": "ss",
+                "response_sha256": f"r-{arm_name}-s2-{aid}", "synthetic": synthetic,
+                "input_tokens": 1000, "output_tokens": 50, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.2,
+                "provider_cost_usd": None,
+                "estimated_usd_at_list_rates": None if i == 0 else "0.010000",
+                "usage": {"input_tokens": 1000, "output_tokens": 50, "cached_tokens": 0, "cache_write_tokens": 0},
+            })
+    b_arms["repair"].append({
+        "artifact_id": arts[0], "arm": "arm-baseline", "stage": "repair", "seat": "prep-extractor",
+        "application": app_by_art[arts[0]], "response_sha256": "r-rep-0", "synthetic": synthetic,
+        "input_tokens": 50, "output_tokens": 10, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.05,
+        "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.001000",
+    })
+    s_arms["repair"].append({
+        "artifact_id": arts[0], "arm": "arm-screened", "stage": "repair", "seat": "screen-shadow",
+        "application": app_by_art[arts[0]], "response_sha256": "r-rep-or-0", "synthetic": synthetic,
+        "input_tokens": 40, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.04,
+        "provider_cost_usd": "0.000200", "estimated_usd_at_list_rates": None,
+    })
+    for idx, r in enumerate(eligible):
+        s_arms["screen"].append({
+            "artifact_id": r["artifact_id"], "judgment_id": r["judgment_id"], "arm": "arm-screened",
+            "stage": "screen", "seat": "screen-shadow", "application": r["application"],
+            "packet_sha256": "sp", "prompt_sha256": "spp", "schema_sha256": "ssp",
+            "response_sha256": "r-scr-identical" if idx < 2 else f"r-scr-{r['judgment_id']}",
+            "synthetic": synthetic,
+            "input_tokens": 80, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.02,
+            "provider_cost_usd": "0.000100", "estimated_usd_at_list_rates": None,
+        })
+    return b_arms, s_arms

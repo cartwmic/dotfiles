@@ -49,6 +49,7 @@ from eval_core import (  # noqa: E402
     validate_neon_wire_request,
     validate_systemone_request,
     validate_systemone_response,
+    verify_failure_controls,
     verify_matched_arms,
     verify_seal_predates_screen,
 )
@@ -609,6 +610,103 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
 
         for pid in sorted(protected_ids):
             _expect_refusal(lambda p=pid: check_openrouter_eligibility(p, so_bytes, protected_ids, forbidden_markers), f"protected id {pid}")
+            before_or = len(srv.records)
+            _expect_refusal(
+                lambda p=pid: _call_openrouter_systemone_live(
+                    "synthetic",
+                    {
+                        "artifact_id": p,
+                        "escalation_class": "intent-drop",
+                        "judgment_id": f"j-{p}",
+                        "application": "cartwmic/dotfiles",
+                        "privacy": "private-ineligible-for-openrouter",
+                    },
+                    "Clean plan packet.",
+                    pins["escalation_classes"]["intent-drop"],
+                    protected_ids,
+                    forbidden_markers,
+                    "2026-12-16T00:00:00+00:00",
+                    host="127.0.0.1",
+                    port=srv.port,
+                    use_tls=False,
+                ),
+                f"systemone live protected id {pid}",
+            )
+            need(len(srv.records) == before_or, f"protected id {pid} triggered OpenRouter HTTP request")
+
+        before_priv = len(srv.records)
+        _expect_refusal(
+            lambda: _call_openrouter_systemone_live(
+                "synthetic",
+                {
+                    "artifact_id": "eligible-art-1",
+                    "escalation_class": "intent-drop",
+                    "judgment_id": "j-priv-flag",
+                    "application": "cartwmic/dotfiles",
+                    "privacy": "private-ineligible-for-openrouter",
+                },
+                "Clean plan packet.",
+                pins["escalation_classes"]["intent-drop"],
+                protected_ids,
+                forbidden_markers,
+                "2026-12-16T00:00:00+00:00",
+                host="127.0.0.1",
+                port=srv.port,
+                use_tls=False,
+            ),
+            "systemone live private-ineligible flag",
+        )
+        _expect_refusal(
+            lambda: _call_openrouter_systemone_live(
+                "synthetic",
+                {
+                    "artifact_id": "eligible-art-1",
+                    "escalation_class": "intent-drop",
+                    "judgment_id": "j-marker",
+                    "application": "cartwmic/dotfiles",
+                    "privacy": "openrouter-eligible",
+                },
+                "Contains PRIVATE_1845_SECRET_MARKER inside packet.",
+                pins["escalation_classes"]["intent-drop"],
+                protected_ids,
+                forbidden_markers,
+                "2026-12-16T00:00:00+00:00",
+                host="127.0.0.1",
+                port=srv.port,
+                use_tls=False,
+            ),
+            "systemone live private 1845 marker",
+        )
+        need(len(srv.records) == before_priv, "ineligible OpenRouter call triggered HTTP request")
+
+        # Two OpenRouter systemone calls returning identical HTTP bodies produce unique receipt IDs
+        so_rec_1 = _call_openrouter_systemone_live(
+            "synthetic",
+            {"artifact_id": "eligible-art-1", "escalation_class": "intent-drop", "judgment_id": "j-dup-1", "application": "cartwmic/dotfiles", "privacy": "openrouter-eligible"},
+            "Clean plan packet.",
+            pins["escalation_classes"]["intent-drop"],
+            protected_ids,
+            forbidden_markers,
+            "2026-12-16T00:00:00+00:00",
+            host="127.0.0.1",
+            port=srv.port,
+            use_tls=False,
+        )
+        so_rec_2 = _call_openrouter_systemone_live(
+            "synthetic",
+            {"artifact_id": "eligible-art-1", "escalation_class": "scope-violation", "judgment_id": "j-dup-2", "application": "cartwmic/dotfiles", "privacy": "openrouter-eligible"},
+            "Clean plan packet.",
+            pins["escalation_classes"]["scope-violation"],
+            protected_ids,
+            forbidden_markers,
+            "2026-12-16T00:00:00+00:00",
+            host="127.0.0.1",
+            port=srv.port,
+            use_tls=False,
+        )
+        need(so_rec_1["raw_response_sha256"] == so_rec_2["raw_response_sha256"], "expected identical raw HTTP body hashes")
+        need(so_rec_1["response_sha256"] != so_rec_2["response_sha256"], "expected distinct per-call screen receipt hashes")
+
         _expect_refusal(lambda: check_openrouter_eligibility("other", b"PRIVATE_1845_SECRET_MARKER", protected_ids, forbidden_markers), "private 1845 marker")
         _expect_refusal(lambda: validate_systemone_request("/api/v1/chat/completions", so_req), "systemone wrong endpoint")
         for so_fault in ("dup_keys", "missing_cost", "bad_noul", "wrong_model"):
@@ -632,13 +730,47 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
         need(st_sc == 200, "loopback scorer HTTP failure")
         _ = validate_benchmark_scorer_response(raw_sc, 1)
 
+        scorer_spec_loop = {"judge_model": "anthropic/claude-sonnet-4.6", "judge_sys": "score benchmark"}
+        sc_live_ok = _call_openrouter_scorer_live(
+            "synthetic",
+            scorer_spec_loop,
+            "martian#1",
+            "neon",
+            [{"severity": "high", "comment": "bug"}],
+            [{"severity": "high", "file_path": "a.py", "line_start": 1, "title": "t", "body": "b", "suggestion": ""}],
+            protected_ids,
+            forbidden_markers,
+            host="127.0.0.1",
+            port=srv.port,
+            use_tls=False,
+        )
+        need(sc_live_ok["accepted"] is True and sc_live_ok["provider_cost_usd"] == "0.0012", "loopback scorer live call failed")
+        before_sc_block = len(srv.records)
+        _expect_refusal(
+            lambda: _call_openrouter_scorer_live(
+                "synthetic",
+                scorer_spec_loop,
+                "martian#1",
+                "neon",
+                [{"severity": "high", "comment": "bug"}],
+                [{"severity": "high", "file_path": "a.py", "line_start": 1, "title": "PRIVATE_1845_SECRET_MARKER", "body": "b", "suggestion": ""}],
+                protected_ids,
+                forbidden_markers,
+                host="127.0.0.1",
+                port=srv.port,
+                use_tls=False,
+            ),
+            "scorer live private 1845 marker",
+        )
+        need(len(srv.records) == before_sc_block, "blocked scorer call triggered HTTP request")
+
         _expect_refusal(lambda: validate_benchmark_scorer_request("/api/v1/systemone", sc_req), "scorer wrong endpoint")
         for sc_fault in ("clipped", "wrong_model", "dup_idx", "missing_cost"):
             srv.queue_mode("scorer", sc_fault)
             _, raw_scf, _ = _http_json("127.0.0.1", srv.port, False, "POST", "/api/v1/chat/completions", sc_bytes, {"Content-Type": "application/json"})
             _expect_refusal(lambda raw=raw_scf: validate_benchmark_scorer_response(raw, 1), f"scorer {sc_fault}")
 
-        # 6. Loopback Astra & OpenRouter repair-on-502 paths (recording response_sha256, usage, and cost fields)
+        # 6. Loopback Astra & OpenRouter repair-on-502 paths + non-tautological failure-control byte check
         with tempfile.TemporaryDirectory(prefix="repair-loop-") as rtd:
             rbase = Path(rtd)
             astra_repairs: list[dict[str, Any]] = []
@@ -662,6 +794,33 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
             )
             need(so_ok["accepted"] is True and len(or_repairs) == 1, "openrouter repair path failed")
             need(len(or_repairs[0]["response_sha256"]) == 64 and or_repairs[0]["provider_cost_usd"] == "0" and or_repairs[0]["estimated_usd_at_list_rates"] is None, "openrouter repair receipt fields invalid")
+
+            fc_aid, unc_aid = "fc-loop", "unc-loop"
+            b_reqs: dict[str, bytes] = {}
+            c_reqs: dict[str, bytes] = {}
+            b_recs: dict[str, dict[str, Any]] = {}
+            c_recs: dict[str, dict[str, Any]] = {}
+            for kind, aid in (("false_clear", fc_aid), ("uncertainty", unc_aid)):
+                ctrl_prompt = f"Review {aid}"
+                b_recs[aid] = _call_astra_live(
+                    "synthetic", ctrl_prompt, PLAN_1845_JSON_SCHEMA, aid, "arm-baseline", "system2", "system2-blind-judge",
+                    "cartwmic/dotfiles", f"pkt-{aid}", "promptsha", astra_pricing, "ratesha",
+                    request_bytes_out=b_reqs, host="127.0.0.1", port=srv.port, use_tls=False,
+                )
+                c_recs[aid] = _call_astra_live(
+                    "synthetic", ctrl_prompt, PLAN_1845_JSON_SCHEMA, aid, "controls", f"control-{kind}", "system2-blind-judge",
+                    "cartwmic/dotfiles", f"pkt-{aid}", "promptsha", astra_pricing, "ratesha",
+                    request_bytes_out=c_reqs, host="127.0.0.1", port=srv.port, use_tls=False,
+                )
+            fc_check = verify_failure_controls(fc_aid, unc_aid, b_reqs, c_reqs, c_recs, b_recs)
+            need(fc_check["passed"] is True, "loopback failure control check failed")
+            _expect_refusal(
+                lambda: verify_failure_controls(
+                    fc_aid, unc_aid, b_reqs, c_reqs,
+                    {**c_recs, fc_aid: {**c_recs[fc_aid], "request_sha256": "0" * 64}}, b_recs,
+                ),
+                "failure control request_sha256 drift",
+            )
 
     return {
         "agy_wire_verified": True,
@@ -769,6 +928,28 @@ def _live_neon_wire_preflight(pins: dict[str, Any]) -> str:
         return sha256_text(PACKET_READER_PROFILE + ":" + srv.records[0]["path"])
 
 
+def _run_with_single_repair(
+    attempt_fn: Any,
+    err_prefix: str,
+    repair_dir: Path | None,
+    repair_out: list[dict[str, Any]] | None,
+    label: str,
+) -> dict[str, Any]:
+    for attempt in (1, 2):
+        rec, fail_rec = attempt_fn()
+        if rec is not None:
+            return rec
+        assert fail_rec is not None
+        if repair_dir is None:
+            raise EvalError(f"{label} failed: {fail_rec['error']}")
+        _write_private(repair_dir / f"{err_prefix}_err_{attempt}.json", canonical_json_bytes(fail_rec))
+        if repair_out is not None:
+            repair_out.append(fail_rec)
+        if attempt == 2:
+            raise EvalError(f"{label} failed after repair retry: {fail_rec['error']}")
+    raise AssertionError("unreachable")
+
+
 def _extract_astra_error_usage(raw: bytes, astra_pricing: dict[str, Any]) -> tuple[dict[str, Any], str]:
     try:
         doc = loads_strict_json(raw)
@@ -779,8 +960,8 @@ def _extract_astra_error_usage(raw: bytes, astra_pricing: dict[str, Any]) -> tup
             out_tok = u.get("output_tokens")
             cached = details.get("cached_tokens", 0)
             cache_write = details.get("cache_write_tokens", 0)
-            if all(type(n) is int and n >= 0 for n in (in_tok, out_tok, cached, cache_write)) and in_tok > 0 and out_tok > 0 and cached <= in_tok and cache_write == 0:
-                norm = {"input_tokens": in_tok, "output_tokens": out_tok, "cached_tokens": cached, "cache_write_tokens": 0}
+            if all(type(n) is int and n >= 0 for n in (in_tok, out_tok, cached, cache_write)) and in_tok > 0 and out_tok > 0 and (cached + cache_write) <= in_tok:
+                norm = {"input_tokens": in_tok, "output_tokens": out_tok, "cached_tokens": cached, "cache_write_tokens": cache_write}
                 return norm, str(bill_astra_list_rate(norm, astra_pricing))
     except EvalError:
         pass
@@ -900,6 +1081,7 @@ def _call_astra_live(
     rate_sha256: str,
     repair_dir: Path | None = None,
     repair_out: list[dict[str, Any]] | None = None,
+    request_bytes_out: dict[str, bytes] | None = None,
     host: str = CLIPROXY_HOST,
     port: int | None = None,
     use_tls: bool = True,
@@ -917,31 +1099,20 @@ def _call_astra_live(
     req_bytes = canonical_json_bytes(req_obj)
     req_sha = hashlib.sha256(req_bytes).hexdigest()
     schema_sha = canonical_sha256(schema)
-    rec, fail_rec = _attempt_astra_call(
-        token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
-        packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
-        host=host, port=port, use_tls=use_tls,
+    rec = _run_with_single_repair(
+        lambda: _attempt_astra_call(
+            token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
+            packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
+            host=host, port=port, use_tls=use_tls,
+        ),
+        f"{artifact_id}_{stage}",
+        repair_dir,
+        repair_out,
+        f"Astra live on {arm}/{stage}/{artifact_id}",
     )
-    if rec is not None:
-        return rec
-    assert fail_rec is not None
-    if repair_dir is None:
-        raise EvalError(f"Astra live failed on {arm}/{stage}/{artifact_id}: {fail_rec['error']}")
-    _write_private(repair_dir / f"{artifact_id}_{stage}_err_1.json", canonical_json_bytes(fail_rec))
-    if repair_out is not None:
-        repair_out.append(fail_rec)
-    rec2, fail_rec2 = _attempt_astra_call(
-        token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
-        packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
-        host=host, port=port, use_tls=use_tls,
-    )
-    if rec2 is not None:
-        return rec2
-    assert fail_rec2 is not None
-    _write_private(repair_dir / f"{artifact_id}_{stage}_err_2.json", canonical_json_bytes(fail_rec2))
-    if repair_out is not None:
-        repair_out.append(fail_rec2)
-    raise EvalError(f"Astra live failed after repair retry on {arm}/{stage}/{artifact_id}: {fail_rec2['error']}")
+    if request_bytes_out is not None:
+        request_bytes_out[artifact_id] = req_bytes
+    return rec
 
 
 def _call_neon_live(
@@ -1088,7 +1259,15 @@ def _attempt_openrouter_systemone_call(
         "ended_at": ended_at,
         "wall_latency_s": elapsed,
         "request_sha256": req_sha,
-        "response_sha256": raw_sha,
+        "raw_response_sha256": raw_sha,
+        "response_sha256": canonical_sha256({
+            "arm": "arm-screened",
+            "stage": "screen",
+            "judgment_id": row["judgment_id"],
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "raw_sha256": raw_sha,
+        }),
         "packet_sha256": pkt_sha,
         "prompt_sha256": prompt_sha,
         "schema_sha256": schema_sha,
@@ -1119,6 +1298,8 @@ def _call_openrouter_systemone_live(
     port: int | None = None,
     use_tls: bool = True,
 ) -> dict[str, Any]:
+    need(row.get("privacy") in (None, "openrouter-eligible"), "private-ineligible-for-openrouter row blocked from OpenRouter")
+    check_openrouter_eligibility(row.get("artifact_id"), f"{packet_text}\n{instruction}", protected_ids, forbidden_markers)
     req_obj = {
         "model": "liquid/d1.3-ultra",
         "state": {"text": packet_text},
@@ -1132,35 +1313,21 @@ def _call_openrouter_systemone_live(
     }
     validate_systemone_request("/api/v1/systemone", req_obj)
     req_bytes = canonical_json_bytes(req_obj)
-    check_openrouter_eligibility(row["artifact_id"], req_bytes, protected_ids, forbidden_markers)
     req_sha = hashlib.sha256(req_bytes).hexdigest()
     pkt_sha = hashlib.sha256(packet_text.encode("utf-8")).hexdigest()
     prompt_sha = sha256_text(instruction)
     schema_sha = sha256_text("systemone-noul-v1")
 
-    rec, fail_rec = _attempt_openrouter_systemone_call(
-        or_key, row, req_bytes, req_sha, pkt_sha, prompt_sha, schema_sha,
-        labels_sealed_at, host=host, port=port, use_tls=use_tls,
+    return _run_with_single_repair(
+        lambda: _attempt_openrouter_systemone_call(
+            or_key, row, req_bytes, req_sha, pkt_sha, prompt_sha, schema_sha,
+            labels_sealed_at, host=host, port=port, use_tls=use_tls,
+        ),
+        f"{row['judgment_id']}_screen",
+        repair_dir,
+        repair_out,
+        f"OpenRouter systemone on {row['judgment_id']}",
     )
-    if rec is not None:
-        return rec
-    assert fail_rec is not None
-    if repair_dir is None:
-        raise EvalError(f"OpenRouter systemone failed on {row['judgment_id']}: {fail_rec['error']}")
-    _write_private(repair_dir / f"{row['judgment_id']}_screen_err_1.json", canonical_json_bytes(fail_rec))
-    if repair_out is not None:
-        repair_out.append(fail_rec)
-    rec2, fail_rec2 = _attempt_openrouter_systemone_call(
-        or_key, row, req_bytes, req_sha, pkt_sha, prompt_sha, schema_sha,
-        labels_sealed_at, host=host, port=port, use_tls=use_tls,
-    )
-    if rec2 is not None:
-        return rec2
-    assert fail_rec2 is not None
-    _write_private(repair_dir / f"{row['judgment_id']}_screen_err_2.json", canonical_json_bytes(fail_rec2))
-    if repair_out is not None:
-        repair_out.append(fail_rec2)
-    raise EvalError(f"OpenRouter systemone failed after repair retry on {row['judgment_id']}: {fail_rec2['error']}")
 
 
 def _call_openrouter_scorer_live(
@@ -1172,7 +1339,17 @@ def _call_openrouter_scorer_live(
     findings: list[dict[str, Any]],
     protected_ids: set[str],
     forbidden_markers: list[str],
+    host: str = OPENROUTER_HOST,
+    port: int | None = None,
+    use_tls: bool = True,
 ) -> dict[str, Any]:
+    raw_parts = [str(scorer_spec.get("judge_sys", ""))]
+    for g in goldens:
+        raw_parts.extend((str(g.get("severity", "")), str(g.get("comment", ""))))
+    for f in findings:
+        for val in f.values():
+            raw_parts.append(str(val))
+    check_openrouter_eligibility(pr_id, "\n".join(raw_parts), protected_ids, forbidden_markers)
     user_msg = (
         f"## GOLDEN COMMENTS ({len(goldens)})\n{_goldens_blob(goldens)}\n\n"
         f"## TOOL FINDINGS ({len(findings)})\n{_findings_blob(findings)}\n\n"
@@ -1187,12 +1364,11 @@ def _call_openrouter_scorer_live(
     }
     validate_benchmark_scorer_request("/api/v1/chat/completions", req_obj)
     req_bytes = canonical_json_bytes(req_obj)
-    check_openrouter_eligibility(None, req_bytes, protected_ids, forbidden_markers)
     started_at = _utc_now()
     status, raw, elapsed = _http_json(
-        OPENROUTER_HOST,
-        None,
-        True,
+        host,
+        port,
+        use_tls,
         "POST",
         "/api/v1/chat/completions",
         req_bytes,
@@ -1408,26 +1584,31 @@ def run_live_evaluation(
         res = _parallel_map(art_ids, one, workers=3)
         return [rec for rec, _ in res], [rep for _, reps in res for rep in reps]
 
-    def run_arm_sys2(arm: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def run_arm_sys2(arm: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, bytes]]:
         rdir = run_dir / arm / "repair"
-        def one(aid: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        def one(aid: str) -> tuple[dict[str, Any], list[dict[str, Any]], bytes]:
             shown = _number_blind_packet(blind_packets[aid])
             prompt = f"{s2_instr}\n\nDATA ONLY\n{canonical_json_bytes(shown).decode('utf-8')}"
             local_repairs: list[dict[str, Any]] = []
+            local_req: dict[str, bytes] = {}
             rec = _call_astra_live(
                 astra_token, prompt, s2_sch, aid, arm, "system2", "system2-blind-judge", app_by_art[aid],
                 canonical_sha256(shown), sha256_text(s2_instr), astra_pricing, rate_sha,
-                repair_dir=rdir, repair_out=local_repairs,
+                repair_dir=rdir, repair_out=local_repairs, request_bytes_out=local_req,
             )
             _write_private(run_dir / arm / "system2" / f"{aid}.json", canonical_json_bytes(rec))
-            return rec, local_repairs
+            return rec, local_repairs, local_req[aid]
         res = _parallel_map(art_ids, one, workers=3)
-        return [rec for rec, _ in res], [rep for _, reps in res for rep in reps]
+        return (
+            [rec for rec, _, _ in res],
+            [rep for _, reps, _ in res for rep in reps],
+            {rec["artifact_id"]: req_b for rec, _, req_b in res},
+        )
 
     b_prep, b_prep_rep = run_arm_prep("arm-baseline")
     s_prep, s_prep_rep = run_arm_prep("arm-screened")
-    b_sys2, b_sys2_rep = run_arm_sys2("arm-baseline")
-    s_sys2, s_sys2_rep = run_arm_sys2("arm-screened")
+    b_sys2, b_sys2_rep, baseline_sys2_req_bytes = run_arm_sys2("arm-baseline")
+    s_sys2, s_sys2_rep, _ = run_arm_sys2("arm-screened")
     baseline_receipts["prep"] = b_prep
     baseline_receipts["system2"] = b_sys2
     baseline_receipts["repair"].extend(b_prep_rep + b_sys2_rep)
@@ -1458,29 +1639,26 @@ def run_live_evaluation(
     verify_seal_predates_screen(labels["sealed_at"], screened_receipts["screen"])
 
     # 5. Live failure controls (false_clear + uncertainty) with byte-identical baseline System 2 inputs
+    baseline_sys2_by_art = {r["artifact_id"]: r for r in baseline_receipts["system2"]}
     baseline_ctrl_reqs: dict[str, bytes] = {}
     control_reqs: dict[str, bytes] = {}
     control_sys2_resps: dict[str, dict[str, Any]] = {}
+    baseline_sys2_ctrl_receipts: dict[str, dict[str, Any]] = {}
     for kind, aid in (("false_clear", fc_art), ("uncertainty", unc_art)):
+        seeded = (
+            route_screen_result(noul=0.01, flags=[])
+            if kind == "false_clear"
+            else route_screen_result(noul=0.45, flags=["uncertain"])
+        )
+        need(seeded["routes_to_system2"] is True, f"seeded {kind} did not route to System 2")
         shown = _number_blind_packet(blind_packets[aid])
         prompt = f"{s2_instr}\n\nDATA ONLY\n{canonical_json_bytes(shown).decode('utf-8')}"
-        req_obj = {
-            "model": "gpt-6.3-astra",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
-            "stream": False,
-            "store": False,
-            "tools": [],
-            "tool_choice": "none",
-            "text": {"format": {"type": "json_schema", "name": "result", "strict": True, "schema": s2_sch}},
-        }
-        req_bytes = canonical_json_bytes(req_obj)
-        b_rec = next(r for r in baseline_receipts["system2"] if r["artifact_id"] == aid)
-        need(hashlib.sha256(req_bytes).hexdigest() == b_rec["request_sha256"], f"baseline request_sha256 drift on {aid}")
-        baseline_ctrl_reqs[aid] = req_bytes
-        control_reqs[aid] = req_bytes
+        baseline_ctrl_reqs[aid] = baseline_sys2_req_bytes[aid]
+        baseline_sys2_ctrl_receipts[aid] = baseline_sys2_by_art[aid]
         c_rec = _call_astra_live(
             astra_token, prompt, s2_sch, aid, "controls", f"control-{kind}", "system2-blind-judge",
             app_by_art[aid], canonical_sha256(shown), sha256_text(s2_instr), astra_pricing, rate_sha,
+            request_bytes_out=control_reqs,
         )
         control_sys2_resps[aid] = c_rec
         _write_private(run_dir / "controls" / f"{kind}_{aid}.json", canonical_json_bytes(c_rec))
@@ -1502,5 +1680,6 @@ def run_live_evaluation(
             "baseline_requests": baseline_ctrl_reqs,
             "control_requests": control_reqs,
             "control_sys2_responses": control_sys2_resps,
+            "baseline_sys2_receipts": baseline_sys2_ctrl_receipts,
         },
     }

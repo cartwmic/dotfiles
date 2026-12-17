@@ -17,6 +17,7 @@ from eval_core import (  # noqa: E402
     EvalError,
     aggregate_benchmark_hits,
     build_independent_roster,
+    build_synthetic_arms,
     canonical_json_bytes,
     canonical_sha256,
     evaluate_escalation_recall,
@@ -32,6 +33,7 @@ from eval_core import (  # noqa: E402
     parse_diff_hunks,
     partition_privacy,
     read_pinned_private_bytes,
+    read_private_bytes,
     route_screen_result,
     select_failure_control_artifacts,
     summarize_arm_telemetry,
@@ -42,7 +44,7 @@ from eval_core import (  # noqa: E402
     verify_seal_predates_screen,
 )
 from eval_transport import run_live_evaluation, run_synthetic_transport_checks  # noqa: E402
-from extract import resolve_tree, sha256_text  # noqa: E402
+from extract import resolve_tree  # noqa: E402
 
 
 def _default_state_root() -> Path:
@@ -70,10 +72,7 @@ def _write_private(path: Path, data: bytes) -> None:
 def _load_receipt_dir(folder: Path, keys: set[str]) -> dict[str, tuple[dict[str, Any], str]]:
     out: dict[str, tuple[dict[str, Any], str]] = {}
     for aid in sorted(keys):
-        p = folder / f"{aid}.json"
-        st = p.lstat()
-        need(not p.is_symlink() and (st.st_mode & 0o077) == 0, f"bad permissions on {p.name}")
-        raw = p.read_bytes()
+        raw = read_private_bytes(folder / f"{aid}.json")
         out[aid] = (loads_strict_json(raw), hashlib.sha256(raw).hexdigest())
     return out
 
@@ -151,8 +150,8 @@ def _load_and_verify_sealed_evidence(repo_root: Path, private_root: Path, state_
     prep_receipts = _load_receipt_dir(v4_dir / "prep", set(selected_pop))
     audit_dir = v4_dir / pin_map["prep_502_audit_dir"]
     audit_502 = loads_strict_json(read_pinned_private_bytes(audit_dir / f"{pin_map['prep_502_artifact_id']}.json", pin_map["prep_502_receipt"]))
-    audit_trail = loads_strict_json((audit_dir / "audit.jsonl").read_bytes())
-    audit_recovered = loads_strict_json((audit_dir / "recovered.json").read_bytes())
+    audit_trail = loads_strict_json(read_private_bytes(audit_dir / "audit.jsonl"))
+    audit_recovered = loads_strict_json(read_private_bytes(audit_dir / "recovered.json"))
 
     verify_adjudication_provenance(
         expected, blind_index, blind_packets, labels, adj_receipts, prep_receipts,
@@ -170,8 +169,14 @@ def _load_and_verify_sealed_evidence(repo_root: Path, private_root: Path, state_
         _ = read_pinned_private_bytes(blind_dir / f"{brow['packet']}.json", brow["packet"])
 
     merge_join = loads_strict_json(read_pinned_private_bytes(sealed / "merge-join.json", pin_map["merge_join"]))
+    merge_first_rows = [r for r in merge_join["rows"] if r.get("first") is not None]
     merge_pkt_rows = [r for r in merge_join["rows"] if "packet" in r]
-    need(len(merge_join["rows"]) == pins["counts"]["merge_join_later"] and len(merge_pkt_rows) == pins["counts"]["merge_cases"], "merge-join counts mismatch")
+    need(
+        len(merge_first_rows) == pins["counts"]["merge_join_first"]
+        and len(merge_join["rows"]) == pins["counts"]["merge_join_later"]
+        and len(merge_pkt_rows) == pins["counts"]["merge_cases"],
+        "merge-join counts mismatch",
+    )
     for mrow in merge_pkt_rows:
         _ = read_pinned_private_bytes(blind_dir / f"{mrow['packet']}.json", mrow["packet"])
 
@@ -260,61 +265,23 @@ def _run_synthetic_pipeline_checks(ctx: dict[str, Any]) -> dict[str, Any]:
 
     fc_art, unc_art = select_failure_control_artifacts(eligible_labels)
     ctrl_bytes = {fc_art: b"req-fc", unc_art: b"req-unc"}
+    ctrl_shas = {k: hashlib.sha256(v).hexdigest() for k, v in ctrl_bytes.items()}
+    ctrl_resps = {k: {"accepted": True, "request_sha256": ctrl_shas[k]} for k in ctrl_bytes}
+    ctrl_base_recs = {k: {"accepted": True, "request_sha256": ctrl_shas[k]} for k in ctrl_bytes}
     ctrl_res = verify_failure_controls(
-        fc_art, unc_art, ctrl_bytes, dict(ctrl_bytes),
-        {fc_art: {"accepted": True}, unc_art: {"accepted": True}},
+        fc_art, unc_art, ctrl_bytes, dict(ctrl_bytes), ctrl_resps, ctrl_base_recs,
     )
     need(ctrl_res["passed"] is True, "synthetic controls failed")
+    _expect_refusal(
+        lambda: verify_failure_controls(
+            fc_art, unc_art, ctrl_bytes, dict(ctrl_bytes),
+            {**ctrl_resps, fc_art: {"accepted": True, "request_sha256": "f" * 64}}, ctrl_base_recs,
+        ),
+        "failure control request_sha256 mismatch",
+    )
 
     # Matched arms + live synthetic refusal + shared prep refusal + single-change cost increase refusal
-    def mk_arms(override_cost: bool = False) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
-        seen_arts: dict[str, str] = {}
-        for r in expected_rows:
-            seen_arts[r["artifact_id"]] = r["application"]
-        arts = sorted(seen_arts)
-        b = {"prep": [], "system2": [], "repair": []}
-        s = {"prep": [], "screen": [], "system2": [], "repair": []}
-        for idx, aid in enumerate(arts):
-            app = seen_arts[aid]
-            for arm_name, dst in (("arm-baseline", b), ("arm-screened", s)):
-                dst["prep"].append({
-                    "artifact_id": aid, "arm": arm_name, "stage": "prep", "seat": "prep-extractor",
-                    "application": app, "packet_sha256": f"p-{aid}", "prompt_sha256": "pp", "schema_sha256": "sp",
-                    "response_sha256": f"resp-{arm_name}-prep-{aid}", "synthetic": True,
-                    "input_tokens": 100, "output_tokens": 20, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.1,
-                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.500000" if (override_cost and idx == 0 and arm_name == "arm-baseline") else "0.010000",
-                })
-                dst["system2"].append({
-                    "artifact_id": aid, "arm": arm_name, "stage": "system2", "seat": "system2-blind-judge",
-                    "application": app, "packet_sha256": f"s-{aid}", "prompt_sha256": "ps", "schema_sha256": "ss",
-                    "response_sha256": f"resp-{arm_name}-s2-{aid}", "synthetic": True,
-                    "input_tokens": 200, "output_tokens": 30, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.2,
-                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.010000",
-                })
-        b["repair"].append({
-            "artifact_id": arts[0], "arm": "arm-baseline", "stage": "repair", "seat": "prep-extractor",
-            "application": seen_arts[arts[0]], "response_sha256": "resp-b-rep-0", "synthetic": True,
-            "input_tokens": 50, "output_tokens": 10, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.05,
-            "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.001000",
-        })
-        s["repair"].append({
-            "artifact_id": arts[0], "arm": "arm-screened", "stage": "repair", "seat": "screen-shadow",
-            "application": seen_arts[arts[0]], "response_sha256": "resp-s-rep-0", "synthetic": True,
-            "input_tokens": 40, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.04,
-            "provider_cost_usd": "0.000200", "estimated_usd_at_list_rates": None,
-        })
-        for r in ctx["eligible_rows"]:
-            s["screen"].append({
-                "artifact_id": r["artifact_id"], "judgment_id": r["judgment_id"], "arm": "arm-screened",
-                "stage": "screen", "seat": "screen-shadow", "application": r["application"],
-                "packet_sha256": "sp", "prompt_sha256": "spp", "schema_sha256": "ssp",
-                "response_sha256": f"resp-scr-{r['judgment_id']}", "synthetic": True,
-                "input_tokens": 80, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.02,
-                "provider_cost_usd": "0.000100", "estimated_usd_at_list_rates": None,
-            })
-        return b, s
-
-    b_arms, s_arms = mk_arms(override_cost=True)
+    b_arms, s_arms = build_synthetic_arms(expected_rows, synthetic=True)
     arms_res = verify_matched_arms(expected_rows, b_arms, s_arms, hist_prep_hashes, live_mode=False)
     need(arms_res["baseline_repair_count"] == 1 and arms_res["screened_repair_count"] == 1, "synthetic repair counts mismatch")
     _expect_refusal(lambda: verify_matched_arms(expected_rows, b_arms, s_arms, hist_prep_hashes, live_mode=True), "synthetic receipt in live mode")

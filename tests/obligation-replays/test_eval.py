@@ -1,6 +1,7 @@
 """Zero-mock pure unit tests for Trust Step 2.3b v5 pure core (`eval_core.py`)."""
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from eval_core import (  # noqa: E402
     bill_astra_list_rate,
     bill_neon_list_rate,
     build_independent_roster,
+    build_synthetic_arms,
     canonical_json_bytes,
     canonical_sha256,
     check_openrouter_eligibility,
@@ -36,6 +38,7 @@ from eval_core import (  # noqa: E402
     parse_utc_iso,
     partition_privacy,
     read_pinned_private_bytes,
+    read_private_bytes,
     route_screen_result,
     select_failure_control_artifacts,
     summarize_arm_telemetry,
@@ -139,12 +142,14 @@ class EvalCoreTests(unittest.TestCase):
                     "pricing": {
                         "prompt": "0.000008",
                         "input_cache_read": "0.0000004",
+                        "input_cache_write": "0.00001",
                         "completion": "0.00004",
                         "overrides": [
                             {
                                 "min_prompt_tokens": 272000,
                                 "prompt": "0.000016",
                                 "input_cache_read": "0.0000008",
+                                "input_cache_write": "0.00002",
                                 "completion": "0.00006",
                             }
                         ],
@@ -176,6 +181,7 @@ class EvalCoreTests(unittest.TestCase):
             data = b'{"ok":true}'
             p.write_bytes(data)
             os.chmod(p, 0o600)
+            self.assertEqual(read_private_bytes(p), data)
             self.assertEqual(read_pinned_private_bytes(p, canonical_sha256({"ok": True})), data)
 
     def test_population_roster_privacy_and_provenance(self) -> None:
@@ -200,11 +206,13 @@ class EvalCoreTests(unittest.TestCase):
         self.assertEqual(len(eligible), 1782)
         self.assertEqual(len(protected), 24)
 
-        # Pre-serialization OpenRouter privacy guard
+        # Pre-serialization OpenRouter privacy guard (bytes and str)
         check_openrouter_eligibility("mand-0001", b'{"state":{"text":"safe"}}', protected_ids, ["PRIVATE_1845"])
+        check_openrouter_eligibility("mand-0001", "safe packet text", protected_ids, ["PRIVATE_1845"])
         self.assertRaises(EvalError, check_openrouter_eligibility, sorted(protected_ids)[0], b"{}", protected_ids)
         self.assertRaises(EvalError, check_openrouter_eligibility, "mand-0001", sorted(protected_ids)[0].encode(), protected_ids)
         self.assertRaises(EvalError, check_openrouter_eligibility, "mand-0001", b"PRIVATE_1845", protected_ids, ["PRIVATE_1845"])
+        self.assertRaises(EvalError, check_openrouter_eligibility, "mand-0001", "contains PRIVATE_1845", protected_ids, ["PRIVATE_1845"])
 
         # Seal-before-screen check
         seal_ts = "2026-12-17T01:52:13.386015+00:00"
@@ -365,8 +373,18 @@ class EvalCoreTests(unittest.TestCase):
 
         astra_pricing = self.rates["models"]["openai/gpt-6.3-astra"]["pricing"]
         self.assertEqual(bill_astra_list_rate(parsed_astra["usage"], astra_pricing), Decimal("900") * Decimal("0.000008") + Decimal("100") * Decimal("0.0000004") + Decimal("50") * Decimal("0.00004"))
-        hi_usage = {"input_tokens": 300000, "output_tokens": 100, "cached_tokens": 0, "cache_write_tokens": 0}
-        self.assertEqual(bill_astra_list_rate(hi_usage, astra_pricing), Decimal("300000") * Decimal("0.000016") + Decimal("100") * Decimal("0.00006"))
+        cw_usage = {"input_tokens": 1000, "output_tokens": 50, "cached_tokens": 100, "cache_write_tokens": 50}
+        self.assertEqual(
+            bill_astra_list_rate(cw_usage, astra_pricing),
+            Decimal("850") * Decimal("0.000008") + Decimal("100") * Decimal("0.0000004") + Decimal("50") * Decimal("0.00001") + Decimal("50") * Decimal("0.00004"),
+        )
+        hi_usage = {"input_tokens": 300000, "output_tokens": 100, "cached_tokens": 0, "cache_write_tokens": 50}
+        self.assertEqual(
+            bill_astra_list_rate(hi_usage, astra_pricing),
+            Decimal("299950") * Decimal("0.000016") + Decimal("50") * Decimal("0.00002") + Decimal("100") * Decimal("0.00006"),
+        )
+        self.assertRaises(EvalError, bill_astra_list_rate, cw_usage, {"prompt": "0.000008", "input_cache_read": "0.0000004", "completion": "0.00004"})
+        self.assertRaises(EvalError, bill_astra_list_rate, {"input_tokens": 100, "output_tokens": 10, "cached_tokens": 60, "cache_write_tokens": 50}, astra_pricing)
 
         # OpenRouter /api/v1/systemone (liquid/d1.3-ultra)
         so_req = {
@@ -396,6 +414,11 @@ class EvalCoreTests(unittest.TestCase):
             1,
         )
         self.assertEqual(sc_resp["cost_usd"], "0.0015")
+        sc_fenced = validate_benchmark_scorer_response(
+            '{"model":"anthropic/claude-sonnet-4.6","choices":[{"finish_reason":"stop","message":{"content":"```json\\n{\\"matches\\":[{\\"golden_idx\\":0,\\"hit\\":false}]}\\n```"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"cost":"0.0015"}}',
+            1,
+        )
+        self.assertFalse(sc_fenced["matches"][0]["hit"])
         self.assertRaises(
             EvalError,
             validate_benchmark_scorer_response,
@@ -473,72 +496,43 @@ class EvalCoreTests(unittest.TestCase):
         self.assertEqual(esc["per_class"]["scope-violation"]["status"], "unproven")
 
         fc_art, unc_art = select_failure_control_artifacts(label_eligible)
+        fc_sha = hashlib.sha256(b"a").hexdigest()
+        unc_sha = hashlib.sha256(b"b").hexdigest()
+        ctrl_resps = {fc_art: {"accepted": True, "request_sha256": fc_sha}, unc_art: {"accepted": True, "request_sha256": unc_sha}}
+        base_recs = {fc_art: {"accepted": True, "request_sha256": fc_sha}, unc_art: {"accepted": True, "request_sha256": unc_sha}}
         self.assertTrue(
             verify_failure_controls(
                 fc_art, unc_art, {fc_art: b"a", unc_art: b"b"}, {fc_art: b"a", unc_art: b"b"},
-                {fc_art: {"accepted": True}, unc_art: {"accepted": True}},
+                ctrl_resps, base_recs,
             )["passed"]
         )
         self.assertRaises(
             EvalError,
             verify_failure_controls,
             fc_art, unc_art, {fc_art: b"a", unc_art: b"b"}, {fc_art: b"DIFF", unc_art: b"b"},
-            {fc_art: {"accepted": True}, unc_art: {"accepted": True}},
+            ctrl_resps, base_recs,
+        )
+        self.assertRaises(
+            EvalError,
+            verify_failure_controls,
+            fc_art, unc_art, {fc_art: b"a", unc_art: b"b"}, {fc_art: b"a", unc_art: b"b"},
+            {fc_art: {"accepted": True, "request_sha256": "0" * 64}, unc_art: ctrl_resps[unc_art]}, base_recs,
         )
 
-        # Matched arms & per-change cost stop (change 1 rises while change 0 drops by more)
-        arts = sorted({r["artifact_id"] for r in expected_rows})
-        b_arms: dict[str, list[dict]] = {"prep": [], "system2": [], "repair": []}
-        s_arms: dict[str, list[dict]] = {"prep": [], "screen": [], "system2": [], "repair": []}
-        for i, aid in enumerate(arts):
-            app = next(r["application"] for r in expected_rows if r["artifact_id"] == aid)
-            for arm_name, dst in (("arm-baseline", b_arms), ("arm-screened", s_arms)):
-                dst["prep"].append({
-                    "artifact_id": aid, "arm": arm_name, "stage": "prep", "seat": "prep-extractor",
-                    "application": app, "packet_sha256": f"p-{aid}", "prompt_sha256": "pp", "schema_sha256": "sp",
-                    "response_sha256": f"r-{arm_name}-prep-{aid}", "synthetic": False,
-                    "input_tokens": 100, "output_tokens": 20, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.1,
-                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.500000" if (i == 0 and arm_name == "arm-baseline") else "0.010000",
-                })
-                dst["system2"].append({
-                    "artifact_id": aid, "arm": arm_name, "stage": "system2", "seat": "system2-blind-judge",
-                    "application": app, "packet_sha256": f"s-{aid}", "prompt_sha256": "ps", "schema_sha256": "ss",
-                    "response_sha256": f"r-{arm_name}-s2-{aid}", "synthetic": False,
-                    "input_tokens": 1000, "output_tokens": 50, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.2,
-                    "provider_cost_usd": None, "estimated_usd_at_list_rates": None if i == 0 else "0.010000",
-                    "usage": {"input_tokens": 1000, "output_tokens": 50, "cached_tokens": 0, "cache_write_tokens": 0},
-                })
-        b_arms["repair"].append({
-            "artifact_id": arts[0], "arm": "arm-baseline", "stage": "repair", "seat": "prep-extractor",
-            "application": next(r["application"] for r in expected_rows if r["artifact_id"] == arts[0]),
-            "response_sha256": "r-rep-0", "synthetic": False,
-            "input_tokens": 50, "output_tokens": 10, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.05,
-            "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.001000",
-        })
-        s_arms["repair"].append({
-            "artifact_id": arts[0], "arm": "arm-screened", "stage": "repair", "seat": "screen-shadow",
-            "application": next(r["application"] for r in expected_rows if r["artifact_id"] == arts[0]),
-            "response_sha256": "r-rep-or-0", "synthetic": False,
-            "input_tokens": 40, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.04,
-            "provider_cost_usd": "0.000200", "estimated_usd_at_list_rates": None,
-        })
-        for r in eligible:
-            s_arms["screen"].append({
-                "artifact_id": r["artifact_id"], "judgment_id": r["judgment_id"], "arm": "arm-screened",
-                "stage": "screen", "seat": "screen-shadow", "application": r["application"],
-                "packet_sha256": "sp", "prompt_sha256": "spp", "schema_sha256": "ssp",
-                "response_sha256": f"r-scr-{r['judgment_id']}", "synthetic": False,
-                "input_tokens": 80, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.02,
-                "provider_cost_usd": "0.000100", "estimated_usd_at_list_rates": None,
-            })
-
+        # Matched arms (including identical OpenRouter screen response_sha256) & per-change cost stop
+        b_arms, s_arms = build_synthetic_arms(expected_rows, synthetic=False)
         arms_res = verify_matched_arms(expected_rows, b_arms, s_arms, {"hist-0"}, live_mode=True)
         self.assertEqual(arms_res["eligible_screen_count"], 1782)
         self.assertEqual(arms_res["baseline_repair_count"], 1)
         self.assertEqual(arms_res["screened_repair_count"], 1)
 
+        b_syn, s_syn = build_synthetic_arms(expected_rows, synthetic=True)
+        self.assertRaises(EvalError, verify_matched_arms, expected_rows, b_syn, s_syn, {"hist-0"}, True)
+
         bad_b_rep = dict(b_arms, repair=[dict(b_arms["repair"][0], seat="screen-shadow")])
         self.assertRaises(EvalError, verify_matched_arms, expected_rows, bad_b_rep, s_arms, {"hist-0"}, True)
+        bad_dup_prep = dict(s_arms, prep=[dict(s_arms["prep"][0], response_sha256=b_arms["prep"][0]["response_sha256"])] + s_arms["prep"][1:])
+        self.assertRaises(EvalError, verify_matched_arms, expected_rows, b_arms, bad_dup_prep, {"hist-0"}, True)
 
         cost_res = evaluate_matched_cost(expected_rows, b_arms, s_arms, self.rates)
         # Aggregate screened total is lower because arts[0] baseline prep was 0.50, yet arts[1] increased -> stop!
