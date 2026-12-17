@@ -1056,7 +1056,7 @@ def _validate_special_leg1(pev1, per_test, split, shards):
 
 
 def _format_job_timings(env, attempt):
-    """Format Actions queue, job, and runner minutes per job and totaled from optional CI_JOBS_FILE."""
+    """Report a snapshot of Actions usage. Jobs still running have no final duration or billing data."""
     path = env.get("CI_JOBS_FILE") or ""
     if not path:
         return []
@@ -1074,7 +1074,7 @@ def _format_job_timings(env, attempt):
     if not matched:
         return ["actions jobs: none for this attempt"]
     lines_out = []
-    total_queue, total_job, total_billed = 0, 0, 0
+    total_queue, total_job, total_rounded = 0, 0, 0
     for r in sorted(matched, key=lambda item: (item.get("created_at") or "", item["name"])):
         c = _parse_utc(r.get("created_at"))
         s = _parse_utc(r.get("started_at"))
@@ -1084,18 +1084,18 @@ def _format_job_timings(env, attempt):
         if queue_s is not None:
             total_queue += queue_s
         if job_s is not None:
-            billed_m = max(1, -(-job_s // 60)) if job_s > 0 else 0
+            rounded_m = (job_s + 59) // 60
             total_job += job_s
-            total_billed += billed_m
+            total_rounded += rounded_m
             lines_out.append(
                 f"actions job {r['name']}: queue {queue_s if queue_s is not None else 'n/a'}s, "
-                f"job {job_s}s, runner {job_s / 60.0:.2f}m (billed {billed_m}m)"
+                f"job {job_s}s, runner {job_s / 60.0:.2f}m (rounded up {rounded_m}m)"
             )
         else:
             lines_out.append(f"actions job {r['name']}: queue {queue_s if queue_s is not None else 'n/a'}s, job in-progress")
     lines_out.append(
-        f"actions totals ({len(matched)} jobs): queue {total_queue}s, job {total_job}s, "
-        f"runner {total_job / 60.0:.2f}m (billed {total_billed}m)"
+        f"actions snapshot ({len(matched)} jobs): queue {total_queue}s, job {total_job}s, "
+        f"runner {total_job / 60.0:.2f}m (rounded per job {total_rounded}m)"
     )
     return lines_out
 

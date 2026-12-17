@@ -554,11 +554,12 @@ class ReconcilePoolPureTest(unittest.TestCase):
             ]) + "\n", encoding="utf-8")
             lines = mod._format_job_timings({"CI_JOBS_FILE": str(jobs_file)}, "1")
             joined = "\n".join(lines)
-            self.assertIn("actions job tests: queue 5s, job 65s, runner 1.08m (billed 2m)", joined)
-            self.assertIn("actions job tests-pool-3: queue 10s, job 60s, runner 1.00m (billed 1m)", joined)
+            self.assertIn("actions job tests: queue 5s, job 65s, runner 1.08m (rounded up 2m)", joined)
+            self.assertIn("actions job tests-pool-3: queue 10s, job 60s, runner 1.00m (rounded up 1m)", joined)
             self.assertIn("actions job ci-time-budget: queue 2s, job in-progress", joined)
             self.assertNotIn("old-attempt", joined)
-            self.assertIn("actions totals (3 jobs): queue 17s, job 125s, runner 2.08m (billed 3m)", joined)
+            self.assertNotIn("billed", joined)
+            self.assertIn("actions snapshot (3 jobs): queue 17s, job 125s, runner 2.08m (rounded per job 3m)", joined)
             self.assertEqual(mod._format_job_timings({"CI_JOBS_FILE": str(jobs_file)}, "9"), ["actions jobs: none for this attempt"])
             self.assertEqual(mod._format_job_timings({"CI_JOBS_FILE": str(Path(td) / "missing.jsonl")}, "1"), ["actions jobs: missing or unreadable"])
 
@@ -964,7 +965,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             "pool leg 1 ordinary specs: ord1, ord3", "pool leg 2 ordinary specs: ord2, ord4",
             f"pool leg 3 ordinary specs: {', '.join(self.mod.POOL_LEG_3_SUITES)}",
             "pool leg 3 suite tests/seat-models:", "pool leg 1 special groups:", "pool totals:",
-            "actions totals (2 jobs): queue 12s, job 110s, runner 1.83m (billed 2m)",
+            "actions snapshot (2 jobs): queue 12s, job 110s, runner 1.83m (rounded per job 2m)",
         ):
             self.assertIn(expected, out)
             self.assertIn(expected, summary)
@@ -1022,18 +1023,24 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertIn("ci-time-budget: FAIL -", out)
         self.assertIn("not under 120 s", out)
 
-    def test_slower_third_leg_pool_is_reported_distinctly(self):
+    def test_slower_second_leg_pool_is_reported_distinctly(self):
         leg_rcs, art_file, jobs_file = self._run_three_legs()
         self.assertEqual((leg_rcs[1][2], leg_rcs[2][2], leg_rcs[3][2]), (0, 0, 0))
-        p3_path = self.ev_dir / "pool-shard-3.json"
-        p3 = json.loads(p3_path.read_text(encoding="utf-8"))
-        p3["pool_end_mono"] += 25.0
-        p3["pool_seconds"] += 25.0
-        p3["leg_seconds"] += 25.0
-        p3_path.write_text(json.dumps(p3), encoding="utf-8")
-        rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("slower pool leg 3", out)
+        for n in (2, 3):
+            with self.subTest(leg=n):
+                path = self.ev_dir / f"pool-shard-{n}.json"
+                original = path.read_text(encoding="utf-8")
+                pool = json.loads(original)
+                for field in ("pool_end_mono", "pool_seconds", "leg_seconds"):
+                    pool[field] += 25.0
+                path.write_text(json.dumps(pool), encoding="utf-8")
+                try:
+                    rc, out, _ = self._reconcile(art_file, jobs_file=jobs_file)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn(f"slower pool leg {n}", out)
+                    self.assertIn(f"slower full leg {n}", out)
+                finally:
+                    path.write_text(original, encoding="utf-8")
 
     def test_failing_first_leg_ordinary_and_special_are_visible_and_rejected(self):
         self._build_fixture_repo(ord_fail="ord1", split_fail=True)
