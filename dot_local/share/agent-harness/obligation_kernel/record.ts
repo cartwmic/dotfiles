@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadBars, repoSlug, resolveBar } from "../seats/load-bars.ts";
+import { loadBars, repoSlug, resolveBarWithPaths } from "../seats/load-bars.ts";
 import { defaultSuiteSpec, evaluateSuitePolicy, suitePolicyForRepo } from "../workflow_clients/suite-proof.ts";
 import type { SuitePolicyDecision, SuitePolicyEntry, SuiteSpec } from "../workflow_clients/suite-proof.ts";
 import { addRuling } from "./kernel.ts";
@@ -403,11 +403,12 @@ function decide(argv: string[], t: Trace): Files {
   }
   const repoId = remote ? repoSlug(remote) : "";
   t.repo = repoId || null;
-  const resolved = remote ? resolveBar(bars, remote) : null;
-  if (resolved === null) t.notes.push("bar-unknown");
-  const bar = resolved ?? "shared";
-  t.bar = bar;
-  const shared = bar === "shared";
+  const baseResolved = remote ? resolveBarWithPaths(bars, remote, []) : null;
+  if (baseResolved === null) t.notes.push("bar-unknown");
+  const hasPathRules = baseResolved?.hasRules ?? false;
+  let bar: "personal" | "shared" = baseResolved ? baseResolved.bar : "shared";
+  // Do not log a provisional "personal" bar before path rules have been evaluated.
+  if (!hasPathRules) t.bar = bar;
 
   if (!/^[^/\s]+\/[^/\s]+$/.test(repoId)) {
     t.suitePolicy = { result: "refused", suite: null, command: null, reason: "repo-unknown" };
@@ -423,16 +424,37 @@ function decide(argv: string[], t: Trace): Files {
   }
 
   let changedPaths: string[] | null = null;
-  if (policyEntry !== null) {
+  if (hasPathRules || policyEntry !== null) {
+    const refuseDiff = (): never => {
+      if (policyEntry !== null) {
+        t.suitePolicy = { result: "refused", suite: policyEntry.suite, command: policyEntry.command, reason: "suite-diff-unreadable" };
+        stop(1, "suite-diff-unreadable");
+      }
+      stop(1, "bar-diff-unreadable");
+    };
     let rawDiff = "";
     try {
       rawDiff = git(repo, ["diff", "--name-only", "--no-renames", "-z", record.baseSha + "^{commit}", prHead + "^{commit}"]);
     } catch {
-      t.suitePolicy = { result: "refused", suite: policyEntry.suite, command: policyEntry.command, reason: "suite-diff-unreadable" };
-      stop(1, "suite-diff-unreadable");
+      refuseDiff();
     }
-    changedPaths = rawDiff.split("\0").filter((p) => p !== "");
+    if (rawDiff === "") {
+      changedPaths = [];
+    } else {
+      if (!rawDiff.endsWith("\0")) refuseDiff();
+      const rawPaths = rawDiff.slice(0, -1).split("\0");
+      if (rawPaths.some((p) => p === "")) refuseDiff();
+      changedPaths = rawPaths;
+    }
   }
+
+  if (baseResolved !== null && changedPaths !== null) {
+    const effective = resolveBarWithPaths(bars, remote as string, changedPaths);
+    if (!effective || effective.invalidPath !== null) stop(1, "bar-incomplete");
+    bar = effective.bar;
+    t.bar = bar;
+  }
+  const shared = bar === "shared";
 
   let decision: SuitePolicyDecision;
   try {
