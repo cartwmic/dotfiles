@@ -22,7 +22,6 @@ the fail-closed input checks and the mode check. Each call appends one row to a 
 """
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import os
@@ -175,12 +174,19 @@ def proof_receipt(tmp, cmd, skip_parser="unittest-counted"):
 _GIT_SEED = None
 
 
+def _remove_git_seed(base_dir):
+    global _GIT_SEED
+    _GIT_SEED = None
+    shutil.rmtree(base_dir)
+
+
 def _git_seed():
-    """Create a process-local immutable two-commit Git seed once and return (repo, base, head, tree)."""
+    """Share one immutable two-commit Git seed until unittest finishes this module."""
     global _GIT_SEED
     if _GIT_SEED is None:
         base_dir = Path(tempfile.mkdtemp(prefix="obl-gate-git-seed-"))
-        atexit.register(shutil.rmtree, base_dir, True)
+        # Packed workers use os._exit(), so interpreter exit handlers never run.
+        unittest.addModuleCleanup(_remove_git_seed, base_dir)
         repo = base_dir / "repo"
         repo.mkdir()
         git(repo, "init", "-q")
