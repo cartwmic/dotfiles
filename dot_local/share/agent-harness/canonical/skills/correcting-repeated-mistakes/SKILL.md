@@ -1,6 +1,6 @@
 ---
 name: correcting-repeated-mistakes
-description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern the class is an instance of (checked by a blind pass), searches the history for other cases, proposes one fix per tier of the enforcement pyramid (codebase, static analysis, verification, prose, human review) and pairs the highest applicable gate with an easier path, proves the new check fails on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
+description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the new check fails on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
 ---
 
 # Correcting repeated mistakes
@@ -43,6 +43,14 @@ Example: the class "an unsourced number" is an instance of the pattern "a claim 
 
 Search the history (as in step 1.4) for other instances of each pattern, not only of the class. Say which cases are the class and which only the pattern.
 
+## Stack-wide / new-repo generalization
+
+Mandatory for every pattern before Step 3. Ask what rule would prevent this failure across all repos, workflows, and evals in Michael’s stack, even in a brand-new repo that shares none of today’s files.
+
+- State the **invariant** and where it belongs in the design, skill, or harness. Leave judgment to agents; put mechanical checks in code (§8).
+- Show **how it works in that brand-new repo**. A general rule need not add a second gate (§9).
+- If none applies, explain why the cause is strictly local.
+
 ## 3. Compare the tiers and pair the gate with the paved road
 
 For each pattern, write one fix at each tier of the enforcement pyramid (the canonical instructions' "Enforcement: the inverted pyramid", with the same tier contents), top first. "No fix at this tier" is allowed, with the reason.
@@ -53,21 +61,25 @@ For each pattern, write one fix at each tier of the enforcement pyramid (the can
 4. **Prose.** An instruction, only for judgment calls. Nothing fails when an agent skips it.
 5. **Human review.** What Michael still looks at, made cheap: one named check, in one place, with the evidence beside it.
 
-Apply the Two-Halves Rule in the design principles’ Enforcement section. For every pattern, build one fix with both halves. Leave other proposals on paper (§9).
+Keep two answers distinct for every pattern. A general rule need not add a second gate (§9).
 
-- Choose the highest tier that can refuse the mistake. Explain why any higher tier cannot. Keep judgment with the agent and gate the part a check can verify.
-- Find or build the repo’s shortest supported path. Start with the Paved roads table in `AGENTS.md` if present. Show how it saves steps or lines.
-- Write the steering error the gate will print. Give the exact command, helper or pattern to use. Only a pure ban has no paved road. Explain why and name the prohibited action in the error.
+- **Local fix.** Apply the Two-Halves Rule in the design principles’ Enforcement section: build one fix with both halves and leave other proposals on paper (§9). Name the gate that refuses the mistake and the easier supported path it points to:
+  - Choose the highest tier that can refuse the mistake. Explain why any higher tier cannot. Keep judgment with the agent and gate the part a check can verify (§8).
+  - Find or build the repo’s shortest supported path. Start with the Paved roads table in `AGENTS.md` if present. Show how it saves steps or lines.
+  - Write the steering error the gate will print. Give the exact command, helper or pattern to use. Only a pure ban has no paved road. Explain why and name the prohibited action in the error.
+- **Stack-wide rule.** State the invariant and where it belongs in the design, skill or harness. Show how it works in that brand-new repo. If none applies, explain why the cause is strictly local.
 
 Before you change a doc, schema or format, find what else reads or quotes it (grep for its name and path). Update those in the same change.
 
 ## 4. Blind pass
 
-Before you reply, get a reading that has not seen your patterns or fixes. Start a fresh agent on the Reviewer seat (its model: `seat-models get reviewers.opus` on personal, or the seat table in your instructions on work). Give it the failure facts and the named class, and nothing else. Ask: "What larger pattern is this an instance of, and what would make the whole pattern impossible?"
+Before you reply, get a reading that has not seen your patterns, local fixes, or stack-wide rules. Start a fresh agent on the Reviewer seat (its model: `seat-models get reviewers.opus` on personal, or the seat table in your instructions on work). Give it only the failure facts and the named failure class, and nothing else. Ask it to produce both answers independently, including the new-repo check:
 
-Compare its answer with yours. Record what it found that you missed, and fold that in. If it found nothing new, say so.
+"What larger pattern is this an instance of? Answer both independently: (1) Local fix — what gate makes the pattern impossible here (with its paved road, or why it is a pure ban)? (2) Stack-wide rule — what invariant prevents this across all repos, workflows, and evals, even in a brand-new repo sharing none of today’s files, where does it belong (design, skill, or harness), and how does it work in that new repo (or why is the cause strictly local)?"
 
-If your session cannot start subagents, do the pass yourself as a separate written step: put your patterns and fixes aside, answer the question from the facts alone, then compare. Say in the reply that it was a written pass, not a fresh agent.
+Compare both answers independently against yours. Resolve omissions (one missing answer or an unexplained local-only exception requires revision), fold in what it missed, and report what changed. If it found nothing new, say so.
+
+If your session cannot start subagents, do the pass yourself as a separate written step: put your patterns, local fixes, and stack-wide rules aside, produce both independent answers (including the new-repo check) from the facts alone, then compare and report what changed. Say in the reply that it was a written pass, not a fresh agent.
 
 ## 5. Prove it
 
@@ -83,4 +95,13 @@ Capture the actual refusal on the old mistake, even when the paved road removes 
 
 ## 7. Reply
 
-One entry per class: the cause chain (for a single failure), the evidence (each case, with commits, finding ids or quotes), the pattern or patterns above it and where the evidence stops, a table of one fix per tier for each pattern, the chosen gate and why higher tiers did not work, the repo’s paved road (or why this is a pure ban), the exact steering error, the blind-pass comparison, and the proof. If you found only one case, say: "This class rests on one case."
+One entry per class, keeping **Local fix** and **Stack-wide rule** distinct:
+
+- The cause chain (for a single failure) and the evidence (each case, with commits, finding ids or quotes). If you found only one case, say: "This class rests on one case."
+- The pattern or patterns above it, where the evidence stops, and a table of one fix per tier for each pattern.
+- **Local fix:** the chosen gate and why higher tiers did not work, the repo’s paved road (or why this is a pure ban), and the exact steering error.
+- **Stack-wide rule:** the invariant, where it belongs in the design, skill or harness, and how it works in a brand-new repo (or why the cause is strictly local).
+- **Blind-pass comparison:** both independent answers compared against yours, omissions resolved, and what changed (or state that nothing changed).
+- The proof from Step 5.
+
+One missing answer or an unexplained exception requires revision.
