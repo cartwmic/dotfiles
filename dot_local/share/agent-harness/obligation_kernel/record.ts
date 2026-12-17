@@ -16,13 +16,14 @@ import * as path from "node:path";
 import { loadBars, repoSlug, resolveBarWithPaths } from "../seats/load-bars.ts";
 import { defaultSuiteSpec, evaluateSuitePolicy, suitePolicyForRepo } from "../workflow_clients/suite-proof.ts";
 import type { SuitePolicyDecision, SuitePolicyEntry, SuiteSpec } from "../workflow_clients/suite-proof.ts";
-import { addRuling } from "./kernel.ts";
+import { addRuling, contractDigest } from "./kernel.ts";
 import type { Contract } from "./kernel.ts";
+import { parseStore } from "./validate.ts";
 
 const PASSING = ["pass", "hit", "hit-after-wait"];
 const AUTHOR = "change-builder";
 const MODES = ["report", "enforce"];
-const FLAGS = ["--record", "--pr-head", "--out", "--repo"];
+const FLAGS = ["--record", "--pr-head", "--out", "--repo", "--chain-digest", "--chain"];
 const REQUIRED = ["--record", "--pr-head", "--out"];
 const SHA40 = /^[0-9a-f]{40}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -31,11 +32,47 @@ const SOURCE = "record.ts";
 const PLAN_ROUNDS = 9;
 const ADOPT_CARD = "approve-adopt-intent";
 const HOP_CAP = 10;
+const FLOCK = "/usr/bin/flock";
+const RULING_LEDGER_KEYS = ["schema", "utc", "run_id", "root_digest", "source", "intent_sha", "index", "prev_digest", "digest", "type", "actor", "id"];
+const WAIVE_LEDGER_KEYS = ["schema", "utc", "run_id", "root_digest", "source", "intent_sha", "index", "prev_digest", "digest", "type", "actor", "row", "head", "owner_ref", "card_ref"];
+
+const SQLITE_WAIVER_PRECHECK_PY = [
+  "import json, pathlib, sqlite3, sys",
+  "store, mids = sys.argv[1], sys.argv[2:]",
+  "uri = pathlib.Path(store).expanduser().resolve().as_uri() + '?mode=ro'",
+  "try:",
+  "    conn = sqlite3.connect(uri, uri=True)",
+  "except sqlite3.Error:",
+  "    sys.exit(3)",
+  "try:",
+  "    rows = list(conn.execute(\"SELECT run_id, name, result_json FROM workflow_steps WHERE kind = 'ask'\"))",
+  "    out = {}",
+  "    for mid in mids:",
+  "        refs = []",
+  "        for run_id, name, raw in rows:",
+  "            if raw is None:",
+  "                continue",
+  "            try:",
+  "                res = json.loads(raw)",
+  "            except (TypeError, ValueError):",
+  "                continue",
+  "            if isinstance(res, dict) and res.get('ownerMessage') == mid:",
+  "                refs.append(f't3:{run_id}:{name}')",
+  "        msg = conn.execute('SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?', (mid,)).fetchone()",
+  "        out[mid] = {'refs': refs, 'has_message': msg is not None}",
+  "    print(json.dumps(out))",
+  "except sqlite3.Error:",
+  "    sys.exit(3)",
+  "finally:",
+  "    conn.close()",
+].join("\n");
 
 type Obj = Record<string, any>;
 type Files = Record<string, string>;
 type CardRule = "plan" | "adopt";
 type Namer = { workflowId: string; rule: CardRule };
+type WaiverLedgerRef = { row: string; head: string; owner_ref: string; card_ref: string };
+type LedgerEntry = Obj & { type: "ruling" | "waive"; prev_digest: string; digest: string; actor: string };
 type SuitePolicyTrace = {
   result: "required" | "omitted" | "refused";
   suite: string | null;
@@ -58,6 +95,13 @@ type Trace = {
   madeOut: boolean;
   stage: string | null;
   ownerRef: Obj | null;
+  operation: string;
+  chainDigest: string | null;
+  chainSource: string | null;
+  waiverRefs: string[];
+  exportedAnswerCount: number;
+  unrelatedAnswerCount: number;
+  contractSha256: string | null;
 };
 
 class Stop {
@@ -221,15 +265,55 @@ function suiteItem(head: string, tree: string, base: string, exit: number, skipp
   return { row: "suite", kind: "static", producer: "suite-proof", command: spec.command, head, tree, base, status: "ok", exit, skipped };
 }
 
-// Owner evidence: the owner-answers command copies the T3 cards; this function decides which card is the approval.
-// "plan" takes the highest-round approve-plan card; "adopt" takes the approve-adopt-intent card. Both on workflowId.
-function ownerEvidence(t: Trace, workflowId: string, stage: string, rule: CardRule): { item: Obj | null; raw: string | null } {
-  const store = process.env.OBL_T3_STORE || path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
-  if (kindOf(store) !== "file") stop(3, "t3-store-missing");
-  const names = rule === "adopt"
+// Owner evidence: the owner-answers command copies only the requested T3 card refs; this helper verifies
+// exported bindings against the requested refs and selects the approval card when ownerNamer is present.
+function approvalRefsFor(namer: Namer): string[] {
+  const names = namer.rule === "adopt"
     ? [ADOPT_CARD]
     : ["approve-plan", ...Array.from({ length: PLAN_ROUNDS }, (_, i) => "approve-plan-o" + (i + 1))];
-  const refs = names.map((name) => "t3:" + workflowId + ":" + name);
+  return names.map((name) => "t3:" + namer.workflowId + ":" + name);
+}
+
+function selectApprovalItem(t: Trace, answers: Obj[], workflowId: string, rule: CardRule): Obj | null {
+  if (rule === "adopt") {
+    const want = "t3:" + workflowId + ":" + ADOPT_CARD;
+    if (!answers.some((a) => isObj(a) && a.ref === want && a.answeredAt)) {
+      noteRow(t, "owner-intent", "no-adopt-card");
+      return null;
+    }
+    return { row: "owner-intent", kind: "owner", producer: "owner-answers", owner_ref: want };
+  }
+  const capRef = "t3:" + workflowId + ":approve-plan-o" + PLAN_ROUNDS;
+  if (answers.some((a) => isObj(a) && a.ref === capRef && a.answeredAt)) stop(1, "plan-rounds-over-cap");
+  const re = new RegExp("^t3:" + workflowId + ":approve-plan(?:-o([1-9][0-9]*))?$");
+  let best: { round: number; ref: string } | null = null;
+  for (const a of answers) {
+    if (!isObj(a) || typeof a.ref !== "string" || !a.answeredAt) continue;
+    const m = re.exec(a.ref);
+    if (!m) continue;
+    const round = m[1] === undefined ? 0 : Number(m[1]);
+    if (best === null || round > best.round) best = { round, ref: a.ref };
+  }
+  if (best === null) {
+    noteRow(t, "owner-intent", "no-plan-card");
+    return null;
+  }
+  return { row: "owner-intent", kind: "owner", producer: "owner-answers", owner_ref: best.ref };
+}
+
+function exportOwnerAnswers(
+  t: Trace,
+  ownerNamer: Namer | null,
+  waivers: WaiverLedgerRef[],
+  stage: string,
+): { item: Obj | null; raw: string | null } {
+  const approvalRefs = ownerNamer === null ? [] : approvalRefsFor(ownerNamer);
+  const waiverRefs = [...new Set(waivers.map((w) => w.card_ref))];
+  const refs = [...new Set([...approvalRefs, ...waiverRefs])];
+  if (refs.length === 0) return { item: null, raw: null };
+
+  const store = process.env.OBL_T3_STORE || path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
+  if (kindOf(store) !== "file") stop(3, "t3-store-missing");
   const outFile = path.join(stage, "owner-answers.json");
   try {
     execFileSync("owner-answers", ["--store", store, "--out", outFile, ...refs.flatMap((r) => ["--ref", r])], {
@@ -254,30 +338,210 @@ function ownerEvidence(t: Trace, workflowId: string, stage: string, rule: CardRu
   }
   if (!isObj(parsed) || parsed.schema !== 1 || !Array.isArray(parsed.answers)) stop(3, "owner-answers-error");
   const answers = parsed.answers as Obj[];
-  if (rule === "adopt") {
-    const want = "t3:" + workflowId + ":" + ADOPT_CARD;
-    if (!answers.some((a) => isObj(a) && a.ref === want && a.answeredAt)) {
-      noteRow(t, "owner-intent", "no-adopt-card");
-      return { item: null, raw };
-    }
-    return { item: { row: "owner-intent", kind: "owner", producer: "owner-answers", owner_ref: want }, raw };
-  }
-  const capRef ="t3:" + workflowId + ":approve-plan-o" + PLAN_ROUNDS;
-  if (answers.some((a) => isObj(a) && a.ref === capRef && a.answeredAt)) stop(1, "plan-rounds-over-cap");
-  const re = new RegExp("^t3:" + workflowId + ":approve-plan(?:-o([1-9][0-9]*))?$");
-  let best: { round: number; ref: string } | null = null;
   for (const a of answers) {
-    if (!isObj(a) || typeof a.ref !== "string" || !a.answeredAt) continue;
-    const m = re.exec(a.ref);
-    if (!m) continue;
-    const round = m[1] === undefined ? 0 : Number(m[1]);
-    if (best === null || round > best.round) best = { round, ref: a.ref };
+    if (!isObj(a) || typeof a.ref !== "string" || !refs.includes(a.ref)) {
+      t.unrelatedAnswerCount += 1;
+      stop(1, "unrelated-owner-answer");
+    }
   }
-  if (best === null) {
-    noteRow(t, "owner-intent", "no-plan-card");
-    return { item: null, raw };
+  for (const w of waivers) {
+    const byRefAndMsg = answers.filter((a) => a.ref === w.card_ref && isObj(a.ownerMessage) && a.ownerMessage.id === w.owner_ref);
+    const byMsg = answers.filter((a) => isObj(a.ownerMessage) && a.ownerMessage.id === w.owner_ref);
+    if (byRefAndMsg.length !== 1 || byMsg.length !== 1) stop(1, "waiver-export-mismatch");
   }
-  return { item: { row: "owner-intent", kind: "owner", producer: "owner-answers", owner_ref: best.ref }, raw };
+  t.exportedAnswerCount = answers.length;
+  const item = ownerNamer === null ? null : selectApprovalItem(t, answers, ownerNamer.workflowId, ownerNamer.rule);
+  return { item, raw };
+}
+
+function isExactToken(v: unknown): v is string {
+  return typeof v === "string" && v !== "" && v.trim() === v && !/\s/.test(v);
+}
+
+function hasExactKeys(obj: Obj, allowed: string[]): boolean {
+  const keys = Object.keys(obj);
+  return keys.length === allowed.length && allowed.every((k) => Object.hasOwn(obj, k));
+}
+
+function resolvePersonalSource(record: Obj, recordPath: string): string | null {
+  const root = fs.realpathSync(path.dirname(recordPath));
+  const self = fs.realpathSync(recordPath);
+  const within = (p: string): boolean => p.startsWith(root + path.sep);
+  const seen = new Set<string>([self]);
+  let node: Obj = record;
+  for (let hop = 0; ; hop++) {
+    if (typeof node.workflowId !== "string" || !WORKFLOW_ID.test(node.workflowId)) return null;
+    const rs: Obj | null = isObj(node.reviewSource) ? node.reviewSource : null;
+    if (rs === null) return hop === 0 ? node.workflowId : null;
+    if (rs.kind === "full") return node.workflowId;
+    if (rs.kind !== "adopt") return null;
+    if (rs.intentApprovedBy !== "inherited-record") return node.workflowId;
+
+    const next = hop + 1;
+    if (next > HOP_CAP) return null;
+    const link = rs.inheritedRecord;
+    if (typeof link !== "string" || link === "") return null;
+    const lexical = path.resolve(root, link);
+    let real: string;
+    try {
+      real = fs.realpathSync(lexical);
+    } catch {
+      return null;
+    }
+    if (!within(real) || seen.has(real)) return null;
+    let raw: unknown = null;
+    try {
+      if (fs.statSync(real).isFile()) raw = JSON.parse(fs.readFileSync(real, "utf8"));
+    } catch {
+      raw = null;
+    }
+    if (!isObj(raw)) return null;
+    seen.add(real);
+    node = raw;
+  }
+}
+
+function readChainLedger(
+  liveSource: string,
+  chainDigest: string,
+  liveIntentSha: string | null,
+  shared: boolean,
+): LedgerEntry[] {
+  const ledgerKey = sha256(JSON.stringify([liveSource, chainDigest]));
+  const ledgerFile = path.join(stateHome(), "agent-harness", "obl-chains", ledgerKey + ".jsonl");
+  let fd: number;
+  try {
+    fd = fs.openSync(ledgerFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    stop(3, "chain-ledger-corrupt");
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) stop(3, "chain-ledger-corrupt");
+    try {
+      if (process.platform === "linux" && fs.existsSync(FLOCK)) {
+        execFileSync(FLOCK, ["-s", "-w", "5", "3"], { stdio: ["ignore", "ignore", "ignore", fd], timeout: 5000 });
+      } else {
+        execFileSync("python3", ["-I", "-c", "import fcntl; fcntl.flock(3, fcntl.LOCK_SH)"], {
+          stdio: ["ignore", "ignore", "ignore", fd], timeout: 5000,
+        });
+      }
+    } catch {
+      stop(3, "chain-ledger-corrupt");
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(fd));
+    } catch {
+      stop(3, "chain-ledger-corrupt");
+    }
+    const parsed = parseStore(text);
+    if (!parsed.ok) stop(3, "chain-ledger-corrupt");
+    const entries: LedgerEntry[] = [];
+    for (let i = 0; i < parsed.records.length; i += 1) {
+      const raw = parsed.records[i];
+      if (!isObj(raw)) stop(3, "chain-ledger-corrupt");
+      if (raw.schema !== 1 || typeof raw.utc !== "string" || raw.utc === "") stop(3, "chain-ledger-corrupt");
+      if (raw.run_id !== null && typeof raw.run_id !== "string") stop(3, "chain-ledger-corrupt");
+      if (typeof raw.root_digest !== "string" || typeof raw.source !== "string") stop(3, "chain-ledger-corrupt");
+      if (raw.intent_sha !== null && typeof raw.intent_sha !== "string") stop(3, "chain-ledger-corrupt");
+      if (!Number.isInteger(raw.index) || raw.index !== i) stop(3, "chain-ledger-corrupt");
+      if (typeof raw.prev_digest !== "string" || !DIGEST.test(raw.prev_digest)) stop(3, "chain-ledger-corrupt");
+      if (typeof raw.digest !== "string" || !DIGEST.test(raw.digest)) stop(3, "chain-ledger-corrupt");
+      if (raw.type === "ruling") {
+        if (!hasExactKeys(raw, RULING_LEDGER_KEYS) || typeof raw.actor !== "string" || typeof raw.id !== "string") {
+          stop(3, "chain-ledger-corrupt");
+        }
+      } else if (raw.type === "waive") {
+        if (
+          !hasExactKeys(raw, WAIVE_LEDGER_KEYS) ||
+          raw.actor !== "michael" ||
+          !isExactToken(raw.row) ||
+          !isExactToken(raw.head) ||
+          !isExactToken(raw.owner_ref) ||
+          !isExactToken(raw.card_ref)
+        ) {
+          stop(3, "chain-ledger-corrupt");
+        }
+      } else {
+        stop(3, "chain-ledger-corrupt");
+      }
+      if (raw.source !== liveSource || raw.root_digest !== chainDigest) stop(1, "chain-source-mismatch");
+      if ((shared || raw.intent_sha !== null) && raw.intent_sha !== liveIntentSha) stop(1, "chain-source-mismatch");
+      const expectedPrev = i === 0 ? chainDigest : entries[i - 1].digest;
+      if (raw.prev_digest !== expectedPrev) stop(3, "chain-ledger-corrupt");
+      entries.push(raw as LedgerEntry);
+    }
+    return entries;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function verifyChainFileAgainstLedger(chainFile: string, ledger: LedgerEntry[]): void {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(chainFile, "utf8"));
+  } catch {
+    stop(2, "bad-chain");
+  }
+  if (!Array.isArray(raw)) stop(2, "bad-chain");
+  for (const r of raw) {
+    if (!isObj(r) || !isObj(r.delta)) stop(2, "bad-chain");
+    for (const k of ["prev_digest", "digest", "type", "source"]) {
+      if (typeof r[k] !== "string") stop(2, "bad-chain");
+    }
+  }
+  if (raw.length !== ledger.length) stop(1, "chain-mismatch");
+  for (let i = 0; i < raw.length; i += 1) {
+    const rec = raw[i] as Obj;
+    const entry = ledger[i];
+    if (rec.prev_digest !== entry.prev_digest || rec.digest !== entry.digest || rec.type !== entry.type || rec.source !== entry.actor) {
+      stop(1, "chain-mismatch");
+    }
+    if (rec.delta.op !== rec.type || rec.delta.author !== rec.source) stop(1, "chain-mismatch");
+    if (entry.type === "ruling") {
+      if (!isObj(rec.delta.ruling) || rec.delta.ruling.id !== entry.id || rec.delta.ruling.by !== entry.actor) {
+        stop(1, "chain-mismatch");
+      }
+    } else {
+      const w = rec.delta.waiver;
+      if (!isObj(w) || w.row !== entry.row || w.head !== entry.head || w.owner_ref !== entry.owner_ref || w.author !== "michael") {
+        stop(1, "chain-mismatch");
+      }
+    }
+  }
+}
+
+function precheckWaiversInStore(waivers: WaiverLedgerRef[]): void {
+  if (waivers.length === 0) return;
+  const store = process.env.OBL_T3_STORE || path.join(os.homedir(), ".t3", "userdata", "statev2.sqlite");
+  if (kindOf(store) !== "file") stop(3, "t3-store-missing");
+  const msgIds = [...new Set(waivers.map((w) => w.owner_ref))];
+  let out = "";
+  try {
+    out = execFileSync("python3", ["-I", "-c", SQLITE_WAIVER_PRECHECK_PY, store, ...msgIds], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    stop(3, "t3-store-unreadable");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(out);
+  } catch {
+    stop(3, "t3-store-unreadable");
+  }
+  if (!isObj(parsed)) stop(3, "t3-store-unreadable");
+  for (const w of waivers) {
+    const res = parsed[w.owner_ref];
+    if (!isObj(res) || !Array.isArray(res.refs)) stop(3, "t3-store-unreadable");
+    if (res.refs.length === 0) stop(1, "waiver-ref-absent");
+    if (res.refs.length > 1) stop(1, "waiver-ref-duplicate");
+    const storeRef = res.refs[0];
+    if (typeof storeRef !== "string" || storeRef !== w.card_ref) stop(1, "waiver-ref-mismatch");
+    if (res.has_message !== true) stop(1, "waiver-message-absent");
+  }
 }
 
 // The digest and workflowId every record on the walk must carry (the child included). An empty digest never matches.
@@ -355,6 +619,13 @@ function resolveOwnerRef(t: Trace, record: Obj, recordPath: string): Namer | nul
 function decide(argv: string[], t: Trace): Files {
   t.mode = readMode();
   const a = parseArgs(argv);
+  if (a["--chain"] !== undefined && a["--chain-digest"] === undefined) stop(2, "bad-args");
+  if (a["--chain"] !== undefined && a["--chain"].trim() === "") stop(2, "bad-args");
+  if (a["--chain-digest"] !== undefined) {
+    if (!DIGEST.test(a["--chain-digest"])) stop(2, "bad-chain-digest");
+    t.operation = "record-chain";
+    t.chainDigest = a["--chain-digest"];
+  }
   t.record = path.basename(a["--record"] ?? "");
   const recordPath = path.resolve(a["--record"] ?? "");
   const prHead = a["--pr-head"] ?? "";
@@ -561,12 +832,29 @@ function decide(argv: string[], t: Trace): Files {
   }
   evidence.push(...judges);
 
+  let waiverEntries: WaiverLedgerRef[] = [];
+  if (t.chainDigest !== null) {
+    const liveSource = shared
+      ? (ownerNamer !== null ? ownerNamer.workflowId : null)
+      : resolvePersonalSource(record, recordPath);
+    if (liveSource === null) stop(1, "chain-source-unresolved");
+    t.chainSource = liveSource;
+    const liveIntentSha = shared ? intentSha : null;
+    const ledger = readChainLedger(liveSource, t.chainDigest, liveIntentSha, shared);
+    if (a["--chain"] !== undefined) verifyChainFileAgainstLedger(a["--chain"], ledger);
+    waiverEntries = ledger
+      .filter((e) => e.type === "waive")
+      .map((e) => ({ row: e.row, head: e.head, owner_ref: e.owner_ref, card_ref: e.card_ref }));
+    t.waiverRefs = waiverEntries.map((w) => w.card_ref);
+    precheckWaiversInStore(waiverEntries);
+  }
+
   // Staging dir inside --out. Created only now, so every refusal above leaves --out untouched.
   fs.mkdirSync(outDir, { recursive: true });
   t.stage = fs.mkdtempSync(path.join(outDir, ".record-"));
 
-  if (ownerNamer !== null) {
-    const owner = ownerEvidence(t, ownerNamer.workflowId, t.stage, ownerNamer.rule);
+  if (ownerNamer !== null || waiverEntries.length > 0) {
+    const owner = exportOwnerAnswers(t, ownerNamer, waiverEntries, t.stage);
     ownerRaw = owner.raw;
     ownerItem = owner.item;
   }
@@ -604,6 +892,7 @@ function decide(argv: string[], t: Trace): Files {
       contract = res.contract;
     }
   }
+  t.contractSha256 = contractDigest(contract);
   const target = { head: prHead, tree, base: record.baseSha, author: AUTHOR };
   const files: Files = {
     "contract.json": JSON.stringify(contract, null, 2) + "\n",
@@ -639,6 +928,13 @@ function writeLog(t: Trace, code: number, cause: string | null, started: number)
     rows: t.rowIds.map((row) => ({ row, cause: t.rows.get(row) ?? null })),
     notes: t.notes,
     owner_ref: t.ownerRef,
+    operation: t.operation,
+    chain_digest: t.chainDigest,
+    chain_source: t.chainSource,
+    waiver_refs: t.waiverRefs,
+    exported_answer_count: t.exportedAnswerCount,
+    unrelated_answer_count: t.unrelatedAnswerCount,
+    contract_sha256: t.contractSha256,
   };
   const dir = path.join(stateHome(), "agent-harness");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -661,6 +957,7 @@ function main(): number {
   const t: Trace = {
     record: null, prHead: null, repo: null, base: null, tree: null, bar: null, mode: null,
     suitePolicy: null, rows: new Map(), rowIds: [], notes: [], outDir: null, madeOut: false, stage: null, ownerRef: null,
+    operation: "record", chainDigest: null, chainSource: null, waiverRefs: [], exportedAnswerCount: 0, unrelatedAnswerCount: 0, contractSha256: null,
   };
   let code = 0;
   let cause: string | null = null;

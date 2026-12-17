@@ -8,10 +8,11 @@ import type { Contract, Delta, Evidence, OwnerSource, Target } from "./kernel.ts
 import { foldItems, parseStore, validateAmendRecord, validateContract, validateDeltas, validateEvidence, validateTarget } from "./validate.ts";
 import type { Check } from "./validate.ts";
 // R1 (rulings) imports: kept on their own lines so the parallel R2 change rebases cleanly.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { renameSync, unlinkSync } from "node:fs";
+import { basename, relative } from "node:path";
 import { addRuling, addWaiver } from "./kernel.ts";
-import type { Ruling, Waiver } from "./kernel.ts";
+import type { AmendRecord, Ruling, Waiver } from "./kernel.ts";
 
 // The owner adapter, owner-answers.ts. cli.ts never imports it at the top: it is loaded only when a command is
 // given --owner-answers (attachOwnerAdapter). A failed load is "import-failed" and the command says so.
@@ -156,21 +157,632 @@ function doAmend(ctx: Ctx, f: Flags): Outcome {
   return { code, lines, verdict: refused > 0 ? "refused" : "accepted", contractSha: sha, unmet: [] };
 }
 
+// Authenticated amendment chains, host acceptance ledger, and safe chain attachment.
+const DIGEST_HEX = /^[0-9a-f]{64}$/;
+const CHAIN_FLAGS = ["--contract", "--digest", "--records", "--owner-answers", "--out", "--attach", "--head", "--source"];
+const RULING_LEDGER_KEYS = ["schema", "utc", "run_id", "root_digest", "source", "intent_sha", "index", "prev_digest", "digest", "type", "actor", "id"];
+const WAIVE_LEDGER_KEYS = ["schema", "utc", "run_id", "root_digest", "source", "intent_sha", "index", "prev_digest", "digest", "type", "actor", "row", "head", "owner_ref", "card_ref"];
+
+type LedgerRulingEntry = {
+  schema: 1;
+  utc: string;
+  run_id: string | null;
+  root_digest: string;
+  source: string;
+  intent_sha: string | null;
+  index: number;
+  prev_digest: string;
+  digest: string;
+  type: "ruling";
+  actor: string;
+  id: string;
+};
+
+type LedgerWaiveEntry = {
+  schema: 1;
+  utc: string;
+  run_id: string | null;
+  root_digest: string;
+  source: string;
+  intent_sha: string | null;
+  index: number;
+  prev_digest: string;
+  digest: string;
+  type: "waive";
+  actor: "michael";
+  row: string;
+  head: string;
+  owner_ref: string;
+  card_ref: string;
+};
+
+type LedgerEntry = LedgerRulingEntry | LedgerWaiveEntry;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isExactToken(v: unknown): v is string {
+  return typeof v === "string" && v !== "" && v.trim() === v && !/\s/.test(v);
+}
+
+function isRulingActor(v: unknown): v is string {
+  return v === "michael" || (typeof v === "string" && v.startsWith("main:") && v.length > 5 && !/\s/.test(v));
+}
+
+function chainsDir(ctx: Ctx): string {
+  return join(stateDir(ctx), "obl-chains");
+}
+
+function chainLedgerKey(source: string, rootDigest: string): string {
+  return createHash("sha256").update(JSON.stringify([source, rootDigest])).digest("hex");
+}
+
+function chainLedgerPath(ctx: Ctx, source: string, rootDigest: string): string {
+  return join(chainsDir(ctx), chainLedgerKey(source, rootDigest) + ".jsonl");
+}
+
+function contractIntentSha(c: Contract): string | null {
+  const row = c.rows.find((r) => r.id === "owner-intent" && r.scope === "owner");
+  return row && typeof row.text_sha256 === "string" ? row.text_sha256 : null;
+}
+
+function resolveReal(p: string): string {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    try {
+      return join(realpathSync(dirname(abs)), basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+function sameRealPath(a: string, b: string): boolean {
+  return resolveReal(a) === resolveReal(b);
+}
+
+function isInsideDir(targetPath: string, dirPath: string): boolean {
+  const rel = relative(resolve(dirPath), resolve(targetPath));
+  if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) return true;
+  const realRel = relative(resolveReal(dirPath), resolveReal(targetPath));
+  return realRel === "" || (!realRel.startsWith("..") && !isAbsolute(realRel));
+}
+
+function isProtectedStatePath(ctx: Ctx, targetPath: string): boolean {
+  if (isInsideDir(targetPath, chainsDir(ctx))) return true;
+  if (sameRealPath(targetPath, itemsPath(ctx)) || sameRealPath(targetPath, markerPath(ctx))) return true;
+  return sameRealPath(dirname(resolve(targetPath)), stateDir(ctx)) && basename(resolve(targetPath)).startsWith("obl-items.");
+}
+
+function assertWritableOutputPath(ctx: Ctx, outPath: string, ...inputs: string[]): void {
+  if (isProtectedStatePath(ctx, outPath)) throw new BadInput("field=out reason=protected-path");
+  for (const inp of inputs) {
+    if (sameRealPath(outPath, inp)) throw new BadInput("field=out reason=collides-with-input");
+  }
+}
+
+function parseSourceFlag(f: Flags): string {
+  const source = need(f, "source");
+  if (!isExactToken(source)) throw new BadInput("field=source reason=bad-source");
+  return source;
+}
+
+function parseDigestFlag(f: Flags, name = "digest"): string {
+  const digest = need(f, name);
+  if (!DIGEST_HEX.test(digest)) throw new BadInput("field=" + name + " reason=bad-digest");
+  return digest;
+}
+
+function readChainRecords(path: string): AmendRecord[] {
+  const raw = load(path);
+  if (!Array.isArray(raw)) throw new BadInput("field=records reason=must be an array");
+  for (const r of raw) must(validateAmendRecord(r));
+  return raw as AmendRecord[];
+}
+
+type LedgerParseResult =
+  | { ok: true; entries: LedgerEntry[] }
+  | { ok: false; kind: "corrupt" }
+  | { ok: false; kind: "mismatch"; index: number };
+
+function hasExactKeys(obj: Record<string, unknown>, allowed: string[]): boolean {
+  const keys = Object.keys(obj);
+  return keys.length === allowed.length && allowed.every((k) => Object.hasOwn(obj, k));
+}
+
+function parseLedgerText(text: string, source: string, rootDigest: string, intentSha: string | null): LedgerParseResult {
+  const parsed = parseStore(text);
+  if (!parsed.ok) return { ok: false, kind: "corrupt" };
+  const entries: LedgerEntry[] = [];
+  for (let i = 0; i < parsed.records.length; i = i + 1) {
+    const raw = parsed.records[i];
+    if (!isPlainObject(raw)) return { ok: false, kind: "corrupt" };
+    if (raw.schema !== 1 || typeof raw.utc !== "string" || raw.utc === "") return { ok: false, kind: "corrupt" };
+    if (raw.run_id !== null && typeof raw.run_id !== "string") return { ok: false, kind: "corrupt" };
+    if (typeof raw.root_digest !== "string" || typeof raw.source !== "string") return { ok: false, kind: "corrupt" };
+    if (raw.intent_sha !== null && typeof raw.intent_sha !== "string") return { ok: false, kind: "corrupt" };
+    if (!Number.isInteger(raw.index) || raw.index !== i) return { ok: false, kind: "corrupt" };
+    if (typeof raw.prev_digest !== "string" || !DIGEST_HEX.test(raw.prev_digest)) return { ok: false, kind: "corrupt" };
+    if (typeof raw.digest !== "string" || !DIGEST_HEX.test(raw.digest)) return { ok: false, kind: "corrupt" };
+    if (raw.source !== source || raw.root_digest !== rootDigest || raw.intent_sha !== intentSha) {
+      return { ok: false, kind: "mismatch", index: i };
+    }
+    const expectedPrev = i === 0 ? rootDigest : entries[i - 1].digest;
+    if (raw.prev_digest !== expectedPrev) return { ok: false, kind: "corrupt" };
+    if (raw.type === "ruling") {
+      if (!hasExactKeys(raw, RULING_LEDGER_KEYS) || !isRulingActor(raw.actor)) return { ok: false, kind: "corrupt" };
+      if (typeof raw.id !== "string" || !RULING_ID.test(raw.id)) return { ok: false, kind: "corrupt" };
+      entries.push(raw as unknown as LedgerRulingEntry);
+    } else if (raw.type === "waive") {
+      if (
+        !hasExactKeys(raw, WAIVE_LEDGER_KEYS) ||
+        raw.actor !== "michael" ||
+        !isExactToken(raw.row) ||
+        !isExactToken(raw.head) ||
+        !isExactToken(raw.owner_ref) ||
+        !isExactToken(raw.card_ref)
+      ) {
+        return { ok: false, kind: "corrupt" };
+      }
+      entries.push(raw as unknown as LedgerWaiveEntry);
+    } else {
+      return { ok: false, kind: "corrupt" };
+    }
+  }
+  return { ok: true, entries };
+}
+
+function acquireFlock(ctx: Ctx, fd: number, write: boolean): void {
+  const lock = lockCommand(write);
+  const lockStart = performance.now();
+  const locked = spawnSync(lock.bin, lock.args, {
+    stdio: ["ignore", "ignore", "ignore", fd], timeout: 5000, env: ctx.env, cwd: ctx.cwd,
+  });
+  ctx.lock = { bin: lock.bin, ms: performance.now() - lockStart };
+  if (locked.status !== 0) throw new StoreFailure("chain-lock");
+}
+
+function readLedgerLocked(
+  ctx: Ctx,
+  source: string,
+  rootDigest: string,
+  intentSha: string | null,
+): { exists: boolean; entries: LedgerEntry[]; mismatchIndex: number | null } {
+  const file = chainLedgerPath(ctx, source, rootDigest);
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { exists: false, entries: [], mismatchIndex: null };
+    throw new StoreFailure("chain-ledger-unreadable");
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new StoreFailure("chain-ledger-unreadable");
+    acquireFlock(ctx, fd, false);
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(fd));
+    } catch {
+      throw new StoreFailure("chain-ledger-corrupt");
+    }
+    const parsed = parseLedgerText(text, source, rootDigest, intentSha);
+    if (!parsed.ok) {
+      if (parsed.kind === "corrupt") throw new StoreFailure("chain-ledger-corrupt");
+      return { exists: true, entries: [], mismatchIndex: parsed.index };
+    }
+    return { exists: true, entries: parsed.entries, mismatchIndex: null };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function recordMatchesLedgerEntry(rec: AmendRecord, entry: LedgerEntry): { ok: true } | { ok: false; reason: string } {
+  if ((rec.type !== "ruling" && rec.type !== "waive") || !isPlainObject(rec.delta) || rec.delta.op !== rec.type) {
+    return { ok: false, reason: "disallowed-op" };
+  }
+  if (rec.prev_digest !== entry.prev_digest || rec.digest !== entry.digest || rec.type !== entry.type) {
+    return { ok: false, reason: "chain-mismatch" };
+  }
+  if (rec.source !== entry.actor || rec.delta.author !== rec.source) {
+    return { ok: false, reason: "chain-mismatch" };
+  }
+  if (entry.type === "ruling") {
+    if (!isRulingActor(rec.source) || !isPlainObject(rec.delta.ruling)) return { ok: false, reason: "chain-mismatch" };
+    if (rec.delta.ruling.by !== rec.source || rec.delta.ruling.id !== entry.id) return { ok: false, reason: "chain-mismatch" };
+    return { ok: true };
+  }
+  if (rec.source !== "michael" || !isPlainObject(rec.delta.waiver)) return { ok: false, reason: "chain-mismatch" };
+  const w = rec.delta.waiver;
+  if (w.author !== "michael" || w.row !== entry.row || w.head !== entry.head || w.owner_ref !== entry.owner_ref) {
+    return { ok: false, reason: "chain-mismatch" };
+  }
+  return { ok: true };
+}
+
+function recordsPrefixOfLedger(records: AmendRecord[], ledger: LedgerEntry[]): boolean {
+  if (records.length > ledger.length) return false;
+  for (let i = 0; i < records.length; i = i + 1) {
+    if (!recordMatchesLedgerEntry(records[i], ledger[i]).ok) return false;
+  }
+  return true;
+}
+
+function writeTempSynced(dest: string, text: string, failureName: string): string {
+  mkdirSync(dirname(dest), { recursive: true });
+  const tmp = dest + "." + process.pid + "." + randomBytes(6).toString("hex") + ".tmp";
+  let tmpFd: number;
+  try {
+    tmpFd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  } catch {
+    throw new StoreFailure(failureName);
+  }
+  try {
+    writeFileSync(tmpFd, text);
+    fsyncSync(tmpFd);
+  } catch {
+    closeSync(tmpFd);
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw new StoreFailure(failureName);
+  }
+  closeSync(tmpFd);
+  return tmp;
+}
+
+type ChainAppendStep =
+  | { ok: false; reason: string; extraMeta?: Record<string, unknown> }
+  | {
+    ok: true;
+    nextContract: Contract;
+    nextDigest: string;
+    amendRecord: AmendRecord;
+    ledgerEntry: LedgerEntry;
+    lines: string[];
+    meta: Record<string, unknown>;
+  };
+
+type ChainAppendSpec = {
+  ctx: Ctx;
+  f: Flags;
+  operation: string;
+  failureName: string;
+  contractPath: string;
+  frozen: Contract;
+  owner: OwnerSource;
+  refuseLine: (reason: string) => string;
+  refuseMeta: (reason: string, rootDigest: string, source: string, priorDigest: string | null) => Record<string, unknown>;
+  buildStep: (currentContract: Contract, tipDigest: string, nextIndex: number, intentSha: string | null) => ChainAppendStep;
+};
+
+function appendToChain(spec: ChainAppendSpec): Outcome {
+  const { ctx, f, operation, failureName, contractPath, frozen, owner, refuseLine, refuseMeta, buildStep } = spec;
+  const chainArg = need(f, "chain");
+  if (chainArg.trim() === "") throw new BadInput("field=chain reason=empty");
+  const chainPath = resolve(ctx.cwd, chainArg);
+  const digest = parseDigestFlag(f);
+  const source = parseSourceFlag(f);
+  const expectedTip = f["--expected-tip"] === undefined ? undefined : parseDigestFlag(f, "expected-tip");
+  let outPath: string | undefined;
+  if (f["--out"] !== undefined) {
+    if (f["--out"].trim() === "") throw new BadInput("field=out reason=empty");
+    outPath = resolve(ctx.cwd, f["--out"]);
+    assertWritableOutputPath(ctx, outPath, contractPath, chainPath);
+  }
+  assertWritableOutputPath(ctx, chainPath, contractPath);
+
+  const rootDigest = contractDigest(frozen);
+  if (rootDigest !== digest) {
+    return {
+      code: 1,
+      lines: [refuseLine("frozen-digest-mismatch")],
+      verdict: "refused",
+      contractSha: rootDigest,
+      unmet: [],
+      meta: refuseMeta("frozen-digest-mismatch", rootDigest, source, null),
+    };
+  }
+  const intentSha = contractIntentSha(frozen);
+  let observedTip = rootDigest;
+  if (existsSync(chainPath)) {
+    const observed = readChainRecords(chainPath);
+    if (observed.length > 0) observedTip = observed[observed.length - 1].digest;
+  }
+
+  try {
+    mkdirSync(chainsDir(ctx), { recursive: true, mode: 0o700 });
+  } catch {
+    throw new StoreFailure("chain-ledger-unwritable");
+  }
+  const ledgerFile = chainLedgerPath(ctx, source, rootDigest);
+  let fd: number;
+  try {
+    fd = openSync(ledgerFile, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  } catch {
+    throw new StoreFailure("chain-ledger-unwritable");
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new StoreFailure("chain-ledger-unwritable");
+    acquireFlock(ctx, fd, true);
+    let ledgerText: string;
+    try {
+      ledgerText = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(fd));
+    } catch {
+      throw new StoreFailure("chain-ledger-corrupt");
+    }
+    const parsedLedger = parseLedgerText(ledgerText, source, rootDigest, intentSha);
+    if (!parsedLedger.ok) throw new StoreFailure("chain-ledger-corrupt");
+    const ledger = parsedLedger.entries;
+    const ledgerTip = ledger.length === 0 ? rootDigest : ledger[ledger.length - 1].digest;
+    const existingRecords = existsSync(chainPath) ? readChainRecords(chainPath) : [];
+
+    const refuse = (reason: string, extraMeta?: Record<string, unknown>): Outcome => ({
+      code: 1,
+      lines: [refuseLine(reason)],
+      verdict: "refused",
+      contractSha: ledgerTip,
+      unmet: [],
+      meta: { ...refuseMeta(reason, rootDigest, source, ledgerTip), ...extraMeta },
+    });
+
+    if (existingRecords.length === ledger.length && recordsPrefixOfLedger(existingRecords, ledger)) {
+      if (observedTip !== ledgerTip) return refuse("stale-writer");
+      if (expectedTip !== undefined && expectedTip !== ledgerTip) return refuse("stale-writer");
+    } else if (existingRecords.length < ledger.length && recordsPrefixOfLedger(existingRecords, ledger)) {
+      return refuse("stale-writer");
+    } else {
+      return refuse("chain-fork");
+    }
+
+    const replayed = verifyAmendChain(frozen, rootDigest, existingRecords, owner);
+    if (!replayed.ok) return refuse(replayed.reason);
+    if (replayed.digest !== ledgerTip) return refuse("chain-mismatch");
+
+    const step = buildStep(replayed.contract, ledgerTip, ledger.length, intentSha);
+    if (!step.ok) return refuse(step.reason, step.extraMeta);
+
+    const nextChainText = JSON.stringify([...existingRecords, step.amendRecord], null, 2) + "\n";
+    const tmp = writeTempSynced(chainPath, nextChainText, failureName);
+    try {
+      writeFileSync(fd, JSON.stringify(step.ledgerEntry) + "\n");
+      fsyncSync(fd);
+    } catch {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw new StoreFailure("chain-ledger-write");
+    }
+    try {
+      renameSync(tmp, chainPath);
+    } catch {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw new StoreFailure(failureName);
+    }
+    if (outPath !== undefined) {
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeAtomic(outPath, JSON.stringify(step.nextContract, null, 2) + "\n", failureName);
+    }
+    return {
+      code: 0,
+      lines: step.lines,
+      verdict: "accepted",
+      contractSha: step.nextDigest,
+      unmet: [],
+      meta: {
+        operation,
+        chain_root: rootDigest,
+        chain_source: source,
+        prior_digest: ledgerTip,
+        result_digest: step.nextDigest,
+        ...step.meta,
+      },
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function sameOwnerRows(a: Contract, b: Contract): boolean {
+  const oa = a.rows.filter((r) => r.scope === "owner");
+  const ob = b.rows.filter((r) => r.scope === "owner");
+  if (oa.length !== ob.length) return false;
+  for (let i = 0; i < oa.length; i = i + 1) {
+    if (
+      oa[i].id !== ob[i].id ||
+      oa[i].text_sha256 !== ob[i].text_sha256 ||
+      oa[i].source !== ob[i].source ||
+      oa[i].scope !== ob[i].scope ||
+      JSON.stringify(oa[i].proof) !== JSON.stringify(ob[i].proof)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Replays a typed amendment chain from a frozen contract and the digest freeze printed.
 function doChain(ctx: Ctx, f: Flags): Outcome {
-  const contract = load(need(f, "contract"));
-  const records = load(need(f, "records"));
-  const digest = need(f, "digest");
-  must(validateContract(contract));
-  if (!Array.isArray(records)) throw new BadInput("field=records reason=must be an array");
-  for (const r of records) must(validateAmendRecord(r));
-  const sha = contractDigest(contract as Contract);
-  const result = verifyAmendChain(contract as Contract, digest, records, ownerFrom(ctx, f));
-  if (result.ok) {
-    return { code: 0, lines: ["ACCEPTED chain records=" + records.length + " digest=" + result.digest], verdict: "accepted", contractSha: sha, unmet: [] };
+  for (const key of Object.keys(f)) if (!CHAIN_FLAGS.includes(key)) throw new BadInput("bad-args");
+  const isAuthenticated =
+    f["--out"] !== undefined ||
+    f["--attach"] !== undefined ||
+    f["--head"] !== undefined ||
+    f["--source"] !== undefined;
+  if (!isAuthenticated) {
+    const contract = load(need(f, "contract"));
+    const records = load(need(f, "records"));
+    const digest = need(f, "digest");
+    must(validateContract(contract));
+    if (!Array.isArray(records)) throw new BadInput("field=records reason=must be an array");
+    for (const r of records) must(validateAmendRecord(r));
+    const sha = contractDigest(contract as Contract);
+    const result = verifyAmendChain(contract as Contract, digest, records, ownerFrom(ctx, f));
+    if (result.ok) {
+      return { code: 0, lines: ["ACCEPTED chain records=" + records.length + " digest=" + result.digest], verdict: "accepted", contractSha: sha, unmet: [] };
+    }
+    const lines = ["REFUSED chain index=" + result.index + " reason=" + result.reason];
+    return { code: 1, lines, verdict: "refused", contractSha: sha, unmet: [] };
   }
-  const lines = ["REFUSED chain index=" + result.index + " reason=" + result.reason];
-  return { code: 1, lines, verdict: "refused", contractSha: sha, unmet: [] };
+
+  if (f["--source"] === undefined) throw new BadInput("bad-args");
+  if (f["--out"] === undefined && f["--attach"] === undefined) throw new BadInput("bad-args");
+  if ((f["--attach"] !== undefined) !== (f["--head"] !== undefined)) throw new BadInput("bad-args");
+
+  const contractArg = need(f, "contract");
+  const recordsArg = need(f, "records");
+  const digest = parseDigestFlag(f);
+  const source = parseSourceFlag(f);
+  const contractPath = resolve(ctx.cwd, contractArg);
+  const recordsPath = resolve(ctx.cwd, recordsArg);
+
+  let attachPath: string | undefined;
+  let head: string | undefined;
+  if (f["--attach"] !== undefined) {
+    if (f["--attach"].trim() === "") throw new BadInput("field=attach reason=empty");
+    attachPath = resolve(ctx.cwd, f["--attach"]);
+    const h = need(f, "head");
+    if (!isExactToken(h)) throw new BadInput("field=head reason=empty");
+    head = h;
+  }
+
+  let outPath: string | undefined;
+  if (f["--out"] !== undefined) {
+    if (f["--out"].trim() === "") throw new BadInput("field=out reason=empty");
+    outPath = resolve(ctx.cwd, f["--out"]);
+    const inputs = attachPath === undefined ? [contractPath, recordsPath] : [contractPath, recordsPath, attachPath];
+    assertWritableOutputPath(ctx, outPath, ...inputs);
+  }
+
+  const frozenRaw = load(contractPath);
+  must(validateContract(frozenRaw));
+  const frozen = frozenRaw as Contract;
+  const records = readChainRecords(recordsPath);
+  let live: Contract | undefined;
+  if (attachPath !== undefined) {
+    const liveRaw = load(attachPath);
+    must(validateContract(liveRaw));
+    live = liveRaw as Contract;
+  }
+  const owner = ownerFrom(ctx, f);
+  const frozenSha = contractDigest(frozen);
+  const op = attachPath !== undefined ? "chain-attach" : "chain-verify";
+
+  const refuse = (index: number, reason: string): Outcome => ({
+    code: 1,
+    lines: ["REFUSED chain index=" + index + " reason=" + reason],
+    verdict: "refused",
+    contractSha: frozenSha,
+    unmet: [],
+    meta: {
+      operation: op,
+      head: head ?? null,
+      chain_root: digest,
+      chain_source: source,
+      prior_digest: digest,
+      result_digest: null,
+      records: records.length,
+      reason,
+    },
+  });
+
+  if (frozenSha !== digest) return refuse(-1, "frozen-digest-mismatch");
+
+  const intentSha = contractIntentSha(frozen);
+  const ledgerState = readLedgerLocked(ctx, source, digest, intentSha);
+  if (ledgerState.mismatchIndex !== null) return refuse(ledgerState.mismatchIndex, "chain-mismatch");
+  const ledger = ledgerState.entries;
+
+  if (records.length === 0) {
+    if (ledger.length > 0) return refuse(0, "truncated-chain");
+  } else {
+    if (!ledgerState.exists || ledger.length === 0) return refuse(0, "untrusted-chain");
+    if (records.length < ledger.length) return refuse(records.length, "truncated-chain");
+    if (records.length > ledger.length) return refuse(ledger.length, "untrusted-chain");
+    for (let i = 0; i < records.length; i = i + 1) {
+      const m = recordMatchesLedgerEntry(records[i], ledger[i]);
+      if (!m.ok) return refuse(i, m.reason);
+    }
+  }
+
+  const replayed = verifyAmendChain(frozen, digest, records, owner);
+  if (!replayed.ok) return refuse(replayed.index, replayed.reason);
+  if (ledger.length > 0 && replayed.digest !== ledger[ledger.length - 1].digest) {
+    return refuse(ledger.length - 1, "chain-mismatch");
+  }
+
+  let finalContract = replayed.contract;
+  let finalDigest = replayed.digest;
+  let waiversAttached = 0;
+  let waiversInactive = 0;
+
+  if (live !== undefined && head !== undefined) {
+    if (!sameOwnerRows(frozen, live)) return refuse(-1, "unrelated-chain");
+    if (ledger.length > 0 && ledger[0].intent_sha !== null && contractIntentSha(live) !== ledger[0].intent_sha) {
+      return refuse(-1, "unrelated-chain");
+    }
+    if (
+      (live.rulings !== undefined && (!Array.isArray(live.rulings) || live.rulings.length > 0)) ||
+      (live.waivers !== undefined && (!Array.isArray(live.waivers) || live.waivers.length > 0))
+    ) {
+      return refuse(-1, "live-unverified-decisions");
+    }
+    let attached: Contract = { ...live, rulings: [], waivers: [] };
+    for (let i = 0; i < records.length; i = i + 1) {
+      const rec = records[i];
+      const delta = rec.delta as Delta;
+      if (rec.type === "ruling") {
+        const res = addRuling(attached, delta.ruling);
+        if (!res.ok) return refuse(i, res.reason);
+        attached = res.contract;
+      } else if (rec.type === "waive") {
+        const w = delta.waiver as Waiver;
+        if (w.head !== head) {
+          waiversInactive = waiversInactive + 1;
+        } else {
+          const res = addWaiver(attached, w, owner);
+          if (!res.ok) return refuse(i, res.reason);
+          attached = res.contract;
+          waiversAttached = waiversAttached + 1;
+        }
+      }
+    }
+    finalContract = attached;
+    finalDigest = contractDigest(attached);
+  }
+
+  if (outPath !== undefined) {
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeAtomic(outPath, JSON.stringify(finalContract, null, 2) + "\n", "chain-write");
+  }
+  return {
+    code: 0,
+    lines: ["ACCEPTED chain records=" + records.length + " digest=" + finalDigest],
+    verdict: "accepted",
+    contractSha: finalDigest,
+    unmet: [],
+    meta: {
+      operation: op,
+      head: head ?? null,
+      chain_root: digest,
+      chain_source: source,
+      prior_digest: digest,
+      result_digest: finalDigest,
+      records: records.length,
+      waivers_attached: waiversAttached,
+      waivers_inactive: waiversInactive,
+    },
+  };
 }
 
 // --- R1: rulings ---
@@ -183,7 +795,7 @@ const AGENT_SESSION_MARKERS = [
   "CODEX_SANDBOX", "PI_SESSION_FILE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID",
   "COORDINATOR_SEAT", "T3_SEAT",
 ];
-const RULING_FLAGS = ["--contract", "--id", "--text", "--reason", "--ref", "--out"];
+const RULING_FLAGS = ["--contract", "--id", "--text", "--reason", "--ref", "--out", "--chain", "--digest", "--source", "--expected-tip", "--owner-answers"];
 const RULING_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 function stateOpsDir(ctx: Ctx): string {
@@ -242,15 +854,130 @@ function doRuling(ctx: Ctx, rest: string[]): Outcome {
   if (rest[0] !== "add") throw new BadInput("bad-args");
   const f = flags(rest.slice(1));
   for (const key of Object.keys(f)) if (!RULING_FLAGS.includes(key)) throw new BadInput("bad-args");
+  if (
+    f["--chain"] === undefined &&
+    (f["--digest"] !== undefined || f["--source"] !== undefined || f["--expected-tip"] !== undefined || f["--owner-answers"] !== undefined)
+  ) {
+    throw new BadInput("bad-args");
+  }
   const id = need(f, "id");
   if (!RULING_ID.test(id)) throw new BadInput("field=id reason=bad-id");
   const text = need(f, "text");
   if (text.trim() === "") throw new BadInput("field=text reason=empty");
   const contractPath = resolve(ctx.cwd, need(f, "contract"));
-  const outPath = f["--out"] === undefined ? contractPath : resolve(ctx.cwd, f["--out"]);
   const contract = load(contractPath);
   must(validateContract(contract));
   const sha = contractDigest(contract as Contract);
+
+  if (f["--chain"] !== undefined) {
+    const chainArg = need(f, "chain");
+    if (chainArg.trim() === "") throw new BadInput("field=chain reason=empty");
+    const chainPath = resolve(ctx.cwd, chainArg);
+    const digest = parseDigestFlag(f);
+    const source = parseSourceFlag(f);
+    if (f["--expected-tip"] !== undefined) parseDigestFlag(f, "expected-tip");
+    if (f["--out"] !== undefined) {
+      if (f["--out"].trim() === "") throw new BadInput("field=out reason=empty");
+      assertWritableOutputPath(ctx, resolve(ctx.cwd, f["--out"]), contractPath, chainPath);
+    }
+    assertWritableOutputPath(ctx, chainPath, contractPath);
+    if (sha !== digest) {
+      return {
+        code: 1,
+        lines: ["REFUSED ruling=" + id + " reason=frozen-digest-mismatch"],
+        verdict: "refused",
+        contractSha: sha,
+        unmet: [],
+        meta: {
+          subcmd: "add", operation: "ruling-add-chain", chain_root: sha, chain_source: source,
+          prior_digest: null, result_digest: null, ruling_id: id, reason: "frozen-digest-mismatch",
+        },
+      };
+    }
+    const auth = authorizeRuling(ctx);
+    if (!auth.ok) {
+      return {
+        code: 1,
+        lines: ["REFUSED ruling=" + id + " reason=not-authorized"],
+        verdict: "refused",
+        contractSha: sha,
+        unmet: [],
+        meta: {
+          subcmd: "add", operation: "ruling-add-chain", chain_root: sha, chain_source: source,
+          prior_digest: null, result_digest: null, ruling_id: id, reason: "not-authorized",
+        },
+      };
+    }
+    const owner = ownerFrom(ctx, f);
+    return appendToChain({
+      ctx,
+      f,
+      operation: "ruling-add-chain",
+      failureName: "ruling-write",
+      contractPath,
+      frozen: contract as Contract,
+      owner,
+      refuseLine: (reason) => "REFUSED ruling=" + id + " reason=" + reason,
+      refuseMeta: (reason, rootDigest, chainSource, priorDigest) => ({
+        subcmd: "add",
+        operation: "ruling-add-chain",
+        chain_root: rootDigest,
+        chain_source: chainSource,
+        prior_digest: priorDigest,
+        result_digest: null,
+        ruling_id: id,
+        ruling_by: auth.by,
+        reason,
+      }),
+      buildStep: (currentContract, tipDigest, index, intentSha) => {
+        const utc = new Date().toISOString();
+        const ruling: Ruling = {
+          id,
+          text,
+          text_sha256: createHash("sha256").update(text).digest("hex"),
+          scope: "decision",
+          by: auth.by,
+          created_at: utc,
+          ...(f["--reason"] === undefined ? {} : { reason: f["--reason"] }),
+          ...(f["--ref"] === undefined ? {} : { ref: f["--ref"] }),
+        };
+        const res = addRuling(currentContract, ruling);
+        if (!res.ok) return { ok: false, reason: res.reason };
+        const accepted = res.contract.rulings!.at(-1)!;
+        const newSha = contractDigest(res.contract);
+        return {
+          ok: true,
+          nextContract: res.contract,
+          nextDigest: newSha,
+          amendRecord: {
+            prev_digest: tipDigest,
+            digest: newSha,
+            type: "ruling",
+            source: auth.by,
+            delta: { op: "ruling", author: auth.by, ruling: accepted },
+          },
+          ledgerEntry: {
+            schema: 1,
+            utc,
+            run_id: envText(ctx, "OBL_RUN_ID"),
+            root_digest: digest,
+            source,
+            intent_sha: intentSha,
+            index,
+            prev_digest: tipDigest,
+            digest: newSha,
+            type: "ruling",
+            actor: auth.by,
+            id,
+          },
+          lines: ["ACCEPTED ruling=" + id + " digest=" + newSha],
+          meta: { subcmd: "add", ruling_id: id, ruling_by: auth.by },
+        };
+      },
+    });
+  }
+
+  const outPath = f["--out"] === undefined ? contractPath : resolve(ctx.cwd, f["--out"]);
   const auth = authorizeRuling(ctx);
   if (!auth.ok) {
     return {
@@ -285,10 +1012,31 @@ function doRuling(ctx: Ctx, rest: string[]): Outcome {
 // --- end R1 ---
 
 // --- R4: waivers ---
-const WAIVE_FLAGS = ["--contract", "--row", "--head", "--reason", "--followup", "--owner-answers", "--owner-message", "--out"];
+const WAIVE_FLAGS = ["--contract", "--row", "--head", "--reason", "--followup", "--owner-answers", "--owner-message", "--out", "--chain", "--digest", "--source", "--expected-tip"];
+
+function resolveWaiverCardRef(answersPath: string | undefined, ownerMsgId: string): string | null {
+  if (answersPath === undefined) return null;
+  const doc = load(answersPath);
+  if (!isPlainObject(doc) || doc.schema !== 1 || !Array.isArray(doc.answers)) return null;
+  const matches: string[] = [];
+  for (const row of doc.answers) {
+    if (!isPlainObject(row) || !isPlainObject(row.ownerMessage)) continue;
+    if (row.ownerMessage.id === ownerMsgId) {
+      if (typeof row.ref !== "string" || !isExactToken(row.ref)) return null;
+      matches.push(row.ref);
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
 
 function doWaive(ctx: Ctx, f: Flags): Outcome {
   for (const key of Object.keys(f)) if (!WAIVE_FLAGS.includes(key)) throw new BadInput("bad-args");
+  if (
+    f["--chain"] === undefined &&
+    (f["--digest"] !== undefined || f["--source"] !== undefined || f["--expected-tip"] !== undefined)
+  ) {
+    throw new BadInput("bad-args");
+  }
   const contractArg = need(f, "contract");
   if (contractArg.trim() === "") throw new BadInput("field=contract reason=empty");
   const row = need(f, "row");
@@ -301,10 +1049,109 @@ function doWaive(ctx: Ctx, f: Flags): Outcome {
   if (followup.trim() === "") throw new BadInput("field=followup reason=empty");
   if (f["--out"] !== undefined && f["--out"].trim() === "") throw new BadInput("field=out reason=empty");
   const contractPath = resolve(ctx.cwd, contractArg);
-  const outPath = f["--out"] === undefined ? contractPath : resolve(ctx.cwd, f["--out"]);
   const contract = load(contractPath);
   must(validateContract(contract));
   const sha = contractDigest(contract as Contract);
+
+  if (f["--chain"] !== undefined) {
+    const chainArg = need(f, "chain");
+    if (chainArg.trim() === "") throw new BadInput("field=chain reason=empty");
+    const chainPath = resolve(ctx.cwd, chainArg);
+    const digest = parseDigestFlag(f);
+    const source = parseSourceFlag(f);
+    if (f["--expected-tip"] !== undefined) parseDigestFlag(f, "expected-tip");
+    if (f["--out"] !== undefined) {
+      assertWritableOutputPath(ctx, resolve(ctx.cwd, f["--out"]), contractPath, chainPath);
+    }
+    assertWritableOutputPath(ctx, chainPath, contractPath);
+    if (sha !== digest) {
+      return {
+        code: 1,
+        lines: ["REFUSED waive row=" + row + " reason=frozen-digest-mismatch"],
+        verdict: "refused",
+        contractSha: sha,
+        unmet: [],
+        meta: {
+          operation: "waive-chain", head, row, followup, chain_root: sha, chain_source: source,
+          prior_digest: null, result_digest: null, reason: "frozen-digest-mismatch",
+        },
+      };
+    }
+    const owner = ownerFrom(ctx, f);
+    const answersPath = f["--owner-answers"] === undefined ? undefined : resolve(ctx.cwd, f["--owner-answers"]);
+    return appendToChain({
+      ctx,
+      f,
+      operation: "waive-chain",
+      failureName: "waive-write",
+      contractPath,
+      frozen: contract as Contract,
+      owner,
+      refuseLine: (r) => "REFUSED waive row=" + row + " reason=" + r,
+      refuseMeta: (r, rootDigest, chainSource, priorDigest) => ({
+        operation: "waive-chain",
+        head,
+        row,
+        followup,
+        chain_root: rootDigest,
+        chain_source: chainSource,
+        prior_digest: priorDigest,
+        result_digest: null,
+        reason: r,
+      }),
+      buildStep: (currentContract, tipDigest, index, intentSha) => {
+        const utc = new Date().toISOString();
+        const waiver: Waiver = {
+          row,
+          head,
+          reason,
+          followup,
+          owner_ref: f["--owner-message"] ?? "",
+          author: "michael",
+          utc,
+        };
+        const res = addWaiver(currentContract, waiver, owner);
+        if (!res.ok) return { ok: false, reason: res.reason };
+        const accepted = res.contract.waivers!.at(-1)!;
+        const cardRef = resolveWaiverCardRef(answersPath, accepted.owner_ref);
+        if (cardRef === null) return { ok: false, reason: "not-owner" };
+        const newSha = contractDigest(res.contract);
+        return {
+          ok: true,
+          nextContract: res.contract,
+          nextDigest: newSha,
+          amendRecord: {
+            prev_digest: tipDigest,
+            digest: newSha,
+            type: "waive",
+            source: "michael",
+            delta: { op: "waive", author: "michael", waiver: accepted },
+          },
+          ledgerEntry: {
+            schema: 1,
+            utc,
+            run_id: envText(ctx, "OBL_RUN_ID"),
+            root_digest: digest,
+            source,
+            intent_sha: intentSha,
+            index,
+            prev_digest: tipDigest,
+            digest: newSha,
+            type: "waive",
+            actor: "michael",
+            row: accepted.row,
+            head: accepted.head,
+            owner_ref: accepted.owner_ref,
+            card_ref: cardRef,
+          },
+          lines: ["ACCEPTED waive row=" + row + " head=" + head + " digest=" + newSha],
+          meta: { head, row, followup, owner_ref: accepted.owner_ref, waiver_by: "michael" },
+        };
+      },
+    });
+  }
+
+  const outPath = f["--out"] === undefined ? contractPath : resolve(ctx.cwd, f["--out"]);
   const waiver: Waiver = {
     row,
     head,
@@ -625,6 +1472,7 @@ function writeLog(ctx: Ctx, record: Record<string, unknown>): boolean {
   try {
     // A log override must never turn a read or refusal into a store append.
     if (ctx.env.OBL_LOG) {
+      if (isInsideDir(path, chainsDir(ctx))) return false;
       for (const protectedPath of [itemsPath(ctx), markerPath(ctx)]) {
         if (resolve(path) === resolve(protectedPath)) return false;
         const dest = statSync(path, { throwIfNoEntry: false });
@@ -747,13 +1595,21 @@ export function storeCall(i: StoreCall): StoreResult {
 async function attachOwnerAdapter(ctx: Ctx): Promise<void> {
   if (resolveMode(ctx) === undefined) return;
   const cmd = ctx.argv[0] ?? "";
-  if (cmd !== "evaluate" && cmd !== "amend" && cmd !== "chain" && cmd !== "waive") return;
+  let rest: string[];
+  if (cmd === "evaluate" || cmd === "amend" || cmd === "chain" || cmd === "waive") {
+    rest = ctx.argv.slice(1);
+  } else if (cmd === "ruling" && ctx.argv[1] === "add") {
+    rest = ctx.argv.slice(2);
+  } else {
+    return;
+  }
   let f: Flags;
   try {
-    f = flags(ctx.argv.slice(1));
+    f = flags(rest);
   } catch {
     return; // bad args: execute reports them
   }
+  if (cmd === "ruling" && f["--chain"] === undefined) return;
   if (f["--owner-answers"] === undefined) return;
   try {
     const mod = await import("./owner-answers.ts");
