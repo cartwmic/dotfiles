@@ -182,6 +182,80 @@ class ShardJobsTest(unittest.TestCase):
         self.assert_jobs({JOURNEY: one}, {**CRASH, f"{DIR}:{JOURNEY}#1": (MEAN, one)})
         self.assert_jobs({JOURNEY: []}, CRASH)
 
+    def test_merge_gate_public_patch_uses_sharded_weight_without_mutating_shared_table_or_mean(self):
+        patch_file = "test_merge_gate_public_patch.py"
+        patch_ids = [
+            "test_merge_gate_public_patch.A.test_one",
+            "test_merge_gate_public_patch.A.test_two",
+        ]
+        unlisted_ids = ["test_new_thing.A.test_one"]
+        bars_ids = ["test_bars.A.test_one", "test_bars.A.test_two"]
+        journey_ids = [
+            "test_obligation_gate_journey.ClassA.test_1",
+            "test_obligation_gate_journey.ClassA.test_2",
+            "test_obligation_gate_journey.ClassB.test_3",
+        ]
+        want = {
+            **CRASH,
+            f"{DIR}:{patch_file}": (2.790, patch_ids),
+            f"{DIR}:test_new_thing.py": (MEAN, unlisted_ids),
+            f"{DIR}:test_bars.py": (SECONDS["test_bars.py"], bars_ids),
+            f"{DIR}:{JOURNEY}#1": (MEAN, [journey_ids[0], journey_ids[2]]),
+            f"{DIR}:{JOURNEY}#2": (MEAN, [journey_ids[1]]),
+        }
+        self.assert_jobs(
+            {
+                patch_file: patch_ids,
+                "test_new_thing.py": unlisted_ids,
+                "test_bars.py": bars_ids,
+                JOURNEY: journey_ids,
+            },
+            want,
+        )
+        self.assertEqual(CP.MEASURED_SECONDS[DIR][patch_file], 54.926)
+        self.assertAlmostEqual(
+            sum(CP.MEASURED_SECONDS[DIR].values()) / len(CP.MEASURED_SECONDS[DIR]),
+            MEAN,
+            places=9,
+        )
+
+    def test_sharded_override_keeps_every_id_assigned_once_with_crash_first_on_shard_2(self):
+        patch_file = "test_merge_gate_public_patch.py"
+        patch_ids = [
+            "test_merge_gate_public_patch.A.test_one",
+            "test_merge_gate_public_patch.A.test_two",
+        ]
+        gate_ids = [CP.CRASH_ID, *[f"{GATE_CLASS}.test_m_{i}" for i in range(5)]]
+        journey_ids = [f"test_obligation_gate_journey.ClassA.test_{i}" for i in range(4)]
+        t3_ids = [f"{T3_CLASS}.test_t_{i}" for i in range(5)]
+        vouch_ids = [
+            "test_vouch_workflow.VouchFast.test_v_0",
+            "test_vouch_workflow.VouchNew.test_v_1",
+        ]
+        unlisted_ids = ["test_new_thing.A.test_one"]
+        files = {
+            GATE: gate_ids,
+            patch_file: patch_ids,
+            JOURNEY: journey_ids,
+            T3: t3_ids,
+            VOUCH: vouch_ids,
+            "test_new_thing.py": unlisted_ids,
+        }
+        jobs = CP.shard_jobs(files)
+        self.assertAlmostEqual(jobs[f"{DIR}:{patch_file}"][0], 2.790, places=9)
+        self.assertIn(f"{DIR}:{JOURNEY}#1", jobs)
+        self.assertIn(f"{DIR}:{JOURNEY}#2", jobs)
+        where, order = CP.shard_assign(jobs)
+        self.assertEqual(where[CP.SHARD_CRASH_JOB], 2)
+        self.assertEqual(order[2][0], CP.SHARD_CRASH_JOB)
+        self.assertEqual(sorted(order[1] + order[2]), sorted(jobs), "every job is in exactly one shard")
+        s1_ids = [tid for name in order[1] for tid in jobs[name][1]]
+        s2_ids = [tid for name in order[2] for tid in jobs[name][1]]
+        all_assigned = s1_ids + s2_ids
+        expected_all = [tid for ids in files.values() for tid in ids]
+        self.assertEqual(len(all_assigned), len(set(all_assigned)))
+        self.assertEqual(sorted(all_assigned), sorted(expected_all))
+
 
 CRASH_JOB = CP.SHARD_CRASH_JOB
 

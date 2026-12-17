@@ -372,9 +372,10 @@ def shard_jobs(files):
     """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
     the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
     test_obligation_gate_journey.py alternates its discovery-ordered ids across up to two nonempty jobs (#1, #2) each weighted at the unlisted-file mean,
-    and every other file is one job."""
+    test_merge_gate_public_patch.py uses its sharded 2.790 s weight after that unlisted-file mean is computed, and every other file is one job."""
     seconds = MEASURED_SECONDS[SHARD_DIR]
     mean = sum(seconds.values()) / len(seconds)
+    shard_seconds = {**seconds, "test_merge_gate_public_patch.py": 2.790}
     class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
     jobs = {SHARD_CRASH_JOB: (CRASH_SECONDS, [CRASH_ID])}
     for f in sorted(files):
@@ -390,7 +391,7 @@ def shard_jobs(files):
             classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
         split_file = f == "test_t3_workflows_gate_and_watchdog.py"
         if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
-            jobs[f"{SHARD_DIR}:{f}"] = (seconds.get(f, mean), ids)
+            jobs[f"{SHARD_DIR}:{f}"] = (shard_seconds.get(f, mean), ids)
             continue
         per_method = (seconds[f] - CRASH_SECONDS) / len(ids) if split_file else None   # the file's weight less the crash case, spread evenly
         for cls, members in classes.items():
