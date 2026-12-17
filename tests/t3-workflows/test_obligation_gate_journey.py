@@ -34,6 +34,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import node_worker  # noqa: E402
 from harness_lib import CHANGE_COMMON  # noqa: E402
 from test_t3_workflows import run_harness  # noqa: E402
 
@@ -169,6 +170,22 @@ def proof_receipt(tmp, cmd, skip_parser="unittest-counted"):
                          capture_output=True, text=True, cwd=str(tmp))
     line = [ln for ln in out.stdout.splitlines() if ln.startswith("OBL-RECEIPT ")][-1]
     return out.returncode == 0, json.loads(line[len("OBL-RECEIPT "):])
+
+
+def _restore_node_compile_cache(prior, cache_dir):
+    if prior is None:
+        os.environ.pop("NODE_COMPILE_CACHE", None)
+    else:
+        os.environ["NODE_COMPILE_CACHE"] = prior
+    shutil.rmtree(cache_dir)
+
+
+def setUpModule():
+    prior = os.environ.get("NODE_COMPILE_CACHE")
+    cache_dir = tempfile.mkdtemp(prefix="obl-gate-node-cache-")
+    unittest.addModuleCleanup(_restore_node_compile_cache, prior, cache_dir)
+    unittest.addModuleCleanup(node_worker.close)
+    os.environ["NODE_COMPILE_CACHE"] = cache_dir
 
 
 _GIT_SEED = None
