@@ -292,12 +292,33 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   fi
 fi
 if [ -n "${warm_pid:-}" ]; then
-  wait "$warm_pid"
+  warm_rc=0
+  wait "$warm_pid" || warm_rc=$?
   warm_pid=
+  if [ "$warm_rc" -ne 0 ]; then
+    if [ -n "${node_pid:-}" ]; then
+      wait "$node_pid" || :
+      rm -f "$node_log"
+    fi
+    if [ -n "${kgate_render_pid:-}" ]; then
+      wait "$kgate_render_pid" || :
+      rm -f "$kgate_render"
+    fi
+    exit "$warm_rc"
+  fi
   echo "[ci-linux] warm-chromium: warmed $chromium_real in $(($(date +%s) - warm_started))s"
 fi
 if [ "$is_secondary_pool" -eq 0 ] && [ -z "${KGATE_SCRIPT:-}" ]; then
-  wait "$kgate_render_pid"
+  kgate_render_rc=0
+  wait "$kgate_render_pid" || kgate_render_rc=$?
+  if [ "$kgate_render_rc" -ne 0 ]; then
+    rm -f "$kgate_render"
+    if [ -n "${node_pid:-}" ]; then
+      wait "$node_pid" || :
+      rm -f "$node_log"
+    fi
+    exit "$kgate_render_rc"
+  fi
   KGATE_SCRIPT=$(cat "$kgate_render")
   rm -f "$kgate_render"
   export KGATE_SCRIPT

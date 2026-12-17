@@ -1654,47 +1654,56 @@ class CiLinuxToolPrepTest(unittest.TestCase):
         pins = self._write_pins(body)
         server = _ToolArchiveServer(body)
         self.addCleanup(server.close)
+        dead_server = _ToolArchiveServer(body)
+        dead_url = dead_server.url
+        dead_server.close()
         old_pwsh = self._make_pwsh_bin("pwsh-746", "7.4.6")
         chr_bin = self.root / "chr-bin-skip"
         chr_bin.mkdir()
         (chr_bin / "chromium").symlink_to(self.chr_install / "chrome")
 
-        for n in (1, 2):
-            with self.subTest(runner=n):
-                self.event_log.unlink(missing_ok=True)
-                leg_start = self.ev_dir / f"leg-start-{n}"
-                leg_start.write_text(repr(time.monotonic()), encoding="utf-8")
-                marker_file = self.ev_dir / f"marker-{n}.json"
-                marker_file.write_text(
-                    json.dumps({"name": f"workflow-shard-{n}-marker-attempt-1", "artifact_id": 100 + n, "before_mono": time.monotonic(), "after_mono": time.monotonic()}),
-                    encoding="utf-8",
-                )
-                wf_file = self.ev_dir / f"workflow-shard-{n}.json"
-                pool_file = self.ev_dir / f"pool-shard-{n}.json"
-                rc, out, err = self._run_ci_linux(
-                    extra_path=(old_pwsh, chr_bin),
-                    extra_env={
-                        "CI_WORKFLOW_SHARD": f"{n}/2",
-                        "CI_WORKFLOW_SHARD_FILE": str(wf_file),
-                        "CI_POOL_SHARD": f"{n}/3",
-                        "CI_LEG_START_FILE": str(leg_start),
-                        "CI_MARKER_FILE": str(marker_file),
-                        "CI_POOL_EVIDENCE_FILE": str(pool_file),
-                        "CI_TOOL_BASE_URL": server.url,
-                        "CI_TOOL_PINS": str(pins),
-                        "SHX_CHROMIUM": str(self.chr_install / "chrome"),
-                    },
-                )
-                self.assertEqual(rc, 0, out + err)
-                self.assertEqual(server.hits, 0, "runners 1 and 2 must never install pwsh")
-                self.assertNotIn("warm:", self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else "")
-                self.assertIn(f"[ci-linux] tool setup skipped for shard {n}/3", out)
-                self.assertFalse(json.loads(wf_file.read_text(encoding="utf-8"))["failed"])
-                self.assertFalse(json.loads(pool_file.read_text(encoding="utf-8"))["failed"])
-                if n == 1:
-                    self.assertIn("check-vouch-pass-string:", out)
-                else:
-                    self.assertNotIn("check-vouch-pass-string:", out)
+        variants = (
+            ("absent_tools_dead_url", (), {"CI_TOOL_BASE_URL": dead_url}),
+            ("old_pwsh_and_present_chromium", (old_pwsh, chr_bin), {"CI_TOOL_BASE_URL": server.url, "SHX_CHROMIUM": str(self.chr_install / "chrome")}),
+        )
+        for variant_name, extra_path, tool_env in variants:
+            for n in (1, 2):
+                with self.subTest(variant=variant_name, runner=n):
+                    self.event_log.unlink(missing_ok=True)
+                    self.pwsh_log.unlink(missing_ok=True)
+                    leg_start = self.ev_dir / f"leg-start-{variant_name}-{n}"
+                    leg_start.write_text(repr(time.monotonic()), encoding="utf-8")
+                    marker_file = self.ev_dir / f"marker-{variant_name}-{n}.json"
+                    marker_file.write_text(
+                        json.dumps({"name": f"workflow-shard-{n}-marker-attempt-1", "artifact_id": 100 + n, "before_mono": time.monotonic(), "after_mono": time.monotonic()}),
+                        encoding="utf-8",
+                    )
+                    wf_file = self.ev_dir / f"workflow-shard-{variant_name}-{n}.json"
+                    pool_file = self.ev_dir / f"pool-shard-{variant_name}-{n}.json"
+                    rc, out, err = self._run_ci_linux(
+                        extra_path=extra_path,
+                        extra_env={
+                            "CI_WORKFLOW_SHARD": f"{n}/2",
+                            "CI_WORKFLOW_SHARD_FILE": str(wf_file),
+                            "CI_POOL_SHARD": f"{n}/3",
+                            "CI_LEG_START_FILE": str(leg_start),
+                            "CI_MARKER_FILE": str(marker_file),
+                            "CI_POOL_EVIDENCE_FILE": str(pool_file),
+                            "CI_TOOL_PINS": str(pins),
+                            **tool_env,
+                        },
+                    )
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(server.hits, 0, "runners 1 and 2 must never install pwsh")
+                    self.assertNotIn("warm:", self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else "")
+                    self.assertFalse(self.pwsh_log.exists())
+                    self.assertIn(f"[ci-linux] tool setup skipped for shard {n}/3", out)
+                    self.assertFalse(json.loads(wf_file.read_text(encoding="utf-8"))["failed"])
+                    self.assertFalse(json.loads(pool_file.read_text(encoding="utf-8"))["failed"])
+                    if n == 1:
+                        self.assertIn("check-vouch-pass-string:", out)
+                    else:
+                        self.assertNotIn("check-vouch-pass-string:", out)
 
     def test_missing_or_failed_tool_prep_fails_before_ci_par_on_runner3_and_unsharded(self):
         good_body = _pwsh_tar_gz("7.7.0")
@@ -1774,6 +1783,8 @@ class CiLinuxToolPrepTest(unittest.TestCase):
                 self.assertFalse(pool3_file.exists(), "ci-par.py must not run when warm-chromium fails")
                 events = self.event_log.read_text(encoding="utf-8") if self.event_log.exists() else ""
                 self.assertNotIn("shx:ran", events)
+                for pattern in ("ci-linux-node.*", "ci-linux-node-isolated.*", "ci-linux-pwsh.*", "ci-linux-pi-sdk.*", "ci-linux-source.*"):
+                    self.assertEqual(list(self.root.glob(pattern)), [])
 
 
 if __name__ == "__main__":
