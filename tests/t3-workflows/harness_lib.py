@@ -1824,6 +1824,9 @@ function sqliteQueryFamily(input) {
     }
   }
   if (/\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|EXPLAIN|LOAD_EXTENSION)\b/i.test(outside)) return null;
+  // Output-generating expressions can exceed maxBuffer regardless of the scratch file's size.
+  // Leave them to execFile, including its partial stdout on overflow.
+  if (/\b(?:printf|format|randomblob|zeroblob)\s*\(/i.test(outside)) return null;
   if (/\bREPLACE\b(?!\s*\()/i.test(outside)) return null;
   return norm
     .replace(/\s+/g, ' ')
@@ -2083,12 +2086,19 @@ function sqliteReuseExec(bin, args, opts, cb) {
       const norm = normalizeWarmSqliteStderr(errText, p.reqLineOffset, p.reqMaxLine);
       return settle(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n${norm.stderr}`), { code: 1, killed: false, signal: null }), '', norm.stderr, 'failed');
     };
+    // A regular read can still grow after the file is replaced. Keep the output
+    // execFile would return up to the limit, never the protocol markers.
+    const overflow = (stream) => {
+      const data = stream === 'stdout' ? p.outChunks : p.errChunks;
+      const prefix = Buffer.concat(data, p.maxBuffer).toString('utf8');
+      return settle(maxBufErr(stream), stream === 'stdout' ? prefix : '', stream === 'stderr' ? prefix : '', 'maxbuffer');
+    };
     p.onDrop = (reason) => {
       if (p.settled) return;
       p.settled = true;
       mine = null;
-      if (reason === 'maxbuffer-stdout') return settle(maxBufErr('stdout'), '', '', 'maxbuffer');
-      if (reason === 'maxbuffer-stderr') return settle(maxBufErr('stderr'), '', '', 'maxbuffer');
+      if (reason === 'maxbuffer-stdout') return overflow('stdout');
+      if (reason === 'maxbuffer-stderr') return overflow('stderr');
       if (reason === 'timeout' || reason === 'cancelled') return settle(killedErr(), '', '', reason);
       return settle(Object.assign(new Error(`Command failed: ${bin} ${args.join(' ')}\n`), { code: 1, killed: false, signal: null }), '', '', 'failed');
     };
@@ -2100,8 +2110,8 @@ function sqliteReuseExec(bin, args, opts, cb) {
       let errLen = p.errBytes;
       if (hasBufSentinelAtEnd(p.outChunks, p.outBytes, p.outMarkerBuf)) outLen -= p.outMarkerBuf.length;
       if (hasBufSentinelAtEnd(p.errChunks, p.errBytes, p.errMarkerBuf)) errLen -= p.errMarkerBuf.length;
-      if (outLen > p.maxBuffer) return settle(maxBufErr('stdout'), '', '', 'maxbuffer');
-      if (errLen > p.maxBuffer) return settle(maxBufErr('stderr'), '', '', 'maxbuffer');
+      if (outLen > p.maxBuffer) return overflow('stdout');
+      if (errLen > p.maxBuffer) return overflow('stderr');
       const rawOut = Buffer.concat(p.outChunks, p.outBytes).subarray(0, outLen).toString('utf8');
       const rawErr = Buffer.concat(p.errChunks, p.errBytes).subarray(0, errLen).toString('utf8');
       const norm = normalizeWarmSqliteStderr(rawErr, p.reqLineOffset, p.reqMaxLine);
@@ -4906,13 +4916,25 @@ WATCHDOG_PLANE_LOG_ONLY = WATCHDOG_SETUP + WATCHDOG_PLANE_LOG + WATCHDOG_REAL_PL
 HANG_GUARD = 300
 
 
+def run_scenario_node(body, argv, timeout, env):
+    """Keep the full harness out of a single exec argument (128 KiB on 4 KiB Linux)."""
+    source = PRELUDE + body
+    if not node_worker.isolated():
+        return node_worker.run_node(source, argv, timeout, env)
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "scenario.cjs"
+        script.write_text(source, encoding="utf-8")
+        # Remove the script path before loading it so the scenario still sees node -e's argv.
+        return node_worker.run_node("require(process.argv.splice(1, 1)[0])", [str(script), *argv], timeout, env)
+
+
 def run_harness(scenario, body, models=MODELS, extra=(), policy=None, approvals=None):
     """Run one scenario. `policy` (AGENT-41 run 4): a seats.json to read instead of the shipped one, for an enabled-route proof. `approvals`: a schedule-approvals.yaml to read instead of the shipped one, for a row the shipped file keeps off."""
     with tempfile.TemporaryDirectory() as td:
         # A private TMPDIR: a scenario that counts the temp files its client left must not count another run's (a run killed on its timeout leaves its own)
         private_tmp = Path(td) / "tmp"
         private_tmp.mkdir()
-        r = node_worker.run_node(PRELUDE + body, [str(WF_DIR), str(approvals or APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(policy or SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
+        r = run_scenario_node(body, [str(WF_DIR), str(approvals or APPROVALS), str(TS_LOADER), str(models), scenario, *extra], HANG_GUARD, {"XDG_STATE_HOME": td, "SEATS_POLICY_PATH": str(policy or SEATS / "seats.json"), "TMPDIR": str(private_tmp), "GATE_MOVERS_PATH": str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")})
     if r.returncode != 0 or "OBL-CROSSCHECK-FAIL" in r.stderr:
         raise AssertionError(f"{scenario} harness failed:\nSTDOUT: {r.stdout}\nSTDERR: {r.stderr}")
     return json.loads(r.stdout.strip().splitlines()[-1])

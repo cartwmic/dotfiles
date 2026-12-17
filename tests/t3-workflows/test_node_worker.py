@@ -10,6 +10,7 @@ The real scenarios are the suite's other tests; the whole suite passes in both m
 """
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -141,7 +142,7 @@ def _run_sqlite_scenario(scenario, body, isolated, env=None, timeout=60):
         prev = os.environ.get("T3_WF_NODE_ISOLATED")
         os.environ["T3_WF_NODE_ISOLATED"] = isolated
         try:
-            res = node_worker.run_node(harness_lib.PRELUDE + _SQLITE_PARITY_LIB + body, argv, timeout, merged_env)
+            res = harness_lib.run_scenario_node(_SQLITE_PARITY_LIB + body, argv, timeout, merged_env)
         finally:
             if prev is None:
                 os.environ.pop("T3_WF_NODE_ISOLATED", None)
@@ -277,8 +278,7 @@ runScenario(async () => {
     def test_boundary_alternate_binary_and_maxbuffer_parity(self):
         with tempfile.TemporaryDirectory() as alt_dir:
             alt_bin = Path(alt_dir) / "sqlite3"
-            alt_bin.write_text("#!/bin/sh\necho '[{\"alt\":1}]'\n", encoding="utf-8")
-            alt_bin.chmod(0o755)
+            shutil.copy2(shutil.which("sqlite3"), alt_bin)
             body = r"""
 runScenario(async () => {
   const altDir = process.env.TEST_ALT_SQLITE_DIR;
@@ -305,12 +305,19 @@ runScenario(async () => {
   results.relDb1 = await _runSql('sqlite3', ['-readonly', '-json', relName], _sqlOpts({ cwd: tmpRoot }), ".timeout 3000\nSELECT id FROM scratch_rows;\n");
   results.relDb2 = await _runSql('sqlite3', ['-readonly', '-json', relName], _sqlOpts({ cwd: tmpRoot }), ".timeout 3000\nSELECT id FROM scratch_rows;\n");
   results.shortTimeoutOk = await _runSql('sqlite3', ['-readonly', '-json', goodDb], _sqlOpts({ timeout: 200 }), qGood);
-  const slowBin = fakeBin('slow-sqlite3', 'exec tail -f /dev/null');
-  results.shortTimeoutSlow = await _runSql(slowBin, ['-readonly', '-json', goodDb], _sqlOpts({ timeout: 200 }), qGood);
+  const slowQuery = ".timeout 3000\nWITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x < 1000000000) SELECT max(x) FROM n;\n";
+  results.shortTimeoutSlow = await _runSql('sqlite3', ['-readonly', '-json', goodDb], _sqlOpts({ timeout: 200 }), slowQuery);
 
   results.maxBufWarmup = await _runSql('sqlite3', ['-readonly', '-json', goodDb], _sqlOpts({ maxBuffer: 65536 }), ".timeout 3000\nSELECT printf('%010d', 0) AS x;\n");
   results.maxBufExact = await _runSql('sqlite3', ['-readonly', '-json', goodDb], _sqlOpts({ maxBuffer: 65536 }), ".timeout 3000\nSELECT printf('%065525d', 0) AS x;\n");
   results.maxBufOver = await _runSql('sqlite3', ['-readonly', '-json', goodDb], _sqlOpts({ maxBuffer: 65536 }), ".timeout 3000\nSELECT printf('%065526d', 0) AS x;\n");
+
+  // The output size of a plain read can also change while the worker is live.
+  const read = ".timeout 3000\nSELECT x FROM growing;\n";
+  for (const [key, n] of [['rowWarmup', 10], ['rowExact', 65525], ['rowOver', 65526]]) {
+    const db = _mkScratchDb('growing.sqlite', `CREATE TABLE growing AS SELECT printf('%0${n}d', 0) AS x;`);
+    results[key] = await _runSql('sqlite3', ['-readonly', '-json', db], _sqlOpts({ maxBuffer: 65536 }), read);
+  }
 
   const uncertain = [
     ["pragma", ".timeout 3000\nPRAGMA user_version;\n"],
@@ -334,10 +341,18 @@ runScenario(async () => {
         for key in (
             "badDb", "missingDb", "missingExe", "altExplicit1", "altExplicit2",
             "altPath1", "altPath2", "canonUnderAltPath", "relDb1", "relDb2",
-            "shortTimeoutOk", "shortTimeoutSlow", "maxBufWarmup", "maxBufExact",
+            "shortTimeoutOk", "shortTimeoutSlow", "maxBufWarmup", "maxBufExact", "maxBufOver",
+            "rowWarmup", "rowExact", "rowOver",
         ):
             with self.subTest(case=key):
                 self.assertEqual(self._parity_tuple(warm["results"][key]), self._parity_tuple(fresh["results"][key]))
+        self.assertTrue(warm["results"]["shortTimeoutSlow"]["killed"])
+        self.assertTrue(warm["results"]["shortTimeoutSlow"]["hasErr"])
+        for key in ("maxBufOver", "rowOver"):
+            self.assertEqual(len(warm["results"][key]["stdout"].encode("utf-8")), 65536)
+            self.assertEqual(warm["results"][key]["code"], "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+        self.assertEqual(warm["results"]["rowExact"]["code"], 0)
+        self.assertEqual(len(warm["results"]["rowExact"]["stdout"].encode("utf-8")), 65536)
         self.assertEqual(len(warm["results"]["maxBufExact"]["stdout"].encode("utf-8")), 65536)
         self.assertEqual(warm["results"]["maxBufOver"]["code"], "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
         self.assertEqual(fresh["results"]["maxBufOver"]["code"], "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
@@ -348,6 +363,11 @@ runScenario(async () => {
             with self.subTest(uncertain=w_label):
                 self.assertEqual(w_label, f_label)
                 self.assertEqual(self._parity_tuple(w_res), self._parity_tuple(f_res))
+        # Missing executable, two explicit alternatives, two PATH overrides and
+        # the canonical path under an overridden PATH all stay one-shot.
+        self.assertEqual(w_stats["skippedByReason"]["non-canonical-bin"], 6)
+        self.assertEqual(w_stats["skippedByReason"]["short-timeout"], 2)
+        self.assertEqual(w_stats["familiesSeen"], ["SELECT x FROM growing;"])
         self.assertEqual(w_stats["warmCalls"], 2)
         self.assertEqual(w_stats["workerStarts"], 1)
 
@@ -357,7 +377,8 @@ runScenario(async () => {
   const mkBothTables = () => _mkScratchDb('fail.sqlite', "CREATE TABLE scratch_rows(id INT, label TEXT); INSERT INTO scratch_rows VALUES (1, 'ok');");
   const db = mkBothTables();
   const q1 = ".timeout 3000\nSELECT id, label FROM scratch_rows ORDER BY id;\n";
-  const qMulti = ".timeout 3000\nSELECT id,\n       label\nFROM scratch_rows\nORDER BY id;\n";
+  // Whitespace is normalized. A different ordering exercises a second family.
+  const qMulti = ".timeout 3000\nSELECT id,\n       label\nFROM scratch_rows\nORDER BY id DESC;\n";
 
   const a1 = await _runSql('sqlite3', ['-readonly', '-json', db], _sqlOpts(), q1);
   const a2 = await _runSql('sqlite3', ['-readonly', '-json', db], _sqlOpts(), q1);
