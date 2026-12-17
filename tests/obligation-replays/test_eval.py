@@ -38,6 +38,7 @@ from eval_core import (  # noqa: E402
     read_pinned_private_bytes,
     route_screen_result,
     select_failure_control_artifacts,
+    summarize_arm_telemetry,
     validate_astra_catalog,
     validate_astra_request,
     validate_astra_response,
@@ -74,10 +75,14 @@ def _make_population_fixtures(pins: dict) -> tuple[list[dict], dict, dict, list[
         if group in ("mandatory", "automatic", "explicit"):
             archive_rows.append({"source": aid, "intent": sha256_text(f"req-{aid}")})
 
-    # 251 mandatory (including the 4 protected IDs)
-    for pid in protected:
-        add_plan(pid, "cartwmic/dotfiles", "mandatory")
-    for _ in range(251 - len(protected)):
+    # 251 mandatory (including the 4 protected IDs and prep_502_artifact_id)
+    prep_502_id = pins["pins"]["prep_502_artifact_id"]
+    mand_seeds = list(protected)
+    if prep_502_id not in mand_seeds:
+        mand_seeds.append(prep_502_id)
+    for mid in mand_seeds:
+        add_plan(mid, "cartwmic/dotfiles", "mandatory")
+    for _ in range(251 - len(mand_seeds)):
         idx += 1
         add_plan(f"mand-{idx:04d}", "cartwmic/dotfiles", "mandatory")
 
@@ -179,6 +184,7 @@ class EvalCoreTests(unittest.TestCase):
         self.assertEqual(len(selected), 301)
 
         roster = build_independent_roster(strata, archive, self.pins)
+        self.assertEqual(roster["unit"], self.pins["roster_unit"])
         rows = roster["rows"]
         self.assertEqual(len(rows), 1806)
         match_roster(rows, list(reversed(rows)))
@@ -266,8 +272,10 @@ class EvalCoreTests(unittest.TestCase):
         # Neon wire request & stream
         neon_payload = {"request": {"tools": [{"functionDeclarations": [{"name": "manage_task"}]}], "contents": []}}
         validate_neon_wire_request("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", neon_payload)
+        self.assertRaises(EvalError, validate_neon_wire_request, "/v1/chat/completions", neon_payload)
         self.assertRaises(EvalError, validate_neon_wire_request, "/v1beta/models/other:streamGenerateContent", neon_payload)
         self.assertRaises(EvalError, validate_neon_wire_request, "/v1beta/models/gemini-4-neon:streamGenerateContent", {"tools": [{"functionDeclarations": [{"name": "read_file"}, {"name": "manage_task"}]}]})
+        self.assertRaises(EvalError, validate_neon_wire_request, "/v1beta/models/gemini-4-neon:streamGenerateContent", {"request": {"tools": [{"functionDeclarations": [{"name": "manage_task", "parameters": {"additional_tools": []}}]}]}})
 
         events = [
             {"event": "init", "init": {"agent": "packet-reader", "model": "gemini-4-neon"}},
@@ -288,6 +296,8 @@ class EvalCoreTests(unittest.TestCase):
 
         bad_step_events = [events[0], {"event": "step_update", "step_update": {"step_type": "tool_call"}}, events[3]]
         self.assertRaises(EvalError, validate_neon_stream_result, bad_step_events)
+        no_usage_events = [events[0], events[1], events[2], {"event": "result", "result": {"status": "SUCCESS", "num_turns": 1, "response": "{}"}}]
+        self.assertRaises(EvalError, validate_neon_stream_result, no_usage_events)
 
         # Neon billing must not double-count thinking_tokens
         neon_cost = bill_neon_list_rate(stream_out["usage"], self.rates["models"]["google/gemini-4-neon"]["pricing"])
@@ -454,12 +464,14 @@ class EvalCoreTests(unittest.TestCase):
                     "artifact_id": aid, "arm": arm_name, "stage": "prep", "seat": "prep-extractor",
                     "application": app, "packet_sha256": f"p-{aid}", "prompt_sha256": "pp", "schema_sha256": "sp",
                     "response_sha256": f"r-{arm_name}-prep-{aid}", "synthetic": False,
-                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.050000" if (i == 0 and arm_name == "arm-baseline") else "0.010000",
+                    "input_tokens": 100, "output_tokens": 20, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.1,
+                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.500000" if (i == 0 and arm_name == "arm-baseline") else "0.010000",
                 })
                 dst["system2"].append({
                     "artifact_id": aid, "arm": arm_name, "stage": "system2", "seat": "system2-blind-judge",
                     "application": app, "packet_sha256": f"s-{aid}", "prompt_sha256": "ps", "schema_sha256": "ss",
                     "response_sha256": f"r-{arm_name}-s2-{aid}", "synthetic": False,
+                    "input_tokens": 1000, "output_tokens": 50, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.2,
                     "provider_cost_usd": None, "estimated_usd_at_list_rates": None if i == 0 else "0.010000",
                     "usage": {"input_tokens": 1000, "output_tokens": 50, "cached_tokens": 0, "cache_write_tokens": 0},
                 })
@@ -467,7 +479,15 @@ class EvalCoreTests(unittest.TestCase):
             "artifact_id": arts[0], "arm": "arm-baseline", "stage": "repair", "seat": "prep-extractor",
             "application": next(r["application"] for r in expected_rows if r["artifact_id"] == arts[0]),
             "response_sha256": "r-rep-0", "synthetic": False,
+            "input_tokens": 50, "output_tokens": 10, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.05,
             "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.001000",
+        })
+        s_arms["repair"].append({
+            "artifact_id": arts[0], "arm": "arm-screened", "stage": "repair", "seat": "screen-shadow",
+            "application": next(r["application"] for r in expected_rows if r["artifact_id"] == arts[0]),
+            "response_sha256": "r-rep-or-0", "synthetic": False,
+            "input_tokens": 40, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.04,
+            "provider_cost_usd": "0.000200", "estimated_usd_at_list_rates": None,
         })
         for r in eligible:
             s_arms["screen"].append({
@@ -475,15 +495,34 @@ class EvalCoreTests(unittest.TestCase):
                 "stage": "screen", "seat": "screen-shadow", "application": r["application"],
                 "packet_sha256": "sp", "prompt_sha256": "spp", "schema_sha256": "ssp",
                 "response_sha256": f"r-scr-{r['judgment_id']}", "synthetic": False,
+                "input_tokens": 80, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.02,
                 "provider_cost_usd": "0.000100", "estimated_usd_at_list_rates": None,
             })
 
-        self.assertEqual(verify_matched_arms(expected_rows, b_arms, s_arms, {"hist-0"}, live_mode=True)["eligible_screen_count"], 1782)
+        arms_res = verify_matched_arms(expected_rows, b_arms, s_arms, {"hist-0"}, live_mode=True)
+        self.assertEqual(arms_res["eligible_screen_count"], 1782)
+        self.assertEqual(arms_res["baseline_repair_count"], 1)
+        self.assertEqual(arms_res["screened_repair_count"], 1)
+
+        bad_b_rep = dict(b_arms, repair=[dict(b_arms["repair"][0], seat="screen-shadow")])
+        self.assertRaises(EvalError, verify_matched_arms, expected_rows, bad_b_rep, s_arms, {"hist-0"}, True)
+
         cost_res = evaluate_matched_cost(expected_rows, b_arms, s_arms, self.rates)
-        # Aggregate screened total is lower because arts[0] baseline prep was 0.05, yet arts[1] increased -> stop!
+        # Aggregate screened total is lower because arts[0] baseline prep was 0.50, yet arts[1] increased -> stop!
         self.assertLess(Decimal(cost_res["screened_total_usd"]), Decimal(cost_res["baseline_total_usd"]))
         self.assertTrue(cost_res["cost_stop_triggered"])
         self.assertFalse(cost_res["passed"])
+        self.assertEqual(Decimal(cost_res["exact_openrouter_screen_usd"]), Decimal("0.178400"))
+
+        bad_or_rep = dict(s_arms, repair=[dict(s_arms["repair"][0], provider_cost_usd=None)])
+        self.assertRaises(EvalError, evaluate_matched_cost, expected_rows, b_arms, bad_or_rep, self.rates)
+        bad_sub_rep = dict(b_arms, repair=[dict(b_arms["repair"][0], provider_cost_usd="0.01")])
+        self.assertRaises(EvalError, evaluate_matched_cost, expected_rows, bad_sub_rep, s_arms, self.rates)
+
+        tel = summarize_arm_telemetry(b_arms, s_arms)
+        self.assertEqual(tel["added_turns"], 1782)
+        self.assertEqual(tel["openrouter_screen_tokens"]["input_tokens"], 1782 * 80 + 40)
+        self.assertGreater(tel["added_wall_latency_s"], 0.0)
 
 
 if __name__ == "__main__":

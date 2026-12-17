@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "intent_sha256": "bd27cbec58d6b93de622daed3cae78f99ea279fd1aaa4fe0ed80bb7de39a3cc1",
+  "roster_unit": "Each rule is a separate plan obligation evaluated against the entire archived owner requirement, including all clauses. Source digest predates blinding. Bind the clean packet digest separately.",
   "pins": {
     "strata": "5396fd0be3e43d51ddddca8d634ffe1834c8681bd6b5ab6d0405669e4d2d495a",
     "archive": "350e64a72e60b5d6a746595f6f15955069c4eea8fb88d5b5f01c711f87207dfa",

@@ -243,6 +243,11 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
                     "candidates": [{"content": {"role": "model", "parts": [{"text": '{"findings":[]'}]}, "finishReason": "MAX_TOKENS", "index": 0}],
                     "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 5, "thoughtsTokenCount": 0, "cachedContentTokenCount": 0, "totalTokenCount": 55},
                 }
+            elif mode == "missing_usage":
+                chunk = {
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": '{"findings":[]}'}]}, "finishReason": "STOP", "index": 0}],
+                    "modelVersion": "gemini-4-neon",
+                }
             else:
                 text = '{"findings":[]}' if mode != "malformed_json" else "not json at all"
                 chunk = {
@@ -267,7 +272,7 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
                 text_out = '{"passed":true,"cited_line":65,"reason":"Both cite redundant copy at line 65."}'
             elif mode == "plan_1845_score_generic":
                 text_out = '{"passed":false,"cited_line":10,"reason":"Generic size complaint only."}'
-            elif mode == "tool_call":
+            if mode == "tool_call":
                 output = [{"type": "image_generation_call", "status": "completed"}]
             else:
                 output = [{"type": "reasoning"}, {"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text_out}]}]
@@ -294,6 +299,9 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
 
         if clean_path.endswith("/api/v1/systemone"):
             mode = self.server.next_mode("systemone")
+            if mode == "http_502":
+                self._send(502, b'{"error":{"message":"upstream timeout"}}')
+                return
             if mode == "dup_keys":
                 self._send(200, b'{"model":"liquid/d1.3-ultra","answers":{"q1":{"type":"noul","noul":0.1}},"answers":{"q1":{"type":"noul","noul":0.2}},"usage":{"input_tokens":10,"output_tokens":0,"cost":0.0001}}')
                 return
@@ -394,6 +402,7 @@ def run_agy_subprocess(
     print_timeout_s: int = 45,
     subproc_timeout_s: int = 60,
     scratch_home: Path | None = None,
+    model: str = "gemini-4-neon",
 ) -> dict[str, Any]:
     """Run agy in an isolated empty scratch workspace with minimal sanitized environment."""
     with tempfile.TemporaryDirectory(prefix="agy-iso-") as td:
@@ -424,7 +433,7 @@ def run_agy_subprocess(
             "--agent",
             "packet-reader",
             "--model",
-            "gemini-4-neon",
+            model,
             "--disable-slash-commands",
             "--output-format",
             "stream-json",
@@ -482,10 +491,50 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
         parse_neon_json_response(neon_parsed["response"], "benchmark")
         _ = bill_neon_list_rate(neon_parsed["usage"], neon_pricing)
 
-        # 2. Neon refusals: extra tool control (read_file), tool_call, clipped, malformed JSON, wrong provider/model
+        # 2. Neon refusals: extra tool (read_file), nested tools, wrong provider/endpoint path, wrong model, tool_call, clipped, missing usage, malformed JSON
         res_ctrl = run_agy_subprocess(agy_bin, CONTROL_READER_PROFILE, "Reply with JSON.", gw_env)
         ctrl_req = srv.records[-1]
         _expect_refusal(lambda: validate_neon_wire_request(ctrl_req["path"], ctrl_req["payload"]), "neon extra read_file tool")
+
+        nested_neon = loads_strict_json(canonical_json_bytes(neon_req["payload"]))
+        nested_body = nested_neon.get("request", nested_neon)
+        nested_body["tools"][0]["functionDeclarations"][0]["additional_tools"] = [{"name": "bash"}]
+        _expect_refusal(lambda: validate_neon_wire_request(neon_req["path"], nested_neon), "neon nested additional_tools")
+
+        nested_contents = loads_strict_json(canonical_json_bytes(neon_req["payload"]))
+        nc_body = nested_contents.get("request", nested_contents)
+        nc_body["nested_holder"] = {"tools": [{"functionDeclarations": [{"name": "bash"}]}]}
+        _expect_refusal(lambda: validate_neon_wire_request(neon_req["path"], nested_contents), "neon nested tools")
+
+        for bad_neon_path in ("/v1/chat/completions", "/v1/responses", "/v1beta/models/anthropic-sonnet:streamGenerateContent"):
+            _expect_refusal(lambda p=bad_neon_path: validate_neon_wire_request(p, neon_req["payload"]), f"neon wrong path {bad_neon_path}")
+
+        before_wm = len(srv.records)
+        res_wm = run_agy_subprocess(
+            agy_bin, PACKET_READER_PROFILE, "Reply.",
+            {**gw_env, "AGY_LLM_GATEWAY_MODELS": "gemini-4-neon,wrong-model"},
+            model="wrong-model",
+        )
+        if len(srv.records) > before_wm:
+            _expect_refusal(lambda: validate_neon_wire_request(srv.records[-1]["path"], srv.records[-1]["payload"]), "neon wrong model wire")
+        if res_wm["returncode"] == 0:
+            _expect_refusal(lambda: validate_neon_stream_result(res_wm["events"]), "neon wrong model stream")
+        _expect_refusal(lambda: validate_neon_wire_request("/v1beta/models/wrong-model:streamGenerateContent", neon_req["payload"]), "neon wrong model path")
+        bad_model_events = loads_strict_json(canonical_json_bytes(res_ok["events"]))
+        for ev in bad_model_events:
+            if ev.get("event") == "init":
+                ev["init"]["model"] = "wrong-model"
+        _expect_refusal(lambda: validate_neon_stream_result(bad_model_events), "neon wrong model init")
+
+        srv.queue_mode("neon", "missing_usage")
+        res_mu = run_agy_subprocess(agy_bin, PACKET_READER_PROFILE, "Reply.", gw_env)
+        if res_mu["returncode"] == 0:
+            _expect_refusal(lambda: validate_neon_stream_result(res_mu["events"]), "neon missing usage")
+        no_usage_events = loads_strict_json(canonical_json_bytes(res_ok["events"]))
+        for ev in no_usage_events:
+            if ev.get("event") == "result":
+                ev["result"].pop("usage", None)
+        _expect_refusal(lambda: validate_neon_stream_result(no_usage_events), "neon missing usage field")
 
         srv.queue_mode("neon", "malformed_json")
         res_mal = run_agy_subprocess(agy_bin, PACKET_READER_PROFILE, "Reply.", gw_env)
@@ -517,6 +566,7 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
             "tool_choice": "none",
         }
         validate_astra_request("/v1/responses", astra_req)
+        _expect_refusal(lambda: validate_astra_request("/v1/chat/completions", astra_req), "astra wrong endpoint")
         st_ar, raw_ar, _ = _http_json("127.0.0.1", srv.port, False, "POST", "/v1/responses", canonical_json_bytes(astra_req), {"Content-Type": "application/json"})
         need(st_ar == 200, "loopback astra HTTP failure")
         ar_parsed = validate_astra_response(loads_strict_json(raw_ar))
@@ -576,6 +626,7 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
         }
         sc_bytes = canonical_json_bytes(sc_req)
         check_openrouter_eligibility(None, sc_bytes, protected_ids, forbidden_markers)
+        _expect_refusal(lambda: check_openrouter_eligibility(None, b"PRIVATE_1845_SECRET_MARKER", protected_ids, forbidden_markers), "scorer private 1845 marker")
         validate_benchmark_scorer_request("/api/v1/chat/completions", sc_req)
         st_sc, raw_sc, _ = _http_json("127.0.0.1", srv.port, False, "POST", "/api/v1/chat/completions", sc_bytes, {"Content-Type": "application/json"})
         need(st_sc == 200, "loopback scorer HTTP failure")
@@ -587,11 +638,37 @@ def run_synthetic_transport_checks(pins: dict[str, Any], rates: dict[str, Any]) 
             _, raw_scf, _ = _http_json("127.0.0.1", srv.port, False, "POST", "/api/v1/chat/completions", sc_bytes, {"Content-Type": "application/json"})
             _expect_refusal(lambda raw=raw_scf: validate_benchmark_scorer_response(raw, 1), f"scorer {sc_fault}")
 
+        # 6. Loopback Astra & OpenRouter repair-on-502 paths (recording response_sha256, usage, and cost fields)
+        with tempfile.TemporaryDirectory(prefix="repair-loop-") as rtd:
+            rbase = Path(rtd)
+            astra_repairs: list[dict[str, Any]] = []
+            srv.queue_mode("astra", "http_502")
+            a_ok = _call_astra_live(
+                "synthetic", "Repair test", PLAN_1845_JSON_SCHEMA, "art-rep", "arm-baseline", "prep", "prep-extractor",
+                "cartwmic/dotfiles", "pktsha", "promptsha", astra_pricing, "ratesha",
+                repair_dir=rbase / "astra", repair_out=astra_repairs, host="127.0.0.1", port=srv.port, use_tls=False,
+            )
+            need(a_ok["accepted"] is True and len(astra_repairs) == 1, "astra repair path failed")
+            need(len(astra_repairs[0]["response_sha256"]) == 64 and astra_repairs[0]["provider_cost_usd"] is None, "astra repair receipt fields invalid")
+
+            or_repairs: list[dict[str, Any]] = []
+            srv.queue_mode("systemone", "http_502")
+            so_ok = _call_openrouter_systemone_live(
+                "synthetic",
+                {"artifact_id": "art-rep", "escalation_class": "intent-drop", "judgment_id": "j-rep", "application": "cartwmic/dotfiles"},
+                "Clean plan packet.", pins["escalation_classes"]["intent-drop"],
+                protected_ids, forbidden_markers, "2026-12-16T00:00:00+00:00",
+                repair_dir=rbase / "or", repair_out=or_repairs, host="127.0.0.1", port=srv.port, use_tls=False,
+            )
+            need(so_ok["accepted"] is True and len(or_repairs) == 1, "openrouter repair path failed")
+            need(len(or_repairs[0]["response_sha256"]) == 64 and or_repairs[0]["provider_cost_usd"] == "0" and or_repairs[0]["estimated_usd_at_list_rates"] is None, "openrouter repair receipt fields invalid")
+
     return {
         "agy_wire_verified": True,
         "astra_loopback_verified": True,
         "openrouter_systemone_verified": True,
         "openrouter_scorer_verified": True,
+        "repair_paths_verified": True,
         "synthetic_refusals_verified": True,
     }
 
@@ -692,7 +769,25 @@ def _live_neon_wire_preflight(pins: dict[str, Any]) -> str:
         return sha256_text(PACKET_READER_PROFILE + ":" + srv.records[0]["path"])
 
 
-def _single_astra_call(
+def _extract_astra_error_usage(raw: bytes, astra_pricing: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    try:
+        doc = loads_strict_json(raw)
+        u = doc.get("usage") if isinstance(doc, dict) else None
+        if isinstance(u, dict):
+            details = u.get("input_tokens_details") or {}
+            in_tok = u.get("input_tokens")
+            out_tok = u.get("output_tokens")
+            cached = details.get("cached_tokens", 0)
+            cache_write = details.get("cache_write_tokens", 0)
+            if all(type(n) is int and n >= 0 for n in (in_tok, out_tok, cached, cache_write)) and in_tok > 0 and out_tok > 0 and cached <= in_tok and cache_write == 0:
+                norm = {"input_tokens": in_tok, "output_tokens": out_tok, "cached_tokens": cached, "cache_write_tokens": 0}
+                return norm, str(bill_astra_list_rate(norm, astra_pricing))
+    except EvalError:
+        pass
+    return {}, "0"
+
+
+def _attempt_astra_call(
     token: str,
     req_bytes: bytes,
     req_sha: str,
@@ -706,17 +801,59 @@ def _single_astra_call(
     schema_sha: str,
     astra_pricing: dict[str, Any],
     rate_sha256: str,
-) -> dict[str, Any]:
+    host: str = CLIPROXY_HOST,
+    port: int | None = None,
+    use_tls: bool = True,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     started_at = _utc_now()
-    status, raw, wall_s = _http_json(CLIPROXY_HOST, None, True, "POST", "/v1/responses", req_bytes, headers, timeout_s=120.0)
+    tic = time.monotonic()
+    raw: bytes = b""
+    status: int | None = None
+    try:
+        status, raw, wall_s = _http_json(host, port, use_tls, "POST", "/v1/responses", req_bytes, headers, timeout_s=120.0)
+    except (OSError, http.client.HTTPException) as exc:
+        ended_at = _utc_now()
+        wall_s = time.monotonic() - tic
+        err_msg = str(exc)
+        rep = {
+            "accepted": False, "synthetic": False, "artifact_id": artifact_id, "arm": arm,
+            "stage": "repair", "failed_stage": stage, "seat": seat, "application": application,
+            "model": "gpt-6.3-astra", "provider": "openai", "route": "cli-proxy",
+            "status": None, "started_at": started_at, "ended_at": ended_at, "wall_latency_s": wall_s,
+            "request_sha256": req_sha, "raw_response_sha256": None,
+            "response_sha256": canonical_sha256({"arm": arm, "stage": stage, "artifact_id": artifact_id, "ended_at": ended_at, "error": err_msg}),
+            "packet_sha256": packet_sha256, "prompt_sha256": prompt_sha256, "schema_sha256": schema_sha, "rate_sha256": rate_sha256,
+            "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "usage": {},
+            "provider_cost_usd": None, "estimated_usd_at_list_rates": "0", "error": err_msg,
+        }
+        return None, rep
+
     ended_at = _utc_now()
-    if status != 200:
-        raise EvalError(f"Astra HTTP {status}")
-    parsed = validate_astra_response(loads_strict_json(raw))
-    answer = loads_strict_json(parsed["text"])
-    est = str(bill_astra_list_rate(parsed["usage"], astra_pricing))
-    return {
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    try:
+        need(status == 200, f"Astra HTTP {status}")
+        parsed = validate_astra_response(loads_strict_json(raw))
+        answer = loads_strict_json(parsed["text"])
+        est = str(bill_astra_list_rate(parsed["usage"], astra_pricing))
+    except EvalError as exc:
+        err_msg = str(exc)
+        norm_usage, est_err = _extract_astra_error_usage(raw, astra_pricing) if status == 200 else ({}, "0")
+        rep = {
+            "accepted": False, "synthetic": False, "artifact_id": artifact_id, "arm": arm,
+            "stage": "repair", "failed_stage": stage, "seat": seat, "application": application,
+            "model": "gpt-6.3-astra", "provider": "openai", "route": "cli-proxy",
+            "status": status, "started_at": started_at, "ended_at": ended_at, "wall_latency_s": wall_s,
+            "request_sha256": req_sha, "raw_response_sha256": raw_sha,
+            "response_sha256": canonical_sha256({"arm": arm, "stage": stage, "artifact_id": artifact_id, "ended_at": ended_at, "raw_sha256": raw_sha, "error": err_msg}),
+            "packet_sha256": packet_sha256, "prompt_sha256": prompt_sha256, "schema_sha256": schema_sha, "rate_sha256": rate_sha256,
+            "input_tokens": norm_usage.get("input_tokens", 0), "output_tokens": norm_usage.get("output_tokens", 0),
+            "cached_tokens": norm_usage.get("cached_tokens", 0), "turns": 1, "usage": norm_usage,
+            "provider_cost_usd": None, "estimated_usd_at_list_rates": est_err, "error": err_msg,
+        }
+        return None, rep
+
+    rec = {
         "accepted": True,
         "synthetic": False,
         "artifact_id": artifact_id,
@@ -731,7 +868,7 @@ def _single_astra_call(
         "ended_at": ended_at,
         "wall_latency_s": wall_s,
         "request_sha256": req_sha,
-        "response_sha256": hashlib.sha256(raw).hexdigest(),
+        "response_sha256": raw_sha,
         "packet_sha256": packet_sha256,
         "prompt_sha256": prompt_sha256,
         "schema_sha256": schema_sha,
@@ -745,6 +882,7 @@ def _single_astra_call(
         "estimated_usd_at_list_rates": est,
         "answer": answer,
     }
+    return rec, None
 
 
 def _call_astra_live(
@@ -761,6 +899,10 @@ def _call_astra_live(
     astra_pricing: dict[str, Any],
     rate_sha256: str,
     repair_dir: Path | None = None,
+    repair_out: list[dict[str, Any]] | None = None,
+    host: str = CLIPROXY_HOST,
+    port: int | None = None,
+    use_tls: bool = True,
 ) -> dict[str, Any]:
     req_obj = {
         "model": "gpt-6.3-astra",
@@ -775,32 +917,31 @@ def _call_astra_live(
     req_bytes = canonical_json_bytes(req_obj)
     req_sha = hashlib.sha256(req_bytes).hexdigest()
     schema_sha = canonical_sha256(schema)
-    try:
-        return _single_astra_call(
-            token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
-            packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
-        )
-    except (EvalError, OSError, http.client.HTTPException) as exc:
-        if repair_dir is None:
-            raise EvalError(f"Astra live failed on {arm}/{stage}/{artifact_id}: {exc}") from exc
-        fail_rec = {
-            "accepted": False,
-            "synthetic": False,
-            "artifact_id": artifact_id,
-            "arm": arm,
-            "stage": "repair",
-            "seat": seat,
-            "application": application,
-            "ended_at": _utc_now(),
-            "error": str(exc),
-            "provider_cost_usd": None,
-            "estimated_usd_at_list_rates": "0",
-        }
-        _write_private(repair_dir / f"{artifact_id}_{stage}_err.json", canonical_json_bytes(fail_rec))
-        return _single_astra_call(
-            token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
-            packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
-        )
+    rec, fail_rec = _attempt_astra_call(
+        token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
+        packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
+        host=host, port=port, use_tls=use_tls,
+    )
+    if rec is not None:
+        return rec
+    assert fail_rec is not None
+    if repair_dir is None:
+        raise EvalError(f"Astra live failed on {arm}/{stage}/{artifact_id}: {fail_rec['error']}")
+    _write_private(repair_dir / f"{artifact_id}_{stage}_err_1.json", canonical_json_bytes(fail_rec))
+    if repair_out is not None:
+        repair_out.append(fail_rec)
+    rec2, fail_rec2 = _attempt_astra_call(
+        token, req_bytes, req_sha, artifact_id, arm, stage, seat, application,
+        packet_sha256, prompt_sha256, schema_sha, astra_pricing, rate_sha256,
+        host=host, port=port, use_tls=use_tls,
+    )
+    if rec2 is not None:
+        return rec2
+    assert fail_rec2 is not None
+    _write_private(repair_dir / f"{artifact_id}_{stage}_err_2.json", canonical_json_bytes(fail_rec2))
+    if repair_out is not None:
+        repair_out.append(fail_rec2)
+    raise EvalError(f"Astra live failed after repair retry on {arm}/{stage}/{artifact_id}: {fail_rec2['error']}")
 
 
 def _call_neon_live(
@@ -854,6 +995,116 @@ def _call_neon_live(
     }
 
 
+def _extract_openrouter_error_usage(raw: bytes) -> tuple[int, int, str]:
+    try:
+        doc = loads_strict_json(raw)
+        u = doc.get("usage") if isinstance(doc, dict) else None
+        if isinstance(u, dict):
+            in_tok = u.get("input_tokens")
+            out_tok = u.get("output_tokens")
+            cost = u.get("cost")
+            if type(in_tok) is int and in_tok >= 0 and type(out_tok) is int and out_tok >= 0 and type(cost) in (int, float, str) and not isinstance(cost, bool):
+                dec = Decimal(str(cost))
+                if dec.is_finite() and dec >= Decimal("0"):
+                    return in_tok, out_tok, str(dec)
+    except (EvalError, ValueError):
+        pass
+    return 0, 0, "0"
+
+
+def _attempt_openrouter_systemone_call(
+    or_key: str,
+    row: dict[str, Any],
+    req_bytes: bytes,
+    req_sha: str,
+    pkt_sha: str,
+    prompt_sha: str,
+    schema_sha: str,
+    labels_sealed_at: str,
+    host: str = OPENROUTER_HOST,
+    port: int | None = None,
+    use_tls: bool = True,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    started_at = _utc_now()
+    verify_seal_predates_screen(labels_sealed_at, [{"started_at": started_at}])
+    headers = {"Authorization": f"Bearer {or_key}", "Content-Type": "application/json"}
+    tic = time.monotonic()
+    try:
+        status, raw, elapsed = _http_json(host, port, use_tls, "POST", "/api/v1/systemone", req_bytes, headers, timeout_s=30.0)
+    except (OSError, http.client.HTTPException) as exc:
+        ended_at = _utc_now()
+        elapsed = time.monotonic() - tic
+        err_msg = str(exc)
+        rep = {
+            "accepted": False, "synthetic": False, "artifact_id": row["artifact_id"],
+            "escalation_class": row["escalation_class"], "judgment_id": row["judgment_id"],
+            "arm": "arm-screened", "stage": "repair", "failed_stage": "screen",
+            "seat": "screen-shadow", "application": row["application"], "provider": "openrouter",
+            "model": "liquid/d1.3-ultra", "status": None, "started_at": started_at, "ended_at": ended_at,
+            "wall_latency_s": elapsed, "request_sha256": req_sha, "raw_response_sha256": None,
+            "response_sha256": canonical_sha256({"arm": "arm-screened", "stage": "screen", "judgment_id": row["judgment_id"], "ended_at": ended_at, "error": err_msg}),
+            "packet_sha256": pkt_sha, "prompt_sha256": prompt_sha, "schema_sha256": schema_sha,
+            "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "turns": 1,
+            "provider_cost_usd": "0", "estimated_usd_at_list_rates": None, "error": err_msg,
+        }
+        return None, rep
+
+    ended_at = _utc_now()
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    try:
+        need(status == 200, f"OpenRouter systemone HTTP {status}")
+        parsed = validate_systemone_response(raw)
+    except EvalError as exc:
+        err_msg = str(exc)
+        in_tok, out_tok, cost_str = _extract_openrouter_error_usage(raw)
+        rep = {
+            "accepted": False, "synthetic": False, "artifact_id": row["artifact_id"],
+            "escalation_class": row["escalation_class"], "judgment_id": row["judgment_id"],
+            "arm": "arm-screened", "stage": "repair", "failed_stage": "screen",
+            "seat": "screen-shadow", "application": row["application"], "provider": "openrouter",
+            "model": "liquid/d1.3-ultra", "status": status, "started_at": started_at, "ended_at": ended_at,
+            "wall_latency_s": elapsed, "request_sha256": req_sha, "raw_response_sha256": raw_sha,
+            "response_sha256": canonical_sha256({"arm": "arm-screened", "stage": "screen", "judgment_id": row["judgment_id"], "ended_at": ended_at, "raw_sha256": raw_sha, "error": err_msg}),
+            "packet_sha256": pkt_sha, "prompt_sha256": prompt_sha, "schema_sha256": schema_sha,
+            "input_tokens": in_tok, "output_tokens": out_tok, "cached_tokens": 0, "turns": 1,
+            "provider_cost_usd": cost_str, "estimated_usd_at_list_rates": None, "error": err_msg,
+        }
+        return None, rep
+
+    routed = route_screen_result(parsed["noul"])
+    rec = {
+        "accepted": True,
+        "synthetic": False,
+        "artifact_id": row["artifact_id"],
+        "escalation_class": row["escalation_class"],
+        "judgment_id": row["judgment_id"],
+        "arm": "arm-screened",
+        "stage": "screen",
+        "seat": "screen-shadow",
+        "application": row["application"],
+        "provider": "openrouter",
+        "model": "liquid/d1.3-ultra",
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "wall_latency_s": elapsed,
+        "request_sha256": req_sha,
+        "response_sha256": raw_sha,
+        "packet_sha256": pkt_sha,
+        "prompt_sha256": prompt_sha,
+        "schema_sha256": schema_sha,
+        "input_tokens": parsed["input_tokens"],
+        "output_tokens": parsed["output_tokens"],
+        "cached_tokens": 0,
+        "turns": 1,
+        "provider_cost_usd": parsed["cost_usd"],
+        "estimated_usd_at_list_rates": None,
+        "noul": parsed["noul"],
+        "screen_decision": routed["screen_decision"],
+        "routes_to_system2": routed["routes_to_system2"],
+    }
+    return rec, None
+
+
 def _call_openrouter_systemone_live(
     or_key: str,
     row: dict[str, Any],
@@ -862,6 +1113,11 @@ def _call_openrouter_systemone_live(
     protected_ids: set[str],
     forbidden_markers: list[str],
     labels_sealed_at: str,
+    repair_dir: Path | None = None,
+    repair_out: list[dict[str, Any]] | None = None,
+    host: str = OPENROUTER_HOST,
+    port: int | None = None,
+    use_tls: bool = True,
 ) -> dict[str, Any]:
     req_obj = {
         "model": "liquid/d1.3-ultra",
@@ -877,51 +1133,34 @@ def _call_openrouter_systemone_live(
     validate_systemone_request("/api/v1/systemone", req_obj)
     req_bytes = canonical_json_bytes(req_obj)
     check_openrouter_eligibility(row["artifact_id"], req_bytes, protected_ids, forbidden_markers)
-    started_at = _utc_now()
-    verify_seal_predates_screen(labels_sealed_at, [{"started_at": started_at}])
-    status, raw, elapsed = _http_json(
-        OPENROUTER_HOST,
-        None,
-        True,
-        "POST",
-        "/api/v1/systemone",
-        req_bytes,
-        {"Authorization": f"Bearer {or_key}", "Content-Type": "application/json"},
-        timeout_s=30.0,
+    req_sha = hashlib.sha256(req_bytes).hexdigest()
+    pkt_sha = hashlib.sha256(packet_text.encode("utf-8")).hexdigest()
+    prompt_sha = sha256_text(instruction)
+    schema_sha = sha256_text("systemone-noul-v1")
+
+    rec, fail_rec = _attempt_openrouter_systemone_call(
+        or_key, row, req_bytes, req_sha, pkt_sha, prompt_sha, schema_sha,
+        labels_sealed_at, host=host, port=port, use_tls=use_tls,
     )
-    ended_at = _utc_now()
-    need(status == 200, f"OpenRouter systemone HTTP {status}")
-    parsed = validate_systemone_response(raw)
-    routed = route_screen_result(parsed["noul"])
-    return {
-        "accepted": True,
-        "synthetic": False,
-        "artifact_id": row["artifact_id"],
-        "escalation_class": row["escalation_class"],
-        "judgment_id": row["judgment_id"],
-        "arm": "arm-screened",
-        "stage": "screen",
-        "seat": "screen-shadow",
-        "application": row["application"],
-        "model": "liquid/d1.3-ultra",
-        "started_at": started_at,
-        "ended_at": ended_at,
-        "wall_latency_s": elapsed,
-        "request_sha256": hashlib.sha256(req_bytes).hexdigest(),
-        "response_sha256": hashlib.sha256(raw).hexdigest(),
-        "packet_sha256": hashlib.sha256(packet_text.encode("utf-8")).hexdigest(),
-        "prompt_sha256": sha256_text(instruction),
-        "schema_sha256": sha256_text("systemone-noul-v1"),
-        "input_tokens": parsed["input_tokens"],
-        "output_tokens": parsed["output_tokens"],
-        "cached_tokens": 0,
-        "turns": 1,
-        "provider_cost_usd": parsed["cost_usd"],
-        "estimated_usd_at_list_rates": None,
-        "noul": parsed["noul"],
-        "screen_decision": routed["screen_decision"],
-        "routes_to_system2": routed["routes_to_system2"],
-    }
+    if rec is not None:
+        return rec
+    assert fail_rec is not None
+    if repair_dir is None:
+        raise EvalError(f"OpenRouter systemone failed on {row['judgment_id']}: {fail_rec['error']}")
+    _write_private(repair_dir / f"{row['judgment_id']}_screen_err_1.json", canonical_json_bytes(fail_rec))
+    if repair_out is not None:
+        repair_out.append(fail_rec)
+    rec2, fail_rec2 = _attempt_openrouter_systemone_call(
+        or_key, row, req_bytes, req_sha, pkt_sha, prompt_sha, schema_sha,
+        labels_sealed_at, host=host, port=port, use_tls=use_tls,
+    )
+    if rec2 is not None:
+        return rec2
+    assert fail_rec2 is not None
+    _write_private(repair_dir / f"{row['judgment_id']}_screen_err_2.json", canonical_json_bytes(fail_rec2))
+    if repair_out is not None:
+        repair_out.append(fail_rec2)
+    raise EvalError(f"OpenRouter systemone failed after repair retry on {row['judgment_id']}: {fail_rec2['error']}")
 
 
 def _call_openrouter_scorer_live(
@@ -1153,49 +1392,68 @@ def run_live_evaluation(
     baseline_receipts: dict[str, list[dict[str, Any]]] = {"prep": [], "system2": [], "repair": []}
     screened_receipts: dict[str, list[dict[str, Any]]] = {"prep": [], "screen": [], "system2": [], "repair": []}
 
-    def run_arm_prep(arm: str) -> list[dict[str, Any]]:
+    def run_arm_prep(arm: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         rdir = run_dir / arm / "repair"
-        def one(aid: str) -> dict[str, Any]:
+        def one(aid: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             pkt = pending_packets[aid]
             prompt = f"{PREP_PROMPT}\n\nDATA ONLY\n{canonical_json_bytes(pkt).decode('utf-8')}"
+            local_repairs: list[dict[str, Any]] = []
             rec = _call_astra_live(
                 astra_token, prompt, PREP_SCHEMA, aid, arm, "prep", "prep-extractor", app_by_art[aid],
-                canonical_sha256(pkt), sha256_text(PREP_PROMPT), astra_pricing, rate_sha, repair_dir=rdir,
+                canonical_sha256(pkt), sha256_text(PREP_PROMPT), astra_pricing, rate_sha,
+                repair_dir=rdir, repair_out=local_repairs,
             )
             _write_private(run_dir / arm / "prep" / f"{aid}.json", canonical_json_bytes(rec))
-            return rec
-        return _parallel_map(art_ids, one, workers=3)
+            return rec, local_repairs
+        res = _parallel_map(art_ids, one, workers=3)
+        return [rec for rec, _ in res], [rep for _, reps in res for rep in reps]
 
-    def run_arm_sys2(arm: str) -> list[dict[str, Any]]:
+    def run_arm_sys2(arm: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         rdir = run_dir / arm / "repair"
-        def one(aid: str) -> dict[str, Any]:
+        def one(aid: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             shown = _number_blind_packet(blind_packets[aid])
             prompt = f"{s2_instr}\n\nDATA ONLY\n{canonical_json_bytes(shown).decode('utf-8')}"
+            local_repairs: list[dict[str, Any]] = []
             rec = _call_astra_live(
                 astra_token, prompt, s2_sch, aid, arm, "system2", "system2-blind-judge", app_by_art[aid],
-                canonical_sha256(shown), sha256_text(s2_instr), astra_pricing, rate_sha, repair_dir=rdir,
+                canonical_sha256(shown), sha256_text(s2_instr), astra_pricing, rate_sha,
+                repair_dir=rdir, repair_out=local_repairs,
             )
             _write_private(run_dir / arm / "system2" / f"{aid}.json", canonical_json_bytes(rec))
-            return rec
-        return _parallel_map(art_ids, one, workers=3)
+            return rec, local_repairs
+        res = _parallel_map(art_ids, one, workers=3)
+        return [rec for rec, _ in res], [rep for _, reps in res for rep in reps]
 
-    baseline_receipts["prep"] = run_arm_prep("arm-baseline")
-    screened_receipts["prep"] = run_arm_prep("arm-screened")
-    baseline_receipts["system2"] = run_arm_sys2("arm-baseline")
-    screened_receipts["system2"] = run_arm_sys2("arm-screened")
+    b_prep, b_prep_rep = run_arm_prep("arm-baseline")
+    s_prep, s_prep_rep = run_arm_prep("arm-screened")
+    b_sys2, b_sys2_rep = run_arm_sys2("arm-baseline")
+    s_sys2, s_sys2_rep = run_arm_sys2("arm-screened")
+    baseline_receipts["prep"] = b_prep
+    baseline_receipts["system2"] = b_sys2
+    baseline_receipts["repair"].extend(b_prep_rep + b_sys2_rep)
+    screened_receipts["prep"] = s_prep
+    screened_receipts["system2"] = s_sys2
+    screened_receipts["repair"].extend(s_prep_rep + s_sys2_rep)
 
     eligible_rows = [r for r in expected["rows"] if r["privacy"] == "openrouter-eligible"]
+    or_rdir = run_dir / "arm-screened/repair"
 
-    def one_screen(row: dict[str, Any]) -> dict[str, Any]:
+    def one_screen(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         aid = row["artifact_id"]
         shown = _number_blind_packet(blind_packets[aid])
         pkt_text = canonical_json_bytes(shown).decode("utf-8")
         instr = f"Class: {row['escalation_class']}. {rules[row['escalation_class']]}"
-        rec = _call_openrouter_systemone_live(or_key, row, pkt_text, instr, protected_ids, forbidden_markers, labels["sealed_at"])
+        local_repairs: list[dict[str, Any]] = []
+        rec = _call_openrouter_systemone_live(
+            or_key, row, pkt_text, instr, protected_ids, forbidden_markers, labels["sealed_at"],
+            repair_dir=or_rdir, repair_out=local_repairs,
+        )
         _write_private(run_dir / "arm-screened/screen" / f"{row['judgment_id']}.json", canonical_json_bytes(rec))
-        return rec
+        return rec, local_repairs
 
-    screened_receipts["screen"] = _parallel_map(eligible_rows, one_screen, workers=6)
+    screen_res = _parallel_map(eligible_rows, one_screen, workers=6)
+    screened_receipts["screen"] = [rec for rec, _ in screen_res]
+    screened_receipts["repair"].extend(rep for _, reps in screen_res for rep in reps)
     screen_decisions = {rec["judgment_id"]: rec for rec in screened_receipts["screen"]}
     verify_seal_predates_screen(labels["sealed_at"], screened_receipts["screen"])
 

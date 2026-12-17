@@ -215,6 +215,7 @@ def build_independent_roster(
         "schema": 1,
         "selection_sha256": pins["pins"]["strata"],
         "archive_sha256": pins["pins"]["archive"],
+        "unit": pins["roster_unit"],
         "rules": rules,
         "rows": rows,
     }
@@ -364,7 +365,7 @@ def validate_neon_wire_request(path: str, payload: dict[str, Any], expected_path
     need(isinstance(tools, list) and len(tools) == 1 and isinstance(tools[0], dict), "Neon tools must have one entry")
     need(set(tools[0]) == {"functionDeclarations"}, "Neon tool entry must contain only functionDeclarations")
     decls = tools[0]["functionDeclarations"]
-    need(isinstance(decls, list) and [d.get("name") for d in decls if isinstance(d, dict)] == ["manage_task"], "Neon sole declaration must be manage_task")
+    need(isinstance(decls, list) and [d.get("name") if isinstance(d, dict) else None for d in decls] == ["manage_task"], "Neon sole declaration must be manage_task")
 
 
 def validate_neon_stream_result(events: list[dict[str, Any]], expected_model: str = "gemini-4-neon") -> dict[str, Any]:
@@ -931,6 +932,7 @@ def verify_matched_arms(
                     need(rec.get("synthetic") is not True, f"synthetic receipt forbidden in live mode: {arm_name}/{stage}")
                 aid = rec["artifact_id"]
                 need(aid in app_by_art, f"unknown artifact_id in {arm_name}/{stage}")
+                need(rec.get("arm") == arm_name, f"arm mismatch in {arm_name}/{stage}")
                 need(rec.get("stage") == stage, f"stage mismatch in {arm_name}/{stage}")
                 need(rec.get("application") == app_by_art[aid], f"application mismatch on {aid}")
                 rhash = rec["response_sha256"]
@@ -952,7 +954,8 @@ def verify_matched_arms(
                     need(jid not in screen_map, "duplicate screen judgment_id")
                     screen_map[jid] = rec
                 else:
-                    need(stage == "repair" and isinstance(rec.get("seat"), str) and bool(rec["seat"]), "invalid repair receipt")
+                    need(stage == "repair" and rec.get("seat") in ("prep-extractor", "system2-blind-judge", "screen-shadow"), "invalid repair receipt")
+                    if arm_name == "arm-baseline": need(rec.get("seat") != "screen-shadow", "baseline arm cannot hold OpenRouter repair receipt")
         need(set(prep_map) == set(app_by_art), f"missing prep receipts in {arm_name}")
         need(set(sys2_map) == set(app_by_art), f"missing system2 receipts in {arm_name}")
         if arm_name == "arm-baseline":
@@ -971,13 +974,24 @@ def verify_matched_arms(
             for key in ("packet_sha256", "prompt_sha256", "schema_sha256", "seat", "application"):
                 need(br[key] == sr[key], f"matched {stage} {key} mismatch on {aid}")
 
-    return {"baseline_count": 301, "screened_count": 301, "eligible_screen_count": 1782}
+    return {
+        "baseline_count": 301,
+        "screened_count": 301,
+        "eligible_screen_count": 1782,
+        "baseline_repair_count": len(baseline_receipts.get("repair", [])),
+        "screened_repair_count": len(screened_receipts.get("repair", [])),
+    }
+
+
+def _is_openrouter_receipt(rec: dict[str, Any]) -> bool:
+    return rec["stage"] == "screen" or (rec["stage"] == "repair" and rec.get("seat") == "screen-shadow")
 
 
 def _receipt_usd(rec: dict[str, Any], astra_pricing: dict[str, Any] | None = None) -> Decimal:
-    if rec["stage"] == "screen":
+    if _is_openrouter_receipt(rec):
         raw_cost = rec.get("provider_cost_usd")
-        need(raw_cost is not None and not isinstance(raw_cost, bool), "screen receipt missing exact provider_cost_usd")
+        need(raw_cost is not None and not isinstance(raw_cost, bool), "OpenRouter receipt missing exact provider_cost_usd")
+        need(rec.get("estimated_usd_at_list_rates") is None, "OpenRouter receipt must leave estimated_usd_at_list_rates null")
         return Decimal(str(raw_cost))
     need(rec.get("provider_cost_usd") is None, "subscription receipt must leave provider_cost_usd null")
     est = rec.get("estimated_usd_at_list_rates")
@@ -1006,7 +1020,7 @@ def evaluate_matched_cost(
                 usd = _receipt_usd(rec, astra_pricing)
                 by_art[rec["artifact_id"]] += usd
                 stage_totals[stage] += usd
-                if stage == "screen":
+                if _is_openrouter_receipt(rec):
                     or_screen += usd
         return by_art, dict(stage_totals), or_screen
 
@@ -1029,6 +1043,8 @@ def evaluate_matched_cost(
         "changes": len(art_ids),
         "baseline_total_usd": str(b_total),
         "screened_total_usd": str(s_total),
+        "baseline_subscription_estimated_usd": str(b_total),
+        "screened_subscription_estimated_usd": str(s_total - s_or_screen),
         "baseline_mean_usd": str(b_total / Decimal(len(art_ids))),
         "screened_mean_usd": str(s_total / Decimal(len(art_ids))),
         "exact_openrouter_screen_usd": str(s_or_screen),
@@ -1037,4 +1053,59 @@ def evaluate_matched_cost(
         "cost_increases": increases,
         "cost_stop_triggered": len(increases) > 0,
         "passed": len(increases) == 0,
+    }
+
+
+def summarize_arm_telemetry(
+    baseline_receipts: dict[str, list[dict[str, Any]]],
+    screened_receipts: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Aggregate per-arm and per-stage token counts, turns, wall_latency_s, and added deltas."""
+    def agg_arm(receipts_by_stage: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+        by_stage: dict[str, dict[str, Any]] = {}
+        tot_in = tot_out = tot_cached = tot_turns = 0
+        tot_lat = 0.0
+        for stage, recs in receipts_by_stage.items():
+            st_in = sum(int(r.get("input_tokens", 0)) for r in recs)
+            st_out = sum(int(r.get("output_tokens", 0)) for r in recs)
+            st_cached = sum(int(r.get("cached_tokens", 0)) for r in recs)
+            st_turns = sum(int(r.get("turns", 0)) for r in recs)
+            st_lat = round(sum(float(r.get("wall_latency_s", 0.0)) for r in recs), 6)
+            by_stage[stage] = {
+                "receipts": len(recs),
+                "input_tokens": st_in,
+                "output_tokens": st_out,
+                "cached_tokens": st_cached,
+                "turns": st_turns,
+                "wall_latency_s": st_lat,
+            }
+            tot_in += st_in
+            tot_out += st_out
+            tot_cached += st_cached
+            tot_turns += st_turns
+            tot_lat += st_lat
+        return {
+            "input_tokens": tot_in,
+            "output_tokens": tot_out,
+            "cached_tokens": tot_cached,
+            "turns": tot_turns,
+            "wall_latency_s": round(tot_lat, 6),
+            "by_stage": by_stage,
+        }
+
+    b_tel = agg_arm(baseline_receipts)
+    s_tel = agg_arm(screened_receipts)
+    or_recs = [r for recs in screened_receipts.values() for r in recs if _is_openrouter_receipt(r)]
+    return {
+        "arm_baseline": b_tel,
+        "arm_screened": s_tel,
+        "added_turns": s_tel["turns"] - b_tel["turns"],
+        "added_wall_latency_s": round(s_tel["wall_latency_s"] - b_tel["wall_latency_s"], 6),
+        "openrouter_screen_tokens": {
+            "input_tokens": sum(int(r.get("input_tokens", 0)) for r in or_recs),
+            "output_tokens": sum(int(r.get("output_tokens", 0)) for r in or_recs),
+            "cached_tokens": sum(int(r.get("cached_tokens", 0)) for r in or_recs),
+            "turns": sum(int(r.get("turns", 0)) for r in or_recs),
+            "wall_latency_s": round(sum(float(r.get("wall_latency_s", 0.0)) for r in or_recs), 6),
+        },
     }

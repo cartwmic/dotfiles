@@ -34,6 +34,7 @@ from eval_core import (  # noqa: E402
     read_pinned_private_bytes,
     route_screen_result,
     select_failure_control_artifacts,
+    summarize_arm_telemetry,
     verify_adjudication_provenance,
     verify_failure_controls,
     verify_matched_arms,
@@ -280,31 +281,49 @@ def _run_synthetic_pipeline_checks(ctx: dict[str, Any]) -> dict[str, Any]:
                     "artifact_id": aid, "arm": arm_name, "stage": "prep", "seat": "prep-extractor",
                     "application": app, "packet_sha256": f"p-{aid}", "prompt_sha256": "pp", "schema_sha256": "sp",
                     "response_sha256": f"resp-{arm_name}-prep-{aid}", "synthetic": True,
-                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.020000" if (override_cost and idx == 0 and arm_name == "arm-baseline") else "0.010000",
+                    "input_tokens": 100, "output_tokens": 20, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.1,
+                    "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.500000" if (override_cost and idx == 0 and arm_name == "arm-baseline") else "0.010000",
                 })
                 dst["system2"].append({
                     "artifact_id": aid, "arm": arm_name, "stage": "system2", "seat": "system2-blind-judge",
                     "application": app, "packet_sha256": f"s-{aid}", "prompt_sha256": "ps", "schema_sha256": "ss",
                     "response_sha256": f"resp-{arm_name}-s2-{aid}", "synthetic": True,
+                    "input_tokens": 200, "output_tokens": 30, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.2,
                     "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.010000",
                 })
+        b["repair"].append({
+            "artifact_id": arts[0], "arm": "arm-baseline", "stage": "repair", "seat": "prep-extractor",
+            "application": seen_arts[arts[0]], "response_sha256": "resp-b-rep-0", "synthetic": True,
+            "input_tokens": 50, "output_tokens": 10, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.05,
+            "provider_cost_usd": None, "estimated_usd_at_list_rates": "0.001000",
+        })
+        s["repair"].append({
+            "artifact_id": arts[0], "arm": "arm-screened", "stage": "repair", "seat": "screen-shadow",
+            "application": seen_arts[arts[0]], "response_sha256": "resp-s-rep-0", "synthetic": True,
+            "input_tokens": 40, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.04,
+            "provider_cost_usd": "0.000200", "estimated_usd_at_list_rates": None,
+        })
         for r in ctx["eligible_rows"]:
             s["screen"].append({
                 "artifact_id": r["artifact_id"], "judgment_id": r["judgment_id"], "arm": "arm-screened",
                 "stage": "screen", "seat": "screen-shadow", "application": r["application"],
                 "packet_sha256": "sp", "prompt_sha256": "spp", "schema_sha256": "ssp",
                 "response_sha256": f"resp-scr-{r['judgment_id']}", "synthetic": True,
+                "input_tokens": 80, "output_tokens": 0, "cached_tokens": 0, "turns": 1, "wall_latency_s": 0.02,
                 "provider_cost_usd": "0.000100", "estimated_usd_at_list_rates": None,
             })
         return b, s
 
     b_arms, s_arms = mk_arms(override_cost=True)
-    _ = verify_matched_arms(expected_rows, b_arms, s_arms, hist_prep_hashes, live_mode=False)
+    arms_res = verify_matched_arms(expected_rows, b_arms, s_arms, hist_prep_hashes, live_mode=False)
+    need(arms_res["baseline_repair_count"] == 1 and arms_res["screened_repair_count"] == 1, "synthetic repair counts mismatch")
     _expect_refusal(lambda: verify_matched_arms(expected_rows, b_arms, s_arms, hist_prep_hashes, live_mode=True), "synthetic receipt in live mode")
 
-    # Shared prep between arms refused
+    # Shared prep or repair between arms refused
     s_shared = dict(s_arms, prep=[dict(s_arms["prep"][0], response_sha256=b_arms["prep"][0]["response_sha256"])] + s_arms["prep"][1:])
     _expect_refusal(lambda: verify_matched_arms(expected_rows, b_arms, s_shared, hist_prep_hashes, live_mode=False), "shared prep receipt")
+    s_shared_rep = dict(s_arms, repair=[dict(s_arms["repair"][0], response_sha256=b_arms["repair"][0]["response_sha256"])])
+    _expect_refusal(lambda: verify_matched_arms(expected_rows, b_arms, s_shared_rep, hist_prep_hashes, live_mode=False), "shared repair receipt")
 
     # Historical 348-v4 prep reuse refused
     any_hist_hash = next(iter(hist_prep_hashes))
@@ -315,6 +334,8 @@ def _run_synthetic_pipeline_checks(ctx: dict[str, Any]) -> dict[str, Any]:
     cost_res = evaluate_matched_cost(expected_rows, b_arms, s_arms, rates)
     need(Decimal(cost_res["screened_total_usd"]) < Decimal(cost_res["baseline_total_usd"]), "expected lower aggregate total in synthetic control")
     need(cost_res["cost_stop_triggered"] is True and cost_res["passed"] is False, "single-change cost increase must trigger stop")
+    tel_res = summarize_arm_telemetry(b_arms, s_arms)
+    need(tel_res["added_turns"] == 1782 and tel_res["openrouter_screen_tokens"]["input_tokens"] > 0, "synthetic telemetry summary mismatch")
 
     return {"synthetic_pipeline_verified": True}
 
@@ -464,9 +485,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     ctrl_eval = verify_failure_controls(**live["failure_controls"])
     deletion_proof = _run_live_deletion_refusal_proof(ctx, live)
 
+    telemetry = summarize_arm_telemetry(live["baseline_receipts"], live["screened_receipts"])
+    or_screen_tok = telemetry["openrouter_screen_tokens"]
     scorer_usd = sum((Decimal(r["provider_cost_usd"]) for r in live["scorer_receipts"]), Decimal("0"))
     scorer_in = sum(r["input_tokens"] for r in live["scorer_receipts"])
     scorer_out = sum(r["output_tokens"] for r in live["scorer_receipts"])
+    screen_usd = Decimal(cost_eval["exact_openrouter_screen_usd"])
 
     _write_private(run_dir / "regression-cases.json", canonical_json_bytes(esc_eval["regression_cases"]))
 
@@ -487,11 +511,28 @@ def cmd_run(args: argparse.Namespace) -> int:
         "passed": all_passed,
         "arms": arms_eval,
         "matched_cost": cost_eval,
+        "subscription_estimated_usd_at_list_rates": {
+            "provider_cost_usd": None,
+            "arm_baseline_usd": cost_eval["baseline_subscription_estimated_usd"],
+            "arm_screened_usd": cost_eval["screened_subscription_estimated_usd"],
+        },
         "exact_openrouter_usd": {
             "screen_usd": cost_eval["exact_openrouter_screen_usd"],
+            "screen_input_tokens": or_screen_tok["input_tokens"],
+            "screen_output_tokens": or_screen_tok["output_tokens"],
+            "screen_cached_tokens": or_screen_tok["cached_tokens"],
             "benchmark_scorer_usd": str(scorer_usd),
             "benchmark_scorer_input_tokens": scorer_in,
             "benchmark_scorer_output_tokens": scorer_out,
+            "total_usd": str(screen_usd + scorer_usd),
+            "total_input_tokens": or_screen_tok["input_tokens"] + scorer_in,
+            "total_output_tokens": or_screen_tok["output_tokens"] + scorer_out,
+        },
+        "arm_telemetry": {
+            "arm_baseline": telemetry["arm_baseline"],
+            "arm_screened": telemetry["arm_screened"],
+            "added_turns": telemetry["added_turns"],
+            "added_wall_latency_s": telemetry["added_wall_latency_s"],
         },
         "historical_348_v4_prep_502": {
             "receipt_sha256": ctx["pins"]["pins"]["prep_502_receipt"],
