@@ -1,13 +1,20 @@
-"""Filesystem state and append-only JSONL log adapters for agent-check."""
+"""Filesystem state, routing loader, and append-only JSONL log adapters for agent-check."""
 from __future__ import annotations
 
 import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 from agent_check.domain.models import ALL_RULES, LEGACY_MODE_KEYS, CheckMode
+from agent_check.domain.routing import (
+    RoutingConfig,
+    default_routing_config,
+    parse_routing_config,
+    serialize_routing_config,
+    to_rollback_config,
+)
 
 
 def _default_state_dir() -> Path:
@@ -31,6 +38,65 @@ def _default_guard_log() -> Path:
         return Path(env)
     xdg = os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
     return Path(xdg) / "agent-harness/guard.jsonl"
+
+
+def default_routing_path() -> Path:
+    env = os.environ.get("AGENT_CHECK_ROUTING_FILE")
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    return Path(xdg) / "agent-harness/system1-routing.json"
+
+
+def _no_duplicate_keys(pairs: List[Tuple[str, object]]) -> dict:
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("routing: duplicate JSON key")
+    return dict(pairs)
+
+
+def _no_nonfinite(name: str) -> object:
+    raise ValueError(f"routing: non-finite JSON constant {name}")
+
+
+def load_routing_config(routing_path: Optional[Path] = None) -> RoutingConfig:
+    """Read and validate the System One routing config once per invocation."""
+    explicit_env = bool(os.environ.get("AGENT_CHECK_ROUTING_FILE"))
+    explicit = routing_path is not None or explicit_env
+    path = routing_path or default_routing_path()
+    if not path.is_file():
+        if explicit:
+            raise ValueError(f"routing file not found: {path}")
+        return default_routing_config()
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        raw = json.loads(raw_text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_nonfinite)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid routing file {path}: {exc}") from exc
+    return parse_routing_config(raw)
+
+
+def prepare_routing_rollback(routing_path: Optional[Path] = None) -> Path:
+    """Validate effective routing config and atomically write `<routing_path>.rollback` with batched roles set to batch_limit=1."""
+    path = routing_path or default_routing_path()
+    cfg = load_routing_config(routing_path=routing_path)
+    rb_cfg = to_rollback_config(cfg)
+    raw = serialize_routing_config(rb_cfg)
+    parse_routing_config(raw)
+    rollback_path = path.with_name(path.name + ".rollback")
+    rollback_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=rollback_path.parent, prefix=f".{rollback_path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(raw, indent=2) + "\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, rollback_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return rollback_path
 
 
 class FileStateAdapter:
@@ -156,6 +222,7 @@ class JsonlLogAdapter:
         returned_model: Optional[str] = None,
         returned_model_omitted: Optional[bool] = None,
         patch_encoding: Optional[dict] = None,
+        retries: Optional[int] = None,
     ) -> None:
         row = {
             "action_id": action_id,
@@ -175,7 +242,13 @@ class JsonlLogAdapter:
             "error": error,
         }
         # Only when set, so every other row stays byte for byte as it was. Never the requirement's text: only its number and score.
-        for key, val in (("requirement_index", requirement_index), ("requirement_score", requirement_score), ("kind", kind), ("returned_model", returned_model)):
+        for key, val in (
+            ("requirement_index", requirement_index),
+            ("requirement_score", requirement_score),
+            ("kind", kind),
+            ("returned_model", returned_model),
+            ("retries", retries),
+        ):
             if val is not None:
                 row[key] = val
         # The flag is written only as true: its absence means the response named no model (or the row predates this field).

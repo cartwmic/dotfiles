@@ -1,4 +1,4 @@
-"""Churn judge use case: is a plan, gap or review loop making progress? Hash and no-op checks decide first with no model; three yes/no questions decide the rest."""
+"""Churn judge use case: is a plan, gap or review loop making progress? Hash and no-op checks decide first with no model; batched yes/no questions decide the rest."""
 from __future__ import annotations
 
 import hashlib
@@ -10,16 +10,20 @@ from agent_check.domain.models import (
     CHURN_MAX_FINDING_CHARS,
     CHURN_MAX_FINDINGS,
     CHURN_MAX_ROUNDS,
-    CHURN_Q_FEWER,
-    CHURN_Q_OSCILLATE,
-    CHURN_Q_REPEAT,
     ChurnInput,
     ChurnResult,
     ChurnRound,
     CheckMode,
     validate_model,
 )
-from agent_check.usecases.engine import ClassifierPort, LogPort, scrub_secrets
+from agent_check.domain.routing import RoleRoute, default_routing_config, score_is_positive
+from agent_check.usecases.engine import (
+    BatchUsage,
+    ClassifierPort,
+    LogPort,
+    ask_batched_questions,
+    scrub_secrets,
+)
 
 
 def _norm(text: str) -> str:
@@ -93,15 +97,16 @@ def run_churn(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    route: Optional[RoleRoute] = None,
 ) -> ChurnResult:
-    """Never raises for a model failure: that is verdict "uncertain", source "error". Only a bad model name raises (ValueError).
+    """Never raises for a model failure: that is verdict "uncertain", source "error". Only a bad model/route raises (ValueError).
     `get_classifier` is called only when the model is needed, so the hash and no-op checks and `off` work with no key."""
     t0 = now_ms()
     utc = now_utc()
-    tokens_in = tokens_out = 0
-    cost = 0.0
+    usage = BatchUsage()
 
-    def record(outcome: str, error: Optional[str] = None) -> None:
+    def record(outcome: str, error: Optional[str] = None, *, with_usage: bool = False) -> None:
+        extra = usage.log_kwargs() if with_usage else {}
         log.record_action(
             action_id=new_id(),
             utc=utc,
@@ -115,40 +120,39 @@ def run_churn(
             duration_ms=now_ms() - t0,
             session=session,
             error=error,
-            input_tokens=tokens_in,
-            output_tokens=tokens_out,
-            cost_usd=round(cost, 8),
+            **extra,
         )
 
     if mode == CheckMode.OFF:
         record("skipped-off")
         return ChurnResult("uncertain", "skipped-off", "off")
     validate_model(model)
+    active_route = (route or default_routing_config().role("churn")).require_active()
     decided = _step0(data)
     if decided:
         record(decided.verdict)
         return decided
 
     text = _model_text(data)
+    specs = [active_route.question_spec(qid) for qid in ("repeat", "oscillate", "fewer")]
     try:
         classifier = get_classifier()
-
-        def ask(question: str) -> bool:
-            nonlocal tokens_in, tokens_out, cost
-            v = classifier.classify(model, question, text)
-            tokens_in += v.input_tokens
-            tokens_out += v.output_tokens
-            cost += v.cost_usd
-            return v.positive
-
-        repeat = ask(CHURN_Q_REPEAT)
-        oscillate = ask(CHURN_Q_OSCILLATE)
-        fewer = False if oscillate else ask(CHURN_Q_FEWER)  # oscillate decides churn alone
+        answers = ask_batched_questions(
+            classifier=classifier,
+            model=model,
+            specs=specs,
+            text=text,
+            batch_limit=active_route.batch_limit,
+            usage=usage,
+        )
+        repeat = score_is_positive(answers["repeat"], active_route)
+        oscillate = score_is_positive(answers["oscillate"], active_route)
+        fewer = score_is_positive(answers["fewer"], active_route)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
-        record("error", err)
+        record("error", err, with_usage=True)
         return ChurnResult("uncertain", f"classifier-error: {err}", "error")
 
     verdict, why = _decide(repeat, oscillate, fewer)
-    record(verdict)
+    record(verdict, with_usage=True)
     return ChurnResult(verdict, why, "model")

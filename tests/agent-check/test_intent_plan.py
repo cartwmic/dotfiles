@@ -30,10 +30,16 @@ class FakeMany:
         self.score_of, self.fail_on, self.calls = score_of, fail_on, []
 
     def classify_many(self, model, questions, text):
-        self.calls.append((list(questions), text))
+        instrs = [q.instructions if hasattr(q, "instructions") else q for q in questions]
+        self.calls.append((instrs, text))
         if self.fail_on == len(self.calls):
             raise RuntimeError("boom")
-        return ManyVerdict(tuple(self.score_of(q) for q in questions), model, 100, 0, 0.001)
+        ans = []
+        for i, q in enumerate(questions):
+            qid = q.id if hasattr(q, "id") else f"q{i + 1}"
+            ins = q.instructions if hasattr(q, "instructions") else q
+            ans.append((qid, self.score_of(ins)))
+        return ManyVerdict(tuple(s for _, s in ans), model, 100, 0, 0.001, answers=tuple(ans))
 
 
 def lines(n):
@@ -133,15 +139,15 @@ class NamingTests(unittest.TestCase):
 
 class ClassifyManyArgumentTests(unittest.TestCase):
     def test_zero_and_more_than_sixteen_questions_are_refused_before_any_request(self):
-        adapter = OpenRouterDecisionAdapter(api_key="k", api_base="http://127.0.0.1:1/never")
+        adapter = OpenRouterDecisionAdapter(api_key="sk-or-v1-test-k", api_base="http://127.0.0.1:1/api/v1/systemone", allow_loopback=True)
         for n in (0, 17):
             with self.assertRaises(ValueError):
-                adapter.classify_many("liquid/d1.3-ultra", ["q"] * n, "text")
+                adapter.classify_many("liquid/d1.3-ultra-20261130", ["q"] * n, "text")
 
 
 class EngineKindArgumentTests(unittest.TestCase):
     def test_unknown_kinds_are_value_errors(self):
-        common = dict(model="liquid/d1.3-ultra", classifier=None, state=None, log=None, now_utc=lambda: "", now_ms=lambda: 0, new_id=lambda: "x")
+        common = dict(model="liquid/d1.3-ultra-20261130", classifier=None, state=None, log=None, now_utc=lambda: "", now_ms=lambda: 0, new_id=lambda: "x")
         with self.assertRaises(ValueError):
             run_intent_check(owner_messages="o", asks_text="a", diff_stat="d", session=None, turn_key="k", kind="draft", **common)
         with self.assertRaises(ValueError):

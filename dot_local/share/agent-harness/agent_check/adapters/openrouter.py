@@ -4,6 +4,7 @@ from __future__ import annotations
 import email.utils
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -11,12 +12,20 @@ import ssl
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from agent_check.domain.models import DecisionVerdict, ManyVerdict, validate_model
+from agent_check.domain.models import (
+    DEFAULT_CRITERIA_FALSE,
+    DEFAULT_CRITERIA_TRUE,
+    DecisionVerdict,
+    ManyVerdict,
+    QuestionSpec,
+    validate_model,
+)
 from agent_check.usecases.engine import scrub_secrets
 
 
@@ -33,17 +42,54 @@ ATTEMPT_MIN_REMAINING_S = 0.05
 MAX_MANY_QUESTIONS = 16
 DEFAULT_OP_REF = "op://developer/OpenRouter key - eval-system-one/credential"
 INPUT_USD_PER_M = {
-    "liquid/d1.3-ultra": 0.042,
-    "nace-ai/drex-max": 0.05,
-    "nace-ai/drex-max-v2": 0.06,
-    "baseten/elephant-1": 0.05,
+    "liquid/d1.3-ultra-20261130": 0.042,
+    "nace-ai/drex-max-20261016": 0.05,
+    "nace-ai/drex-max-v2-20261214": 0.06,
+    "baseten/elephant-1-20261021": 0.05,
 }
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_TEST_KEY_PREFIXES = ("sk-or-v1-test-", "test-")
 
 
 class TransientError(RuntimeError):
     """A failure that a second try can fix: a read or connect timeout, a dropped connection, a TLS fault or an HTTP 5xx.
 
     It is a RuntimeError, so every caller that catches RuntimeError still does. A 4xx, bad JSON and a bad response shape are plain RuntimeErrors."""
+
+
+class ResponseValidationError(RuntimeError):
+    """Permanent error raised on missing/mismatched model identity, malformed answers, bad scores, or rejected redirects."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returned_model: Optional[str] = None,
+        returned_model_omitted: bool = False,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float = 0.0,
+        retries: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.returned_model = returned_model
+        self.returned_model_omitted = returned_model_omitted
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cost_usd = cost_usd
+        self.retries = retries
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP redirects rather than following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise ResponseValidationError(f"openrouter HTTP {code} redirect rejected")
 
 
 # Transient by exception TYPE (isinstance, never the message): a timeout, any connection error (reset, refused, aborted, remote disconnect),
@@ -101,6 +147,43 @@ def _safe_model_id(value: object) -> Optional[str]:
     if _LONG_DIGITS.search(value) or _LONG_HEX.search(value) or _ACCOUNT_SEGMENT.search(value):
         return None
     return value
+
+
+def is_test_api_key(key: str) -> bool:
+    """True only for explicitly designated fake/test API keys."""
+    return isinstance(key, str) and key.startswith(_TEST_KEY_PREFIXES) and len(key) > len(min(_TEST_KEY_PREFIXES, key=len))
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment or parsed.path != "/api/v1/systemone":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is not None and 1 <= port <= 65535
+
+
+def validate_api_base(api_base: str, *, allow_loopback: Optional[bool] = None) -> str:
+    """Pin System One endpoint to exact https://openrouter.ai/api/v1/systemone (or loopback in explicit test mode)."""
+    if not isinstance(api_base, str) or not api_base or any(ch.isspace() for ch in api_base):
+        raise ValueError("unapproved System One endpoint")
+    normalized = api_base.rstrip("/")
+    if normalized == DEFAULT_API_BASE:
+        return normalized
+    loopback_enabled = (os.environ.get("AGENT_CHECK_ALLOW_TEST_LOOPBACK") == "1") if allow_loopback is None else bool(allow_loopback)
+    if loopback_enabled and _is_loopback_url(normalized):
+        return normalized
+    raise ValueError(f"unapproved System One endpoint {api_base!r}; only {DEFAULT_API_BASE} is allowed")
 
 
 def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
@@ -208,17 +291,17 @@ def classify_error(exc: BaseException) -> RuntimeError:
     return RuntimeError(msg)
 
 
-def _resolve_api_key() -> str:
+def _resolve_api_key(*, is_loopback: bool = False) -> str:
     env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if env_key:
         return env_key
     if os.environ.get("AGENT_CHECK_DISABLE_OP") == "1":
         return ""
+    explicit_helper = os.environ.get("AGENT_CHECK_OP_HELPER")
+    if is_loopback and not explicit_helper:
+        return ""
     helper = Path(
-        os.environ.get(
-            "AGENT_CHECK_OP_HELPER",
-            str(Path.home() / ".local/user_scripts/op_read_cached.sh"),
-        )
+        explicit_helper or str(Path.home() / ".local/user_scripts/op_read_cached.sh")
     )
     if not helper.is_file() or not os.access(helper, os.X_OK):
         return ""
@@ -238,6 +321,15 @@ def _resolve_api_key() -> str:
     return ""
 
 
+def _safe_nonneg_int(val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    num = float(val)
+    if not math.isfinite(num) or num < 0:
+        return 0
+    return int(num)
+
+
 class OpenRouterDecisionAdapter:
     def __init__(
         self,
@@ -245,17 +337,36 @@ class OpenRouterDecisionAdapter:
         api_key: str | None = None,
         api_base: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        allow_loopback: Optional[bool] = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else _resolve_api_key()
-        self.api_base = (api_base or os.environ.get("OPENROUTER_API_BASE") or DEFAULT_API_BASE).rstrip("/")
+        raw_base = api_base if api_base is not None else (os.environ.get("OPENROUTER_API_BASE") or DEFAULT_API_BASE)
+        self.api_base = raw_base.rstrip("/")
+        self._allow_loopback = allow_loopback
         self.timeout_s = timeout_s
+        if api_key is None:
+            validated = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
+            loopback = _is_loopback_url(validated)
+            resolved = _resolve_api_key(is_loopback=loopback)
+            if loopback and resolved and not is_test_api_key(resolved):
+                raise ValueError("loopback endpoint requires a test API key")
+            self.api_key = resolved
+        else:
+            self.api_key = api_key
 
-    def _post(self, model: str, questions: Dict[str, str], text: str, timeout_s: Optional[float]) -> Tuple[dict, int, int, float, Optional[str]]:
-        """One System One request with the given questions (key -> instructions). Returns the answers, input and output tokens, the cost in USD, and
-        the model name the response gave (None when it gave none, RETURNED_MODEL_OMITTED when the name failed _safe_model_id). Logged only."""
+    def _post(
+        self,
+        model: str,
+        questions: Dict[str, QuestionSpec],
+        text: str,
+        timeout_s: Optional[float],
+    ) -> Tuple[Dict[str, float], int, int, float, Optional[str]]:
+        """One System One request with strict endpoint, credential, redirect, model identity, and score validation."""
         validate_model(model)
+        endpoint = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
         if not self.api_key:
             raise RuntimeError("missing OPENROUTER_API_KEY")
+        if _is_loopback_url(endpoint) and not is_test_api_key(self.api_key):
+            raise ValueError("loopback endpoint requires a test API key")
 
         payload = json.dumps(
             {
@@ -264,19 +375,19 @@ class OpenRouterDecisionAdapter:
                 "questions": {
                     key: {
                         "type": "noul",
-                        "instructions": instructions,
+                        "instructions": spec.instructions,
                         "criteria": {
-                            "true": "yes, the condition holds",
-                            "false": "no, the condition does not hold",
+                            "true": spec.criteria_true,
+                            "false": spec.criteria_false,
                         },
                     }
-                    for key, instructions in questions.items()
+                    for key, spec in questions.items()
                 },
             }
         ).encode("utf-8")
 
         req = urllib.request.Request(
-            self.api_base,
+            endpoint,
             data=payload,
             headers={
                 "Content-Type": "application/json",
@@ -284,64 +395,137 @@ class OpenRouterDecisionAdapter:
             },
             method="POST",
         )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s if timeout_s is None else timeout_s) as resp:
+            with opener.open(req, timeout=self.timeout_s if timeout_s is None else timeout_s) as resp:
                 raw = resp.read().decode("utf-8")
+        except ResponseValidationError:
+            raise
         except Exception as exc:
             raise classify_error(exc) from exc
 
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("openrouter returned invalid JSON") from exc
+            data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ResponseValidationError("openrouter returned invalid JSON") from exc
 
-        usage = data.get("usage") if isinstance(data, dict) and isinstance(data.get("usage"), dict) else {}
-        in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-        out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        if not isinstance(data, dict):
+            raise ResponseValidationError("openrouter response must be a JSON object")
+
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_nonneg_int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        out_tok = _safe_nonneg_int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
         raw_cost = usage.get("cost")
-        if isinstance(raw_cost, (int, float)):
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and math.isfinite(float(raw_cost)) and float(raw_cost) >= 0.0:
             cost_usd = float(raw_cost)
         else:
             cost_usd = round((in_tok / 1_000_000.0) * INPUT_USD_PER_M.get(model, 0.05), 8)
 
-        # OpenRouter TypeSafe System One schema: {answers: {q1: {type: "noul", noul: 0.95}}}
-        answers = data.get("answers") if isinstance(data, dict) else None
-        # The model that actually answered, as the response names it. Logged only: it never changes the verdict, a retry or a refusal.
-        raw_model = data.get("model") if isinstance(data, dict) else None
-        returned_model = (_safe_model_id(raw_model) or RETURNED_MODEL_OMITTED) if isinstance(raw_model, str) and raw_model else None
-        return (answers if isinstance(answers, dict) else {}), in_tok, out_tok, cost_usd, returned_model
+        raw_model = data.get("model")
+        if isinstance(raw_model, str) and raw_model:
+            safe_model = _safe_model_id(raw_model)
+            returned_model: Optional[str] = safe_model if safe_model is not None else RETURNED_MODEL_OMITTED
+            returned_omitted = safe_model is None
+        else:
+            returned_model = None
+            returned_omitted = False
 
-    def classify(self, model: str, question: str, text: str, timeout_s: Optional[float] = None) -> DecisionVerdict:
-        answers, in_tok, out_tok, cost_usd, returned_model = self._post(model, {"q1": question}, text, timeout_s)
-        if isinstance(answers.get("q1"), dict):
-            ans = answers["q1"]
-            if isinstance(ans.get("noul"), (int, float)):
-                prob = float(ans["noul"])
-                return DecisionVerdict(
-                    positive=prob >= 0.5,
-                    confidence=prob,
-                    model=model,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cost_usd=cost_usd,
-                    returned_model=returned_model,
-                )
+        def fail(message: str) -> ResponseValidationError:
+            return ResponseValidationError(
+                message,
+                returned_model=returned_model,
+                returned_model_omitted=returned_omitted,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_usd=cost_usd,
+            )
 
-        raise RuntimeError("unrecognized System One response shape (expected answers.q1.noul)")
+        if not isinstance(raw_model, str) or not raw_model:
+            raise fail("missing model identity in System One response")
+        if raw_model != model:
+            shown = returned_model if returned_model else "[omitted]"
+            raise fail(f"model identity mismatch: requested {model!r}, returned {shown!r}")
 
-    def classify_many(self, model: str, questions: Sequence[str], text: str, timeout_s: Optional[float] = None) -> ManyVerdict:
-        """One request carrying 1 to MAX_MANY_QUESTIONS yes/no questions about the same text; the probabilities come back in the order asked."""
+        answers = data.get("answers")
+        if not isinstance(answers, dict):
+            raise fail("unrecognized System One response shape (expected answers object)")
+        expected_keys = set(questions.keys())
+        actual_keys = set(answers.keys())
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            extra = sorted(actual_keys - expected_keys)
+            raise fail(f"answer key mismatch (missing={missing}, extra={extra})")
+
+        parsed: Dict[str, float] = {}
+        for key in questions:
+            ans = answers[key]
+            if not isinstance(ans, dict):
+                raise fail(f"unrecognized System One response shape (expected answers.{key} object)")
+            raw_noul = ans.get("noul")
+            if isinstance(raw_noul, bool) or not isinstance(raw_noul, (int, float)):
+                raise fail(f"invalid noul score for {key}: expected number")
+            prob = float(raw_noul)
+            if not math.isfinite(prob) or prob < 0.0 or prob > 1.0:
+                raise fail(f"out-of-range noul score for {key}: {prob!r}")
+            parsed[key] = prob
+
+        return parsed, in_tok, out_tok, cost_usd, returned_model
+
+    def classify(
+        self,
+        model: str,
+        question: Union[str, QuestionSpec],
+        text: str,
+        timeout_s: Optional[float] = None,
+        *,
+        criteria: Optional[Tuple[str, str]] = None,
+        question_id: str = "q1",
+    ) -> DecisionVerdict:
+        if isinstance(question, QuestionSpec):
+            spec = question
+        else:
+            c_true, c_false = criteria if criteria is not None else (DEFAULT_CRITERIA_TRUE, DEFAULT_CRITERIA_FALSE)
+            spec = QuestionSpec(id=question_id, instructions=question, criteria_true=c_true, criteria_false=c_false)
+        parsed, in_tok, out_tok, cost_usd, returned_model = self._post(model, {spec.id: spec}, text, timeout_s)
+        prob = parsed[spec.id]
+        return DecisionVerdict(
+            positive=prob >= 0.5,
+            confidence=prob,
+            model=model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=cost_usd,
+            returned_model=returned_model,
+        )
+
+    def classify_many(
+        self,
+        model: str,
+        questions: Sequence[Union[str, QuestionSpec]],
+        text: str,
+        timeout_s: Optional[float] = None,
+    ) -> ManyVerdict:
+        """One request carrying 1 to MAX_MANY_QUESTIONS yes/no questions about the same text; answers are keyed by question ID."""
         if not 1 <= len(questions) <= MAX_MANY_QUESTIONS:
             raise ValueError(f"classify_many takes 1 to {MAX_MANY_QUESTIONS} questions (got {len(questions)})")
-        keyed = {f"q{i + 1}": q for i, q in enumerate(questions)}
-        answers, in_tok, out_tok, cost_usd, _returned_model = self._post(model, keyed, text, timeout_s)
-        scores: List[float] = []
-        for key in keyed:
-            ans = answers.get(key)
-            if not (isinstance(ans, dict) and isinstance(ans.get("noul"), (int, float)) and not isinstance(ans.get("noul"), bool)):
-                raise RuntimeError(f"unrecognized System One response shape (expected answers.{key}.noul)")
-            scores.append(float(ans["noul"]))
-        return ManyVerdict(tuple(scores), model, in_tok, out_tok, cost_usd)
+        keyed: Dict[str, QuestionSpec] = {}
+        for i, q in enumerate(questions):
+            spec = q if isinstance(q, QuestionSpec) else QuestionSpec(id=f"q{i + 1}", instructions=q)
+            if spec.id in keyed:
+                raise ValueError(f"duplicate question id {spec.id!r}")
+            keyed[spec.id] = spec
+        parsed, in_tok, out_tok, cost_usd, returned_model = self._post(model, keyed, text, timeout_s)
+        ordered_answers = tuple((qid, parsed[qid]) for qid in keyed)
+        scores = tuple(score for _, score in ordered_answers)
+        return ManyVerdict(
+            scores=scores,
+            model=model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=cost_usd,
+            answers=ordered_answers,
+            returned_model=returned_model,
+        )
 
 
 class RetryingClassifier:
@@ -368,17 +552,53 @@ class RetryingClassifier:
         self.started_at = started_at
         self.retries = retries
         self.clock = clock
+        self.last_retries = 0
 
-    def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
+    def _run(self, fn: Callable[[float], object]) -> object:
         end = (self.started_at if self.started_at is not None else self.clock()) + self.deadline_s
         failures = 0
+        self.last_retries = 0
         while True:
             remaining = end - self.clock()
             if remaining <= ATTEMPT_MIN_REMAINING_S:
-                raise RuntimeError("deadline exhausted")
+                self.last_retries = failures
+                err = RuntimeError("deadline exhausted")
+                err.retries = failures  # type: ignore[attr-defined]
+                raise err
             try:
-                return self.inner.classify(model, question, text, timeout_s=min(self.timeout_s, remaining))
-            except TransientError:
+                res = fn(min(self.timeout_s, remaining))
+                self.last_retries = failures
+                return res
+            except TransientError as exc:
                 failures += 1
                 if failures > self.retries or end - self.clock() <= RETRY_MIN_REMAINING_S:
+                    retries_done = failures - 1
+                    self.last_retries = retries_done
+                    try:
+                        exc.retries = retries_done  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
                     raise
+            except Exception as exc:
+                self.last_retries = failures
+                try:
+                    exc.retries = failures  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+                raise
+
+    def classify(
+        self,
+        model: str,
+        question: Union[str, QuestionSpec],
+        text: str,
+    ) -> DecisionVerdict:
+        return self._run(lambda t: self.inner.classify(model, question, text, timeout_s=t))  # type: ignore[return-value]
+
+    def classify_many(
+        self,
+        model: str,
+        questions: Sequence[Union[str, QuestionSpec]],
+        text: str,
+    ) -> ManyVerdict:
+        return self._run(lambda t: self.inner.classify_many(model, questions, text, timeout_s=t))  # type: ignore[return-value]

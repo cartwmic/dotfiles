@@ -30,6 +30,7 @@ from agent_check.domain.models import (  # noqa: E402
     CHURN_VERDICTS,
     TOGGLEABLE_JUDGES,
     DecisionVerdict,
+    ManyVerdict,
 )
 
 OFF_LINE = '{"verdict":"uncertain","summary":"skipped-off","source":"off"}'
@@ -44,18 +45,39 @@ def payload(*rounds, kind="review"):
 
 
 class FakeClassifier:
-    """Answers by question: `answers` maps repeat/oscillate/fewer to a bool; an Exception value is raised."""
+    """Answers by question ID or instruction: `answers` maps repeat/oscillate/fewer to a bool; an Exception value is raised."""
 
     def __init__(self, repeat=False, oscillate=False, fewer=False):
-        self.answers = {CHURN_Q_REPEAT: repeat, CHURN_Q_OSCILLATE: oscillate, CHURN_Q_FEWER: fewer}
+        self.answers = {
+            "repeat": repeat,
+            "oscillate": oscillate,
+            "fewer": fewer,
+            CHURN_Q_REPEAT: repeat,
+            CHURN_Q_OSCILLATE: oscillate,
+            CHURN_Q_FEWER: fewer,
+        }
         self.calls = []
 
     def classify(self, model, question, text):
-        self.calls.append((model, question, text))
-        ans = self.answers[question]
+        instr = question.instructions if hasattr(question, "instructions") else question
+        qid = question.id if hasattr(question, "id") else instr
+        self.calls.append((model, instr, text))
+        ans = self.answers[qid if qid in self.answers else instr]
         if isinstance(ans, Exception):
             raise ans
-        return DecisionVerdict(positive=ans, confidence=0.9, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
+        return DecisionVerdict(positive=ans, confidence=0.9 if ans else 0.1, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001, returned_model=model)
+
+    def classify_many(self, model, questions, text):
+        self.calls.append((model, [q.id if hasattr(q, "id") else q for q in questions], text))
+        ans = []
+        for i, q in enumerate(questions):
+            qid = q.id if hasattr(q, "id") else f"q{i + 1}"
+            instr = q.instructions if hasattr(q, "instructions") else q
+            val = self.answers[qid if qid in self.answers else instr]
+            if isinstance(val, Exception):
+                raise val
+            ans.append((qid, 0.9 if val else 0.1))
+        return ManyVerdict(tuple(s for _, s in ans), model, 100, 0, 0.001, answers=tuple(ans), returned_model=model)
 
     @property
     def questions(self):
@@ -66,10 +88,14 @@ class ChurnCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        routing_file = self.root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         env = {
             "AGENT_OPS_STATE_DIR": str(self.root / "state"),
             "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
             "T3CODE_THREAD_ID": "thread-churn-1",
         }
         patcher = mock.patch.dict(os.environ, env)
@@ -114,7 +140,7 @@ class ChurnCliTests(unittest.TestCase):
             (False, False, True, "progress", 3),
             (False, False, False, "uncertain", 3),
         ]
-        for repeat, osc, fewer, verdict, asked in table:
+        for repeat, osc, fewer, verdict, _asked in table:
             with self.subTest(repeat=repeat, oscillate=osc, fewer=fewer):
                 fake = FakeClassifier(repeat, osc, fewer)
                 code, out, _, built = self.churn(data, fake)
@@ -122,15 +148,15 @@ class ChurnCliTests(unittest.TestCase):
                 self.assertEqual((out["verdict"], out["source"]), (verdict, "model"))
                 self.assertIn(out["verdict"], CHURN_VERDICTS)
                 self.assertTrue(out["summary"])
-                self.assertEqual(len(fake.calls), asked)
-                self.assertEqual(fake.questions, [CHURN_Q_REPEAT, CHURN_Q_OSCILLATE, CHURN_Q_FEWER][:asked])
+                self.assertEqual(len(fake.calls), 1)
+                self.assertEqual(fake.questions, [["repeat", "oscillate", "fewer"]])
                 self.assertEqual(len(built), 1)
 
     def test_default_model_and_timeout_reach_the_adapter_and_the_questions(self):
         fake = FakeClassifier()
         _, _, _, built = self.churn(payload(rnd(1, ["a"]), rnd(2, ["b"])), fake, "--timeout", "3")
         self.assertEqual(built, [{"timeout_s": 3.0}])
-        self.assertEqual({m for m, _, _ in fake.calls}, {"liquid/d1.3-ultra"})
+        self.assertEqual({m for m, _, _ in fake.calls}, {"liquid/d1.3-ultra-20261130"})
 
     # --- step 0 --------------------------------------------------------------------------------------------------------------------------------------
 
@@ -167,7 +193,8 @@ class ChurnCliTests(unittest.TestCase):
         fake = FakeClassifier(fewer=True)
         _, out, _, _ = self.churn(payload(rnd(1, []), rnd(2, [], "")), fake)
         self.assertEqual(out["source"], "model")
-        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.questions, [["repeat", "oscillate", "fewer"]])
 
     # --- errors --------------------------------------------------------------------------------------------------------------------------------------
 
@@ -199,6 +226,9 @@ class ChurnCliTests(unittest.TestCase):
     def test_missing_answer_is_uncertain(self):
         class Empty:
             def classify(self, model, question, text):
+                return None
+
+            def classify_many(self, model, questions, text):
                 return None
 
         _, out, _, _ = self.churn(payload(rnd(1, ["a"]), rnd(2, ["b"])), Empty())
@@ -244,7 +274,7 @@ class ChurnCliTests(unittest.TestCase):
         self.churn(payload(rnd(1, ["a"]), rnd(2, ["a"])), FakeClassifier())
         model_row, hash_row = self.rows()
         self.assertEqual((model_row["action"], model_row["rule"], model_row["outcome"], model_row["playbook_id"]), ("churn", "churn-judge", "progress", ""))
-        self.assertEqual((model_row["model"], model_row["input_tokens"], model_row["cost_usd"], model_row["session"]), ("liquid/d1.3-ultra", 300, 0.003, "thread-churn-1"))
+        self.assertEqual((model_row["model"], model_row["input_tokens"], model_row["cost_usd"], model_row["session"]), ("liquid/d1.3-ultra-20261130", 100, 0.001, "thread-churn-1"))
         self.assertEqual((hash_row["outcome"], hash_row["input_tokens"], hash_row["cost_usd"]), ("churn", 0, 0.0))
         raw = (self.root / "state/agent-check.jsonl").read_text()
         self.assertNotIn('"a"', raw)
@@ -357,12 +387,16 @@ class ChurnBinaryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
+        routing_file = root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
         self.env.update(
             AGENT_OPS_STATE_DIR=str(root / "state"),
             AGENT_OPS_LOG=str(root / "state/agent-check.jsonl"),
             AGENT_HARNESS_GUARD_LOG=str(root / "state/guard.jsonl"),
             AGENT_CHECK_DISABLE_OP="1",
+            AGENT_CHECK_ALLOW_TEST_LOOPBACK="1",
+            AGENT_CHECK_ROUTING_FILE=str(routing_file),
             OPENROUTER_API_BASE="http://127.0.0.1:9/api/v1/systemone",
         )
 

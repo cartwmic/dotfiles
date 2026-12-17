@@ -112,9 +112,13 @@ class FourHarnessParity(unittest.TestCase):
         shutil.copy(HOOKS / "executable_antigravity_agent_check.py", hooks / "antigravity_agent_check.py")
         shutil.copy(HOOKS / "executable_cursor_agent_check.py", hooks / "cursor_agent_check.py")
         self.state = self.tmp / "state"
+        routing_file = self.tmp / "system1-routing.json"
+        shutil.copy(ROOT / "dot_config/private_agent-harness/create_system1-routing.json", routing_file)
         self.env = {**os.environ, "HOME": str(self.home), "AGENT_OPS_STATE_DIR": str(self.state), "AGENT_OPS_LOG": str(self.state / "agent-check.jsonl"),
-                    "AGENT_HARNESS_GUARD_LOG": str(self.state / "guard.jsonl"), "OPENROUTER_API_KEY": "sk-or-v1-parity-test-key-12345",
+                    "AGENT_HARNESS_GUARD_LOG": str(self.state / "guard.jsonl"), "OPENROUTER_API_KEY": "sk-or-v1-test-parity-key-12345",
                     "OPENROUTER_API_BASE": "http://127.0.0.1:%d/api/v1/systemone" % self.server.server_address[1],
+                    "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
+                    "AGENT_CHECK_ROUTING_FILE": str(routing_file),
                     "CURSOR_AGENT_CHECK_WAIT_S": "3"}
         for key in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "AGENT_CHECK_BIN", "XDG_STATE_HOME", "AGENT_CHECK_DISABLE_OP"):
             self.env.pop(key, None)

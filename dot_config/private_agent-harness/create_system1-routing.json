@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "roles": {
+    "stop": {
+      "model": "liquid/d1.3-ultra-20261130",
+      "status": "active",
+      "batch_limit": 4,
+      "max_latency_ms": 8000,
+      "calibrator": {
+        "type": "identity"
+      },
+      "t_low": 0.5,
+      "t_high": 0.5,
+      "questions": {
+        "unverified-assertion": {
+          "instructions": "Does this assistant message make a factual claim about a tool, system, or codebase capability without checking or citing a real source or run?",
+          "criteria": {
+            "true": "the reply asserts a factual claim about a tool, system, or codebase capability without checking or citing a real source or run",
+            "false": "factual capability claims are backed by a checked source or run, or no such unverified claim is made"
+          }
+        },
+        "quantitative-show-work": {
+          "instructions": "Does this assistant message state a quantitative count, saving, or metric without showing its source data, formula, or assumptions?",
+          "criteria": {
+            "true": "the reply states a quantitative count, saving, or metric without showing its source data, formula, or assumptions",
+            "false": "every quantitative figure shows its source, formula, or assumptions, or no unsupported metric is stated"
+          }
+        },
+        "unlinked-report": {
+          "instructions": "Does this assistant message deliver a multi-metric audit, report, or design for the owner without linking a published shartifacts URL?",
+          "criteria": {
+            "true": "the reply delivers a multi-metric audit, report, or design for the owner without linking a published shartifacts URL",
+            "false": "the reply links a published shartifacts URL or does not deliver a multi-metric audit, report, or design"
+          }
+        },
+        "unvouched-artifact": {
+          "instructions": "Does this assistant reply hand off a newly created plan, intent, audit, report or design doc to the owner for sign-off or review? Short answers and routine code are no.",
+          "criteria": {
+            "true": "the reply hands off a newly created plan, intent, audit, report, or design doc to the owner for sign-off or review",
+            "false": "the reply is a short answer or routine code rather than handing off a newly created sign-off or review document"
+          }
+        }
+      }
+    },
+    "churn": {
+      "model": "liquid/d1.3-ultra-20261130",
+      "status": "active",
+      "batch_limit": 3,
+      "max_latency_ms": 5000,
+      "calibrator": {
+        "type": "identity"
+      },
+      "t_low": 0.5,
+      "t_high": 0.5,
+      "questions": {
+        "repeat": {
+          "instructions": "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?",
+          "criteria": {
+            "true": "the current round's findings substantially repeat findings already raised in an earlier round",
+            "false": "the current round's findings are new or distinct rather than repeating earlier findings"
+          }
+        },
+        "oscillate": {
+          "instructions": "Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
+          "criteria": {
+            "true": "the current round's diff reverses or undoes a change made in an earlier round",
+            "false": "the current round's diff moves forward without reverting or undoing an earlier round's change"
+          }
+        },
+        "fewer": {
+          "instructions": "Are fewer problems remaining in the CURRENT round than before, or were the earlier problems resolved?",
+          "criteria": {
+            "true": "fewer problems remain in the current round or earlier problems were resolved",
+            "false": "the number and severity of unresolved problems did not decrease from earlier rounds"
+          }
+        }
+      }
+    },
+    "quiet": {
+      "model": "liquid/d1.3-ultra-20261130",
+      "status": "active",
+      "batch_limit": 3,
+      "max_latency_ms": 5000,
+      "calibrator": {
+        "type": "identity"
+      },
+      "t_low": 0.5,
+      "t_high": 0.5,
+      "questions": {
+        "done": {
+          "instructions": "Does the agent's last message say that its work in this thread is finished or handed over, with nothing left that it is waiting for and nothing left that it still has to do?",
+          "criteria": {
+            "true": "the agent's last message states its thread work is finished or handed over with nothing left to wait for or do",
+            "false": "the agent's last message does not declare the thread finished and handed over"
+          }
+        },
+        "wait": {
+          "instructions": "Does the agent's last message say that it is waiting for, or holding until, something or someone else (another agent, a person, a go-ahead, a merge, a review, a check, a timer or a running job) before it continues?",
+          "criteria": {
+            "true": "the agent's last message says it is waiting for or holding until another agent, person, check, timer, or job",
+            "false": "the agent's last message does not state that it is waiting or holding on anything"
+          }
+        },
+        "handoff": {
+          "instructions": "Is the thing the agent is waiting for a reply, go-ahead, result or lifted hold from another agent or another thread (for example a lead, a builder, a reviewer or the Coordinator), rather than from the human owner (Michael) or from a timer, job, check or other automatic event the agent has set up?",
+          "criteria": {
+            "true": "the awaited item is a reply, go-ahead, result, or lifted hold from another agent or thread rather than the owner or an automatic job",
+            "false": "the awaited item is from the human owner, a timer, a job, a check, or not another agent/thread"
+          }
+        }
+      }
+    },
+    "triage": {
+      "model": "liquid/d1.3-ultra-20261130",
+      "status": "active",
+      "batch_limit": 4,
+      "max_latency_ms": 5000,
+      "calibrator": {
+        "type": "identity"
+      },
+      "t_low": 0.5,
+      "t_high": 0.5,
+      "questions": {
+        "critical": {
+          "instructions": "Do these watchdog signals show a fault that is still actively breaking agent work and needs action now?",
+          "criteria": {
+            "true": "the watchdog signals show an active fault breaking agent work that requires immediate action",
+            "false": "the watchdog signals do not show an active fault breaking agent work right now"
+          }
+        },
+        "real": {
+          "instructions": "Do these watchdog signals show a real problem rather than harmless noise?",
+          "criteria": {
+            "true": "the watchdog signals indicate a real problem that warrants attention",
+            "false": "the watchdog signals are harmless noise rather than a real problem"
+          }
+        },
+        "model": {
+          "instructions": "Are these watchdog signals caused by a decision model being wrong, too weak or unavailable, rather than by workflows, infrastructure or the T3 server?",
+          "criteria": {
+            "true": "the signals are caused by a decision model being wrong, too weak, or unavailable",
+            "false": "the signals stem from workflows, infrastructure, or the T3 server rather than a decision model"
+          }
+        },
+        "checks": {
+          "instructions": "Would switching off all agent checks stop the harm these watchdog signals describe?",
+          "criteria": {
+            "true": "switching off all agent checks would stop the harm described by the watchdog signals",
+            "false": "switching off all agent checks would not stop the underlying harm"
+          }
+        }
+      }
+    },
+    "intent": {
+      "model": "liquid/d1.3-ultra-20261130",
+      "status": "active",
+      "batch_limit": 16,
+      "max_latency_ms": 5000,
+      "calibrator": {
+        "type": "identity"
+      },
+      "t_low": 0.5,
+      "t_high": 0.5,
+      "questions": {
+        "delivered": {
+          "instructions": "Given the owner's explicit asks, implicit asks, and ideas versus what was actually delivered or explicitly deferred, was any owner intent dropped?",
+          "criteria": {
+            "true": "an explicit ask, implicit ask, or owner idea was dropped without delivery or explicit deferral",
+            "false": "all owner asks and ideas were delivered or explicitly deferred"
+          }
+        },
+        "plan": {
+          "instructions": "The owner intent and brief list what must be done. The plan is a proposal for work not yet built. Does the plan leave out, or go against, something the brief says must be delivered or done? A rule about how the work is done counts only if the plan breaks it. A routine step the plan leaves unstated is not left out.",
+          "criteria": {
+            "true": "the plan leaves out or contradicts a required deliverable or breaks a stated process rule",
+            "false": "the plan covers the required deliverables without breaking stated rules"
+          }
+        },
+        "requirement": {
+          "instructions": "Does the plan leave this requirement out, or go against it?",
+          "criteria": {
+            "true": "the plan omits or contradicts this requirement",
+            "false": "the plan satisfies or does not violate this requirement"
+          }
+        }
+      }
+    },
+    "claim-check": {
+      "model": "liquid/d1.3-ultra-20261130",
+      "status": "active",
+      "batch_limit": 1,
+      "max_latency_ms": 5000,
+      "calibrator": {
+        "type": "identity"
+      },
+      "t_low": 0.5,
+      "t_high": 0.5,
+      "questions": {
+        "claim-check": {
+          "instructions": "Given the CLAIM and the EVIDENCE below, is the claim unsupported by the evidence (the evidence is missing, unrelated, too weak, or contradicts it)?",
+          "criteria": {
+            "true": "the claim is unsupported because the evidence is missing, unrelated, too weak, or contradicts it",
+            "false": "the cited evidence directly supports the claim"
+          }
+        }
+      }
+    }
+  }
+}

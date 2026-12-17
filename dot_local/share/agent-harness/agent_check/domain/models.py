@@ -10,17 +10,40 @@ from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 
-DEFAULT_MODEL = "liquid/d1.3-ultra"
+DEFAULT_MODEL = "liquid/d1.3-ultra-20261130"
 APPROVED_MODELS: Tuple[str, ...] = (
-    "liquid/d1.3-ultra",
-    "nace-ai/drex-max",
-    "baseten/elephant-1",
-    "nace-ai/drex-max-v2",
+    "baseten/bison-1-20261120",
+    "baseten/elephant-1-20261021",
+    "cloudflare/clef-2-20261211",
+    "google/gemini-decision-2-20261215",
+    "levanto/sage2-20261209",
+    "liquid/d1.3-20261210",
+    "liquid/d1.3-ultra-20261130",
+    "microsoft/microsoft-decision-1.1-20261117",
+    "nace-ai/drex-max-20261016",
+    "nace-ai/drex-max-v2-20261214",
+    "nvidia/nemotron-3.5-decision-8b-20261208",
+    "openai/gpt-6-luna-decisions-20261006",
+    "perplexity/guardian-1-decider-20261216",
+    "typesafe/jev-1.14-20261014",
+    "typesafe/jev-1.16-20261216",
 )
+
+DEFAULT_CRITERIA_TRUE = "yes, the condition holds"
+DEFAULT_CRITERIA_FALSE = "no, the condition does not hold"
 
 MIN_GOLD_POSITIVES = 40
 MIN_GOLD_NEGATIVES = 40
 MIN_PRECISION = 0.90
+MIN_RECALL = 0.90
+
+
+@dataclass(frozen=True)
+class QuestionSpec:
+    id: str
+    instructions: str
+    criteria_true: str = DEFAULT_CRITERIA_TRUE
+    criteria_false: str = DEFAULT_CRITERIA_FALSE
 
 
 class CheckMode(str, Enum):
@@ -456,17 +479,24 @@ class DecisionVerdict:
     cost_usd: float = 0.0
     # Log only, never a verdict input. None = the response named no model, "" = it named one the safety check withheld, else the checked name.
     returned_model: Optional[str] = None
+    retries: int = 0
 
 
 @dataclass(frozen=True)
 class ManyVerdict:
-    """One probability per question, in the order asked (`classify_many`)."""
+    """One probability per question, in the order asked (`classify_many`), plus keyed `answers`."""
 
     scores: Tuple[float, ...]
     model: str
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    answers: Tuple[Tuple[str, float], ...] = ()
+    returned_model: Optional[str] = None
+    retries: int = 0
+
+    def answer_map(self) -> Dict[str, float]:
+        return dict(self.answers)
 
 
 @dataclass(frozen=True)
@@ -480,10 +510,12 @@ class BenchResult:
     precision: float
     eligible: bool
     reason: str
+    false_negatives: int = 0
+    recall: float = 0.0
 
 
 def validate_model(model: str) -> str:
-    if model not in APPROVED_MODELS:
+    if not isinstance(model, str) or model not in APPROVED_MODELS:
         allowed = ", ".join(APPROVED_MODELS)
         raise ValueError(f"unapproved decision model {model!r}; approved: {allowed}")
     return model
@@ -499,8 +531,10 @@ def evaluate_bench(
     negatives = sum(1 for exp, _ in pairs if not exp)
     tp = sum(1 for exp, pred in pairs if exp and pred)
     fp = sum(1 for exp, pred in pairs if (not exp) and pred)
+    fn = positives - tp
     predicted_pos = tp + fp
     precision = (tp / predicted_pos) if predicted_pos > 0 else 0.0
+    recall = (tp / positives) if positives > 0 else 0.0
 
     reasons: List[str] = []
     if positives < MIN_GOLD_POSITIVES:
@@ -509,9 +543,11 @@ def evaluate_bench(
         reasons.append(f"need >= {MIN_GOLD_NEGATIVES} negatives (got {negatives})")
     if precision < MIN_PRECISION:
         reasons.append(f"precision {precision:.3f} < {MIN_PRECISION:.2f}")
+    if recall < MIN_RECALL:
+        reasons.append(f"recall {recall:.3f} < {MIN_RECALL:.2f}")
 
     eligible = not reasons
-    reason = "meets >=40y/40n and >=90% precision" if eligible else "; ".join(reasons)
+    reason = "meets >=40y/40n, >=90% precision, and >=90% recall" if eligible else "; ".join(reasons)
     return BenchResult(
         rule=rule,
         model=model,
@@ -522,6 +558,8 @@ def evaluate_bench(
         precision=precision,
         eligible=eligible,
         reason=reason,
+        false_negatives=fn,
+        recall=recall,
     )
 
 

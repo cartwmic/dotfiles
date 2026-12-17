@@ -26,6 +26,7 @@ from agent_check.domain.models import (  # noqa: E402
     QUIET_Q_WAIT,
     QUIET_VERDICTS,
     DecisionVerdict,
+    ManyVerdict,
 )
 
 SENTINEL_AGENT = "AGENTTEXT-7f3a"
@@ -43,19 +44,41 @@ def thread(n=1, **over):
 
 
 class FakeClassifier:
-    """`answers` maps each question to a bool, or a callable (text) -> bool/Exception. `fail_on` is a set of thread titles whose every call raises."""
-    api_key = "test-key"
+    """`answers` maps each question ID/instruction to a bool. `fail_titles` is a set of thread titles whose call raises."""
+    api_key = "sk-or-v1-test-key"
 
     def __init__(self, done=False, wait=False, handoff=False, fail_titles=()):
-        self.answers = {QUIET_Q_DONE: done, QUIET_Q_WAIT: wait, QUIET_Q_HANDOFF: handoff}
+        self.answers = {
+            "done": done,
+            "wait": wait,
+            "handoff": handoff,
+            QUIET_Q_DONE: done,
+            QUIET_Q_WAIT: wait,
+            QUIET_Q_HANDOFF: handoff,
+        }
         self.fail_titles = set(fail_titles)
         self.calls = []
 
     def classify(self, model, question, text):
-        self.calls.append((model, question, text))
+        instr = question.instructions if hasattr(question, "instructions") else question
+        qid = question.id if hasattr(question, "id") else instr
+        self.calls.append((model, instr, text))
         if any(f"title: {t}\n" in text for t in self.fail_titles):
             raise RuntimeError("boom with a secret sk-or-v1-abcdefghijklmnop")
-        return DecisionVerdict(positive=self.answers[question], confidence=0.9, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001)
+        ans = self.answers[qid if qid in self.answers else instr]
+        return DecisionVerdict(positive=ans, confidence=0.9 if ans else 0.1, model=model, input_tokens=100, output_tokens=0, cost_usd=0.001, returned_model=model)
+
+    def classify_many(self, model, questions, text):
+        self.calls.append((model, [q.id if hasattr(q, "id") else q for q in questions], text))
+        if any(f"title: {t}\n" in text for t in self.fail_titles):
+            raise RuntimeError("boom with a secret sk-or-v1-abcdefghijklmnop")
+        ans = []
+        for i, q in enumerate(questions):
+            qid = q.id if hasattr(q, "id") else f"q{i + 1}"
+            instr = q.instructions if hasattr(q, "instructions") else q
+            val = self.answers[qid if qid in self.answers else instr]
+            ans.append((qid, 0.9 if val else 0.1))
+        return ManyVerdict(tuple(s for _, s in ans), model, 100, 0, 0.001, answers=tuple(ans), returned_model=model)
 
     @property
     def questions(self):
@@ -66,7 +89,16 @@ class QuietCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        env = {"AGENT_OPS_STATE_DIR": str(self.root / "state"), "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"), "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"), "T3CODE_THREAD_ID": "thread-caller"}
+        routing_file = self.root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
+        env = {
+            "AGENT_OPS_STATE_DIR": str(self.root / "state"),
+            "AGENT_OPS_LOG": str(self.root / "state/agent-check.jsonl"),
+            "AGENT_HARNESS_GUARD_LOG": str(self.root / "state/guard.jsonl"),
+            "AGENT_CHECK_ROUTING_FILE": str(routing_file),
+            "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
+            "T3CODE_THREAD_ID": "thread-caller",
+        }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -103,7 +135,7 @@ class QuietCliTests(unittest.TestCase):
         def boom():
             raise AssertionError("the classifier must not be built for an empty batch")
 
-        out = run_quiet(threads=(), model="liquid/d1.3-ultra", session=None, get_classifier=boom, log=mock.Mock(), now_utc=lambda: "t", now_ms=lambda: 0, new_id=lambda: "i")
+        out = run_quiet(threads=(), model="liquid/d1.3-ultra-20261130", session=None, get_classifier=boom, log=mock.Mock(), now_utc=lambda: "t", now_ms=lambda: 0, new_id=lambda: "i")
         self.assertEqual(out, ([], []))
 
     def test_truth_table_every_row(self):
@@ -116,7 +148,7 @@ class QuietCliTests(unittest.TestCase):
             (False, True, True, "handoff", 3),
             (False, True, False, "waiting", 3),
         ]
-        for done, wait, handoff, verdict, asked in table:
+        for done, wait, handoff, verdict, _asked in table:
             with self.subTest(done=done, wait=wait, handoff=handoff):
                 fake = FakeClassifier(done, wait, handoff)
                 code, out, _, _ = self.quiet([thread()], fake)
@@ -124,14 +156,15 @@ class QuietCliTests(unittest.TestCase):
                 self.assertIn(verdict, QUIET_VERDICTS)
                 self.assertEqual(out["verdicts"], [{"threadId": "thread-1", "messageId": "msg%3A1", "step": 60, "verdict": verdict}])
                 self.assertEqual(out["errors"], [])
-                self.assertEqual(len(fake.calls), asked)
+                self.assertEqual(len(fake.calls), 1)
+                self.assertEqual(fake.questions, [["done", "wait", "handoff"]])
 
     def test_one_log_row_per_attempted_thread_with_no_text(self):
         fake = FakeClassifier(False, True, True)
         self.quiet([thread(1), thread(2)], fake)
         rows = self.rows()
         self.assertEqual([(r["action"], r["outcome"], r["session"]) for r in rows], [("quiet", "handoff", "thread-1"), ("quiet", "handoff", "thread-2")])
-        self.assertEqual(rows[0]["input_tokens"], 300)
+        self.assertEqual(rows[0]["input_tokens"], 100)
         blob = json.dumps(rows)
         for s in (SENTINEL_AGENT, SENTINEL_OWNER, "Title 1"):
             self.assertNotIn(s, blob)
@@ -258,9 +291,19 @@ class QuietBinaryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
+        routing_file = root / "system1-routing.json"
+        routing_file.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.log = root / "state/agent-check.jsonl"
         self.env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
-        self.env.update(AGENT_OPS_STATE_DIR=str(root / "state"), AGENT_OPS_LOG=str(self.log), AGENT_HARNESS_GUARD_LOG=str(root / "state/guard.jsonl"), AGENT_CHECK_DISABLE_OP="1", OPENROUTER_API_BASE="http://127.0.0.1:9/api/v1/systemone")
+        self.env.update(
+            AGENT_OPS_STATE_DIR=str(root / "state"),
+            AGENT_OPS_LOG=str(self.log),
+            AGENT_HARNESS_GUARD_LOG=str(root / "state/guard.jsonl"),
+            AGENT_CHECK_DISABLE_OP="1",
+            AGENT_CHECK_ALLOW_TEST_LOOPBACK="1",
+            AGENT_CHECK_ROUTING_FILE=str(routing_file),
+            OPENROUTER_API_BASE="http://127.0.0.1:9/api/v1/systemone",
+        )
 
     def test_no_key_two_threads_is_exit_0_empty_lists_and_exactly_one_error_row(self):
         r = subprocess.run([str(CLI), "quiet"], env=self.env, input=json.dumps({"threads": [thread(1), thread(2)]}), capture_output=True, text=True, timeout=20)

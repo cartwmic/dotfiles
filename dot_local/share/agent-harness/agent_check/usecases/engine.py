@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 from agent_check.domain.models import (
     ALL_RULES,
@@ -12,10 +12,9 @@ from agent_check.domain.models import (
     CheckMode,
     DecisionVerdict,
     INTENT_KINDS,
-    INTENT_PLAN_QUESTION,
     INTENT_RULE,
     ManyVerdict,
-    PLAN_BLOCK_ABOVE,
+    QuestionSpec,
     REQ_BATCH,
     RuleSpec,
     STOP_RULES,
@@ -33,9 +32,18 @@ from agent_check.domain.models import (
     split_requirements,
     validate_model,
 )
+from agent_check.domain.routing import (
+    QuestionRoute,
+    RoleRoute,
+    default_routing_config,
+    role_for_rule,
+    score_is_positive,
+)
 
-# A T3 workflow thread logs as `workflow:<hash>`. Nobody reads it as a report, so a rule with `skip_on_workflow` has no job there.
+# A T3 workflow or delegated-task thread logs as `workflow:<hash>` or `thread:delegated-task:<id>`.
+# Opted-in rules (`skip_on_workflow`) skip on these prefixes; ordinary threads still run them.
 WORKFLOW_SESSION_PREFIX = "workflow:"
+WORKFLOW_SESSION_PREFIXES: Tuple[str, ...] = ("workflow:", "thread:delegated-task:")
 
 SECRET_RE = re.compile(
     r"(sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|op://[^\s\"']+)"
@@ -46,12 +54,28 @@ def scrub_secrets(text: str) -> str:
     return SECRET_RE.sub("[REDACTED]", text)
 
 
+def is_workflow_session(session: Optional[str]) -> bool:
+    if not session:
+        return False
+    return any(session.startswith(prefix) for prefix in WORKFLOW_SESSION_PREFIXES)
+
+
 class ClassifierPort(Protocol):
-    def classify(self, model: str, question: str, text: str) -> DecisionVerdict:
+    def classify(
+        self,
+        model: str,
+        question: Union[str, QuestionSpec],
+        text: str,
+    ) -> DecisionVerdict:
         ...
 
-    def classify_many(self, model: str, questions: Sequence[str], text: str) -> ManyVerdict:
-        """One request, one yes/no question per entry of `questions` (1 to 16), the answers in the same order."""
+    def classify_many(
+        self,
+        model: str,
+        questions: Sequence[Union[str, QuestionSpec]],
+        text: str,
+    ) -> ManyVerdict:
+        """One request, one yes/no question per entry of `questions` (1 to 16), keyed by question id."""
         ...
 
 
@@ -126,6 +150,7 @@ class LogPort(Protocol):
         returned_model: Optional[str] = None,
         returned_model_omitted: Optional[bool] = None,
         patch_encoding: Optional[dict] = None,
+        retries: Optional[int] = None,
     ) -> None:
         ...
 
@@ -150,6 +175,108 @@ class CheckOutcome:
     message: str
     # Only for a delivered intent that failed on an HTTP 429: the checked diagnostic (adapters/openrouter.py). Logged on stderr only, never in the row.
     rate_limit: Optional[Dict[str, object]] = None
+
+
+@dataclass
+class BatchUsage:
+    """Mutable accumulator for tokens, cost, retries, and returned-model identity across one or more requests."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    retries: int = 0
+    returned_model: Optional[str] = None
+    returned_model_omitted: bool = False
+
+    def absorb(self, obj: object, classifier: object = None, *, count_retries: bool = True) -> None:
+        in_tok = getattr(obj, "input_tokens", 0)
+        out_tok = getattr(obj, "output_tokens", 0)
+        cost = getattr(obj, "cost_usd", 0.0)
+        if isinstance(in_tok, int) and not isinstance(in_tok, bool) and in_tok > 0:
+            self.input_tokens += in_tok
+        if isinstance(out_tok, int) and not isinstance(out_tok, bool) and out_tok > 0:
+            self.output_tokens += out_tok
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0.0:
+            self.cost_usd += float(cost)
+
+        returned = getattr(obj, "returned_model", None)
+        omitted = bool(getattr(obj, "returned_model_omitted", False))
+        if returned is not None:
+            if isinstance(returned, str) and returned and scrub_secrets(returned) == returned:
+                self.returned_model = returned
+                self.returned_model_omitted = False
+            else:
+                self.returned_model = None
+                self.returned_model_omitted = True
+        elif omitted:
+            self.returned_model = None
+            self.returned_model_omitted = True
+
+        if count_retries:
+            r = getattr(obj, "retries", None)
+            if r is None and classifier is not None:
+                r = getattr(classifier, "last_retries", 0)
+            if isinstance(r, int) and not isinstance(r, bool) and r > 0:
+                self.retries += r
+
+    def identity_kwargs(self) -> Dict[str, object]:
+        kw: Dict[str, object] = {}
+        if self.returned_model is not None:
+            kw["returned_model"] = self.returned_model
+        elif self.returned_model_omitted:
+            kw["returned_model_omitted"] = True
+        return kw
+
+    def log_kwargs(self, *, include_usage: bool = True, include_retries: bool = True) -> Dict[str, object]:
+        kw = self.identity_kwargs()
+        if include_usage:
+            kw["input_tokens"] = self.input_tokens
+            kw["output_tokens"] = self.output_tokens
+            kw["cost_usd"] = round(self.cost_usd, 8)
+        else:
+            kw["input_tokens"] = 0
+            kw["output_tokens"] = 0
+            kw["cost_usd"] = 0.0
+        if include_retries:
+            kw["retries"] = self.retries
+        return kw
+
+
+def extract_answers(verdict: ManyVerdict, specs: Sequence[QuestionSpec]) -> Dict[str, float]:
+    """Map ManyVerdict answers by question ID (with positional fallback only for legacy test doubles)."""
+    if verdict.answers:
+        ans_map = verdict.answer_map()
+        expected = [s.id for s in specs]
+        if set(ans_map.keys()) != set(expected):
+            raise RuntimeError("answer key mismatch in ManyVerdict")
+        return ans_map
+    if len(verdict.scores) != len(specs):
+        raise RuntimeError("wrong number of answers in ManyVerdict")
+    return {s.id: float(score) for s, score in zip(specs, verdict.scores)}
+
+
+def ask_batched_questions(
+    *,
+    classifier: ClassifierPort,
+    model: str,
+    specs: Sequence[QuestionSpec],
+    text: str,
+    batch_limit: int,
+    usage: BatchUsage,
+) -> Dict[str, float]:
+    """Ask `specs` via `classify_many` in chunks of `batch_limit`, recording usage/identity in `usage`."""
+    limit = max(1, batch_limit)
+    answers: Dict[str, float] = {}
+    for start in range(0, len(specs), limit):
+        chunk = list(specs[start : start + limit])
+        try:
+            verdict = classifier.classify_many(model, chunk, text)
+        except Exception as exc:
+            usage.absorb(exc, classifier)
+            raise
+        usage.absorb(verdict, classifier)
+        answers.update(extract_answers(verdict, chunk))
+    return answers
 
 
 @dataclass(frozen=True)
@@ -219,29 +346,240 @@ class NamingResult:
     cost_usd: float = 0.0
 
 
-def name_refused_requirement(*, classifier: ClassifierPort, model: str, owner: str, asks: str, text: str) -> NamingResult:
+def name_refused_requirement(
+    *,
+    classifier: ClassifierPort,
+    model: str,
+    owner: str,
+    asks: str,
+    text: str,
+    req_route: Optional[QuestionRoute] = None,
+) -> NamingResult:
     """Ask one yes/no question per requirement of the owner intent and asks (batches of REQ_BATCH) about the plan `text`, and name the highest scorer.
     Any failing batch means no name at all (a partial top pick could mislead); the gate's verdict is not touched by this."""
     reqs = split_requirements(owner, asks)
     if not reqs:
         return NamingResult(None)
+    route_q = req_route or default_routing_config().role("intent").question("requirement")
     scores: List[float] = []
     in_tok = out_tok = 0
     cost = 0.0
     try:
         for start in range(0, len(reqs), REQ_BATCH):
             batch = reqs[start : start + REQ_BATCH]
-            many = classifier.classify_many(model, [requirement_question(r) for r in batch], text)
+            q_specs = [
+                QuestionSpec(
+                    id=f"q{i + 1}",
+                    instructions=requirement_question(r),
+                    criteria_true=route_q.criteria.true,
+                    criteria_false=route_q.criteria.false,
+                )
+                for i, r in enumerate(batch)
+            ]
+            many = classifier.classify_many(model, q_specs, text)
             in_tok += many.input_tokens
             out_tok += many.output_tokens
             cost += many.cost_usd
-            if len(many.scores) != len(batch):
-                raise RuntimeError("wrong number of answers")
-            scores.extend(many.scores)
+            ans_map = extract_answers(many, q_specs)
+            scores.extend(ans_map[q.id] for q in q_specs)
     except Exception:
         return NamingResult(None, in_tok, out_tok, cost)
     top = max(range(len(scores)), key=lambda i: (scores[i], -i))
     return NamingResult(NamedRequirement(top + 1, len(reqs), scores[top], reqs[top]), in_tok, out_tok, cost)
+
+
+def _finalize_flagged_or_pass(
+    *,
+    spec: RuleSpec,
+    mode: CheckMode,
+    confidence: float,
+    flagged: bool,
+    model: str,
+    text: str,
+    session: Optional[str],
+    turn_key: str,
+    state: StatePort,
+    log: LogPort,
+    now_utc: Callable[[], str],
+    now_ms: Callable[[], int],
+    action_id: str,
+    utc: str,
+    action_name: str,
+    base_dur: int,
+    usage_kw: Dict[str, object],
+    tag: Dict[str, object],
+    verifier: Optional[VouchVerifierPort] = None,
+    cwd: Optional[str] = None,
+    remaining_s: Optional[Callable[[], float]] = None,
+    namer: Optional[Callable[[], NamingResult]] = None,
+) -> CheckOutcome:
+    """Apply pass / unvouched-artifact verification / count / once / refusal rules after a valid classifier score."""
+
+    def record(**row) -> None:
+        log.record_action(**row, **tag)
+
+    dur = base_dur
+    if not flagged:
+        record(
+            action_id=action_id,
+            utc=utc,
+            action=action_name,
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
+            model=model,
+            mode=mode.value,
+            outcome="pass",
+            confidence=confidence,
+            duration_ms=dur,
+            session=session,
+            **usage_kw,
+        )
+        return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
+
+    refusal_label = "refused"
+    flagged_detail = ""
+    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
+        t_ver0 = now_ms()
+        art = _check_artifact_refs(text=text, cwd=cwd, verifier=verifier, remaining_s=remaining_s)
+        dur = base_dur + max(0, now_ms() - t_ver0)
+        if art.kind == "vouched":
+            record(
+                action_id=action_id,
+                utc=utc,
+                action=action_name,
+                rule=spec.name,
+                playbook_id=spec.playbook_id,
+                model=model,
+                mode=mode.value,
+                outcome="pass-vouched",
+                confidence=confidence,
+                duration_ms=dur,
+                session=session,
+                **usage_kw,
+            )
+            return CheckOutcome(0, spec.name, spec.playbook_id, "pass-vouched", "")
+        if art.kind == "error":
+            record(
+                action_id=action_id,
+                utc=utc,
+                action=action_name,
+                rule=spec.name,
+                playbook_id=spec.playbook_id,
+                model=model,
+                mode=mode.value,
+                outcome="verify-error-let-through",
+                confidence=confidence,
+                duration_ms=dur,
+                session=session,
+                error=scrub_secrets(art.detail)[:240],
+                **usage_kw,
+            )
+            return CheckOutcome(0, spec.name, spec.playbook_id, "verify-error-let-through", "")
+        refusal_label, flagged_detail = art.label, art.detail
+
+    named: Optional[NamedRequirement] = None
+
+    def name_it() -> None:
+        """Plan checks only: name the top requirement, add the naming calls' usage and time to the row. It never changes the verdict."""
+        nonlocal named, dur
+        if namer is None:
+            return
+        t_name0 = now_ms()
+        result = namer()
+        named = result.named
+        usage_kw["input_tokens"] = int(usage_kw.get("input_tokens", 0)) + result.input_tokens
+        usage_kw["output_tokens"] = int(usage_kw.get("output_tokens", 0)) + result.output_tokens
+        usage_kw["cost_usd"] = round(float(usage_kw.get("cost_usd", 0.0)) + result.cost_usd, 8)
+        dur += max(0, now_ms() - t_name0)
+
+    def named_kw() -> Dict[str, object]:
+        return {} if named is None else {"requirement_index": named.index, "requirement_score": named.score}
+
+    if mode == CheckMode.COUNT:
+        name_it()
+        record(
+            action_id=action_id,
+            utc=utc,
+            action=action_name,
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
+            model=model,
+            mode=mode.value,
+            outcome="counted",
+            confidence=confidence,
+            duration_ms=dur,
+            session=session,
+            **usage_kw,
+            **named_kw(),
+        )
+        return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
+
+    refusal_key = f"{session or 'default'}:{spec.name}:{turn_key}"
+    if mode == CheckMode.ONCE and state.has_seen_refusal(refusal_key):
+        record(
+            action_id=action_id,
+            utc=utc,
+            action=action_name,
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
+            model=model,
+            mode=mode.value,
+            outcome="let-through",
+            confidence=confidence,
+            duration_ms=dur,
+            session=session,
+            **usage_kw,
+        )
+        return CheckOutcome(0, spec.name, spec.playbook_id, "let-through", "")
+
+    if mode == CheckMode.ONCE:
+        state.mark_refusal_seen(refusal_key)
+
+    name_it()
+    where = "" if named is None else f" [requirement {named.index}/{named.total} ({named.score:.2f})]"
+    reason = (
+        f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: "
+        f"flagged (confidence={confidence:.2f}, model={model}){where}; "
+        f"disable with `agent-check mode {spec.name} off`"
+    )
+    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
+        what = (
+            "this reply hands off a document for sign-off but names no file path or shartifacts link to check: give the path of the vouched file"
+            if refusal_label == "no-path-refused"
+            else f"this reply hands off a document that is not vouched at sign-off: {flagged_detail}"
+        )
+        reason = (
+            f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {what}. Run `vouch verify FILE` at level `sign-off` first "
+            f"(`vouch add FILE --level sign-off` and its three checks), or say plainly that it is a draft. "
+            f"(confidence={confidence:.2f}, model={model}); disable with `agent-check mode {spec.name} off`"
+        )
+    record(
+        action_id=action_id,
+        utc=utc,
+        action=action_name,
+        rule=spec.name,
+        playbook_id=spec.playbook_id,
+        model=model,
+        mode=mode.value,
+        outcome=refusal_label,
+        confidence=confidence,
+        duration_ms=dur,
+        session=session,
+        **usage_kw,
+        **named_kw(),
+    )
+    log.record_refusal(
+        utc=utc,
+        rule=f"{spec.name}:{spec.playbook_id}",
+        reason=reason,
+        exit_code=2,
+        session=session,
+    )
+    message = reason
+    if named is not None:
+        # The requirement's text goes only into this message (the CLI's stderr), never into a log row.
+        message += f'\nrefused requirement {named.index}/{named.total} ({named.score:.2f}) "{quote_text(named.text)}"'
+    return CheckOutcome(2, spec.name, spec.playbook_id, refusal_label, message)
 
 
 def _evaluate_rule(
@@ -258,19 +596,18 @@ def _evaluate_rule(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     action_name: str,
+    route: RoleRoute,
+    question_id: str,
     verifier: Optional[VouchVerifierPort] = None,
     cwd: Optional[str] = None,
     remaining_s: Optional[Callable[[], float]] = None,
-    question: Optional[str] = None,
-    block_above: Optional[float] = None,
+    strict_gt: bool = False,
     namer: Optional[Callable[[], NamingResult]] = None,
     kind: Optional[str] = None,
     patch_encoding: Optional[dict] = None,
 ) -> CheckOutcome:
-    """`question`, `block_above`, `namer` and `kind` are for `intent --kind plan` only; left None, the rule runs as before (its own question, the
-    classifier's `>= 0.5` verdict, no naming, and log rows without the `kind` key). `patch_encoding` is the metrics of a golden edit encoding
-    (delivered intent only); it is logged as one key, and only when set."""
-    tag = {} if kind is None else {"kind": kind}
+    """Single-question evaluation path (`intent`, `claim-check`)."""
+    tag: Dict[str, object] = {} if kind is None else {"kind": kind}
     if patch_encoding is not None:
         tag["patch_encoding"] = patch_encoding
 
@@ -298,8 +635,8 @@ def _evaluate_rule(
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-off", "")
 
-    if spec.skip_on_workflow and (session or "").startswith(WORKFLOW_SESSION_PREFIX):
-        log.record_action(
+    if spec.skip_on_workflow and is_workflow_session(session):
+        record(
             action_id=action_id,
             utc=utc,
             action=action_name,
@@ -314,15 +651,16 @@ def _evaluate_rule(
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "skipped-workflow", "")
 
+    q_spec = route.question_spec(question_id, spec_id="q1")
     try:
-        verdict = classifier.classify(model, spec.question if question is None else question, text)
+        verdict = classifier.classify(model, q_spec, text)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
-        # The matched input-limit 422 keeps its complete body in this local delivered intent row only; the outcome message (the CLI's `error:` line) stays the short diagnostic.
         local_body = getattr(exc, "local_body", None)
         row_err = local_body if action_name == "intent" and kind is None and isinstance(local_body, str) else err
-        # The checked 429 diagnostic goes back to the CLI for stderr, on the same delivered intent path only. The row and the message do not change.
         rate_limit = getattr(exc, "rate_limit", None) if action_name == "intent" and kind is None else None
+        ev = BatchUsage()
+        ev.absorb(exc, classifier)
         record(
             action_id=action_id,
             utc=utc,
@@ -336,164 +674,39 @@ def _evaluate_rule(
             duration_ms=now_ms() - t0,
             session=session,
             error=row_err,
+            **ev.log_kwargs(),
         )
         return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err, rate_limit=rate_limit if isinstance(rate_limit, dict) else None)
 
     dur = now_ms() - t0
-    usage_kw = {
-        "input_tokens": verdict.input_tokens,
-        "output_tokens": verdict.output_tokens,
-        "cost_usd": verdict.cost_usd,
-    }
-    # The name the response gave for the model: logged on the delivered intent row only. `returned_model` is written when it passes the check
-    # again here; a name given but withheld (or refused here) is only `returned_model_omitted: true`. Nothing is written when none was given.
-    if action_name == "intent" and kind is None:
-        returned = getattr(verdict, "returned_model", None)
-        if returned is not None:
-            if isinstance(returned, str) and returned and scrub_secrets(returned) == returned:
-                usage_kw["returned_model"] = returned
-            else:
-                usage_kw["returned_model_omitted"] = True
-    flagged = verdict.positive if block_above is None else verdict.confidence > block_above
-    if not flagged:
-        record(
-            action_id=action_id,
-            utc=utc,
-            action=action_name,
-            rule=spec.name,
-            playbook_id=spec.playbook_id,
-            model=verdict.model,
-            mode=mode.value,
-            outcome="pass",
-            confidence=verdict.confidence,
-            duration_ms=dur,
-            session=session,
-            **usage_kw,
-        )
-        return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
-
-    refusal_label = "refused"
-    flagged_detail = ""
-    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
-        # A second, deterministic stage: the classifier only says "this is a hand-off"; the files and links it names are looked up through the verifier port.
-        art = _check_artifact_refs(text=text, cwd=cwd, verifier=verifier, remaining_s=remaining_s)
-        if art.kind == "vouched":
-            log.record_action(
-                action_id=action_id, utc=utc, action=action_name, rule=spec.name, playbook_id=spec.playbook_id, model=verdict.model, mode=mode.value,
-                outcome="pass-vouched", confidence=verdict.confidence, duration_ms=now_ms() - t0, session=session, **usage_kw,
-            )
-            return CheckOutcome(0, spec.name, spec.playbook_id, "pass-vouched", "")
-        if art.kind == "error":
-            log.record_action(
-                action_id=action_id, utc=utc, action=action_name, rule=spec.name, playbook_id=spec.playbook_id, model=verdict.model, mode=mode.value,
-                outcome="verify-error-let-through", confidence=verdict.confidence, duration_ms=now_ms() - t0, session=session, error=scrub_secrets(art.detail)[:240], **usage_kw,
-            )
-            return CheckOutcome(0, spec.name, spec.playbook_id, "verify-error-let-through", "")
-        refusal_label, flagged_detail = art.label, art.detail
-        dur = now_ms() - t0  # the verifier's time counts for the counted, let-through and refused rows too
-
-    named: Optional[NamedRequirement] = None
-
-    def name_it() -> None:
-        """Plan checks only: name the top requirement, add the naming calls' usage and time to the row. It never changes the verdict."""
-        nonlocal named, dur
-        if namer is None:
-            return
-        result = namer()
-        named = result.named
-        usage_kw["input_tokens"] += result.input_tokens
-        usage_kw["output_tokens"] += result.output_tokens
-        usage_kw["cost_usd"] += result.cost_usd
-        dur = now_ms() - t0
-
-    def named_kw() -> Dict[str, object]:
-        return {} if named is None else {"requirement_index": named.index, "requirement_score": named.score}
-
-    if mode == CheckMode.COUNT:
-        name_it()
-        record(
-            action_id=action_id,
-            utc=utc,
-            action=action_name,
-            rule=spec.name,
-            playbook_id=spec.playbook_id,
-            model=verdict.model,
-            mode=mode.value,
-            outcome="counted",
-            confidence=verdict.confidence,
-            duration_ms=dur,
-            session=session,
-            **usage_kw,
-            **named_kw(),
-        )
-        return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
-
-    refusal_key = f"{session or 'default'}:{spec.name}:{turn_key}"
-    if mode == CheckMode.ONCE and state.has_seen_refusal(refusal_key):
-        record(
-            action_id=action_id,
-            utc=utc,
-            action=action_name,
-            rule=spec.name,
-            playbook_id=spec.playbook_id,
-            model=verdict.model,
-            mode=mode.value,
-            outcome="let-through",
-            confidence=verdict.confidence,
-            duration_ms=dur,
-            session=session,
-            **usage_kw,
-        )
-        return CheckOutcome(0, spec.name, spec.playbook_id, "let-through", "")
-
-    if mode == CheckMode.ONCE:
-        state.mark_refusal_seen(refusal_key)
-
-    name_it()
-    where = "" if named is None else f" [requirement {named.index}/{named.total} ({named.score:.2f})]"
-    reason = (
-        f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: "
-        f"flagged (confidence={verdict.confidence:.2f}, model={verdict.model}){where}; "
-        f"disable with `agent-check mode {spec.name} off`"
-    )
-    if spec.name == UNVOUCHED_ARTIFACT_RULE.name:
-        what = (
-            "this reply hands off a document for sign-off but names no file path or shartifacts link to check: give the path of the vouched file"
-            if refusal_label == "no-path-refused"
-            else f"this reply hands off a document that is not vouched at sign-off: {flagged_detail}"
-        )
-        reason = (
-            f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {what}. Run `vouch verify FILE` at level `sign-off` first "
-            f"(`vouch add FILE --level sign-off` and its three checks), or say plainly that it is a draft. "
-            f"(confidence={verdict.confidence:.2f}, model={verdict.model}); disable with `agent-check mode {spec.name} off`"
-        )
-    record(
+    ev = BatchUsage()
+    ev.absorb(verdict, classifier)
+    usage_kw = ev.log_kwargs()
+    flagged = score_is_positive(verdict.confidence, route, strict_gt=strict_gt)
+    return _finalize_flagged_or_pass(
+        spec=spec,
+        mode=mode,
+        confidence=verdict.confidence,
+        flagged=flagged,
+        model=verdict.model,
+        text=text,
+        session=session,
+        turn_key=turn_key,
+        state=state,
+        log=log,
+        now_utc=now_utc,
+        now_ms=now_ms,
         action_id=action_id,
         utc=utc,
-        action=action_name,
-        rule=spec.name,
-        playbook_id=spec.playbook_id,
-        model=verdict.model,
-        mode=mode.value,
-        outcome=refusal_label,
-        confidence=verdict.confidence,
-        duration_ms=dur,
-        session=session,
-        **usage_kw,
-        **named_kw(),
+        action_name=action_name,
+        base_dur=dur,
+        usage_kw=usage_kw,
+        tag=tag,
+        verifier=verifier,
+        cwd=cwd,
+        remaining_s=remaining_s,
+        namer=namer,
     )
-    log.record_refusal(
-        utc=utc,
-        rule=f"{spec.name}:{spec.playbook_id}",
-        reason=reason,
-        exit_code=2,
-        session=session,
-    )
-    message = reason
-    if named is not None:
-        # The requirement's text goes only into this message (the CLI's stderr), never into a log row.
-        message += f'\nrefused requirement {named.index}/{named.total} ({named.score:.2f}) "{quote_text(named.text)}"'
-    return CheckOutcome(2, spec.name, spec.playbook_id, refusal_label, message)
 
 
 def run_stop_check(
@@ -512,35 +725,143 @@ def run_stop_check(
     verifier: Optional[VouchVerifierPort] = None,
     cwd: Optional[str] = None,
     remaining_s: Optional[Callable[[], float]] = None,
+    route: Optional[RoleRoute] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
+    active_route = (route or default_routing_config().role("stop")).require_active()
     target_names = list(rules) if rules else list(STOP_RULES.keys())
-    outcomes: List[CheckOutcome] = []
     for name in target_names:
         if name not in STOP_RULES:
             raise ValueError(f"unknown stop rule: {name!r}")
-        outcome = _evaluate_rule(
-            spec=STOP_RULES[name],
-            text=message_text,
+
+    classified: List[Tuple[str, RuleSpec, CheckMode]] = []
+    for name in target_names:
+        spec = STOP_RULES[name]
+        mode = state.get_mode(spec.name, spec.default_mode)
+        if mode == CheckMode.OFF:
+            classified.append(("skipped-off", spec, mode))
+        elif spec.skip_on_workflow and is_workflow_session(session):
+            classified.append(("skipped-workflow", spec, mode))
+        else:
+            classified.append(("eligible", spec, mode))
+
+    def emit_skipped(skip_kind: str, spec: RuleSpec, mode: CheckMode) -> CheckOutcome:
+        log.record_action(
+            action_id=new_id(),
+            utc=now_utc(),
+            action="stop",
+            rule=spec.name,
+            playbook_id=spec.playbook_id,
             model=model,
+            mode=mode.value,
+            outcome=skip_kind,
+            confidence=None,
+            duration_ms=0,
             session=session,
-            turn_key=turn_key,
-            classifier=classifier,
-            state=state,
-            log=log,
-            now_utc=now_utc,
-            now_ms=now_ms,
-            new_id=new_id,
-            action_name="stop",
-            verifier=verifier,
-            cwd=cwd,
-            remaining_s=remaining_s,
         )
-        outcomes.append(outcome)
-        # Only the classifier's own error is the outage signal. `verify-error-let-through` is the verifier's failure: the other Stop rules still run.
-        if outcome.outcome == "error-let-through":
+        return CheckOutcome(0, spec.name, spec.playbook_id, skip_kind, "")
+
+    outcomes: List[CheckOutcome] = []
+    if not any(kind == "eligible" for kind, _, _ in classified):
+        for kind, spec, mode in classified:
+            outcomes.append(emit_skipped(kind, spec, mode))
+        return outcomes
+
+    idx = 0
+    n = len(classified)
+    while idx < n:
+        kind, spec, mode = classified[idx]
+        if kind != "eligible":
+            outcomes.append(emit_skipped(kind, spec, mode))
+            idx += 1
+            continue
+
+        span_end = idx
+        eligible_indices: List[int] = []
+        j = idx
+        while j < n and len(eligible_indices) < active_route.batch_limit:
+            if classified[j][0] == "eligible":
+                eligible_indices.append(j)
+                span_end = j + 1
+            j += 1
+
+        chunk = classified[idx:span_end]
+        q_specs = [active_route.question_spec(classified[k][1].name) for k in eligible_indices]
+        t_batch0 = now_ms()
+        utc_batch = now_utc()
+        ev = BatchUsage()
+        try:
+            verdict = classifier.classify_many(model, q_specs, message_text)
+            batch_dur = max(0, now_ms() - t_batch0)
+            ev.absorb(verdict, classifier)
+            ans_map = extract_answers(verdict, q_specs)
+        except Exception as exc:
+            batch_dur = max(0, now_ms() - t_batch0)
+            ev.absorb(exc, classifier)
+            err = scrub_secrets(str(exc))[:240]
+            first_eligible = True
+            for c_kind, c_spec, c_mode in chunk:
+                if c_kind != "eligible":
+                    outcomes.append(emit_skipped(c_kind, c_spec, c_mode))
+                    continue
+                row_kw = ev.log_kwargs(include_usage=first_eligible, include_retries=first_eligible)
+                row_dur = batch_dur if first_eligible else 0
+                first_eligible = False
+                log.record_action(
+                    action_id=new_id(),
+                    utc=utc_batch,
+                    action="stop",
+                    rule=c_spec.name,
+                    playbook_id=c_spec.playbook_id,
+                    model=model,
+                    mode=c_mode.value,
+                    outcome="error-let-through",
+                    confidence=None,
+                    duration_ms=row_dur,
+                    session=session,
+                    error=err,
+                    **row_kw,
+                )
+                outcomes.append(CheckOutcome(0, c_spec.name, c_spec.playbook_id, "error-let-through", err))
             # Short-circuit remaining stop rules during an OpenRouter outage so turn-end stalls at most once.
             break
+
+        first_eligible = True
+        for c_kind, c_spec, c_mode in chunk:
+            if c_kind != "eligible":
+                outcomes.append(emit_skipped(c_kind, c_spec, c_mode))
+                continue
+            score = ans_map[c_spec.name]
+            flagged = score_is_positive(score, active_route, strict_gt=False)
+            row_kw = ev.log_kwargs(include_usage=first_eligible, include_retries=first_eligible)
+            base_dur = batch_dur if first_eligible else 0
+            first_eligible = False
+            outcomes.append(
+                _finalize_flagged_or_pass(
+                    spec=c_spec,
+                    mode=c_mode,
+                    confidence=score,
+                    flagged=flagged,
+                    model=verdict.model,
+                    text=message_text,
+                    session=session,
+                    turn_key=turn_key,
+                    state=state,
+                    log=log,
+                    now_utc=now_utc,
+                    now_ms=now_ms,
+                    action_id=new_id(),
+                    utc=utc_batch,
+                    action_name="stop",
+                    base_dur=base_dur,
+                    usage_kw=row_kw,
+                    tag={},
+                    verifier=verifier,
+                    cwd=cwd,
+                    remaining_s=remaining_s,
+                )
+            )
+        idx = span_end
     return outcomes
 
 
@@ -559,10 +880,12 @@ def run_intent_check(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     kind: str = "delivered",
+    route: Optional[RoleRoute] = None,
 ) -> CheckOutcome:
     """`kind` "delivered" (the default, merge-gate's call) checks a diff stat as it always did. "plan" (the change workflow's call) checks a proposal:
-    its own heading and question, a refusal only above 0.5, and on a refusal the top requirement is named."""
+    its own heading and question, a refusal only above t_high, and on a refusal the top requirement is named."""
     validate_model(model)
+    active_route = (route or default_routing_config().role("intent")).require_active()
     if kind not in INTENT_KINDS:
         raise ValueError(f"unknown intent kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
     if kind == "plan":
@@ -580,9 +903,17 @@ def run_intent_check(
             now_ms=now_ms,
             new_id=new_id,
             action_name="intent",
-            question=INTENT_PLAN_QUESTION,
-            block_above=PLAN_BLOCK_ABOVE,
-            namer=lambda: name_refused_requirement(classifier=classifier, model=model, owner=owner_messages, asks=asks_text, text=plan_text),
+            route=active_route,
+            question_id="plan",
+            strict_gt=True,
+            namer=lambda: name_refused_requirement(
+                classifier=classifier,
+                model=model,
+                owner=owner_messages,
+                asks=asks_text,
+                text=plan_text,
+                req_route=active_route.question("requirement"),
+            ),
             kind="plan",
         )
     # The gate's oversized golden JSONL hunk, re-expressed as exact edits. Only the delivered text is encoded; the owner and asks text is not.
@@ -605,6 +936,8 @@ def run_intent_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="intent",
+        route=active_route,
+        question_id="delivered",
         patch_encoding=patch_encoding,
     )
 
@@ -622,9 +955,11 @@ def run_claim_check(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    route: Optional[RoleRoute] = None,
 ) -> CheckOutcome:
     """Ask whether EVIDENCE actually supports CLAIM. Refuses (exit 2) only when the model says it does not."""
     validate_model(model)
+    active_route = (route or default_routing_config().role("claim-check")).require_active()
     if not claim.strip():
         raise ValueError("claim-check: claim is empty")
     combined = f"CLAIM:\n{claim}\n\nEVIDENCE:\n{evidence if evidence.strip() else '(none provided)'}"
@@ -641,6 +976,8 @@ def run_claim_check(
         now_ms=now_ms,
         new_id=new_id,
         action_name="claim-check",
+        route=active_route,
+        question_id="claim-check",
     )
 
 
@@ -724,6 +1061,7 @@ def run_bench(
     new_id: Callable[[], str],
     session: Optional[str],
     kind: str = "delivered",
+    route: Optional[RoleRoute] = None,
 ) -> BenchResult:
     validate_model(model)
     if rule not in ALL_RULES:
@@ -732,22 +1070,27 @@ def run_bench(
         raise ValueError(f"unknown bench kind: {kind!r} (expected one of {', '.join(INTENT_KINDS)})")
     if kind == "plan" and rule != INTENT_RULE.name:
         raise ValueError(f"--kind plan applies only to the {INTENT_RULE.name} rule, not {rule!r}")
+    active_route = (route or default_routing_config().role(role_for_rule(rule))).require_active()
     spec = ALL_RULES[rule]
-    question = INTENT_PLAN_QUESTION if kind == "plan" else spec.question
-    tag = {"kind": "plan"} if kind == "plan" else {}
+    if rule in STOP_RULES:
+        qid = rule
+    elif rule == INTENT_RULE.name:
+        qid = "plan" if kind == "plan" else "delivered"
+    else:
+        qid = CLAIM_CHECK_RULE.name
+    q_spec = active_route.question_spec(qid, spec_id="q1")
+    strict_gt = kind == "plan"
+    tag: Dict[str, object] = {"kind": "plan"} if kind == "plan" else {}
     t0 = now_ms()
     pairs: List[Tuple[bool, bool]] = []
-    total_in = 0
-    total_out = 0
-    total_cost = 0.0
+    usage = BatchUsage()
     try:
         for text, expected in samples:
-            verdict = classifier.classify(model, question, text)
-            pairs.append((expected, verdict.confidence > PLAN_BLOCK_ABOVE if kind == "plan" else verdict.positive))
-            total_in += verdict.input_tokens
-            total_out += verdict.output_tokens
-            total_cost += verdict.cost_usd
+            verdict = classifier.classify(model, q_spec, text)
+            usage.absorb(verdict, classifier)
+            pairs.append((expected, score_is_positive(verdict.confidence, active_route, strict_gt=strict_gt)))
     except Exception as exc:
+        usage.absorb(exc, classifier)
         err = scrub_secrets(str(exc))[:240]
         log.record_action(
             action_id=new_id(),
@@ -762,9 +1105,7 @@ def run_bench(
             duration_ms=now_ms() - t0,
             session=session,
             error=err,
-            input_tokens=total_in,
-            output_tokens=total_out,
-            cost_usd=round(total_cost, 8),
+            **usage.log_kwargs(),
             **tag,
         )
         raise RuntimeError(err) from exc
@@ -786,9 +1127,7 @@ def run_bench(
         confidence=res.precision,
         duration_ms=now_ms() - t0,
         session=session,
-        input_tokens=total_in,
-        output_tokens=total_out,
-        cost_usd=round(total_cost, 8),
+        **usage.log_kwargs(),
         **tag,
     )
     return res

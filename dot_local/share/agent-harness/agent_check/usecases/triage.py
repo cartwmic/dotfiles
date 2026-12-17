@@ -1,19 +1,22 @@
-"""Watchdog triage use case: a few yes/no decision-model questions turn the watchdog's candidates into a severity and a recommended action."""
+"""Watchdog triage use case: batched yes/no decision-model questions turn the watchdog's candidates into a severity and a recommended action."""
 from __future__ import annotations
 
 from typing import Callable, Optional
 
 from agent_check.domain.models import (
-    TRIAGE_Q_CHECKS,
-    TRIAGE_Q_CRITICAL,
-    TRIAGE_Q_MODEL,
-    TRIAGE_Q_REAL,
     TriageResult,
     WatchdogCandidates,
     summarize_candidates,
     validate_model,
 )
-from agent_check.usecases.engine import ClassifierPort, LogPort, scrub_secrets
+from agent_check.domain.routing import RoleRoute, default_routing_config, score_is_positive
+from agent_check.usecases.engine import (
+    BatchUsage,
+    ClassifierPort,
+    LogPort,
+    ask_batched_questions,
+    scrub_secrets,
+)
 
 
 def _signals_text(c: WatchdogCandidates) -> str:
@@ -48,22 +51,15 @@ def run_watchdog_triage(
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
+    route: Optional[RoleRoute] = None,
 ) -> TriageResult:
     """Fails closed: any classifier error is logged and re-raised as RuntimeError, so no verdict leaves this function."""
     validate_model(model)
+    active_route = (route or default_routing_config().role("triage")).require_active()
     text = _signals_text(candidates)
     t0 = now_ms()
     utc = now_utc()
-    tokens_in = tokens_out = 0
-    cost = 0.0
-
-    def ask(question: str) -> bool:
-        nonlocal tokens_in, tokens_out, cost
-        verdict = classifier.classify(model, question, text)
-        tokens_in += verdict.input_tokens
-        tokens_out += verdict.output_tokens
-        cost += verdict.cost_usd
-        return verdict.positive
+    usage = BatchUsage()
 
     def record(outcome: str, error: Optional[str] = None) -> None:
         log.record_action(
@@ -79,23 +75,35 @@ def run_watchdog_triage(
             duration_ms=now_ms() - t0,
             session=session,
             error=error,
-            input_tokens=tokens_in,
-            output_tokens=tokens_out,
-            cost_usd=round(cost, 8),
+            **usage.log_kwargs(),
         )
 
+    specs = [active_route.question_spec(qid) for qid in ("critical", "real", "model", "checks")]
     try:
-        if ask(TRIAGE_Q_CRITICAL):
+        answers = ask_batched_questions(
+            classifier=classifier,
+            model=model,
+            specs=specs,
+            text=text,
+            batch_limit=active_route.batch_limit,
+            usage=usage,
+        )
+        is_critical = score_is_positive(answers["critical"], active_route)
+        is_real = score_is_positive(answers["real"], active_route)
+        is_model = score_is_positive(answers["model"], active_route)
+        is_checks = score_is_positive(answers["checks"], active_route)
+
+        if is_critical:
             severity = "critical"
-        elif ask(TRIAGE_Q_REAL):
+        elif is_real:
             severity = "warn"
         else:
             severity = "info"
         if severity == "info":
             action = "ack"
-        elif ask(TRIAGE_Q_MODEL):
+        elif is_model:
             action = "upgrade-model"
-        elif severity == "critical" and ask(TRIAGE_Q_CHECKS):
+        elif severity == "critical" and is_checks:
             action = "disable-all"
         else:
             action = "investigate"
