@@ -135,7 +135,7 @@ export function budgetFromChecks(rollup: unknown, pages: unknown, head: string):
     if (total === null) total = count;
     else if (count !== total) return ambiguousBudget();
     if (!Array.isArray(page.check_runs)) return ambiguousBudget();
-    runs.push(...page.check_runs);
+    for (const run of page.check_runs) runs.push(run);
   }
   if (runs.length !== total) return ambiguousBudget();
   const mapped: Record<string, unknown>[] = [];
@@ -230,21 +230,24 @@ export function readPrChecks(run: CheckRunner, prUrl: string): Promise<{ ok: boo
     const fail = (detail: string) => ({ ok: false, detail, head: "", body: "" });
     const got = await ghJson(run, ["pr", "view", prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefName,body"]);
     if (!got.ok) return fail(got.err);
-    if (!isRecord(got.data)) return fail("PR data unreadable");
-    const parsed = got.data;
-    const head = String(parsed.headRefOid ?? "");
-    const body = String(parsed.body ?? "");
-    if (parsed.state !== "OPEN") return fail(`state=${parsed.state}`);
-    const target = targetProblem(parsed.baseRefName);
-    if (target) return fail(target.detail);
-    if (parsed.mergeable !== "MERGEABLE") return fail(`mergeable=${parsed.mergeable}`);
-    const repo = repoOf(prUrl);
-    let budget: BudgetVerdict | undefined;
-    if (isBudgetRepo(repo)) {
-      const headVerdict = await headBudget(run, head, parsed.statusCheckRollup);
-      budget = headVerdict === "unreadable" ? ambiguousBudget() : headVerdict;
+    try {
+      const parsed = got.data as Record<string, unknown>;
+      const head = String(parsed.headRefOid ?? "");
+      const body = String(parsed.body ?? "");
+      if (parsed.state !== "OPEN") return fail(`state=${parsed.state}`);
+      const target = targetProblem(parsed.baseRefName);
+      if (target) return fail(target.detail);
+      if (parsed.mergeable !== "MERGEABLE") return fail(`mergeable=${parsed.mergeable}`);
+      const repo = repoOf(prUrl);
+      let budget: BudgetVerdict | undefined;
+      if (isBudgetRepo(repo)) {
+        const headVerdict = await headBudget(run, head, parsed.statusCheckRollup);
+        budget = headVerdict === "unreadable" ? ambiguousBudget() : headVerdict;
+      }
+      const chk = checksAreClean(parsed.statusCheckRollup, repo, budget);
+      return chk.ok ? { ok: true, detail: `mergeable; ${chk.detail}`, head, body } : fail(chk.detail);
+    } catch (err) {
+      return fail(String(err).slice(0, 200));
     }
-    const chk = checksAreClean(parsed.statusCheckRollup, repo, budget);
-    return chk.ok ? { ok: true, detail: `mergeable; ${chk.detail}`, head, body } : fail(chk.detail);
   })();
 }
