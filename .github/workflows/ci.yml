@@ -19,8 +19,8 @@ name: CI
 
 # FAST ON EVERY PULL REQUEST, FULL SUITE ON EVERY PUSH TO MAIN AND BY HAND. A pull request runs job `fast`, job `guard` (the browse-only, profiles and T3 hook suites, about eight minutes) and job `reached-lines` (a note that never blocks a merge; see its comment), in parallel. `fast` (about two minutes: the test-edit and refusal-baseline checks, the CI-coverage check, and the
 # agent-check, T3 workflow, vouch, seat-rule, profile and PR-check-shim suites; the workflow line-count ratchet is a step in `fast`, a few milliseconds). The whole suite runs on every push to main, and it stays off pull requests: it is slow, so it
-# stays off them until the median full-suite wall time is under 2 minutes, and each pull request carries its own curated checks (its Proven claims) as well. Every run of `tests` writes
-# `full-suite wall time: <seconds> s` to its log and run summary (steps "Start the full-suite timer" to "Log the full-suite wall time"), so that median can be read. To run the whole suite by hand:
+# stays off them while each pull request carries its own curated checks (its Proven claims). Full-CI wall time is read from the completed Actions run's
+# creation (`created_at`) through its last check completion (including queues and reconciliation), never from runner 1 alone. To run the whole suite by hand:
 #   gh workflow run ci.yml --ref <branch>        (a person or an agent)
 # Every other job below is skipped on a pull request (`github.event_name != 'pull_request'`). On a push to main the suite runs in full and job `plan` may skip it by reuse; the PR-only steps
 # (test edits, refusal baseline, proof shape, untested hunks, tested-tree record) are skipped. On a manual run every `github.event_name == 'pull_request'` or `'push'` condition inside the jobs is dead too, and `plan` is skipped.
@@ -403,8 +403,10 @@ jobs:
   # New Linux suites go in scripts/ci-linux.sh (the ci-par.py list, or its timing-bound tail), not as new steps
   # here. Main's old inline steps are gone; the list in scripts/ci-linux.sh is the one source.
   # On a pull request this job is skipped and shown as `tests (main and manual runs)`, so no pull request run carries the name `tests`. Its evidence is read by job `suite-time-budget`.
-  # AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (matrix shard 1 and 2). Leg 1 keeps the name `tests` and the full-suite
-  # clock; leg 2 is `tests-workflows-shard-2`. Both use the same Python, Node and chezmoi setup. Only leg 1 needs the apt packages and Pi SDK cache.
+  # AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (matrix shard 1 and 2), and then both legs alternate the
+  # ordinary Linux pool specs from scripts/ci-linux.sh. Leg 1 keeps the name `tests` and its runner-1-only timer (not full CI) plus the 10 special
+  # parts, Pi SDK cache, Node/Bun, held tests and one-off checks; leg 2 is `tests-workflows-shard-2`. Both use the same Python, Node, chezmoi and
+  # apt package setup. Job `suite-time-budget` (`ci-time-budget`) reconciles both workflow shards and both pool legs fail-closed.
   # Exception to "within existing resources" (AGENT-323, #6109): one extra standard GitHub-hosted Linux runner, full runs only (this job).
   tests:
     name: ${{ github.event_name == 'pull_request' && (matrix.shard == 2 && 'tests-workflows-shard-2 (main and manual runs)' || 'tests (main and manual runs)') || (matrix.shard == 2 && 'tests-workflows-shard-2' || 'tests') }}
@@ -450,7 +452,6 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/chezmoi" --version
       - name: apt packages for the Linux suites (zsh, lsof, rsync, openssh-server, bubblewrap)
-        if: ${{ matrix.shard == 1 }}
         run: sudo apt-get install -y -qq zsh lsof rsync openssh-server bubblewrap >/dev/null
       # A commit that cuts text from an existing test needs a `Test-edit:` line in its message (dotfiles#629 commit 236a1ce). Its own unit
       # suite is tests/test-edit-check, in scripts/ci-linux.sh. PRs only: it needs the PR's base, and main has none.
@@ -499,29 +500,30 @@ jobs:
           with open(os.path.join(temp, "marker.json"), "w", encoding="utf-8") as fh:
               json.dump(marker, fh)
           PY
-      # Wall time of scripts/ci-linux.sh on leg 1: this step, the "Linux checks" step and the stop step below. Only a push to main or a manual run gets here. Read the numbers with
-      # `gh run view <id> --log | grep -E 'Z full-suite wall time: [0-9]+ s$'` (a failed run ends in `(suite failed)` and is not matched). On leg 1 this is the primary
-      # leg's Linux run: its shard (shard 1 of tests/t3-workflows), then the remaining Linux work. The cross-shard budget is job `suite-time-budget`, a separate measure.
-      - name: Start the full-suite timer
-        id: suite_start
+      # Wall time of scripts/ci-linux.sh on runner 1 only: this step, the "Linux checks" step and the stop step below. It measures leg 1 alone (not
+      # leg 2, queues, or reconciliation) and cannot declare full-suite success or full-CI duration. Full-CI wall time is measured from the completed
+      # Actions run's created_at through its last check completion.
+      - name: Start the runner-1 timer
+        id: runner1_start
         if: ${{ matrix.shard == 1 }}
         run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: "Linux checks: scripts/ci-linux.sh (the node tests, then every Linux Python suite via scripts/ci-par.py)"
         # TMPDIR in RAM, as kgate-ci.toml's scratch_tmpfs does in kgate: a full run peaks at about 1.7 GiB of temp files, and on disk
         # their many creates and deletes cost CPU. Off switch: use plain `scripts/ci-linux.sh` here (and drop scratch_tmpfs there).
-        # The shard names reach only the two ci-par calls in scripts/ci-linux.sh (never another process it starts). Each leg has its own evidence file.
+        # The shard names reach only the two ci-par calls in scripts/ci-linux.sh (never another process it starts). Each leg has its own evidence files.
         env:
           CI_WORKFLOW_SHARD: ${{ matrix.shard }}/2
           CI_WORKFLOW_SHARD_FILE: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
+          CI_POOL_EVIDENCE_FILE: ${{ runner.temp }}/pool-shard-${{ matrix.shard }}.json
           CI_LEG_START_FILE: ${{ runner.temp }}/leg-start-mono
           CI_MARKER_FILE: ${{ runner.temp }}/marker.json
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
-      # Only "Linux checks" runs between the two timers, so job.status here is the suite's result. A missing or non-numeric start writes no `seconds` and the step still exits 0.
-      - name: Stop the full-suite timer
-        id: suite_stop
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.suite_start.outcome == 'success' }}
+      # Only "Linux checks" runs between the two runner-1 timers, so job.status here is runner 1's result only (never full CI). A missing or non-numeric start writes no `seconds` and the step still exits 0.
+      - name: Stop the runner-1 timer
+        id: runner1_stop
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.runner1_start.outcome == 'success' }}
         env:
-          STARTED: ${{ steps.suite_start.outputs.started }}
+          STARTED: ${{ steps.runner1_start.outputs.started }}
           JOB_STATUS: ${{ job.status }}
         run: |
           case "${STARTED:-}" in
@@ -566,18 +568,21 @@ jobs:
           name: tested-tree-${{ steps.tested_tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree
           retention-days: 30
-      # Last step, so its line is the one thing to grep. A red suite is marked, so the median skips it.
-      - name: Log the full-suite wall time
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.suite_stop.outcome == 'success' }}
+      # Runner-1-only wall time: never represents full CI or leg 2.
+      - name: Log the runner-1 wall time
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.runner1_stop.outcome == 'success' }}
         env:
-          SECONDS_TAKEN: ${{ steps.suite_stop.outputs.seconds }}
-          FAILED: ${{ steps.suite_stop.outputs.failed }}
+          SECONDS_TAKEN: ${{ steps.runner1_stop.outputs.seconds }}
+          FAILED: ${{ steps.runner1_stop.outputs.failed }}
         run: |
           case "${SECONDS_TAKEN:-}" in
-            ""|*[!0-9]*) line="full-suite wall time: not measured" ;;
+            ""|*[!0-9]*) line="runner-1 scripts/ci-linux.sh wall time: not measured (runner 1 only; not full CI)" ;;
             *)
-              line="full-suite wall time: ${SECONDS_TAKEN} s"
-              if [ "${FAILED:-}" = true ]; then line="$line (suite failed)"; fi
+              if [ "${FAILED:-}" = true ]; then
+                line="runner-1 scripts/ci-linux.sh wall time: ${SECONDS_TAKEN} s (runner 1 failed; not full CI)"
+              else
+                line="runner-1 scripts/ci-linux.sh wall time: ${SECONDS_TAKEN} s (runner 1 only; not full CI)"
+              fi
               ;;
           esac
           echo "$line"
@@ -591,10 +596,18 @@ jobs:
           name: workflow-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/workflow-shard-${{ matrix.shard }}.json
           if-no-files-found: error
+      # Both legs: the pool's evidence (JSON: manifest, assignments, ordinary/special outcomes, setup/wait/pool/leg times). Reconciled fail-closed by `suite-time-budget`.
+      - name: "Keep the pool evidence (artifact pool-shard-<shard>-attempt-<attempt>)"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pool-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pool-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
 
-  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless both legs of job `tests` succeeded, and the two shards of
-  # tests/t3-workflows ran every test once, with the seven known skips, and their span across both runners (each runner's monotonic clock tied to the
-  # created_at of its marker artifact, uploaded just before its shard, bracketed by two monotonic readings) took more than 0 s and under 120 s. The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the
+  # THE REQUIRED BUDGET (AGENT-323). On a push to main and on a manual run it fails unless both legs of job `tests` succeeded, the two shards of
+  # tests/t3-workflows ran every test once with the seven known skips and span < 120 s across both runners, and both legs' Linux pool evidence reconciles
+  # fail-closed against the shared manifest (logs assignments, outcomes, setup, waits, pool and leg times). The reconcile is scripts/ci-par.py (CI_RECONCILE_SHARDS=1), on the
   # same pinned Python 3.14 as the tests. On a pull request it is skipped and named `suite-time-budget (main and manual runs)`. Branch protection requires
   # only `fast` and `merge-gate/passed`. The merge gate on cartwmic/dotfiles requires this check and `tests` as one same-run pair (dot_t3/workflows/merge-gate.ts
   # and dot_local/share/agent-harness/hooks/pr_plane_key.py).
@@ -623,17 +636,21 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ev/1" "$RUNNER_TEMP/ev/2"
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "workflow-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-1-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/1" || true
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "pool-shard-2-attempt-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/ev/2" || true
           # The listing gives each marker artifact's id, expiry, created_at and run: one JSON object a line. It moves into place only when every page was read,
           # so a failed or partial listing leaves no file, and the budget fails closed. `|| true` keeps this step going so the budget can say why.
           rm -f "$RUNNER_TEMP/ev/artifacts.jsonl" "$RUNNER_TEMP/ev/artifacts.jsonl.tmp"
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | tojson' > "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" \
             && mv "$RUNNER_TEMP/ev/artifacts.jsonl.tmp" "$RUNNER_TEMP/ev/artifacts.jsonl" || true
-      - name: "ci-time-budget: tests/t3-workflows under 120 s across both shards (blocking on cartwmic/dotfiles)"
+      - name: "ci-time-budget: tests/t3-workflows under 120 s and both pool legs reconciled (blocking on cartwmic/dotfiles)"
         env:
           CI_RECONCILE_SHARDS: "1"
           TESTS_RESULT: ${{ needs.tests.result }}
           CI_SHARD_EVIDENCE_1: ${{ runner.temp }}/ev/1/workflow-shard-1.json
           CI_SHARD_EVIDENCE_2: ${{ runner.temp }}/ev/2/workflow-shard-2.json
+          CI_POOL_EVIDENCE_1: ${{ runner.temp }}/ev/1/pool-shard-1.json
+          CI_POOL_EVIDENCE_2: ${{ runner.temp }}/ev/2/pool-shard-2.json
           CI_ARTIFACTS_FILE: ${{ runner.temp }}/ev/artifacts.jsonl
         run: python3 scripts/ci-par.py
 

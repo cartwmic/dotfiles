@@ -313,17 +313,17 @@ def counts(output):
     return int(ran[-1]), int(skipped.group(1)) if skipped else 0
 
 
-# AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (ci.yml job tests, matrix shard 1/2 and 2/2). Leg 1 runs shard 1 first,
-# then the rest of the Linux pool; leg 2 runs shard 2 and stops. Each shard runs its own jobs through scripts/ci-par-suites.py's one packed pool.
+# AGENT-323: tests/t3-workflows runs in two shards, one per standard Linux runner (ci.yml job tests, matrix shard 1/2 and 2/2). Both legs run their
+# workflow shard first, then alternate the ordinary Linux pool specs from scripts/ci-linux.sh; leg 1 also runs the special parts.
 SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
 CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
 CRASH_SECONDS = 71.405
 SHARD_GROUPS = 4
 EXPECTED_SKIPS = frozenset((EXCLUDED_LIVE, *PUBLIC_FIXTURE_IDS))
-# The names only the two ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
+# The names only the ci-par calls in scripts/ci-linux.sh and the budget job read. main() pops them all before any child starts.
 SHARD_ENV = ("CI_WORKFLOW_SHARD", "CI_WORKFLOW_SHARD_FILE", "CI_LEG_START_FILE", "CI_MARKER_FILE", "CI_ARTIFACTS_FILE", "CI_RECONCILE_SHARDS",
-             "CI_SHARD_EVIDENCE_1", "CI_SHARD_EVIDENCE_2", "TESTS_RESULT")
+             "CI_SHARD_EVIDENCE_1", "CI_SHARD_EVIDENCE_2", "CI_POOL_EVIDENCE_FILE", "CI_POOL_EVIDENCE_1", "CI_POOL_EVIDENCE_2", "TESTS_RESULT")
 # The artifact clock (AGENT-323). A leg's marker is one tiny artifact uploaded just before its shard, bracketed by two monotonic readings (ci.yml).
 # Its created_at (GitHub, whole UTC seconds) is the common reference. A runner's monotonic clock may run off the true rate by DRIFT (1000 ppm).
 DRIFT = 0.001
@@ -546,22 +546,30 @@ def _strs(ev, key):
     return v
 
 
-def _load_evidence(env):
-    """Both shards' evidence files as far as they can be read: ({shard: dict}, [problems]). Never raises. A file that is missing, not JSON, not an object or
-    written for the other shard is a problem, and that shard is left out."""
+def _load_shard_files(env, keys, label):
+    """Both legs' evidence files as far as they can be read: ({shard: dict}, [problems]). Never raises. A file that is missing, not JSON, not an
+    object or written for the other shard is a problem, and that shard is left out."""
     evs, problems = {}, []
-    for n, key in ((1, "CI_SHARD_EVIDENCE_1"), (2, "CI_SHARD_EVIDENCE_2")):
+    for n, key in keys:
         try:
             with open(env[key], encoding="utf-8") as fh:
                 ev = json.load(fh)
         except (OSError, ValueError, KeyError, TypeError) as e:
-            problems.append(f"shard {n} evidence missing or malformed ({e})")
+            problems.append(f"{label} {n} evidence missing or malformed ({e})")
             continue
         if not isinstance(ev, dict) or ev.get("shard") != n or type(ev.get("shard")) is not int:
-            problems.append(f"shard {n} evidence is for another shard")
+            problems.append(f"{label} {n} evidence is for another shard")
             continue
         evs[n] = ev
     return evs, problems
+
+
+def _load_evidence(env):
+    return _load_shard_files(env, ((1, "CI_SHARD_EVIDENCE_1"), (2, "CI_SHARD_EVIDENCE_2")), "shard")
+
+
+def _load_pool_evidence(env):
+    return _load_shard_files(env, ((1, "CI_POOL_EVIDENCE_1"), (2, "CI_POOL_EVIDENCE_2")), "pool shard")
 
 
 def _shown(v):
@@ -569,15 +577,48 @@ def _shown(v):
     return repr(v) if type(v) in (int, float) and math.isfinite(v) else "not recorded"
 
 
-def _failed_names(evs):
-    """The jobs each shard's own evidence names as failed, as 'shard N: job' (only non-empty strings are shown)."""
+def _collect_failed(evs, field, label):
+    """Non-empty failure labels from each shard's evidence under `field`, formatted as '<label> N: <item>'."""
     names = []
     for n in sorted(evs):
-        failed = evs[n].get("failed_jobs")
+        failed = evs[n].get(field)
         for name in failed if type(failed) is list else []:
             if type(name) is str and name:
-                names.append(f"shard {n}: {name}")
+                names.append(f"{label} {n}: {name}")
     return names
+
+
+def _failed_names(evs):
+    """The jobs each shard's own evidence names as failed, as 'shard N: job' (only non-empty strings are shown)."""
+    return _collect_failed(evs, "failed_jobs", "shard")
+
+
+def _failed_pool_items(pevs):
+    """The items each leg's pool evidence names as failed, as 'pool shard N: item'."""
+    return _collect_failed(pevs, "failed_items", "pool shard")
+
+
+def _describe_pool(pevs):
+    """What each leg's pool evidence shows, whatever else failed. Never raises."""
+    lines = []
+    for n in sorted(pevs):
+        pev = pevs[n]
+        failed = pev.get("failed")
+        status = "failed" if failed is True else "passed" if failed is False else "status not recorded"
+        ord_res = pev.get("ordinary_results")
+        sp_res = pev.get("special_results")
+        if (type(ord_res) is list and type(sp_res) is list
+                and all(type(r) is dict and type(r.get("ran")) is int and type(r.get("skipped")) is int for r in ord_res + sp_res)):
+            ran = sum(r["ran"] for r in ord_res + sp_res)
+            skipped = sum(r["skipped"] for r in ord_res + sp_res)
+            counts_text = f"{len(ord_res)} ordinary + {len(sp_res)} special parts, {ran} ran ({skipped} skipped)"
+        else:
+            counts_text = "pool results not recorded"
+        lines.append(f"pool shard {n}: {status}, slots {_shown(pev.get('slots'))}, {counts_text}, "
+                     f"pool seconds {_shown(pev.get('pool_seconds'))}, leg seconds {_shown(pev.get('leg_seconds'))}")
+    named = _failed_pool_items(pevs)
+    lines.append("failed pool items: " + ("; ".join(named) if named else "none named in the evidence"))
+    return lines
 
 
 def _describe(evs):
@@ -782,20 +823,267 @@ def _reconcile(env, report, evs, reached, rows, artifact_problems):
     return f"span {span!r} s, worst case {span_hi!r} s (budget 120 s)"
 
 
+def split_ordinary_specs(ordinary_specs):
+    """Alternating split of ordinary specs: (ordinary[0::2], ordinary[1::2]), preserving order and rejecting empty or duplicate lists."""
+    if not isinstance(ordinary_specs, list) or not ordinary_specs or any(type(s) is not str or not s for s in ordinary_specs):
+        raise ShardFail("ordinary suite list is empty or malformed")
+    if len(set(ordinary_specs)) != len(ordinary_specs):
+        seen = set()
+        dups = sorted({s for s in ordinary_specs if s in seen or seen.add(s)})
+        raise ShardFail(f"duplicate ordinary specs in manifest: {', '.join(dups)}")
+    return ordinary_specs[0::2], ordinary_specs[1::2]
+
+
+def _pool_manifest(ordinary_all, per_test, split_args, shards_arg):
+    """Canonical pool manifest from parsed CLI arguments, excluding SHARD_DIR."""
+    return {
+        "ordinary": list(ordinary_all),
+        "per_test": list(per_test),
+        "split": [[int(n), spec] for n, spec in split_args],
+        "shards": [int(shards_arg[0]), shards_arg[1]] if shards_arg else None,
+    }
+
+
+def _pool_ordinary_failures(assigned_ordinary, ordinary_results):
+    """Local verification that `ordinary_results` covers `assigned_ordinary` once each with >= 1 test run."""
+    out = []
+    ord_seen = {}
+    for rec in ordinary_results:
+        ord_seen[rec["suite"]] = ord_seen.get(rec["suite"], 0) + 1
+        if rec["rc"] == 0 and rec["ran"] < 1:
+            out.append((rec["suite"], rec["seconds"], "ran 0 tests in ordinary suite"))
+    for spec in assigned_ordinary:
+        if ord_seen.get(spec, 0) != 1:
+            out.append((spec, 0.0, f"ordinary suite ran {ord_seen.get(spec, 0)} times, expected once"))
+    for spec in sorted(set(ord_seen) - set(assigned_ordinary)):
+        out.append((spec, 0.0, "unexpected ordinary suite result"))
+    return out
+
+
+def _is_finite_num(v):
+    return type(v) in (int, float) and math.isfinite(v)
+
+
+def _validate_pool_manifest(m1, m2):
+    """Validate and unpack the shared pool manifest across both legs."""
+    if not isinstance(m1, dict) or m1 != m2 or set(m1) != {"ordinary", "per_test", "split", "shards"}:
+        raise ShardFail("pool manifests are missing, malformed, or differ between legs")
+    want_ord_1, want_ord_2 = split_ordinary_specs(m1["ordinary"])
+    per_test = m1["per_test"]
+    if type(per_test) is not list or len(set(per_test)) != len(per_test) or any(type(d) is not str or not d for d in per_test):
+        raise ShardFail("pool manifest per_test list is malformed")
+    split = m1["split"]
+    if (type(split) is not list or any(type(item) is not list or len(item) != 2 or type(item[0]) is not int or item[0] < 1
+                                       or type(item[1]) is not str or not item[1] for item in split)):
+        raise ShardFail("pool manifest split list is malformed")
+    split_specs = [item[1] for item in split]
+    if len(set(split_specs)) != len(split_specs):
+        raise ShardFail("pool manifest split list has duplicate specs")
+    shards = m1["shards"]
+    if shards is not None and (type(shards) is not list or len(shards) != 2 or type(shards[0]) is not int or shards[0] < 1
+                              or type(shards[1]) is not str or not shards[1]):
+        raise ShardFail("pool manifest shards entry is malformed")
+    return want_ord_1, want_ord_2, per_test, split, shards
+
+
+def _validate_pool_leg_times(n, pev, wev):
+    """Verify required monotonic timestamps and durations for leg `n` against its workflow shard evidence."""
+    leg_start = pev.get("leg_start_mono")
+    pool_start = pev.get("pool_start_mono")
+    pool_end = pev.get("pool_end_mono")
+    pool_secs = pev.get("pool_seconds")
+    leg_secs = pev.get("leg_seconds")
+    wf_leg_start = wev.get("leg_start_mono")
+    wf_first = wev.get("first_mono")
+    wf_last = wev.get("last_mono")
+    if not all(_is_finite_num(v) for v in (leg_start, pool_start, pool_end, pool_secs, leg_secs, wf_leg_start, wf_first, wf_last)):
+        raise ShardFail(f"pool shard {n} or workflow shard {n} has missing or non-finite timestamps")
+    if abs(leg_start - wf_leg_start) > 1e-9:
+        raise ShardFail(f"pool shard {n} leg_start_mono does not match workflow shard {n}")
+    if not (leg_start <= wf_first <= wf_last <= pool_start <= pool_end):
+        raise ShardFail(f"pool shard {n} timestamps are reversed or overlap workflow shard {n}")
+    if pool_secs < 0 or leg_secs <= 0 or abs(pool_secs - (pool_end - pool_start)) > 1e-3 or abs(leg_secs - (pool_end - leg_start)) > 1e-3:
+        raise ShardFail(f"pool shard {n} pool or leg duration is inconsistent")
+    return wf_first - leg_start, wf_last - wf_first, pool_start - wf_last, pool_secs, leg_secs
+
+
+def _validate_ordinary_leg(n, pev, want_ord):
+    """Verify ordinary assignments and outcomes on leg `n`."""
+    if pev.get("assigned_ordinary") != want_ord:
+        raise ShardFail(f"pool shard {n} assigned_ordinary does not match alternating manifest")
+    ord_res = pev.get("ordinary_results")
+    if type(ord_res) is not list:
+        raise ShardFail(f"pool shard {n} ordinary_results is missing or malformed")
+    for r in ord_res:
+        if (type(r) is not dict or type(r.get("suite")) is not str or not r["suite"] or type(r.get("rc")) is not int
+                or type(r.get("ran")) is not int or type(r.get("skipped")) is not int or r["skipped"] < 0
+                or not _is_finite_num(r.get("seconds")) or r["seconds"] < 0):
+            raise ShardFail(f"pool shard {n} has a malformed ordinary result record")
+        if r["rc"] != 0:
+            raise ShardFail(f"pool shard {n} failed ordinary suite {r['suite']} (exit {r['rc']})")
+        if r["ran"] < 1:
+            raise ShardFail(f"pool shard {n} ran 0 tests in ordinary suite {r['suite']}")
+    got_suites = [r["suite"] for r in ord_res]
+    if len(set(got_suites)) != len(got_suites):
+        raise ShardFail(f"pool shard {n} has duplicate ordinary suite results")
+    missing = [s for s in want_ord if s not in set(got_suites)]
+    if missing:
+        raise ShardFail(f"pool shard {n} missed ordinary suites: {', '.join(missing)}")
+    unexpected = [s for s in got_suites if s not in set(want_ord)]
+    if unexpected:
+        raise ShardFail(f"pool shard {n} ran unexpected ordinary suites: {', '.join(unexpected)}")
+
+
+def _validate_special_leg1(pev1, per_test, split, shards):
+    """Verify leg 1's assigned special groups and part outcomes against the manifest."""
+    split_counts = {spec: cnt for cnt, spec in split}
+    want_groups = [("per_test", d) for d in per_test] + [("split", spec) for _, spec in split] + ([("shards", shards[1])] if shards else [])
+    assigned_sp = pev1.get("assigned_special")
+    if type(assigned_sp) is not list:
+        raise ShardFail("pool shard 1 assigned_special is missing or malformed")
+    by_assigned = {}
+    for sp in assigned_sp:
+        if type(sp) is not dict:
+            raise ShardFail("pool shard 1 has a malformed assigned_special entry")
+        kind, group, expected_ran, parts = sp.get("kind"), sp.get("group"), sp.get("expected_ran"), sp.get("parts")
+        if (kind not in ("per_test", "split", "shards") or type(group) is not str or not group
+                or type(expected_ran) is not int or expected_ran < 1
+                or type(parts) is not list or not parts or len(set(parts)) != len(parts) or any(type(p) is not str or not p for p in parts)):
+            raise ShardFail("pool shard 1 has a malformed special group assignment")
+        if (kind, group) in by_assigned:
+            raise ShardFail(f"pool shard 1 has duplicate special assignment {kind}:{group}")
+        if kind == "split" and group in split_counts:
+            want_parts_n = min(split_counts[group], expected_ran)
+            if parts != [f"{group} [part {k + 1} of {want_parts_n}]" for k in range(want_parts_n)]:
+                raise ShardFail(f"pool shard 1 split parts for {group} do not match --split {split_counts[group]}")
+        elif kind == "shards" and shards is not None:
+            if len(parts) > shards[0] or any(not p.startswith(f"{group} [part ") for p in parts):
+                raise ShardFail(f"pool shard 1 shard parts for {group} do not match --shards {shards[0]}")
+        elif kind == "per_test" and len(parts) != expected_ran:
+            raise ShardFail(f"pool shard 1 per_test parts for {group} do not match expected count {expected_ran}")
+        by_assigned[(kind, group)] = sp
+    missing_groups = [f"{k}:{g}" for k, g in want_groups if (k, g) not in by_assigned]
+    if missing_groups:
+        raise ShardFail(f"pool shard 1 missed special groups: {', '.join(missing_groups)}")
+    unexpected_groups = [f"{k}:{g}" for k, g in by_assigned if (k, g) not in set(want_groups)]
+    if unexpected_groups:
+        raise ShardFail(f"pool shard 1 has unexpected special groups: {', '.join(unexpected_groups)}")
+    sp_res = pev1.get("special_results")
+    if type(sp_res) is not list:
+        raise ShardFail("pool shard 1 special_results is missing or malformed")
+    res_by_group = {}
+    for r in sp_res:
+        if (type(r) is not dict or r.get("kind") not in ("per_test", "split", "shards") or type(r.get("group")) is not str
+                or not r["group"] or type(r.get("name")) is not str or not r["name"] or type(r.get("rc")) is not int
+                or type(r.get("ran")) is not int or type(r.get("skipped")) is not int or r["skipped"] < 0
+                or not _is_finite_num(r.get("seconds")) or r["seconds"] < 0):
+            raise ShardFail("pool shard 1 has a malformed special result record")
+        if r["rc"] != 0:
+            raise ShardFail(f"pool shard 1 failed special part {r['name']} (exit {r['rc']})")
+        if r["ran"] < 1:
+            raise ShardFail(f"pool shard 1 ran 0 tests in special part {r['name']}")
+        key = (r["kind"], r["group"])
+        if key not in by_assigned:
+            raise ShardFail(f"pool shard 1 ran unexpected special group {r['kind']}:{r['group']}")
+        res_by_group.setdefault(key, []).append(r)
+    for key, sp in by_assigned.items():
+        group_res = res_by_group.get(key, [])
+        got_parts = [r["name"] for r in group_res]
+        if len(set(got_parts)) != len(got_parts):
+            raise ShardFail(f"pool shard 1 has duplicate special part results for {key[0]}:{key[1]}")
+        if set(got_parts) != set(sp["parts"]):
+            raise ShardFail(f"pool shard 1 special parts for {key[0]}:{key[1]} do not match assigned parts")
+        if sum(r["ran"] for r in group_res) != sp["expected_ran"]:
+            raise ShardFail(f"pool shard 1 ran {sum(r['ran'] for r in group_res)} tests for {key[0]}:{key[1]}, expected {sp['expected_ran']}")
+    return assigned_sp
+
+
+def _reconcile_pool(env, report, pevs, workflow_evs, run_id, attempt, sha):
+    """Fail-closed reconciliation of both legs' Linux pool evidence against the shared manifest and workflow evidence."""
+    if env.get("TESTS_RESULT") != "success":
+        raise ShardFail(f"tests {env.get('TESTS_RESULT') or 'missing'}")
+    if not (run_id and attempt and sha):
+        raise ShardFail("no run id, run attempt or sha")
+    if sorted(pevs) != [1, 2] or sorted(workflow_evs) != [1, 2]:
+        raise ShardFail("missing pool or workflow evidence for one or both legs")
+    leg_timings = {}
+    for n in (1, 2):
+        pev = pevs[n]
+        if not isinstance(pev, dict) or type(pev.get("shard")) is not int or pev.get("shard") != n:
+            raise ShardFail(f"pool shard {n} evidence is missing or for another shard")
+        if type(pev.get("of")) is not int or pev["of"] != 2 or pev.get("run_id") != run_id or pev.get("run_attempt") != attempt or pev.get("sha") != sha:
+            raise ShardFail(f"pool shard {n} evidence is from another run, attempt or commit")
+        if pev.get("failed") is not False:
+            raise ShardFail(f"pool shard {n} did not pass")
+        if type(pev.get("slots")) is not int or pev["slots"] < 1:
+            raise ShardFail(f"pool shard {n} slot count {pev.get('slots')!r} is invalid")
+        leg_timings[n] = _validate_pool_leg_times(n, pev, workflow_evs[n])
+    want_ord_1, want_ord_2, per_test, split, shards = _validate_pool_manifest(pevs[1].get("manifest"), pevs[2].get("manifest"))
+    _validate_ordinary_leg(1, pevs[1], want_ord_1)
+    _validate_ordinary_leg(2, pevs[2], want_ord_2)
+    if pevs[2].get("assigned_special") != [] or pevs[2].get("special_results") != []:
+        raise ShardFail("pool shard 2 must not be assigned or run special work")
+    assigned_sp = _validate_special_leg1(pevs[1], per_test, split, shards)
+    report.append(
+        f"pool manifest: {len(pevs[1]['manifest']['ordinary'])} ordinary specs "
+        f"(leg 1: {len(want_ord_1)}, leg 2: {len(want_ord_2)}), "
+        f"{len(assigned_sp)} special groups ({sum(len(sp['parts']) for sp in assigned_sp)} parts on leg 1)"
+    )
+    for n in (1, 2):
+        pev = pevs[n]
+        all_res = pev["ordinary_results"] + pev["special_results"]
+        ran_n = sum(r["ran"] for r in all_res)
+        skip_n = sum(r["skipped"] for r in all_res)
+        setup_s, wf_s, wait_s, pool_s, leg_s = leg_timings[n]
+        sp_groups_n = len(assigned_sp) if n == 1 else 0
+        report.append(
+            f"pool leg {n}: slots {pev['slots']}, assigned {len(pev['assigned_ordinary'])} ordinary + {sp_groups_n} special groups, "
+            f"ran {ran_n} (ok {ran_n - skip_n}, skipped {skip_n}), "
+            f"setup {setup_s:.3f}s, workflow {wf_s:.3f}s, wait {wait_s:.3f}s, pool {pool_s:.3f}s, leg {leg_s:.3f}s"
+        )
+        report.append(f"pool leg {n} ordinary specs: {', '.join(pev['assigned_ordinary'])}")
+    if assigned_sp:
+        report.append(
+            "pool leg 1 special groups: "
+            + ", ".join(f"{sp['kind']}:{sp['group']}({len(sp['parts'])}p/{sp['expected_ran']}t)" for sp in assigned_sp)
+        )
+    total_ran = sum(r["ran"] for n in (1, 2) for r in pevs[n]["ordinary_results"] + pevs[n]["special_results"])
+    total_skip = sum(r["skipped"] for n in (1, 2) for r in pevs[n]["ordinary_results"] + pevs[n]["special_results"])
+    slower_pool = max((1, 2), key=lambda n: pevs[n]["pool_seconds"])
+    slower_leg = max((1, 2), key=lambda n: pevs[n]["leg_seconds"])
+    report.append(
+        f"pool totals: {total_ran} ran, {total_skip} skipped; "
+        f"slower pool leg {slower_pool} ({pevs[slower_pool]['pool_seconds']:.3f}s), "
+        f"slower full leg {slower_leg} ({pevs[slower_leg]['leg_seconds']:.3f}s)"
+    )
+    return (
+        f"pool {total_ran} ran, {total_skip} skipped "
+        f"(leg 1 {pevs[1]['pool_seconds']:.1f}s, leg 2 {pevs[2]['pool_seconds']:.1f}s; "
+        f"leg totals {pevs[1]['leg_seconds']:.1f}s / {pevs[2]['leg_seconds']:.1f}s)"
+    )
+
+
 def reconcile_shards(env):
-    """ci.yml's budget job (CI_RECONCILE_SHARDS=1): the two shards' evidence reconciled against the full listing and timed across both machines.
+    """ci.yml's budget job (CI_RECONCILE_SHARDS=1): the two shards' workflow and pool evidence reconciled against the full listing and manifest.
     Prints one `ci-time-budget:` verdict and the measurements; returns 0 only on OK. Any missing, malformed or unreliable input is a FAIL."""
-    report, evs, reached = [], {}, {}
+    report, evs, pevs, reached = [], {}, {}, {}
     rows, artifact_problems = _load_artifacts(env)   # never raises; a problem is named where the clock is checked
+    loaded_pool, pool_problems = _load_pool_evidence(env)
+    pevs.update(loaded_pool)
     try:
-        verdict = "OK - " + _reconcile(env, report, evs, reached, rows, artifact_problems)
+        wf_summary = _reconcile(env, report, evs, reached, rows, artifact_problems)
+        if pool_problems:
+            raise ShardFail("; ".join(pool_problems))
+        run_id, attempt, sha = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", ""), os.environ.get("GITHUB_SHA", "")
+        pool_summary = _reconcile_pool(env, report, pevs, evs, run_id, attempt, sha)
+        verdict = f"OK - {wf_summary}; {pool_summary}"
         status = 0
     except Exception as e:   # fail closed: anything unexpected in the evidence is a FAIL, never a pass
-        named = _failed_names(evs)
+        named = _failed_names(evs) + _failed_pool_items(pevs)
         verdict = f"FAIL - {e}" + (f" (failed jobs: {'; '.join(named)})" if named else "")
         # What the evidence shows, ahead of whatever the checks reached; a red tests job is shown the same way. The clock lines are added here only when
         # the checks did not reach the clock, since a later failure has already printed them.
-        report[0:0] = _describe(evs) + ([] if reached else _clock_report(evs, rows, artifact_problems))
+        report[0:0] = _describe(evs) + _describe_pool(pevs) + ([] if reached else _clock_report(evs, rows, artifact_problems))
         status = 1
     line = "ci-time-budget: " + verdict
     print(line)
@@ -807,16 +1095,16 @@ def reconcile_shards(env):
     return status
 
 
-def shard_leg_problem(path):
-    """Leg 1's check of its own shard run (the pool never runs the shard's suite again): None when shard 1 wrote a passing evidence file, else why not."""
+def shard_leg_problem(path, expected_shard=1):
+    """Leg n's check of its own shard run (the pool never runs the shard's suite again): None when shard n wrote a passing evidence file, else why not."""
     try:
         with open(path, encoding="utf-8") as fh:
             ev = json.load(fh)
     except (OSError, ValueError) as e:
-        return f"the shard-1 evidence is unreadable ({e})"
-    if not isinstance(ev, dict) or ev.get("shard") != 1 or ev.get("failed") is not False:
+        return f"the shard-{expected_shard} evidence is unreadable ({e})"
+    if not isinstance(ev, dict) or ev.get("shard") != expected_shard or type(ev.get("shard")) is not int or ev.get("failed") is not False:
         failed = ev.get("failed_jobs", []) if isinstance(ev, dict) else []
-        return "shard 1 did not pass: " + (", ".join(str(n) for n in failed) or "its evidence file says failed or is malformed")
+        return f"shard {expected_shard} did not pass: " + (", ".join(str(n) for n in failed) or "its evidence file says failed or is malformed")
     return None
 
 
@@ -962,14 +1250,58 @@ def main():
     if args.shards and not (args.shards[0].isdigit() and int(args.shards[0]) > 0):
         ap.error("--shards N must be a positive integer")
     shard_problem = None
-    if shard:   # leg 1's pool call (ci-linux.sh): tests/t3-workflows is not run here again, shard 1's evidence is checked instead
-        if shard != "1/2" or change or not shard_env["CI_WORKFLOW_SHARD_FILE"] or SHARD_DIR not in args.suites:
-            print(f"FAILED (shard {shard!r}: only leg 1 (1/2) runs the pool, and its suites must include {SHARD_DIR})")
+    pool_ev = None
+    pool_ev_file = shard_env["CI_POOL_EVIDENCE_FILE"]
+    if shard:   # sharded pool call (ci-linux.sh): both legs alternate ordinary specs; leg 1 also runs special work
+        if (shard not in ("1/2", "2/2") or change or not shard_env["CI_WORKFLOW_SHARD_FILE"]
+                or not shard_env["CI_LEG_START_FILE"] or not pool_ev_file or SHARD_DIR not in args.suites):
+            print(f"FAILED (shard {shard!r}: needs 1/2 or 2/2, CI_WORKFLOW_SHARD_FILE, CI_LEG_START_FILE, CI_POOL_EVIDENCE_FILE, and {SHARD_DIR} in suites)")
             return 1
-        args.suites = [s for s in args.suites if s != SHARD_DIR]
-        shard_problem = shard_leg_problem(shard_env["CI_WORKFLOW_SHARD_FILE"])
-        print(f"{SHARD_DIR}: shard 1 of 2 ran first in its own step; the pool runs the rest", flush=True)
+        shard_n = int(shard[0])
+        ordinary_all = [s for s in args.suites if s != SHARD_DIR]
+        manifest = _pool_manifest(ordinary_all, args.per_test, args.split, args.shards)
+        pool_start = time.monotonic()
+        pool_ev = {
+            "shard": shard_n, "of": 2,
+            "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+            "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+            "sha": os.environ.get("GITHUB_SHA", ""),
+            "slots": SUITE_PROCESSES,
+            "manifest": manifest,
+            "assigned_ordinary": [], "assigned_special": [],
+            "ordinary_results": [], "special_results": [],
+            "leg_start_mono": None, "pool_start_mono": pool_start,
+            "pool_end_mono": None, "pool_seconds": None, "leg_seconds": None,
+            "failed_items": [], "failed": True,
+        }
+        try:
+            leg1_ord, leg2_ord = split_ordinary_specs(ordinary_all)
+        except Exception as e:
+            pool_ev["pool_end_mono"] = time.monotonic()
+            pool_ev["pool_seconds"] = pool_ev["pool_end_mono"] - pool_start
+            pool_ev["failed_items"] = [str(e)]
+            write_json(pool_ev_file, pool_ev)
+            print(f"FAILED (shard {shard}: {e})")
+            return 1
+        assigned_ordinary = leg1_ord if shard_n == 1 else leg2_ord
+        pool_ev["assigned_ordinary"] = list(assigned_ordinary)
+        args.suites = list(assigned_ordinary)
+        if shard_n == 2:
+            args.per_test = []
+            args.split = []
+            args.shards = None
+            args.hold = []
+        shard_problem = shard_leg_problem(shard_env["CI_WORKFLOW_SHARD_FILE"], expected_shard=shard_n)
+        print(f"{SHARD_DIR}: shard {shard_n} of 2 ran first in its own step; pool leg {shard_n} runs {len(assigned_ordinary)} of {len(ordinary_all)} ordinary specs", flush=True)
 
+    try:
+        return _run_pool(args, change, shard_env, shard, assigned_ordinary if shard else [], shard_problem, pool_ev, pool_start if shard else 0.0)
+    finally:
+        if pool_ev is not None:
+            write_json(pool_ev_file, pool_ev)
+
+
+def _run_pool(args, change, shard_env, shard, assigned_ordinary, shard_problem, pool_ev, pool_start):
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
@@ -1042,15 +1374,18 @@ def main():
         # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
         fork_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-fork.py")
 
-        def submit_fork(d, pattern, parts, jobs, name, group):
-            forks[submit(name, [sys.executable, fork_py, d, pattern, str(parts), str(jobs), name], None, "fork", group)] = d
+        def submit_fork(d, pattern, parts, jobs, name, group, fkind):
+            fut = submit(name, [sys.executable, fork_py, d, pattern, str(parts), str(jobs), name], None, "fork", group)
+            forks[fut] = d
+            fork_meta[fut] = (fkind, group)
 
         forks = {}   # a fork job's future -> its directory
+        fork_meta = {}   # a fork job's future -> (kind, group)
         for d in args.per_test:
-            submit_fork(d, "test*.py", 0, TEST_PROCESSES, d, d)
+            submit_fork(d, "test*.py", 0, TEST_PROCESSES, d, d, "per_test")
         for n, spec in args.split:
             d, _, pattern = spec.partition(":")
-            submit_fork(d, pattern or "test*.py", int(n), int(n), spec, spec)
+            submit_fork(d, pattern or "test*.py", int(n), int(n), spec, spec, "split")
         if args.shards:
             n, d = int(args.shards[0]), args.shards[1]
             try:
@@ -1064,10 +1399,15 @@ def main():
                 ids = [i for i in ids if i not in args.hold]
                 print(f"{d}: {listed} ids, {len(args.hold)} held, the other {len(ids)} dealt round-robin to {n} parts: "
                       + ", ".join(str(len(ids[k::n])) for k in range(n)), flush=True)
+                shard_parts = []
                 for k in range(n):
                     part = ids[k::n]
                     if part:   # no ids would make unittest discover everything in DIR
-                        submit(f"{d} [part {k + 1} of {n}]", [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
+                        pname = f"{d} [part {k + 1} of {n}]"
+                        shard_parts.append(pname)
+                        submit(pname, [sys.executable, "-m", "unittest", "-v", *part], d, "suite", d)
+                if pool_ev is not None:
+                    pool_ev["assigned_special"].append({"kind": "shards", "group": d, "expected_ran": len(ids), "parts": shard_parts})
         expect.update(change_expect)
         expect.update(full_expect)   # full mode's listing, made before the jobs were cut
         for d in measured:   # the listing each file's count is checked against (a directory whose listing failed was reported above)
@@ -1091,6 +1431,11 @@ def main():
                     results += [(r["suite"], r["rc"], r["out"], r["secs"], group_of.get(r["suite"], r["suite"])) for r in records]
                     events_by_spec.update({r["suite"]: r["events"] for r in records if "events" in r})
                     for r in records:
+                        if pool_ev is not None:
+                            ran_r, skip_r = counts(r["out"])
+                            pool_ev["ordinary_results"].append(
+                                {"suite": r["suite"], "rc": r["rc"], "ran": ran_r, "skipped": skip_r, "seconds": r["secs"]}
+                            )
                         d = group_of.get(r["suite"])
                         if d:
                             lo, hi = spans.get(d, (r["start"], r["end"]))
@@ -1107,9 +1452,39 @@ def main():
                     continue
                 test_count += answer["listed"]
                 results += [(r["name"], r["rc"], r["out"], r["secs"], group) for r in answer["results"]]
+                if pool_ev is not None:
+                    fkind, fgroup = fork_meta[fut]
+                    pool_ev["assigned_special"].append(
+                        {"kind": fkind, "group": fgroup, "expected_ran": answer["listed"], "parts": [r["name"] for r in answer["results"]]}
+                    )
+                    for r in answer["results"]:
+                        ran_r, skip_r = counts(r["out"])
+                        pool_ev["special_results"].append(
+                            {"kind": fkind, "group": fgroup, "name": r["name"], "rc": r["rc"], "ran": ran_r, "skipped": skip_r, "seconds": r["secs"]}
+                        )
             else:
                 results.append((name, rc, out, secs, group))
+                if pool_ev is not None:
+                    ran_s, skip_s = counts(out)
+                    pool_ev["special_results"].append(
+                        {"kind": "shards", "group": group, "name": name, "rc": rc, "ran": ran_s, "skipped": skip_s, "seconds": secs}
+                    )
     wall = time.monotonic() - start
+    if pool_ev is not None:
+        pool_end = time.monotonic()
+        pool_ev["pool_end_mono"] = pool_end
+        pool_ev["pool_seconds"] = pool_end - pool_start
+        try:
+            with open(shard_env["CI_LEG_START_FILE"], encoding="utf-8") as fh:
+                leg_start = float(fh.read().strip())
+        except (OSError, ValueError, TypeError):
+            leg_start = None
+        if leg_start is not None and math.isfinite(leg_start) and leg_start <= pool_start <= pool_end:
+            pool_ev["leg_start_mono"] = leg_start
+            pool_ev["leg_seconds"] = pool_end - leg_start
+        else:
+            failures.append(("leg-start-mono", 0.0, "CI_LEG_START_FILE missing, unreadable, non-finite, or reversed"))
+        failures.extend(_pool_ordinary_failures(assigned_ordinary, pool_ev["ordinary_results"]))
     # A measured suite must add up to its listing: each file the listing has gets a job, each job's spec gives exactly one record, and each
     # record runs the tests the listing finds in its file.
     for d, specs in measured.items():
@@ -1181,6 +1556,12 @@ def main():
             print(f"{d}: elapsed {spans[d][1] - spans[d][0]:.1f}s from its first file to its last ({files_n} files, {len(measured[d])} jobs, heaviest first, in the suite pool); "
                   f"tests {ran}, skips {skipped}")
     failed = len(failures) + sum(1 for _, rc, _, _, _ in results if rc) + (1 if reconcile else 0)
+    if pool_ev is not None:
+        pool_ev["failed_items"] = [name for name, _, _ in failures] + [name for name, rc, _, _, _ in results if rc]
+        pool_ev["failed"] = bool(failed)
+        print(f"ci-par pool {shard}: {len(assigned_ordinary)} ordinary ({len(pool_ev['ordinary_results'])} results), "
+              f"{len(pool_ev['special_results'])} special parts, pool {pool_ev['pool_seconds']:.1f}s, "
+              f"leg {pool_ev['leg_seconds']!r} s, {'ok' if not failed else 'FAILED'}")
     serial = sum(r[3] for r in results)
     slowest = sorted(results, key=lambda r: r[3], reverse=True)[:3]
     print(f"ci-par: {n_suites} suites ({SUITE_PROCESSES} at a time), {test_count} per-test ids ({TEST_PROCESSES} at a time), "
