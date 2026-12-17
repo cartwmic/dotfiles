@@ -13,13 +13,12 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadBars, resolveBar } from "../seats/load-bars.ts";
+import { loadBars, repoSlug, resolveBar } from "../seats/load-bars.ts";
+import { defaultSuiteSpec, evaluateSuitePolicy, suitePolicyForRepo } from "../workflow_clients/suite-proof.ts";
+import type { SuitePolicyDecision, SuitePolicyEntry, SuiteSpec } from "../workflow_clients/suite-proof.ts";
 import { addRuling } from "./kernel.ts";
 import type { Contract } from "./kernel.ts";
 
-const SUITE = "tests/t3-workflows";
-const PARSER = "unittest-counted";
-const SUITE_COMMAND = "scripts/ci-suite tests/t3-workflows";
 const PASSING = ["pass", "hit", "hit-after-wait"];
 const AUTHOR = "change-builder";
 const MODES = ["report", "enforce"];
@@ -37,11 +36,21 @@ type Obj = Record<string, any>;
 type Files = Record<string, string>;
 type CardRule = "plan" | "adopt";
 type Namer = { workflowId: string; rule: CardRule };
+type SuitePolicyTrace = {
+  result: "required" | "omitted" | "refused";
+  suite: string | null;
+  command: string | null;
+  reason: string;
+};
 type Trace = {
   record: string | null;
   prHead: string | null;
+  repo: string | null;
+  base: string | null;
+  tree: string | null;
   bar: string | null;
   mode: string | null;
+  suitePolicy: SuitePolicyTrace | null;
   rows: Map<string, string>;
   rowIds: string[];
   notes: string[];
@@ -137,7 +146,7 @@ function readStateFile(file: string): Buffer | null {
 }
 
 // The suite evidence: only what suite-proof.ts already writes (its pair and the receipts it names). Nothing is invented.
-function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj | null {
+function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string, spec: SuiteSpec): Obj | null {
   const sp = record.suiteProof;
   if (sp === undefined || sp === null) {
     noteRow(t, "suite", "no-suite-proof");
@@ -150,7 +159,7 @@ function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj
   if (!PASSING.includes(sp.outcome)) {
     // A failed run writes no pair and no receipt, so the failure is recorded here and nothing is read.
     noteRow(t, "suite", "suite-failed");
-    return suiteItem(prHead, tree, record.baseSha, 1, 0);
+    return suiteItem(prHead, tree, record.baseSha, 1, 0, spec);
   }
   if (typeof sp.key !== "string" || !DIGEST.test(sp.key)) stop(2, "bad-suite-key");
   const agentOps = path.join(stateHome(), "agent-ops");
@@ -166,7 +175,7 @@ function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj
     pair = null;
   }
   if (
-    !isObj(pair) || pair.suite !== SUITE || !Array.isArray(pair.legs) || pair.legs.length !== 2 ||
+    !isObj(pair) || pair.suite !== spec.suite || !Array.isArray(pair.legs) || pair.legs.length !== 2 ||
     typeof pair.head !== "string" || typeof pair.base !== "string" || typeof pair.tree !== "string" ||
     !pair.legs.every((leg: unknown) => isObj(leg) && typeof leg.key === "string" && DIGEST.test(leg.key))
   ) {
@@ -186,14 +195,14 @@ function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj
     const o = isObj(top) && isObj(top.obl) ? top.obl : null;
     const inputs = o && isObj(o.inputs) ? o.inputs : null;
     const rec = o && isObj(o.receipt) ? o.receipt : null;
-    const shaped = isObj(top) && top.ok === true && top.key === leg.key && top.suite === SUITE && top.tree === pair.tree &&
+    const shaped = isObj(top) && top.ok === true && top.key === leg.key && top.suite === spec.suite && top.tree === pair.tree &&
       inputs !== null && inputs.head === pair.head && inputs.tree === pair.tree &&
       rec !== null && Number.isInteger(rec.exit) && Number.isInteger(rec.skips) && rec.skips >= 0;
     if (!shaped || rec === null || inputs === null) {
       noteRow(t, "suite", "suite-receipt-invalid");
       return null;
     }
-    if (inputs.parser !== PARSER || rec.skip_parser !== PARSER) {
+    if (inputs.parser !== spec.parser || rec.skip_parser !== spec.parser) {
       noteRow(t, "suite", "suite-parser-mismatch");
       return null;
     }
@@ -205,11 +214,11 @@ function suiteEvidence(t: Trace, record: Obj, prHead: string, tree: string): Obj
   if (pair.head !== prHead || pair.tree !== tree) noteRow(t, "suite", "suite-stale");
   if (pair.base !== record.baseSha) noteRow(t, "suite", "suite-base-moved");
   if (skipped > 0) noteRow(t, "suite", "suite-skipped");
-  return suiteItem(pair.head, pair.tree, pair.base, allZero ? 0 : 1, skipped);
+  return suiteItem(pair.head, pair.tree, pair.base, allZero ? 0 : 1, skipped, spec);
 }
 
-function suiteItem(head: string, tree: string, base: string, exit: number, skipped: number): Obj {
-  return { row: "suite", kind: "static", producer: "suite-proof", command: SUITE_COMMAND, head, tree, base, status: "ok", exit, skipped };
+function suiteItem(head: string, tree: string, base: string, exit: number, skipped: number, spec: SuiteSpec): Obj {
+  return { row: "suite", kind: "static", producer: "suite-proof", command: spec.command, head, tree, base, status: "ok", exit, skipped };
 }
 
 // Owner evidence: the owner-answers command copies the T3 cards; this function decides which card is the approval.
@@ -362,6 +371,7 @@ function decide(argv: string[], t: Trace): Files {
   if (typeof record.head !== "string" || !SHA40.test(record.head) || typeof record.baseSha !== "string" || !SHA40.test(record.baseSha)) {
     stop(2, "bad-record-sha");
   }
+  t.base = record.baseSha;
   const roster = record.expectedReviewers;
   if (!Array.isArray(roster) || roster.length === 0 || !roster.every((n: unknown) => typeof n === "string" && n !== "")) {
     stop(1, "no-roster");
@@ -377,6 +387,7 @@ function decide(argv: string[], t: Trace): Files {
     stop(2, "unknown-pr-head");
   }
   if (!SHA40.test(tree)) stop(2, "unknown-pr-head");
+  t.tree = tree;
 
   let bars;
   try {
@@ -390,13 +401,60 @@ function decide(argv: string[], t: Trace): Files {
   } catch {
     remote = null;
   }
+  const repoId = remote ? repoSlug(remote) : "";
+  t.repo = repoId || null;
   const resolved = remote ? resolveBar(bars, remote) : null;
   if (resolved === null) t.notes.push("bar-unknown");
   const bar = resolved ?? "shared";
   t.bar = bar;
   const shared = bar === "shared";
-  // The owner row's rows, in contract order, for the log. Set once the bar is known.
-  t.rowIds = ["suite", ...(roster as string[]).map((name) => "judge-" + name), ...(shared ? ["owner-intent"] : [])];
+
+  if (!/^[^/\s]+\/[^/\s]+$/.test(repoId)) {
+    t.suitePolicy = { result: "refused", suite: null, command: null, reason: "repo-unknown" };
+    stop(1, "repo-unknown");
+  }
+
+  let policyEntry: SuitePolicyEntry | null = null;
+  try {
+    policyEntry = suitePolicyForRepo(repoId);
+  } catch {
+    t.suitePolicy = { result: "refused", suite: null, command: null, reason: "suite-policy-invalid" };
+    stop(1, "suite-policy-invalid");
+  }
+
+  let changedPaths: string[] | null = null;
+  if (policyEntry !== null) {
+    let rawDiff = "";
+    try {
+      rawDiff = git(repo, ["diff", "--name-only", "--no-renames", "-z", record.baseSha + "^{commit}", prHead + "^{commit}"]);
+    } catch {
+      t.suitePolicy = { result: "refused", suite: policyEntry.suite, command: policyEntry.command, reason: "suite-diff-unreadable" };
+      stop(1, "suite-diff-unreadable");
+    }
+    changedPaths = rawDiff.split("\0").filter((p) => p !== "");
+  }
+
+  let decision: SuitePolicyDecision;
+  try {
+    decision = evaluateSuitePolicy(repoId, changedPaths);
+  } catch {
+    t.suitePolicy = {
+      result: "refused",
+      suite: policyEntry?.suite ?? null,
+      command: policyEntry?.command ?? null,
+      reason: "suite-policy-invalid",
+    };
+    stop(1, "suite-policy-invalid");
+  }
+
+  t.suitePolicy = {
+    result: decision.required ? "required" : "omitted",
+    suite: decision.suite,
+    command: decision.command,
+    reason: decision.reason,
+  };
+  // Contract rows in order, for the log. Set once the bar and suite policy are known.
+  t.rowIds = [...(decision.required ? ["suite"] : []), ...(roster as string[]).map((name) => "judge-" + name), ...(shared ? ["owner-intent"] : [])];
 
   const reviews: unknown[] = Array.isArray(record.reviews) ? record.reviews : [];
   for (const r of reviews) if (!isObj(r) || !roster.includes(r.name)) t.notes.push("extra-review");
@@ -463,8 +521,22 @@ function decide(argv: string[], t: Trace): Files {
   }
 
   const evidence: Obj[] = [];
-  const suite = suiteEvidence(t, record, prHead, tree);
-  if (suite !== null) evidence.push(suite);
+  if (decision.required) {
+    const spec: SuiteSpec = {
+      suite: decision.suite as string,
+      command: decision.command as string,
+      parser: decision.parser as string,
+    };
+    const suite = suiteEvidence(t, record, prHead, tree, spec);
+    if (suite !== null) evidence.push(suite);
+  } else if (record.suiteProof !== undefined && record.suiteProof !== null) {
+    // Outside scope, no suite row is added, but any claimed receipt is still validated and refused if invalid.
+    suiteEvidence(t, record, prHead, tree, defaultSuiteSpec());
+    if (t.rows.has("suite")) {
+      t.rowIds.unshift("suite");
+      stop(1, t.rows.get("suite") as string);
+    }
+  }
   evidence.push(...judges);
 
   // Staging dir inside --out. Created only now, so every refusal above leaves --out untouched.
@@ -478,9 +550,16 @@ function decide(argv: string[], t: Trace): Files {
   }
   if (ownerItem !== null) evidence.push(ownerItem);
 
-  const rows: Obj[] = [
-    { id: "suite", text_sha256: sha256("Suite tests/t3-workflows passes with zero skips."), source: SOURCE, scope: "standing", proof: { kind: "static" } },
-  ];
+  const rows: Obj[] = [];
+  if (decision.required && decision.suite !== null) {
+    rows.push({
+      id: "suite",
+      text_sha256: sha256("Suite " + decision.suite + " passes with zero skips."),
+      source: SOURCE,
+      scope: "standing",
+      proof: { kind: "static" },
+    });
+  }
   for (const name of roster as string[]) {
     rows.push({
       id: "judge-" + name, text_sha256: sha256("Reviewer " + name + " passes the change."), source: SOURCE,
@@ -511,6 +590,9 @@ function decide(argv: string[], t: Trace): Files {
     "owner-answers.json": ownerRaw ?? JSON.stringify({ schema: 1, answers: [] }) + "\n",
     mode: t.mode,
   };
+  if (decision.required && t.rows.has("suite") && decision.command) {
+    console.error("HINT suite: run " + decision.command);
+  }
   return files;
 }
 
@@ -522,8 +604,12 @@ function writeLog(t: Trace, code: number, cause: string | null, started: number)
     run_id: process.env.OBL_RUN_ID || null,
     record: t.record,
     pr_head: t.prHead,
+    repo: t.repo,
+    base: t.base,
+    tree: t.tree,
     bar: t.bar,
     mode: t.mode,
+    suite_policy: t.suitePolicy,
     exit: code,
     outcome,
     cause,
@@ -550,7 +636,10 @@ function cleanup(t: Trace): void {
 
 function main(): number {
   const started = Date.now();
-  const t: Trace = { record: null, prHead: null, bar: null, mode: null, rows: new Map(), rowIds: [], notes: [], outDir: null, madeOut: false, stage: null, ownerRef: null };
+  const t: Trace = {
+    record: null, prHead: null, repo: null, base: null, tree: null, bar: null, mode: null,
+    suitePolicy: null, rows: new Map(), rowIds: [], notes: [], outDir: null, madeOut: false, stage: null, ownerRef: null,
+  };
   let code = 0;
   let cause: string | null = null;
   let files: Files | null = null;

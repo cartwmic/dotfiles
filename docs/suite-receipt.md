@@ -56,6 +56,15 @@ Read the final `OBL-RESULT` JSON line together with the process exit and the mat
 does not remove these files. Local records can share a writer. Before authorizing a change, the caller must independently
 verify execution identity and the reviewed head and base. A matching nonce or a cache hit cannot establish that authority.
 
+### Suite requirement policy
+
+`dot_local/share/agent-harness/workflow_clients/suite-proof.ts` holds the single installed applicability policy (`SUITE_POLICIES`), shared by the producer (`suiteRoute`) and the obligation record adapter (`obligation_kernel/record.ts`). No PR, change record, or workflow input can override it.
+
+- **When required:** on `cartwmic/dotfiles`, `scripts/ci-suite tests/t3-workflows` (`unittest-counted`, zero skips, both shards) is required whenever the committed diff between the reviewed `baseSha` and `prHead` (`git diff --name-only --no-renames -z <base>^{commit} <head>^{commit}`) touches any path under `dot_t3/workflows/`, `dot_local/share/agent-harness/workflow_clients/`, `dot_local/share/agent-harness/obligation_kernel/`, or `tests/t3-workflows/`, or equals `scripts/ci-suite` or `scripts/ci-par.py` (including deletions and both sides of a rename). Working-tree/untracked files and caller `verifyCommand` choices do not alter this obligation. Missing or invalid required suite evidence prints `HINT suite: run scripts/ci-suite tests/t3-workflows` to stderr and leaves the `suite` row unproven.
+- **Outside scope:** for other `cartwmic/dotfiles` paths and other identified repositories, `record.ts` omits the `suite` row from `contract.json` and never manufactures a passing row. If the change record still claims `suiteProof`, `record.ts` validates the pair and receipts against `(prHead, tree, baseSha)` and refuses any invalid claim (`BLOCKED <cause>` or `BAD-INPUT bad-suite-key`).
+- **Fail closed:** an unreadable origin remote (`repo-unknown`), an unreadable base/head diff (`suite-diff-unreadable`), or a malformed policy (`suite-policy-invalid`) stops `record.ts` with exit 1 (`BLOCKED`).
+- **Telemetry:** `obl-record.jsonl` records `repo`, `base`, `tree`, and `suite_policy` (`{ result, suite, command, reason }`) on every call alongside `run_id` and `pr_head` for joining with `obl.jsonl` and `workflows.jsonl`.
+
 ## Ordinary cache contract
 
 `suite-receipt run [--run NAME] --suite NAME -- kgate [kgate flags] -- CMD...`

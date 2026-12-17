@@ -15,6 +15,98 @@ const SUITE = "tests/t3-workflows";
 const PARSER = "unittest-counted";
 const VERIFY = "scripts/ci-suite tests/t3-workflows";
 const WATCHES = ["scripts/ci-par.py", "scripts/ci-suite", "tests/t3-workflows"];
+
+export interface SuitePolicyEntry {
+  repo: string;
+  suite: string;
+  command: string;
+  parser: string;
+  prefixes: readonly string[];
+  exactPaths: readonly string[];
+}
+
+export interface SuitePolicyDecision {
+  required: boolean;
+  repo: string;
+  suite: string | null;
+  command: string | null;
+  parser: string | null;
+  reason: string;
+}
+
+export interface SuiteSpec {
+  suite: string;
+  command: string;
+  parser: string;
+}
+
+// Single installed applicability policy shared by the suite producer and the obligation record adapter.
+const SUITE_POLICIES: readonly SuitePolicyEntry[] = [
+  {
+    repo: REPO,
+    suite: SUITE,
+    command: VERIFY,
+    parser: PARSER,
+    prefixes: [
+      "dot_t3/workflows/",
+      "dot_local/share/agent-harness/workflow_clients/",
+      "dot_local/share/agent-harness/obligation_kernel/",
+      "tests/t3-workflows/",
+    ],
+    exactPaths: ["scripts/ci-suite", "scripts/ci-par.py"],
+  },
+];
+
+export function defaultSuiteSpec(): SuiteSpec {
+  return { suite: SUITE, command: VERIFY, parser: PARSER };
+}
+
+function validatePolicies(policies: readonly SuitePolicyEntry[]): void {
+  if (!Array.isArray(policies)) throw new Error("suite-policy-invalid");
+  const seen = new Set<string>();
+  for (const entry of policies) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Error("suite-policy-invalid");
+    const repo = typeof entry.repo === "string" ? entry.repo.trim().toLowerCase() : "";
+    if (!/^[^/\s]+\/[^/\s]+$/.test(repo) || seen.has(repo)) throw new Error("suite-policy-invalid");
+    seen.add(repo);
+    if (typeof entry.suite !== "string" || entry.suite.trim() === "") throw new Error("suite-policy-invalid");
+    if (typeof entry.command !== "string" || entry.command.trim() === "") throw new Error("suite-policy-invalid");
+    if (typeof entry.parser !== "string" || entry.parser.trim() === "") throw new Error("suite-policy-invalid");
+    if (!Array.isArray(entry.prefixes) || !Array.isArray(entry.exactPaths)) throw new Error("suite-policy-invalid");
+    if (!entry.prefixes.every((p) => typeof p === "string" && p !== "") ||
+        !entry.exactPaths.every((p) => typeof p === "string" && p !== "")) {
+      throw new Error("suite-policy-invalid");
+    }
+    if (entry.prefixes.length === 0 && entry.exactPaths.length === 0) throw new Error("suite-policy-invalid");
+  }
+}
+
+export function suitePolicyForRepo(repo: string): SuitePolicyEntry | null {
+  validatePolicies(SUITE_POLICIES);
+  const norm = String(repo ?? "").trim().toLowerCase();
+  if (!norm) return null;
+  return SUITE_POLICIES.find((entry) => entry.repo.toLowerCase() === norm) ?? null;
+}
+
+export function pathMatchesSuitePolicy(entry: SuitePolicyEntry, filePath: string): boolean {
+  return entry.exactPaths.includes(filePath) || entry.prefixes.some((prefix) => filePath.startsWith(prefix));
+}
+
+export function evaluateSuitePolicy(repo: string, changedPaths: readonly string[] | null): SuitePolicyDecision {
+  const norm = String(repo ?? "").trim().toLowerCase();
+  const entry = suitePolicyForRepo(norm);
+  if (entry === null) {
+    return { required: false, repo: norm, suite: null, command: null, parser: null, reason: "repo-not-in-policy" };
+  }
+  if (changedPaths === null || !Array.isArray(changedPaths) || !changedPaths.every((p) => typeof p === "string")) {
+    throw new Error("suite-diff-unreadable");
+  }
+  if (changedPaths.some((p) => pathMatchesSuitePolicy(entry, p))) {
+    return { required: true, repo: entry.repo, suite: entry.suite, command: entry.command, parser: entry.parser, reason: "matched-path" };
+  }
+  return { required: false, repo: entry.repo, suite: null, command: null, parser: null, reason: "no-matching-paths" };
+}
+
 const PASSING = ["pass", "hit", "hit-after-wait"];
 const RESULT_KEYS = "exit,key,ok,outcome,reasons,suite,tree";
 const SHARD_KEYS = ["shard", "discovered", "assigned", "executed", "excluded", "public"];
@@ -50,7 +142,8 @@ export function suiteOverrun(elapsedMs: number, budgetMs: number): string {
 
 // Keep unrelated checks (including individual modules) on their own path. Never retry a suite variant via sh.
 export function suiteRoute(repo: string, command: string): "native" | "refuse" | "shell" {
-  if (repo === REPO && command === VERIFY) return "native";
+  const entry = suitePolicyForRepo(repo);
+  if (entry && command === entry.command) return "native";
   const plain = command.replace(/['"\\]/g, "");
   if (/tests\/t3-workflows\/?(?:$|[\s;&|)<>])/.test(plain)) return "refuse";
   if (plain.includes("ci-suite") && (plain.includes(SUITE) || /[*?\[\]{}$]/.test(plain) || plain.includes("`"))) return "refuse";

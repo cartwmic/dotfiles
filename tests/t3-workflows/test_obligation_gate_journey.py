@@ -181,8 +181,9 @@ class ChainFixture(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
         git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
         self.base = git(self.repo, "rev-parse", "HEAD")
-        (self.repo / "f.txt").write_text("change\n")
-        git(self.repo, "add", "f.txt")
+        (self.repo / "dot_t3" / "workflows").mkdir(parents=True)
+        (self.repo / "dot_t3" / "workflows" / "sample.ts").write_text("change\n")
+        git(self.repo, "add", "dot_t3/workflows/sample.ts")
         git(self.repo, "commit", "-q", "-m", "change")
         self.head = git(self.repo, "rev-parse", "HEAD")
         self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
@@ -226,6 +227,24 @@ class ChainFixture(unittest.TestCase):
         con.commit()
         con.close()
 
+    def set_remote(self, url):
+        git(self.repo, "remote", "set-url", "origin", url)
+
+    def commit_on(self, base, files, message="branch"):
+        git(self.repo, "checkout", "-q", "-B", "pr", base)
+        for rel, content in files.items():
+            p = self.repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+            git(self.repo, "add", rel)
+        git(self.repo, "commit", "-q", "-m", message)
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+
+    def record_rows(self):
+        p = self.state / "agent-harness" / "obl-record.jsonl"
+        return [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
+
     def suite(self, cmd):
         # Two real proof_run.py receipts, wrapped the way suite-proof writes them, and the pair that names them.
         sr = self.state / "agent-ops" / "suite-receipts"
@@ -233,7 +252,7 @@ class ChainFixture(unittest.TestCase):
         legs = []
         for i in range(2):
             ok, receipt = proof_receipt(self.tmp, cmd)
-            key = hashlib.sha256(f"leg-{i}-{cmd}".encode()).hexdigest()
+            key = hashlib.sha256(f"leg-{i}-{self.head}-{self.tree}-{cmd}".encode()).hexdigest()
             doc = {"ok": ok, "key": key, "suite": "tests/t3-workflows", "tree": self.tree,
                    "obl": {"inputs": {"head": self.head, "tree": self.tree, "parser": "unittest-counted"}, "receipt": receipt}}
             (sr / f"{key}.json").write_text(json.dumps(doc))
@@ -244,20 +263,29 @@ class ChainFixture(unittest.TestCase):
         self.pair_key = hashlib.sha256(raw).hexdigest()
         (pairs / f"{self.pair_key}.json").write_bytes(raw)
 
-    def record(self, *, diff_cut=False, suite=True):
+    def record(self, *, diff_cut=False, suite=True, suite_proof=None, extra=None):
         rec = {"head": self.head, "baseSha": self.base, "expectedReviewers": ["reviewer-a"], "reviewSource": {"kind": "full"},
                "workflowId": WF, "approvedIntentSha": INTENT, "worktreePath": str(self.repo),
                "reviews": [{"name": "reviewer-a", "verdict": "pass", "diffCut": diff_cut}]}
-        if suite:
+        if suite_proof is not None:
+            rec["suiteProof"] = suite_proof
+        elif suite:
             rec["suiteProof"] = {"outcome": "pass", "key": self.pair_key}
+        if extra:
+            rec.update(extra)
         p = self.tmp / "record.json"
         p.write_text(json.dumps(rec))
         return p
 
-    def chain(self, record):
-        out = self.tmp / "out"
-        rec = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(record), "--pr-head", self.head,
-                              "--out", str(out), "--repo", str(self.repo)], capture_output=True, text=True, env=self.env())
+    def run_record(self, record, *, pr_head=None, out_name="out"):
+        out = self.tmp / out_name
+        rec = subprocess.run(["node", "--experimental-strip-types", str(KERNEL / "record.ts"), "--record", str(record),
+                              "--pr-head", pr_head or self.head, "--out", str(out), "--repo", str(self.repo)],
+                             capture_output=True, text=True, env=self.env())
+        return rec, out
+
+    def chain(self, record, *, pr_head=None, out_name="out"):
+        rec, out = self.run_record(record, pr_head=pr_head, out_name=out_name)
         self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
         return subprocess.run(["obl", "evaluate", "--contract", str(out / "contract.json"), "--evidence", str(out / "evidence.json"),
                                "--target", str(out / "target.json"), "--owner-answers", str(out / "owner-answers.json")],
@@ -489,6 +517,117 @@ class RealChain(ChainFixture):
         self.set_store(session=None, message="m1")
         self.assert_blocked(self.chain(self.record()), "missing/owner-unverified")
 
+    def test_personal_scratch_repo_omits_suite_and_holds(self):
+        self.set_remote("https://github.com/cartwmic/scratch.git")
+        obl = self.chain(self.record(suite=False))
+        self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+        self.assertIn("VERDICT holds", obl.stdout)
+        contract = json.loads((self.tmp / "out" / "contract.json").read_text())
+        self.assertEqual([r["id"] for r in contract["rows"]], ["judge-reviewer-a"])
+        row = self.record_rows()[-1]
+        self.assertEqual((row["repo"], row["base"], row["tree"]), ("cartwmic/scratch", self.base, self.tree))
+        self.assertEqual(row["suite_policy"], {"result": "omitted", "suite": None, "command": None, "reason": "repo-not-in-policy"})
+
+    def test_unrelated_dotfiles_path_ignores_working_tree_omits_suite_and_holds(self):
+        self.commit_on(self.base, {"README.md": "docs update\n"}, "docs")
+        (self.repo / "dot_t3" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / "dot_t3" / "workflows" / "untracked.ts").write_text("untracked\n")
+        obl = self.chain(self.record(suite=False))
+        self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+        self.assertIn("VERDICT holds", obl.stdout)
+        contract = json.loads((self.tmp / "out" / "contract.json").read_text())
+        self.assertEqual([r["id"] for r in contract["rows"]], ["judge-reviewer-a", "owner-intent"])
+        row = self.record_rows()[-1]
+        self.assertEqual((row["repo"], row["base"], row["tree"]), ("cartwmic/dotfiles", self.base, self.tree))
+        self.assertEqual(row["suite_policy"], {"result": "omitted", "suite": None, "command": None, "reason": "no-matching-paths"})
+
+    def test_targeted_verify_command_does_not_waive_required_suite_and_hints_command(self):
+        rec, out = self.run_record(self.record(suite=False, extra={"verifyCommand": "python3 tests/t3-workflows/test_obligation_gate_journey.py"}))
+        self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+        self.assertIn("HINT suite: run scripts/ci-suite tests/t3-workflows", rec.stderr)
+        row = self.record_rows()[-1]
+        self.assertEqual(row["suite_policy"], {"result": "required", "suite": "tests/t3-workflows", "command": "scripts/ci-suite tests/t3-workflows", "reason": "matched-path"})
+        self.assertEqual(row["rows"][0], {"row": "suite", "cause": "no-suite-proof"})
+        obl = subprocess.run(["obl", "evaluate", "--contract", str(out / "contract.json"), "--evidence", str(out / "evidence.json"),
+                              "--target", str(out / "target.json"), "--owner-answers", str(out / "owner-answers.json")],
+                             capture_output=True, text=True, env=self.env())
+        self.assert_blocked(obl, "missing/no-evidence")
+
+    def test_rename_out_of_scope_and_delete_required_path_require_suite(self):
+        self.commit_on(self.base, {"tests/t3-workflows/sample.py": "x\n", "scripts/ci-par.py": "y\n"}, "seed required paths")
+        req_base = self.head
+        git(self.repo, "checkout", "-q", "-B", "rename-out", req_base)
+        (self.repo / "docs").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", "tests/t3-workflows/sample.py", "docs/moved.py")
+        git(self.repo, "commit", "-q", "-m", "move out of scope")
+        self.base = req_base
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.assert_blocked(self.chain(self.record(suite=False), out_name="out-rename"), "missing/no-evidence")
+        self.assertEqual(self.record_rows()[-1]["suite_policy"]["reason"], "matched-path")
+
+        git(self.repo, "checkout", "-q", "-B", "delete-req", req_base)
+        git(self.repo, "rm", "-q", "scripts/ci-par.py")
+        git(self.repo, "commit", "-q", "-m", "delete ci-par.py")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.assert_blocked(self.chain(self.record(suite=False), out_name="out-delete"), "missing/no-evidence")
+        self.assertEqual(self.record_rows()[-1]["suite_policy"]["reason"], "matched-path")
+
+    def test_unreadable_repo_and_unreadable_diff_refuse(self):
+        git(self.repo, "remote", "remove", "origin")
+        rec, out = self.run_record(self.record(suite=False), out_name="out-no-origin")
+        self.assertEqual(rec.returncode, 1, rec.stdout + rec.stderr)
+        self.assertIn("BLOCKED repo-unknown", rec.stdout)
+        self.assertFalse(out.exists())
+        row = self.record_rows()[-1]
+        self.assertEqual((row["exit"], row["outcome"], row["cause"]), (1, "refused", "repo-unknown"))
+        self.assertEqual(row["suite_policy"], {"result": "refused", "suite": None, "command": None, "reason": "repo-unknown"})
+
+        git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+        rec, out = self.run_record(self.record(suite=False, extra={"baseSha": "d" * 40}), out_name="out-bad-base")
+        self.assertEqual(rec.returncode, 1, rec.stdout + rec.stderr)
+        self.assertIn("BLOCKED suite-diff-unreadable", rec.stdout)
+        self.assertFalse(out.exists())
+        row = self.record_rows()[-1]
+        self.assertEqual((row["exit"], row["outcome"], row["cause"]), (1, "refused", "suite-diff-unreadable"))
+        self.assertEqual((row["suite_policy"]["result"], row["suite_policy"]["reason"]), ("refused", "suite-diff-unreadable"))
+
+    def test_inapplicable_change_refuses_bad_claimed_receipt_and_allows_valid_one(self):
+        cases = [("scratch", lambda: self.set_remote("https://github.com/cartwmic/scratch.git")),
+                 ("dotfiles-readme", lambda: (self.set_remote("https://github.com/cartwmic/dotfiles.git"), self.commit_on(self.base, {"README.md": "doc\n"}, "doc")))]
+        for label, setup in cases:
+            setup()
+            self.suite(SUITE_CMD)
+            for tag, sp, code, msg in [
+                ("missing", {"outcome": "pass", "key": "0" * 64}, 1, "BLOCKED suite-pair-missing"),
+                ("failed", {"outcome": "fail", "key": "0" * 64}, 1, "BLOCKED suite-failed"),
+                ("badkey", {"outcome": "pass", "key": "not-a-sha"}, 2, "BAD-INPUT bad-suite-key"),
+            ]:
+                rec, out = self.run_record(self.record(suite=False, suite_proof=sp), out_name=f"out-{label}-{tag}")
+                self.assertEqual(rec.returncode, code, rec.stdout + rec.stderr)
+                self.assertIn(msg, rec.stdout)
+                self.assertFalse(out.exists())
+            obl = self.chain(self.record(suite=True), out_name=f"out-{label}-valid")
+            self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+            self.assertIn("VERDICT holds", obl.stdout)
+            contract = json.loads((self.tmp / f"out-{label}-valid" / "contract.json").read_text())
+            self.assertNotIn("suite", [r["id"] for r in contract["rows"]])
+
+    def test_rebase_requires_fresh_suite_receipt(self):
+        old_pair = self.pair_key
+        self.commit_on(self.base, {"other.txt": "upstream\n"}, "upstream main")
+        new_base = self.head
+        self.commit_on(new_base, {"dot_t3/workflows/sample.ts": "change\n"}, "rebased change")
+        self.base = new_base
+        obl = self.chain(self.record(suite=False, suite_proof={"outcome": "pass", "key": old_pair}), out_name="out-stale")
+        self.assert_blocked(obl, "stale-tree")
+        self.assertEqual(self.record_rows()[-1]["rows"][0], {"row": "suite", "cause": "suite-stale"})
+        self.suite(SUITE_CMD)
+        fresh = self.chain(self.record(suite=True), out_name="out-fresh")
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertIn("VERDICT holds", fresh.stdout)
+
 
 DOTFILES_PR = "https://github.com/cartwmic/dotfiles/pull/7"  # the shared bar: merge-gate reads the bar from the PR's repo
 # The harness's gh fake and review-jobs read the run that writeRecord saved, and that run is named fixture-<n>. The T3 store holds
@@ -501,20 +640,17 @@ class MergeGateReal(ChainFixture):
     """merge-gate's obligations step with the real record.ts, obl and owner-answers, on the shared-bar dotfiles PR. The harness's gh fake
     reports the real PR head (HARNESS_HEAD), so the record names a commit that exists in the scratch repo."""
 
-    def setUp(self):
-        super().setUp()
-        self.base = "b" * 40  # the harness's gh fake reports this base; the suite pair names it
-        self.suite(SUITE_CMD)
-
     def set_store(self, session="mobile", message=None, run=GATE_RUN):
         super().set_store(session=session, message=message, run=run)
 
-    def run_gate(self, *, suite, mode="enforce\n", obl=None, record=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False, exec_path=None):
+    def run_gate(self, *, suite, mode="enforce\n", obl=None, record=None, merged=None, rows=None, project=True, extra=None, diff_cut=False, plane=None, blocked_by=None, inherit=False, exec_path=None, pr_url=DOTFILES_PR, base=None, head=None, extra_js=None):
+        head = self.head if head is None else head
+        base = self.base if base is None else base
         merged = suite if merged is None else merged
         rows = [["evaluate", "holds" if suite else "unproven"]] if rows is None else rows
         # The PR's repo, passed as projectPath: the gate's bar check and record.ts's --repo both read it. project=False omits it.
         pp_js = "{ projectPath: " + json.dumps(str(self.repo)) + " }" if project else "{}"
-        over = {"approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
+        over = {"head": head, "baseSha": base, "approvedIntentSha": INTENT, "approvedIntentText": "approved intent"}
         if project:
             over["worktreePath"] = str(self.repo)
         if suite:
@@ -523,12 +659,13 @@ class MergeGateReal(ChainFixture):
         if inherit:
             # An adopt record whose owner card is on an earlier full record in the same folder (change.ts writes these for adopt runs).
             # The owner walk needs the real file beside its ancestor, so the gate must pass record.ts the record it read, not a copy.
-            write = (f"const anc = writeRecord({{ workflowId: 'wf-prior-1', approvedIntentSha: {json.dumps(INTENT)}, reviewSource: {{ kind: 'full' }} }});\n"
-                     f"const recPath = writeRecord({{ ...{json.dumps(over)}, reviewSource: {{ kind: 'adopt', intentApprovedBy: 'inherited-record', inheritedRecord: path.basename(anc), inheritedRun: 'wf-prior-1', inheritedHead: {json.dumps(self.head)} }} }});")
+            write = (f"const anc = writeRecord({{ workflowId: 'wf-prior-1', head: {json.dumps(head)}, baseSha: {json.dumps(base)}, approvedIntentSha: {json.dumps(INTENT)}, reviewSource: {{ kind: 'full' }} }});\n"
+                     f"const recPath = writeRecord({{ ...{json.dumps(over)}, reviewSource: {{ kind: 'adopt', intentApprovedBy: 'inherited-record', inheritedRecord: path.basename(anc), inheritedRun: 'wf-prior-1', inheritedHead: {json.dumps(head)} }} }});")
         else:
             write = f"const recPath = writeRecord({json.dumps(over)});"
         lines = [
             f"setMode({'null' if mode is None else json.dumps(mode)});",
+            f"setGh({{ pr: {{ baseRefOid: {json.dumps(base)} }}, mergeCommit: squashCommit({json.dumps(base)}) }});",
             f"process.env.MERGE_GATE_RECORD_TS = {json.dumps(record or str(KERNEL / 'record.ts'))};",
             f"process.env.MERGE_GATE_OBL_BIN = {json.dumps(obl or str(self.bin / 'obl'))};",
             f"process.env.OBL_T3_STORE = {json.dumps(str(self.store))};",
@@ -536,13 +673,13 @@ class MergeGateReal(ChainFixture):
             f"fs.cpSync({json.dumps(str(self.state / 'agent-ops'))}, path.join(process.env.XDG_STATE_HOME, 'agent-ops'), {{ recursive: true }});",
             write,
             # The change run's journal row for this record (the merge-gate reads it to bind an inline intent to its run and head).
-            f"fs.appendFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'workflows.jsonl'), JSON.stringify({{ utc: new Date().toISOString(), workflow: 'change', stage: 'change-record', outcome: 'written', run: JSON.parse(fs.readFileSync(recPath, 'utf8')).name, path: recPath, head: {json.dumps(self.head)}, intent_sha: {json.dumps(INTENT)} }}) + '\\n');",
+            f"fs.appendFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-ops', 'workflows.jsonl'), JSON.stringify({{ utc: new Date().toISOString(), workflow: 'change', stage: 'change-record', outcome: 'written', run: JSON.parse(fs.readFileSync(recPath, 'utf8')).name, path: recPath, head: {json.dumps(head)}, intent_sha: {json.dumps(INTENT)} }}) + '\\n');",
         ]
         if diff_cut:  # the judge's review says its diff was cut: the same record, one field changed
             lines.append("{ const r = JSON.parse(fs.readFileSync(recPath, 'utf8')); r.reviews = r.reviews.map((v) => ({ ...v, diffCut: true })); fs.writeFileSync(recPath, JSON.stringify(r)); }")
         # The gate's runAsync call. With exec_path, process.execPath is the stub only while it runs: inside T3 it is the t3 binary, and the
         # gate must still run record.ts under node on PATH. The finally restores it before the assertions and if the call throws.
-        call = f"runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, ...{pp_js}, prUrl: {json.dumps(DOTFILES_PR)}, changeRecord: recPath }})"
+        call = f"runAsync('merge-gate', {{ project: {json.dumps(str(self.repo))}, ...{pp_js}, prUrl: {json.dumps(pr_url)}, changeRecord: recPath }})"
         if exec_path:
             call = (f"(async () => {{ const realExecPath = process.execPath; process.execPath = {json.dumps(exec_path)}; "
                     f"try {{ return await {call}; }} finally {{ process.execPath = realExecPath; }} }})()")
@@ -558,8 +695,10 @@ class MergeGateReal(ChainFixture):
             lines.append(f"same(out.outcome, {json.dumps('blocked: ' + blocked_by)}, 'the gate blocked for this cause');")
         if plane:
             lines.append(f"same(planeTexts('WORK-12').some((t) => t.includes({json.dumps(plane)})), true, 'the Plane refusal comment names the cause');")
+        if extra_js:
+            lines.append(extra_js)
         body = "\n".join(lines) + "\n"
-        os.environ["HARNESS_HEAD"] = self.head
+        os.environ["HARNESS_HEAD"] = head
         try:
             return scenario("gate-real-" + ("holds" if suite else "no-receipt"), body)
         finally:
@@ -633,6 +772,48 @@ class MergeGateReal(ChainFixture):
         stub.write_text("#!/bin/sh\necho 'Usage: t3 [options]'\nexit 1\n")
         stub.chmod(0o755)
         self.run_gate(suite=True, merged=True, rows=[["evaluate", "holds"]], exec_path=str(stub))
+
+    def test_merge_gate_scratch_repo_omits_suite_and_merges(self):
+        self.set_remote("https://github.com/cartwmic/scratch.git")
+        self.run_gate(
+            suite=False, pr_url="https://github.com/cartwmic/scratch/pull/7", merged=True, rows=[["evaluate", "holds"]],
+            extra_js="const r = JSON.parse(fs.readFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-harness', 'obl-record.jsonl'), 'utf8').trim().split('\\n').pop()); same([r.repo, r.suite_policy.result, r.suite_policy.reason], ['cartwmic/scratch', 'omitted', 'repo-not-in-policy'], 'scratch repo suite policy logged');",
+        )
+
+    def test_merge_gate_unrelated_dotfiles_path_omits_suite_and_merges(self):
+        self.commit_on(self.base, {"README.md": "docs\n"}, "docs only")
+        (self.repo / "dot_t3" / "workflows").mkdir(parents=True, exist_ok=True)
+        (self.repo / "dot_t3" / "workflows" / "untracked.ts").write_text("untracked\n")
+        self.run_gate(
+            suite=False, merged=True, rows=[["evaluate", "holds"]],
+            extra_js="const r = JSON.parse(fs.readFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-harness', 'obl-record.jsonl'), 'utf8').trim().split('\\n').pop()); same([r.repo, r.suite_policy.result, r.suite_policy.reason], ['cartwmic/dotfiles', 'omitted', 'no-matching-paths'], 'unrelated dotfiles suite policy logged');",
+        )
+
+    def test_merge_gate_blocks_required_path_with_targeted_verify_command(self):
+        self.run_gate(
+            suite=False, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven",
+            extra={"verifyCommand": "python3 tests/t3-workflows/test_obligation_gate_journey.py"},
+        )
+
+    def test_merge_gate_blocks_bad_claimed_receipt_on_inapplicable_change(self):
+        self.commit_on(self.base, {"README.md": "docs\n"}, "docs only")
+        self.run_gate(
+            suite=False, merged=False, rows=[["gate", "record-refused"]], blocked_by="obligations-record-suite-pair-missing",
+            extra={"suiteProof": {"outcome": "pass", "key": "0" * 64}},
+        )
+
+    def test_merge_gate_blocks_stale_receipt_after_rebase_then_merges_fresh(self):
+        old_pair = self.pair_key
+        self.commit_on(self.base, {"other.txt": "upstream\n"}, "upstream main")
+        new_base = self.head
+        self.commit_on(new_base, {"dot_t3/workflows/sample.ts": "change\n"}, "rebased change")
+        self.base = new_base
+        self.run_gate(
+            suite=False, merged=False, rows=[["evaluate", "unproven"]], blocked_by="obligations-unproven",
+            extra={"suiteProof": {"outcome": "pass", "key": old_pair}},
+        )
+        self.suite(SUITE_CMD)
+        self.run_gate(suite=True, merged=True, rows=[["evaluate", "holds"]])
 
 
 # A real change run: change.ts itself, with the harness's stand-in agents. The builder writes a file, every reviewer passes, and the run
