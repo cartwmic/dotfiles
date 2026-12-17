@@ -241,7 +241,22 @@ class EvalCoreTests(unittest.TestCase):
                 "answer": ans,
             }
             adj_receipts[aid] = (rec, f"recsha-{aid}")
-            prep_receipts[aid] = ({"accepted": True, "phase": "prep", "model": "gpt-6.3-astra", "model_returned": "gpt-6.3-astra", "response_sha256": f"hist-prep-{i}"}, f"psha-{aid}")
+            prep_receipts[aid] = (
+                {
+                    "accepted": True,
+                    "status": 200,
+                    "phase": "prep",
+                    "model": "gpt-6.3-astra",
+                    "model_returned": "gpt-6.3-astra",
+                    "provider": "openai",
+                    "route": "cli-proxy",
+                    "tools": ["image_generation"],
+                    "tool_choice": "none",
+                    "ended_at": "2026-12-17T01:26:00+00:00",
+                    "response_sha256": f"hist-prep-{i}",
+                },
+                f"psha-{aid}",
+            )
         # Ensure failed_id request_sha256 matches audit_502
         adj_receipts[failed_id][0]["request_sha256"] = "req-502"
         label_rows = [
@@ -267,6 +282,24 @@ class EvalCoreTests(unittest.TestCase):
         audit_trail = {"usage": "unknown", "failed_packet": failed_id, "original_sha256": self.pins["pins"]["prep_502_receipt"], "preserved": {str(i): i for i in range(174)}, "untouched": list(range(126))}
         audit_recovered = {"retry_count": 1}
         verify_adjudication_provenance(expected, blind_index, blind_packets, labels, adj_receipts, prep_receipts, audit_502, audit_trail, audit_recovered, self.pins)
+        first_aid, second_aid = sorted(selected)[:2]
+        for bad_patch in (
+            {"ended_at": "2026-12-17T01:52:14+00:00"},
+            {"response_sha256": prep_receipts[second_aid][0]["response_sha256"]},
+            {"provider": "anthropic"},
+            {"route": "direct"},
+            {"tools": ["web_search"]},
+            {"tool_choice": "auto"},
+            {"status": 502},
+        ):
+            bad_prep = dict(prep_receipts)
+            bad_prep[first_aid] = (dict(prep_receipts[first_aid][0], **bad_patch), prep_receipts[first_aid][1])
+            self.assertRaises(
+                EvalError,
+                verify_adjudication_provenance,
+                expected, blind_index, blind_packets, labels, adj_receipts, bad_prep,
+                audit_502, audit_trail, audit_recovered, self.pins,
+            )
 
     def test_transport_contracts_and_billing(self) -> None:
         # Neon wire request & stream

@@ -314,19 +314,20 @@ def verify_adjudication_provenance(
 
     match_roster(expected["rows"], labels["rows"])
     sealed_at = parse_utc_iso(labels["sealed_at"])
-    need(len(adj_receipts) == pins["counts"]["selected_plans"], "adjudicate receipt count mismatch")
-    need(len(prep_receipts) == pins["counts"]["selected_plans"], "prep receipt count mismatch")
-    need(len({r["response_sha256"] for r, _ in adj_receipts.values()}) == pins["counts"]["selected_plans"], "adjudicate response reuse")
-
-    for aid, (rec, _) in adj_receipts.items():
-        need(rec.get("accepted") is True and rec.get("status") == 200, "adjudicate receipt not accepted")
-        need(rec.get("model") == rec.get("model_returned") == "gpt-6.3-astra", "adjudicate model mismatch")
-        need(rec.get("provider") == "openai" and rec.get("route") == "cli-proxy", "adjudicate provider mismatch")
-        need(rec.get("tools") == ["image_generation"] and rec.get("tool_choice") == "none", "adjudicate tools mismatch")
-        need(parse_utc_iso(rec.get("ended_at")) <= sealed_at, "adjudicate ended_at after sealed_at")
-    for aid, (prec, _) in prep_receipts.items():
-        need(prec.get("accepted") is True and prec.get("phase") == "prep", "prep receipt not accepted")
-        need(prec.get("model") == prec.get("model_returned") == "gpt-6.3-astra", "prep model mismatch")
+    selected_count = pins["counts"]["selected_plans"]
+    expected_ids = set(blind_packets)
+    for phase, receipts in (("adjudicate", adj_receipts), ("prep", prep_receipts)):
+        need(len(receipts) == selected_count and set(receipts) == expected_ids, f"{phase} receipt count mismatch")
+        need(len({r.get("response_sha256") for r, _ in receipts.values()}) == selected_count, f"{phase} response reuse")
+        for rec, _ in receipts.values():
+            need(rec.get("accepted") is True and rec.get("status") == 200, f"{phase} receipt not accepted")
+            if phase == "prep":
+                need(rec.get("phase") == "prep", "prep receipt not accepted")
+            need(rec.get("model") == rec.get("model_returned") == "gpt-6.3-astra", f"{phase} model mismatch")
+            need(rec.get("provider") == "openai" and rec.get("route") == "cli-proxy", f"{phase} provider mismatch")
+            need(rec.get("tools") == ["image_generation"] and rec.get("tool_choice") == "none", f"{phase} tools mismatch")
+            need(isinstance(rec.get("response_sha256"), str) and bool(rec["response_sha256"]), f"{phase} response_sha256 missing")
+            need(parse_utc_iso(rec.get("ended_at")) <= sealed_at, f"{phase} ended_at after sealed_at")
 
     for row in labels["rows"]:
         aid = row["artifact_id"]
