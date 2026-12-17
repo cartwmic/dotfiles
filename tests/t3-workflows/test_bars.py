@@ -111,7 +111,7 @@ class Resolver(unittest.TestCase):
         remotes = [f[0] for f in FIXTURE]
         r = node(
             f"process.env.BARS_PATH = {json.dumps(str(BARS))}; const bars = lb.loadBars();"
-            f"console.log(JSON.stringify({json.dumps(remotes)}.map((x) => [lb.resolveBar(bars, x), lb.repoSlug(x)])));"
+            f"console.log(JSON.stringify({json.dumps(remotes)}.map((x) => [lb.resolveBarWithPaths(bars, x, [])?.bar ?? null, lb.repoSlug(x)])));"
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         ts = json.loads(r.stdout)
@@ -166,6 +166,37 @@ class Resolver(unittest.TestCase):
         self.assertIsNone(res["ghChat"]["invalidPath"])
         self.assertEqual(res["badPath"]["invalidPath"], "../escape")
         self.assertEqual(res["emptyPath"]["invalidPath"], "")
+
+    def test_resolve_bar_is_private_and_resolve_bar_with_paths_requires_a_path_list(self):
+        script = (
+            f"process.env.BARS_PATH = {json.dumps(str(BARS))}; const bars = lb.loadBars();"
+            "const gh = 'https://github.com/cartwmic/cartwmic-homelab-v2.git';"
+            "const gt = 'ssh://git@gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2.git';"
+            "const dot = 'https://github.com/cartwmic/dotfiles.git';"
+            "const caught = (fn) => { try { fn(); return null; } catch (e) { return { name: e?.name ?? '', message: e?.message ?? '' }; } };"
+            "console.log(JSON.stringify({"
+            "  hasResolveBar: lb.resolveBar !== undefined,"
+            "  missing: caught(() => lb.resolveBarWithPaths(bars, gh)),"
+            "  undef: caught(() => lb.resolveBarWithPaths(bars, gh, undefined)),"
+            "  nil: caught(() => lb.resolveBarWithPaths(bars, gh, null)),"
+            "  str: caught(() => lb.resolveBarWithPaths(bars, gh, 'scripts/media-steward/chat/cmd.py')),"
+            "  ghEmpty: lb.resolveBarWithPaths(bars, gh, []),"
+            "  gtEmpty: lb.resolveBarWithPaths(bars, gt, []),"
+            "  dotEmpty: lb.resolveBarWithPaths(bars, dot, []),"
+            "}));"
+        )
+        r = node(script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)
+        self.assertFalse(res["hasResolveBar"])
+        for key in ("missing", "undef", "nil", "str"):
+            self.assertEqual(res[key], {"name": "TypeError", "message": "resolveBarWithPaths requires a path list"}, key)
+        self.assertTrue(res["ghEmpty"]["hasRules"])
+        self.assertEqual(res["ghEmpty"]["bar"], "personal")
+        self.assertTrue(res["gtEmpty"]["hasRules"])
+        self.assertEqual(res["gtEmpty"]["bar"], "personal")
+        self.assertFalse(res["dotEmpty"]["hasRules"])
+        self.assertEqual(res["dotEmpty"]["bar"], "shared")
 
 
 class Loader(unittest.TestCase):

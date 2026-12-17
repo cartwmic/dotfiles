@@ -91,7 +91,7 @@ function globToRegExp(pattern: string): RegExp {
 }
 
 /** The bar of `remote`: the first row with a matching pattern wins. `null` when no row matches (the caller fails closed). */
-export function resolveBar(bars: Bars, remote: string): "personal" | "shared" | null {
+function resolveBar(bars: Bars, remote: string): "personal" | "shared" | null {
   const norm = normalizeRemote(remote);
   if (!norm) return null;
   for (const row of bars.rows) {
@@ -162,6 +162,9 @@ export function matchSharedPath(pattern: string, candidate: string): boolean {
 
 /** Resolves a repo's bar taking `shared_paths` into account. An already-shared repo never escalates; an invalid path sets `invalidPath` so callers fail closed. */
 export function resolveBarWithPaths(bars: Bars, remote: string, paths: readonly string[]): BarResolution | null {
+  if (!Array.isArray(paths)) {
+    throw new TypeError("resolveBarWithPaths requires a path list");
+  }
   const baseBar = resolveBar(bars, remote);
   if (!baseBar) return null;
   const patterns = sharedPathPatterns(bars, remote);

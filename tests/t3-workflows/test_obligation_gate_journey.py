@@ -686,6 +686,105 @@ class RealChain(ChainFixture):
         self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
         self.assertIn("VERDICT holds", fresh.stdout)
 
+    def _assert_homelab_shared_requires_approval(self, tag, *, extra=None):
+        hints = dict(extra or {})
+        obl_log = self.tmp / "obl.jsonl"
+        before_obl = len(obl_log.read_text().splitlines()) if obl_log.exists() else 0
+        self.assert_blocked(
+            self.chain(self.record(suite=False, extra={**hints, "workflowId": None, "approvedIntentSha": None}), out_name=f"out-{tag}-missing"),
+            "missing/no-evidence",
+        )
+        missing_contract = json.loads((self.tmp / f"out-{tag}-missing" / "contract.json").read_text())
+        self.assertEqual([r["id"] for r in missing_contract["rows"]], ["judge-reviewer-a", "owner-intent"])
+        missing_rec = self.record_rows()[-1]
+        self.assertEqual((missing_rec["repo"], missing_rec["bar"]), ("cartwmic/cartwmic-homelab-v2", "shared"))
+        self.assertEqual(missing_rec["suite_policy"], {"result": "omitted", "suite": None, "command": None, "reason": "repo-not-in-policy"})
+        self.assertEqual(missing_rec["rows"], [{"row": "judge-reviewer-a", "cause": None}, {"row": "owner-intent", "cause": "missing-workflow-id"}])
+
+        holds = self.chain(self.record(suite=False, extra=hints or None), out_name=f"out-{tag}-valid")
+        self.assertEqual(holds.returncode, 0, holds.stdout + holds.stderr)
+        self.assertIn("VERDICT holds", holds.stdout)
+        valid_contract = json.loads((self.tmp / f"out-{tag}-valid" / "contract.json").read_text())
+        self.assertEqual([r["id"] for r in valid_contract["rows"]], ["judge-reviewer-a", "owner-intent"])
+        valid_rec = self.record_rows()[-1]
+        self.assertEqual((valid_rec["repo"], valid_rec["bar"], valid_rec["outcome"]), ("cartwmic/cartwmic-homelab-v2", "shared", "pass"))
+        self.assertEqual(valid_rec["suite_policy"], {"result": "omitted", "suite": None, "command": None, "reason": "repo-not-in-policy"})
+        obl_rows = [json.loads(ln) for ln in obl_log.read_text().splitlines() if ln.strip()]
+        self.assertEqual([(r["cmd"], r["verdict"]) for r in obl_rows[before_obl:]], [("evaluate", "unproven"), ("evaluate", "holds")])
+
+    def test_homelab_protected_additions_require_owner_approval_and_ignore_payload_hints(self):
+        self.set_remote("https://github.com/cartwmic/cartwmic-homelab-v2.git")
+        self.commit_on(self.base, {"scripts/media-steward/chat/cmd.py": "chat\n", "k8s/other/app.yaml": "app\n"}, "mixed protected")
+        self._assert_homelab_shared_requires_approval("gh", extra={"bar": "personal", "intendedPaths": ["k8s/other/app.yaml"]})
+
+        self.set_remote("ssh://git@gitea.internal.cartwmic.com/cartwmic/cartwmic-homelab-v2.git")
+        self.commit_on(self.base, {"k8s/media-steward/primer.txt": "primer\n"}, "gitea primer")
+        self._assert_homelab_shared_requires_approval("gt")
+
+    def test_homelab_protected_delete_and_renames_require_owner_approval(self):
+        self.set_remote("https://github.com/cartwmic/cartwmic-homelab-v2.git")
+        self.commit_on(
+            self.base,
+            {"k8s/media-steward/bridge.py": "b\n", "scripts/other/helper.py": "h\n", "k8s/media-steward/primer.txt": "p\n"},
+            "seed protected paths",
+        )
+        seed_base = self.head
+        self.base = seed_base
+
+        git(self.repo, "checkout", "-q", "-B", "delete-protected", seed_base)
+        git(self.repo, "rm", "-q", "k8s/media-steward/bridge.py")
+        git(self.repo, "commit", "-q", "-m", "delete protected")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self._assert_homelab_shared_requires_approval("delete")
+
+        git(self.repo, "checkout", "-q", "-B", "rename-in", seed_base)
+        (self.repo / "scripts" / "media-steward" / "chat").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", "scripts/other/helper.py", "scripts/media-steward/chat/helper.py")
+        git(self.repo, "commit", "-q", "-m", "rename into scope")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self._assert_homelab_shared_requires_approval("rename-in")
+
+        git(self.repo, "checkout", "-q", "-B", "rename-out", seed_base)
+        (self.repo / "docs").mkdir(parents=True, exist_ok=True)
+        git(self.repo, "mv", "k8s/media-steward/primer.txt", "docs/primer.txt")
+        git(self.repo, "commit", "-q", "-m", "rename out of scope")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self._assert_homelab_shared_requires_approval("rename-out")
+
+    def test_homelab_ordinary_near_match_ignores_dirty_files_and_needs_no_store(self):
+        self.set_remote("https://github.com/cartwmic/cartwmic-homelab-v2.git")
+        self.commit_on(self.base, {"scripts/media-steward/chat2/cmd.py": "near\n", "k8s/other/app.yaml": "app\n"}, "ordinary homelab")
+        (self.repo / "scripts" / "media-steward" / "chat").mkdir(parents=True, exist_ok=True)
+        (self.repo / "scripts" / "media-steward" / "chat" / "untracked.py").write_text("untracked\n")
+        (self.repo / "k8s" / "media-steward").mkdir(parents=True, exist_ok=True)
+        (self.repo / "k8s" / "media-steward" / "bridge.py").write_text("staged\n")
+        git(self.repo, "add", "k8s/media-steward/bridge.py")
+        self.store.unlink()
+
+        obl = self.chain(self.record(suite=False, extra={"workflowId": None, "approvedIntentSha": None}), out_name="out-routine")
+        self.assertEqual(obl.returncode, 0, obl.stdout + obl.stderr)
+        self.assertIn("VERDICT holds", obl.stdout)
+        contract = json.loads((self.tmp / "out-routine" / "contract.json").read_text())
+        self.assertEqual([r["id"] for r in contract["rows"]], ["judge-reviewer-a"])
+        row = self.record_rows()[-1]
+        self.assertEqual((row["repo"], row["bar"], row["outcome"]), ("cartwmic/cartwmic-homelab-v2", "personal", "pass"))
+        self.assertEqual(row["suite_policy"], {"result": "omitted", "suite": None, "command": None, "reason": "repo-not-in-policy"})
+        obl_rows = [json.loads(ln) for ln in (self.tmp / "obl.jsonl").read_text().splitlines() if ln.strip()]
+        self.assertEqual([(r["cmd"], r["verdict"]) for r in obl_rows], [("evaluate", "holds")])
+
+    def test_homelab_unreadable_base_refuses_before_writing_contract(self):
+        self.set_remote("https://github.com/cartwmic/cartwmic-homelab-v2.git")
+        self.commit_on(self.base, {"k8s/other/app.yaml": "app\n"}, "routine")
+        rec, out = self.run_record(self.record(suite=False, extra={"baseSha": "d" * 40}), out_name="out-bad-base")
+        self.assertEqual(rec.returncode, 1, rec.stdout + rec.stderr)
+        self.assertIn("BLOCKED bar-diff-unreadable", rec.stdout)
+        self.assertFalse(out.exists())
+        row = self.record_rows()[-1]
+        self.assertEqual((row["exit"], row["outcome"], row["cause"], row["bar"]), (1, "refused", "bar-diff-unreadable", None))
+
 
 DOTFILES_PR = "https://github.com/cartwmic/dotfiles/pull/7"  # the shared bar: merge-gate reads the bar from the PR's repo
 # The harness's gh fake and review-jobs read the run that writeRecord saved, and that run is named fixture-<n>. The T3 store holds

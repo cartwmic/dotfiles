@@ -8,9 +8,7 @@ import {
   remoteOfPrUrl,
   remoteOfRepo,
   repoSlug,
-  resolveBar,
   resolveBarWithPaths,
-  sharedPathPatterns,
 } from "../seats/load-bars.ts";
 
 export interface BarCommandRunner {
@@ -374,11 +372,11 @@ export function resolvePrBar(opts: {
     if (repoSlug(rem.remote).toLowerCase() !== repo.toLowerCase()) {
       return fail("unknown", `${local} is ${repoSlug(rem.remote) || "another repo"}, not the PR's repo ${repo}`, repo);
     }
-    const prFound = resolveBar(bars, prRemote);
-    const localFound = resolveBar(bars, rem.remote);
+    const prFound = resolveBarWithPaths(bars, prRemote, []);
+    const localFound = resolveBarWithPaths(bars, rem.remote, []);
     if (!prFound || !localFound) return fail("unknown", `no bar is known for ${repo}: add it to seats/bars.json`, repo);
-    const baseBar: "personal" | "shared" = prFound === "shared" || localFound === "shared" ? "shared" : "personal";
-    const hasRules = sharedPathPatterns(bars, prRemote).length > 0 || sharedPathPatterns(bars, rem.remote).length > 0;
+    const baseBar: "personal" | "shared" = prFound.baseBar === "shared" || localFound.baseBar === "shared" ? "shared" : "personal";
+    const hasRules = prFound.hasRules || localFound.hasRules;
     opts.log("resolve-bar", "bar-resolved", undefined, {
       repo, bar: baseBar, base_bar: baseBar, escalated: false, matched_paths: [], phase: "pr",
     });
