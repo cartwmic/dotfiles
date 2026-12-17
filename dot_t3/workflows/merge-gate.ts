@@ -944,7 +944,9 @@ workflow(
     const waited = yield* step(
       "wait-checks",
       { returns: Schema.Struct({ state: Schema.String, detail: Schema.String }) },
-      Effect.promise(() => waitForChecks(runCommand, payload.prUrl)),
+      Effect.gen(function* () {
+        return yield* Effect.promise(() => waitForChecks(runCommand, payload.prUrl));
+      }),
     );
     if (waited.state === "wrong-target") return yield* blockWith("wrong-target", waited.detail);
     if (waited.state === "no-checks") {
