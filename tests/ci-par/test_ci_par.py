@@ -859,11 +859,15 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         leg_rcs = {}
         for n in (1, 2):
             leg_start = self.ev_dir / f"leg-start-{n}"
-            if omit_leg_start != n:
+            if omit_leg_start == n:
+                leg_start.unlink(missing_ok=True)
+            else:
                 leg_start.write_text(repr(time.monotonic()), encoding="utf-8")
             marker_file = self.ev_dir / f"marker-{n}.json"
             wf_file = self.ev_dir / f"workflow-shard-{n}.json"
             pool_file = self.ev_dir / f"pool-shard-{n}.json"
+            wf_file.unlink(missing_ok=True)
+            pool_file.unlink(missing_ok=True)
             before = time.monotonic()
             utc = time.gmtime(time.time() + (extra_leg2_created_offset if n == 2 else 0))
             created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", utc)
@@ -888,9 +892,12 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             })
             leg_rcs[n] = (wf_rc, wf_out, pool_rc, pool_out)
         leg3_start = self.ev_dir / "leg-start-3"
-        if omit_leg_start != 3:
+        if omit_leg_start == 3:
+            leg3_start.unlink(missing_ok=True)
+        else:
             leg3_start.write_text(repr(time.monotonic()), encoding="utf-8")
         pool3_file = self.ev_dir / "pool-shard-3.json"
+        pool3_file.unlink(missing_ok=True)
         pool3_rc, pool3_out = self._run_ci_par(pool_args, {
             "CI_POOL_SHARD": "3/3",
             "CI_LEG_START_FILE": str(leg3_start),
