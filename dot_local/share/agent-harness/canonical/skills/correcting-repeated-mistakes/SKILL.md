@@ -77,7 +77,7 @@ Before you reply, get a reading that has not seen your patterns, local fixes, or
 
 "What larger pattern is this an instance of? Answer both independently: (1) Local fix — what gate makes the pattern impossible here (with its paved road, or why it is a pure ban)? (2) Stack-wide rule — what invariant prevents this across all repos, workflows, and evals, even in a brand-new repo sharing none of today’s files, where does it belong (design, skill, or harness), and how does it work in that new repo (or why is the cause strictly local)?"
 
-Compare both answers independently against yours. Resolve omissions (one missing answer or an unexplained local-only exception requires revision), fold in what it missed, and report what changed. If it found nothing new, say so.
+Compare both answers independently against yours. Resolve omissions (one missing answer or an unexplained local-only exception requires revision), fold in what it found that you missed, and report what changed. If it found nothing new, say so.
 
 If your session cannot start subagents, do the pass yourself as a separate written step: put your patterns, local fixes, and stack-wide rules aside, produce both independent answers (including the new-repo check) from the facts alone, then compare and report what changed. Say in the reply that it was a written pass, not a fresh agent.
 
