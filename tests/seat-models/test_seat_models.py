@@ -528,6 +528,53 @@ def loader_says(path, policy):
     return r.stdout.strip()
 
 
+def loader_says_many(pairs):
+    """The workflow loader's ordered answers for (path, policy) pairs in one real Node invocation."""
+    items = [(str(path), str(policy)) for path, policy in pairs]
+    script = (
+        'import * as fs from "node:fs";\n'
+        "import { loadSeatModels } from %s;\n"
+        'const cases = JSON.parse(fs.readFileSync(0, "utf8"));\n'
+        'if (!Array.isArray(cases)) throw new Error("expected cases array");\n'
+        "const out = cases.map(([seatPath, policyPath], index) => {\n"
+        "  process.env.SEAT_MODELS_PATH = seatPath;\n"
+        "  process.env.SEATS_POLICY_PATH = policyPath;\n"
+        "  let result;\n"
+        '  try { loadSeatModels(); result = "ok"; } catch (e) { result = String(e.message); }\n'
+        "  return { index, path: seatPath, policy: policyPath, result };\n"
+        "});\n"
+        "console.log(JSON.stringify(out));\n"
+    ) % json.dumps(str(LOADER))
+    env = {k: v for k, v in os.environ.items() if k not in ("SEAT_MODELS_PATH", "SEATS_POLICY_PATH")}
+    r = subprocess.run(
+        ["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script],
+        input=json.dumps(items),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if r.returncode != 0:
+        raise AssertionError("node loader exited with %d: %s" % (r.returncode, r.stderr))
+    try:
+        rows = json.loads(r.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError("malformed loader output (%s): stdout=%r stderr=%r" % (exc, r.stdout, r.stderr)) from exc
+    if not isinstance(rows, list) or len(rows) != len(items):
+        got_len = len(rows) if isinstance(rows, list) else type(rows).__name__
+        raise AssertionError("expected %d loader results, got %s: %r" % (len(items), got_len, r.stdout))
+    results = []
+    for i, ((expected_path, expected_policy), row) in enumerate(zip(items, rows, strict=True)):
+        if not isinstance(row, dict):
+            raise AssertionError("loader result %d is not an object: %r" % (i, row))
+        if row.get("index") != i or row.get("path") != expected_path or row.get("policy") != expected_policy:
+            raise AssertionError("loader result %d mismatch for %r: %r" % (i, (expected_path, expected_policy), row))
+        result = row.get("result")
+        if not isinstance(result, str):
+            raise AssertionError("loader result %d missing string result: %r" % (i, row))
+        results.append(result)
+    return results
+
+
 def adapter_on(harness, drop=(), **changes):
     """A policy change: the harness's adapter is enabled, takes `changes`, and loses the keys in `drop` (an absent key, not a null one)."""
     def change(policy):
@@ -681,15 +728,18 @@ class SharedCorpusTest(ScratchFile):
     )
 
     def test_the_command_and_the_loader_agree_on_every_case(self):
-        for name, which, change, reason in self.CASES:
+        prepared = []
+        for idx, (name, which, change, reason) in enumerate(self.CASES):
+            obj = load_fixture()
+            change(obj)
+            path = self.dir / ("case-%02d.json" % idx)
+            path.write_text(json.dumps(obj), encoding="utf-8")
+            prepared.append((name, path, self.paths[which], reason))
+        loader_results = loader_says_many([(path, policy) for _, path, policy, _ in prepared])
+        self.assertEqual(len(loader_results), len(self.CASES))
+        for (name, path, policy, reason), got in zip(prepared, loader_results, strict=True):
             with self.subTest(name):
-                obj = load_fixture()
-                change(obj)
-                path = self.dir / "case.json"
-                path.write_text(json.dumps(obj), encoding="utf-8")
-                policy = self.paths[which]
                 cli = run_cli(["check"], path, extra={"SEATS_POLICY_PATH": str(policy)})
-                got = loader_says(path, policy)
                 if reason is None:
                     self.assertEqual((got, cli.returncode), ("ok", 0), cli.stderr)
                     continue
