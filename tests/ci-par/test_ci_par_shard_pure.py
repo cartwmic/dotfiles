@@ -85,6 +85,7 @@ GATE_CLASS = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests"
 T3 = "test_t3_workflows.py"
 T3_CLASS = "test_t3_workflows.T3WorkflowsTests"
 VOUCH = "test_vouch_workflow.py"
+JOURNEY = "test_obligation_gate_journey.py"
 CRASH = {CP.SHARD_CRASH_JOB: (CP.CRASH_SECONDS, [CP.CRASH_ID])}
 
 
@@ -158,6 +159,28 @@ class ShardJobsTest(unittest.TestCase):
             f"{DIR}:{VOUCH}#VouchNew": (CLASS_MEAN, new_ids),
         }
         self.assert_jobs({VOUCH: [*fast_ids, *new_ids]}, want)
+
+    def test_the_journey_file_alternates_discovery_order_across_classes_with_mean_weight(self):
+        j_ids = [
+            "test_obligation_gate_journey.ClassA.test_1",
+            "test_obligation_gate_journey.ClassA.test_2",
+            "test_obligation_gate_journey.ClassB.test_3",
+            "test_obligation_gate_journey.ClassC.test_4",
+            "test_obligation_gate_journey.ClassC.test_5",
+        ]
+        bars_ids = ["test_bars.A.test_one", "test_bars.A.test_two"]
+        want = {
+            **CRASH,
+            f"{DIR}:{JOURNEY}#1": (MEAN, [j_ids[0], j_ids[2], j_ids[4]]),
+            f"{DIR}:{JOURNEY}#2": (MEAN, [j_ids[1], j_ids[3]]),
+            f"{DIR}:test_bars.py": (SECONDS["test_bars.py"], bars_ids),
+        }
+        self.assert_jobs({JOURNEY: j_ids, "test_bars.py": bars_ids}, want)
+
+    def test_the_journey_file_with_small_inputs_emits_no_empty_jobs(self):
+        one = ["test_obligation_gate_journey.ClassA.test_only"]
+        self.assert_jobs({JOURNEY: one}, {**CRASH, f"{DIR}:{JOURNEY}#1": (MEAN, one)})
+        self.assert_jobs({JOURNEY: []}, CRASH)
 
 
 CRASH_JOB = CP.SHARD_CRASH_JOB
