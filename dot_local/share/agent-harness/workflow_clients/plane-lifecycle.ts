@@ -208,6 +208,37 @@ export function markDone(client: PlaneClient, opts: { key: string }): Promise<{ 
   })();
 }
 
+export interface PlaneClaim {
+  key: string;
+  runId: string;
+  owns: boolean;
+}
+
+/** Closes a Plane claim (`plane-run-end`, rollback when incomplete, `ended` marker). Warn-and-continue: never throws. */
+export function closePlaneClaim(client: PlaneClient, claim: PlaneClaim, result: { outcome: string; summary?: string }, log: (stage: string, outcome: string, extra: Record<string, unknown>) => void, checkReclaimed = false): Promise<void> {
+  return (async () => {
+    try {
+      log("plane-run-end", result.outcome, { item: claim.key, run_id: claim.runId });
+      if (checkReclaimed) {
+        const read = await client.show(claim.key);
+        if (read.status === "ok" && (!unmatchedStarts(read.item.comments).some((h) => h.runId === claim.runId) || CLOSED_GROUPS.includes(read.item.group))) {
+          log("plane-rollback", "skipped", { item: claim.key, run_id: claim.runId, detail: "reclaimed or already ended", reason: result.outcome });
+          return;
+        }
+      }
+      if (result.outcome !== "completed") {
+        const reason = `${result.outcome}${result.summary ? `: ${result.summary.replace(/\s+/g, " ").trim().slice(0, 160)}` : ""}`;
+        const back = await rollback(client, { key: claim.key, runId: claim.runId, owns: claim.owns, reason });
+        log("plane-rollback", back.skipped ? "skipped" : back.ok ? "moved" : "plane-degraded", { item: claim.key, run_id: claim.runId, detail: back.detail, reason: result.outcome });
+      }
+      const ended = await endRun(client, { key: claim.key, runId: claim.runId, outcome: result.outcome });
+      if (!ended.ok) log("plane-end", "plane-degraded", { item: claim.key, run_id: claim.runId, detail: "the ended marker was not posted" });
+    } catch (err) {
+      log("plane-close", "failed", { item: claim.key, run_id: claim.runId, detail: String(err).slice(0, 120) });
+    }
+  })();
+}
+
 export interface PlaneKeys {
   /** The distinct keys, upper-cased, in order. */
   keys: string[];
