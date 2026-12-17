@@ -1890,9 +1890,11 @@ class HindsightSkillLinkTest(unittest.TestCase):
         r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg_path), "--config-format", "yaml",
                             "--destination", str(home), "execute-template"],
                            input=tpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
-        assert r.returncode == 0, r.stderr
+        if r.returncode != 0:
+            raise AssertionError(r.stderr)
         lines = [l for l in r.stdout.splitlines() if l.startswith("# canonical/skills:")]
-        assert len(lines) == 1, r.stdout
+        if len(lines) != 1:
+            raise AssertionError(r.stdout)
         return lines[0]
 
     @classmethod
