@@ -375,12 +375,15 @@ function resolvePersonalSource(record: Obj, recordPath: string): string | null {
     if (rs === null) return hop === 0 ? node.workflowId : null;
     if (rs.kind === "full") return node.workflowId;
     if (rs.kind !== "adopt") return null;
-    if (rs.intentApprovedBy !== "inherited-record") return node.workflowId;
+    const link = rs.inheritedRecord;
+    const hasLink = link !== undefined && link !== null;
+    if (!hasLink) {
+      return rs.intentApprovedBy === "inherited-record" ? null : node.workflowId;
+    }
+    if (typeof link !== "string" || link === "") return null;
 
     const next = hop + 1;
     if (next > HOP_CAP) return null;
-    const link = rs.inheritedRecord;
-    if (typeof link !== "string" || link === "") return null;
     const lexical = path.resolve(root, link);
     let real: string;
     try {
