@@ -489,7 +489,10 @@ class WorkflowLocRatchetTests(unittest.TestCase):
             rb = rec_b[-1]["rows"][0]
             self.assertEqual(rb["verdict"], "revert-of")
             self.assertEqual(rb["revert_of"], commit_a)
-            self.assertEqual(rb["revert_date"], "2026-12-02T00:00:00Z")
+            expected_revert_date = subprocess.check_output(
+                ["git", "show", "-s", "--format=%cI", commit_a], cwd=repo, text=True
+            ).strip()
+            self.assertEqual(rb["revert_date"], expected_revert_date)
 
             # Partial revert 1 (sibling from `intervening`): restores change.ts, keeps x.ts untouched
             git_checkout_branch(repo, "partial_keep", intervening)
