@@ -1373,14 +1373,14 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             "bun_dir=\nsdk_dir=\npwsh_dir=\nkgate_script_dir=\nstdlib_pycache_dir=\nci_owned_source_dir=\nwarm_pid=\nwarm_started=\n"
             "ci_linux_register_traps\n"
             "printf 'READY\\n'\n"
-            "sleep 5 >/dev/null 2>&1 &\n"
-            "wait $!\n",
+            "IFS= read -r unused\n",
             encoding="utf-8",
         )
         proc = subprocess.Popen(
             [SH, str(script)],
             cwd=self.root,
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1392,6 +1392,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             proc.send_signal(signal.SIGTERM)
             rc = proc.wait(timeout=10)
         finally:
+            proc.stdin.close()
             proc.stdout.close()
             proc.stderr.close()
         self.assertEqual(rc, -signal.SIGTERM)
@@ -1550,14 +1551,14 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     "ci_linux_register_traps\n"
                     "ci_linux_configure_pycache_env '1/3'\n"
                     "printf 'SCRATCH=%s\\n' \"$stdlib_pycache_dir\"\n"
-                    "sleep 5 >/dev/null 2>&1 &\n"
-                    "wait $!\n",
+                    "IFS= read -r unused\n",
                     encoding="utf-8",
                 )
                 proc = subprocess.Popen(
                     [SH, str(script)],
                     cwd=checkout,
                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMPDIR": str(ext_tmp), "GITHUB_ACTIONS": "true"},
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -1575,6 +1576,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     proc.send_signal(sig)
                     rc = proc.wait(timeout=10)
                 finally:
+                    proc.stdin.close()
                     proc.stdout.close()
                     proc.stderr.close()
                 self.assertEqual(rc, -sig)
