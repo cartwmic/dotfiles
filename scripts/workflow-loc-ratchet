@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
-"""Line-count ratchet for dot_t3/workflows/change.ts and dot_t3/workflows/merge-gate.ts.
+"""Line-count ratchet for the workflow subsystem (HARNESS_SCOPE) and main workflows.
 
-A change to either file must make the two files shorter: their combined line count AND their
-combined non-space character count must both fall against the merge base. Joining two lines
-fails; deleting only blank lines fails. An exact revert passes instead: the change's diff of the
-two files must be the exact inverse (git patch-id) of one first-parent commit on main. The commit
-message never counts. CI runs this script from the base commit's copy (see .github/workflows/ci.yml).
+Any change inside HARNESS_SCOPE (all .ts under dot_t3/workflows/,
+dot_local/share/agent-harness/obligation_kernel/, and
+dot_local/share/agent-harness/workflow_clients/, plus
+dot_local/bin/executable_owner-answers) must not increase total subsystem
+lines against the merge base (subsystem_head_lines <= subsystem_base_lines).
+
+In addition, when either dot_t3/workflows/change.ts or
+dot_t3/workflows/merge-gate.ts changes, their combined line count AND their
+combined non-space character count must both fall against the merge base. Joining
+two lines fails; deleting only blank lines fails.
+
+Guarded-file separation forbids touching any HARNESS_SCOPE file in the same
+change as scripts/workflow-loc-ratchet or .github/workflows/ci.yml.
+
+An exact revert passes instead: the change's changed HARNESS_SCOPE paths must
+have before/after (mode, oid) pairs that are the exact inverse of one
+first-parent commit on main. Commit messages never count. CI runs this script
+from the base commit's copy (see .github/workflows/ci.yml).
 
   --base B --head H            a pull request: judge merge-base(B, H) against H
   --main SHA [--before B]      main: judge each first-parent commit of B..SHA against its own parent;
@@ -27,20 +40,21 @@ import sys
 import time
 
 PATHS = ("dot_t3/workflows/change.ts", "dot_t3/workflows/merge-gate.ts")
+HARNESS_DIRS = (
+    "dot_t3/workflows",
+    "dot_local/share/agent-harness/obligation_kernel",
+    "dot_local/share/agent-harness/workflow_clients",
+)
+HARNESS_EXACT = ("dot_local/bin/executable_owner-answers",)
+HARNESS_SCOPE = HARNESS_DIRS + HARNESS_EXACT
 SCRIPT = "scripts/workflow-loc-ratchet"
 CI_YML = ".github/workflows/ci.yml"
 GUARDED = (SCRIPT, CI_YML)
-PATCH_ID = re.compile(r"[0-9a-f]{40}\Z")
+SHA_HEX = re.compile(r"[0-9a-f]{40}\Z")
 LOG_DIR = "workflow-loc-ratchet"
 
-GROWS = (
-    "change.ts + merge-gate.ts must shrink: combined lines {bl} -> {hl} and non-space characters {bn} -> {hn}. "
-    "Both must fall. Deleting only blank lines, or joining lines, does not pass. Ways forward: shrink both counts; "
-    "or make this diff the exact inverse of one first-parent commit on main (a revert, judged by patch-id, the message does not count); "
-    "or, if a required fix cannot be net-negative, take it to Michael through the coordinator."
-)
 GUARDED_TOGETHER = (
-    "This change touches change.ts or merge-gate.ts together with the ratchet (scripts/workflow-loc-ratchet or "
+    "This change touches HARNESS_SCOPE together with the ratchet (scripts/workflow-loc-ratchet or "
     ".github/workflows/ci.yml). Split the ratchet or CI change into its own PR."
 )
 MAIN_HINT = " On main: handle the red with a `Handles: <sha>` line or a revert, as ci-main-status prints."
@@ -80,6 +94,13 @@ def parent_of(c):
     return p.stdout.decode().strip()
 
 
+def in_harness_scope(path):
+    """True when path is in HARNESS_EXACT or is a .ts file under HARNESS_DIRS."""
+    return path in HARNESS_EXACT or (
+        path.endswith(".ts") and any(path.startswith(d + "/") for d in HARNESS_DIRS)
+    )
+
+
 def count(data):
     """(lines, non-space characters). Invalid UTF-8 bytes count as characters; decoding never fails."""
     lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
@@ -87,37 +108,154 @@ def count(data):
     return lines, sum(1 for ch in text if not ch.isspace())
 
 
-def file_at(ref, path):
-    if subprocess.run(["git", "cat-file", "-e", f"{ref}:{path}"], capture_output=True).returncode != 0:
-        return b""  # absent at this commit: counts 0
-    return git("cat-file", "blob", f"{ref}:{path}")
+def tree_at(ref):
+    """Return {path: (mode, oid)} for all blobs in HARNESS_SCOPE at ref."""
+    out = git("ls-tree", "-r", "-z", ref, "--", *HARNESS_SCOPE)
+    tree = {}
+    for entry in out.split(b"\0"):
+        if not entry:
+            continue
+        meta, path_b = entry.split(b"\t", 1)
+        mode_b, typ_b, oid_b = meta.split(b" ")
+        if typ_b != b"blob":
+            continue
+        path = path_b.decode("utf-8", "surrogateescape")
+        if in_harness_scope(path):
+            tree[path] = (mode_b.decode("ascii"), oid_b.decode("ascii"))
+    return tree
 
 
-def counts_at(ref):
-    per = {path: count(file_at(ref, path)) for path in PATHS}
-    total = (sum(v[0] for v in per.values()), sum(v[1] for v in per.values()))
-    return per, total
+def read_blobs(oids):
+    """Read each unique Git blob OID once via git cat-file --batch."""
+    if not oids:
+        return {}
+    stdin = ("\n".join(oids) + "\n").encode("ascii")
+    out = git("cat-file", "--batch", stdin=stdin)
+    blobs = {}
+    pos = 0
+    for expected_oid in oids:
+        nl = out.find(b"\n", pos)
+        if nl == -1:
+            raise GitError(f"git cat-file --batch truncated header for {expected_oid}")
+        header = out[pos:nl].decode("utf-8", "replace")
+        pos = nl + 1
+        parts = header.split(" ")
+        if len(parts) != 3 or parts[1] == "missing":
+            raise GitError(f"missing git object: {header}")
+        oid, obj_type, size_s = parts
+        if obj_type != "blob":
+            raise GitError(f"expected blob for {oid}, got {obj_type}")
+        try:
+            size = int(size_s)
+        except ValueError as err:
+            raise GitError(f"invalid cat-file size {size_s!r} for {oid}") from err
+        end = pos + size
+        if end > len(out) or out[end:end + 1] != b"\n":
+            raise GitError(f"git cat-file --batch truncated body for {oid}")
+        blobs[oid] = out[pos:end]
+        pos = end + 1
+    if pos != len(out):
+        raise GitError("unexpected trailing data from git cat-file --batch")
+    return blobs
 
 
-def patch_ids(diff):
-    """(patch-id, commit) pairs. --verbatim keeps whitespace; the commit message is never read."""
-    out = git("patch-id", "--verbatim", stdin=diff).decode("utf-8", "replace")
-    return [tuple(line.split()[:2]) for line in out.splitlines() if line.strip()]
+def counts_for(base_tree, head_tree):
+    """Count unique OIDs once and return workflow and subsystem counts + per-file deltas."""
+    oids = sorted({oid for _, oid in (*base_tree.values(), *head_tree.values())})
+    oid_counts = {oid: count(data) for oid, data in read_blobs(oids).items()}
+
+    def at(tree, path):
+        entry = tree.get(path)
+        return oid_counts[entry[1]] if entry else (0, 0)
+
+    def total(tree):
+        return (
+            sum(oid_counts[oid][0] for _, oid in tree.values()),
+            sum(oid_counts[oid][1] for _, oid in tree.values()),
+        )
+
+    per_wf_b = {p: at(base_tree, p) for p in PATHS}
+    per_wf_h = {p: at(head_tree, p) for p in PATHS}
+    tot_wf_b = (sum(v[0] for v in per_wf_b.values()), sum(v[1] for v in per_wf_b.values()))
+    tot_wf_h = (sum(v[0] for v in per_wf_h.values()), sum(v[1] for v in per_wf_h.values()))
+    sub_b = total(base_tree)
+    sub_h = total(head_tree)
+    changed_paths = sorted(
+        p for p in set(base_tree) | set(head_tree) if base_tree.get(p) != head_tree.get(p)
+    )
+    sub_changed = {}
+    for p in changed_paths:
+        b = at(base_tree, p)
+        h = at(head_tree, p)
+        sub_changed[p] = {"base": b, "head": h, "delta": h[0] - b[0]}
+    return per_wf_b, per_wf_h, tot_wf_b, tot_wf_h, sub_b, sub_h, sub_changed
 
 
-def revert_of(parent, c):
-    """(sha, date) of the first-parent commit on parent's history whose diff is the exact inverse of parent..c, or None."""
-    wanted = {pid for pid, _ in patch_ids(git("diff", "-U0", c, parent, "--", *PATHS))}
-    if len(wanted) != 1:
+def _raw_entry(mode, oid):
+    if mode in ("000000", "160000"):
         return None
-    want = wanted.pop()
-    if not PATCH_ID.match(want):
+    return (mode, oid)
+
+
+def revert_of(parent, base_tree, head_tree):
+    """(sha, date) of the first-parent commit on parent's history whose HARNESS_SCOPE delta is the exact inverse of base_tree -> head_tree, or None."""
+    wanted = {
+        p: (head_tree.get(p), base_tree.get(p))
+        for p in set(base_tree) | set(head_tree)
+        if base_tree.get(p) != head_tree.get(p)
+    }
+    if not wanted:
         return None
-    history = git("log", "--first-parent", "--diff-merges=first-parent", "-U0", "-p",
-                  "--format=commit %H", parent, "--", *PATHS)
-    for pid, sha in patch_ids(history):
-        if pid == want and PATCH_ID.match(sha):
-            return sha, git("log", "-1", "--format=%cI", sha).decode().strip()
+    out = git(
+        "log", "--first-parent", "--diff-merges=first-parent", "--root",
+        "--raw", "--no-abbrev", "--no-renames", "-z",
+        "--format=commit %H %cI", parent, "--", *HARNESS_SCOPE,
+    )
+    tokens = out.split(b"\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].lstrip(b"\n")
+        if not tok:
+            i += 1
+            continue
+        if not tok.startswith(b"commit "):
+            i += 1
+            continue
+        parts = tok.decode("utf-8", "replace").split(" ", 2)
+        if len(parts) != 3 or not SHA_HEX.match(parts[1]):
+            raise GitError(f"unexpected git log commit header: {tok!r}")
+        sha, date = parts[1], parts[2]
+        i += 1
+        delta = {}
+        while i < n:
+            raw = tokens[i].lstrip(b"\n")
+            if not raw:
+                i += 1
+                continue
+            if not raw.startswith(b":"):
+                break
+            if i + 1 >= n:
+                raise GitError("truncated git log --raw output")
+            meta = raw[1:].decode("ascii").split(" ")
+            if len(meta) < 5:
+                raise GitError(f"unexpected git log --raw entry: {raw!r}")
+            src_mode, dst_mode, src_oid, dst_oid, status = meta[:5]
+            path = tokens[i + 1].decode("utf-8", "surrogateescape")
+            i += 2
+            if status[:1] in ("R", "C"):
+                i += 1
+            if in_harness_scope(path):
+                before = _raw_entry(src_mode, src_oid)
+                after = _raw_entry(dst_mode, dst_oid)
+                if path in delta:
+                    before = delta[path][0]
+                if before != after:
+                    delta[path] = (before, after)
+                else:
+                    delta.pop(path, None)
+        if delta == wanted:
+            return sha, date
     return None
 
 
@@ -134,28 +272,62 @@ def guard_flag(parent, c):
 
 def judge(parent, c, flags=False):
     """One verdict for the pair parent -> c. Returns a row dict; row['pass'] is the verdict."""
-    per_b, tot_b = counts_at(parent)
-    per_h, tot_h = counts_at(c)
+    base_tree = tree_at(parent)
+    head_tree = tree_at(c)
+    per_wf_b, per_wf_h, tot_wf_b, tot_wf_h, sub_b, sub_h, sub_changed = counts_for(base_tree, head_tree)
+    scope_changed = bool(sub_changed)
+    wf_changed = any(base_tree.get(p) != head_tree.get(p) for p in PATHS)
     row = {
-        "parent": parent, "sha": c,
-        "files": {p: {"base": per_b[p], "head": per_h[p]} for p in PATHS},
-        "base": tot_b, "head": tot_h,
+        "parent": parent,
+        "sha": c,
+        "files": {p: {"base": per_wf_b[p], "head": per_wf_h[p]} for p in PATHS},
+        "base": tot_wf_b,
+        "head": tot_wf_h,
+        "subsystem_base": sub_b,
+        "subsystem_head": sub_h,
+        "subsystem_base_files": len(base_tree),
+        "subsystem_head_files": len(head_tree),
+        "subsystem_delta": sub_h[0] - sub_b[0],
+        "subsystem_changed": sub_changed,
+        "workflows_changed": wf_changed,
+        "refusal_reasons": [],
     }
     if flags:
         row["guarded_touched"] = guard_flag(parent, c)
-    if not differs(parent, c, PATHS):
+    if not scope_changed:
         row.update(verdict="untouched", **{"pass": True})
     elif differs(parent, c, GUARDED):
-        row.update(verdict="guarded-together", **{"pass": False})
-    elif tot_h[0] < tot_b[0] and tot_h[1] < tot_b[1]:
-        row.update(verdict="shrinks", **{"pass": True})
+        row.update(verdict="guarded-together", refusal_reasons=["guarded-together"], **{"pass": False})
     else:
-        rv = revert_of(parent, c)
-        if rv:
-            row.update(verdict="revert-of", revert_of=rv[0], revert_date=rv[1], **{"pass": True})
+        subsystem_ok = sub_h[0] <= sub_b[0]
+        wf_ok = (not wf_changed) or (tot_wf_h[0] < tot_wf_b[0] and tot_wf_h[1] < tot_wf_b[1])
+        if subsystem_ok and wf_ok:
+            verdict = "shrinks" if (wf_changed or sub_h[0] < sub_b[0]) else "neutral"
+            row.update(verdict=verdict, **{"pass": True})
         else:
-            row.update(verdict="grows", **{"pass": False})
+            rv = revert_of(parent, base_tree, head_tree)
+            if rv:
+                row.update(verdict="revert-of", revert_of=rv[0], revert_date=rv[1], **{"pass": True})
+            else:
+                reasons = []
+                if not subsystem_ok:
+                    reasons.append("subsystem-grows")
+                if not wf_ok:
+                    reasons.append("workflows-not-shrinking")
+                row.update(verdict="grows", refusal_reasons=reasons, **{"pass": False})
     return row
+
+
+def _grower_summary(row):
+    growers = [
+        (p, info["delta"], info["base"][0], info["head"][0])
+        for p, info in row["subsystem_changed"].items()
+        if info["delta"] > 0
+    ]
+    growers.sort(key=lambda item: (-item[1], item[0]))
+    if not growers:
+        return "none"
+    return ", ".join(f"{p} ({b} -> {h}, +{d})" for p, d, b, h in growers)
 
 
 def refusal(row, on_main):
@@ -164,9 +336,31 @@ def refusal(row, on_main):
     if row["verdict"] == "guarded-together":
         text = GUARDED_TOGETHER
     else:
-        bl, bn = row["base"]
-        hl, hn = row["head"]
-        text = GROWS.format(bl=bl, hl=hl, bn=bn, hn=hn)
+        parts = []
+        reasons = row.get("refusal_reasons", [])
+        if "subsystem-grows" in reasons:
+            sbl, sbn = row["subsystem_base"]
+            shl, shn = row["subsystem_head"]
+            parts.append(
+                f"HARNESS_SCOPE subsystem must not grow: lines {sbl} -> {shl} ({row['subsystem_delta']:+d}), "
+                f"non-space {sbn} -> {shn}. Growing files: {_grower_summary(row)}."
+            )
+        if "workflows-not-shrinking" in reasons:
+            bl, bn = row["base"]
+            hl, hn = row["head"]
+            parts.append(
+                f"change.ts + merge-gate.ts must shrink when touched: combined lines {bl} -> {hl} ({hl - bl:+d}) "
+                f"and non-space characters {bn} -> {hn}. Both must fall; deleting only blank lines or joining lines does not pass."
+            )
+        parts.append(
+            f"Ways forward: shrink HARNESS_SCOPE so net subsystem lines <= 0 (and both workflow counts fall if touched); "
+            f"or make the HARNESS_SCOPE change the exact inverse of one first-parent commit on main "
+            f"(exact before/after (mode, oid) revert; commit messages never count); "
+            f"or reproduce locally with `scripts/workflow-loc-ratchet --base {row['parent']} --head {row['sha']}` "
+            f"and escalate an unavoidable measured trade-off to Michael via Coordinator "
+            f"(requires a separate Michael-reviewed base-policy PR; no caller bypass exists)."
+        )
+        text = " ".join(parts)
     return text + (MAIN_HINT if on_main else "")
 
 
@@ -177,7 +371,11 @@ def range_for_main(tip, before):
         return "tip-only (before is all zeros)", None
     if before == tip:
         return "tip-only (before is the tip)", None
-    if subprocess.run(["git", "merge-base", "--is-ancestor", before, tip], capture_output=True).returncode != 0:
+    p = subprocess.run(["git", "merge-base", "--is-ancestor", before, tip], capture_output=True)
+    if p.returncode not in (0, 1):
+        err = p.stderr.decode("utf-8", "replace").strip()
+        raise GitError(f"git merge-base --is-ancestor {before[:12]} {tip[:12]} exited {p.returncode}: {err}")
+    if p.returncode == 1:
         return "tip-only (before is not an ancestor of the tip)", None
     commits = git("rev-list", "--first-parent", "--reverse", f"{before}..{tip}").decode().split()
     if not commits:
@@ -191,24 +389,58 @@ def utc_now():
 
 def summary_md(record):
     verdict = {0: "PASS", 1: "FAIL", 2: "ERROR"}[record["exit"]]
-    out = [f"### Workflow line-count ratchet ({record['mode']}): {verdict}", "",
-           f"Script source: `{record['source']}`. Range: `{record['range']}`.", ""]
+    out = [
+        f"### Workflow line-count ratchet ({record['mode']}): {verdict}",
+        "",
+        f"Script source: `{record['source']}`. Range: `{record['range']}`.",
+        "",
+    ]
     if record["error"]:
         out += [f"Error: {record['error']}", ""]
-    out += ["| Commit | File | Lines (base → head) | Non-space (base → head) | Verdict |", "|---|---|---|---|---|"]
+    out += [
+        "| Commit | File | Lines (base → head) | Non-space (base → head) | Verdict |",
+        "|---|---|---|---|---|",
+    ]
     for r in record["rows"]:
-        for p in PATHS:
-            f = r["files"][p]
-            out.append(f"| `{r['sha'][:12]}` | `{p}` | {f['base'][0]} → {f['head'][0]} | {f['base'][1]} → {f['head'][1]} | |")
+        changed = r.get("subsystem_changed", {})
+        ordered = sorted(
+            changed.items(),
+            key=lambda item: ((-item[1]["delta"], item[0]) if not r["pass"] else (0, item[0])),
+        )
+        for p, info in ordered:
+            fb, fh, fd = info["base"], info["head"], info["delta"]
+            tag = "GREW" if (not r["pass"] and fd > 0) else ""
+            out.append(
+                f"| `{r['sha'][:12]}` | `{p}` | {fb[0]} → {fh[0]} ({fd:+d}) | {fb[1]} → {fh[1]} | {tag} |"
+            )
         bl, bn = r["base"]
         hl, hn = r["head"]
+        out.append(
+            f"| `{r['sha'][:12]}` | **workflows (`change.ts` + `merge-gate.ts`)** | "
+            f"**{bl} → {hl} ({hl - bl:+d})** | **{bn} → {hn}** | |"
+        )
+        sbl, sbn = r["subsystem_base"]
+        shl, shn = r["subsystem_head"]
         note = r["verdict"]
+        if r.get("refusal_reasons"):
+            note += f" ({', '.join(r['refusal_reasons'])})"
         if r.get("revert_of"):
             note += f" of `{r['revert_of'][:12]}` ({r['revert_date']})"
         if r.get("guarded_touched", "none") != "none":
             note += f"; guarded: {r['guarded_touched']}"
-        out.append(f"| `{r['sha'][:12]}` | **combined** | **{bl} → {hl}** | **{bn} → {hn}** | {note} |")
+        out.append(
+            f"| `{r['sha'][:12]}` | **subsystem (`HARNESS_SCOPE`, {r['subsystem_base_files']} → {r['subsystem_head_files']} files)** | "
+            f"**{sbl} → {shl} ({r['subsystem_delta']:+d})** | **{sbn} → {shn}** | {note} |"
+        )
     out.append("")
+    failed = [r for r in record["rows"] if not r["pass"]]
+    if failed:
+        on_main = record["mode"] in ("main", "audit")
+        out.append("#### Refusal details")
+        out.append("")
+        for r in failed:
+            out.append(f"- `{r['sha'][:12]}`: {refusal(r, on_main)}")
+        out.append("")
     return "\n".join(out) + "\n"
 
 
@@ -237,14 +469,35 @@ def write_summary(record):
 def describe(row, on_main):
     bl, bn = row["base"]
     hl, hn = row["head"]
-    line = (f"{row['verdict']:<17} {row['sha'][:12]}  lines {bl} -> {hl}  non-space {bn} -> {hn}"
-            f"  source={os.environ.get('RATCHET_SOURCE', 'local')}")
+    sbl, sbn = row["subsystem_base"]
+    shl, shn = row["subsystem_head"]
+    sbf = row["subsystem_base_files"]
+    shf = row["subsystem_head_files"]
+    sdelta = row["subsystem_delta"]
+    line = (
+        f"{row['verdict']:<17} {row['sha'][:12]}  "
+        f"workflows {bl} -> {hl} ({hl - bl:+d}) non-space {bn} -> {hn}  "
+        f"subsystem {sbl} -> {shl} ({sdelta:+d}) files {sbf} -> {shf} non-space {sbn} -> {shn}  "
+        f"source={os.environ.get('RATCHET_SOURCE', 'local')}"
+    )
     if row.get("revert_of"):
         line += f"  revert-of {row['revert_of']} ({row['revert_date']})"
     if row.get("guarded_touched"):
         line += f"  guarded-touched={row['guarded_touched']}"
+    if row.get("refusal_reasons"):
+        line += f"  reasons={','.join(row['refusal_reasons'])}"
+    lines = [line]
+    changed = list(row["subsystem_changed"].items())
+    if not row["pass"]:
+        changed.sort(key=lambda item: (-item[1]["delta"], item[0]))
+    for path, info in changed:
+        cb, ch, cd = info["base"], info["head"], info["delta"]
+        marker = " [GREW]" if (not row["pass"] and cd > 0) else ""
+        lines.append(f"  file {path}: lines {cb[0]} -> {ch[0]} ({cd:+d})  non-space {cb[1]} -> {ch[1]}{marker}")
     text = refusal(row, on_main)
-    return line + ("\n  " + text if text else "")
+    if text:
+        lines.append("  " + text)
+    return "\n".join(lines)
 
 
 def run(args, record):
@@ -309,8 +562,15 @@ def parser():
 
 def main(argv=None):
     started = time.monotonic()
-    record = {"time": utc_now(), "source": os.environ.get("RATCHET_SOURCE", "local"), "mode": "",
-              "range": "", "rows": [], "error": None, "exit": 2}
+    record = {
+        "time": utc_now(),
+        "source": os.environ.get("RATCHET_SOURCE", "local"),
+        "mode": "",
+        "range": "",
+        "rows": [],
+        "error": None,
+        "exit": 2,
+    }
     try:
         args = parser().parse_args(argv)
         modes = [bool(args.base or args.head), bool(args.main), bool(args.audit_since)]
