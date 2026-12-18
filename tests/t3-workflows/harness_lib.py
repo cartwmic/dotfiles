@@ -1422,7 +1422,7 @@ function oblReuseManifest() {
   return {
     cli: path.join(kernelRepo, 'cli.ts'),
     files: [{ home: path.join('.local', 'bin', 'obl'), mode: 0o700, sha256: dig(path.join(repoDir, 'dot_local', 'bin', 'executable_obl')) }]
-      .concat(['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'standing.ts', 'owner-answers.ts'].map((f) => ({ home: path.join(kernelHome, f), sha256: dig(path.join(kernelRepo, f)) }))),
+      .concat(['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'grants-store.ts', 'standing.ts', 'owner-answers.ts'].map((f) => ({ home: path.join(kernelHome, f), sha256: dig(path.join(kernelRepo, f)) }))),
   };
 }
 // An idle helper keeps no event loop alive. It is referenced only while one request is in flight.
@@ -2232,7 +2232,7 @@ function ensureOblStaged() {
   fs.mkdirSync(kernel, { recursive: true });
   fs.copyFileSync(path.join(repoDir, 'dot_local', 'bin', 'executable_obl'), path.join(bin, 'obl'));
   fs.chmodSync(path.join(bin, 'obl'), 0o700);
-  for (const f of ['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'standing.ts', 'owner-answers.ts']) {
+  for (const f of ['cli.ts', 'kernel.ts', 'validate.ts', 'flock.ts', 'grants-store.ts', 'standing.ts', 'owner-answers.ts']) {
     fs.copyFileSync(path.join(repoDir, 'dot_local', 'share', 'agent-harness', 'obligation_kernel', f), path.join(kernel, f));
   }
   // The staging init always writes the scratch log; a scenario's own log override applies to its actions, not to this preparation.

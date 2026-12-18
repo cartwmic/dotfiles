@@ -18,6 +18,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { acquireFdLockAsync } from "./flock.ts";
+import { appendJsonlLocked, ensureGrantsStoreLocked } from "./grants-store.ts";
 import { evaluate, ownerNone } from "./kernel.ts";
 import type { Contract, Evidence, StandingBinding, StandingSource, Target } from "./kernel.ts";
 import { loadVerifiedGrantsFromDisk, verifyGrantOnDiskWithStore } from "./owner-answers.ts";
@@ -34,6 +35,7 @@ import {
   selectActiveGrant,
 } from "./standing.ts";
 import type { GrantTerms, HoldEntry, StandingDecisionKind, StandingRefusalContext, VerifiedGrant } from "./standing.ts";
+import { validateHoldRecord } from "./validate.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
 import { standingChecksAreClean } from "../workflow_clients/github-checks.ts";
 import type { FullRunEvidence } from "../workflow_clients/github-checks.ts";
@@ -1116,30 +1118,49 @@ export function recordStandingHold(input: {
   utc?: string;
 }): Promise<void> {
   return (async () => {
-    const utc = input.utc ?? new Date().toISOString();
+    if (!isPlainObj(input)) throw new Error("hold-invalid-input");
+    if (
+      typeof input.decisionInstance !== "string" ||
+      input.decisionInstance.trim() === "" ||
+      input.decisionInstance !== input.decisionInstance.trim() ||
+      input.decisionInstance.includes("/") ||
+      input.decisionInstance.includes("\\") ||
+      input.decisionInstance.includes("..") ||
+      input.decisionInstance.includes("\0")
+    ) {
+      throw new Error("hold-invalid-decision-instance");
+    }
+    if (
+      input.decisionKind !== "approve-plan" &&
+      input.decisionKind !== "approve-adopt-intent" &&
+      input.decisionKind !== "approve-merge"
+    ) {
+      throw new Error("hold-invalid-decision-kind");
+    }
+    const utc = input.utc === undefined ? new Date().toISOString() : input.utc;
+    const entry: HoldEntry = {
+      schema: 1,
+      utc,
+      decisionInstance: input.decisionInstance,
+      workflowRunId: input.workflowRunId,
+      decisionKind: input.decisionKind,
+      repo: input.repo,
+      targetDigest: input.targetDigest,
+      kind: input.kind,
+      ownerRef: input.ownerRef,
+    };
+    const check = validateHoldRecord(entry);
+    if (!check.ok) throw new Error(`hold-${check.field}-${check.reason}`);
+
     const lockHandle = await acquireFdLockAsync(grantsLockPath(), true);
     try {
       const dir = grantsStateDir();
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const entry: HoldEntry = {
-        schema: 1,
-        utc,
-        decisionInstance: input.decisionInstance,
-        workflowRunId: input.workflowRunId,
-        decisionKind: input.decisionKind,
-        repo: input.repo,
-        targetDigest: input.targetDigest,
-        kind: input.kind,
-        ownerRef: input.ownerRef,
-      };
+      const initRes = ensureGrantsStoreLocked(dir, true);
+      if (!initRes.ok) throw new Error(initRes.reason);
       const holdsFile = join(dir, "holds.jsonl");
-      const fd = openSync(holdsFile, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-      try {
-        appendFileSync(fd, JSON.stringify(entry) + "\n");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      const currentHolds = foldHolds(readFileSync(holdsFile, "utf8"));
+      if (!currentHolds.ok) throw new Error(currentHolds.reason);
+      appendJsonlLocked(holdsFile, entry);
       const decFile = decisionFilePath(input.decisionInstance);
       let base: Record<string, any> = {};
       if (existsSync(decFile)) {

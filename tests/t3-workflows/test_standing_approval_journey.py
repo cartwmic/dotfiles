@@ -344,11 +344,15 @@ if len(args) >= 3 and args[0] == 'workflow' and args[1] == 'show':
                               request_json=make_decision_request_json(key, info["cardText"], "Ok."), opened_at="2026-12-18T11:00:00.000Z",
                               session=None if msg else ("sess-mob-1", "mobile"), message=mrow, append=True)
         self.assertEqual(self._cli("grant", "capture", "--id", gid, "--ref", f"t3:{rid}:decision").returncode, 0)
-        with sqlite3.connect(str(self.store)) as c:
+        c = sqlite3.connect(str(self.store))
+        try:
             c.execute("UPDATE workflow_steps SET status='completed', result_json=? WHERE run_id=?", (json.dumps({
                 "choice": "sign-grant", "rawChoice": "sign-grant", "choiceValid": True, "answeredAt": "2026-12-18T11:02:00.000Z",
                 "answeredBy": "Michael", "answeredBySession": None if msg else "sess-mob-1", "ownerMessage": msg[0] if msg else None,
             }), rid))
+            c.commit()
+        finally:
+            c.close()
         return self._cli("grant", "finalize", "--id", gid, "--ref", f"t3:{rid}:decision", "--terms", str(self._w(f"t-{gid}.json", info["terms"])))
 
     def _eval(
@@ -734,6 +738,111 @@ if len(args) >= 3 and args[0] == 'workflow' and args[1] == 'show':
         for (label, _kwargs), out in zip(cases, results):
             with self.subTest(label):
                 self.assertEqual(out["path"], "human-only", (label, out))
+
+    def _adapter_call(self, fn_name: str, payload: dict, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        from standing_fixtures import STANDING_ADAPTER_TS, run_node_script
+        script = (
+            f"import {{ {fn_name} }} from {json.dumps(str(STANDING_ADAPTER_TS))};\n"
+            f"const res = await {fn_name}(JSON.parse(process.argv[1]));\n"
+            "console.log(JSON.stringify(res ?? {ok: true}));\n"
+        )
+        return run_node_script(script, [json.dumps(payload)], env or self.base_env, self.tmp)
+
+    def test_07_adapter_holds_missing_histories_and_pre_grant_replay(self) -> None:
+        # 1. Pre-grant no-grant human-only refusal persists cleanly and replays even after hold + grant creation.
+        pre_prep = self._adapter_call("prepareStandingDecision", {
+            "decisionKind": "approve-plan", "workflowRunId": "wf-pre-hold-1", "round": 0,
+            "questionKey": "approve-plan-wf-pre-hold-1", "repo": "cartwmic/dotfiles", "targetDigest": "t" * 64,
+        })
+        self.assertEqual(pre_prep.returncode, 0, pre_prep.stderr + pre_prep.stdout)
+        pre_out = json.loads(pre_prep.stdout.strip().splitlines()[-1])
+        self.assertEqual(pre_out["path"], "human-only")
+        self.assertFalse(pre_out["refusalContext"]["termsAvailable"])
+        g_dir = self.xdg_state / "agent-harness" / "obl-grants"
+        self.assertFalse((g_dir / "holds.jsonl").exists())
+        self.assertFalse((g_dir / "initialized").exists())
+        pre_dec_file = g_dir / "decisions" / f"{pre_out['decisionInstance']}.json"
+        pre_dec_snap = pre_dec_file.read_text(encoding="utf-8")
+
+        # 2. recordStandingHold on pre-grant state bootstraps full store without breaking grant creation.
+        h_inst = "c" * 64
+        h_res = self._adapter_call("recordStandingHold", {
+            "decisionInstance": h_inst, "workflowRunId": "wf-held-1", "decisionKind": "approve-plan",
+            "repo": "cartwmic/dotfiles", "targetDigest": "d" * 64, "kind": "hold", "ownerRef": "t3:wf-held-1:approve-plan",
+        })
+        self.assertEqual(h_res.returncode, 0, h_res.stderr + h_res.stdout)
+        histories = ("revocations.jsonl", "holds.jsonl", "consumed-messages.jsonl")
+        for name in (*histories, "initialized"):
+            self.assertTrue((g_dir / name).is_file(), name)
+        self.assertEqual(pre_dec_file.read_text(encoding="utf-8"), pre_dec_snap)
+        self.assertEqual(json.loads((g_dir / "decisions" / f"{h_inst}.json").read_text(encoding="utf-8"))["path"], "blocked")
+
+        # Later grant creation succeeds and prior no-grant refusal still replays as human-only.
+        grant_info = create_verified_grant(self.tmp, self.base_env, grant_id="g-after-pre-hold")
+        replay_prep = self._adapter_call("prepareStandingDecision", {
+            "decisionKind": "approve-plan", "workflowRunId": "wf-pre-hold-1", "round": 0,
+            "questionKey": "approve-plan-wf-pre-hold-1", "repo": "cartwmic/dotfiles", "targetDigest": "t" * 64,
+        })
+        self.assertEqual(replay_prep.returncode, 0, replay_prep.stderr + replay_prep.stdout)
+        self.assertEqual(json.loads(replay_prep.stdout.strip().splitlines()[-1])["path"], "human-only")
+        repo, base = init_repo(self.tmp, "r-pre-replay")
+        eval_replay = self.eval_via_adapter(self.build_eval_input(repo, base, grant_info, workflow_id="wf-pre-hold-1"), self.base_env)
+        self.assertEqual(eval_replay["path"], "human-only")
+
+        # 3. Healthy initialized + valid legacy store (no `initialized` marker) accept durable holds & block held run.
+        (g_dir / "initialized").unlink()
+        h2_res = self._adapter_call("recordStandingHold", {
+            "decisionInstance": "d" * 64, "workflowRunId": "wf-held-2", "decisionKind": "approve-plan",
+            "repo": "cartwmic/dotfiles", "targetDigest": "e" * 64, "kind": "stop", "ownerRef": "t3:wf-held-2:approve-plan",
+        })
+        self.assertEqual(h2_res.returncode, 0, h2_res.stderr + h2_res.stdout)
+        self.assertEqual(len((g_dir / "holds.jsonl").read_text(encoding="utf-8").splitlines()), 2)
+        held_prep = self._adapter_call("prepareStandingDecision", {
+            "decisionKind": "approve-plan", "workflowRunId": "wf-held-2", "round": 0,
+            "questionKey": "approve-plan-wf-held-2", "repo": "cartwmic/dotfiles", "targetDigest": "e" * 64,
+        })
+        self.assertEqual(json.loads(held_prep.stdout.strip().splitlines()[-1])["reason"], "human-hold-recorded")
+        (g_dir / "initialized").write_text("1\n", encoding="utf-8")
+
+        # 4. Missing histories after init, corrupt holds.jsonl, and malformed inputs fail closed without mutation.
+        snap = {p.relative_to(g_dir): p.read_bytes() for p in g_dir.rglob("*") if p.is_file() and p.name != "lock"}
+        snap_fn = lambda: {p.relative_to(g_dir): p.read_bytes() for p in g_dir.rglob("*") if p.is_file() and p.name != "lock"}
+        base_hold = {
+            "decisionInstance": "e" * 64, "workflowRunId": "wf-bad-hold", "decisionKind": "approve-plan",
+            "repo": "cartwmic/dotfiles", "targetDigest": "f" * 64, "kind": "hold", "ownerRef": "t3:wf-bad-hold:approve-plan",
+        }
+        for missing in [("holds.jsonl",), ("revocations.jsonl",), ("consumed-messages.jsonl",), histories]:
+            for n in missing:
+                (g_dir / n).unlink()
+            before = snap_fn()
+            r_miss = self._adapter_call("recordStandingHold", base_hold)
+            self.assertNotEqual(r_miss.returncode, 0, missing)
+            self.assertEqual(snap_fn(), before, missing)
+            for n in missing:
+                (g_dir / n).write_bytes(snap[Path(n)])
+
+        for bad_holds in ("bad\n", snap[Path("holds.jsonl")].decode("utf-8").rstrip("\n")):
+            (g_dir / "holds.jsonl").write_text(bad_holds, encoding="utf-8")
+            before = snap_fn()
+            r_cor = self._adapter_call("recordStandingHold", base_hold)
+            self.assertNotEqual(r_cor.returncode, 0)
+            self.assertEqual(snap_fn(), before)
+        (g_dir / "holds.jsonl").write_bytes(snap[Path("holds.jsonl")])
+
+        uninit_state = self.tmp / "uninit-adapter-hold"
+        uninit_env = {**self.base_env, "XDG_STATE_HOME": str(uninit_state)}
+        for bad_input in [
+            {**base_hold, "ownerRef": "  "},
+            {**base_hold, "kind": "allow"},
+            {**base_hold, "decisionKind": "approve-other"},
+            {**base_hold, "utc": "not-a-utc-timestamp"},
+            {**base_hold, "decisionInstance": "../escape"},
+        ]:
+            before = snap_fn()
+            self.assertNotEqual(self._adapter_call("recordStandingHold", bad_input).returncode, 0, bad_input)
+            self.assertEqual(snap_fn(), before, bad_input)
+            self.assertNotEqual(self._adapter_call("recordStandingHold", bad_input, env=uninit_env).returncode, 0, bad_input)
+            self.assertFalse((uninit_state / "agent-harness" / "obl-grants").exists(), bad_input)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
