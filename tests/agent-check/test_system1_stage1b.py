@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -146,7 +145,6 @@ class _Stage1bStubHandler(BaseHTTPRequestHandler):
     override_model = None
     override_answers = None
     raw_body = None
-    delay_s = 0.0
 
     def log_message(self, format, *args):  # noqa: A002
         pass
@@ -158,8 +156,11 @@ class _Stage1bStubHandler(BaseHTTPRequestHandler):
         nth = len(type(self).requests_seen)
         mode = type(self).mode
 
-        if type(self).delay_s and (type(self).fail_on_nth is None or nth == type(self).fail_on_nth):
-            time.sleep(type(self).delay_s)
+        if mode == "timeout" and (type(self).fail_on_nth is None or nth == type(self).fail_on_nth):
+            # Withhold the response until the client times out and closes the connection.
+            self.connection.settimeout(5)
+            self.rfile.read(1)
+            return
 
         if mode == "redirect":
             self.send_response(302)
@@ -258,7 +259,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         override_model: str | None = None,
         override_answers: dict[str, object] | None = None,
         raw_body: bytes | None = None,
-        delay_s: float = 0.0,
     ) -> None:
         _Stage1bStubHandler.requests_seen = []
         _Stage1bStubHandler.mode = mode
@@ -268,7 +268,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         _Stage1bStubHandler.override_model = override_model
         _Stage1bStubHandler.override_answers = override_answers
         _Stage1bStubHandler.raw_body = raw_body
-        _Stage1bStubHandler.delay_s = delay_s
 
     def _run(self, *args, env=None, stdin_text=None):
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
@@ -731,8 +730,8 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         ))
         self.assertEqual(len([x for x in self._logs("stop") if x["invocation_id"] == row_503_twice["invocation_id"]]), 1)
 
-        # 3) Timeout on attempt 1 (delay_s > --timeout) retries and succeeds on attempt 2.
-        self._reset_stub(mode="ok", delay_s=0.40, fail_on_nth=1)
+        # 3) Timeout on attempt 1 retries and succeeds on attempt 2.
+        self._reset_stub(mode="timeout", fail_on_nth=1)
         r_to_once = self._run("stop", "--message-file", str(msg), "--timeout", "0.15", "--deadline", "4", "--turn-key", "timeout-once-ok")
         self.assertEqual(r_to_once.returncode, 0)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
@@ -743,22 +742,24 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual([x["input_tokens"] for x in rows_to_once], [120, 0, 0, 0])
 
         # 4) Timeout twice -> 2nd transient failure fails open once.
-        self._reset_stub(mode="ok", delay_s=0.40, fail_on_nth=None)
+        self._reset_stub(mode="timeout")
         r_to_twice = self._run("stop", "--message-file", str(msg), "--timeout", "0.15", "--deadline", "4", "--turn-key", "timeout-twice-fail")
         self.assertEqual(r_to_twice.returncode, 0)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
         row_to_twice = self._logs("stop")[-1]
+        self.assertIn("timed out", row_to_twice["error"])
         self.assertEqual((row_to_twice["rule"], row_to_twice["outcome"], row_to_twice["attempts"], row_to_twice["retries"]), (
             "unverified-assertion", "error-let-through", 2, 1
         ))
         self.assertEqual(len([x for x in self._logs("stop") if x["invocation_id"] == row_to_twice["invocation_id"]]), 1)
 
         # 5) Deadline exhausted after 1st timeout (remaining <= RETRY_MIN_REMAINING_S) does not retry and fails open once.
-        self._reset_stub(mode="ok", delay_s=0.45, fail_on_nth=None)
+        self._reset_stub(mode="timeout")
         r_dl_retry = self._run("stop", "--message-file", str(msg), "--timeout", "0.25", "--deadline", "0.45", "--turn-key", "timeout-no-retry")
         self.assertEqual(r_dl_retry.returncode, 0)
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
         row_dl_retry = self._logs("stop")[-1]
+        self.assertIn("timed out", row_dl_retry["error"])
         self.assertEqual((row_dl_retry["rule"], row_dl_retry["outcome"], row_dl_retry["attempts"], row_dl_retry["retries"]), (
             "unverified-assertion", "error-let-through", 1, 0
         ))
