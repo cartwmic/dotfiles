@@ -21,7 +21,7 @@ from agent_check.usecases.engine import (
     BatchUsage,
     ClassifierPort,
     LogPort,
-    ask_question,
+    ask_bools,
     scrub_secrets,
 )
 
@@ -103,10 +103,11 @@ def run_churn(
     `get_classifier` is called only when the model is needed, so the hash and no-op checks and `off` work with no key."""
     t0 = now_ms()
     utc = now_utc()
+    invocation_id = new_id()
     usage = BatchUsage()
 
     def record(outcome: str, error: Optional[str] = None, *, with_usage: bool = False) -> None:
-        extra = usage.log_kwargs() if with_usage else {}
+        extra = usage.log_kwargs() if with_usage else {"attempts": 0, "retries": 0}
         log.record_action(
             action_id=new_id(),
             utc=utc,
@@ -120,6 +121,7 @@ def run_churn(
             duration_ms=now_ms() - t0,
             session=session,
             error=error,
+            invocation_id=invocation_id,
             **extra,
         )
 
@@ -134,11 +136,20 @@ def run_churn(
         return decided
 
     text = _model_text(data)
+    limit = active_route.batch_limit
     try:
         classifier = get_classifier()
-        repeat = ask_question(classifier, model, active_route, "repeat", text, usage)
-        oscillate = ask_question(classifier, model, active_route, "oscillate", text, usage)
-        fewer = not oscillate and ask_question(classifier, model, active_route, "fewer", text, usage)
+        if limit >= 3:
+            ans = ask_bools(classifier, model, active_route, ("repeat", "oscillate", "fewer"), text, usage)
+            repeat, oscillate, fewer = ans["repeat"], ans["oscillate"], ans["fewer"]
+        elif limit == 2:
+            ans1 = ask_bools(classifier, model, active_route, ("repeat", "oscillate"), text, usage)
+            repeat, oscillate = ans1["repeat"], ans1["oscillate"]
+            fewer = False if oscillate else ask_bools(classifier, model, active_route, ("fewer",), text, usage)["fewer"]
+        else:
+            repeat = ask_bools(classifier, model, active_route, ("repeat",), text, usage)["repeat"]
+            oscillate = ask_bools(classifier, model, active_route, ("oscillate",), text, usage)["oscillate"]
+            fewer = False if oscillate else ask_bools(classifier, model, active_route, ("fewer",), text, usage)["fewer"]
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
         record("error", err, with_usage=True)

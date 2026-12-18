@@ -1,7 +1,7 @@
 """Watchdog triage use case: a few yes/no decision-model questions turn the watchdog's candidates into a severity and a recommended action."""
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from agent_check.domain.models import (
     TriageResult,
@@ -14,7 +14,7 @@ from agent_check.usecases.engine import (
     BatchUsage,
     ClassifierPort,
     LogPort,
-    ask_question,
+    ask_bools,
     scrub_secrets,
 )
 
@@ -41,6 +41,19 @@ def _signals_text(c: WatchdogCandidates) -> str:
     return scrub_secrets("\n".join(lines))
 
 
+def _decide_triage(critical: bool, real: bool, model_cause: bool, checks: bool) -> Tuple[str, str]:
+    severity = "critical" if critical else ("warn" if real else "info")
+    if severity == "info":
+        action = "ack"
+    elif model_cause:
+        action = "upgrade-model"
+    elif severity == "critical" and checks:
+        action = "disable-all"
+    else:
+        action = "investigate"
+    return severity, action
+
+
 def run_watchdog_triage(
     *,
     candidates: WatchdogCandidates,
@@ -59,6 +72,8 @@ def run_watchdog_triage(
     text = _signals_text(candidates)
     t0 = now_ms()
     utc = now_utc()
+    invocation_id = new_id()
+    limit = active_route.batch_limit
     usage = BatchUsage()
 
     def record(outcome: str, error: Optional[str] = None) -> None:
@@ -75,24 +90,46 @@ def run_watchdog_triage(
             duration_ms=now_ms() - t0,
             session=session,
             error=error,
+            invocation_id=invocation_id,
             **usage.log_kwargs(),
         )
 
     try:
-        if ask_question(classifier, model, active_route, "critical", text, usage):
-            severity = "critical"
-        elif ask_question(classifier, model, active_route, "real", text, usage):
-            severity = "warn"
+        if limit >= 4:
+            ans = ask_bools(classifier, model, active_route, ("critical", "real", "model", "checks"), text, usage)
+            severity, action = _decide_triage(ans["critical"], ans["real"], ans["model"], ans["checks"])
+        elif limit == 3:
+            ans1 = ask_bools(classifier, model, active_route, ("critical", "real", "model"), text, usage)
+            checks = (
+                ask_bools(classifier, model, active_route, ("checks",), text, usage)["checks"]
+                if (ans1["critical"] and not ans1["model"])
+                else False
+            )
+            severity, action = _decide_triage(ans1["critical"], ans1["real"], ans1["model"], checks)
+        elif limit == 2:
+            ans1 = ask_bools(classifier, model, active_route, ("critical", "real"), text, usage)
+            if ans1["critical"]:
+                ans2 = ask_bools(classifier, model, active_route, ("model", "checks"), text, usage)
+                model_cause, checks = ans2["model"], ans2["checks"]
+            elif ans1["real"]:
+                model_cause = ask_bools(classifier, model, active_route, ("model",), text, usage)["model"]
+                checks = False
+            else:
+                model_cause, checks = False, False
+            severity, action = _decide_triage(ans1["critical"], ans1["real"], model_cause, checks)
         else:
-            severity = "info"
-        if severity == "info":
-            action = "ack"
-        elif ask_question(classifier, model, active_route, "model", text, usage):
-            action = "upgrade-model"
-        elif severity == "critical" and ask_question(classifier, model, active_route, "checks", text, usage):
-            action = "disable-all"
-        else:
-            action = "investigate"
+            critical = ask_bools(classifier, model, active_route, ("critical",), text, usage)["critical"]
+            real = False if critical else ask_bools(classifier, model, active_route, ("real",), text, usage)["real"]
+            if not critical and not real:
+                model_cause, checks = False, False
+            else:
+                model_cause = ask_bools(classifier, model, active_route, ("model",), text, usage)["model"]
+                checks = (
+                    ask_bools(classifier, model, active_route, ("checks",), text, usage)["checks"]
+                    if (critical and not model_cause)
+                    else False
+                )
+            severity, action = _decide_triage(critical, real, model_cause, checks)
     except Exception as exc:
         err = scrub_secrets(str(exc))[:240]
         record("error", err)

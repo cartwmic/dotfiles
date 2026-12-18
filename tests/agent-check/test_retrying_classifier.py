@@ -17,8 +17,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
 
-from agent_check.adapters.openrouter import RetryingClassifier, TransientError, classify_error  # noqa: E402
-from agent_check.domain.models import DecisionVerdict  # noqa: E402
+from agent_check.adapters.openrouter import (  # noqa: E402
+    RateLimitError,
+    ResponseValidationError,
+    RetryingClassifier,
+    TransientError,
+    classify_error,
+)
+from agent_check.domain.models import DecisionVerdict, ManyVerdict, QuestionSpec  # noqa: E402
 
 
 class FakeClock:
@@ -43,8 +49,21 @@ class FakeInner:
             raise item
         return item
 
+    def classify_many(self, model, questions, text, timeout_s=None):
+        self.timeouts.append(timeout_s)
+        self.clock.now += self.cost
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
 
 OK = DecisionVerdict(positive=False, confidence=0.04, model="liquid/d1.3-ultra-20261130")
+OK_MANY = ManyVerdict(
+    scores=(0.04, 0.05),
+    model="liquid/d1.3-ultra-20261130",
+    answers=(("a", 0.04), ("b", 0.05)),
+)
 
 
 class ClassifyErrorTests(unittest.TestCase):
@@ -138,6 +157,46 @@ class RetryingClassifierTests(unittest.TestCase):
         rc.classify("m", "q", "t")
         rc.classify("m", "q", "t")  # a shared clock would have 5 s left here; its own has 20
         self.assertEqual(inner.timeouts, [8.0, 8.0])
+
+    def test_classify_many_retries_transient_once_and_tracks_last_attempts_and_retries(self):
+        qs = [QuestionSpec("a", "first"), QuestionSpec("b", "second")]
+        rc, inner, _ = self.make([OK_MANY])
+        self.assertIs(rc.classify_many("m", qs, "t"), OK_MANY)
+        self.assertEqual((rc.last_attempts, rc.last_retries, len(inner.timeouts)), (1, 0, 1))
+
+        rc, inner, _ = self.make([TransientError("503"), OK_MANY], cost=0.5, started_ago=18.8)
+        self.assertIs(rc.classify_many("m", qs, "t"), OK_MANY)
+        self.assertEqual((rc.last_attempts, rc.last_retries, len(inner.timeouts)), (2, 1, 2))
+        self.assertAlmostEqual(inner.timeouts[1], 0.7, places=6)
+
+        rc, inner, _ = self.make([TransientError("a"), TransientError("b"), OK_MANY])
+        with self.assertRaises(TransientError):
+            rc.classify_many("m", qs, "t")
+        self.assertEqual((rc.last_attempts, rc.last_retries, len(inner.timeouts)), (2, 1, 2))
+
+    def test_classify_many_never_retries_permanent_errors_or_runs_past_deadline(self):
+        qs = [QuestionSpec("a", "first"), QuestionSpec("b", "second")]
+        for err in (
+            ResponseValidationError("bad shape"),
+            RateLimitError({"status": 429}),
+            RuntimeError("openrouter HTTP 400"),
+            ValueError("bad"),
+        ):
+            with self.subTest(err=type(err).__name__):
+                rc, inner, _ = self.make([err, OK_MANY])
+                with self.assertRaises(type(err)):
+                    rc.classify_many("m", qs, "t")
+                self.assertEqual((rc.last_attempts, rc.last_retries, len(inner.timeouts)), (1, 0, 1))
+
+        rc, inner, _ = self.make([OK_MANY], started_ago=19.96)
+        with self.assertRaisesRegex(RuntimeError, "deadline exhausted"):
+            rc.classify_many("m", qs, "t")
+        self.assertEqual((rc.last_attempts, rc.last_retries, inner.timeouts), (0, 0, []))
+
+        rc, inner, _ = self.make([TransientError("t"), OK_MANY], cost=0.6, started_ago=18.9)
+        with self.assertRaises(TransientError):
+            rc.classify_many("m", qs, "t")
+        self.assertEqual((rc.last_attempts, rc.last_retries, len(inner.timeouts)), (1, 0, 1))
 
 
 if __name__ == "__main__":

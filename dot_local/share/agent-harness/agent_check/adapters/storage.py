@@ -12,6 +12,8 @@ from agent_check.domain.routing import (
     RoutingConfig,
     default_routing_config,
     parse_routing_config,
+    routing_config_to_dict,
+    with_serial_rollback_limits,
 )
 
 
@@ -46,6 +48,11 @@ def default_routing_path() -> Path:
     return Path(xdg) / "agent-harness/system1-routing.json"
 
 
+def rollback_routing_path(routing_path: Optional[Path] = None) -> Path:
+    live = routing_path or default_routing_path()
+    return live.with_name(live.name + ".rollback")
+
+
 def _no_duplicate_keys(pairs: List[Tuple[str, object]]) -> dict:
     if len({key for key, _ in pairs}) != len(pairs):
         raise ValueError("routing: duplicate JSON key")
@@ -71,6 +78,35 @@ def load_routing_config(routing_path: Optional[Path] = None) -> RoutingConfig:
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"invalid routing file {path}: {exc}") from exc
     return parse_routing_config(raw)
+
+
+def prepare_serial_rollback(routing_path: Optional[Path] = None) -> Tuple[Path, Path]:
+    """Validate the current routing config and atomically write a batch_limit=1 rollback copy beside it."""
+    live = routing_path or default_routing_path()
+    config = load_routing_config(routing_path)
+    serial_cfg = with_serial_rollback_limits(config)
+    payload = routing_config_to_dict(serial_cfg)
+    parse_routing_config(payload)
+    text = json.dumps(payload, indent=2) + "\n"
+
+    rollback = rollback_routing_path(routing_path)
+    rollback.parent.mkdir(parents=True, exist_ok=True)
+    mode = (live.stat().st_mode & 0o777) if live.exists() else 0o600
+    fd, tmp_name = tempfile.mkstemp(dir=rollback.parent, prefix=f".{rollback.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, rollback)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return live, rollback
 
 
 class FileStateAdapter:
@@ -197,6 +233,8 @@ class JsonlLogAdapter:
         returned_model_omitted: Optional[bool] = None,
         patch_encoding: Optional[dict] = None,
         retries: Optional[int] = None,
+        invocation_id: Optional[str] = None,
+        attempts: Optional[int] = None,
     ) -> None:
         row = {
             "action_id": action_id,
@@ -222,6 +260,8 @@ class JsonlLogAdapter:
             ("kind", kind),
             ("returned_model", returned_model),
             ("retries", retries),
+            ("invocation_id", invocation_id),
+            ("attempts", attempts),
         ):
             if val is not None:
                 row[key] = val
